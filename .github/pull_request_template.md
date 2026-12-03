@@ -1,0 +1,16 @@
+## What and why
+
+<!-- One short paragraph. Link the issue: Closes #123 -->
+
+## How
+
+<!-- The key decisions, and anything a reviewer might find surprising. -->
+
+## Checklist
+
+- [ ] `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass
+- [ ] New behaviour has tests at the right level ([docs/testing.md](../docs/testing.md))
+- [ ] `server/schema.graphql` is regenerated if the GraphQL schema changed
+- [ ] Migrations are new files only; no merged migration was edited
+- [ ] Docs and AGENTS.md are updated if commands, rules, layout or behaviour changed
+- [ ] An ADR is added for any architectural decision

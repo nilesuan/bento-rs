@@ -1,0 +1,35 @@
+name: Task
+description: A unit of work small enough for one pull request, specified well enough for an AI agent to pick up.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What should be true when this is done, and why does it matter?
+      placeholder: Customers can cancel an order within 24 hours of placing it, so that support stops doing it by hand.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Observable checks, one per line. These become tests.
+      placeholder: |
+        - POST /api/v1/orders/{id}/cancel returns 409 `orders.cancellation_window_closed` after 24 hours
+        - The cancelOrder mutation behaves the same
+        - Cancelling within 24 hours still works
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Modules, files, ADRs, links, and constraints the agent should know about.
+      placeholder: modules/orders, Order::cancel; the window should come from configuration.
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Out of scope
+      description: What this task must not change.
+      placeholder: Refunds. Changes to the users module.

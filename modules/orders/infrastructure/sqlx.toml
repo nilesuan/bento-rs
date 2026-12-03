@@ -1,0 +1,6 @@
+# The orders module owns the `orders` Postgres schema, including its own
+# migration history. Never change these once migrations have run anywhere:
+# sqlx would lose track of what has been applied.
+[migrate]
+create-schemas = ["orders"]
+table-name = "orders._sqlx_migrations"

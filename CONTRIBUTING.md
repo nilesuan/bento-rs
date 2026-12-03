@@ -1,0 +1,46 @@
+# Contributing
+
+This repository is AI-first: most changes are expected to be written by coding agents and reviewed by people. The same rules apply to both.
+
+## Before you start
+
+- Read [AGENTS.md](AGENTS.md): commands, rules, recipes and the definition of done. Agents load it automatically.
+- For anything bigger than a small fix, open an issue with the **Task** template first. It asks for a goal, acceptance criteria and what is out of scope. A good issue is the best prompt you can give an agent.
+
+## Workflow
+
+1. Branch from `main`: `<type>/<short-description>`, for example `feat/order-refunds`.
+2. Make the change, following the recipes in AGENTS.md.
+3. Run the definition-of-done checks locally:
+   ```sh
+   cargo fmt --all
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo test --workspace
+   ```
+4. Open a pull request with the template and link the issue.
+5. CI must be green. A person reviews every pull request, including those written by AI.
+
+## Reviewing a pull request
+
+CI already checks formatting, lints, tests, the dependency rule and the GraphQL snapshot. Reviewers focus on what machines can't check:
+
+- Does it do what the issue asked, and nothing more?
+- Are the business rules in the domain and the use cases, rather than in handlers, resolvers or adapters?
+- Do the tests show the behaviour, or do they just execute the code?
+- Is every new dependency needed, and is it in the right layer?
+- Do new error codes follow `<module>.<snake_case>`, with no shipped code changed?
+- Is the `server/schema.graphql` diff intended, and backward compatible?
+- Are migrations only added, never edited?
+- Are the docs and AGENTS.md still true?
+
+## Commits
+
+[Conventional Commits](https://www.conventionalcommits.org/), scoped to a module or crate where it helps: `feat(orders): add refunds`, `fix(users): trim names`, `docs: explain contracts`. Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`.
+
+## Architecture decisions
+
+Decisions that change the architecture, a rule, or the stack get an ADR in [docs/adr/](docs/adr/), in the same pull request.
+
+## License
+
+By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).

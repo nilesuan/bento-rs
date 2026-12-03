@@ -1,0 +1,24 @@
+name: Bug
+description: Something does not behave as documented.
+labels: [bug]
+body:
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happens
+      description: Include the request, the response and any relevant logs (with the x-request-id).
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What should happen
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: The smallest sequence of steps, ideally as curl commands or a failing test.
+    validations:
+      required: true

@@ -1,0 +1,71 @@
+use axum::{
+    Router,
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+};
+use kernel::PageRequest;
+use orders_application::OrdersUseCases;
+use serde::Deserialize;
+use uuid::Uuid;
+use web::{ApiResult, Json, Path, Query};
+
+use crate::dto::{OrderDto, PlaceOrderRequest};
+
+/// The orders REST routes, mounted by `server`.
+///
+/// - `POST /api/v1/orders` places an order (201)
+/// - `GET  /api/v1/orders?customerId&limit&offset` lists a customer's orders
+/// - `GET  /api/v1/orders/{id}` fetches one order
+/// - `POST /api/v1/orders/{id}/cancel` cancels an order
+pub fn router(use_cases: OrdersUseCases) -> Router {
+    Router::new()
+        .route("/api/v1/orders", get(list_orders).post(place_order))
+        .route("/api/v1/orders/{id}", get(get_order))
+        .route("/api/v1/orders/{id}/cancel", post(cancel_order))
+        .with_state(use_cases)
+}
+
+async fn place_order(
+    State(use_cases): State<OrdersUseCases>,
+    Json(request): Json<PlaceOrderRequest>,
+) -> ApiResult<(StatusCode, Json<OrderDto>)> {
+    let order = use_cases.place_order.execute(request.into()).await?;
+    Ok((StatusCode::CREATED, Json(order.into())))
+}
+
+async fn get_order(
+    State(use_cases): State<OrdersUseCases>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<OrderDto>> {
+    let order = use_cases.get_order.execute(id).await?;
+    Ok(Json(order.into()))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListOrdersParams {
+    customer_id: Uuid,
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
+async fn list_orders(
+    State(use_cases): State<OrdersUseCases>,
+    Query(params): Query<ListOrdersParams>,
+) -> ApiResult<Json<Vec<OrderDto>>> {
+    let page = PageRequest::new(params.limit, params.offset)?;
+    let orders = use_cases
+        .list_customer_orders
+        .execute(params.customer_id, page)
+        .await?;
+    Ok(Json(orders.into_iter().map(OrderDto::from).collect()))
+}
+
+async fn cancel_order(
+    State(use_cases): State<OrdersUseCases>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<OrderDto>> {
+    let order = use_cases.cancel_order.execute(id).await?;
+    Ok(Json(order.into()))
+}

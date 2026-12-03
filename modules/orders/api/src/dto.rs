@@ -1,0 +1,71 @@
+//! The wire types, shared by REST and GraphQL so the two APIs stay identical.
+
+use async_graphql::{Enum, InputObject, SimpleObject};
+use chrono::{DateTime, Utc};
+use orders_application::{OrderStatus, OrderView, PlaceOrderInput};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// `PLACED` or `CANCELLED`, the same in JSON and GraphQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Enum)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[graphql(name = "OrderStatus")]
+pub enum OrderStatusDto {
+    Placed,
+    Cancelled,
+}
+
+impl From<OrderStatus> for OrderStatusDto {
+    fn from(status: OrderStatus) -> Self {
+        match status {
+            OrderStatus::Placed => Self::Placed,
+            OrderStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// An order.
+#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[serde(rename_all = "camelCase")]
+#[graphql(name = "Order")]
+pub struct OrderDto {
+    pub id: Uuid,
+    pub customer_id: Uuid,
+    /// The total, in cents.
+    pub total_cents: i64,
+    pub status: OrderStatusDto,
+    pub placed_at: DateTime<Utc>,
+    pub cancelled_at: Option<DateTime<Utc>>,
+}
+
+impl From<OrderView> for OrderDto {
+    fn from(order: OrderView) -> Self {
+        Self {
+            id: order.id,
+            customer_id: order.customer_id,
+            total_cents: order.total_cents,
+            status: order.status.into(),
+            placed_at: order.placed_at,
+            cancelled_at: order.cancelled_at,
+        }
+    }
+}
+
+/// Body of `POST /api/v1/orders`, input of the `placeOrder` mutation.
+#[derive(Debug, Clone, Deserialize, InputObject)]
+#[serde(rename_all = "camelCase")]
+#[graphql(name = "PlaceOrderInput")]
+pub struct PlaceOrderRequest {
+    pub customer_id: Uuid,
+    /// The total, in cents. Must be positive.
+    pub total_cents: i64,
+}
+
+impl From<PlaceOrderRequest> for PlaceOrderInput {
+    fn from(request: PlaceOrderRequest) -> Self {
+        Self {
+            customer_id: request.customer_id,
+            total_cents: request.total_cents,
+        }
+    }
+}

@@ -1,0 +1,85 @@
+[workspace]
+resolver = "3"
+# Every crate is listed explicitly. Which crate may depend on which is decided
+# by its directory and checked by `cargo xtask architecture` (also part of
+# `cargo test`). See docs/architecture.md.
+members = [
+    "server",
+    "shared/kernel",
+    "shared/platform",
+    "shared/web",
+    "modules/users/contracts",
+    "modules/users/domain",
+    "modules/users/application",
+    "modules/users/infrastructure",
+    "modules/users/api",
+    "modules/orders/domain",
+    "modules/orders/application",
+    "modules/orders/infrastructure",
+    "modules/orders/api",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# The floor set by sqlx 0.9. CI checks the workspace still builds with it.
+rust-version = "1.94"
+license = "MIT"
+repository = "https://github.com/nilesuan/bento-rs"
+publish = false
+
+[workspace.dependencies]
+# Internal crates.
+kernel = { path = "shared/kernel" }
+platform = { path = "shared/platform" }
+web = { path = "shared/web" }
+users-contracts = { path = "modules/users/contracts" }
+users-domain = { path = "modules/users/domain" }
+users-application = { path = "modules/users/application" }
+users-infrastructure = { path = "modules/users/infrastructure" }
+users-api = { path = "modules/users/api" }
+orders-domain = { path = "modules/orders/domain" }
+orders-application = { path = "modules/orders/application" }
+orders-infrastructure = { path = "modules/orders/infrastructure" }
+orders-api = { path = "modules/orders/api" }
+
+# External crates. Add new ones here and use `{ workspace = true }` in members.
+anyhow = "1.0.105"
+async-graphql = { version = "7.2.1", default-features = false, features = ["chrono", "graphiql", "uuid"] }
+async-graphql-axum = "7.2.1"
+async-trait = "0.1.92"
+axum = { version = "0.8.9", features = ["macros"] }
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
+dotenvy = "0.15.7"
+http-body-util = "0.1.5"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "chrono",
+    "macros",
+    "migrate",
+    "postgres",
+    "runtime-tokio",
+    "sqlx-toml",
+    "tls-rustls-ring-webpki",
+    "uuid",
+] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.1", features = ["request-id", "timeout", "trace"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+uuid = { version = "1.29.3", features = ["serde", "v7"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+# Use `?`, or `expect("why this cannot fail")` for real invariants.
+# Allowed in tests (see clippy.toml).
+unwrap_used = "warn"

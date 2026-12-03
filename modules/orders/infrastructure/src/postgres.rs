@@ -1,0 +1,129 @@
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use kernel::{AppError, PageRequest};
+use orders_domain::{CustomerId, Order, OrderError, OrderId, OrderRepository, OrderStatus};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// [`OrderRepository`] backed by the `orders.orders` table.
+#[derive(Debug, Clone)]
+pub struct PgOrderRepository {
+    pool: PgPool,
+}
+
+impl PgOrderRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct OrderRow {
+    id: Uuid,
+    customer_id: Uuid,
+    total_cents: i64,
+    status: String,
+    placed_at: DateTime<Utc>,
+    cancelled_at: Option<DateTime<Utc>>,
+}
+
+impl OrderRow {
+    fn into_order(self) -> Result<Order, AppError> {
+        let status = match self.status.as_str() {
+            "placed" => OrderStatus::Placed,
+            "cancelled" => OrderStatus::Cancelled,
+            other => {
+                return Err(AppError::internal(format!(
+                    "orders.orders row {} has an unknown status {other:?}",
+                    self.id
+                )));
+            }
+        };
+        Ok(Order::restore(
+            OrderId::from_uuid(self.id),
+            CustomerId::from_uuid(self.customer_id),
+            self.total_cents,
+            status,
+            self.placed_at,
+            self.cancelled_at,
+        ))
+    }
+}
+
+/// How a status is stored. Must match the CHECK constraint in the migration.
+fn status_column(status: OrderStatus) -> &'static str {
+    match status {
+        OrderStatus::Placed => "placed",
+        OrderStatus::Cancelled => "cancelled",
+    }
+}
+
+#[async_trait]
+impl OrderRepository for PgOrderRepository {
+    async fn insert(&self, order: &Order) -> Result<(), AppError> {
+        sqlx::query(
+            "INSERT INTO orders.orders \
+             (id, customer_id, total_cents, status, placed_at, cancelled_at) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(order.id().as_uuid())
+        .bind(order.customer_id().as_uuid())
+        .bind(order.total_cents())
+        .bind(status_column(order.status()))
+        .bind(order.placed_at())
+        .bind(order.cancelled_at())
+        .execute(&self.pool)
+        .await
+        .map_err(AppError::internal)?;
+        Ok(())
+    }
+
+    async fn update(&self, order: &Order) -> Result<(), AppError> {
+        let result =
+            sqlx::query("UPDATE orders.orders SET status = $2, cancelled_at = $3 WHERE id = $1")
+                .bind(order.id().as_uuid())
+                .bind(status_column(order.status()))
+                .bind(order.cancelled_at())
+                .execute(&self.pool)
+                .await
+                .map_err(AppError::internal)?;
+        if result.rows_affected() == 0 {
+            return Err(OrderError::NotFound.into());
+        }
+        Ok(())
+    }
+
+    async fn find_by_id(&self, id: OrderId) -> Result<Option<Order>, AppError> {
+        sqlx::query_as::<_, OrderRow>(
+            "SELECT id, customer_id, total_cents, status, placed_at, cancelled_at \
+             FROM orders.orders WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(AppError::internal)?
+        .map(OrderRow::into_order)
+        .transpose()
+    }
+
+    async fn list_by_customer(
+        &self,
+        customer_id: CustomerId,
+        page: PageRequest,
+    ) -> Result<Vec<Order>, AppError> {
+        sqlx::query_as::<_, OrderRow>(
+            "SELECT id, customer_id, total_cents, status, placed_at, cancelled_at \
+             FROM orders.orders WHERE customer_id = $1 \
+             ORDER BY placed_at, id LIMIT $2 OFFSET $3",
+        )
+        .bind(customer_id.as_uuid())
+        .bind(i64::from(page.limit()))
+        .bind(i64::from(page.offset()))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(AppError::internal)?
+        .into_iter()
+        .map(OrderRow::into_order)
+        .collect()
+    }
+}

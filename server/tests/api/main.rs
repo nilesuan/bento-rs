@@ -1,0 +1,8 @@
+//! End-to-end tests of the HTTP surface: the real router, REST and GraphQL,
+//! with in-memory adapters, so no database is needed. One test binary with
+//! one module per area keeps linking fast.
+
+mod graphql;
+mod rest;
+mod schema;
+mod support;

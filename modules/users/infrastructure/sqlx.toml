@@ -1,0 +1,6 @@
+# The users module owns the `users` Postgres schema, including its own
+# migration history. Never change these once migrations have run anywhere:
+# sqlx would lose track of what has been applied.
+[migrate]
+create-schemas = ["users"]
+table-name = "users._sqlx_migrations"

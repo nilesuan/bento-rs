@@ -1,0 +1,23 @@
+[package]
+name = "users-infrastructure"
+description = "Adapters for the users domain's ports: Postgres and in-memory repositories, and the module's migrations."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kernel.workspace = true
+users-domain.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+sqlx.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,6 @@
+# Used by rustup (CI, most dev machines). Toolchains installed without rustup
+# ignore this file; any stable Rust >= the workspace `rust-version` works.
+[toolchain]
+channel = "stable"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

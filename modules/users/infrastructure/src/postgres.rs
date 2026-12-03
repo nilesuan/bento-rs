@@ -1,0 +1,114 @@
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use kernel::{AppError, PageRequest};
+use sqlx::PgPool;
+use users_domain::{Email, User, UserError, UserId, UserName, UserRepository};
+use uuid::Uuid;
+
+/// [`UserRepository`] backed by the `users.users` table.
+#[derive(Debug, Clone)]
+pub struct PgUserRepository {
+    pool: PgPool,
+}
+
+impl PgUserRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct UserRow {
+    id: Uuid,
+    email: String,
+    name: String,
+    created_at: DateTime<Utc>,
+}
+
+impl UserRow {
+    /// Rows are validated on the way in, so a row that no longer parses is
+    /// corrupt: an internal error, not the caller's fault.
+    fn into_user(self) -> Result<User, AppError> {
+        let corrupt = |field: &str| {
+            AppError::internal(format!(
+                "users.users row {} has an invalid {field}",
+                self.id
+            ))
+        };
+        let email = Email::parse(&self.email).map_err(|_| corrupt("email"))?;
+        let name = UserName::parse(&self.name).map_err(|_| corrupt("name"))?;
+        Ok(User::restore(
+            UserId::from_uuid(self.id),
+            email,
+            name,
+            self.created_at,
+        ))
+    }
+}
+
+#[async_trait]
+impl UserRepository for PgUserRepository {
+    async fn insert(&self, user: &User) -> Result<(), AppError> {
+        sqlx::query(
+            "INSERT INTO users.users (id, email, name, created_at) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(user.id().as_uuid())
+        .bind(user.email().as_str())
+        .bind(user.name().as_str())
+        .bind(user.created_at())
+        .execute(&self.pool)
+        .await
+        .map_err(|err| {
+            if is_unique_violation(&err) {
+                UserError::EmailTaken.into()
+            } else {
+                AppError::internal(err)
+            }
+        })?;
+        Ok(())
+    }
+
+    async fn find_by_id(&self, id: UserId) -> Result<Option<User>, AppError> {
+        sqlx::query_as::<_, UserRow>(
+            "SELECT id, email, name, created_at FROM users.users WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(AppError::internal)?
+        .map(UserRow::into_user)
+        .transpose()
+    }
+
+    async fn find_by_email(&self, email: &Email) -> Result<Option<User>, AppError> {
+        sqlx::query_as::<_, UserRow>(
+            "SELECT id, email, name, created_at FROM users.users WHERE email = $1",
+        )
+        .bind(email.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(AppError::internal)?
+        .map(UserRow::into_user)
+        .transpose()
+    }
+
+    async fn list(&self, page: PageRequest) -> Result<Vec<User>, AppError> {
+        sqlx::query_as::<_, UserRow>(
+            "SELECT id, email, name, created_at FROM users.users \
+             ORDER BY created_at, id LIMIT $1 OFFSET $2",
+        )
+        .bind(i64::from(page.limit()))
+        .bind(i64::from(page.offset()))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(AppError::internal)?
+        .into_iter()
+        .map(UserRow::into_user)
+        .collect()
+    }
+}
+
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .is_some_and(|db| db.is_unique_violation())
+}

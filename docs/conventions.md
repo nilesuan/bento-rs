@@ -1,0 +1,70 @@
+# Conventions
+
+How code is written here. [architecture.md](architecture.md) covers what goes where; this page covers style.
+
+## Naming
+
+| Thing | Convention | Example |
+| --- | --- | --- |
+| Module | plural noun | `users`, `orders` |
+| Crate | `<module>-<layer>` | `orders-application` |
+| Use case | verb-noun struct with `new` and `execute`, in `verb_noun.rs` | `RegisterUser` in `register_user.rs` |
+| Use-case input / output | `<UseCase>Input` / `<Entity>View` | `PlaceOrderInput`, `OrderView` |
+| Bundle of a module's use cases | `<Module>UseCases` | `UsersUseCases` |
+| Storage port | `<Noun>Repository` | `OrderRepository` |
+| Lookup port | a role noun from the module's own vocabulary | `CustomerDirectory` |
+| Adapter | technology or source, then the port | `PgUserRepository`, `InMemoryUserRepository`, `UsersCustomerDirectory` |
+| Wire type | `<Entity>Dto`, `<UseCase>Request` | `UserDto`, `RegisterUserRequest` |
+| GraphQL type name | set explicitly, without the `Dto` suffix | `#[graphql(name = "User")]` |
+| Error code | `<module>.<snake_case>` | `orders.already_cancelled` |
+| REST path | `/api/v1/<plural>`, `/{id}`, actions as `POST /{id}/<verb>` | `POST /api/v1/orders/{id}/cancel` |
+| GraphQL field | camelCase; singular for one item, plural for lists; mutations start with a verb. Unique across modules. | `order`, `orders`, `placeOrder` |
+| Test | a sentence about behaviour | `refuses_an_email_that_is_already_taken` |
+
+## Domain modelling
+
+- Make invalid states unrepresentable. Fields are private; values are created by constructors that validate (`Email::parse`, `Order::place`). `restore` exists only for repository adapters rebuilding stored data.
+- Give anything with rules a value object (`Email`, `UserName`).
+- Identifiers are newtypes over UUIDv7 (`UserId::generate()`), so they sort by creation time.
+- Time comes from the injected `Clock`; never call `Utc::now()` in domain or application code.
+- Money is an integer number of cents (`i64`).
+- State changes are methods that enforce their rules and return a domain error when they don't hold (`Order::cancel`).
+
+## Errors
+
+- **Domain**: one `thiserror` enum per module (`UserError`). Its `From<UserError> for AppError` impl is the single place that assigns kinds and stable codes.
+- **Application**: return `Result<_, AppError>` and use `?`; domain errors convert automatically.
+- **Infrastructure**: map known database errors to domain errors (a unique violation becomes `UserError::EmailTaken`) and anything unexpected to `AppError::internal(err)`.
+- **API**: REST handlers return `ApiResult<_>` and use `?`. GraphQL resolvers use `.map_err(graphql_error)`. A GraphQL lookup that finds nothing returns `null`, not an error.
+- **Binary**: `anyhow` is used only in `server/src/main.rs`, for startup failures.
+- `Display` of an `AppError` is safe to show a client; its `Debug` (with the source) is for logs.
+
+## Async and traits
+
+- Ports are `#[async_trait]` traits with `Send + Sync` supertraits, held as `Arc<dyn Port>`. Native `async fn` in traits is not usable through `dyn` yet.
+- Don't hold a lock across an `.await`.
+- Use cases don't spawn tasks or sleep; that would pull tokio into the application layer.
+
+## Logging
+
+- Use `tracing` with structured fields: `tracing::info!(order_id = %id, "order placed")`.
+- Internal errors are logged once, at the edge, by `shared/web`. Don't log and rethrow.
+- Never log secrets or personal data. `DatabaseConfig`'s `Debug` redacts the URL for this reason.
+
+## Dependencies
+
+- Every external crate is declared once, in `[workspace.dependencies]` of the root `Cargo.toml`, with a full version. Members write `name.workspace = true`.
+- Check the layer rules before adding one; frameworks stay out of the inner layers.
+- Prefer few, well-maintained crates.
+
+## Comments and documentation
+
+- Doc comments (`///`) on public items say what something is for and why, not how the code works line by line.
+- Doc comments on GraphQL resolvers and wire types become schema descriptions: write them for API consumers.
+- Update the docs in the same pull request as the change they describe.
+
+## Git
+
+- [Conventional Commits](https://www.conventionalcommits.org/): `feat(orders): add refunds`, `fix(users): trim names`, `docs: …`, `refactor`, `test`, `chore`, `ci`. The scope is a module or crate.
+- Branches are named `<type>/<short-description>`, for example `feat/order-refunds`.
+- One concern per pull request; keep them small.

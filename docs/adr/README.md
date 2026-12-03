@@ -1,0 +1,28 @@
+# Architecture decision records
+
+An ADR records one decision that shapes the codebase: the context, what was decided, and what follows from it. They tell people and agents *why* things are the way they are, so deliberate choices are not "fixed" by accident.
+
+## When to write one
+
+- You change a rule that `cargo xtask architecture` or clippy enforces.
+- You add a framework, a datastore, or a new kind of crate.
+- You choose between real alternatives that someone will question later.
+
+## How
+
+1. Copy [0000-template.md](0000-template.md) to the next number, `NNNN-short-title.md`.
+2. Fill it in. Keep it short; link to code instead of repeating it.
+3. Open the ADR in the same pull request as the change, with status `accepted` once merged.
+4. Never rewrite an accepted ADR. To change a decision, write a new one and mark the old one `superseded by NNNN`.
+
+## Index
+
+| # | Decision | Status |
+| --- | --- | --- |
+| [0001](0001-modular-monolith.md) | Ship a modular monolith | accepted |
+| [0002](0002-layers-as-crates.md) | Clean-architecture layers are crates, and a test enforces the rule | accepted |
+| [0003](0003-modules-communicate-through-contracts.md) | Modules communicate through contracts and consumer-owned ports | accepted |
+| [0004](0004-rest-and-graphql-share-use-cases.md) | REST and GraphQL are thin adapters over the same use cases | accepted |
+| [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted |
+| [0006](0006-one-error-model.md) | One error model with stable codes | accepted |
+| [0007](0007-ai-first-repository.md) | An AI-first repository | accepted |

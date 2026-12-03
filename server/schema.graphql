@@ -1,0 +1,127 @@
+"""
+Implement the DateTime<Utc> scalar
+
+The input/output is a string in RFC3339 format.
+"""
+scalar DateTime
+
+"""
+The GraphQL `Mutation` root: each module contributes its own fields.
+"""
+type Mutation {
+	"""
+	Registers a user. Fails with `CONFLICT` if the email is taken.
+	"""
+	registerUser(input: RegisterUserInput!): User!
+	"""
+	Places an order for an existing customer.
+	"""
+	placeOrder(input: PlaceOrderInput!): Order!
+	"""
+	Cancels an order. Fails with `CONFLICT` if it is already cancelled.
+	"""
+	cancelOrder(id: UUID!): Order!
+}
+
+"""
+An order.
+"""
+type Order {
+	id: UUID!
+	customerId: UUID!
+	"""
+	The total, in cents.
+	"""
+	totalCents: Int!
+	status: OrderStatus!
+	placedAt: DateTime!
+	cancelledAt: DateTime
+}
+
+"""
+`PLACED` or `CANCELLED`, the same in JSON and GraphQL.
+"""
+enum OrderStatus {
+	PLACED
+	CANCELLED
+}
+
+"""
+Body of `POST /api/v1/orders`, input of the `placeOrder` mutation.
+"""
+input PlaceOrderInput {
+	customerId: UUID!
+	"""
+	The total, in cents. Must be positive.
+	"""
+	totalCents: Int!
+}
+
+"""
+The GraphQL `Query` root: each module contributes its own fields.
+"""
+type Query {
+	"""
+	The user with this id, or null if there is none.
+	"""
+	user(id: UUID!): User
+	"""
+	Users, oldest first.
+	"""
+	users(limit: Int, offset: Int): [User!]!
+	"""
+	The order with this id, or null if there is none.
+	"""
+	order(id: UUID!): Order
+	"""
+	A customer's orders, oldest first.
+	"""
+	orders(customerId: UUID!, limit: Int, offset: Int): [Order!]!
+}
+
+"""
+Body of `POST /api/v1/users`, input of the `registerUser` mutation.
+"""
+input RegisterUserInput {
+	email: String!
+	name: String!
+}
+
+"""
+A UUID is a unique 128-bit number, stored as 16 octets. UUIDs are parsed as
+Strings within GraphQL. UUIDs are used to assign unique identifiers to
+entities without requiring a central allocating authority.
+
+# References
+
+* [Wikipedia: Universally Unique Identifier](http://en.wikipedia.org/wiki/Universally_unique_identifier)
+* [RFC4122: A Universally Unique Identifier (UUID) URN Namespace](http://tools.ietf.org/html/rfc4122)
+"""
+scalar UUID
+
+"""
+A registered user.
+"""
+type User {
+	id: UUID!
+	email: String!
+	name: String!
+	createdAt: DateTime!
+}
+
+"""
+Directs the executor to include this field or fragment only when the `if` argument is true.
+"""
+directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+"""
+Directs the executor to skip this field or fragment when the `if` argument is true.
+"""
+directive @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+"""
+Provides a scalar specification URL for specifying the behavior of custom scalar types.
+"""
+directive @specifiedBy(url: String!) on SCALAR
+schema {
+	query: Query
+	mutation: Mutation
+}
