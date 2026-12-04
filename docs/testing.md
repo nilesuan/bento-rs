@@ -1,6 +1,6 @@
 # Testing
 
-`cargo test --workspace` runs everything except the Postgres, S3, SQS and Redis tests in a few seconds, with no database and no network. Fast feedback is the point: agents and humans can run it after every change.
+`cargo test --workspace` runs everything except the Postgres, S3, SQS, RabbitMQ and Redis tests in a few seconds, with no database and no network. Fast feedback is the point: agents and humans can run it after every change.
 
 ## Levels
 
@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | Domain | `modules/*/domain/src/*.rs`, in `#[cfg(test)]` modules | rules and invariants | nothing |
 | Use case | `modules/*/application/src/*.rs` | orchestration, against in-memory adapters and fakes | nothing |
-| Adapter contract | `modules/*/infrastructure/tests/contract.rs` | every adapter of a port behaves the same: one suite of checks, run against each adapter (in memory, real Postgres, a temporary directory, S3, SQS) | `DATABASE_URL` for Postgres; S3Mock on localhost:9090 for S3; ElasticMQ on localhost:9324 for SQS |
+| Adapter contract | `modules/*/infrastructure/tests/contract.rs` | every adapter of a port behaves the same: one suite of checks, run against each adapter (in memory, real Postgres, a temporary directory, S3, SQS, RabbitMQ) | `DATABASE_URL` for Postgres; S3Mock on localhost:9090 for S3; ElasticMQ on localhost:9324 for SQS; RabbitMQ on localhost:5672 for RabbitMQ |
 | Bridge | `server/src/bridges/*.rs` | one module's port, answered by another module: run against that module, in memory | nothing |
 | API | `server/tests/api/` | routes, status codes, wire format, error format, GraphQL | nothing |
 | Schema snapshot | `server/tests/api/schema.rs` | GraphQL contract changes are deliberate | nothing |
@@ -20,18 +20,18 @@ Test each behaviour at the lowest level that can show it. A validation rule, or 
 ## Commands
 
 ```sh
-cargo test --workspace                      # everything except Postgres, S3, SQS and Redis
+cargo test --workspace                      # everything except Postgres, S3, SQS, RabbitMQ and Redis
 cargo test -p users-domain                  # one crate
 cargo test -p server --test api rest        # API tests whose name contains "rest"
 
-docker compose up -d                        # Postgres, S3Mock, ElasticMQ and Valkey, for the adapter tests
+docker compose up -d                        # Postgres, S3Mock, ElasticMQ, RabbitMQ and Valkey, for the adapter tests
 DATABASE_URL=postgres://bento:bento@localhost:5432/bento \
   cargo test --workspace -- --include-ignored
 
 UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema   # accept a GraphQL schema change
 ```
 
-CI runs the full suite, Postgres, S3, SQS and Redis tests included.
+CI runs the full suite, Postgres, S3, SQS, RabbitMQ and Redis tests included.
 
 ## Writing tests
 
@@ -55,6 +55,7 @@ CI runs the full suite, Postgres, S3, SQS and Redis tests included.
 - S3 tests run against the S3Mock of `docker-compose.yml`, in its `bento-test` bucket, each under a prefix of its own. They are `#[ignore]`d like the Postgres tests.
 - SQS tests run against the ElasticMQ of `docker-compose.yml`, each check in a queue that it creates. A broker keeps its own clock, so the job queue's contract gives each check a queue and its time: memory and Postgres are told the time, which moves on at once, and the SQS checks wait for real seconds (`Queue::told` and `Queue::live` in `modules/jobs/infrastructure/tests/contract.rs`). A contract that a broker must pass checks what every adapter keeps, and nothing more: no order, and a job may come more than once. They are `#[ignore]`d like the Postgres tests.
 - An adapter that calls a service over HTTP is tested against a fake of that service on 127.0.0.1, so it needs no network. The email providers' APIs run against `FakeApi` (`notifications-infrastructure`, `src/api/fake.rs`). It records every request and gives the answer it is told to: `answer(status, body)`, `answer_cut_short(status)` or `redirect_to(url)`. Check the exact request that each provider expects. Then check what each answer means: sent, tried again or failed at once.
+- RabbitMQ tests run against the RabbitMQ of `docker-compose.yml`, each check in a quorum queue of its own. A quorum queue is kept on disk, so each is deleted when its check ends, even one that failed (`Scratch`, in `modules/jobs/infrastructure/tests/support/mod.rs`). They wait for real seconds, as the SQS checks do, and are `#[ignore]`d like the Postgres tests.
 - The cache contract, `shared/platform/tests/cache.rs`, runs against `MemoryCache` and against the Valkey of `docker-compose.yml` on localhost:6379 (ignored by default), with keys of its own that expire within a minute.
 - A Postgres adapter in a contract gets a reader that refuses to write: `PgOrderRepository::new(with_read_only_reader(pool))`, from `platform::testing`. A write sent to the reader fails the check, and a list read from it shows that it only reads.
 - An adapter that needs a directory can make it in its constructor: `local() => LocalBlobStore::new(tempfile::tempdir().expect("…").path())…`. The macro keeps the temporaries of a constructor until the check returns, and the directory is then removed.

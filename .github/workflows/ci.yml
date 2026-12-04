@@ -26,7 +26,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
-    name: Test (with Postgres, S3, SQS and Redis)
+    name: Test (with Postgres, S3, SQS, RabbitMQ and Redis)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -54,6 +54,20 @@ jobs:
         image: softwaremill/elasticmq-native:1.7.1
         ports:
           - 9324:9324
+      # An AMQP broker for the RabbitMQ contract tests, which make queues of
+      # their own. Jobs that wait need RabbitMQ 4.4 or later.
+      rabbitmq:
+        image: rabbitmq:4.4.1-management-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: bento
+          RABBITMQ_DEFAULT_PASS: bento
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q check_port_connectivity"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 20
       # A cache with the Redis protocol, for the cache contract tests.
       valkey:
         image: valkey/valkey:9-alpine
@@ -75,9 +89,9 @@ jobs:
         run: timeout 60 bash -c 'until curl -sf http://localhost:9090/ > /dev/null; do sleep 1; done'
       - name: Wait for ElasticMQ
         run: timeout 60 bash -c 'until curl -sf "http://localhost:9324/?Action=ListQueues" > /dev/null; do sleep 1; done'
-      # Every test, including the Postgres, S3, SQS and Redis ones that are
-      # ignored by default, the architecture check and the GraphQL schema
-      # snapshot.
+      # Every test, including the Postgres, S3, SQS, RabbitMQ and Redis ones
+      # that are ignored by default, the architecture check and the GraphQL
+      # schema snapshot.
       - run: cargo test --workspace --locked -- --include-ignored
 
   msrv:

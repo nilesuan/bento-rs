@@ -18,7 +18,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Build | `cargo build --workspace` |
 | Test (no database needed) | `cargo test --workspace` |
 | Test one crate (fast loop) | `cargo test -p orders-application` |
-| Test everything, including Postgres, S3, SQS and Redis | `docker compose up -d`, then `DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace -- --include-ignored` |
+| Test everything, including Postgres, S3, SQS, RabbitMQ and Redis | `docker compose up -d`, then `DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace -- --include-ignored` |
 | Lint, exactly as CI does | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Format | `cargo fmt --all` |
 | Architecture check (also part of `cargo test`) | `cargo xtask architecture` |
@@ -57,7 +57,7 @@ modules/access/          authorization: IAM-style policies, roles, who holds the
 modules/features/        feature flags: who each feature is on for; implements FeatureFlags
 modules/notifications/   email outbox and delivery: SMTP, or providers' APIs (SMS and push later)
 modules/files/           uploads: records, and contents behind the BlobStore port (directory, S3, memory)
-modules/jobs/            background jobs: the JobQueue port (Postgres, SQS, memory), DeadJobRepository (Postgres, memory), retries, dead jobs; implements Jobs
+modules/jobs/            background jobs: the JobQueue port (Postgres, SQS, RabbitMQ, memory), DeadJobRepository (Postgres, memory), retries, dead jobs; implements Jobs
 modules/users/           example: users (extend it)
 modules/orders/          example: private data, ownership, policies with conditions (replace it)
 modules/<module>/
@@ -133,7 +133,7 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 3. **Queue it** from a use case, after the change it follows is saved: `self.jobs.enqueue(NewJob::new(SEND_RECEIPT, &payload)?).await?`, with `jobs: Arc<dyn kernel::Jobs>` passed to `<Module>UseCases::new` by `server`. Payloads hold ids and values, never secrets. `.at(when)` runs it later.
 4. **Test** the use case with `kernel::testing::FakeJobs` (`enqueued()`), the handler on its own with `kernel::Job::new(…)`, and end to end with `app.run_jobs()`, as `server/tests/api/jobs.rs` does.
 
-Never `tokio::spawn` work from a use case. Jobs wait in Postgres, or in SQS with `JOBS_QUEUE=sqs`; either way, count on neither order nor a single run. Jobs that die wait for an admin at `/api/v1/jobs/dead`. Walkthrough with code: [docs/guides/run-work-in-the-background.md](docs/guides/run-work-in-the-background.md); design: [ADR 0019](docs/adr/0019-background-jobs.md).
+Never `tokio::spawn` work from a use case. Jobs wait in Postgres, or in SQS or RabbitMQ (`JOBS_QUEUE`); whichever it is, count on neither order nor a single run. Jobs that die wait for an admin at `/api/v1/jobs/dead`. Walkthrough with code: [docs/guides/run-work-in-the-background.md](docs/guides/run-work-in-the-background.md); design: [ADR 0019](docs/adr/0019-background-jobs.md).
 
 ### Add or swap an adapter
 

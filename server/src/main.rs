@@ -22,7 +22,7 @@ use axum::http::HeaderName;
 use files_domain::BlobStore;
 use files_infrastructure::{LocalBlobStore, S3BlobStore, S3Settings};
 use jobs_domain::JobQueue;
-use jobs_infrastructure::{PgJobQueue, SqsJobQueue};
+use jobs_infrastructure::{PgJobQueue, RabbitJobQueue, SqsJobQueue};
 use kernel::{Actor, Clock, SystemClock};
 use notifications_domain::EmailSender;
 use notifications_infrastructure::{
@@ -182,6 +182,16 @@ async fn job_queue(
         JobQueueConfig::Sqs { queue_url } => {
             Arc::new(SqsJobQueue::from_env(queue_url.clone(), clock).await)
         }
+        JobQueueConfig::RabbitMq { broker, queue } => Arc::new(
+            RabbitJobQueue::connect(&broker.url, queue.clone(), clock)
+                .await
+                .with_context(|| {
+                    format!(
+                        "opening the job queue {queue} on RabbitMQ ({})",
+                        broker.variable
+                    )
+                })?,
+        ),
     })
 }
 

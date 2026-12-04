@@ -3,9 +3,12 @@
 //! each check against each adapter, as `queue::<adapter>::<check>` and
 //! `dead_jobs::<adapter>::<check>`.
 //! Postgres is ignored by default; see
-//! `modules/users/infrastructure/tests/contract.rs`. So is SQS, which runs
-//! against the ElasticMQ of `docker-compose.yml`, in a queue of its own for
-//! each check, and waits for time to pass where Postgres is told it has.
+//! `modules/users/infrastructure/tests/contract.rs`. So are SQS and
+//! RabbitMQ, which run against the ElasticMQ and the RabbitMQ of
+//! `docker-compose.yml`, in a queue of their own for each check, and wait
+//! for time to pass where Postgres is told it has.
+
+mod support;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use jobs_domain::{ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob};
@@ -28,6 +31,7 @@ mod queue {
     use uuid::Uuid;
 
     use super::*;
+    use crate::support::{self, Scratch};
 
     kernel::contract_tests! {
         checks: [
@@ -51,6 +55,10 @@ mod queue {
         #[tokio::test]
         #[ignore = "needs ElasticMQ on localhost:9324 (docker compose up -d); run with --include-ignored"]
         sqs() => Queue::live(sqs_queue().await);
+
+        #[tokio::test]
+        #[ignore = "needs RabbitMQ on localhost:5672 (docker compose up -d); run with --include-ignored"]
+        rabbitmq() => rabbitmq_queue().await;
     }
 
     /// How long a claim leases its jobs.
@@ -64,6 +72,8 @@ mod queue {
     struct Queue {
         queue: Box<dyn JobQueue>,
         time: Time,
+        /// The queue that the check made on a broker, deleted when it ends.
+        _scratch: Option<Scratch>,
     }
 
     enum Time {
@@ -76,6 +86,7 @@ mod queue {
             Self {
                 queue: Box::new(queue),
                 time: Time::Told(Mutex::new(SystemClock.now())),
+                _scratch: None,
             }
         }
 
@@ -83,6 +94,7 @@ mod queue {
             Self {
                 queue: Box::new(queue),
                 time: Time::Live,
+                _scratch: None,
             }
         }
 
@@ -156,6 +168,15 @@ mod queue {
             .expect("a queue on the ElasticMQ at localhost:9324 (docker compose up -d)");
         let url = created.queue_url().expect("the queue's URL").to_owned();
         SqsJobQueue::new(client, url, Arc::new(SystemClock))
+    }
+
+    /// A queue of its own on the RabbitMQ of `docker-compose.yml`.
+    async fn rabbitmq_queue() -> Queue {
+        let (queue, scratch) = support::rabbitmq_queue("contract", Arc::new(SystemClock)).await;
+        Queue {
+            _scratch: Some(scratch),
+            ..Queue::live(queue)
+        }
     }
 
     /// A job queued at `run_at`, to run then.

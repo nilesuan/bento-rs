@@ -214,6 +214,7 @@ pub const FRAMEWORK_CRATES: &[&str] = &[
     "axum-core",
     "diesel",
     "hyper",
+    "lapin",
     "lettre",
     "opentelemetry",
     "opentelemetry-appender-tracing",
