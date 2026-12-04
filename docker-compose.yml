@@ -47,5 +47,18 @@ services:
       timeout: 5s
       retries: 10
 
+  # Grafana, with an OpenTelemetry collector in front of a store for each
+  # signal: traces (Tempo), metrics (Prometheus) and logs (Loki). Send to it
+  # with OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318, and open Grafana
+  # at http://localhost:3001. Its image is large (about 1 GB to download),
+  # so it starts only when asked: `docker compose --profile observability
+  # up -d`. What it keeps is lost when it stops.
+  lgtm:
+    image: grafana/otel-lgtm:0.42.0
+    profiles: [observability]
+    ports:
+      - "3001:3000"
+      - "4318:4318"
+
 volumes:
   postgres-data:

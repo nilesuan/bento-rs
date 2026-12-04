@@ -12,6 +12,7 @@
 | Bridge | `server/src/bridges/*.rs` | one module's port, answered by another module: run against that module, in memory | nothing |
 | API | `server/tests/api/` | routes, status codes, wire format, error format, GraphQL | nothing |
 | Schema snapshot | `server/tests/api/schema.rs` | GraphQL contract changes are deliberate | nothing |
+| Binary | `server/tests/telemetry.rs` | the binary exports traces, metrics and logs over OTLP, as its environment says | `DATABASE_URL` |
 | Architecture | `xtask/tests/architecture.rs` | the dependency rule and the migration layout | nothing |
 
 Test each behaviour at the lowest level that can show it. A validation rule, or what a policy allows, is a domain test. "A caller who may not read an order gets its 404" is a use-case test, with actors built by hand (`Actor::user(id)`) and a fake authorizer. "Sign-up with a taken email is a 409 with code `users.email_taken`" is an API test.
@@ -54,4 +55,5 @@ CI runs the full suite, Postgres, S3 and Redis tests included.
 - A Postgres adapter in a contract gets a reader that refuses to write: `PgOrderRepository::new(with_read_only_reader(pool))`, from `platform::testing`. A write sent to the reader fails the check, and a list read from it shows that it only reads.
 - An adapter that needs a directory can make it in its constructor: `local() => LocalBlobStore::new(tempfile::tempdir().expect("…").path())…`. The macro keeps the temporaries of a constructor until the check returns, and the directory is then removed.
 - Postgres tests use `#[sqlx::test(migrator = "<crate>::MIGRATOR")]`, which gives each test a fresh database with the module's migrations, and `#[ignore = "needs DATABASE_URL; run with --include-ignored"]` so the default run needs no database.
+- Telemetry is tested against in-memory exporters: `opentelemetry_sdk`'s `testing` feature for spans, log records and metrics, and Sentry's `test` feature, whose `sentry::test::with_captured_events` keeps the events. Install the subscriber for one test only, with `set_default`, as `shared/platform/src/telemetry.rs` and `server/src/observability.rs` do. The binary's export is tested against a fake collector on 127.0.0.1.
 - `unwrap()` is fine in tests (see `clippy.toml`). Prefer `expect("what was expected")` in helpers, where the message helps.

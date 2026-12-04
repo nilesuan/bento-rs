@@ -21,6 +21,7 @@ pub struct Config {
     /// central database and cache, unless the module has its own.
     pub modules: BTreeMap<String, ModuleConfig>,
     pub log: LogConfig,
+    pub telemetry: TelemetryConfig,
     pub auth: AuthConfig,
     pub mail: MailConfig,
     pub files: FilesConfig,
@@ -166,6 +167,132 @@ impl FromStr for LogFormat {
             _ => Err("expected `pretty` or `json`".to_owned()),
         }
     }
+}
+
+/// Where traces, metrics, logs and errors go, besides the log on stdout
+/// ([`LogConfig`]). Nothing leaves the process until it is configured.
+/// docs/guides/observability.md has each backend's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetryConfig {
+    /// OpenTelemetry, which exports over OTLP/HTTP to a collector, an agent
+    /// or any backend that takes OTLP. `None` while no signal is exported.
+    pub otel: Option<OtelConfig>,
+    /// Sentry, for errors and panics. `None` unless `SENTRY_DSN` is set.
+    pub sentry: Option<SentryConfig>,
+}
+
+/// What OpenTelemetry exports, read from its standard variables.
+///
+/// A signal is exported once an endpoint is set for it, the shared
+/// `OTEL_EXPORTER_OTLP_ENDPOINT` or its own
+/// `OTEL_EXPORTER_OTLP_<SIGNAL>_ENDPOINT`, or once `OTEL_<SIGNAL>_EXPORTER`
+/// is `otlp`, which without an endpoint means a collector on
+/// `http://localhost:4318`. `OTEL_<SIGNAL>_EXPORTER=none` turns a signal
+/// off, and `OTEL_SDK_DISABLED=true` all of them.
+///
+/// The OpenTelemetry SDK reads the rest itself: the endpoints, headers,
+/// timeouts and compression, `OTEL_RESOURCE_ATTRIBUTES`, the sampler
+/// (`OTEL_TRACES_SAMPLER`) and the batching and export intervals. The
+/// server checks at startup the values that the SDK would otherwise ignore
+/// or drop without a word: see [`OTLP_CHECKS`]. It checks the sampler too,
+/// since the SDK would keep every trace in place of one it cannot read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtelConfig {
+    /// `OTEL_SERVICE_NAME`; unset, the binary's name.
+    pub service_name: Option<String>,
+    /// A span for each request, and for anything else the code traces.
+    pub traces: bool,
+    pub metrics: bool,
+    /// The log's events, which also go to stdout.
+    pub logs: bool,
+    /// `OTEL_PROPAGATORS`: how a request names the trace it belongs to.
+    pub propagators: Propagators,
+}
+
+/// The headers that carry a caller's trace into a request (`OTEL_PROPAGATORS`,
+/// `tracecontext,baggage` by default). With `none`, every request starts
+/// a trace of its own, whatever its caller sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Propagators {
+    /// W3C Trace Context: `traceparent` and `tracestate`.
+    pub trace_context: bool,
+    /// W3C Baggage: `baggage`.
+    pub baggage: bool,
+}
+
+/// Sentry: errors logged at `ERROR`, and panics, become Sentry issues, with
+/// the warnings and information logged before them as breadcrumbs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SentryConfig {
+    /// `SENTRY_DSN`: the project that events go to.
+    pub dsn: String,
+    /// `SENTRY_ENVIRONMENT`, such as `production` or `staging`.
+    pub environment: Option<String>,
+    /// `SENTRY_RELEASE`; unset, `<binary>@<version>`.
+    pub release: Option<String>,
+}
+
+/// Written by hand so the DSN, which lets anyone send events to the
+/// project, never reaches the logs.
+impl fmt::Debug for SentryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SentryConfig")
+            .field("dsn", &"<redacted>")
+            .field("environment", &self.environment)
+            .field("release", &self.release)
+            .finish()
+    }
+}
+
+/// The OTLP settings that the server checks at startup, each with its
+/// per-signal forms, because the SDK would otherwise ignore a bad value,
+/// drop it, or fail only when it first exports.
+pub const OTLP_CHECKS: &[(&str, OtlpCheck)] = &[
+    ("OTEL_EXPORTER_OTLP_PROTOCOL", OtlpCheck::Protocol),
+    ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", OtlpCheck::Protocol),
+    ("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", OtlpCheck::Protocol),
+    ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", OtlpCheck::Protocol),
+    ("OTEL_EXPORTER_OTLP_HEADERS", OtlpCheck::Headers),
+    ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", OtlpCheck::Headers),
+    ("OTEL_EXPORTER_OTLP_METRICS_HEADERS", OtlpCheck::Headers),
+    ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", OtlpCheck::Headers),
+    ("OTEL_EXPORTER_OTLP_COMPRESSION", OtlpCheck::Compression),
+    (
+        "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION",
+        OtlpCheck::Compression,
+    ),
+    (
+        "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION",
+        OtlpCheck::Compression,
+    ),
+    (
+        "OTEL_EXPORTER_OTLP_LOGS_COMPRESSION",
+        OtlpCheck::Compression,
+    ),
+    ("OTEL_EXPORTER_OTLP_TIMEOUT", OtlpCheck::Timeout),
+    ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", OtlpCheck::Timeout),
+    ("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", OtlpCheck::Timeout),
+    ("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", OtlpCheck::Timeout),
+    (
+        "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+        OtlpCheck::Temporality,
+    ),
+];
+
+/// What an OTLP setting must be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtlpCheck {
+    /// `http/protobuf`, the only protocol built in.
+    Protocol,
+    /// `name=value` pairs, as [`check_headers`] reads them. May hold a
+    /// secret, so a bad value is not repeated.
+    Headers,
+    /// `gzip` or `none`.
+    Compression,
+    /// Milliseconds.
+    Timeout,
+    /// `cumulative`, `delta` or `lowmemory`.
+    Temporality,
 }
 
 /// Who keeps the accounts, and signs the tokens that callers send
@@ -422,6 +549,9 @@ pub enum ConfigError {
         value: String,
         reason: String,
     },
+    /// An invalid value that may hold a secret, so it is not repeated.
+    #[error("invalid value for {name} (not shown, as it may hold a secret): {reason}")]
+    InvalidSecret { name: &'static str, reason: String },
 }
 
 impl Config {
@@ -479,6 +609,17 @@ impl Config {
             log: LogConfig {
                 filter: env.parse_or("RUST_LOG", DEFAULT_LOG_FILTER)?,
                 format: env.parse_or("LOG_FORMAT", "pretty")?,
+            },
+            telemetry: TelemetryConfig {
+                otel: env.otel()?,
+                sentry: match env.optional("SENTRY_DSN") {
+                    None => None,
+                    Some(dsn) => Some(SentryConfig {
+                        dsn: sentry_dsn(dsn)?,
+                        environment: env.optional("SENTRY_ENVIRONMENT"),
+                        release: env.optional("SENTRY_RELEASE"),
+                    }),
+                },
             },
             auth: match env.parse_or("AUTH_PROVIDER", "builtin")? {
                 AuthProvider::Builtin => AuthConfig::Builtin(BuiltinAuthConfig {
@@ -561,6 +702,141 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
         self.optional(name).unwrap_or_else(|| default.to_owned())
     }
 
+    /// What OpenTelemetry exports, if anything: see [`OtelConfig`].
+    fn otel(&self) -> Result<Option<OtelConfig>, ConfigError> {
+        if self.flag("OTEL_SDK_DISABLED")? {
+            return Ok(None);
+        }
+        let traces = self.signal("OTEL_TRACES_EXPORTER", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")?;
+        let metrics = self.signal(
+            "OTEL_METRICS_EXPORTER",
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+        )?;
+        let logs = self.signal("OTEL_LOGS_EXPORTER", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")?;
+        if !(traces || metrics || logs) {
+            return Ok(None);
+        }
+        for &(name, check) in OTLP_CHECKS {
+            if let Some(value) = self.optional(name) {
+                check_otlp(name, check, value)?;
+            }
+        }
+        if traces {
+            self.check_sampler()?;
+        }
+        Ok(Some(OtelConfig {
+            service_name: self.optional("OTEL_SERVICE_NAME"),
+            traces,
+            metrics,
+            logs,
+            propagators: self.propagators()?,
+        }))
+    }
+
+    /// Whether a signal is exported: as its `OTEL_<SIGNAL>_EXPORTER` says,
+    /// `otlp` or `none`, and when that is unset, once it has an endpoint.
+    fn signal(&self, exporter: &'static str, endpoint: &str) -> Result<bool, ConfigError> {
+        let Some(value) = self.optional(exporter) else {
+            return Ok(self.optional(endpoint).is_some()
+                || self.optional("OTEL_EXPORTER_OTLP_ENDPOINT").is_some());
+        };
+        match value.trim().to_ascii_lowercase().as_str() {
+            "otlp" => Ok(true),
+            "none" => Ok(false),
+            _ => Err(ConfigError::Invalid {
+                name: exporter,
+                value,
+                reason: "expected `otlp` or `none`".to_owned(),
+            }),
+        }
+    }
+
+    /// `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG`, which the SDK
+    /// reads exactly as written. It would keep every trace instead of a
+    /// sampler it does not know, or a ratio it cannot read.
+    fn check_sampler(&self) -> Result<(), ConfigError> {
+        let name = "OTEL_TRACES_SAMPLER";
+        let Some(sampler) = self.optional(name) else {
+            return Ok(());
+        };
+        match sampler.as_str() {
+            "always_on" | "always_off" | "parentbased_always_on" | "parentbased_always_off" => {
+                Ok(())
+            }
+            "traceidratio" | "parentbased_traceidratio" => {
+                let name = "OTEL_TRACES_SAMPLER_ARG";
+                let value = (self.0)(name).unwrap_or_default();
+                match value.parse::<f64>() {
+                    Ok(ratio) if (0.0..=1.0).contains(&ratio) => Ok(()),
+                    _ => Err(ConfigError::Invalid {
+                        name,
+                        value,
+                        reason: format!(
+                            "`{sampler}` needs the share of traces to keep, from `0` to `1`, \
+                             such as `0.1`"
+                        ),
+                    }),
+                }
+            }
+            _ => Err(ConfigError::Invalid {
+                name,
+                value: sampler,
+                reason: "expected `parentbased_traceidratio` (with OTEL_TRACES_SAMPLER_ARG), \
+                         `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, \
+                         `always_on` or `always_off`"
+                    .to_owned(),
+            }),
+        }
+    }
+
+    /// `OTEL_PROPAGATORS`: a comma-separated list.
+    fn propagators(&self) -> Result<Propagators, ConfigError> {
+        let name = "OTEL_PROPAGATORS";
+        let Some(value) = self.optional(name) else {
+            return Ok(Propagators {
+                trace_context: true,
+                baggage: true,
+            });
+        };
+        let mut propagators = Propagators {
+            trace_context: false,
+            baggage: false,
+        };
+        for propagator in value.split(',').map(str::trim) {
+            match propagator.to_ascii_lowercase().as_str() {
+                "tracecontext" => propagators.trace_context = true,
+                "baggage" => propagators.baggage = true,
+                "none" | "" => {}
+                _ => {
+                    return Err(ConfigError::Invalid {
+                        name,
+                        value: value.clone(),
+                        reason: format!(
+                            "{propagator:?} is not built in: use `tracecontext`, `baggage` or \
+                             `none`; a collector can translate others"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(propagators)
+    }
+
+    /// A boolean as OpenTelemetry writes them: `true` or `false`, in any
+    /// case. Unset or blank is false.
+    fn flag(&self, name: &'static str) -> Result<bool, ConfigError> {
+        match self.optional(name) {
+            None => Ok(false),
+            Some(value) if value.trim().eq_ignore_ascii_case("true") => Ok(true),
+            Some(value) if value.trim().eq_ignore_ascii_case("false") => Ok(false),
+            Some(value) => Err(ConfigError::Invalid {
+                name,
+                value,
+                reason: "expected `true` or `false`".to_owned(),
+            }),
+        }
+    }
+
     /// Email through `provider`'s HTTP API, with `MAIL_API_KEY`.
     fn mail_api(&self, provider: MailProvider) -> Result<MailTransport, ConfigError> {
         Ok(MailTransport::Api(MailApiConfig {
@@ -612,6 +888,108 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
             reason: err.to_string(),
             value,
         })
+    }
+}
+
+/// Checks one of [`OTLP_CHECKS`].
+fn check_otlp(name: &'static str, check: OtlpCheck, value: String) -> Result<(), ConfigError> {
+    let normalized = value.trim().to_ascii_lowercase();
+    let reason = match check {
+        OtlpCheck::Headers => {
+            return check_headers(&value)
+                .map_err(|reason| ConfigError::InvalidSecret { name, reason });
+        }
+        OtlpCheck::Protocol if normalized == "http/protobuf" => return Ok(()),
+        OtlpCheck::Protocol => {
+            "only `http/protobuf` is built in: use the OTLP/HTTP endpoint, port 4318 on a collector"
+        }
+        OtlpCheck::Compression if matches!(normalized.as_str(), "gzip" | "none") => return Ok(()),
+        OtlpCheck::Compression => "expected `gzip` or `none`",
+        OtlpCheck::Timeout if normalized.parse::<u64>().is_ok() => return Ok(()),
+        OtlpCheck::Timeout => "expected a number of milliseconds, such as `10000`",
+        OtlpCheck::Temporality
+            if matches!(normalized.as_str(), "cumulative" | "delta" | "lowmemory") =>
+        {
+            return Ok(());
+        }
+        OtlpCheck::Temporality => "expected `cumulative`, `delta` or `lowmemory`",
+    };
+    Err(ConfigError::Invalid {
+        name,
+        value,
+        reason: reason.to_owned(),
+    })
+}
+
+/// Checks headers written as OpenTelemetry's variables take them:
+/// `name=value` pairs, separated by commas, with values percent-encoded,
+/// such as `Authorization=Basic%20dXNlcjpwYXNz`.
+fn check_headers(value: &str) -> Result<(), String> {
+    for (index, pair) in value.split(',').map(str::trim).enumerate() {
+        let place = index + 1;
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = pair.split_once('=') else {
+            return Err(format!(
+                "header {place} has no `=`: write each as `name=value`, separated by commas"
+            ));
+        };
+        let name = name.trim();
+        if name.is_empty() || !name.bytes().all(is_token_byte) {
+            return Err(format!("header {place} has no valid name before its `=`"));
+        }
+        let decoded = percent_decode(value.trim()).ok_or_else(|| {
+            format!("header {place}'s value has a `%` not followed by two hex digits")
+        })?;
+        // The SDK drops these without a word, and the backend answers 401.
+        if decoded.is_empty() {
+            return Err(format!("header {place} has no value after its `=`"));
+        }
+        if decoded
+            .iter()
+            .any(|&byte| byte != b'\t' && !(b' '..=b'~').contains(&byte))
+        {
+            return Err(format!(
+                "header {place}'s value has a character that headers cannot carry, such as a \
+                 line break or a letter outside ASCII"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A character allowed in a header's name (RFC 9110's `tchar`).
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
+/// `%XX` sequences turned into their bytes; `None` for a broken one.
+fn percent_decode(value: &str) -> Option<Vec<u8>> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            at += 3;
+        } else {
+            decoded.push(bytes[at]);
+            at += 1;
+        }
+    }
+    Some(decoded)
+}
+
+/// `SENTRY_DSN`, if Sentry can use it. The reason given never repeats it.
+fn sentry_dsn(dsn: String) -> Result<String, ConfigError> {
+    match dsn.trim().parse::<sentry::types::Dsn>() {
+        Ok(_) => Ok(dsn.trim().to_owned()),
+        Err(err) => Err(ConfigError::InvalidSecret {
+            name: "SENTRY_DSN",
+            reason: format!("{err}; it looks like https://<public key>@<host>/<project id>"),
+        }),
     }
 }
 
@@ -1001,6 +1379,293 @@ mod tests {
         );
     }
 
+    const OTLP: (&str, &str) = ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318");
+
+    #[test]
+    fn nothing_is_exported_until_an_endpoint_is_set() {
+        let config = config(&[DATABASE, SECRET]).unwrap();
+
+        assert_eq!(
+            config.telemetry,
+            TelemetryConfig {
+                otel: None,
+                sentry: None,
+            }
+        );
+        let config = self::config(&[DATABASE, SECRET, ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")]);
+        assert!(config.is_ok(), "unused, its settings do not matter");
+    }
+
+    #[test]
+    fn an_endpoint_exports_every_signal() {
+        let config = config(&[DATABASE, SECRET, OTLP]).unwrap();
+
+        assert_eq!(
+            config.telemetry.otel,
+            Some(OtelConfig {
+                service_name: None,
+                traces: true,
+                metrics: true,
+                logs: true,
+                propagators: Propagators {
+                    trace_context: true,
+                    baggage: true,
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn each_signal_can_be_exported_or_not_on_its_own() {
+        let signals = |vars: &[(&str, &str)]| {
+            let mut all = vec![DATABASE, SECRET];
+            all.extend_from_slice(vars);
+            config(&all)
+                .unwrap()
+                .telemetry
+                .otel
+                .map(|otel| (otel.traces, otel.metrics, otel.logs))
+        };
+
+        assert_eq!(
+            signals(&[(
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                "https://otlp.example.com/v1/traces"
+            )]),
+            Some((true, false, false))
+        );
+        assert_eq!(
+            signals(&[("OTEL_METRICS_EXPORTER", "otlp")]),
+            Some((false, true, false)),
+            "`otlp` exports to the default endpoint"
+        );
+        assert_eq!(
+            signals(&[
+                OTLP,
+                ("OTEL_METRICS_EXPORTER", "none"),
+                ("OTEL_LOGS_EXPORTER", "NONE")
+            ]),
+            Some((true, false, false))
+        );
+        assert_eq!(
+            signals(&[
+                OTLP,
+                ("OTEL_TRACES_EXPORTER", "none"),
+                ("OTEL_METRICS_EXPORTER", "none"),
+                ("OTEL_LOGS_EXPORTER", "none"),
+            ]),
+            None
+        );
+        for value in ["true", "TRUE", " True "] {
+            assert_eq!(
+                signals(&[OTLP, ("OTEL_SDK_DISABLED", value)]),
+                None,
+                "{value}"
+            );
+        }
+        for value in ["false", "", "  "] {
+            assert!(
+                signals(&[OTLP, ("OTEL_SDK_DISABLED", value)]).is_some(),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opentelemetry_reads_the_service_name_and_the_propagators() {
+        let otel = |vars: &[(&str, &str)]| {
+            let mut all = vec![DATABASE, SECRET, OTLP];
+            all.extend_from_slice(vars);
+            config(&all).unwrap().telemetry.otel.unwrap()
+        };
+
+        assert_eq!(
+            otel(&[("OTEL_SERVICE_NAME", "orders-eu")])
+                .service_name
+                .as_deref(),
+            Some("orders-eu")
+        );
+        for (value, trace_context, baggage) in [
+            ("tracecontext", true, false),
+            ("baggage, TraceContext", true, true),
+            ("none", false, false),
+        ] {
+            assert_eq!(
+                otel(&[("OTEL_PROPAGATORS", value)]).propagators,
+                Propagators {
+                    trace_context,
+                    baggage
+                },
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn samplers_are_checked_as_the_sdk_reads_them() {
+        let with = |vars: &[(&str, &str)]| {
+            let mut all = vec![DATABASE, SECRET, OTLP];
+            all.extend_from_slice(vars);
+            config(&all)
+        };
+
+        for vars in [
+            &[
+                ("OTEL_TRACES_SAMPLER", "parentbased_traceidratio"),
+                ("OTEL_TRACES_SAMPLER_ARG", "0.1"),
+            ][..],
+            &[
+                ("OTEL_TRACES_SAMPLER", "traceidratio"),
+                ("OTEL_TRACES_SAMPLER_ARG", "1"),
+            ],
+            &[("OTEL_TRACES_SAMPLER", "always_off")],
+            // Without traces, nothing reads the sampler.
+            &[
+                ("OTEL_TRACES_EXPORTER", "none"),
+                ("OTEL_TRACES_SAMPLER", "sometimes"),
+            ],
+        ] {
+            assert!(with(vars).is_ok(), "{vars:?}");
+        }
+        for arg in [None, Some("10%"), Some("1.5"), Some("-0.1"), Some(" 0.1")] {
+            let mut vars = vec![("OTEL_TRACES_SAMPLER", "parentbased_traceidratio")];
+            vars.extend(arg.map(|arg| ("OTEL_TRACES_SAMPLER_ARG", arg)));
+
+            let err = with(&vars).unwrap_err();
+
+            assert!(
+                matches!(&err, ConfigError::Invalid { name, .. } if *name == "OTEL_TRACES_SAMPLER_ARG"),
+                "{arg:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn otlp_settings_that_cannot_work_stop_the_server() {
+        let refused = |vars: &[(&str, &str)]| {
+            let mut all = vec![DATABASE, SECRET, OTLP];
+            all.extend_from_slice(vars);
+            config(&all).unwrap_err()
+        };
+
+        for (name, value) in [
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
+            ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/json"),
+            ("OTEL_EXPORTER_OTLP_COMPRESSION", "zstd"),
+            ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "10s"),
+            (
+                "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+                "deltas",
+            ),
+            ("OTEL_TRACES_EXPORTER", "zipkin"),
+            ("OTEL_PROPAGATORS", "tracecontext,b3"),
+            ("OTEL_SDK_DISABLED", "yes"),
+            ("OTEL_TRACES_SAMPLER", "ParentBased_TraceIdRatio"),
+            ("OTEL_TRACES_SAMPLER", "xray"),
+        ] {
+            let err = refused(&[(name, value)]);
+            assert!(
+                matches!(&err, ConfigError::Invalid { name: n, .. } if *n == name),
+                "{name}={value}: {err}"
+            );
+        }
+        for (name, value, reason) in [
+            ("OTEL_EXPORTER_OTLP_HEADERS", "api-key:s3cr3t", "has no `=`"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "a=1,=s3cr3t", "no valid name"),
+            (
+                "OTEL_EXPORTER_OTLP_HEADERS",
+                "bad name=s3cr3t",
+                "no valid name",
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+                "x=s3cr3t%2",
+                "two hex digits",
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+                "x=s3cr3t%0A",
+                "cannot carry",
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+                "x=s3cr3t\u{e9}",
+                "cannot carry",
+            ),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "api-key=", "no value"),
+        ] {
+            let err = refused(&[(name, value)]);
+            assert!(
+                matches!(&err, ConfigError::InvalidSecret { name: n, reason: r } if *n == name && r.contains(reason)),
+                "{name}={value}: {err}"
+            );
+            assert!(!err.to_string().contains("s3cr3t"), "{err}");
+        }
+        for (name, value) in [
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+            ("OTEL_EXPORTER_OTLP_COMPRESSION", "GZIP"),
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", "5000"),
+            ("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "Delta"),
+        ] {
+            let mut all = vec![DATABASE, SECRET, OTLP];
+            all.push((name, value));
+            assert!(config(&all).is_ok(), "{name}={value}");
+        }
+
+        let off = config(&[
+            DATABASE,
+            SECRET,
+            OTLP,
+            ("OTEL_SDK_DISABLED", "true"),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
+        ]);
+        assert!(off.is_ok(), "turned off, its settings do not matter");
+    }
+
+    #[test]
+    fn otlp_headers_are_written_as_opentelemetry_reads_them() {
+        for headers in [
+            "api-key=abc123",
+            "x-honeycomb-team=abc, x-honeycomb-dataset=bento",
+            "Authorization=Basic%20dXNlcjpwYXNz",
+            "Authorization=Api-Token%20dt0c01.ABC.DEF,",
+            "dd-api-key=abc,dd-otlp-source=datadog",
+            "x-sentry-auth=sentry%20sentry_key=abc",
+        ] {
+            assert_eq!(check_headers(headers), Ok(()), "{headers}");
+        }
+    }
+
+    #[test]
+    fn sentry_is_on_with_a_dsn() {
+        let config = config(&[
+            DATABASE,
+            SECRET,
+            ("SENTRY_DSN", "https://abc123@o1.ingest.sentry.io/42"),
+            ("SENTRY_ENVIRONMENT", "staging"),
+        ])
+        .unwrap();
+
+        let sentry = config.telemetry.sentry.unwrap();
+        assert_eq!(sentry.dsn, "https://abc123@o1.ingest.sentry.io/42");
+        assert_eq!(sentry.environment.as_deref(), Some("staging"));
+        assert_eq!(sentry.release, None);
+
+        let err =
+            self::config(&[DATABASE, SECRET, ("SENTRY_DSN", "abc123-not-a-dsn")]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidSecret {
+                    name: "SENTRY_DSN",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("abc123"), "{err}");
+    }
+
     #[test]
     fn invalid_values_name_the_variable() {
         for (name, value) in [
@@ -1041,5 +1706,15 @@ mod tests {
         let debug = format!("{resend:?}");
         assert!(!debug.contains("hunter2"), "{debug}");
         assert!(debug.contains("Resend"), "{debug}");
+
+        let sentry = self::config(&[
+            DATABASE,
+            SECRET,
+            ("SENTRY_DSN", "https://hunter2@o1.ingest.sentry.io/42"),
+        ])
+        .unwrap();
+        let debug = format!("{sentry:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(debug.contains("SentryConfig"), "{debug}");
     }
 }

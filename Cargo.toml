@@ -107,6 +107,26 @@ lettre = { version = "0.11.25", default-features = false, features = [
 # S3, and any service with the same API. `aws` brings reqwest with rustls
 # and the aws-lc-rs crypto provider.
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
+# Traces, metrics and logs, exported over OTLP/HTTP with protobuf: no gRPC,
+# and the same TLS as the rest. See shared/platform/src/telemetry.rs.
+opentelemetry = { version = "0.33.1", default-features = false, features = ["logs", "metrics", "trace"] }
+opentelemetry-appender-tracing = { version = "0.33.1", default-features = false }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = [
+    "gzip-http",
+    "http-proto",
+    "internal-logs",
+    "logs",
+    "metrics",
+    "reqwest-blocking-client",
+    "reqwest-rustls",
+    "trace",
+] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
+    "internal-logs",
+    "logs",
+    "metrics",
+    "trace",
+] }
 # Redis, Valkey and services with the same protocol (ElastiCache, MemoryDB),
 # over TLS too (`rediss://`).
 # Fetches an identity provider's keys. The same TLS as the S3 client.
@@ -119,6 +139,16 @@ redis = { version = "1.8.3", default-features = false, features = [
 ] }
 # Only to choose rustls's crypto provider at startup; see server/src/main.rs.
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+# Error reporting, when SENTRY_DSN is set, over rustls like the rest.
+sentry = { version = "0.49.6", default-features = false, features = [
+    "backtrace",
+    "contexts",
+    "debug-images",
+    "panic",
+    "reqwest",
+    "rustls",
+    "tracing",
+] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11.3"
@@ -138,6 +168,7 @@ tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "s
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["request-id", "timeout", "trace"] }
 tracing = "0.1.44"
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 uuid = { version = "1.29.3", features = ["serde", "v7"] }
 

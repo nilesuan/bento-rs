@@ -1,0 +1,230 @@
+# Send telemetry to a backend
+
+The server records what it does in one way, and sends it where its settings say ([ADR 0017](../adr/0017-observability.md)):
+- **stdout** always gets the log, pretty or JSON (`LOG_FORMAT`).
+- **OpenTelemetry** sends traces, metrics and logs over OTLP, the protocol that every observability backend takes: a collector, Grafana, Honeycomb, New Relic, Dynatrace, Datadog and others. It is the default way out, and it is off until an endpoint is set.
+- **Sentry** turns errors and panics into issues, once `SENTRY_DSN` is set.
+
+Each can be on without the others, and switching between backends is a matter of settings, not code. Modules know none of this: they log and trace with `tracing`.
+
+## What is recorded
+
+- **Every request is a span** named after its route, such as `GET /api/v1/orders/{id}`, with the attributes of the [OpenTelemetry HTTP conventions](https://opentelemetry.io/docs/specs/semconv/http/http-spans/): the method, the route, the status code, the path (never the query string) and the request ID. A 5xx marks the span as an error. A request whose caller sends a `traceparent` header continues the caller's trace.
+- **Every request is measured**: `http.server.request.duration`, a histogram in seconds, by method, route and status code (`http_server_request_duration_seconds` in Prometheus). Never by path, so that ids in URLs do not make a series each.
+- **Each log event** goes to stdout, and to OpenTelemetry as a log record. Inside a request, it carries the request's trace and span IDs, so a backend can show the logs of a trace. On stdout, they carry `trace_id` and `request_id`.
+- **Errors**: an internal error is logged once, at `ERROR`, with the error as its value, so that trackers get its type and the errors that caused it.
+- **The notification worker** counts deliveries: `notifications.deliveries`, by `outcome` (`sent`, `retrying`, `failed`).
+- **The service** is named in every export: `service.name` (`bento`, or `OTEL_SERVICE_NAME`) and `service.version` (the binary's version), with anything in `OTEL_RESOURCE_ATTRIBUTES`.
+
+Exporting adds no work to requests: batches leave from background threads. A backend that does not answer gets the export again, up to 3 times. Then the batch is dropped, and a warning goes to stdout. On shutdown, the server sends what is still pending, giving each signal up to 5 seconds.
+
+## Settings
+
+OpenTelemetry's settings are [its standard variables](https://opentelemetry.io/docs/languages/sdk-configuration/otlp-exporter/), which the SDK reads. The server checks at startup the ones that the SDK would ignore or misread without a word. When one cannot work, the server does not start, and says which variable is wrong and why. Header values may hold a key, so the message never shows them.
+
+| Variable | Default | |
+| --- | --- | --- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset: nothing is exported | Where to send: the base URL, to which the SDK adds `/v1/traces`, `/v1/metrics` and `/v1/logs`. Setting it turns on every signal |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `…_METRICS_ENDPOINT`, `…_LOGS_ENDPOINT` | unset | One signal's full URL, used as it is, path included. Setting one turns that signal on |
+| `OTEL_EXPORTER_OTLP_HEADERS` | none | Headers for every export, usually the backend's key: `name=value` pairs separated by commas. Write a space in a value as `%20` |
+| `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `…_METRICS_HEADERS`, `…_LOGS_HEADERS` | unset | One signal's headers. They **replace** the shared ones for that signal, so repeat the key |
+| `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER`, `OTEL_LOGS_EXPORTER` | `otlp` once an endpoint is set | `none` turns a signal off; `otlp` turns it on, to `http://localhost:4318` if no endpoint is set |
+| `OTEL_SDK_DISABLED` | `false` | `true` turns off every signal |
+| `OTEL_SERVICE_NAME` | `bento` | The service, as backends show it |
+| `OTEL_RESOURCE_ATTRIBUTES` | none | More about the service, such as `deployment.environment.name=production,service.namespace=shop` |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | The only protocol built in: [below](#limits) |
+| `OTEL_EXPORTER_OTLP_COMPRESSION` | none | `gzip`, or `none` |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | How long an export may take, in milliseconds |
+| `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` | `cumulative` | `delta` for the backends that want it: New Relic, Dynatrace, Datadog. Or `lowmemory` |
+| `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | `parentbased_always_on` | Which traces to keep: `parentbased_traceidratio` with `0.1` keeps a tenth of new traces, and follows callers' decisions |
+| `OTEL_PROPAGATORS` | `tracecontext,baggage` | The headers that carry a caller's trace into a request; `none` to ignore them |
+| `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | How often metrics are sent, in milliseconds |
+| `OTEL_BSP_SCHEDULE_DELAY`, `OTEL_BLRP_SCHEDULE_DELAY` | `5000`, `1000` | How long spans and log records wait to be sent in a batch, in milliseconds |
+| `SENTRY_DSN` | unset: Sentry is off | The Sentry project to report to. Keep it in your secret store, as it lets anyone send events to the project; it never reaches the logs |
+| `SENTRY_ENVIRONMENT` | `production` (`development` in debug builds) | Such as `production` or `staging` |
+| `SENTRY_RELEASE` | `bento@<version>` | The release that issues are attributed to |
+| `RUST_LOG` | `info,sqlx::postgres::notice=warn` | What is logged, and so what stdout, OpenTelemetry and Sentry get |
+
+## Try it on your machine
+
+Grafana's [otel-lgtm](https://github.com/grafana/docker-otel-lgtm) image runs a collector, a store for each signal and Grafana, in one container. It is about 1 GB to download, so `docker-compose.yml` starts it only when asked:
+
+```sh
+docker compose --profile observability up -d     # OTLP on localhost:4318, Grafana on http://localhost:3001
+echo 'OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318' >> .env
+cargo run -p server
+```
+
+Then send a few requests, and open Grafana's **Explore** at <http://localhost:3001/explore>:
+- **Tempo** has the traces: search for the service `bento`.
+- **Prometheus** has the metrics: `http_server_request_duration_seconds_count`.
+- **Loki** has the logs: `{service_name="bento"}`. A log line's trace ID leads to its trace.
+
+Metrics arrive once a minute: set `OTEL_METRIC_EXPORT_INTERVAL=5000` to see them sooner. The container keeps nothing once it stops.
+
+## Backends
+
+Each block below is complete: set it, restart, and look for the server's first log line, `exporting telemetry over OTLP`. The keys are secrets: keep them in your secret store, not in `.env.example`.
+
+### Through a collector
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
+```
+
+The [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/) receives OTLP and sends it on, to one backend or to several at once. Its exporters reach backends that do not take OTLP, and protocols the server does not speak: gRPC, Prometheus remote write, Kafka. It is also where to do what the server leaves out: sampling whole traces after the fact, removing attributes, client certificates and private certificate authorities.
+
+With a collector next to the server, as a sidecar or one per node, changing backends is a change to the collector's configuration, and the server's settings never change. Grafana Alloy, the Datadog Agent and Dynatrace's ActiveGate receive OTLP the same way.
+
+### Grafana Cloud
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp-gateway-prod-eu-west-2.grafana.net/otlp
+OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic%20<base64 of instanceID:token>
+OTEL_SERVICE_NAME=shop-api
+OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production
+```
+
+Copy the endpoint and the instance ID from the **OpenTelemetry** card of your stack: the host differs between regions. The token is an access policy token with the `metrics:write`, `logs:write` and `traces:write` scopes. Encode both on one line, with `printf '%s' '<instance ID>:<token>' | openssl base64 -A`: a line break in the header stops the server. Metrics stay cumulative. See [Send data using OpenTelemetry Protocol](https://grafana.com/docs/grafana-cloud/send-data/otlp/send-data-otlp/).
+
+### Honeycomb
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=https://api.honeycomb.io       # EU: https://api.eu1.honeycomb.io
+OTEL_EXPORTER_OTLP_HEADERS=x-honeycomb-team=<ingest API key>
+OTEL_SERVICE_NAME=shop-api
+```
+
+The service name is the dataset that traces and logs go to. Metrics need nothing more, except in a Honeycomb Classic environment, which wants a dataset for them: add `OTEL_EXPORTER_OTLP_METRICS_HEADERS=x-honeycomb-team=<key>,x-honeycomb-dataset=shop-api-metrics`. See [Send data with OpenTelemetry](https://docs.honeycomb.io/send-data/opentelemetry/).
+
+### New Relic
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.nr-data.net       # EU: https://otlp.eu01.nr-data.net
+OTEL_EXPORTER_OTLP_HEADERS=api-key=<ingest license key>
+OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta
+OTEL_EXPORTER_OTLP_COMPRESSION=gzip
+OTEL_SERVICE_NAME=shop-api
+```
+
+New Relic recommends delta metrics, and refuses requests over 1 MB, so compress them. See [New Relic's OTLP endpoint](https://docs.newrelic.com/docs/opentelemetry/best-practices/opentelemetry-otlp/), which also lists the endpoints for FedRAMP.
+
+### Dynatrace
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=https://<environment ID>.live.dynatrace.com/api/v2/otlp
+OTEL_EXPORTER_OTLP_HEADERS=Authorization=Api-Token%20<access token>
+OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta
+OTEL_SERVICE_NAME=shop-api
+```
+
+- **The token** needs the scopes `openTelemetryTrace.ingest`, `metrics.ingest` and `logs.ingest`. A platform token works too, as `Authorization=Bearer%20<token>`.
+- **Metrics must be delta**: Dynatrace drops cumulative counters and histograms.
+- **The request-duration histogram** keeps its buckets only once **Advanced OTLP metric dimensions** is turned on. Without it, Dynatrace keeps a counter.
+- **Through an ActiveGate**, the endpoint is `https://<ActiveGate host>:9999/e/<environment ID>/api/v2/otlp`. Its certificate is self-signed unless you replace it: see [Limits](#limits).
+
+See [Ingest OpenTelemetry data with the OTLP API](https://docs.dynatrace.com/docs/ingest-from/opentelemetry/otlp-api) and [how metrics are ingested](https://docs.dynatrace.com/docs/ingest-from/opentelemetry/otlp-api/about-metrics-ingest).
+
+### Datadog
+
+Through the Datadog Agent, which receives OTLP once it is told to. Give the Agent, not the server, `DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT=0.0.0.0:4318`, and for logs `DD_LOGS_ENABLED=true` and `DD_OTLP_CONFIG_LOGS_ENABLED=true`. Then the server sends to it:
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318          # on Kubernetes, the node's IP
+OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta
+OTEL_SERVICE_NAME=shop-api
+OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production
+```
+
+Or without an Agent, straight to Datadog's OTLP intake on your site, here US1:
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.datadoghq.com     # EU: https://otlp.datadoghq.eu
+OTEL_EXPORTER_OTLP_HEADERS=dd-api-key=<API key>
+OTEL_EXPORTER_OTLP_TRACES_HEADERS=dd-api-key=<API key>,compute_stats=true
+OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta
+OTEL_SERVICE_NAME=shop-api
+OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production
+```
+
+`compute_stats=true` has Datadog compute the trace metrics (requests, errors, latency), which it does not for traces sent straight to the intake. Datadog's unified service tags come from the resource: `service.name` is `service`, `deployment.environment.name` is `env`, and `service.version` is `version`. See [OTLP ingestion by the Datadog Agent](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest_in_the_agent/) and [Datadog's OTLP intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/).
+
+### Sentry
+
+```sh
+SENTRY_DSN=https://<public key>@o<org ID>.ingest.sentry.io/<project ID>
+SENTRY_ENVIRONMENT=production
+```
+
+- **An event logged at `ERROR` becomes an issue.** Its error becomes the issue's exception, with the errors that caused it.
+- **The `INFO` and `WARN` events before it** become its breadcrumbs, within its request when it has one.
+- **A panic becomes an issue**, too.
+- **An issue in a request** is named after its route, such as `POST /api/v1/files`, and tagged with its `request_id`. It carries the request's trace ID, which is the trace in your OpenTelemetry backend.
+- **Nothing personal is attached**: no headers, no IP addresses, no user. Keep Sentry's server-side data scrubbing on as well, as it is by default.
+
+Sentry also takes OTLP traces and logs, though not metrics. To send it those as well, add:
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=https://o<org ID>.ingest.sentry.io/api/<project ID>/integration/otlp
+OTEL_EXPORTER_OTLP_HEADERS=x-sentry-auth=sentry%20sentry_key=<public key>
+OTEL_METRICS_EXPORTER=none
+```
+
+The project's **Client Keys (DSN)** settings show the endpoint and the key. See [Sentry's OTLP support](https://docs.sentry.io/concepts/otlp/).
+
+Sentry's SDK also reads `HTTP_PROXY` and `HTTPS_PROXY`, and `SSL_VERIFY`. `SSL_VERIFY=false` turns off its certificate checks: never set it outside development.
+
+### Others
+
+Any backend that takes OTLP over HTTP works the same way: its endpoint in `OTEL_EXPORTER_OTLP_ENDPOINT`, its key in `OTEL_EXPORTER_OTLP_HEADERS`. Examples are Elastic, Splunk Observability Cloud, SigNoz, Uptrace and Axiom, Jaeger for traces, and Prometheus for metrics (`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://prometheus:9090/api/v1/otlp/v1/metrics`, with its OTLP receiver turned on). Their docs give the endpoint and the header.
+
+## Limits
+
+- **OTLP over HTTP with protobuf only.** gRPC (`grpc`) and JSON (`http/json`) are not built in, and the server refuses to start with them. Every backend above takes protobuf over HTTP, and a collector takes it and sends on whatever you need.
+- **Compression** is `gzip` or `none`. `zstd` is not built in.
+- **Certificates.** The exporters trust the system's certificate authorities, as the server's other HTTPS clients do. To trust a private one, such as an ActiveGate's, point `SSL_CERT_FILE` at a PEM file that holds it and the public ones, for every HTTPS client of the server, on Linux; or put a collector in between. Client certificates (`OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`) are not read.
+- **Attribute limits.** The SDK reads `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT`, `OTEL_SPAN_EVENT_COUNT_LIMIT` and `OTEL_SPAN_LINK_COUNT_LIMIT`, but not `OTEL_ATTRIBUTE_COUNT_LIMIT` or `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`.
+- **Not included**: profiles, and Sentry's own tracing. Traces go to Sentry over OTLP, as above.
+
+## Record your own
+
+**Events and spans**, anywhere, inner layers included, with `tracing`:
+
+```rust
+#[tracing::instrument(skip_all, fields(order_id = %id))]
+async fn charge(&self, id: OrderId, amount: Money) -> Result<Receipt, AppError> {
+    tracing::info!(amount_cents = amount.cents(), "charging the card");
+    // …
+}
+```
+
+- **The span** becomes a child of the request's span in the trace, and the event a log record in the same trace.
+- **Name spans** after what they do, never after an id: ids go in fields.
+- **Use the [semantic conventions](https://opentelemetry.io/docs/specs/semconv/)'** names for attributes that have one.
+- **Never record a secret or personal data**: whatever is logged goes to every backend.
+- **Don't log errors that you return**: `shared/web` logs internal errors once, at the edge.
+- **Work outside a request**, such as a worker's, logs its errors at `ERROR`, with the error as a value: `tracing::error!(error = &err as &dyn std::error::Error, "…")`.
+
+**Metrics** come from OpenTelemetry's API, which inner layers may not use (the architecture test says so). Count where the I/O is: in an adapter, or in `server` from what a use case returns, as `server/src/worker.rs` counts deliveries.
+
+```rust
+use opentelemetry::{KeyValue, global};
+
+let placed = global::meter(env!("CARGO_PKG_NAME"))
+    .u64_counter("orders.placed")
+    .with_unit("{order}")
+    .build();
+placed.add(1, &[KeyValue::new("channel", "web")]);
+```
+
+Give a metric attributes of few values, such as an outcome, a route or a status, and never an id or a path: each value makes a series.
+
+## When nothing arrives
+
+- **The first lines of the log** say what is on: `exporting telemetry over OTLP` with each signal, and `reporting errors to Sentry`. If neither is there, no endpoint or DSN is set.
+- **The exporters' own errors** go to stdout and nowhere else, from targets such as `opentelemetry_sdk` and `opentelemetry_otlp`. A `401` or `403` is the key or its scopes. A `404` is a per-signal endpoint without its `/v1/<signal>` path, or the shared one with it.
+- **Metrics but not traces or logs**, or the reverse: per-signal headers replace the shared ones, so each needs the key.
+- **No metrics in Dynatrace or Datadog**: set `delta`.
+- **Each request is a trace of its own**, although the caller sends one: check `OTEL_PROPAGATORS`, and that every proxy in between forwards `traceparent`.
+- **No Sentry issue**: only `ERROR` events and panics become issues, and `RUST_LOG` must let them through.
+- **`MAIL_TRANSPORT=log`** writes whole emails to the log, links included, and so to every backend that gets logs. Use it in development only.

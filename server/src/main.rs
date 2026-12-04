@@ -26,7 +26,7 @@ use platform::{
     config::{Config, FileStorage, MailProvider, MailTransport},
     database,
     resources::Resources,
-    telemetry,
+    telemetry::{self, Service},
 };
 use server::{App, ClientIp, Modules, Settings, deliver_notifications, migrations, module_names};
 use tokio::sync::watch;
@@ -66,23 +66,45 @@ impl Command {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let command = Command::from_args()?;
 
     // A missing .env is fine: deployments set real environment variables.
     dotenvy::dotenv().ok();
     let config = Config::from_env(&module_names()).context("reading configuration")?;
-    telemetry::init(&config.log).context("setting up logging")?;
 
     // Two crypto providers for rustls are compiled in: ring, which sqlx and
     // lettre use, and aws-lc-rs, which the S3 client uses. Each of those
     // names its own, but the Redis client asks rustls for the process's
     // default, which rustls cannot choose between two. This makes it
-    // aws-lc-rs. It fails only if a default is already set.
+    // aws-lc-rs. It fails only if a default is already set. It comes first
+    // because telemetry's exporters connect with rustls too.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    let resources = Resources::connect(&config)
+    // Telemetry starts before the async runtime, so that every thread of it
+    // reports errors, and stops after it, so that what was recorded until
+    // the end is sent.
+    let telemetry = telemetry::init(
+        &config.log,
+        &config.telemetry,
+        Service {
+            name: env!("CARGO_BIN_NAME"),
+            version: env!("CARGO_PKG_VERSION"),
+        },
+    )
+    .context("setting up telemetry")?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    let result = runtime.block_on(run(command, &config));
+    drop(runtime);
+    drop(telemetry);
+    result
+}
+
+async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
+    let resources = Resources::connect(config)
         .await
         .context("connecting to the databases")?;
 
@@ -101,17 +123,17 @@ async fn main() -> anyhow::Result<()> {
     match command {
         Command::Migrate => Ok(()),
         Command::GrantRole { email, role } => {
-            grant_role(&modules(&config, &resources).await?, &email, &role).await
+            grant_role(&modules(config, &resources).await?, &email, &role).await
         }
         Command::AttachPolicy { role, policy } => {
-            attach_policy(&modules(&config, &resources).await?, &role, &policy).await
+            attach_policy(&modules(config, &resources).await?, &role, &policy).await
         }
         Command::DetachPolicy { role, policy } => {
-            detach_policy(&modules(&config, &resources).await?, &role, &policy).await
+            detach_policy(&modules(config, &resources).await?, &role, &policy).await
         }
         Command::Serve => {
-            let modules = modules(&config, &resources).await?;
-            serve(modules, resources, &config).await
+            let modules = modules(config, &resources).await?;
+            serve(modules, resources, config).await
         }
     }
 }

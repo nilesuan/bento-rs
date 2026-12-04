@@ -54,6 +54,7 @@ async-graphql-axum.workspace = true
 axum.workspace = true
 chrono.workspace = true
 dotenvy.workspace = true
+opentelemetry.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
@@ -66,6 +67,10 @@ uuid.workspace = true
 [dev-dependencies]
 http-body-util.workspace = true
 identity-infrastructure = { workspace = true, features = ["testing"] }
+# A tracer and a meter that keep what they record.
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+tracing-opentelemetry.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

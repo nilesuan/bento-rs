@@ -30,7 +30,7 @@ The first three are named after what they manage, not after the verbs "authentic
 | --- | --- |
 | `server` | The binary and **composition root**: wires modules to adapters, bridges modules to each other, builds the router and the GraphQL schema, owns startup, shutdown and health. |
 | `shared/kernel` | What every module agrees on: `AppError`/`ErrorKind`, `Actor` (who is calling), `Authorizer` (the port that decides what they may do), `FeatureFlags` (the port that says which features are on for them), `Clock`, `PageRequest`. No I/O. |
-| `shared/platform` | Runtime plumbing: configuration, telemetry, each module's database (a writer and a reader) and cache (the `Cache` port, in memory or Redis), and the migration runner. |
+| `shared/platform` | Runtime plumbing: configuration, telemetry (stdout, OpenTelemetry, Sentry), each module's database (a writer and a reader) and cache (the `Cache` port, in memory or Redis), and the migration runner. |
 | `shared/web` | Transport helpers: problem-details errors, GraphQL error mapping, extractors, the caller (`CurrentActor`, `graphql_actor`). |
 | `modules/<m>/contracts` | What the module offers other modules: traits and plain data types, which only `server`'s bridges use. Optional. |
 | `modules/<m>/domain` | Entities, value objects, rules, domain errors, and the **ports** (traits) the domain needs. |
@@ -402,6 +402,15 @@ Malformed requests are rejected in the same format: `request.invalid_body`, `req
 
 Two codes come from the kernel and appear everywhere: `authentication.required` (401: sign in first) and `authorization.denied` (403: no policy allows it, or one denies it, as `detail` says). A 401 response carries `WWW-Authenticate: Bearer`.
 
+## Telemetry
+
+Code records what happens with `tracing`, in any layer, and `platform::telemetry` sends it where the configuration says ([ADR 0017](adr/0017-observability.md)):
+- **stdout** always gets the log;
+- **OpenTelemetry** sends traces, metrics and logs over OTLP once an endpoint is set;
+- **Sentry** gets errors and panics once `SENTRY_DSN` is set.
+
+Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every request is a server span named after its route (`GET /api/v1/orders/{id}`), which continues the caller's trace. Its duration goes into `http.server.request.duration`. An internal error becomes a Sentry issue, with the request's ID and trace. [guides/observability.md](guides/observability.md) has the settings for each backend.
+
 ## HTTP surface
 
 | Method | Path | Caller: the action, and who the built-in policies allow it | |
@@ -449,7 +458,7 @@ Two codes come from the kernel and appear everywhere: `authentication.required` 
 
 Token responses (sign-up, sign-in, refresh) carry `Cache-Control: no-store`.
 
-Middleware, outermost first: a request ID (`x-request-id`, generated when absent and echoed in the response), a tracing span per request that includes the request ID, a timeout (`APP_REQUEST_TIMEOUT_SECS`, answered with 503), and the resolution of the caller from the access token (`server/src/auth.rs`).
+Middleware, outermost first: a request ID (`x-request-id`, generated when absent and echoed in the response), a span per request, named after its route, that continues the caller's trace, carries the request ID and is measured ([Telemetry](#telemetry)), a timeout (`APP_REQUEST_TIMEOUT_SECS`, answered with 503), and the resolution of the caller from the access token (`server/src/auth.rs`).
 
 The GraphQL schema limits query depth (10) and complexity (1000). Its SDL is committed as `server/schema.graphql`. A test fails when the code and the file disagree, so every API change is visible in review.
 
@@ -496,6 +505,12 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `<MODULE>_DATABASE_URL`, `<MODULE>_DATABASE_READ_URL`, `<MODULE>_CACHE_URL`, `<MODULE>_CACHE_READ_URL` | unset | A module's own database, replica, cache and cache replica, for it alone: `FILES_DATABASE_URL` ([above](#databases-and-caches-per-module)) |
 | `RUST_LOG` | `info,sqlx::postgres::notice=warn` | Log filter (`EnvFilter` syntax) |
 | `LOG_FORMAT` | `pretty` | `pretty` or `json` (the Docker image uses `json`) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | Where to send traces, metrics and logs over OTLP/HTTP: a collector or a backend. Unset, nothing is exported ([guide](guides/observability.md)) |
+| `OTEL_EXPORTER_OTLP_HEADERS` | none | The backend's key, as `name=value` pairs. Never shown in the logs |
+| `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` | `bento`, none | The service's name, and more about it, such as `deployment.environment.name=production` |
+| `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER`, `OTEL_LOGS_EXPORTER` | `otlp` once an endpoint is set | `none` turns a signal off. The other `OTEL_*` variables are OpenTelemetry's standard ones ([guide](guides/observability.md#settings)) |
+| `SENTRY_DSN` | unset | The Sentry project that errors and panics go to. Secret |
+| `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` | `production`, `bento@<version>` | How Sentry labels them |
 
 ## Not included (yet)
 
@@ -508,6 +523,6 @@ These are deliberate gaps, each a good first decision record and pull request:
 - Asynchronous integration events between modules.
 - An OpenAPI document for the REST API.
 - Streaming uploads and downloads, and presigned S3 URLs: contents pass through the server and are held in memory, up to `FILES_MAX_BYTES`. A sweeper for contents that a failure left without a record.
-- Metrics and OpenTelemetry export (tracing is in place).
+- OTLP over gRPC (a collector translates), and continuous profiling.
 - Feature flags that target more than users (an organization, a region, a client version), rollouts on a schedule, and flags with values other than on and off.
 - A memcached adapter for the cache port: it is one adapter and one line in the cache's contract. Pool sizes per module, and cache invalidation between modules (it needs events).

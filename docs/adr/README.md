@@ -35,3 +35,4 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0014](0014-independent-modules.md) | Keep modules independent: only the server connects them | accepted |
 | [0015](0015-identity-providers.md) | Let an identity provider keep the accounts, over OpenID Connect | accepted |
 | [0016](0016-email-providers.md) | Send email through a provider's HTTP API, or over SMTP | accepted |
+| [0017](0017-observability.md) | Record with `tracing`, export over OpenTelemetry, and report errors to Sentry | accepted |

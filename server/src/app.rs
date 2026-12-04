@@ -3,22 +3,17 @@ use std::{sync::Arc, time::Duration};
 use async_graphql::http::GraphiQLSource;
 use async_graphql_axum::{GraphQLBatchRequest, GraphQLResponse};
 use axum::{
-    Json, Router,
-    extract::{Request, State},
-    http::StatusCode,
-    middleware,
-    response::Html,
-    routing::get,
+    Json, Router, extract::State, http::StatusCode, middleware, response::Html, routing::get,
 };
 use kernel::SystemClock;
 use notifications_infrastructure::LogEmailSender;
+use opentelemetry::global;
 use platform::resources::Resources;
 use serde_json::{Value, json};
 use tower::ServiceBuilder;
 use tower_http::{
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
     timeout::TimeoutLayer,
-    trace::TraceLayer,
 };
 
 use web::CurrentActor;
@@ -27,6 +22,7 @@ use crate::{
     AppSchema, Modules,
     auth::{self, Auth, ClientIp},
     build_schema,
+    observability::{self, HttpMetrics},
 };
 
 /// Everything the HTTP layer needs.
@@ -62,8 +58,9 @@ impl App {
     /// - `POST /graphql` (queries and mutations), `GET /graphql` (GraphiQL)
     /// - `GET /health/live` and `GET /health/ready` (probes)
     ///
-    /// Every request first goes through [`auth::resolve_actor`], which turns
-    /// its access token and address into the caller that use cases check.
+    /// Every request is traced and measured (`observability.rs`), then goes
+    /// through [`auth::resolve_actor`], which turns its access token and
+    /// address into the caller that use cases check.
     /// Serve it with `into_make_service_with_connect_info::<SocketAddr>()`
     /// so that the peer's address is known.
     pub fn router(self) -> Router {
@@ -95,21 +92,12 @@ impl App {
                     // Right after the id is set, so every response carries it, even a 503
                     // produced by the timeout below.
                     .layer(PropagateRequestIdLayer::x_request_id())
-                    .layer(
-                        TraceLayer::new_for_http().make_span_with(|request: &Request| {
-                            let request_id = request
-                                .headers()
-                                .get("x-request-id")
-                                .and_then(|value| value.to_str().ok())
-                                .unwrap_or_default();
-                            tracing::info_span!(
-                                "request",
-                                method = %request.method(),
-                                uri = %request.uri(),
-                                request_id,
-                            )
-                        }),
-                    )
+                    .layer(observability::trace())
+                    // Outside the timeout, so that its 503s are measured too.
+                    .layer(middleware::from_fn_with_state(
+                        HttpMetrics::new(&global::meter(env!("CARGO_PKG_NAME"))),
+                        observability::observe,
+                    ))
                     .layer(TimeoutLayer::with_status_code(
                         StatusCode::SERVICE_UNAVAILABLE,
                         self.request_timeout,

@@ -5,13 +5,15 @@
 //! GraphQL schema and the HTTP router ([`App`]), resolves the caller of
 //! each request (`auth.rs`), runs background work
 //! ([`deliver_notifications`]), and owns process concerns (configuration,
-//! startup, shutdown, health). Modules never depend on it.
+//! startup, shutdown, health, and each request's telemetry). Modules never
+//! depend on it.
 
 mod app;
 mod auth;
 mod bridges;
 mod graphql;
 mod modules;
+mod observability;
 mod worker;
 
 pub use app::App;

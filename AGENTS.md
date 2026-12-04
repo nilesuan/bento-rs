@@ -9,7 +9,7 @@ bento-rs is a boilerplate for Rust APIs: a **modular monolith** shipped as one b
 - `identity` (authentication: sign-up, sign-in, sessions, email verification, password reset; or an identity provider's tokens, such as Firebase, Auth0, Cognito, Entra ID or Okta, over OpenID Connect), `access` (authorization: IAM-style policies, attached to roles), `features` (feature flags: every feature is off until an admin turns it on), `notifications` (email through an outbox, over SMTP or a provider's API: Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend) and `files` (uploads: records in Postgres, contents in a directory or S3) are building blocks that projects keep.
 - `users` and `orders` are examples that show every pattern, including ownership and policies with conditions. New projects keep and extend `users`, and replace `orders` with their own modules.
 
-Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tracing.
+Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tracing, OpenTelemetry (OTLP) and Sentry.
 
 ## Commands
 
@@ -28,6 +28,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Give a user a role (the first admin) | `cargo run -p server -- grant-role ada@example.com admin` |
 | Repair access after a lockout | `cargo run -p server -- attach-policy admin AdministratorAccess`, or `detach-policy <role> <policy>` |
 | Read the emails the server sent | <http://localhost:8025> (Mailpit, started by `docker compose up -d`) |
+| See the traces, metrics and logs | `docker compose --profile observability up -d`, run the server with `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`, then open Grafana at <http://localhost:3001> |
 
 Before you call a change done, run fmt, clippy and the tests. CI runs the same commands and rejects any failure.
 
@@ -39,12 +40,14 @@ server/                  the binary and composition root
   src/bridges/           one module's port, answered by another module: modules never depend on each other
   src/app.rs             HTTP router, middleware, health probes
   src/auth.rs            middleware: access token and address -> kernel::Actor for each request
+  src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
   src/worker.rs          background delivery of queued notifications
   src/graphql.rs         the GraphQL schema, merged from every module
   schema.graphql         GraphQL schema snapshot (generated, committed)
   tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
+  tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
 shared/kernel/           AppError and ErrorKind, Actor, the Authorizer and FeatureFlags ports, Clock, PageRequest. No I/O.
-shared/platform/         configuration (env vars), telemetry, each module's database (writer and reader)
+shared/platform/         configuration (env vars), telemetry (stdout, OpenTelemetry, Sentry), each module's database (writer and reader)
                          and cache (the Cache port: memory, Redis), migration runner
 shared/web/              problem-details errors, GraphQL error mapping, Json/Path/Query/Bytes extractors, CurrentActor
 modules/identity/        authentication: credentials, sessions, email links, or an identity provider's tokens (OIDC)
@@ -129,6 +132,10 @@ Set `AUTH_PROVIDER=oidc`, `AUTH_OIDC_ISSUER` and `AUTH_OIDC_AUDIENCE`, and name 
 
 Set `MAIL_TRANSPORT` to `mailgun`, `mailchimp`, `sendgrid`, `postmark` or `resend`, with `MAIL_API_KEY` and `MAIL_FROM`. Or keep `smtp` and put the provider's relay in `MAIL_SMTP_URL`. No code changes: [docs/guides/send-email.md](docs/guides/send-email.md) has the settings. Another provider's API is a variant of `EmailApi` and a file in `modules/notifications/infrastructure/src/api/`, tested against `FakeApi`. A refusal fails the email at once, and an outage, a timeout or a rate limit is retried; keep that rule the same for every sender.
 
+### Send telemetry to a backend
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT`, with the backend's key in `OTEL_EXPORTER_OTLP_HEADERS`, or `SENTRY_DSN` for errors and panics. No code changes: [docs/guides/observability.md](docs/guides/observability.md) has the settings for a collector, Grafana Cloud, Honeycomb, New Relic, Dynatrace, Datadog and Sentry. In code, record with `tracing` in any layer: events, and spans with `#[tracing::instrument(skip_all, fields(…))]`. Metrics use OpenTelemetry's API, in adapters and `server` only, with attributes that take few values. Whatever is recorded reaches every backend, so never record a secret or personal data.
+
 ### Cache something
 
 Caching is an adapter's concern: wrap the port in an adapter that takes the module's `Arc<dyn platform::cache::Cache>`, as `orders_infrastructure::CachedCustomerDirectory` does. Cache only what can go stale safely or not at all, and treat a cache error as a miss. Add the wrapper to the port's contract, and give it `resources.module("<module>")?.cache` in `Modules::postgres` and a `MemoryCache` in `Modules::in_memory`.
@@ -163,4 +170,5 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 - Check a feature in a handler, resolver or adapter, or turn one on in code. Use cases ask `FeatureFlags`, and only admins turn features on.
 - Use a feature to decide who may do something (that is what policies are for), or reuse the name of a removed feature: its old rollout would come back with it.
 - Depend on another module's crate, even in a test. Declare a port in your module, and bridge it in `server/src/bridges/`.
+- Call OpenTelemetry, Sentry or another vendor's SDK from a module's inner layers. Record with `tracing`, and let `platform::telemetry` decide where it goes.
 - Mix unrelated changes in one pull request.

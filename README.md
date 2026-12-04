@@ -23,6 +23,7 @@ One box, separate compartments: every module owns its code and its data, and no 
 - **Email that gets delivered.** Messages go into an outbox in Postgres, and a background worker sends them and retries failures. They go over SMTP, or through the API of Mailgun, Mailchimp Transactional, SendGrid, Postmark or Resend, chosen by one environment variable. Mailpit catches them in development. SMS and push have a place to plug in.
 - **File storage, local or S3.** Users upload and download files; records live in Postgres and contents in a directory or an S3 bucket (AWS, or MinIO, R2 and others), chosen by one environment variable. Policies can test what is uploaded, and downloads cannot run as pages.
 - **One error model.** Stable error codes, [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details over REST, and the same codes in GraphQL `extensions`.
+- **Observability, wherever you send it.** Traces, metrics and logs over OpenTelemetry, to a collector or straight to Grafana, Honeycomb, New Relic, Dynatrace, Datadog or any backend that takes OTLP, and errors and panics to Sentry, chosen by environment variables. Each request is a trace named after its route, which continues its caller's, and its duration is measured. Nothing is exported until it is configured.
 - **Production basics.** Configuration from the environment, structured logs (pretty or JSON), request IDs, timeouts, health probes, graceful shutdown, and a distroless Docker image of about 100 MB.
 - **Fast tests.** In-memory adapters, an in-memory mailbox and cheap password hashing in tests mean `cargo test` needs no database or mail server and finishes in seconds. CI also runs the Postgres, S3 and Redis tests.
 - **AI-first.** [AGENTS.md](AGENTS.md), decision records, step-by-step guides, issue templates that double as prompts, and checks that say how to fix what they catch.
@@ -163,7 +164,7 @@ The design is described in [docs/architecture.md](docs/architecture.md), and the
 ```text
 server/                  the bento binary: composition root, bridges between modules, router, auth middleware, email worker, end-to-end tests
 shared/kernel/           AppError, Actor, the Authorizer and FeatureFlags ports, Clock, PageRequest (no I/O)
-shared/platform/         configuration, logging, each module's database and cache, migrations
+shared/platform/         configuration, telemetry, each module's database and cache, migrations
 shared/web/              error mapping for REST and GraphQL, request extractors, the caller
 modules/identity/        authentication: credentials, sessions, email verification, password reset, or an identity provider's tokens
 modules/access/          authorization: IAM-style policies, roles, who holds them
@@ -181,6 +182,7 @@ docs/                    architecture, conventions, testing, guides, decision re
 | Command | |
 | --- | --- |
 | `docker compose up -d` | Start Postgres, Mailpit (sent email at <http://localhost:8025>), S3Mock (an S3 API on localhost:9090) and Valkey (a Redis-compatible cache on localhost:6379) |
+| `docker compose --profile observability up -d` | Also start Grafana, with OTLP on localhost:4318 and its UI at <http://localhost:3001> ([guide](docs/guides/observability.md)) |
 | `cargo run -p server` | Run the API and the email worker |
 | `cargo run -p server -- migrate` | Apply migrations and exit |
 | `cargo run -p server -- grant-role <email> <role>` | Give a user a role, such as the first `admin` |
@@ -199,7 +201,7 @@ Configuration is read from environment variables; see [the table](docs/architect
 1. Create your repository from this one: **Use this template** on GitHub, or `gh repo create --template`.
 2. Run `cargo xtask rename my-api` to rename the binary, database, docs and links.
 3. Keep `identity`, `access`, `features`, `notifications` and `users`, and `files` if you store files; remove `orders` and add your own modules.
-4. Give each environment its own `AUTH_JWT_SECRET`, or an identity provider ([guide](docs/guides/use-an-identity-provider.md)), an email provider ([guide](docs/guides/send-email.md)), the URL of your web app, and somewhere to keep files.
+4. Give each environment its own `AUTH_JWT_SECRET`, or an identity provider ([guide](docs/guides/use-an-identity-provider.md)), an email provider ([guide](docs/guides/send-email.md)), the URL of your web app, somewhere to keep files, and a backend for its telemetry ([guide](docs/guides/observability.md)).
 
 The full steps are in [docs/guides/new-project.md](docs/guides/new-project.md).
 
@@ -223,13 +225,13 @@ To hand work to an agent, open an issue with the **Task** template (goal, accept
 | [docs/architecture.md](docs/architecture.md) | Modules, layers, the dependency rule, swapping adapters, security, notifications, files, data, databases and caches per module, errors, HTTP surface, configuration |
 | [docs/conventions.md](docs/conventions.md) | Naming, modelling, authorization, errors, logging, dependencies, git |
 | [docs/testing.md](docs/testing.md) | What to test where, and how to run it |
-| [docs/guides/](docs/guides/) | Add a use case, add a module, start a new project, use an identity provider |
+| [docs/guides/](docs/guides/) | Add a use case, add a module, start a new project, use an identity provider, send email, send telemetry to a backend |
 | [docs/adr/](docs/adr/) | Architecture decision records |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Workflow, review checklist, commits |
 
 ## Not included yet
 
-These are deliberate gaps, each a good first decision record and pull request: rate limiting (needed before the sign-in endpoints face the internet) and CORS, passwords and an identity provider together, multi-factor authentication without a provider, SMS and push notifications, deleting expired tokens and old notifications, asynchronous events between modules, an OpenAPI document, streaming uploads and presigned S3 URLs, and metrics and OpenTelemetry export.
+These are deliberate gaps, each a good first decision record and pull request: rate limiting (needed before the sign-in endpoints face the internet) and CORS, passwords and an identity provider together, multi-factor authentication without a provider, SMS and push notifications, deleting expired tokens and old notifications, asynchronous events between modules, an OpenAPI document, and streaming uploads and presigned S3 URLs.
 
 ## License
 

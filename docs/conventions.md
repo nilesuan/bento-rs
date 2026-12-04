@@ -73,9 +73,11 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 
 ## Logging
 
-- Use `tracing` with structured fields: `tracing::info!(order_id = %id, "order placed")`.
-- Internal errors are logged once, at the edge, by `shared/web`. Don't log and rethrow.
-- Never log secrets or personal data. Types that hold one write their own `Debug` that redacts it: `DatabaseConfig`, `BuiltinAuthConfig`, `MailTransport`, `MailApiConfig`, `EmailApiSettings`, `Password`, `SecretToken`, `SignInInput`. So do the types that hold an email, whose body may carry a link that verifies an address or resets a password: `EmailMessage`, `QueueEmailInput`, `Email` and `OutgoingEmail` leave the body out. Wire types that carry a password or token do not derive `Debug` at all.
+- Use `tracing` with structured fields: `tracing::info!(order_id = %id, "order placed")`. What it records goes to stdout, OpenTelemetry and Sentry, as the configuration says ([guide](guides/observability.md)). Never name a backend in code.
+- Time work worth seeing in a trace with a span: `#[tracing::instrument(skip_all, fields(order_id = %id))]`. Name it after what it does, and put ids in fields.
+- Internal errors are logged once, at the edge, by `shared/web`. Don't log and rethrow. Work outside a request, such as a worker's, logs its own at `ERROR`, with the error as a value, so that error trackers keep its type and causes: `tracing::error!(error = &err as &dyn std::error::Error, "…")`.
+- Metrics use OpenTelemetry's API, in adapters and `server` only. Their attributes take few values, such as an outcome or a route: never an id, an email address or a path.
+- Never log secrets or personal data. Types that hold one write their own `Debug` that redacts it: `DatabaseConfig`, `BuiltinAuthConfig`, `SentryConfig`, `MailTransport`, `MailApiConfig`, `EmailApiSettings`, `Password`, `SecretToken`, `SignInInput`. So do the types that hold an email, whose body may carry a link that verifies an address or resets a password: `EmailMessage`, `QueueEmailInput`, `Email` and `OutgoingEmail` leave the body out. Wire types that carry a password or token do not derive `Debug` at all.
 
 ## Dependencies
 

@@ -200,6 +200,10 @@ fn rule(role: &Role) -> &'static str {
 /// domain, application) must not depend on them. If one of these turns out
 /// to be needed in an inner layer, that is an architecture decision: write
 /// an ADR (docs/adr/) before changing this list.
+///
+/// Telemetry's crates are among them: inner layers record what happens
+/// with `tracing` alone, and only `platform::telemetry` decides where it
+/// goes (ADR 0017).
 pub const FRAMEWORK_CRATES: &[&str] = &[
     "actix-web",
     "async-graphql",
@@ -209,13 +213,19 @@ pub const FRAMEWORK_CRATES: &[&str] = &[
     "diesel",
     "hyper",
     "lettre",
+    "opentelemetry",
+    "opentelemetry-appender-tracing",
+    "opentelemetry-otlp",
+    "opentelemetry_sdk",
     "reqwest",
     "sea-orm",
+    "sentry",
     "sqlx",
     "tokio",
     "tonic",
     "tower",
     "tower-http",
+    "tracing-opentelemetry",
 ];
 
 /// Checks the workspace at `root`. Returns one message per broken rule; each
