@@ -112,13 +112,14 @@ mutation {
 
 ## Architecture
 
-Six modules, each with its own code and data. They call each other only through contracts (dotted arrows):
+Seven modules, each with its own code and data. They call each other only through contracts (dotted arrows):
 
 ```mermaid
 flowchart LR
     clients(["REST and GraphQL clients"]) --> server["server<br/>the bento binary"]
     server --> identity["identity<br/>sign-up, sign-in, sessions"]
     server --> access["access<br/>policies, roles"]
+    server --> features["features<br/>feature flags"]
     server --> users["users"]
     server --> orders["orders<br/>example"]
     server --> notifications["notifications<br/>email outbox"]
@@ -206,7 +207,7 @@ This repository is built to be changed by coding agents and reviewed by people:
 - **[AGENTS.md](AGENTS.md)** holds the commands, rules, recipes and definition of done. Codex, Cursor, Copilot, Gemini and others read it directly; Claude Code reads it through [CLAUDE.md](CLAUDE.md).
 - **Rules are executable.** Layer dependencies, framework-free inner layers, migration names, `unwrap` outside tests and changes to the GraphQL schema are all checked by `cargo test`, clippy and CI, with messages that explain the fix.
 - **Feedback is fast.** The test suite runs in seconds without a database, so agents can run it after every change.
-- **There are patterns to copy.** Six complete modules, and guides for [adding a use case](docs/guides/add-a-use-case.md) and [adding a module](docs/guides/add-a-module.md) whose code has been compiled and tested.
+- **There are patterns to copy.** Seven complete modules, and guides for [adding a use case](docs/guides/add-a-use-case.md) and [adding a module](docs/guides/add-a-module.md) whose code has been compiled and tested.
 - **Decisions are written down** in [docs/adr/](docs/adr/), so they are not undone by accident.
 
 To hand work to an agent, open an issue with the **Task** template (goal, acceptance criteria, what is out of scope), then tell the agent: *"Implement issue #12, following AGENTS.md."*
