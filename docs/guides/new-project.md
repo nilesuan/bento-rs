@@ -19,14 +19,14 @@ This rewrites every `bento-rs` and `bento` in tracked files: the binary name, th
 
 ## 3. Keep or drop the example modules
 
-`identity`, `access`, `features` and `notifications` give the API accounts, sign-in, roles, feature flags and email; most projects keep them. `files` stores uploads; keep it if users upload anything, and choose where contents go per environment (`FILES_STORAGE`: a directory, or an S3 bucket). To remove it, delete `modules/files` and its lines in the root `Cargo.toml`, `server/Cargo.toml`, `server/src/{modules,app,graphql,main}.rs` and `platform::config`, then update the schema snapshot. `identity` and `access` find users through `users-contracts`, so keep `users` as well, and extend it with your own profile fields.
+`identity`, `access`, `features` and `notifications` give the API accounts, sign-in, roles, feature flags and email; most projects keep them. `files` stores uploads; keep it if users upload anything, and choose where contents go per environment (`FILES_STORAGE`: a directory, or an S3 bucket). To remove it, delete `modules/files` and its lines in the root `Cargo.toml`, `server/Cargo.toml`, `server/src/{modules,app,graphql,main}.rs` and `platform::config`, then update the schema snapshot. `identity` and `access` find users through bridges to the users module (`server/src/bridges/`), so keep `users` as well, and extend it with your own profile fields. To keep users somewhere else, answer the same ports (`UserAccounts`, `KnownUsers`) with bridges to that instead.
 
 `orders` exists to show how modules talk and how use cases check the caller. Remove it once you have a module of your own:
 
 1. Delete `modules/orders`.
 2. In the root `Cargo.toml`, remove its crates from `members` and `[workspace.dependencies]`.
 3. In `server/Cargo.toml`, remove its dependencies.
-4. In `server/src/modules.rs`, remove its field, its repository in `Adapters`, `postgres` and `in_memory`, its wiring in `wire`, its `MODULE_ACCESS` in `catalog()`, its `FEATURES` in `feature_catalog()` (leave `FeatureCatalog::new([])` until a module of yours has features), and its entry in `migrations()`. In `app.rs`, remove its `.merge(...)`. In `graphql.rs`, remove it from `Query`, `Mutation` and `build_schema`.
+4. In `server/src/modules.rs`, remove its field, its repository in `Adapters`, `postgres` and `in_memory`, its wiring in `wire`, its `MODULE_ACCESS` in `catalog()`, its `FEATURES` in `feature_catalog()` (leave `FeatureCatalog::new([])` until a module of yours has features), and its entry in `migrations()`. Delete `server/src/bridges/orders.rs`, and `pub mod orders;` in `server/src/bridges.rs`. In `app.rs`, remove its `.merge(...)`. In `graphql.rs`, remove it from `Query`, `Mutation` and `build_schema`.
 5. Remove its tests from `server/tests/api/rest.rs` and `graphql.rs`, and `features.rs`, which releases `orders:Reorder`: write the same tests for your first feature.
 6. Nothing to do in `access`: the orders policies (`OrdersSelfService`, `OrdersReadOnlyAccess`, `OrdersFullAccess`) ship with the module, and the next startup detaches and deletes them.
 7. Run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema`, then the checks below.

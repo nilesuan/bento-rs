@@ -21,7 +21,7 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | --- | --- | --- |
 | [0001](0001-modular-monolith.md) | Ship a modular monolith | accepted |
 | [0002](0002-layers-as-crates.md) | Clean-architecture layers are crates, and a test enforces the rule | accepted |
-| [0003](0003-modules-communicate-through-contracts.md) | Modules communicate through contracts and consumer-owned ports | accepted |
+| [0003](0003-modules-communicate-through-contracts.md) | Modules communicate through contracts and consumer-owned ports | superseded by 0014 |
 | [0004](0004-rest-and-graphql-share-use-cases.md) | REST and GraphQL are thin adapters over the same use cases | accepted |
 | [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted |
 | [0006](0006-one-error-model.md) | One error model with stable codes | accepted |
@@ -32,3 +32,4 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted |
 | [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted |
 | [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted |
+| [0014](0014-independent-modules.md) | Keep modules independent: only the server connects them | accepted |

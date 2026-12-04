@@ -106,12 +106,13 @@ pub struct Account {
     pub name: String,
 }
 
-/// The users the identity module signs in. Implemented on top of the users
-/// module's contract.
+/// The users the identity module signs in. In the server, they are the
+/// users module's, through a bridge.
 #[async_trait]
 pub trait UserAccounts: Send + Sync {
-    /// Creates a user. Fails as the users module does: `users.invalid_email`,
-    /// `users.invalid_name` or `users.email_taken`.
+    /// Creates a user. Fails with the errors of whoever keeps the users,
+    /// which callers see as they are: with the users module,
+    /// `users.invalid_email`, `users.invalid_name` or `users.email_taken`.
     async fn register(&self, email: &str, name: &str) -> Result<Account, AppError>;
 
     async fn find(&self, id: Uuid) -> Result<Option<Account>, AppError>;
@@ -120,9 +121,8 @@ pub trait UserAccounts: Send + Sync {
     async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError>;
 }
 
-/// Sends the identity module's emails. Implemented on top of the
-/// notifications module's contract; the adapter writes the text and builds
-/// the links.
+/// Sends the identity module's emails. `EmailIdentityMailer` writes them,
+/// links included, and posts them to an [`EmailOutbox`].
 #[async_trait]
 pub trait IdentityMailer: Send + Sync {
     async fn send_email_verification(
@@ -132,4 +132,32 @@ pub trait IdentityMailer: Send + Sync {
     ) -> Result<(), AppError>;
 
     async fn send_password_reset(&self, to: &Account, token: &SecretToken) -> Result<(), AppError>;
+}
+
+/// An email, written and ready to deliver.
+///
+/// Its `Debug` output leaves out the body, which can hold a link with a
+/// secret token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutgoingEmail {
+    pub to: String,
+    pub subject: String,
+    pub body: String,
+}
+
+impl std::fmt::Debug for OutgoingEmail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutgoingEmail")
+            .field("to", &self.to)
+            .field("subject", &self.subject)
+            .field("body", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Where the identity module's emails go to be delivered. In the server,
+/// that is the notifications module's outbox, through a bridge.
+#[async_trait]
+pub trait EmailOutbox: Send + Sync {
+    async fn send(&self, email: OutgoingEmail) -> Result<(), AppError>;
 }

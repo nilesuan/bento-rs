@@ -21,8 +21,8 @@ pub use error::IdentityError;
 pub use one_time::{OneTimeToken, TokenPurpose};
 pub use password::{Password, PasswordHash};
 pub use ports::{
-    AccessClaims, AccessTokens, Account, CredentialRepository, IdentityMailer,
-    OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository, UserAccounts,
+    AccessClaims, AccessTokens, Account, CredentialRepository, EmailOutbox, IdentityMailer,
+    OneTimeTokenRepository, OutgoingEmail, PasswordHasher, RefreshTokenRepository, UserAccounts,
 };
 pub use session::{RefreshToken, RefreshTokenState, SessionId};
 pub use token::{SecretToken, TokenHash};

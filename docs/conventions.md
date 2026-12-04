@@ -13,7 +13,8 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 | Bundle of a module's use cases | `<Module>UseCases` | `UsersUseCases` |
 | Storage port | `<Noun>Repository` | `OrderRepository` |
 | Lookup port | a role noun from the module's own vocabulary | `CustomerDirectory` |
-| Adapter | technology or source, then the port | `PgUserRepository`, `InMemoryUserRepository`, `UsersCustomerDirectory` |
+| Adapter | technology or source, then the port | `PgUserRepository`, `InMemoryUserRepository`, `CachedCustomerDirectory` |
+| Bridge | the module it calls, then the port, in `server/src/bridges/<module whose port it is>.rs` | `UsersCustomerDirectory` in `bridges/orders.rs` |
 | Wire type | `<Entity>Dto`, `<UseCase>Request` | `UserDto`, `PlaceOrderRequest` |
 | GraphQL type name | set explicitly, without the `Dto` suffix | `#[graphql(name = "User")]` |
 | Error code | `<module>.<snake_case>` | `orders.already_cancelled` |
@@ -45,7 +46,7 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 - Who may do what belongs in policies, not in code: no `if actor is admin`. Ownership is a condition (`"orders:CustomerId": "${principal:Id}"`) in a built-in policy attached to `authenticated`.
 - Declare every action, resource type and condition key in `MODULE_ACCESS`; the access module refuses policies that name anything else.
 - Built-in policies are JSON files in `domain/policies/`, registered in `MODULE_ACCESS` with the roles they are attached to (`attach_to`). Changing the file changes the policy at the next startup.
-- Calls between modules, through contracts, carry no actor. The module that the caller called decides.
+- Calls between modules, through bridges, carry no actor. The module that the caller called decides.
 - `Actor::system()` is for the command line and background jobs only. It is allowed everything.
 
 ## Feature flags

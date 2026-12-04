@@ -6,7 +6,7 @@
 
 A Rust API boilerplate: a **modular monolith** built with **clean architecture**, serving **REST and GraphQL** from one binary, with accounts, IAM-style access policies, feature flags, email and file storage ready to use. It is designed to be extended by AI coding agents, with people reviewing.
 
-One box, separate compartments: every module owns its code and its data, and modules meet only through published contracts. The compiler and an architecture test keep it that way.
+One box, separate compartments: every module owns its code and its data, and no module depends on another. Only the server connects them, and the compiler and an architecture test keep it that way.
 
 ## What you get
 
@@ -112,7 +112,7 @@ mutation {
 
 ## Architecture
 
-Seven modules, each with its own code and data. They call each other only through contracts (dotted arrows):
+Seven modules, each with its own code and data. None of them depends on another: where one needs another, the server answers its port with a bridge (dotted arrows):
 
 ```mermaid
 flowchart LR
@@ -124,10 +124,10 @@ flowchart LR
     server --> orders["orders<br/>example"]
     server --> notifications["notifications<br/>email outbox"]
     server --> files["files<br/>uploads, local or S3"]
-    identity -.-> users
-    identity -.-> notifications
-    access -.-> users
-    orders -.-> users
+    identity -.->|bridged| users
+    identity -.->|bridged| notifications
+    access -.->|bridged| users
+    orders -.->|bridged| users
 ```
 
 Inside, every module has the same layers. Here is `orders` using `users`:
@@ -137,6 +137,7 @@ flowchart TB
     clients(["REST and GraphQL clients"]) --> server["server<br/>the bento binary: router, GraphQL schema, wiring"]
     server --> users
     server --> orders
+    server --> bridge["server/src/bridges/orders.rs<br/>UsersCustomerDirectory"]
     subgraph users["modules/users"]
         uapi["api"] --> uapp["application"] --> udom["domain"]
         uapp --> ucon["contracts"]
@@ -146,19 +147,20 @@ flowchart TB
         oapi["api"] --> oapp["application"] --> odom["domain"]
         oinf["infrastructure"] --> odom
     end
-    oinf -.->|only through the contract| ucon
+    bridge --> odom
+    bridge --> ucon
     uinf --> pgu[("Postgres schema users")]
     oinf --> pgo[("Postgres schema orders")]
 ```
 
-Every module also asks `access` what a caller may do, through a port in the shared kernel, so none of them depends on it.
+Every module also asks `access` what a caller may do, and `features` what is released, through ports in the shared kernel, so none of them depends on those either.
 
-Arrows are compile-time dependencies, and they point inward: the domain depends on nothing, and everything else depends on it. `orders` checks that a customer exists through `users`' contract, never its internals or its tables. `identity`, `access`, `notifications` and `files` are modules you keep; `orders` is an example to replace with your own.
+Arrows are compile-time dependencies, and they point inward: the domain depends on nothing, and everything else depends on it. `orders` checks that a customer exists through a port of its own, `CustomerDirectory`, which the server answers with `users`' contract: neither module knows the other, or the other's tables. `identity`, `access`, `notifications` and `files` are modules you keep; `orders` is an example to replace with your own.
 
 The design is described in [docs/architecture.md](docs/architecture.md), and the reasoning behind each choice in the [decision records](docs/adr/).
 
 ```text
-server/                  the bento binary: composition root, router, auth middleware, email worker, end-to-end tests
+server/                  the bento binary: composition root, bridges between modules, router, auth middleware, email worker, end-to-end tests
 shared/kernel/           AppError, Actor, the Authorizer and FeatureFlags ports, Clock, PageRequest (no I/O)
 shared/platform/         configuration, logging, each module's database and cache, migrations
 shared/web/              error mapping for REST and GraphQL, request extractors, the caller
@@ -168,7 +170,7 @@ modules/features/        feature flags: who each feature is on for
 modules/notifications/   email outbox and delivery
 modules/files/           uploads: records in Postgres, contents in a directory or S3
 modules/users/           users and their profiles (keep and extend)
-modules/orders/          example module: ownership, policies with conditions, a contract call (replace it)
+modules/orders/          example module: ownership, policies with conditions, a port another module answers (replace it)
 xtask/                   cargo xtask architecture | rename
 docs/                    architecture, conventions, testing, guides, decision records
 ```

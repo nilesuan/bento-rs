@@ -14,12 +14,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use kernel::{AppError, Clock, PageRequest, SystemClock};
 use orders_domain::{CustomerDirectory, CustomerId, Order, OrderRepository, OrderStatus};
-use orders_infrastructure::{
-    CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository, UsersCustomerDirectory,
-};
+use orders_infrastructure::{CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository};
 use platform::{cache::MemoryCache, testing::with_read_only_reader};
 use sqlx::PgPool;
-use users_contracts::{UserDirectory, UserSummary};
 use uuid::Uuid;
 
 /// Where orders are kept.
@@ -120,8 +117,9 @@ mod orders {
     }
 }
 
-/// Who the customers are: the users module's users, asked through its
-/// contract, with or without the orders cache in front.
+/// Who the customers are, with or without the orders cache in front. In
+/// the server, the users module answers through a bridge, which is tested
+/// there; here a plain directory stands in for it.
 mod customers {
     use super::*;
 
@@ -131,57 +129,49 @@ mod customers {
             someone_who_signs_up_later_is_a_customer_from_then_on,
         ];
 
+        // The stand-in itself: what every directory must do.
         #[tokio::test]
-        users() => Customers::new(|users| Arc::new(UsersCustomerDirectory::new(users)));
+        known() => Customers::new(|known| known);
 
         #[tokio::test]
-        cached() => Customers::new(|users| {
+        cached() => Customers::new(|known| {
             Arc::new(CachedCustomerDirectory::new(
-                Arc::new(UsersCustomerDirectory::new(users)),
+                known,
                 Arc::new(MemoryCache::default()),
             ))
         });
     }
 
-    /// The users module, as far as a directory can tell: who has signed up.
+    /// The customers someone has vouched for: who has signed up.
     #[derive(Default)]
-    struct Users(RwLock<HashSet<Uuid>>);
+    struct Known(RwLock<HashSet<Uuid>>);
 
     #[async_trait]
-    impl UserDirectory for Users {
-        async fn find_user(&self, id: Uuid) -> Result<Option<UserSummary>, AppError> {
-            let known = self.0.read().expect("not poisoned").contains(&id);
-            Ok(known.then(|| UserSummary {
-                id,
-                email: format!("{id}@example.com"),
-                name: "Ada".to_owned(),
-            }))
-        }
-
-        async fn find_user_by_email(&self, _email: &str) -> Result<Option<UserSummary>, AppError> {
-            Ok(None)
+    impl CustomerDirectory for Known {
+        async fn exists(&self, id: CustomerId) -> Result<bool, AppError> {
+            Ok(self.0.read().expect("not poisoned").contains(&id.as_uuid()))
         }
     }
 
-    /// A directory, and the users it answers about.
+    /// A directory, and the customers it answers about.
     struct Customers {
-        users: Arc<Users>,
+        known: Arc<Known>,
         directory: Arc<dyn CustomerDirectory>,
     }
 
     impl Customers {
         fn new(
-            directory: impl FnOnce(Arc<dyn UserDirectory>) -> Arc<dyn CustomerDirectory>,
+            directory: impl FnOnce(Arc<dyn CustomerDirectory>) -> Arc<dyn CustomerDirectory>,
         ) -> Self {
-            let users = Arc::new(Users::default());
+            let known = Arc::new(Known::default());
             Self {
-                directory: directory(users.clone()),
-                users,
+                directory: directory(known.clone()),
+                known,
             }
         }
 
         fn sign_up(&self, id: Uuid) -> CustomerId {
-            self.users.0.write().expect("not poisoned").insert(id);
+            self.known.0.write().expect("not poisoned").insert(id);
             CustomerId::from_uuid(id)
         }
     }

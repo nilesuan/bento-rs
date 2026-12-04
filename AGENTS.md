@@ -36,6 +36,7 @@ Before you call a change done, run fmt, clippy and the tests. CI runs the same c
 ```text
 server/                  the binary and composition root
   src/modules.rs         wiring: which adapter implements each port
+  src/bridges/           one module's port, answered by another module: modules never depend on each other
   src/app.rs             HTTP router, middleware, health probes
   src/auth.rs            middleware: access token and address -> kernel::Actor for each request
   src/worker.rs          background delivery of queued notifications
@@ -54,7 +55,7 @@ modules/files/           uploads: records, and contents behind the BlobStore por
 modules/users/           example: users (extend it)
 modules/orders/          example: private data, ownership, policies with conditions (replace it)
 modules/<module>/
-  contracts/             the module's public interface; the only crate other modules may use (optional)
+  contracts/             what the module offers others: traits and plain data, used only by server's bridges (optional)
   domain/                entities, value objects, domain errors and their codes, ports (traits),
                          authorization.rs (actions, resources, condition keys: MODULE_ACCESS),
                          features.rs (the features it is releasing: FEATURES; optional)
@@ -73,7 +74,7 @@ The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), cli
 
 1. **Dependencies point inward.** Inside a module: `api → application → domain ← infrastructure`, and `application` may use its own `contracts`. The full table is in [docs/architecture.md](docs/architecture.md#the-dependency-rule).
 2. **Inner layers stay pure.** `shared/kernel`, `contracts`, `domain` and `application` must not depend on axum, async-graphql, sqlx, tokio, tower or any other I/O crate. If you need I/O, define a trait (a port) in `domain` and implement it in `infrastructure`.
-3. **Modules meet only through contracts.** When module A needs module B, B exposes a trait and plain data types in `modules/b/contracts`. A defines the port it needs, in its own terms, in `a/domain`. `a/infrastructure` implements that port on top of B's contract, and `server/src/modules.rs` connects them. The worked example is orders → users: `orders_domain::CustomerDirectory` → `orders_infrastructure::UsersCustomerDirectory` → `users_contracts::UserDirectory`.
+3. **Modules never depend on each other.** No crate of a module depends on a crate of another module, not even in tests: each module builds, tests and can be removed on its own, and only `server` sees them all. When module A needs module B, A declares the port it needs, in its own words, in `a/domain`; B offers what it has, a trait and plain data types, in `modules/b/contracts`; and a bridge in `server/src/bridges/a.rs` implements A's port with B's contract. A bridge translates and delegates, nothing more. The worked example is orders → users: `orders_domain::CustomerDirectory` ← `bridges::orders::UsersCustomerDirectory` → `users_contracts::UserDirectory`. What every module needs is a port in `shared/kernel` instead (`Authorizer`, `FeatureFlags`), implemented by one module and handed to all by `server`.
 4. **Modules own their data.** Each module has its own Postgres schema, which holds its tables and its migration history (`<module>._sqlx_migrations`, configured in `infrastructure/sqlx.toml`). Never query, join or add a foreign key to another module's tables: a module may have a database of its own (`<MODULE>_DATABASE_URL`). Postgres adapters take a `platform::database::Database`: write, and read what must be current, through `writer()`; read only what may lag a moment, such as lists, through `reader()`.
 5. **Only `server` picks implementations.** Use cases receive ports as `Arc<dyn Trait>`. Concrete types are chosen in `server/src/modules.rs`, nowhere else.
 6. **One error type.** Ports and use cases return `kernel::AppError`. Each module's domain error enum converts into it, and that `From` impl defines the module's stable error codes (`users.email_taken`). Codes are part of the API: never change or reuse one that has shipped. For unexpected failures use `AppError::internal(source)`: the source is logged and the client only sees "internal error".
@@ -82,7 +83,7 @@ The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), cli
 9. **REST and GraphQL stay in step.** Both use the same wire types from `api/src/dto.rs`, camelCase in both. A new use case usually gets a REST route and a GraphQL field. Uploads are the exception: a GraphQL request is JSON, so file contents go over REST only (`POST /api/v1/files`).
 10. **Migrations are append-only.** Never edit a migration that has been merged. Add a new one named `<UTC timestamp>_<description>.sql` (`date -u +%Y%m%d%H%M%S`).
 11. **No `unwrap()` outside tests** (clippy enforces this). Use `?`, or `expect("why this cannot fail")` for real invariants.
-12. **Every implementation of a port behaves the same.** When you change a port, update every adapter, and add checks to the port's contract (`infrastructure/tests/contract.rs`), which `kernel::contract_tests!` runs against each of them.
+12. **Every implementation of a port behaves the same.** When you change a port, update every adapter, and add checks to the port's contract (`infrastructure/tests/contract.rs`), which `kernel::contract_tests!` runs against each of them. A bridge is tested next to it, in `server/src/bridges/`, against the module it calls.
 13. **Use cases authorize.** A use case that reads or changes data takes `actor: &Actor` as its first argument and asks its `Authorizer` before anything else but a feature check (rule 15): `self.authorizer.authorize(actor, &ACTION.on(resource)).await?`, or `authorize_or_hide(actor, &request, NotFound)` for someone's data, so that callers who may not see it get its 404. Take the acting user from the actor, never from a request field. Handlers pass `CurrentActor`, resolvers pass `graphql_actor(ctx)`. Actions, resource types and condition keys are declared in the module's `domain/src/authorization.rs` (`MODULE_ACCESS`). Who may do what is decided by policies, never by code that checks roles. See [docs/architecture.md](docs/architecture.md#security).
 14. **Secrets stay secret.** Passwords and tokens are stored only as hashes, never logged, and never in a `Debug` output: types that hold one implement `Debug` by hand and redact it.
 15. **Features are off by default.** Put behaviour behind a feature when it should reach users gradually, or be switched off without a deploy. A feature is a `kernel::Feature` declared in the module's `domain/src/features.rs` and listed in its `FEATURES`. The use case asks for it first, `self.features.require(actor, REORDER).await?`, so that while the feature is off for the caller the use case does not exist (`feature.unavailable`, 404). A feature is off until an admin turns it on, for everyone, a share of users or named users, and off whenever its rollout cannot be read. Nothing in code turns one on. Flags decide what is released, policies who may use it. Once a feature is on for everyone, delete it and its checks, and never reuse its name. See [docs/architecture.md](docs/architecture.md#feature-flags).
@@ -126,7 +127,7 @@ Caching is an adapter's concern: wrap the port in an adapter that takes the modu
 
 ### Add a module
 
-Follow [docs/guides/add-a-module.md](docs/guides/add-a-module.md). In short: copy `modules/orders` and rename it, give it its own schema in `sqlx.toml`, register its crates in the root `Cargo.toml`, then wire it into `server/src/modules.rs` (its name and migrations go in `migrations()`, its `MODULE_ACCESS` in `catalog()`, and its `FEATURES`, if it has any, in `feature_catalog()`), `app.rs` and `graphql.rs`.
+Follow [docs/guides/add-a-module.md](docs/guides/add-a-module.md). In short: copy `modules/orders` and rename it, give it its own schema in `sqlx.toml`, register its crates in the root `Cargo.toml`, then wire it into `server/src/modules.rs` (its name and migrations go in `migrations()`, its `MODULE_ACCESS` in `catalog()`, and its `FEATURES`, if it has any, in `feature_catalog()`), `app.rs` and `graphql.rs`. If it needs another module, give it a port and a bridge (rule 3).
 
 ### Add a dependency
 
@@ -153,4 +154,5 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 - Check a caller's roles in code (`if admin { … }`). Ask the authorizer, and let policies decide.
 - Check a feature in a handler, resolver or adapter, or turn one on in code. Use cases ask `FeatureFlags`, and only admins turn features on.
 - Use a feature to decide who may do something (that is what policies are for), or reuse the name of a removed feature: its old rollout would come back with it.
+- Depend on another module's crate, even in a test. Declare a port in your module, and bridge it in `server/src/bridges/`.
 - Mix unrelated changes in one pull request.

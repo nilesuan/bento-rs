@@ -9,6 +9,7 @@
 | Domain | `modules/*/domain/src/*.rs`, in `#[cfg(test)]` modules | rules and invariants | nothing |
 | Use case | `modules/*/application/src/*.rs` | orchestration, against in-memory adapters and fakes | nothing |
 | Adapter contract | `modules/*/infrastructure/tests/contract.rs` | every adapter of a port behaves the same: one suite of checks, run against each adapter (in memory, real Postgres, a temporary directory, S3) | `DATABASE_URL` for Postgres; S3Mock on localhost:9090 for S3 |
+| Bridge | `server/src/bridges/*.rs` | one module's port, answered by another module: run against that module, in memory | nothing |
 | API | `server/tests/api/` | routes, status codes, wire format, error format, GraphQL | nothing |
 | Schema snapshot | `server/tests/api/schema.rs` | GraphQL contract changes are deliberate | nothing |
 | Architecture | `xtask/tests/architecture.rs` | the dependency rule and the migration layout | nothing |

@@ -18,7 +18,7 @@ Names must not clash with other modules:
 - GraphQL: type names (`#[graphql(name = "...")]`) and query and mutation field names must be unique across all modules.
 - Access: the module name in `MODULE_ACCESS` is the prefix of its actions and resources (`billing:`), and policy names must be unique across modules.
 
-Keep `users-contracts` in `billing/infrastructure/Cargo.toml`, with an adapter like `UsersCustomerDirectory`, only if billing needs the users module. Otherwise delete both.
+Orders needs the users module for its customers, and the copy brings its side of that: the `CustomerDirectory` port and `CachedCustomerDirectory`. Keep them, renamed, only if billing needs users too, with a bridge for it in the server (step 4). Otherwise delete them. Never add another module's crate to billing's `Cargo.toml`: the architecture test refuses it, even as a dev-dependency.
 
 ## 2. Register the crates
 
@@ -63,6 +63,7 @@ Every table goes in the module's schema (`CREATE TABLE billing.invoices (...)`).
 
 - `server/Cargo.toml`: depend on `billing-domain`, `billing-application`, `billing-infrastructure` and `billing-api`.
 - `server/src/modules.rs`:
+  - if billing needs another module, implement billing's port in a bridge, `server/src/bridges/billing.rs` (with `pub mod billing;` in `server/src/bridges.rs`), using that module's contract, as `bridges/orders.rs` does for orders, and give it to `BillingUseCases::new`;
   - add the module's repository to `Adapters` (`invoices: Arc<dyn InvoiceRepository>`), and create it in `Modules::postgres` on the module's database (`PgInvoiceRepository::new(database("billing")?)`) and in `Modules::in_memory` (`InMemoryInvoiceRepository::default()`);
   - build `BillingUseCases::new(authorizer.clone(), ...)` in `wire`, and return it in a new `pub billing: BillingUseCases` field of `Modules`;
   - add `billing_domain::authorization::MODULE_ACCESS` to `catalog()`, so that policies may name billing's actions and the module's built-in policies are installed;
@@ -96,7 +97,7 @@ The next startup installs them, and the access module refuses any that names an 
 
 ## 6. Expose a contract (optional)
 
-If another module will need billing, add `modules/billing/contracts` (start from `modules/users/contracts`): a trait plus plain data types, never domain types. Contract methods take no actor: the calling module has already checked its caller. Implement the trait in `billing-application`, the way `UserDirectoryService` does, and register the crate as in step 2. `server/src/modules.rs` then passes the implementation to the consuming module's infrastructure adapter. The consumer still defines its own port; see [Talking to another module](../architecture.md#talking-to-another-module).
+If another module will need billing, add `modules/billing/contracts` (start from `modules/users/contracts`): a trait plus plain data types, never domain types. Contract methods take no actor: the calling module has already checked its caller. Implement the trait in `billing-application`, the way `UserDirectoryService` does, and register the crate as in step 2. Only `server` uses it: the consuming module defines its own port, and a bridge in `server/src/bridges/` implements that port with billing's contract. See [Talking to another module](../architecture.md#talking-to-another-module).
 
 ## 7. Test and check
 

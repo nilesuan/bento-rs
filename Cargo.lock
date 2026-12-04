@@ -61,7 +61,6 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
- "users-contracts",
  "uuid",
 ]
 
@@ -1763,13 +1762,11 @@ dependencies = [
  "identity-domain",
  "jsonwebtoken",
  "kernel",
- "notifications-contracts",
  "platform",
  "serde",
  "sqlx",
  "thiserror",
  "tokio",
- "users-contracts",
  "uuid",
 ]
 
@@ -2311,7 +2308,6 @@ dependencies = [
  "sqlx",
  "tokio",
  "tracing",
- "users-contracts",
  "uuid",
 ]
 
@@ -3177,6 +3173,7 @@ dependencies = [
  "anyhow",
  "async-graphql",
  "async-graphql-axum",
+ "async-trait",
  "axum",
  "chrono",
  "dotenvy",

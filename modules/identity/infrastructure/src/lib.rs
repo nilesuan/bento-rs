@@ -2,25 +2,26 @@
 //!
 //! - Passwords: [`Argon2PasswordHasher`]. Access tokens: [`JwtAccessTokens`].
 //! - Stores: `Pg*Repository` (Postgres) and `InMemory*Repository`.
-//! - Other modules, through their contracts: [`UsersAccounts`] (users) and
-//!   [`NotificationsIdentityMailer`] (notifications), which writes the
-//!   emails.
+//! - Emails: [`EmailIdentityMailer`] writes them and posts them to the
+//!   `EmailOutbox` port.
+//!
+//! The ports that other modules answer (`UserAccounts`, `EmailOutbox`) are
+//! implemented in `server`, which bridges modules: this crate depends on no
+//! other module.
 
 mod jwt;
 mod mailer;
 mod memory;
 mod passwords;
 mod postgres;
-mod users;
 
 pub use jwt::{AccessTokenSetupError, JwtAccessTokens};
-pub use mailer::NotificationsIdentityMailer;
+pub use mailer::EmailIdentityMailer;
 pub use memory::{
     InMemoryCredentialRepository, InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository,
 };
 pub use passwords::Argon2PasswordHasher;
 pub use postgres::{PgCredentialRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository};
-pub use users::UsersAccounts;
 
 use sqlx::migrate::Migrator;
 

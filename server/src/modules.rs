@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use access_application::{AccessPorts, AccessUseCases};
 use access_domain::{Catalog, PolicyRepository, PolicySource, RoleRepository};
-use access_infrastructure::{InMemoryAccessStore, PgAccessStore, UsersKnownUsers};
+use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
 use anyhow::Context;
 use chrono::TimeDelta;
 use features_application::FeaturesUseCases;
@@ -16,9 +16,9 @@ use identity_domain::{
     CredentialRepository, OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository,
 };
 use identity_infrastructure::{
-    Argon2PasswordHasher, InMemoryCredentialRepository, InMemoryOneTimeTokenRepository,
-    InMemoryRefreshTokenRepository, JwtAccessTokens, NotificationsIdentityMailer,
-    PgCredentialRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository, UsersAccounts,
+    Argon2PasswordHasher, EmailIdentityMailer, InMemoryCredentialRepository,
+    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, JwtAccessTokens,
+    PgCredentialRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository,
 };
 use kernel::{Clock, FeatureFlags};
 use notifications_application::{NotificationsUseCases, NotifierService};
@@ -27,9 +27,7 @@ use notifications_domain::{EmailSender, NotificationRepository};
 use notifications_infrastructure::{InMemoryNotificationRepository, PgNotificationRepository};
 use orders_application::OrdersUseCases;
 use orders_domain::{CustomerDirectory, OrderRepository};
-use orders_infrastructure::{
-    CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository, UsersCustomerDirectory,
-};
+use orders_infrastructure::{CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository};
 use platform::{
     cache::{Cache, MemoryCache},
     config::Config,
@@ -41,6 +39,12 @@ use users_application::{UserDirectoryService, UserRegistryService, UsersUseCases
 use users_contracts::{UserDirectory, UserRegistry};
 use users_domain::UserRepository;
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
+
+use crate::bridges::{
+    access::UsersKnownUsers,
+    identity::{NotificationsEmailOutbox, UsersAccounts},
+    orders::UsersCustomerDirectory,
+};
 
 /// Every module's use cases, wired to concrete adapters.
 ///
@@ -217,7 +221,11 @@ impl Modules {
         settings: &Settings,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
-        // notifications: other modules queue messages through its contract.
+        // Modules never depend on each other: where one needs another, a
+        // bridge (crate::bridges) answers its port with the other's contract.
+
+        // notifications: bridges queue other modules' messages through its
+        // contract.
         let notifications =
             NotificationsUseCases::new(adapters.notifications, adapters.email, clock.clone());
         let notifier: Arc<dyn Notifier> =
@@ -227,7 +235,7 @@ impl Modules {
             Arc::new(UserDirectoryService::new(adapters.users.clone()));
 
         // access: its authorizer decides what callers may do, in every
-        // module. It checks that users exist through the users contract.
+        // module. Roles go to the users module's users, through a bridge.
         let access = AccessUseCases::new(
             AccessPorts {
                 policies: adapters.policies,
@@ -268,8 +276,8 @@ impl Modules {
         let user_registry: Arc<dyn UserRegistry> =
             Arc::new(UserRegistryService::new(users.register_user.clone()));
 
-        // orders: its CustomerDirectory port is answered through the users
-        // contract, and the customers it finds are remembered in its cache.
+        // orders: its customers are the users module's users, through a
+        // bridge, and the ones it finds are remembered in its cache.
         let customers: Arc<dyn CustomerDirectory> = Arc::new(CachedCustomerDirectory::new(
             Arc::new(UsersCustomerDirectory::new(user_directory.clone())),
             adapters.orders_cache,
@@ -285,7 +293,8 @@ impl Modules {
         // files: records and contents, each behind its own port.
         let files = FilesUseCases::new(authorizer, adapters.files, adapters.blobs, clock.clone());
 
-        // identity: users and notifications, each through its contract.
+        // identity: its accounts are the users module's users, and its
+        // emails go to the notifications module's outbox, through bridges.
         let access_tokens =
             JwtAccessTokens::new(settings.jwt_secret.as_bytes(), &settings.jwt_issuer)
                 .context("invalid AUTH_JWT_SECRET")?;
@@ -297,8 +306,8 @@ impl Modules {
                 passwords: adapters.passwords,
                 access_tokens: Arc::new(access_tokens),
                 accounts: Arc::new(UsersAccounts::new(user_directory.clone(), user_registry)),
-                mailer: Arc::new(NotificationsIdentityMailer::new(
-                    notifier,
+                mailer: Arc::new(EmailIdentityMailer::new(
+                    Arc::new(NotificationsEmailOutbox::new(notifier)),
                     &settings.web_url,
                 )),
                 clock,

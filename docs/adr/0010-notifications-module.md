@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-04
+- Amended by [0014](0014-independent-modules.md): other modules reach the notifier through bridges in the server; identity's emails are written by `EmailIdentityMailer`
 
 ## Context
 

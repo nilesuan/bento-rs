@@ -1,0 +1,158 @@
+//! The identity module's ports, answered by other modules.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use identity_domain::{Account, EmailOutbox, OutgoingEmail, UserAccounts};
+use kernel::AppError;
+use notifications_contracts::{EmailMessage, Notifier};
+use users_contracts::{UserDirectory, UserRegistry, UserSummary};
+use uuid::Uuid;
+
+/// Identity's [`UserAccounts`], answered by the users module: the people
+/// who sign in are its users. Its errors reach callers as they are, so
+/// signing up with a taken email is `users.email_taken`.
+pub struct UsersAccounts {
+    directory: Arc<dyn UserDirectory>,
+    registry: Arc<dyn UserRegistry>,
+}
+
+impl UsersAccounts {
+    pub fn new(directory: Arc<dyn UserDirectory>, registry: Arc<dyn UserRegistry>) -> Self {
+        Self {
+            directory,
+            registry,
+        }
+    }
+}
+
+fn account(user: UserSummary) -> Account {
+    Account {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+    }
+}
+
+#[async_trait]
+impl UserAccounts for UsersAccounts {
+    async fn register(&self, email: &str, name: &str) -> Result<Account, AppError> {
+        self.registry.register_user(email, name).await.map(account)
+    }
+
+    async fn find(&self, id: Uuid) -> Result<Option<Account>, AppError> {
+        Ok(self.directory.find_user(id).await?.map(account))
+    }
+
+    async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError> {
+        Ok(self.directory.find_user_by_email(email).await?.map(account))
+    }
+}
+
+/// Identity's [`EmailOutbox`], answered by the notifications module: an
+/// email is queued in its outbox, and its worker delivers it.
+pub struct NotificationsEmailOutbox {
+    notifier: Arc<dyn Notifier>,
+}
+
+impl NotificationsEmailOutbox {
+    pub fn new(notifier: Arc<dyn Notifier>) -> Self {
+        Self { notifier }
+    }
+}
+
+#[async_trait]
+impl EmailOutbox for NotificationsEmailOutbox {
+    async fn send(&self, email: OutgoingEmail) -> Result<(), AppError> {
+        self.notifier
+            .send_email(EmailMessage {
+                to: email.to,
+                subject: email.subject,
+                body: email.body,
+            })
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::bridges::testing::Users;
+
+    #[tokio::test]
+    async fn accounts_are_the_users_modules_users() {
+        let users = Users::default();
+        let accounts = UsersAccounts::new(users.directory.clone(), users.registry.clone());
+
+        let ada = accounts
+            .register("ada@example.com", "Ada Lovelace")
+            .await
+            .unwrap();
+
+        assert_eq!(ada.email, "ada@example.com");
+        assert_eq!(ada.name, "Ada Lovelace");
+        assert_eq!(accounts.find(ada.id).await.unwrap(), Some(ada.clone()));
+        assert_eq!(
+            accounts.find_by_email("ADA@example.com").await.unwrap(),
+            Some(ada)
+        );
+        assert_eq!(accounts.find(Uuid::now_v7()).await.unwrap(), None);
+        assert_eq!(
+            accounts.find_by_email("bob@example.com").await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn the_users_modules_errors_reach_callers_as_they_are() {
+        let users = Users::default();
+        let accounts = UsersAccounts::new(users.directory.clone(), users.registry.clone());
+        users.sign_up("ada@example.com").await;
+
+        let taken = accounts
+            .register("ada@example.com", "Ada")
+            .await
+            .unwrap_err();
+        let invalid = accounts.register("not an email", "Ada").await.unwrap_err();
+
+        assert_eq!(taken.code(), "users.email_taken");
+        assert_eq!(invalid.code(), "users.invalid_email");
+    }
+
+    #[derive(Default)]
+    struct Recorded(Mutex<Vec<EmailMessage>>);
+
+    #[async_trait]
+    impl Notifier for Recorded {
+        async fn send_email(&self, message: EmailMessage) -> Result<(), AppError> {
+            self.0.lock().unwrap().push(message);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_email_is_queued_as_identity_wrote_it() {
+        let notifier = Arc::new(Recorded::default());
+        let outbox = NotificationsEmailOutbox::new(notifier.clone());
+
+        outbox
+            .send(OutgoingEmail {
+                to: "ada@example.com".to_owned(),
+                subject: "Confirm your email address".to_owned(),
+                body: "Hi Ada".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *notifier.0.lock().unwrap(),
+            [EmailMessage {
+                to: "ada@example.com".to_owned(),
+                subject: "Confirm your email address".to_owned(),
+                body: "Hi Ada".to_owned(),
+            }]
+        );
+    }
+}

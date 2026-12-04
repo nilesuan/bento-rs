@@ -28,14 +28,14 @@ The first three are named after what they manage, not after the verbs "authentic
 
 | Crate | Role |
 | --- | --- |
-| `server` | The binary and **composition root**: wires modules to adapters, builds the router and the GraphQL schema, owns startup, shutdown and health. |
+| `server` | The binary and **composition root**: wires modules to adapters, bridges modules to each other, builds the router and the GraphQL schema, owns startup, shutdown and health. |
 | `shared/kernel` | What every module agrees on: `AppError`/`ErrorKind`, `Actor` (who is calling), `Authorizer` (the port that decides what they may do), `FeatureFlags` (the port that says which features are on for them), `Clock`, `PageRequest`. No I/O. |
 | `shared/platform` | Runtime plumbing: configuration, telemetry, each module's database (a writer and a reader) and cache (the `Cache` port, in memory or Redis), and the migration runner. |
 | `shared/web` | Transport helpers: problem-details errors, GraphQL error mapping, extractors, the caller (`CurrentActor`, `graphql_actor`). |
-| `modules/<m>/contracts` | The module's public interface: traits and plain data types. Optional. |
+| `modules/<m>/contracts` | What the module offers other modules: traits and plain data types, which only `server`'s bridges use. Optional. |
 | `modules/<m>/domain` | Entities, value objects, rules, domain errors, and the **ports** (traits) the domain needs. |
 | `modules/<m>/application` | Use cases. They orchestrate the domain through ports. |
-| `modules/<m>/infrastructure` | **Adapters** that implement the ports: Postgres, in-memory, other modules' contracts. Owns the migrations. |
+| `modules/<m>/infrastructure` | **Adapters** that implement the ports: Postgres, in-memory, S3, caches. Owns the migrations. |
 | `modules/<m>/api` | Transport adapters: REST routes and GraphQL resolvers. |
 | `xtask` | Repository tooling: the architecture check and `rename`. |
 
@@ -57,7 +57,7 @@ flowchart LR
     server --> infrastructure
 ```
 
-What each crate may depend on (normal dependencies; tests may use anything):
+What each crate may depend on (normal dependencies; a test may use any crate of its own module, and the shared ones):
 
 | Crate | May depend on these workspace crates |
 | --- | --- |
@@ -66,10 +66,12 @@ What each crate may depend on (normal dependencies; tests may use anything):
 | `<m>/contracts` | `kernel` |
 | `<m>/domain` | `kernel` |
 | `<m>/application` | `kernel`, its own `domain` and `contracts` |
-| `<m>/infrastructure` | `kernel`, `platform`, its own `domain`, **other** modules' `contracts` |
+| `<m>/infrastructure` | `kernel`, `platform`, its own `domain` |
 | `<m>/api` | `kernel`, `web`, its own `application` |
 | `server` | anything |
 | `xtask` | none |
+
+No crate of a module depends on a crate of another module, not even as a dev-dependency: a module builds and tests on its own. Only `server` sees every module, and connects them ([Talking to another module](#talking-to-another-module)).
 
 In addition, `kernel`, `contracts`, `domain` and `application` must not depend on framework or I/O crates (axum, async-graphql, sqlx, tokio, tower, lettre, …). The list is `FRAMEWORK_CRATES` in `xtask/src/architecture.rs`.
 
@@ -114,37 +116,43 @@ The use cases take an `Arc<dyn BlobStore>`, and `server/src/main.rs` builds one 
 
 ## Talking to another module
 
-Modules never use each other's internals. When orders needs to know whether a customer exists:
+Modules never depend on each other, not even in tests ([ADR 0014](adr/0014-independent-modules.md)), so each one builds, tests and can be removed or copied into another project on its own. When orders needs to know whether a customer exists:
 
 ```mermaid
 flowchart LR
-    od["orders-domain<br/>CustomerDirectory (port)"]
-    oa["orders-application<br/>PlaceOrder"] --> od
-    oi["orders-infrastructure<br/>UsersCustomerDirectory"] --> od
-    oi --> uc["users-contracts<br/>UserDirectory"]
-    ua["users-application<br/>UserDirectoryService"] --> uc
+    subgraph orders["modules/orders"]
+        oa["orders-application<br/>PlaceOrder"] --> od["orders-domain<br/>CustomerDirectory (port)"]
+    end
+    subgraph users["modules/users"]
+        ua["users-application<br/>UserDirectoryService"] --> uc["users-contracts<br/>UserDirectory"]
+    end
+    subgraph server["server"]
+        b["bridges::orders<br/>UsersCustomerDirectory"]
+    end
+    b --> od
+    b --> uc
 ```
 
-1. `users-contracts` publishes `UserDirectory` and `UserSummary`: plain data, no domain types.
-2. `users-application` implements it (`UserDirectoryService`).
-3. `orders-domain` states its own need in its own terms: `CustomerDirectory::exists`.
-4. `orders-infrastructure` implements that port on top of the users contract (`UsersCustomerDirectory`).
-5. `server/src/modules.rs` connects them.
+1. `orders-domain` states what it needs, in its own words: `CustomerDirectory::exists`.
+2. `users-contracts` publishes what users offers: `UserDirectory` and `UserSummary`, plain data with no domain types. `users-application` implements it (`UserDirectoryService`).
+3. `server/src/bridges/orders.rs` implements orders' port with users' contract (`UsersCustomerDirectory`), and `server/src/modules.rs` plugs it in.
 
-The coupling is a single adapter. Users can change its internals freely; orders keeps its own vocabulary; and if users ever becomes a separate service, only `UsersCustomerDirectory` changes. See [ADR 0003](adr/0003-modules-communicate-through-contracts.md).
+Neither module knows the other. Users can change its internals freely, orders keeps its own vocabulary, and if users becomes a separate service, or a project keeps its users elsewhere, only the bridge changes. A bridge translates and delegates: it holds no rules and no wording. It is tested in the server, against the module it calls, in memory.
 
-Every link between modules follows this pattern:
+Every link between modules is a bridge:
 
-| Module | Needs (its port) | From (the contract) | Adapter |
+| Module | Needs (its port) | From (the contract) | Bridge, in `server/src/bridges/` |
 | --- | --- | --- | --- |
-| orders | `CustomerDirectory` | `users_contracts::UserDirectory` | `UsersCustomerDirectory` |
-| access | `KnownUsers` | `users_contracts::UserDirectory` | `UsersKnownUsers` |
-| identity | `UserAccounts` | `users_contracts::{UserDirectory, UserRegistry}` | `UsersAccounts` |
-| identity | `IdentityMailer` | `notifications_contracts::Notifier` | `NotificationsIdentityMailer` |
+| orders | `CustomerDirectory` | `users_contracts::UserDirectory` | `orders::UsersCustomerDirectory` |
+| access | `KnownUsers` | `users_contracts::UserDirectory` | `access::UsersKnownUsers` |
+| identity | `UserAccounts` | `users_contracts::{UserDirectory, UserRegistry}` | `identity::UsersAccounts` |
+| identity | `EmailOutbox` | `notifications_contracts::Notifier` | `identity::NotificationsEmailOutbox` |
 
-Authorization follows the same idea one level down. `kernel::Authorizer` is a port that every module's use cases depend on, and the access module implements (`PolicyAuthorizer`); `server` hands the one instance to every module. In return, each module tells the access module what can be asked of it, its `MODULE_ACCESS`, which `server::modules::catalog()` collects. No module depends on `access`.
+Identity writes its own emails: `EmailIdentityMailer`, in its infrastructure, puts the words and links together and posts the result to identity's `EmailOutbox`, which the bridge hands to the notifications module. A new email changes identity only.
 
-Contract calls carry no actor: the calling module has already decided that its caller may do what it is doing. They are synchronous, and there is no transaction across modules, so a use case that writes to two modules must survive a failure between the two writes (sign-up does; see [ADR 0008](adr/0008-identity-module.md)). Asynchronous integration events between modules are not included yet.
+What every module needs is a port in the shared kernel instead, implemented by one module, which `server` hands to all of them: `kernel::Authorizer`, implemented by the access module (`PolicyAuthorizer`), and `kernel::FeatureFlags`, by the features module (`RolloutFlags`). In return, each module declares what can be asked of it (`MODULE_ACCESS`) and what it is releasing (`FEATURES`), which `server::modules::catalog()` and `feature_catalog()` collect. No module depends on `access` or `features`.
+
+Calls between modules carry no actor: the calling module has already decided that its caller may do what it is doing. They are synchronous, and there is no transaction across modules, so a use case that writes to two modules must survive a failure between the two writes (sign-up does; see [ADR 0008](adr/0008-identity-module.md)). Asynchronous integration events between modules are not included yet.
 
 ## Security
 
@@ -290,7 +298,7 @@ The port follows the model of [OpenFeature](https://openfeature.dev), the open s
 
 ## Notifications
 
-Other modules send messages through `notifications_contracts::Notifier`. Sending does not talk to a mail server: it adds a row to the module's outbox (`notifications.notifications`). A worker in `bento serve` (`server/src/worker.rs`) delivers what is due every 5 seconds:
+The notifications module offers `notifications_contracts::Notifier`, which other modules reach through a bridge (identity's `EmailOutbox`). Sending does not talk to a mail server: it adds a row to the module's outbox (`notifications.notifications`). A worker in `bento serve` (`server/src/worker.rs`) delivers what is due every 5 seconds:
 
 - A failed delivery is retried after 1, 2, 4, 8 minutes, up to 5 attempts, then marked failed. Errors the server reports as permanent (an unknown mailbox) fail at once.
 - Each batch is claimed with `FOR UPDATE SKIP LOCKED` and a 5-minute lease, so several instances can run workers side by side, and a notification held by a worker that crashed is retried when its lease ends.
@@ -313,6 +321,7 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 `server` is the only crate that sees everything:
 
 - `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(resources, email, blobs, settings, clock)` in production, where `resources` holds each module's database and cache, and `Modules::in_memory(email, clock)` for tests and demos. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), `feature_catalog()` every feature the modules declare (`FEATURES`), and `migrations()` lists every module by name, with its migrations.
+- `src/bridges/` answers one module's ports with another module's contracts, one file per module whose ports it answers.
 - `src/app.rs` mounts each module's REST router, `/graphql` and the health probes, and adds middleware.
 - `src/auth.rs` is the middleware that turns a request's access token and address into its `Actor`.
 - `src/graphql.rs` merges each module's query and mutation objects into one schema (`MergedObject`).
@@ -322,7 +331,7 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 ## Data
 
 - **PostgreSQL, one schema per module.** A module's tables and its migration history (`<module>._sqlx_migrations`) live in its own schema, configured in `infrastructure/sqlx.toml`. Migration versions never collide across modules.
-- **No cross-module joins or foreign keys.** A module refers to another module's data by id only (`orders.customer_id`) and asks the owner through its contract.
+- **No cross-module joins or foreign keys.** A module refers to another module's data by id only (`orders.customer_id`), and asks about it through a port of its own, which a bridge answers.
 - **Migrations** are SQL files in `infrastructure/migrations/`, embedded into the binary at compile time (`sqlx::migrate!`). They are applied at startup (`DATABASE_RUN_MIGRATIONS=true`) or with `bento migrate`, in the order given by `server::migrations()`, each module's to its own database.
 - **Runtime-checked queries** (`sqlx::query_as` and `FromRow`), so building never needs a database. Postgres tests cover the SQL. See [ADR 0005](adr/0005-postgres-schema-per-module.md).
 - **Time** comes from `Clock`. `SystemClock` truncates to microseconds, Postgres' precision, so values survive a round trip.

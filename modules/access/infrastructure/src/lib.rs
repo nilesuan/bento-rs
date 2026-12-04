@@ -1,12 +1,12 @@
-//! Adapters for the access domain's ports.
+//! Adapters for the access domain's ports. `KnownUsers` is answered by the
+//! users module, through a bridge in `server`: this crate depends on no
+//! other module.
 
 mod memory;
 mod postgres;
-mod users;
 
 pub use memory::InMemoryAccessStore;
 pub use postgres::PgAccessStore;
-pub use users::UsersKnownUsers;
 
 use sqlx::migrate::Migrator;
 

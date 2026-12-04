@@ -48,6 +48,7 @@ users-contracts.workspace = true
 users-domain.workspace = true
 users-infrastructure.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 async-graphql.workspace = true
 async-graphql-axum.workspace = true
 axum.workspace = true
@@ -60,10 +61,10 @@ tokio.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
-uuid.workspace = true
 
 [lints]
 workspace = true

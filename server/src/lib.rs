@@ -9,6 +9,7 @@
 
 mod app;
 mod auth;
+mod bridges;
 mod graphql;
 mod modules;
 mod worker;

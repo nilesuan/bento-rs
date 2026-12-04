@@ -89,8 +89,8 @@ pub struct CallerPolicies {
 }
 
 /// Tells the access module whether a user exists, so roles are only given
-/// to real users. `access-infrastructure` implements it on top of
-/// `users-contracts`.
+/// to real users. In the server, the users module answers, through a
+/// bridge (`server/src/bridges/access.rs`).
 #[async_trait]
 pub trait KnownUsers: Send + Sync {
     async fn exists(&self, user_id: Uuid) -> Result<bool, AppError>;
