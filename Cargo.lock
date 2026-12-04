@@ -1050,6 +1050,59 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "features-api"
+version = "0.1.0"
+dependencies = [
+ "async-graphql",
+ "axum",
+ "chrono",
+ "features-application",
+ "serde",
+ "uuid",
+ "web",
+]
+
+[[package]]
+name = "features-application"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "features-domain",
+ "features-infrastructure",
+ "kernel",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "features-domain"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "kernel",
+ "sha2",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "features-infrastructure"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "features-domain",
+ "kernel",
+ "platform",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "ff"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3127,6 +3180,10 @@ dependencies = [
  "axum",
  "chrono",
  "dotenvy",
+ "features-api",
+ "features-application",
+ "features-domain",
+ "features-infrastructure",
  "files-api",
  "files-application",
  "files-domain",

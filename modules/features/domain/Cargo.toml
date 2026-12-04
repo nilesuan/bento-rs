@@ -1,0 +1,20 @@
+[package]
+name = "features-domain"
+description = "Features domain: the features being released, who each one is on for, and the port that keeps rollouts. No I/O, no frameworks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kernel.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

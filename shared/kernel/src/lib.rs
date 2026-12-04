@@ -7,6 +7,7 @@ mod actor;
 mod authorization;
 mod clock;
 mod error;
+mod features;
 mod page;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -17,4 +18,5 @@ pub use authorization::{
 };
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use error::{AppError, ErrorKind};
+pub use features::{Feature, FeatureFlags};
 pub use page::PageRequest;

@@ -6,6 +6,29 @@ The input/output is a string in RFC3339 format.
 scalar DateTime
 
 """
+A feature that is being released, and who it is on for.
+"""
+type Feature {
+	"""
+	`<module>:<Feature>`: `orders:Reorder`.
+	"""
+	name: String!
+	"""
+	What turning it on changes.
+	"""
+	description: String!
+	rollout: Rollout!
+	"""
+	When its rollout was last set. Null if it never was: it is off.
+	"""
+	updatedAt: DateTime
+	"""
+	Who set it. Null if no one has, or if the system did.
+	"""
+	updatedBy: UUID
+}
+
+"""
 A file's record. Its content is at `GET /api/v1/files/{id}/content`.
 """
 type File {
@@ -82,10 +105,23 @@ type Mutation {
 	"""
 	cancelOrder(id: UUID!): Order!
 	"""
+	Places the same order again for you: a new order with the total of
+	one you may read (`orders:GetOrder`, then `orders:PlaceOrder`). While
+	the `orders:Reorder` feature is off for you, it fails with
+	`NOT_FOUND`, as if it did not exist.
+	"""
+	reorder(id: UUID!): Order!
+	"""
 	Deletes one of your files, or any that a policy lets you delete
 	(`files:DeleteFile`): its record and its content. Returns true.
 	"""
 	deleteFile(id: UUID!): Boolean!
+	"""
+	Sets who a feature is on for, replacing what it was: an empty
+	rollout turns it off. Needs `features:UpdateFeature`. Applies from
+	the next request.
+	"""
+	updateFeature(name: String!, rollout: RolloutInput!): Feature!
 	"""
 	Creates a policy, or replaces an existing one's description and
 	document. Needs `access:PutPolicy` on `access:policy/<name>`.
@@ -250,6 +286,16 @@ type Query {
 	"""
 	files(ownerId: UUID, limit: Int, offset: Int): [File!]!
 	"""
+	Every feature that is being released, by name, and who it is on
+	for. Needs `features:ListFeatures`.
+	"""
+	features: [Feature!]!
+	"""
+	The names of the features that are on for you, by name. Every caller
+	may ask, signed in or not.
+	"""
+	enabledFeatures: [String!]!
+	"""
 	Every policy, by name. Needs `access:ListPolicies`.
 	"""
 	policies: [Policy!]!
@@ -300,6 +346,49 @@ type Role {
 	The names of the policies attached to it.
 	"""
 	policies: [String!]!
+}
+
+"""
+Who a feature is on for: anyone that one of these includes. All empty
+means no one, which is where every feature starts.
+"""
+type Rollout {
+	"""
+	Every caller, signed in or not.
+	"""
+	everyone: Boolean!
+	"""
+	This share of signed-in users, from 0 to 100. Each user's place is
+	fixed, so raising it only adds users.
+	"""
+	percent: Int!
+	"""
+	These signed-in users.
+	"""
+	users: [UUID!]!
+}
+
+"""
+Body of `PUT /api/v1/features/{name}`, input of the `updateFeature`
+mutation: who the feature is on for, replacing what it was. Fields left
+out are empty, so `{}` turns the feature off.
+
+Unknown fields are refused: since this replaces the whole rollout, a
+misspelt `everyone` would otherwise turn the feature off.
+"""
+input RolloutInput {
+	"""
+	Every caller, signed in or not.
+	"""
+	everyone: Boolean! = false
+	"""
+	This share of signed-in users, from 0 to 100.
+	"""
+	percent: Int! = 0
+	"""
+	These signed-in users, at most 1000.
+	"""
+	users: [UUID!]! = []
 }
 
 """

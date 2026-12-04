@@ -1,6 +1,6 @@
 [package]
 name = "kernel"
-description = "Shared kernel: the error model, the actor, the authorization port, clock and pagination every module agrees on. No I/O."
+description = "Shared kernel: the error model, the actor, the authorization and feature-flag ports, clock and pagination every module agrees on. No I/O."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

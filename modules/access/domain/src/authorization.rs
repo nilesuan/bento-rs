@@ -68,7 +68,8 @@ pub const BUILT_IN_ROLES: &[BuiltInRole] = &[
     },
     BuiltInRole {
         name: "anonymous",
-        description: "Every caller without an access token holds it. No policies by default.",
+        description: "Every caller without an access token holds it. Out of the box, it may \
+                      only ask which features are on.",
     },
 ];
 

@@ -6,6 +6,7 @@
 
 pub mod authorization;
 mod error;
+pub mod features;
 mod order;
 mod ports;
 

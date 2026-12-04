@@ -27,6 +27,7 @@ async fn admins_see_every_role_and_policy_and_nobody_else_does() {
             "builtIn": true,
             "policies": [
                 "AccessSelfService",
+                "FeaturesSelfService",
                 "FilesSelfService",
                 "OrdersSelfService",
                 "UsersSelfService"
@@ -40,6 +41,9 @@ async fn admins_see_every_role_and_policy_and_nobody_else_does() {
             "AccessReadOnlyAccess",
             "AccessSelfService",
             "AdministratorAccess",
+            "FeaturesFullAccess",
+            "FeaturesReadOnlyAccess",
+            "FeaturesSelfService",
             "FilesReadOnlyAccess",
             "FilesSelfService",
             "OrdersFullAccess",

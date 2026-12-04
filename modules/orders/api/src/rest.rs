@@ -21,11 +21,15 @@ use crate::dto::{OrderDto, PlaceOrderRequest};
 /// - `GET  /api/v1/orders?customerId&limit&offset` lists a customer's orders, yours by default (`orders:ListOrders`)
 /// - `GET  /api/v1/orders/{id}` fetches one order (`orders:GetOrder`)
 /// - `POST /api/v1/orders/{id}/cancel` cancels an order (`orders:CancelOrder`)
+/// - `POST /api/v1/orders/{id}/reorder` places the same order again for you
+///   (`orders:GetOrder`, then `orders:PlaceOrder`; 201), once the
+///   `orders:Reorder` feature is on for you
 pub fn router(use_cases: OrdersUseCases) -> Router {
     Router::new()
         .route("/api/v1/orders", get(list_orders).post(place_order))
         .route("/api/v1/orders/{id}", get(get_order))
         .route("/api/v1/orders/{id}/cancel", post(cancel_order))
+        .route("/api/v1/orders/{id}/reorder", post(reorder))
         .with_state(use_cases)
 }
 
@@ -78,4 +82,13 @@ async fn cancel_order(
 ) -> ApiResult<Json<OrderDto>> {
     let order = use_cases.cancel_order.execute(&actor, id).await?;
     Ok(Json(order.into()))
+}
+
+async fn reorder(
+    State(use_cases): State<OrdersUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path(id): Path<Uuid>,
+) -> ApiResult<(StatusCode, Json<OrderDto>)> {
+    let order = use_cases.reorder.execute(&actor, id).await?;
+    Ok((StatusCode::CREATED, Json(order.into())))
 }

@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust 1.94+](https://img.shields.io/badge/rust-1.94%2B-orange.svg)
 
-A Rust API boilerplate: a **modular monolith** built with **clean architecture**, serving **REST and GraphQL** from one binary, with accounts, IAM-style access policies, email and file storage ready to use. It is designed to be extended by AI coding agents, with people reviewing.
+A Rust API boilerplate: a **modular monolith** built with **clean architecture**, serving **REST and GraphQL** from one binary, with accounts, IAM-style access policies, feature flags, email and file storage ready to use. It is designed to be extended by AI coding agents, with people reviewing.
 
 One box, separate compartments: every module owns its code and its data, and modules meet only through published contracts. The compiler and an architecture test keep it that way.
 
@@ -18,6 +18,7 @@ One box, separate compartments: every module owns its code and its data, and mod
 - **Central by default, separate when needed.** Every module uses the central database and cache, and any one of them can have its own database, read replica or Redis with one variable (`FILES_DATABASE_URL`). Lists read from a replica when there is one (`DATABASE_READ_URL`).
 - **Accounts and sign-in.** Sign-up, sign-in, email verification and password reset. Passwords are hashed with Argon2id; sessions are 15-minute JWT access tokens and refresh tokens that rotate on every use, and a stolen refresh token that gets used twice ends the session.
 - **IAM-style policies.** Who may do what to which resources, under which conditions, in the JSON grammar of AWS IAM, and everything else denied. Every use case asks before it acts, so REST and GraphQL enforce the same rules. Admins write policies and attach them to roles at run time, changes apply from the next request, and other people's data looks like it does not exist (404).
+- **Feature flags, off by default.** Merge a feature before it is ready, then release it from the API, to named users, a share of users or everyone, and turn it off again without a deploy. A feature that is off does not exist for the caller, and one whose state cannot be read is off.
 - **Email that gets delivered.** Messages go into an outbox in Postgres; a background worker sends them over SMTP and retries failures. Mailpit catches them in development. SMS and push have a place to plug in.
 - **File storage, local or S3.** Users upload and download files; records live in Postgres and contents in a directory or an S3 bucket (AWS, or MinIO, R2 and others), chosen by one environment variable. Policies can test what is uploaded, and downloads cannot run as pages.
 - **One error model.** Stable error codes, [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details over REST, and the same codes in GraphQL `extensions`.
@@ -157,11 +158,12 @@ The design is described in [docs/architecture.md](docs/architecture.md), and the
 
 ```text
 server/                  the bento binary: composition root, router, auth middleware, email worker, end-to-end tests
-shared/kernel/           AppError, Actor and the Authorizer port, Clock, PageRequest (no I/O)
+shared/kernel/           AppError, Actor, the Authorizer and FeatureFlags ports, Clock, PageRequest (no I/O)
 shared/platform/         configuration, logging, each module's database and cache, migrations
 shared/web/              error mapping for REST and GraphQL, request extractors, the caller
 modules/identity/        authentication: credentials, sessions, email verification, password reset
 modules/access/          authorization: IAM-style policies, roles, who holds them
+modules/features/        feature flags: who each feature is on for
 modules/notifications/   email outbox and delivery
 modules/files/           uploads: records in Postgres, contents in a directory or S3
 modules/users/           users and their profiles (keep and extend)
@@ -192,7 +194,7 @@ Configuration is read from environment variables; see [the table](docs/architect
 
 1. Create your repository from this one: **Use this template** on GitHub, or `gh repo create --template`.
 2. Run `cargo xtask rename my-api` to rename the binary, database, docs and links.
-3. Keep `identity`, `access`, `notifications` and `users`, and `files` if you store files; remove `orders` and add your own modules.
+3. Keep `identity`, `access`, `features`, `notifications` and `users`, and `files` if you store files; remove `orders` and add your own modules.
 4. Give each environment its own `AUTH_JWT_SECRET`, an SMTP server, the URL of your web app, and somewhere to keep files.
 
 The full steps are in [docs/guides/new-project.md](docs/guides/new-project.md).

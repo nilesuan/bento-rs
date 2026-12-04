@@ -1,5 +1,6 @@
 use access_api::{AccessMutation, AccessQuery};
 use async_graphql::{EmptySubscription, MergedObject, Schema};
+use features_api::{FeaturesMutation, FeaturesQuery};
 use files_api::{FilesMutation, FilesQuery};
 use identity_api::IdentityMutation;
 use orders_api::{OrdersMutation, OrdersQuery};
@@ -9,7 +10,13 @@ use crate::Modules;
 
 /// The GraphQL `Query` root: each module contributes its own fields.
 #[derive(MergedObject)]
-pub struct Query(UsersQuery, OrdersQuery, FilesQuery, AccessQuery);
+pub struct Query(
+    UsersQuery,
+    OrdersQuery,
+    FilesQuery,
+    FeaturesQuery,
+    AccessQuery,
+);
 
 /// The GraphQL `Mutation` root: each module contributes its own fields.
 #[derive(MergedObject)]
@@ -17,6 +24,7 @@ pub struct Mutation(
     IdentityMutation,
     OrdersMutation,
     FilesMutation,
+    FeaturesMutation,
     AccessMutation,
 );
 
@@ -35,12 +43,14 @@ pub fn build_schema(modules: &Modules) -> AppSchema {
             UsersQuery::new(modules.users.clone()),
             OrdersQuery::new(modules.orders.clone()),
             FilesQuery::new(modules.files.clone()),
+            FeaturesQuery::new(modules.features.clone()),
             AccessQuery::new(modules.access.clone()),
         ),
         Mutation(
             IdentityMutation::new(modules.identity.clone()),
             OrdersMutation::new(modules.orders.clone()),
             FilesMutation::new(modules.files.clone()),
+            FeaturesMutation::new(modules.features.clone()),
             AccessMutation::new(modules.access.clone()),
         ),
         EmptySubscription,

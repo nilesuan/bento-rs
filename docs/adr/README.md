@@ -31,3 +31,4 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted |
 | [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted |
 | [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted |
+| [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted |

@@ -5,6 +5,9 @@ use access_domain::{Catalog, PolicyRepository, PolicySource, RoleRepository};
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore, UsersKnownUsers};
 use anyhow::Context;
 use chrono::TimeDelta;
+use features_application::FeaturesUseCases;
+use features_domain::{FeatureCatalog, FeatureStore};
+use features_infrastructure::{InMemoryFeatureStore, PgFeatureStore};
 use files_application::FilesUseCases;
 use files_domain::{BlobStore, FileRepository};
 use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepository};
@@ -17,7 +20,7 @@ use identity_infrastructure::{
     InMemoryRefreshTokenRepository, JwtAccessTokens, NotificationsIdentityMailer,
     PgCredentialRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository, UsersAccounts,
 };
-use kernel::Clock;
+use kernel::{Clock, FeatureFlags};
 use notifications_application::{NotificationsUseCases, NotifierService};
 use notifications_contracts::Notifier;
 use notifications_domain::{EmailSender, NotificationRepository};
@@ -48,6 +51,7 @@ pub struct Modules {
     pub users: UsersUseCases,
     pub orders: OrdersUseCases,
     pub files: FilesUseCases,
+    pub features: FeaturesUseCases,
     pub notifications: NotificationsUseCases,
     pub access: AccessUseCases,
     pub identity: IdentityUseCases,
@@ -65,9 +69,19 @@ pub fn catalog() -> anyhow::Result<Catalog> {
         users_domain::authorization::MODULE_ACCESS,
         orders_domain::authorization::MODULE_ACCESS,
         files_domain::authorization::MODULE_ACCESS,
+        features_domain::authorization::MODULE_ACCESS,
     ])
     .map_err(anyhow::Error::msg)
     .context("the modules' authorization declarations are inconsistent")
+}
+
+/// Every feature that the modules are releasing, each off until an admin
+/// turns it on. Adding a module with features: add its `features::FEATURES`
+/// here.
+pub fn feature_catalog() -> anyhow::Result<FeatureCatalog> {
+    FeatureCatalog::new(orders_domain::features::FEATURES.iter().copied())
+        .map_err(anyhow::Error::msg)
+        .context("the modules' feature declarations are inconsistent")
 }
 
 /// What the modules take from the configuration. Not `Debug`: it holds
@@ -121,6 +135,7 @@ struct Adapters {
     orders_cache: Arc<dyn Cache>,
     files: Arc<dyn FileRepository>,
     blobs: Arc<dyn BlobStore>,
+    features: Arc<dyn FeatureStore>,
     notifications: Arc<dyn NotificationRepository>,
     email: Arc<dyn EmailSender>,
     policies: Arc<dyn PolicyRepository>,
@@ -155,6 +170,7 @@ impl Modules {
             orders_cache: resources.module("orders")?.cache,
             files: Arc::new(PgFileRepository::new(database("files")?)),
             blobs,
+            features: Arc::new(PgFeatureStore::new(database("features")?)),
             notifications: Arc::new(PgNotificationRepository::new(database("notifications")?)),
             email,
             policies: Arc::new(access.clone()),
@@ -180,6 +196,7 @@ impl Modules {
             orders_cache: Arc::new(MemoryCache::default()),
             files: Arc::new(InMemoryFileRepository::default()),
             blobs: Arc::new(InMemoryBlobStore::default()),
+            features: Arc::new(InMemoryFeatureStore::default()),
             notifications: Arc::new(InMemoryNotificationRepository::default()),
             email,
             policies: Arc::new(access.clone()),
@@ -236,6 +253,16 @@ impl Modules {
         }
         let authorizer = access.authorizer.clone();
 
+        // features: who each feature is on for. Modules ask through
+        // kernel::FeatureFlags, so none of them depends on this one.
+        let features = FeaturesUseCases::new(
+            authorizer.clone(),
+            adapters.features,
+            feature_catalog()?,
+            clock.clone(),
+        );
+        let flags: Arc<dyn FeatureFlags> = features.flags.clone();
+
         // users
         let users = UsersUseCases::new(authorizer.clone(), adapters.users, clock.clone());
         let user_registry: Arc<dyn UserRegistry> =
@@ -249,6 +276,7 @@ impl Modules {
         ));
         let orders = OrdersUseCases::new(
             authorizer.clone(),
+            flags,
             adapters.orders,
             customers,
             clock.clone(),
@@ -282,6 +310,7 @@ impl Modules {
             users,
             orders,
             files,
+            features,
             notifications,
             access,
             identity,
@@ -295,11 +324,12 @@ impl Modules {
 ///
 /// A module's name is its schema, and what its own settings start with:
 /// `FILES_DATABASE_URL`, `FILES_CACHE_URL`. Adding a module: add it here.
-pub fn migrations() -> [(&'static str, &'static Migrator); 6] {
+pub fn migrations() -> [(&'static str, &'static Migrator); 7] {
     [
         ("users", &users_infrastructure::MIGRATOR),
         ("orders", &orders_infrastructure::MIGRATOR),
         ("files", &files_infrastructure::MIGRATOR),
+        ("features", &features_infrastructure::MIGRATOR),
         ("notifications", &notifications_infrastructure::MIGRATOR),
         ("access", &access_infrastructure::MIGRATOR),
         ("identity", &identity_infrastructure::MIGRATOR),
@@ -308,6 +338,6 @@ pub fn migrations() -> [(&'static str, &'static Migrator); 6] {
 
 /// The name of every module, for the configuration to find each one's
 /// database and cache.
-pub fn module_names() -> [&'static str; 6] {
+pub fn module_names() -> [&'static str; 7] {
     migrations().map(|(name, _)| name)
 }

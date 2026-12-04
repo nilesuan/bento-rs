@@ -6,7 +6,7 @@ Instructions for AI coding agents working in this repository. Codex, Cursor, Cop
 
 bento-rs is a boilerplate for Rust APIs: a **modular monolith** shipped as one binary (`bento`), made of **clean-architecture modules**, serving **REST and GraphQL** from the same use cases.
 
-- `identity` (authentication: sign-up, sign-in, sessions, email verification, password reset), `access` (authorization: IAM-style policies, attached to roles), `notifications` (email through an outbox) and `files` (uploads: records in Postgres, contents in a directory or S3) are building blocks that projects keep.
+- `identity` (authentication: sign-up, sign-in, sessions, email verification, password reset), `access` (authorization: IAM-style policies, attached to roles), `features` (feature flags: every feature is off until an admin turns it on), `notifications` (email through an outbox) and `files` (uploads: records in Postgres, contents in a directory or S3) are building blocks that projects keep.
 - `users` and `orders` are examples that show every pattern, including ownership and policies with conditions. New projects keep and extend `users`, and replace `orders` with their own modules.
 
 Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tracing.
@@ -42,12 +42,13 @@ server/                  the binary and composition root
   src/graphql.rs         the GraphQL schema, merged from every module
   schema.graphql         GraphQL schema snapshot (generated, committed)
   tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
-shared/kernel/           AppError and ErrorKind, Actor and the Authorizer port, Clock, PageRequest. No I/O.
+shared/kernel/           AppError and ErrorKind, Actor, the Authorizer and FeatureFlags ports, Clock, PageRequest. No I/O.
 shared/platform/         configuration (env vars), telemetry, each module's database (writer and reader)
                          and cache (the Cache port: memory, Redis), migration runner
 shared/web/              problem-details errors, GraphQL error mapping, Json/Path/Query/Bytes extractors, CurrentActor
 modules/identity/        authentication: credentials, sessions, email links
 modules/access/          authorization: IAM-style policies, roles, who holds them; implements Authorizer
+modules/features/        feature flags: who each feature is on for; implements FeatureFlags
 modules/notifications/   email outbox and delivery (SMS and push later)
 modules/files/           uploads: records, and contents behind the BlobStore port (directory, S3, memory)
 modules/users/           example: users (extend it)
@@ -55,7 +56,8 @@ modules/orders/          example: private data, ownership, policies with conditi
 modules/<module>/
   contracts/             the module's public interface; the only crate other modules may use (optional)
   domain/                entities, value objects, domain errors and their codes, ports (traits),
-                         authorization.rs (actions, resources, condition keys: MODULE_ACCESS)
+                         authorization.rs (actions, resources, condition keys: MODULE_ACCESS),
+                         features.rs (the features it is releasing: FEATURES; optional)
   domain/policies/       the module's built-in policies, IAM JSON
   application/           use cases, one file each, bundled in <Module>UseCases
   infrastructure/        port implementations (Postgres, in-memory, others), migrations/, sqlx.toml,
@@ -81,8 +83,9 @@ The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), cli
 10. **Migrations are append-only.** Never edit a migration that has been merged. Add a new one named `<UTC timestamp>_<description>.sql` (`date -u +%Y%m%d%H%M%S`).
 11. **No `unwrap()` outside tests** (clippy enforces this). Use `?`, or `expect("why this cannot fail")` for real invariants.
 12. **Every implementation of a port behaves the same.** When you change a port, update every adapter, and add checks to the port's contract (`infrastructure/tests/contract.rs`), which `kernel::contract_tests!` runs against each of them.
-13. **Use cases authorize.** A use case that reads or changes data takes `actor: &Actor` as its first argument and asks its `Authorizer` before anything else: `self.authorizer.authorize(actor, &ACTION.on(resource)).await?`, or `authorize_or_hide(actor, &request, NotFound)` for someone's data, so that callers who may not see it get its 404. Take the acting user from the actor, never from a request field. Handlers pass `CurrentActor`, resolvers pass `graphql_actor(ctx)`. Actions, resource types and condition keys are declared in the module's `domain/src/authorization.rs` (`MODULE_ACCESS`). Who may do what is decided by policies, never by code that checks roles. See [docs/architecture.md](docs/architecture.md#security).
+13. **Use cases authorize.** A use case that reads or changes data takes `actor: &Actor` as its first argument and asks its `Authorizer` before anything else but a feature check (rule 15): `self.authorizer.authorize(actor, &ACTION.on(resource)).await?`, or `authorize_or_hide(actor, &request, NotFound)` for someone's data, so that callers who may not see it get its 404. Take the acting user from the actor, never from a request field. Handlers pass `CurrentActor`, resolvers pass `graphql_actor(ctx)`. Actions, resource types and condition keys are declared in the module's `domain/src/authorization.rs` (`MODULE_ACCESS`). Who may do what is decided by policies, never by code that checks roles. See [docs/architecture.md](docs/architecture.md#security).
 14. **Secrets stay secret.** Passwords and tokens are stored only as hashes, never logged, and never in a `Debug` output: types that hold one implement `Debug` by hand and redact it.
+15. **Features are off by default.** Put behaviour behind a feature when it should reach users gradually, or be switched off without a deploy. A feature is a `kernel::Feature` declared in the module's `domain/src/features.rs` and listed in its `FEATURES`. The use case asks for it first, `self.features.require(actor, REORDER).await?`, so that while the feature is off for the caller the use case does not exist (`feature.unavailable`, 404). A feature is off until an admin turns it on, for everyone, a share of users or named users, and off whenever its rollout cannot be read. Nothing in code turns one on. Flags decide what is released, policies who may use it. Once a feature is on for everyone, delete it and its checks, and never reuse its name. See [docs/architecture.md](docs/architecture.md#feature-flags).
 
 ## Recipes
 
@@ -103,6 +106,14 @@ Walkthrough with code: [docs/guides/add-a-use-case.md](docs/guides/add-a-use-cas
 2. To let users do it by default, allow it in a built-in policy: a JSON file in `domain/policies/`, listed in `MODULE_ACCESS.policies` with the roles it is attached to (`attach_to`). Every signed-in user holds `authenticated`, and callers without a token `anonymous`. The next startup installs the change. Admins hold `AdministratorAccess`, which allows everything.
 3. The rest is run-time data. Admins write policies (`PUT /api/v1/policies/{name}`), create roles (`PUT /api/v1/roles/{role}`), attach policies to roles (`PUT /api/v1/roles/{role}/policies/{policy}`) and give users roles (`PUT /api/v1/users/{id}/roles/{role}`, or `bento grant-role <email> <role>`). Changes apply from the caller's next request.
 
+### Put a feature behind a flag
+
+1. **Declare it** in the module's `domain/src/features.rs`, and add it to `FEATURES`: `pub const EXPORT_ORDERS: Feature = Feature::new("orders:ExportOrders", "What turning it on changes.");`. A module's first feature also needs `pub mod features;` in `domain/src/lib.rs`, and its `FEATURES` in `feature_catalog()` in `server/src/modules.rs`.
+2. **Ask in the use case**, never in a handler, resolver or adapter. The use case takes `features: Arc<dyn FeatureFlags>`, which `server` passes to the module's `<Module>UseCases::new`, and starts with `self.features.require(actor, EXPORT_ORDERS).await?`. To change only part of what it does, branch on `self.features.is_on(actor, EXPORT_ORDERS).await`, and leave the code for off as it was.
+3. **Test both sides** with `kernel::testing::FakeFeatures`: with `off()` the use case answers `feature.unavailable` and asks nothing else; with `on(&[EXPORT_ORDERS])` it does the work. End to end, an admin turns the feature on first (`PUT /api/v1/features/orders:ExportOrders`), as in `server/tests/api/features.rs`.
+4. **Release it** at run time. An admin sets who it is on for with `PUT /api/v1/features/{name}`: `{"users": ["<id>"]}`, then `{"percent": 10}`, then `{"everyone": true}`; `{}` turns it off. Changes apply from the next request. Clients learn what is on for them from `GET /api/v1/features/enabled`.
+5. **Remove it** once it is on for everyone and has proved itself: delete the feature and its checks, and keep the code for on. Its name stays retired.
+
 ### Add or swap an adapter
 
 1. Implement the port in `modules/<module>/infrastructure/src/<adapter>.rs`, such as an `AzureBlobStore` for `files_domain::BlobStore`, and export it from `lib.rs`.
@@ -115,7 +126,7 @@ Caching is an adapter's concern: wrap the port in an adapter that takes the modu
 
 ### Add a module
 
-Follow [docs/guides/add-a-module.md](docs/guides/add-a-module.md). In short: copy `modules/orders` and rename it, give it its own schema in `sqlx.toml`, register its crates in the root `Cargo.toml`, then wire it into `server/src/modules.rs` (its name and migrations go in `migrations()`, its `MODULE_ACCESS` in `catalog()`), `app.rs` and `graphql.rs`.
+Follow [docs/guides/add-a-module.md](docs/guides/add-a-module.md). In short: copy `modules/orders` and rename it, give it its own schema in `sqlx.toml`, register its crates in the root `Cargo.toml`, then wire it into `server/src/modules.rs` (its name and migrations go in `migrations()`, its `MODULE_ACCESS` in `catalog()`, and its `FEATURES`, if it has any, in `feature_catalog()`), `app.rs` and `graphql.rs`.
 
 ### Add a dependency
 
@@ -140,4 +151,6 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 - Decide who may do something in a handler or resolver, or trust a user id sent in a request to say who is acting.
 - Build `Actor::system()` from anything a request sent.
 - Check a caller's roles in code (`if admin { … }`). Ask the authorizer, and let policies decide.
+- Check a feature in a handler, resolver or adapter, or turn one on in code. Use cases ask `FeatureFlags`, and only admins turn features on.
+- Use a feature to decide who may do something (that is what policies are for), or reuse the name of a removed feature: its old rollout would come back with it.
 - Mix unrelated changes in one pull request.

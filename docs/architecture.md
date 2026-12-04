@@ -16,6 +16,7 @@ The [decision records](adr/) explain why each of these choices was made.
 | --- | --- | --- |
 | `identity` | **Authentication**: sign-up, sign-in, sessions (access and refresh tokens), email verification, password reset. Passwords and tokens live here; users live in `users`. | Yes: it is the authentication most APIs need. |
 | `access` | **Authorization**: IAM-style policies, the roles they are attached to, and who holds them. Decides what each caller may do. | Yes. |
+| `features` | **Feature flags**: which features are released, and to whom: everyone, a share of users or named users. Every feature is off until an admin turns it on. | Yes. |
 | `notifications` | Sends messages for other modules: email today (SMTP), with room for SMS and push. An outbox makes delivery reliable. | Yes. |
 | `files` | Files that users upload and download. Records live in Postgres; contents live in a directory or in S3 (`FILES_STORAGE`), behind a port. | Yes, if you store files; delete it otherwise. |
 | `users` | Who the users are: email, name. Other modules refer to users by id. | Usually; extend it. |
@@ -28,7 +29,7 @@ The first three are named after what they manage, not after the verbs "authentic
 | Crate | Role |
 | --- | --- |
 | `server` | The binary and **composition root**: wires modules to adapters, builds the router and the GraphQL schema, owns startup, shutdown and health. |
-| `shared/kernel` | What every module agrees on: `AppError`/`ErrorKind`, `Actor` (who is calling), `Authorizer` (the port that decides what they may do), `Clock`, `PageRequest`. No I/O. |
+| `shared/kernel` | What every module agrees on: `AppError`/`ErrorKind`, `Actor` (who is calling), `Authorizer` (the port that decides what they may do), `FeatureFlags` (the port that says which features are on for them), `Clock`, `PageRequest`. No I/O. |
 | `shared/platform` | Runtime plumbing: configuration, telemetry, each module's database (a writer and a reader) and cache (the `Cache` port, in memory or Redis), and the migration runner. |
 | `shared/web` | Transport helpers: problem-details errors, GraphQL error mapping, extractors, the caller (`CurrentActor`, `graphql_actor`). |
 | `modules/<m>/contracts` | The module's public interface: traits and plain data types. Optional. |
@@ -174,7 +175,7 @@ sequenceDiagram
 
 ### What they may do
 
-- **Use cases decide.** Every use case that reads or changes data takes `&Actor` first and asks its `kernel::Authorizer` before doing anything else:
+- **Use cases decide.** Every use case that reads or changes data takes `&Actor` first and asks its `kernel::Authorizer` before doing anything else but checking a [feature](#feature-flags):
   - `authorizer.authorize(actor, &LIST_USERS.on(ALL_USERS))` gives a 401 (`authentication.required`) to anonymous callers and a 403 (`authorization.denied`) to users who may not;
   - `authorizer.authorize_or_hide(actor, &request, UserError::NotFound.into())` for data that belongs to someone: a caller who may not see it gets the resource's own 404, so that nobody can tell another person's data from missing data;
   - `authorizer.authorize_or_hide_unless_readable(actor, &request, read, hidden)` for changing someone's data: a caller who may read it but not change it gets a 403, and anyone else its 404;
@@ -227,6 +228,7 @@ The first four are global: the authorizer sets them, and a use case cannot forge
 | `users` | `GetUser`, `ListUsers` | `users:user/<id>` |
 | `orders` | `PlaceOrder`, `GetOrder`, `ListOrders`, `CancelOrder` | `orders:order/<id>` |
 | `files` | `UploadFile`, `GetFile` (the record and the content), `ListFiles`, `DeleteFile` | `files:file/<id>` |
+| `features` | `ListFeatures`, `UpdateFeature`, `ListEnabledFeatures` | `features:feature/<name>` |
 | `access` | `ListPolicies`, `GetPolicy`, `PutPolicy`, `DeletePolicy`, `ListRoles`, `PutRole`, `DeleteRole`, `AttachRolePolicy`, `DetachRolePolicy`, `AssignRole`, `RevokeRole`, `ListUserRoles` | `access:policy/<name>`, `access:role/<name>`; `ListUserRoles` acts on `users:user/<id>` |
 
 - **Modules declare what they can be asked.** Each module lists its actions, resource types and condition keys, and the policies it ships, in `domain/src/authorization.rs` (`MODULE_ACCESS`), with the policy documents in `domain/policies/`. A policy is checked against these lists when it is written: an unknown action, resource type or condition key is a 422 (`access.invalid_policy`) that names the statement.
@@ -235,9 +237,9 @@ The first four are global: the authorizer sets them, and a use case cannot forge
 | Role | Held by | Policies |
 | --- | --- | --- |
 | `admin` | users given it | `AdministratorAccess` (everything) |
-| `support` | users given it | `UsersReadOnlyAccess`, `OrdersReadOnlyAccess` |
-| `authenticated` | every signed-in user | `AccessSelfService`, `UsersSelfService`, `OrdersSelfService`, `FilesSelfService` |
-| `anonymous` | every caller without a token | none |
+| `support` | users given it | `UsersReadOnlyAccess`, `OrdersReadOnlyAccess`, `FeaturesReadOnlyAccess` |
+| `authenticated` | every signed-in user | `AccessSelfService`, `UsersSelfService`, `OrdersSelfService`, `FilesSelfService`, `FeaturesSelfService` |
+| `anonymous` | every caller without a token | `FeaturesSelfService` |
 
 | Built-in policy | Allows |
 | --- | --- |
@@ -251,10 +253,40 @@ The first four are global: the authorizer sets them, and a use case cannot forge
 | `OrdersFullAccess` | everything with any order (attached to no role) |
 | `FilesSelfService` | uploading, reading, listing and deleting your own files |
 | `FilesReadOnlyAccess` | reading and listing anyone's files (attached to no role: files can be private documents) |
+| `FeaturesSelfService` | asking which features are on for you |
+| `FeaturesReadOnlyAccess` | seeing every feature and who it is on for |
+| `FeaturesFullAccess` | setting who any feature is on for (attached to no role) |
 
 - **Built-ins come from the code.** At startup, `InstallBuiltIns` creates the built-in roles and policies that are new, updates those the code changed, and detaches and deletes policies the code dropped. The API cannot change or delete them. Admins create their own roles and policies, and attach any policy to any role, through `/api/v1/policies` and `/api/v1/roles` or GraphQL.
 - **Changes apply at once.** The authorizer reads the caller's roles and policies on each request, so giving or taking a role, or changing a policy, applies from the caller's next request.
 - **The first admin** is made from the command line: `bento grant-role <email> admin` (`cargo run -p server -- grant-role …` in development). If admins lock themselves out, `bento attach-policy admin AdministratorAccess` or `bento detach-policy admin <policy>` is the way back.
+
+## Feature flags
+
+A feature is behaviour that is merged but released only to the callers an admin chooses. Every feature is off until an admin turns it on ([ADR 0013](adr/0013-feature-flags.md)).
+
+- **Modules declare their features** in `domain/src/features.rs`. A `kernel::Feature` has a name, `<module>:<PascalCase>` like `orders:Reorder`, and a description of what turning it on changes. `server`'s `feature_catalog()` collects every module's `FEATURES`, and the server does not start if two share a name or one is malformed.
+- **Use cases ask** `kernel::FeatureFlags`, which `server` gives to each module that has features: `features.require(actor, REORDER)` first, or `features.is_on(actor, REORDER)` to change only part of what a use case does. Modules depend on the kernel's port, never on the features module.
+- **A feature that is off does not exist** for that caller. A use case behind it answers `feature.unavailable` (404) before it authorizes, so the caller learns nothing about the use case or about the data it would touch.
+- **Off is the answer whenever there is doubt.** A feature is off when its rollout was never set, when no module declares it, and when its rollout cannot be read; that error is logged, and the request goes on without the feature. Nothing in code turns a feature on.
+- **Flags are not permissions.** A policy says who may do something; a feature says whether it is released. A use case behind a feature still authorizes.
+- **Features are temporary.** Once a feature is on for everyone and has proved itself, delete it and its checks. Never declare its name again: its stored rollout would come back with it.
+
+### Rollouts
+
+A rollout says who a feature is on for: any caller that one of its parts includes.
+
+| Part | On for |
+| --- | --- |
+| `everyone` | every caller, signed in or not |
+| `percent` | that share of signed-in users, from 0 to 100 |
+| `users` | these signed-in users, at most 1000 |
+
+- **A user's place in the percentage is fixed:** the first 8 bytes of the SHA-256 of `<feature>/<user id>`, as a number, modulo 100. Raising the share only adds users, and each feature picks its own share of them. Callers who are not signed in, and the system, are in only through `everyone`.
+- **Admins set rollouts at run time**, with `PUT /api/v1/features/{name}` or the `updateFeature` mutation (`features:UpdateFeature`). A rollout replaces the one before, and `{}` turns the feature off. Checks read `features.rollouts` from the writer, so a change applies from the next request. Each rollout records when it was set and by whom, and each change is logged.
+- **Clients ask what is on for them**, with `GET /api/v1/features/enabled` or `enabledFeatures`, to show or hide what the server would refuse anyway. Every caller may ask (`FeaturesSelfService`, attached to `authenticated` and `anonymous`). When the rollouts cannot be read, this answers an error rather than an empty list, so that a client can keep what it had.
+
+The port follows the model of [OpenFeature](https://openfeature.dev), the open standard for feature flags: a flag is evaluated for a caller, and any failure gives the default, which here is always off. A provider such as LaunchDarkly, Unleash or flagd can implement `kernel::FeatureFlags` in place of the features module, with no change to the use cases.
 
 ## Notifications
 
@@ -280,7 +312,7 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 
 `server` is the only crate that sees everything:
 
-- `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(resources, email, blobs, settings, clock)` in production, where `resources` holds each module's database and cache, and `Modules::in_memory(email, clock)` for tests and demos. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), and `migrations()` lists every module by name, with its migrations.
+- `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(resources, email, blobs, settings, clock)` in production, where `resources` holds each module's database and cache, and `Modules::in_memory(email, clock)` for tests and demos. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), `feature_catalog()` every feature the modules declare (`FEATURES`), and `migrations()` lists every module by name, with its migrations.
 - `src/app.rs` mounts each module's REST router, `/graphql` and the health probes, and adds middleware.
 - `src/auth.rs` is the middleware that turns a request's access token and address into its `Actor`.
 - `src/graphql.rs` merges each module's query and mutation objects into one schema (`MergedObject`).
@@ -352,7 +384,7 @@ REST errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem detai
 
 GraphQL errors carry the same information in `extensions`: `{ "code": "CONFLICT", "reason": "users.email_taken" }`.
 
-Malformed requests are rejected in the same format: `request.invalid_body`, `request.invalid_path`, `request.invalid_query`, `page.invalid_limit`, and `request.too_large` (413) for a body over the route's limit. Internal errors are logged with their source at the edge (`shared/web`); clients only ever see "internal error".
+Malformed requests are rejected in the same format: `request.invalid_body`, `request.invalid_path`, `request.invalid_query`, `page.invalid_limit`, and `request.too_large` (413) for a body over the route's limit. A use case behind a feature that is off for the caller answers `feature.unavailable` (404). Internal errors are logged with their source at the edge (`shared/web`); clients only ever see "internal error".
 
 Two codes come from the kernel and appear everywhere: `authentication.required` (401: sign in first) and `authorization.denied` (403: no policy allows it, or one denies it, as `detail` says). A 401 response carries `WWW-Authenticate: Bearer`.
 
@@ -387,11 +419,15 @@ Two codes come from the kernel and appear everywhere: `authentication.required` 
 | `GET` | `/api/v1/orders?customerId&limit&offset` | `orders:ListOrders`: yours | List a customer's orders (the caller's by default) |
 | `GET` | `/api/v1/orders/{id}` | `orders:GetOrder`: yours | Get an order |
 | `POST` | `/api/v1/orders/{id}/cancel` | `orders:CancelOrder`: yours | Cancel an order |
+| `POST` | `/api/v1/orders/{id}/reorder` | `orders:GetOrder`, then `orders:PlaceOrder`: yours; behind `orders:Reorder` | Place the same order again (201) |
 | `POST` | `/api/v1/files?name` | `files:UploadFile`: for yourself | Upload the body as a file of the caller's (201); its `Content-Type` is the file's |
 | `GET` | `/api/v1/files?ownerId&limit&offset` | `files:ListFiles`: yours | List an owner's files (the caller's by default) |
 | `GET` | `/api/v1/files/{id}` | `files:GetFile`: yours | Get a file's record |
 | `GET` | `/api/v1/files/{id}/content` | `files:GetFile`: yours | Download its content, as an attachment |
 | `DELETE` | `/api/v1/files/{id}` | `files:DeleteFile`: yours | Delete it, record and content (204) |
+| `GET` | `/api/v1/features` | `features:ListFeatures` | Every feature, and who it is on for |
+| `PUT` | `/api/v1/features/{name}` | `features:UpdateFeature` | Set who a feature is on for; `{}` turns it off |
+| `GET` | `/api/v1/features/enabled` | `features:ListEnabledFeatures`: anyone | The names of the features that are on for the caller |
 | `POST` | `/graphql` | as above, per field | GraphQL queries and mutations |
 | `GET` | `/graphql` | anyone | GraphiQL |
 | `GET` | `/health/live` | anyone | Liveness: the process is up |
@@ -450,4 +486,5 @@ These are deliberate gaps, each a good first decision record and pull request:
 - An OpenAPI document for the REST API.
 - Streaming uploads and downloads, and presigned S3 URLs: contents pass through the server and are held in memory, up to `FILES_MAX_BYTES`. A sweeper for contents that a failure left without a record.
 - Metrics and OpenTelemetry export (tracing is in place).
+- Feature flags that target more than users (an organization, a region, a client version), rollouts on a schedule, and flags with values other than on and off.
 - A memcached adapter for the cache port: it is one adapter and one line in the cache's contract. Pool sizes per module, and cache invalidation between modules (it needs events).

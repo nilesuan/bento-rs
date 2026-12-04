@@ -10,7 +10,7 @@ use std::sync::{Mutex, PoisonError};
 
 use async_trait::async_trait;
 
-use crate::{AccessRequest, Actor, AppError, Authorizer, Decision};
+use crate::{AccessRequest, Actor, AppError, Authorizer, Decision, Feature, FeatureFlags};
 
 type Rule = Box<dyn Fn(&Actor, &AccessRequest) -> bool + Send + Sync>;
 
@@ -63,6 +63,39 @@ impl Authorizer for FakeAuthorizer {
         } else {
             Decision::ImplicitDeny
         })
+    }
+}
+
+/// [`FeatureFlags`] for use-case tests: every feature is off, as it is until
+/// someone turns it on, except those given to [`FakeFeatures::on`], which
+/// are on for everyone.
+///
+/// Test a use case behind a feature both ways: what callers get while it is
+/// off, and what it does when it is on. Who a rollout includes is tested in
+/// the features module.
+#[derive(Debug, Default)]
+pub struct FakeFeatures {
+    on: Vec<Feature>,
+}
+
+impl FakeFeatures {
+    /// Every feature off.
+    pub fn off() -> Self {
+        Self::default()
+    }
+
+    /// `features` on for everyone; every other one off.
+    pub fn on(features: &[Feature]) -> Self {
+        Self {
+            on: features.to_vec(),
+        }
+    }
+}
+
+#[async_trait]
+impl FeatureFlags for FakeFeatures {
+    async fn is_on(&self, _: &Actor, feature: Feature) -> bool {
+        self.on.contains(&feature)
     }
 }
 

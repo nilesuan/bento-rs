@@ -20,6 +20,7 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 | Action | `<module>:<VerbNoun>`, a constant in the module's `domain/src/authorization.rs` | `orders:CancelOrder` (`CANCEL_ORDER`) |
 | Resource | `<module>:<type>/<id>`, built by a function in `authorization.rs` | `orders:order/<id>` (`order(id)`) |
 | Condition key | `<module>:<PascalCase>`, a constant in `authorization.rs` | `orders:CustomerId` (`CUSTOMER_ID`) |
+| Feature | `<module>:<PascalCase>`, a constant in the module's `domain/src/features.rs`; never reused | `orders:Reorder` (`REORDER`) |
 | Built-in policy | `<Module><Purpose>`, PascalCase, unique across modules, a JSON file in `domain/policies/` | `OrdersSelfService`, `OrdersReadOnlyAccess` |
 | Role | lower-case snake_case | `admin`, `support` |
 | REST path | `/api/v1/<plural>`, `/{id}`, actions as `POST /{id}/<verb>` | `POST /api/v1/orders/{id}/cancel` |
@@ -37,7 +38,7 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 
 ## Authorization
 
-- A use case that reads or changes data takes `actor: &Actor` as its first argument and asks its `Authorizer` before anything else. Transports never decide; they pass `CurrentActor` or `graphql_actor(ctx)` along.
+- A use case that reads or changes data takes `actor: &Actor` as its first argument and asks its `Authorizer` before anything else but a feature check. Transports never decide; they pass `CurrentActor` or `graphql_actor(ctx)` along.
 - Ask about the most specific resource you know: `GET_ORDER.on(order(id))`, not `ALL_ORDERS`, so that policies can name one resource. Add the facts a policy may test with `.with(KEY, value)`; for an entity, give the module a helper that builds the whole request (`on_order(GET_ORDER, &order)`).
 - For data that belongs to someone, use `authorize_or_hide(actor, &request, NotFound)`: callers who may not see it get the resource's 404, so they cannot tell it exists. When someone may see a resource but not change it, a 403 is fine.
 - Take the acting user from the actor (`actor.require_user()?`), never from the request body. A `customerId` in a body would let anyone act for anyone.
@@ -46,6 +47,13 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 - Built-in policies are JSON files in `domain/policies/`, registered in `MODULE_ACCESS` with the roles they are attached to (`attach_to`). Changing the file changes the policy at the next startup.
 - Calls between modules, through contracts, carry no actor. The module that the caller called decides.
 - `Actor::system()` is for the command line and background jobs only. It is allowed everything.
+
+## Feature flags
+
+- A use case behind a feature asks first, `self.features.require(actor, REORDER).await?`, so that a caller it is off for learns nothing else. Transports and adapters never check a feature.
+- Describe what turning the feature on changes: the description is what an admin reads before deciding.
+- Leave the code for off as it was until the feature is removed, so that turning it off gives users back what they had.
+- A feature says whether something is released, never who may use it: that is a policy.
 
 ## Errors
 

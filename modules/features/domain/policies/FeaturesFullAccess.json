@@ -1,0 +1,11 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "EveryFeature",
+      "Effect": "Allow",
+      "Action": "features:*",
+      "Resource": "features:feature/*"
+    }
+  ]
+}

@@ -91,4 +91,18 @@ impl OrdersMutation {
             .map_err(graphql_error)?;
         Ok(order.into())
     }
+
+    /// Places the same order again for you: a new order with the total of
+    /// one you may read (`orders:GetOrder`, then `orders:PlaceOrder`). While
+    /// the `orders:Reorder` feature is off for you, it fails with
+    /// `NOT_FOUND`, as if it did not exist.
+    async fn reorder(&self, ctx: &Context<'_>, id: Uuid) -> Result<OrderDto> {
+        let order = self
+            .use_cases
+            .reorder
+            .execute(graphql_actor(ctx), id)
+            .await
+            .map_err(graphql_error)?;
+        Ok(order.into())
+    }
 }

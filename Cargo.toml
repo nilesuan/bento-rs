@@ -33,6 +33,10 @@ members = [
     "modules/files/application",
     "modules/files/infrastructure",
     "modules/files/api",
+    "modules/features/domain",
+    "modules/features/application",
+    "modules/features/infrastructure",
+    "modules/features/api",
     "xtask",
 ]
 
@@ -75,6 +79,10 @@ files-domain = { path = "modules/files/domain" }
 files-application = { path = "modules/files/application" }
 files-infrastructure = { path = "modules/files/infrastructure" }
 files-api = { path = "modules/files/api" }
+features-domain = { path = "modules/features/domain" }
+features-application = { path = "modules/features/application" }
+features-infrastructure = { path = "modules/features/infrastructure" }
+features-api = { path = "modules/features/api" }
 
 # External crates. Add new ones here and use `{ workspace = true }` in members.
 anyhow = "1.0.105"
