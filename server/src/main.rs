@@ -19,9 +19,11 @@ use files_domain::BlobStore;
 use files_infrastructure::{LocalBlobStore, S3BlobStore, S3Settings};
 use kernel::{Actor, SystemClock};
 use notifications_domain::EmailSender;
-use notifications_infrastructure::{LogEmailSender, SmtpEmailSender};
+use notifications_infrastructure::{
+    ApiEmailSender, EmailApi, EmailApiSettings, LogEmailSender, SmtpEmailSender,
+};
 use platform::{
-    config::{Config, FileStorage, MailTransport},
+    config::{Config, FileStorage, MailProvider, MailTransport},
     database,
     resources::Resources,
     telemetry,
@@ -118,22 +120,51 @@ async fn main() -> anyhow::Result<()> {
 /// mail transport and file storage. Installs the built-in roles and
 /// policies.
 async fn modules(config: &Config, resources: &Resources) -> anyhow::Result<Modules> {
-    let email: Arc<dyn EmailSender> = match config.mail.transport {
-        MailTransport::Smtp => Arc::new(
-            SmtpEmailSender::new(&config.mail.smtp_url, &config.mail.from)
-                .context("setting up email (MAIL_SMTP_URL, MAIL_FROM)")?,
-        ),
-        MailTransport::Log => Arc::new(LogEmailSender),
-    };
     let settings = Settings::from_config(config)?;
     Modules::postgres(
         resources,
-        email,
+        email_sender(config)?,
         blob_store(config)?,
         &settings,
         Arc::new(SystemClock),
     )
     .await
+}
+
+/// How email leaves: `MAIL_TRANSPORT`. The notifications module sees only
+/// its `EmailSender` port, so choosing another changes nothing else.
+fn email_sender(config: &Config) -> anyhow::Result<Arc<dyn EmailSender>> {
+    let from = &config.mail.from;
+    Ok(match &config.mail.transport {
+        MailTransport::Smtp { url } => Arc::new(
+            SmtpEmailSender::new(url, from)
+                .context("setting up email (MAIL_SMTP_URL, MAIL_FROM)")?,
+        ),
+        MailTransport::Api(api) => {
+            let settings = EmailApiSettings {
+                api: match &api.provider {
+                    MailProvider::Mailgun { domain } => EmailApi::Mailgun {
+                        domain: domain.clone(),
+                    },
+                    MailProvider::Mailchimp => EmailApi::Mailchimp,
+                    MailProvider::SendGrid => EmailApi::SendGrid,
+                    MailProvider::Postmark { message_stream } => EmailApi::Postmark {
+                        message_stream: message_stream.clone(),
+                    },
+                    MailProvider::Resend => EmailApi::Resend,
+                },
+                api_key: api.api_key.clone(),
+                url: api.api_url.clone(),
+            };
+            let provider = settings.api.name();
+            Arc::new(ApiEmailSender::new(settings, from).with_context(|| {
+                format!(
+                    "setting up email through {provider} (MAIL_API_KEY, MAIL_API_URL, MAIL_FROM)"
+                )
+            })?)
+        }
+        MailTransport::Log => Arc::new(LogEmailSender),
+    })
 }
 
 /// Where file contents are kept: `FILES_STORAGE`. Swapping one for another

@@ -17,7 +17,7 @@ The [decision records](adr/) explain why each of these choices was made.
 | `identity` | **Authentication**: sign-up, sign-in, sessions (access and refresh tokens), email verification, password reset. Or an identity provider keeps the accounts (Firebase, Auth0, Cognito, Entra ID, Okta, Keycloak), and identity checks its tokens. Passwords, tokens and links to providers live here; users live in `users`. | Yes: it is the authentication most APIs need. |
 | `access` | **Authorization**: IAM-style policies, the roles they are attached to, and who holds them. Decides what each caller may do. | Yes. |
 | `features` | **Feature flags**: which features are released, and to whom: everyone, a share of users or named users. Every feature is off until an admin turns it on. | Yes. |
-| `notifications` | Sends messages for other modules: email today (SMTP), with room for SMS and push. An outbox makes delivery reliable. | Yes. |
+| `notifications` | Sends messages for other modules: email today, over SMTP or through a provider's API (Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend), with room for SMS and push. An outbox makes delivery reliable. | Yes. |
 | `files` | Files that users upload and download. Records live in Postgres; contents live in a directory or in S3 (`FILES_STORAGE`), behind a port. | Yes, if you store files; delete it otherwise. |
 | `users` | Who the users are: email, name. Other modules refer to users by id. | Usually; extend it. |
 | `orders` | An example business module: private data, ownership, and policies with conditions. | Delete it once you have your own. |
@@ -115,6 +115,8 @@ Adapters of a port are interchangeable because each passes the same contract: on
 The use cases take an `Arc<dyn BlobStore>`, and `server/src/main.rs` builds one from the configuration. Moving from a directory to S3 is a configuration change. Existing contents are not moved for you: a key is the file's name in the directory and the object's name after the prefix in the bucket, so copy them across before switching (`aws s3 sync data/files s3://<bucket>/<prefix> --exclude '.*'`). Until then, those files answer 500, and the log names each missing content. Another store, such as Azure Blob Storage, is one adapter and one more line in the contract's `contract_tests!`; when it passes, it can replace the others ([ADR 0011](adr/0011-file-storage.md)).
 
 Who keeps the accounts is chosen the same way. With `AUTH_PROVIDER=oidc`, identity's `ExternalTokens` port is answered by `OidcTokens`, for whichever provider `AUTH_OIDC_ISSUER` names: moving from Firebase to Cognito, or from Auth0 to Entra ID, changes the configuration and nothing else ([guide](guides/use-an-identity-provider.md)).
+
+So is how email leaves. notifications' `EmailSender` port is answered by `SmtpEmailSender` for `MAIL_TRANSPORT=smtp`, by `ApiEmailSender` for a provider's API (`mailgun`, `mailchimp`, `sendgrid`, `postmark`, `resend`) and by `LogEmailSender` for `log`. `server/src/main.rs` builds the one the configuration names, so moving from Mailgun to Postmark, or from an API to an SMTP relay, changes nothing else ([guide](guides/send-email.md)).
 
 ## Talking to another module
 
@@ -303,11 +305,11 @@ The port follows the model of [OpenFeature](https://openfeature.dev), the open s
 
 The notifications module offers `notifications_contracts::Notifier`, which other modules reach through a bridge (identity's `EmailOutbox`). Sending does not talk to a mail server: it adds a row to the module's outbox (`notifications.notifications`). A worker in `bento serve` (`server/src/worker.rs`) delivers what is due every 5 seconds:
 
-- A failed delivery is retried after 1, 2, 4, 8 minutes, up to 5 attempts, then marked failed. Errors the server reports as permanent (an unknown mailbox) fail at once.
+- A failed delivery is retried after 1, 2, 4, 8 minutes, up to 5 attempts, then marked failed. A refusal fails at once: an SMTP 5xx reply, an HTTP 4xx other than 408, 420, 425 and 429, or a recipient that Mailchimp rejects. The reason is kept in `last_error`.
 - Each batch is claimed with `FOR UPDATE SKIP LOCKED` and a 5-minute lease, so several instances can run workers side by side, and a notification held by a worker that crashed is retried when its lease ends.
 - Delivery is at least once: a crash between sending and recording can send an email twice.
 
-Email goes out through SMTP (`MAIL_TRANSPORT=smtp`), which is Mailpit in development (`docker compose up -d`, inbox at <http://localhost:8025>), or is written to the log (`MAIL_TRANSPORT=log`). A notification has a channel (`Message::Email` today); SMS or push is a new channel, a sender port and an adapter ([ADR 0010](adr/0010-notifications-module.md)).
+Email goes out through SMTP (`MAIL_TRANSPORT=smtp`), which is Mailpit in development (`docker compose up -d`, inbox at <http://localhost:8025>). It can also go through a provider's HTTP API (`mailgun`, `mailchimp`, `sendgrid`, `postmark` or `resend`, with `MAIL_API_KEY`), or be written to the log (`log`). Every transport sends the same emails and sorts failures by the same rule ([ADR 0016](adr/0016-email-providers.md), [guide](guides/send-email.md)). A notification has a channel (`Message::Email` today); SMS or push is a new channel, a sender port and an adapter ([ADR 0010](adr/0010-notifications-module.md)).
 
 ## Files
 
@@ -475,9 +477,13 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `AUTH_OIDC_AUDIENCE` | required for `oidc` | This API, as the provider knows it: what a token's audience must hold |
 | `AUTH_OIDC_AUDIENCE_CLAIM`, `AUTH_OIDC_SUBJECT_CLAIM`, `AUTH_OIDC_EMAIL_CLAIM`, `AUTH_OIDC_EMAIL_VERIFIED_CLAIM`, `AUTH_OIDC_NAME_CLAIM` | `aud`, `sub`, `email`, `email_verified`, `name` | The claims of the provider's tokens that hold the audience, the user, their email address, whether it is verified, and their name: `client_id` for Cognito's access tokens, `oid` for Entra ID, `uid` for Okta |
 | `AUTH_OIDC_JWKS_URL` | from discovery | Where the provider's keys are, for a provider without a discovery document |
-| `MAIL_TRANSPORT` | `smtp` | `smtp`, or `log` to write emails to the log instead |
+| `MAIL_TRANSPORT` | `smtp` | How email leaves: `smtp`; a provider's API, `mailgun`, `mailchimp` (Mailchimp Transactional), `sendgrid`, `postmark` or `resend`; or `log`, to write emails to the log instead ([guide](guides/send-email.md)) |
 | `MAIL_SMTP_URL` | `smtp://localhost:1025` | The SMTP server (Mailpit in development); `smtps://user:password@host:465` for a provider |
-| `MAIL_FROM` | `no-reply@example.com` | The sender, such as `Shop <no-reply@shop.example>` |
+| `MAIL_API_KEY` | required for an API | The provider's API key, or Postmark's server token |
+| `MAIL_API_URL` | the provider's | Where its API is, if not at the usual address: another region, such as `https://api.eu.mailgun.net` |
+| `MAIL_MAILGUN_DOMAIN` | required for `mailgun` | The sending domain set up at Mailgun |
+| `MAIL_POSTMARK_STREAM` | `outbound` | Postmark's message stream |
+| `MAIL_FROM` | `no-reply@example.com` | The sender, such as `Shop <no-reply@shop.example>`, on a domain the provider has verified |
 | `FILES_STORAGE` | `local` | Where file contents are kept: `local` (a directory) or `s3` |
 | `FILES_LOCAL_DIR` | `data/files` | The directory, for `local`, created at startup (the Docker image uses `/data/files`: mount a volume there). With more than one instance, it must be shared |
 | `FILES_S3_BUCKET` | required for `s3` | The bucket |
@@ -497,7 +503,7 @@ These are deliberate gaps, each a good first decision record and pull request:
 
 - Rate limiting, which the sign-in, sign-up and password-reset endpoints need before they face the internet, and CORS.
 - Passwords and an identity provider together, or more than one provider (one or the other today), copying profile changes from a provider, multi-factor authentication without one, account lockout, and changing an email address.
-- SMS and push notifications (the channel and sender ports are ready for them), and email templates in HTML.
+- SMS and push notifications (the channel and sender ports are ready for them), email templates in HTML, and bounces that providers report after sending, through their webhooks.
 - Deleting old rows: expired tokens and delivered notifications are kept for now.
 - Asynchronous integration events between modules.
 - An OpenAPI document for the REST API.

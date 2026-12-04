@@ -20,7 +20,7 @@ One box, separate compartments: every module owns its code and its data, and no 
 - **Or your identity provider.** Let Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak keep the accounts instead, with a few environment variables (`AUTH_PROVIDER=oidc`) and no code. The API checks their tokens against the provider's published keys, and creates each user on their first call.
 - **IAM-style policies.** Who may do what to which resources, under which conditions, in the JSON grammar of AWS IAM, and everything else denied. Every use case asks before it acts, so REST and GraphQL enforce the same rules. Admins write policies and attach them to roles at run time, changes apply from the next request, and other people's data looks like it does not exist (404).
 - **Feature flags, off by default.** Merge a feature before it is ready, then release it from the API, to named users, a share of users or everyone, and turn it off again without a deploy. A feature that is off does not exist for the caller, and one whose state cannot be read is off.
-- **Email that gets delivered.** Messages go into an outbox in Postgres; a background worker sends them over SMTP and retries failures. Mailpit catches them in development. SMS and push have a place to plug in.
+- **Email that gets delivered.** Messages go into an outbox in Postgres, and a background worker sends them and retries failures. They go over SMTP, or through the API of Mailgun, Mailchimp Transactional, SendGrid, Postmark or Resend, chosen by one environment variable. Mailpit catches them in development. SMS and push have a place to plug in.
 - **File storage, local or S3.** Users upload and download files; records live in Postgres and contents in a directory or an S3 bucket (AWS, or MinIO, R2 and others), chosen by one environment variable. Policies can test what is uploaded, and downloads cannot run as pages.
 - **One error model.** Stable error codes, [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details over REST, and the same codes in GraphQL `extensions`.
 - **Production basics.** Configuration from the environment, structured logs (pretty or JSON), request IDs, timeouts, health probes, graceful shutdown, and a distroless Docker image of about 100 MB.
@@ -199,7 +199,7 @@ Configuration is read from environment variables; see [the table](docs/architect
 1. Create your repository from this one: **Use this template** on GitHub, or `gh repo create --template`.
 2. Run `cargo xtask rename my-api` to rename the binary, database, docs and links.
 3. Keep `identity`, `access`, `features`, `notifications` and `users`, and `files` if you store files; remove `orders` and add your own modules.
-4. Give each environment its own `AUTH_JWT_SECRET`, or an identity provider ([guide](docs/guides/use-an-identity-provider.md)), an SMTP server, the URL of your web app, and somewhere to keep files.
+4. Give each environment its own `AUTH_JWT_SECRET`, or an identity provider ([guide](docs/guides/use-an-identity-provider.md)), an email provider ([guide](docs/guides/send-email.md)), the URL of your web app, and somewhere to keep files.
 
 The full steps are in [docs/guides/new-project.md](docs/guides/new-project.md).
 

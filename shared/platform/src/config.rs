@@ -248,46 +248,114 @@ impl FromStr for AuthProvider {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct MailConfig {
+    /// How email leaves the server (`MAIL_TRANSPORT`).
     pub transport: MailTransport,
-    /// `smtp://host:port` for a local server such as Mailpit;
-    /// `smtps://user:password@host:465` or
-    /// `smtp://user:password@host:587?tls=required` for a provider.
-    pub smtp_url: String,
-    /// The sender, such as `Shop <no-reply@shop.example>`.
+    /// The sender, such as `Shop <no-reply@shop.example>` (`MAIL_FROM`).
     pub from: String,
+}
+
+/// How email leaves the server (`MAIL_TRANSPORT`).
+#[derive(Clone, PartialEq, Eq)]
+pub enum MailTransport {
+    /// Through an SMTP server (`smtp`, the default): Mailpit in
+    /// development, or any provider's relay.
+    Smtp {
+        /// `MAIL_SMTP_URL`: `smtp://host:port` for a local server such as
+        /// Mailpit; `smtps://user:password@host:465` or
+        /// `smtp://user:password@host:587?tls=required` for a provider.
+        url: String,
+    },
+    /// Through an email provider's HTTP API: `mailgun`, `mailchimp`,
+    /// `sendgrid`, `postmark` or `resend`.
+    Api(MailApiConfig),
+    /// Written to the log instead of sent, links included (`log`).
+    /// Development only.
+    Log,
 }
 
 /// Written by hand so the SMTP URL, which may hold a password, never
 /// reaches the logs.
-impl fmt::Debug for MailConfig {
+impl fmt::Debug for MailTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MailConfig")
-            .field("transport", &self.transport)
-            .field("smtp_url", &"<redacted>")
-            .field("from", &self.from)
+        match self {
+            Self::Smtp { .. } => f.debug_struct("Smtp").field("url", &"<redacted>").finish(),
+            Self::Api(api) => f.debug_tuple("Api").field(api).finish(),
+            Self::Log => f.write_str("Log"),
+        }
+    }
+}
+
+/// An email provider's HTTP API, and how to call it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MailApiConfig {
+    pub provider: MailProvider,
+    /// `MAIL_API_KEY`: the provider's API key, or Postmark's server token.
+    pub api_key: String,
+    /// `MAIL_API_URL`: where the API is, if not at its usual address: a
+    /// region, such as `https://api.eu.mailgun.net`, or a server for tests.
+    pub api_url: Option<String>,
+}
+
+/// Written by hand so the API key never reaches the logs.
+impl fmt::Debug for MailApiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailApiConfig")
+            .field("provider", &self.provider)
+            .field("api_key", &"<redacted>")
+            .field("api_url", &self.api_url)
             .finish()
     }
 }
 
-/// How email leaves the server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MailTransport {
-    /// Through the SMTP server at `MAIL_SMTP_URL`.
+/// The email providers whose HTTP API the server can call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MailProvider {
+    /// Mailgun, sending from `MAIL_MAILGUN_DOMAIN`.
+    Mailgun {
+        domain: String,
+    },
+    /// Mailchimp Transactional, formerly Mandrill.
+    Mailchimp,
+    SendGrid,
+    /// Postmark, through the message stream `MAIL_POSTMARK_STREAM`
+    /// (`outbound`, the transactional stream, by default).
+    Postmark {
+        message_stream: String,
+    },
+    Resend,
+}
+
+/// What `MAIL_TRANSPORT` names.
+#[derive(Debug, Clone, Copy)]
+enum TransportKind {
     Smtp,
-    /// Written to the log instead of sent, links included. Development only.
+    Mailgun,
+    Mailchimp,
+    SendGrid,
+    Postmark,
+    Resend,
     Log,
 }
 
-impl FromStr for MailTransport {
+impl FromStr for TransportKind {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
+        match value.to_ascii_lowercase().as_str() {
             "smtp" => Ok(Self::Smtp),
+            "mailgun" => Ok(Self::Mailgun),
+            "mailchimp" => Ok(Self::Mailchimp),
+            "sendgrid" => Ok(Self::SendGrid),
+            "postmark" => Ok(Self::Postmark),
+            "resend" => Ok(Self::Resend),
             "log" => Ok(Self::Log),
-            _ => Err("expected `smtp` or `log`".to_owned()),
+            _ => Err(
+                "expected `smtp`, `mailgun`, `mailchimp`, `sendgrid`, `postmark`, `resend` \
+                 or `log`"
+                    .to_owned(),
+            ),
         }
     }
 }
@@ -436,8 +504,21 @@ impl Config {
                 }),
             },
             mail: MailConfig {
-                transport: env.parse_or("MAIL_TRANSPORT", "smtp")?,
-                smtp_url: env.parse_or("MAIL_SMTP_URL", "smtp://localhost:1025")?,
+                transport: match env.parse_or("MAIL_TRANSPORT", "smtp")? {
+                    TransportKind::Smtp => MailTransport::Smtp {
+                        url: env.parse_or("MAIL_SMTP_URL", "smtp://localhost:1025")?,
+                    },
+                    TransportKind::Mailgun => env.mail_api(MailProvider::Mailgun {
+                        domain: env.non_blank("MAIL_MAILGUN_DOMAIN")?,
+                    })?,
+                    TransportKind::Mailchimp => env.mail_api(MailProvider::Mailchimp)?,
+                    TransportKind::SendGrid => env.mail_api(MailProvider::SendGrid)?,
+                    TransportKind::Postmark => env.mail_api(MailProvider::Postmark {
+                        message_stream: env.optional_or("MAIL_POSTMARK_STREAM", "outbound"),
+                    })?,
+                    TransportKind::Resend => env.mail_api(MailProvider::Resend)?,
+                    TransportKind::Log => MailTransport::Log,
+                },
                 from: env.parse_or("MAIL_FROM", "no-reply@example.com")?,
             },
             files: FilesConfig {
@@ -478,6 +559,15 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
     /// The value, or `default` if the variable is unset or blank.
     fn optional_or(&self, name: &str, default: &str) -> String {
         self.optional(name).unwrap_or_else(|| default.to_owned())
+    }
+
+    /// Email through `provider`'s HTTP API, with `MAIL_API_KEY`.
+    fn mail_api(&self, provider: MailProvider) -> Result<MailTransport, ConfigError> {
+        Ok(MailTransport::Api(MailApiConfig {
+            provider,
+            api_key: self.non_blank("MAIL_API_KEY")?,
+            api_url: self.optional("MAIL_API_URL"),
+        }))
     }
 
     fn endpoint(&self, name: &str) -> Option<Endpoint> {
@@ -571,8 +661,13 @@ mod tests {
         assert_eq!(auth.jwt_issuer, "bento");
         assert_eq!(auth.access_token_ttl, Duration::from_secs(15 * 60));
         assert_eq!(auth.refresh_token_ttl, Duration::from_secs(30 * 24 * 3600));
-        assert_eq!(config.mail.transport, MailTransport::Smtp);
-        assert_eq!(config.mail.smtp_url, "smtp://localhost:1025");
+        assert_eq!(
+            config.mail.transport,
+            MailTransport::Smtp {
+                url: "smtp://localhost:1025".to_owned()
+            }
+        );
+        assert_eq!(config.mail.from, "no-reply@example.com");
         assert_eq!(
             config.files,
             FilesConfig {
@@ -841,6 +936,72 @@ mod tests {
     }
 
     #[test]
+    fn an_email_provider_needs_an_api_key() {
+        const KEY: (&str, &str) = ("MAIL_API_KEY", "key-123");
+        for transport in ["mailchimp", "sendgrid", "postmark", "resend", "mailgun"] {
+            let err = config(&[
+                DATABASE,
+                SECRET,
+                ("MAIL_TRANSPORT", transport),
+                ("MAIL_MAILGUN_DOMAIN", "mg.example.com"),
+            ])
+            .unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Missing("MAIL_API_KEY")),
+                "{transport}: {err}"
+            );
+        }
+        assert!(matches!(
+            config(&[DATABASE, SECRET, ("MAIL_TRANSPORT", "mailgun"), KEY]),
+            Err(ConfigError::Missing("MAIL_MAILGUN_DOMAIN"))
+        ));
+
+        let api = |vars: &[(&str, &str)]| {
+            let mut all = vec![DATABASE, SECRET, KEY];
+            all.extend_from_slice(vars);
+            match config(&all).unwrap().mail.transport {
+                MailTransport::Api(api) => api,
+                other => panic!("not an API: {other:?}"),
+            }
+        };
+        assert_eq!(
+            api(&[
+                ("MAIL_TRANSPORT", "Mailgun"),
+                ("MAIL_MAILGUN_DOMAIN", "mg.example.com"),
+                ("MAIL_API_URL", "https://api.eu.mailgun.net"),
+            ]),
+            MailApiConfig {
+                provider: MailProvider::Mailgun {
+                    domain: "mg.example.com".to_owned()
+                },
+                api_key: "key-123".to_owned(),
+                api_url: Some("https://api.eu.mailgun.net".to_owned()),
+            }
+        );
+        assert_eq!(
+            api(&[("MAIL_TRANSPORT", "postmark")]).provider,
+            MailProvider::Postmark {
+                message_stream: "outbound".to_owned()
+            }
+        );
+        assert_eq!(
+            api(&[
+                ("MAIL_TRANSPORT", "postmark"),
+                ("MAIL_POSTMARK_STREAM", "notices")
+            ])
+            .provider,
+            MailProvider::Postmark {
+                message_stream: "notices".to_owned()
+            }
+        );
+        assert_eq!(
+            api(&[("MAIL_TRANSPORT", "sendgrid")]).api_url,
+            None,
+            "each API has a usual address"
+        );
+    }
+
+    #[test]
     fn invalid_values_name_the_variable() {
         for (name, value) in [
             ("APP_PORT", "eighty"),
@@ -869,5 +1030,16 @@ mod tests {
         let debug = format!("{config:?}");
         assert!(!debug.contains("hunter2"), "{debug}");
         assert!(debug.contains("FILES_DATABASE_URL (<redacted>)"), "{debug}");
+
+        let resend = self::config(&[
+            DATABASE,
+            SECRET,
+            ("MAIL_TRANSPORT", "resend"),
+            ("MAIL_API_KEY", "re_hunter2"),
+        ])
+        .unwrap();
+        let debug = format!("{resend:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(debug.contains("Resend"), "{debug}");
     }
 }

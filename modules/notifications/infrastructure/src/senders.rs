@@ -16,6 +16,14 @@ pub enum MailSetupError {
         #[source]
         source: lettre::address::AddressError,
     },
+    #[error("the {0} is empty")]
+    Missing(&'static str),
+    #[error("the {0} has characters that cannot be sent, such as a line break")]
+    Invalid(&'static str),
+    #[error("{url:?} is not a URL that can be trusted: {reason}")]
+    ApiUrl { url: String, reason: &'static str },
+    #[error("could not set up an HTTP client: {0}")]
+    Client(#[source] reqwest::Error),
 }
 
 /// Sends email through an SMTP server, such as Mailpit in development or

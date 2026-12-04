@@ -6,7 +6,7 @@ Instructions for AI coding agents working in this repository. Codex, Cursor, Cop
 
 bento-rs is a boilerplate for Rust APIs: a **modular monolith** shipped as one binary (`bento`), made of **clean-architecture modules**, serving **REST and GraphQL** from the same use cases.
 
-- `identity` (authentication: sign-up, sign-in, sessions, email verification, password reset; or an identity provider's tokens, such as Firebase, Auth0, Cognito, Entra ID or Okta, over OpenID Connect), `access` (authorization: IAM-style policies, attached to roles), `features` (feature flags: every feature is off until an admin turns it on), `notifications` (email through an outbox) and `files` (uploads: records in Postgres, contents in a directory or S3) are building blocks that projects keep.
+- `identity` (authentication: sign-up, sign-in, sessions, email verification, password reset; or an identity provider's tokens, such as Firebase, Auth0, Cognito, Entra ID or Okta, over OpenID Connect), `access` (authorization: IAM-style policies, attached to roles), `features` (feature flags: every feature is off until an admin turns it on), `notifications` (email through an outbox, over SMTP or a provider's API: Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend) and `files` (uploads: records in Postgres, contents in a directory or S3) are building blocks that projects keep.
 - `users` and `orders` are examples that show every pattern, including ownership and policies with conditions. New projects keep and extend `users`, and replace `orders` with their own modules.
 
 Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tracing.
@@ -50,7 +50,7 @@ shared/web/              problem-details errors, GraphQL error mapping, Json/Pat
 modules/identity/        authentication: credentials, sessions, email links, or an identity provider's tokens (OIDC)
 modules/access/          authorization: IAM-style policies, roles, who holds them; implements Authorizer
 modules/features/        feature flags: who each feature is on for; implements FeatureFlags
-modules/notifications/   email outbox and delivery (SMS and push later)
+modules/notifications/   email outbox and delivery: SMTP, or providers' APIs (SMS and push later)
 modules/files/           uploads: records, and contents behind the BlobStore port (directory, S3, memory)
 modules/users/           example: users (extend it)
 modules/orders/          example: private data, ownership, policies with conditions (replace it)
@@ -124,6 +124,10 @@ Walkthrough with code: [docs/guides/add-a-use-case.md](docs/guides/add-a-use-cas
 ### Use an identity provider
 
 Set `AUTH_PROVIDER=oidc`, `AUTH_OIDC_ISSUER` and `AUTH_OIDC_AUDIENCE`, and name the provider's claims if they differ from the defaults. No code changes: [docs/guides/use-an-identity-provider.md](docs/guides/use-an-identity-provider.md) has the settings for Firebase, Auth0, Cognito, Entra ID, Okta and Keycloak. Never link users by email address, and test with `identity_infrastructure::testing::FakeProvider`, as `server/tests/api/provider.rs` does.
+
+### Send email through a provider
+
+Set `MAIL_TRANSPORT` to `mailgun`, `mailchimp`, `sendgrid`, `postmark` or `resend`, with `MAIL_API_KEY` and `MAIL_FROM`. Or keep `smtp` and put the provider's relay in `MAIL_SMTP_URL`. No code changes: [docs/guides/send-email.md](docs/guides/send-email.md) has the settings. Another provider's API is a variant of `EmailApi` and a file in `modules/notifications/infrastructure/src/api/`, tested against `FakeApi`. A refusal fails the email at once, and an outage, a timeout or a rate limit is retried; keep that rule the same for every sender.
 
 ### Cache something
 
