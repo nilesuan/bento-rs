@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::OrderView;
 
-/// Lists a customer's orders, a page at a time, oldest first: the signed-in
+/// Lists a customer's orders, a page at a time, newest first: the signed-in
 /// user's own when
 /// no customer is given. Needs `orders:ListOrders` on `orders:order/*`,
 /// with the customer as `orders:CustomerId`.

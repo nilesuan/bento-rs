@@ -20,7 +20,7 @@ kernel::contract_tests! {
         stores_and_finds_users,
         reports_a_duplicate_email_as_email_taken,
         refuses_a_second_user_with_the_same_id,
-        lists_users_oldest_first,
+        lists_users_newest_first,
         pages_through_users_both_ways,
         a_new_user_does_not_move_the_next_page,
     ];
@@ -113,25 +113,21 @@ async fn refuses_a_second_user_with_the_same_id(users: &dyn UserRepository) {
     );
 }
 
-async fn lists_users_oldest_first(users: &dyn UserRepository) {
+async fn lists_users_newest_first(users: &dyn UserRepository) {
     let now = SystemClock.now();
-    let newer = user_at("newer@example.com", now);
     let older = user_at("older@example.com", now - TimeDelta::hours(1));
-    users.insert(&newer).await.expect("insert newer");
+    let newer = user_at("newer@example.com", now);
     users.insert(&older).await.expect("insert older");
+    users.insert(&newer).await.expect("insert newer");
 
     let listed = users.list(PageRequest::default()).await.expect("list");
 
-    assert_eq!(
-        listed.items(),
-        [older, newer],
-        "by creation, not by insertion"
-    );
+    assert_eq!(listed.items(), [newer, older]);
     assert!(!listed.has_next() && !listed.has_previous());
 }
 
-/// Five users, the last two registered at the same moment, as the list
-/// orders them: by registration, then by id.
+/// Five users, the newest two registered at the same moment, as the list
+/// orders them: newest first, then by id.
 async fn five_users(users: &dyn UserRepository) -> Vec<User> {
     let now = SystemClock.now();
     let mut all = Vec::new();
@@ -192,11 +188,11 @@ async fn a_new_user_does_not_move_the_next_page(users: &dyn UserRepository) {
         .expect("list");
     let next = PageRequest::after(first.next_cursor().expect("more").clone(), 2).expect("valid");
 
-    let earlier = user_at(
-        "earlier@example.com",
-        all[0].created_at() - TimeDelta::days(1),
+    let newest = user_at(
+        "newest@example.com",
+        all[0].created_at() + TimeDelta::minutes(1),
     );
-    users.insert(&earlier).await.expect("insert");
+    users.insert(&newest).await.expect("insert");
 
     let second = users.list(next).await.expect("list");
     assert_eq!(

@@ -339,9 +339,9 @@ type Query {
 	"""
 	user(id: UUID!): User
 	"""
-	Every user, oldest first, a page at a time: the `first` users
-	(20, at most 100) `after` a cursor, or the `last` ones `before` one.
-	Needs `users:ListUsers`.
+	Every user, newest first, a page at a time: the `first` users
+	(20, at most 100), older than the user `after` names, or the `last`
+	ones, newer than the user `before` names. Needs `users:ListUsers`.
 	"""
 	users(first: Int, after: String, last: Int, before: String): UserConnection!
 	"""
@@ -350,11 +350,11 @@ type Query {
 	"""
 	order(id: UUID!): Order
 	"""
-	A customer's orders, oldest first, a page at a time: yours when
+	A customer's orders, newest first, a page at a time: yours when
 	`customerId` is left out. Another customer's orders need a policy
 	that allows `orders:ListOrders` for them. Pages hold the `first`
-	orders (20, at most 100) `after` a cursor, or the `last` ones
-	`before` one.
+	orders (20, at most 100), older than the order `after` names, or the
+	`last` ones, newer than the order `before` names.
 	"""
 	orders(customerId: UUID, first: Int, after: String, last: Int, before: String): OrderConnection!
 	"""
@@ -364,10 +364,11 @@ type Query {
 	"""
 	file(id: UUID!): File
 	"""
-	An owner's files, oldest first, a page at a time: yours when
+	An owner's files, newest first, a page at a time: yours when
 	`ownerId` is left out. Someone else's files need a policy that
 	allows `files:ListFiles` for them. Pages hold the `first` files (20,
-	at most 100) `after` a cursor, or the `last` ones `before` one.
+	at most 100), older than the file `after` names, or the `last` ones,
+	newer than the file `before` names.
 	"""
 	files(ownerId: UUID, first: Int, after: String, last: Int, before: String): FileConnection!
 	"""

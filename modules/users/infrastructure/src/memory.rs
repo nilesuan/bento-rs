@@ -43,7 +43,7 @@ impl UserRepository for InMemoryUserRepository {
 
     async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError> {
         let users = self.users.read().unwrap_or_else(PoisonError::into_inner);
-        // In Postgres's order: by creation time, then by id.
+        // Newest first, in Postgres's order.
         page.read(users.iter().cloned(), crate::postgres::sort_key)
     }
 }

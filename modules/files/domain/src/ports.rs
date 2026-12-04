@@ -10,7 +10,7 @@ pub trait FileRepository: Send + Sync {
 
     async fn find_by_id(&self, id: FileId) -> Result<Option<File>, AppError>;
 
-    /// A page of an owner's files, oldest first: by when they were
+    /// A page of an owner's files, newest first: by when they were
     /// uploaded, then by id ([`TimeAndId`](kernel::TimeAndId)).
     async fn list_by_owner(
         &self,

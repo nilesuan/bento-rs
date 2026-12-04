@@ -461,9 +461,9 @@ Token responses (sign-up, sign-in, refresh) carry `Cache-Control: no-store`.
 
 ### Lists
 
-A list that grows with use comes a page at a time, oldest first, paged by keyset ([ADR 0018](adr/0018-keyset-pagination.md)). A page starts next to an item that a cursor names, never at an offset, so rows added or removed elsewhere do not move it. A deep page reads as few rows as the first.
+A list that grows with use comes a page at a time, newest first, paged by keyset ([ADR 0018](adr/0018-keyset-pagination.md)). A page starts next to an item that a cursor names, never at an offset, so rows added or removed elsewhere do not move it. A deep page reads as few rows as the first.
 
-- **REST** takes `limit` (20 by default, at most 100) and a cursor that a page gave: `after` for the next page, `before` for the previous one. The body holds the items and the cursors of the pages on either side, `null` at the end of the list:
+- **REST** takes `limit` (20 by default, at most 100) and a cursor that a page gave: `after` for the next page, of older items, or `before` for the previous one, of newer items. The body holds the items and the cursors of the pages on either side, `null` at either end of the list:
 
   ```json
   { "items": [{ "id": "…", "totalCents": 4200 }], "nextCursor": "AQEAAAGb…", "previousCursor": null }

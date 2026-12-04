@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::FileView;
 
-/// Lists an owner's files, oldest first: the signed-in user's own when no
+/// Lists an owner's files, a page at a time, newest first: the signed-in user's own when no
 /// owner is given. Needs `files:ListFiles` on `files:file/*`, with the
 /// owner as `files:OwnerId`.
 #[derive(Clone)]

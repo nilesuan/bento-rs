@@ -44,7 +44,7 @@ impl OrderRepository for InMemoryOrderRepository {
             .iter()
             .filter(|order| order.customer_id() == customer_id)
             .cloned();
-        // In Postgres's order: by placement time, then by id.
+        // Newest first, in Postgres's order.
         page.read(mine, crate::postgres::sort_key)
     }
 }

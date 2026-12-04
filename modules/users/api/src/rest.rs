@@ -12,7 +12,7 @@ use crate::dto::UserDto;
 ///
 /// - `GET /api/v1/users/me` the signed-in user
 /// - `GET /api/v1/users/{id}` one user: yourself, or anyone a policy lets you read (`users:GetUser`)
-/// - `GET /api/v1/users?limit&after&before` a page of users, oldest first (`users:ListUsers`)
+/// - `GET /api/v1/users?limit&after&before` a page of users, newest first (`users:ListUsers`)
 pub fn router(use_cases: UsersUseCases) -> Router {
     Router::new()
         .route("/api/v1/users", get(list_users))

@@ -8,7 +8,7 @@ use users_domain::{
 
 use crate::UserView;
 
-/// Lists users, a page at a time, oldest first. Needs `users:ListUsers` on
+/// Lists users, a page at a time, newest first. Needs `users:ListUsers` on
 /// `users:user/*`.
 #[derive(Clone)]
 pub struct ListUsers {

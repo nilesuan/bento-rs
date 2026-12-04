@@ -107,7 +107,7 @@ impl FeatureFlags for FakeFeatures {
 ///
 /// ```ignore
 /// kernel::contract_tests! {
-///     checks: [stores_and_finds_users, pages_through_users_oldest_first];
+///     checks: [stores_and_finds_users, lists_users_newest_first];
 ///
 ///     #[tokio::test]
 ///     in_memory() => InMemoryUserRepository::default();

@@ -409,12 +409,13 @@ pub trait CursorKey: Sized {
     fn from_cursor(cursor: &Cursor) -> Result<Self, AppError>;
 }
 
-/// The order of most lists: by when each item was created, oldest first,
+/// The order of most lists: newest first, by when each item was created,
 /// and by id when two were created at the same moment.
 ///
-/// It compares as Postgres compares `(created_at, id)`, so the in-memory
-/// adapters and the Postgres ones list in the same order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// It sorts as Postgres sorts `ORDER BY created_at DESC, id DESC`, so the
+/// in-memory adapters and the Postgres ones list in the same order: the
+/// lesser of two keys is the newer, and comes first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TimeAndId {
     pub time: DateTime<Utc>,
     pub id: Uuid,
@@ -428,6 +429,18 @@ impl TimeAndId {
             time,
             id: id.into(),
         }
+    }
+}
+
+impl Ord for TimeAndId {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (other.time, other.id).cmp(&(self.time, self.id))
+    }
+}
+
+impl PartialOrd for TimeAndId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -470,7 +483,8 @@ mod tests {
 
     use super::*;
 
-    /// Twelve keys, one a second, the last two at the same moment.
+    /// Twelve keys, one a second and two at the newest moment, in the
+    /// list's order: newest first.
     fn keys() -> Vec<TimeAndId> {
         let start = DateTime::from_timestamp(1_800_000_000, 123_456_000).unwrap();
         let mut keys: Vec<TimeAndId> = (0..11u8)
@@ -479,9 +493,22 @@ mod tests {
                 TimeAndId::new(time, Uuid::from_u128(u128::from(100 - n)))
             })
             .collect();
-        let last = keys[10].time;
-        keys.push(TimeAndId::new(last, Uuid::from_u128(200)));
+        let newest = keys[10].time;
+        keys.push(TimeAndId::new(newest, Uuid::from_u128(200)));
+        keys.sort();
         keys
+    }
+
+    #[test]
+    fn lists_newest_first_then_by_id() {
+        let keys = keys();
+
+        assert!(keys.windows(2).all(|pair| pair[0].time >= pair[1].time));
+        assert_eq!(keys[0].time, keys[1].time, "a tie at the newest moment");
+        assert!(
+            keys[0].id > keys[1].id,
+            "broken as Postgres breaks it: id DESC"
+        );
     }
 
     fn read(request: &PageRequest, items: &[TimeAndId]) -> Page<TimeAndId> {
@@ -574,9 +601,9 @@ mod tests {
         let next = PageRequest::after(first.next_cursor().unwrap().clone(), 3).unwrap();
         let expected = read(&next, &keys);
 
-        let earlier = keys[0].time - TimeDelta::days(1);
-        keys.push(TimeAndId::new(earlier, Uuid::from_u128(1)));
-        keys.remove(1);
+        let newer = keys[0].time + TimeDelta::days(1);
+        keys.insert(0, TimeAndId::new(newer, Uuid::from_u128(1)));
+        keys.remove(2);
 
         assert_eq!(read(&next, &keys), expected);
     }

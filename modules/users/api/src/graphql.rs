@@ -50,9 +50,9 @@ impl UsersQuery {
         }
     }
 
-    /// Every user, oldest first, a page at a time: the `first` users
-    /// (20, at most 100) `after` a cursor, or the `last` ones `before` one.
-    /// Needs `users:ListUsers`.
+    /// Every user, newest first, a page at a time: the `first` users
+    /// (20, at most 100), older than the user `after` names, or the `last`
+    /// ones, newer than the user `before` names. Needs `users:ListUsers`.
     async fn users(
         &self,
         ctx: &Context<'_>,

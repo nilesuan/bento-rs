@@ -26,7 +26,7 @@ mod orders {
     kernel::contract_tests! {
         checks: [
             stores_finds_and_updates_orders,
-            lists_only_the_customers_orders_oldest_first,
+            lists_only_the_customers_orders_newest_first,
             pages_through_a_customers_orders_both_ways,
             a_new_order_does_not_move_the_next_page,
             updating_a_missing_order_is_not_found,
@@ -73,13 +73,13 @@ mod orders {
         assert_eq!(stored, placed);
     }
 
-    async fn lists_only_the_customers_orders_oldest_first(orders: &dyn OrderRepository) {
+    async fn lists_only_the_customers_orders_newest_first(orders: &dyn OrderRepository) {
         let ada = customer();
         let now = SystemClock.now();
-        let newer = order_at(ada, now);
         let older = order_at(ada, now - TimeDelta::hours(1));
-        orders.insert(&newer).await.expect("insert newer");
+        let newer = order_at(ada, now);
         orders.insert(&older).await.expect("insert older");
+        orders.insert(&newer).await.expect("insert newer");
         orders
             .insert(&order(customer()))
             .await
@@ -90,10 +90,10 @@ mod orders {
             .await
             .expect("list");
 
-        assert_eq!(listed.items(), [older, newer]);
+        assert_eq!(listed.items(), [newer, older]);
     }
 
-    /// Five orders of one customer, the last two placed at the same moment,
+    /// Five orders of one customer, the newest two placed at the same moment,
     /// as the list orders them; and another customer's order between them.
     async fn five_orders(orders: &dyn OrderRepository, ada: CustomerId) -> Vec<Order> {
         let now = SystemClock.now();
@@ -156,8 +156,8 @@ mod orders {
         let next =
             PageRequest::after(first.next_cursor().expect("more").clone(), 2).expect("valid");
 
-        let earlier = order_at(ada, all[0].placed_at() - TimeDelta::days(1));
-        orders.insert(&earlier).await.expect("insert");
+        let newest = order_at(ada, all[0].placed_at() + TimeDelta::minutes(1));
+        orders.insert(&newest).await.expect("insert");
 
         let second = orders.list_by_customer(ada, next).await.expect("list");
         assert_eq!(second.items(), &all[2..4]);

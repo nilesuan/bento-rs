@@ -37,7 +37,7 @@ impl FileRepository for InMemoryFileRepository {
             .iter()
             .filter(|file| file.owner_id() == owner_id)
             .cloned();
-        // In Postgres's order: by upload time, then by id.
+        // Newest first, in Postgres's order.
         page.read(theirs, crate::postgres::sort_key)
     }
 

@@ -34,11 +34,11 @@ impl OrdersQuery {
         }
     }
 
-    /// A customer's orders, oldest first, a page at a time: yours when
+    /// A customer's orders, newest first, a page at a time: yours when
     /// `customerId` is left out. Another customer's orders need a policy
     /// that allows `orders:ListOrders` for them. Pages hold the `first`
-    /// orders (20, at most 100) `after` a cursor, or the `last` ones
-    /// `before` one.
+    /// orders (20, at most 100), older than the order `after` names, or the
+    /// `last` ones, newer than the order `before` names.
     async fn orders(
         &self,
         ctx: &Context<'_>,

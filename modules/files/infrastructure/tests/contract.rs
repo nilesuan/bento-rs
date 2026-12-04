@@ -23,7 +23,7 @@ mod records {
     kernel::contract_tests! {
         checks: [
             stores_and_finds_files,
-            lists_an_owners_files_oldest_first,
+            lists_an_owners_files_newest_first,
             pages_through_an_owners_files_both_ways,
             a_new_file_does_not_move_the_next_page,
             deletes_files,
@@ -65,13 +65,13 @@ mod records {
         );
     }
 
-    async fn lists_an_owners_files_oldest_first(files: &dyn FileRepository) {
+    async fn lists_an_owners_files_newest_first(files: &dyn FileRepository) {
         let ada = owner();
         let now = Utc::now();
         let newer = file_at(ada, "b.txt", now);
         let older = file_at(ada, "a.txt", now - TimeDelta::hours(1));
         let someone_elses = file_at(owner(), "c.txt", now);
-        for file in [&newer, &older, &someone_elses] {
+        for file in [&older, &newer, &someone_elses] {
             files.insert(file).await.expect("insert");
         }
 
@@ -80,10 +80,10 @@ mod records {
             .await
             .expect("list");
 
-        assert_eq!(listed.items(), [older, newer]);
+        assert_eq!(listed.items(), [newer, older]);
     }
 
-    /// Five files of one owner, the last two uploaded at the same moment,
+    /// Five files of one owner, the newest two uploaded at the same moment,
     /// as the list orders them; and someone else's file between them.
     async fn five_files(files: &dyn FileRepository, ada: OwnerId) -> Vec<File> {
         let now = Utc::now();
@@ -150,8 +150,12 @@ mod records {
         let next =
             PageRequest::after(first.next_cursor().expect("more").clone(), 2).expect("valid");
 
-        let earlier = file_at(ada, "earlier.txt", all[0].created_at() - TimeDelta::days(1));
-        files.insert(&earlier).await.expect("insert");
+        let newest = file_at(
+            ada,
+            "newest.txt",
+            all[0].created_at() + TimeDelta::minutes(1),
+        );
+        files.insert(&newest).await.expect("insert");
 
         let second = files.list_by_owner(ada, next).await.expect("list");
         assert_eq!(second.items(), &all[2..4]);

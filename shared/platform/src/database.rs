@@ -78,10 +78,11 @@ pub async fn ping(pool: &PgPool) -> Result<(), sqlx::Error> {
 }
 
 /// Ends a query with the page that `page` asks for, in a list ordered by a
-/// time column, then an id column ([`TimeAndId`]):
+/// time column, newest first, then an id column ([`TimeAndId`]):
 /// - the condition that starts the page next to its cursor, joined to the
 ///   query's own `WHERE` with `AND` when it is `filtered`;
-/// - the order, ascending forward and descending backward;
+/// - the order: descending forward, toward older rows, and ascending
+///   backward, toward newer ones;
 /// - the limit, one row more than the page holds.
 ///
 /// The adapter then gives the rows to [`PageRequest::page`]. An index on
@@ -98,8 +99,8 @@ pub fn push_page(
     filtered: bool,
 ) -> Result<(), AppError> {
     let (operator, order) = match page.direction() {
-        Direction::Forward => (">", "ASC"),
-        Direction::Backward => ("<", "DESC"),
+        Direction::Forward => ("<", "DESC"),
+        Direction::Backward => (">", "ASC"),
     };
     if let Some(position) = page.position::<TimeAndId>()? {
         query
@@ -141,17 +142,17 @@ mod tests {
 
         assert_eq!(
             sql(&PageRequest::default(), false),
-            "SELECT * FROM orders ORDER BY placed_at ASC, id ASC LIMIT $1"
+            "SELECT * FROM orders ORDER BY placed_at DESC, id DESC LIMIT $1"
         );
         assert_eq!(
             sql(&PageRequest::after(cursor.clone(), 5).unwrap(), false),
-            "SELECT * FROM orders WHERE (placed_at, id) > ($1, $2) \
-             ORDER BY placed_at ASC, id ASC LIMIT $3"
+            "SELECT * FROM orders WHERE (placed_at, id) < ($1, $2) \
+             ORDER BY placed_at DESC, id DESC LIMIT $3"
         );
         assert_eq!(
             sql(&PageRequest::before(cursor, 5).unwrap(), true),
-            "SELECT * FROM orders WHERE customer_id = $1 AND (placed_at, id) < ($2, $3) \
-             ORDER BY placed_at DESC, id DESC LIMIT $4"
+            "SELECT * FROM orders WHERE customer_id = $1 AND (placed_at, id) > ($2, $3) \
+             ORDER BY placed_at ASC, id ASC LIMIT $4"
         );
     }
 }

@@ -36,10 +36,11 @@ impl FilesQuery {
         }
     }
 
-    /// An owner's files, oldest first, a page at a time: yours when
+    /// An owner's files, newest first, a page at a time: yours when
     /// `ownerId` is left out. Someone else's files need a policy that
     /// allows `files:ListFiles` for them. Pages hold the `first` files (20,
-    /// at most 100) `after` a cursor, or the `last` ones `before` one.
+    /// at most 100), older than the file `after` names, or the `last` ones,
+    /// newer than the file `before` names.
     async fn files(
         &self,
         ctx: &Context<'_>,

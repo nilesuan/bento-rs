@@ -14,7 +14,7 @@ pub trait OrderRepository: Send + Sync {
 
     async fn find_by_id(&self, id: OrderId) -> Result<Option<Order>, AppError>;
 
-    /// A page of a customer's orders, oldest first: by when they were
+    /// A page of a customer's orders, newest first: by when they were
     /// placed, then by id ([`TimeAndId`](kernel::TimeAndId)).
     async fn list_by_customer(
         &self,
