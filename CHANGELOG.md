@@ -35,6 +35,11 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 - **The example `AUTH_JWT_SECRET` is refused** (#19): the server does not start with the secret `.env.example` used to hold, since anyone could sign tokens with it, and `.env.example` now holds none ([KI-11](docs/product/known-issues.md)). The quick start writes a generated secret to `.env`. A project that still uses the old example sets its own: the server says how.
 
+- **Limits on `/graphql`** (#20) ([KI-10](docs/product/known-issues.md)):
+  - it reads a JSON body of up to 2 MB, and a batch of up to 10 operations; past either it answers 413, and a body that is not a GraphQL request gets a 422, all as problem details, as over REST;
+  - one HTTP request runs one field that checks a password or sends an email, whatever its aliases and batch, so a rate limit per request holds for GraphQL as it does for REST;
+  - a client that batched more than 10 operations, or ran two such fields in one request, splits them. Multipart GraphQL requests are no longer read: no field takes a file.
+
 ### Required action
 
 None: this is the first release. To start a project, create a repository from the template and follow the [new project guide](docs/guides/new-project.md).
@@ -44,7 +49,6 @@ None: this is the first release. To start a project, create a repository from th
 | Issue | Affected | Workaround | Tracking |
 |---|---|---|---|
 | Nothing limits how often a caller may sign in, sign up or ask for an email | Projects that expose the API | Limit requests per address in a gateway or proxy | [KI-02](docs/product/known-issues.md) |
-| `/graphql` reads a body of any size and runs batches of any length | Projects that expose the API | Limit the body size at the proxy, and rate-limit `/graphql` | [KI-10](docs/product/known-issues.md) |
 | Sent emails, with their working links, and other old rows are kept | Projects that hold real users' data | Restrict access to the tables, and delete old rows on a schedule | [KI-04, KI-05](docs/product/known-issues.md) |
 
 The full list is in [known issues](docs/product/known-issues.md).

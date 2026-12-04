@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use async_graphql::http::GraphiQLSource;
-use async_graphql_axum::{GraphQLBatchRequest, GraphQLResponse};
+use async_graphql_axum::GraphQLResponse;
 use axum::{
     Json, Router, extract::State, http::StatusCode, middleware, response::Html, routing::get,
 };
@@ -16,12 +16,13 @@ use tower_http::{
     timeout::TimeoutLayer,
 };
 
-use web::CurrentActor;
+use web::{ApiError, CostlyCalls, CurrentActor};
 
 use crate::{
     AppSchema, Modules,
     auth::{self, Auth, ClientIp},
     build_schema,
+    graphql::read_operations,
     observability::{self, HttpMetrics},
 };
 
@@ -109,15 +110,22 @@ impl App {
 
 /// Runs GraphQL operations as the caller, which resolvers read with
 /// `web::graphql_actor`.
+///
+/// The body is read up to axum's default limit, 2 MB, and holds at most
+/// `graphql::MAX_BATCH` operations; past either, and when it is not a
+/// GraphQL request, the caller gets a problem response, as over REST. The
+/// operations share one `web::CostlyCalls`, so the request runs one field
+/// that checks a password or sends an email.
 async fn graphql(
     State(schema): State<AppSchema>,
     CurrentActor(actor): CurrentActor,
-    request: GraphQLBatchRequest,
-) -> GraphQLResponse {
-    schema
-        .execute_batch(request.into_inner().data(actor))
+    web::Bytes(body): web::Bytes,
+) -> Result<GraphQLResponse, ApiError> {
+    let operations = read_operations(&body).await?;
+    Ok(schema
+        .execute_batch(operations.data(actor).data(CostlyCalls::default()))
         .await
-        .into()
+        .into())
 }
 
 async fn graphiql() -> Html<String> {

@@ -1,12 +1,15 @@
 use async_graphql::{Context, Object, Result};
 use identity_application::{AccountUseCases, IdentityUseCases};
-use web::{graphql_actor, graphql_error};
+use web::{Costly, graphql_actor, graphql_error};
 
 use crate::dto::{ResetPasswordRequest, SessionDto, SignInRequest, SignUpRequest};
 
 /// The identity fields of the GraphQL `Mutation` root. None needs an
 /// access token except `resendEmailVerification`. When an identity
 /// provider keeps the accounts, each fails with `identity.provider_managed`.
+///
+/// The fields that hash or check a password, or send an email, are
+/// [`Costly`]: an HTTP request runs one of them, as over REST.
 pub struct IdentityMutation {
     use_cases: IdentityUseCases,
 }
@@ -24,6 +27,7 @@ impl IdentityMutation {
 #[Object]
 impl IdentityMutation {
     /// Creates an account and signs in. Emails a link to confirm the address.
+    #[graphql(guard = "Costly")]
     async fn sign_up(&self, input: SignUpRequest) -> Result<SessionDto> {
         let session = self
             .accounts()?
@@ -35,6 +39,7 @@ impl IdentityMutation {
     }
 
     /// Starts a session.
+    #[graphql(guard = "Costly")]
     async fn sign_in(&self, input: SignInRequest) -> Result<SessionDto> {
         let session = self
             .accounts()?
@@ -79,6 +84,7 @@ impl IdentityMutation {
 
     /// Emails the signed-in user a new link to confirm their address.
     /// Always true.
+    #[graphql(guard = "Costly")]
     async fn resend_email_verification(&self, ctx: &Context<'_>) -> Result<bool> {
         self.accounts()?
             .resend_email_verification
@@ -90,6 +96,7 @@ impl IdentityMutation {
 
     /// Emails a password-reset link, if a user has this address. Always
     /// true, so that nobody can find out which addresses have accounts.
+    #[graphql(guard = "Costly")]
     async fn request_password_reset(&self, email: String) -> Result<bool> {
         self.accounts()?
             .request_password_reset
@@ -101,6 +108,7 @@ impl IdentityMutation {
 
     /// Sets a new password with the token from the reset link and signs out
     /// every session. Always true.
+    #[graphql(guard = "Costly")]
     async fn reset_password(&self, input: ResetPasswordRequest) -> Result<bool> {
         self.accounts()?
             .reset_password

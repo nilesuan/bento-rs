@@ -6193,6 +6193,8 @@ dependencies = [
  "axum",
  "kernel",
  "serde",
+ "serde_json",
+ "tokio",
  "tracing",
 ]
 

@@ -345,6 +345,8 @@ impl UsersMutation {
 }
 ```
 
+Renaming is cheap. A field whose use case hashes or checks a password, or sends an email, would also take `#[graphql(guard = "Costly")]` (from `web`), so that one HTTP request runs only one such field, however many aliases or batched operations ask for it.
+
 Export it from `modules/users/api/src/lib.rs` (`pub use graphql::{UsersMutation, UsersQuery};`), then add it to the `Mutation` root in `server/src/graphql.rs`, importing `users_api::UsersMutation`:
 
 ```rust

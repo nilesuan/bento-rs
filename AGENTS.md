@@ -54,7 +54,7 @@ server/                  the binary and composition root
 shared/kernel/           AppError and ErrorKind, Actor, the Authorizer, FeatureFlags and Jobs ports, JobHandler, Clock, PageRequest and Page (keyset pagination). No I/O.
 shared/platform/         configuration (env vars), telemetry (stdout, OpenTelemetry, Sentry), each module's database (writer, reader, push_page)
                          and cache (the Cache port: memory, Redis), migration runner
-shared/web/              problem-details errors, GraphQL error mapping, Json/Path/Query/Bytes extractors, CurrentActor, PageDto, GraphQL connections
+shared/web/              problem-details errors, GraphQL error mapping, Json/Path/Query/Bytes extractors, CurrentActor, PageDto, GraphQL connections, the Costly guard
 modules/identity/        authentication: credentials, sessions, email links, or an identity provider's tokens (OIDC)
 modules/access/          authorization: IAM-style policies, roles, who holds them; implements Authorizer
 modules/features/        feature flags: who each feature is on for; implements FeatureFlags
@@ -91,7 +91,7 @@ The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), cli
 6. **One error type.** Ports and use cases return `kernel::AppError`. Each module's domain error enum converts into it, and that `From` impl defines the module's stable error codes (`users.email_taken`). Codes are part of the API: never change or reuse one that has shipped. For unexpected failures use `AppError::internal(source)`: the source is logged and the client only sees "internal error".
 7. **Handlers are thin.** REST handlers and GraphQL resolvers parse the input, call one use case and map the result. Business rules live in the domain and the use cases.
 8. **Use `web::{Json, Path, Query, Bytes}`**, never axum's own extractors, so bad input gets the standard problem-details response. In resolvers, convert errors with `.map_err(graphql_error)`.
-9. **REST and GraphQL stay in step.** Both use the same wire types from `api/src/dto.rs`, camelCase in both. A new use case usually gets a REST route and a GraphQL field. Uploads are the exception: a GraphQL request is JSON, so file contents go over REST only (`POST /api/v1/files`).
+9. **REST and GraphQL stay in step.** Both use the same wire types from `api/src/dto.rs`, camelCase in both. A new use case usually gets a REST route and a GraphQL field. Uploads are the exception: a GraphQL request is JSON, so file contents go over REST only (`POST /api/v1/files`). A field that hashes or checks a password, or sends an email, takes `#[graphql(guard = "Costly")]` from `web`: an HTTP request runs one such field, as a REST request makes one call.
 10. **Migrations are append-only.** Never edit a migration that has been merged. Add a new one named `<UTC timestamp>_<description>.sql` (`date -u +%Y%m%d%H%M%S`).
 11. **No `unwrap()` outside tests** (clippy enforces this). Use `?`, or `expect("why this cannot fail")` for real invariants.
 12. **Every implementation of a port behaves the same.** When you change a port, update every adapter, and add checks to the port's contract (`infrastructure/tests/contract.rs`), which `kernel::contract_tests!` runs against each of them. A bridge is tested next to it, in `server/src/bridges/`, against the module it calls.

@@ -32,7 +32,7 @@ The first three are named after what they manage, not after the verbs "authentic
 | `server` | The binary and **composition root**: wires modules to adapters, bridges modules to each other, builds the router and the GraphQL schema, owns startup, shutdown and health. |
 | `shared/kernel` | What every module agrees on: `AppError`/`ErrorKind`, `Actor` (who is calling), `Authorizer` (the port that decides what they may do), `FeatureFlags` (the port that says which features are on for them), `Jobs` and `JobHandler` (the port that queues background jobs, and what runs them), `Clock`, and the pages of lists (`PageRequest`, `Page`, `Cursor`). No I/O. |
 | `shared/platform` | Runtime plumbing: configuration, telemetry (stdout, OpenTelemetry, Sentry), each module's database (a writer and a reader) and cache (the `Cache` port, in memory or Redis), and the migration runner. |
-| `shared/web` | Transport helpers: problem-details errors, GraphQL error mapping, extractors, the caller (`CurrentActor`, `graphql_actor`). |
+| `shared/web` | Transport helpers: problem-details errors, GraphQL error mapping, extractors, the caller (`CurrentActor`, `graphql_actor`), and the `Costly` guard. |
 | `modules/<m>/contracts` | What the module offers other modules: traits and plain data types, which only `server`'s bridges use. Optional. |
 | `modules/<m>/domain` | Entities, value objects, rules, domain errors, and the **ports** (traits) the domain needs. |
 | `modules/<m>/application` | Use cases. They orchestrate the domain through ports. |
@@ -513,7 +513,7 @@ A list that grows with use comes a page at a time, newest first, paged by keyset
 
 Middleware, outermost first: a request ID (`x-request-id`, generated when absent and echoed in the response), a span per request, named after its route, that continues the caller's trace, carries the request ID and is measured ([Telemetry](#telemetry)), a timeout (`APP_REQUEST_TIMEOUT_SECS`, answered with 503), and the resolution of the caller from the access token (`server/src/auth.rs`).
 
-The GraphQL schema limits query depth (10) and complexity (1000). Its SDL is committed as `server/schema.graphql`. A test fails when the code and the file disagree, so every API change is visible in review.
+`POST /graphql` reads a JSON body of up to 2 MB, axum's default, holding one operation or a batch of up to 10 (`MAX_BATCH` in `server/src/graphql.rs`). Past either limit, or when the body is not a GraphQL request, it answers with a problem response, as REST does: 413 `request.too_large` or `graphql.batch_too_long`, or 422 `request.invalid_body`. The schema limits each operation's depth (10) and complexity (1000). Fields that hash or check a password, or send an email, are guarded with `web::Costly`: the operations of one request share a single such call, so aliases and batches cannot multiply sign-in attempts or emails past a rate limit that counts requests. The schema's SDL is committed as `server/schema.graphql`. A test fails when the code and the file disagree, so every API change is visible in review.
 
 ## Configuration
 

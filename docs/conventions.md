@@ -61,7 +61,7 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 - **Domain**: one `thiserror` enum per module (`UserError`). Its `From<UserError> for AppError` impl is the single place that assigns kinds and stable codes.
 - **Application**: return `Result<_, AppError>` and use `?`; domain errors convert automatically.
 - **Infrastructure**: map known database errors to domain errors (a unique violation becomes `UserError::EmailTaken`) and anything unexpected to `AppError::internal(err)`.
-- **API**: REST handlers return `ApiResult<_>` and use `?`. GraphQL resolvers use `.map_err(graphql_error)`. A GraphQL lookup that finds nothing returns `null`, not an error.
+- **API**: REST handlers return `ApiResult<_>` and use `?`. GraphQL resolvers use `.map_err(graphql_error)`. A GraphQL lookup that finds nothing returns `null`, not an error. A field that hashes or checks a password, or sends an email, takes `#[graphql(guard = "Costly")]`, and a second such field in the same HTTP request fails with `graphql.too_many_costly_fields`.
 - **Binary**: `anyhow` is used only in `server/src/main.rs`, for startup failures.
 - `Display` of an `AppError` is safe to show a client; its `Debug` (with the source) is for logs.
 

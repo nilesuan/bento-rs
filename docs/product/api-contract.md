@@ -134,7 +134,7 @@ The third column is the action that the use case asks for ([what they may do](..
 
 | Route | Who may call | Success | Notable errors |
 |---|---|---|---|
-| `POST /graphql` | Each field as its row | 200 `application/graphql-response+json`, errors included | 400, text, if the body is not a GraphQL request |
+| `POST /graphql` | Each field as its row | 200 `application/graphql-response+json`, errors included | 413 `request.too_large` over 2 MB, or `graphql.batch_too_long` over 10 operations; 422 `request.invalid_body` if the body is not a GraphQL request |
 | `GET /graphql` | Public | 200 GraphiQL, with scripts from unpkg.com | — |
 | `GET /health/live` | Public | 200 `{"status":"ok"}` | — |
 | `GET /health/ready` | Public | 200 `{"status":"ok"}` if every database answers (not caches) | 503 `{"status":"unavailable"}` |
@@ -164,7 +164,8 @@ N/A: no events, webhooks or GraphQL subscriptions (`EmptySubscription` in [graph
 | Limit | Value | Over it |
 |---|---|---|
 | REST body | JSON: 2,097,152 bytes, axum's default. Uploads: `FILES_MAX_BYTES`, 10 MiB by default, held in memory ([KI-06](known-issues.md)) | 413 `request.too_large` |
-| GraphQL body and batch | None ([KI-10](known-issues.md)) | Only the timeout ends it |
+| GraphQL body and batch | JSON, up to 2,097,152 bytes, axum's default; a batch of up to 10 operations ([graphql.rs](../../server/src/graphql.rs)) | 413 `request.too_large` or `graphql.batch_too_long` |
+| GraphQL costly fields | One per HTTP request, across aliases and a batch's operations: `signUp`, `signIn`, `resendEmailVerification`, `requestPasswordReset` and `resetPassword` | A field error, `BAD_USER_INPUT`, reason `graphql.too_many_costly_fields` |
 | GraphQL depth and complexity | 10 and 1,000 per operation, introspection included ([graphql.rs](../../server/src/graphql.rs)) | An error without extensions |
 | Request time | `APP_REQUEST_TIMEOUT_SECS`, 30 seconds by default | 503, empty body |
 | Input, in each module's `domain` crate | Email address up to 254 bytes. User name 1 to 100 characters, password 12 to 128, file name 1 to 255, media type up to 255, role name 1 to 63, policy name 1 to 128, description up to 1,000; the crates set the characters allowed. Policy document 16,384 bytes ([document.rs](../../modules/access/domain/src/document.rs)); rollout 1,000 users ([rollout.rs](../../modules/features/domain/src/rollout.rs)) | 422, the module's code |
@@ -193,7 +194,7 @@ No route reads an `Idempotency-Key` header.
 
 - Branch on `code` or `extensions.reason`, never on the message, which may change.
 - GraphQL errors come in a 200 response, without `WWW-Authenticate`. Those raised before any resolver runs (parsing, validation, depth, complexity) have no extensions.
-- Not problem details: an unknown path (404), a wrong method (405) and the timeout's 503, all with empty bodies; and a `POST /graphql` body that is not a GraphQL request, 400 with a text body and no content type ([open question](prd.md#open-questions-and-decision)).
+- Not problem details: an unknown path (404), a wrong method (405) and the timeout's 503, all with empty bodies ([open question](prd.md#open-questions-and-decision)). Since #20, a `POST /graphql` body that is not a GraphQL request gets a 422 problem.
 - Correlation: the `x-request-id` of every response ([telemetry](../architecture.md#telemetry)).
 
 | Error or failure | Meaning | Client action | Retry conditions |
@@ -264,7 +265,7 @@ Content-Type: application/graphql-response+json
 
 Checked against `c615b15`:
 
-- `POST /graphql` has no body or batch limit ([app.rs](../../server/src/app.rs#L112-L121); [KI-10](known-issues.md)).
+- `POST /graphql` had no body or batch limit ([KI-10](known-issues.md)). #20 fixes it.
 - GraphQL sessions lack the `no-store` that REST's `tokens` sets ([rest.rs](../../modules/identity/api/src/rest.rs#L51)): see `sign_up`, `sign_in` and `refresh_session` ([graphql.rs](../../modules/identity/api/src/graphql.rs), lines 27, 38 and 49; [KI-17](known-issues.md)).
 - [actor.rs](../../shared/web/src/actor.rs#L13-L14) says that an invalid token gets a 401; [auth.rs](../../server/src/auth.rs) makes the caller anonymous ([DEBT-09](tech-debt.md)).
 - [architecture.md](../architecture.md) line 348 left the download's `Cache-Control` out. Lines 430 and 492 promised problem details for malformed requests and `no-store` on token responses, both true over REST only. #16 corrects all three.
