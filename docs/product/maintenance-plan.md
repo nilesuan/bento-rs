@@ -1,0 +1,133 @@
+# Maintenance plan
+
+| Field | Value |
+|---|---|
+| Document ID | DOC-20 |
+| Product or service | bento-rs, the Rust API template: the repository, its dependencies and its build |
+| Owner | Maintainer |
+| Reviewers | Maintainer, in pull request review |
+| Status | Draft |
+| Version | 0.1 |
+| Last reviewed | 2026-12-05 |
+| Review trigger | At each release, when a supported version reaches its end of life, and when a vulnerability is reported |
+| Related work | [Risks](risks.md), [known issues](known-issues.md), [technical debt](tech-debt.md), [SECURITY.md](../../SECURITY.md), [changelog](../../CHANGELOG.md), [AI-assisted delivery](ai-assisted-delivery.md) |
+
+## Scope and priorities
+
+- **In scope:**
+  - the workspace's crates and `Cargo.lock`;
+  - the Rust toolchain: the minimum, 1.94, and CI's stable;
+  - the [CI workflow](../../.github/workflows/ci.yml) and the actions it uses;
+  - the [Dockerfile](../../Dockerfile)'s base images;
+  - the service images in [docker-compose.yml](../../docker-compose.yml) and CI;
+  - the documentation;
+  - the repository's settings on GitHub.
+- **Out of scope:** running services, since the template runs none. Each project made from the template keeps a maintenance plan of its own, and may start from this one.
+- **Priorities, in order:**
+  1. security fixes, in the code, the dependencies or the base images;
+  2. CI that passes;
+  3. dependencies kept within the minimum Rust version;
+  4. documentation that matches the code.
+- **Support coverage:** one maintainer, as time allows. There is no on-call and no response time.
+
+## Maintenance schedule
+
+The frequencies below are proposals. The maintainer has not agreed to them yet.
+
+| Activity | Asset or scope | Frequency or trigger | Owner and backup | Procedure | Evidence of completion | Escalation |
+|---|---|---|---|---|---|---|
+| Dependency and vulnerability review | `Cargo.lock`; the base and service images | Monthly and before each release; at once when an advisory names a crate in use | Maintainer; no backup | Read Dependabot's alerts and pull requests, which cover `main`. `cargo update`, kept within Rust 1.94. Check a branch's crates against the [RustSec advisories](https://rustsec.org/) with `cargo audit` or `cargo deny`, until CI does it ([risks](risks.md), RISK-05). Read the images' release notes | A pull request of updates, with CI passing | [SECURITY.md](../../SECURITY.md) |
+| Patching and upgrades | The minimum Rust version; the actions; the service images | The minimum: every six months, or when a fix needs a newer Rust. The rest: before each release | Maintainer; no backup | Raising the minimum takes an ADR, and changes `rust-version` in `Cargo.toml` and CI's 1.94 job | A pull request, with CI passing | None |
+| Backup and recovery exercise | N/A: the template keeps no data, and GitHub holds the repository | None | None | None | None | None |
+| Access, key and certificate review | Who may push to and administer the repository; the GitHub credentials that agents use; the one repository secret, `CLAUDE_CODE_OAUTH_TOKEN`, which the Claude workflows of #15 use (`ci.yml` uses none) | Before each release | Maintainer; no backup | Review the repository's collaborators; revoke unused tokens | A line in [status](status.md) | None |
+| Capacity, cost and data retention review | N/A: no running service; CI is free for public repositories | None | None | None | None | None |
+| Runbook and contact validation | The reporting route in SECURITY.md; the [runbook](runbook.md) | Before each release | Maintainer; no backup | Check that private vulnerability reporting is on: `gh api repos/nilesuan/bento-rs/private-vulnerability-reporting` | A line in [status](status.md). Last: on, 2026-12-05 | None |
+
+## Change handling
+
+- **A normal change:**
+  - a pull request with the four CI checks passing and the definition of done met ([AGENTS.md](../../AGENTS.md#definition-of-done));
+  - reviewed before it merges;
+  - an entry in the [changelog](../../CHANGELOG.md)'s unreleased section.
+- **An urgent change, such as a vulnerability:**
+  1. fix it in a private fork, opened from the GitHub security advisory;
+  2. release it;
+  3. publish the advisory, with the affected releases and what each project must change.
+- **Projects are not updated by a release.** They copy the template, so every fix's changelog entry says what a project must port: the files and the change ([ASM-08](assumptions.md)).
+- **Rollback:** revert the commit. A release is a tag, so a bad release is followed by a fixed one rather than deleted.
+
+## Supportability and end of life
+
+| Item | In use | Support | Source | Action and owner |
+|---|---|---|---|---|
+| Runtime base image | `gcr.io/distroless/cc-debian12:nonroot` | No longer updated | [Distroless README](https://github.com/GoogleContainerTools/distroless/blob/main/README.md) | Move to `cc-debian13` before 0.1.0 ([KI-01](known-issues.md)). Maintainer |
+| Build base image | `rust:1-slim-bookworm` (Debian 12) | Debian 12 left regular support on 12 July 2026; its LTS runs to 30 June 2028 | [Debian](https://www.debian.org/News/2026/20260712) | Move to `rust:1-slim-trixie` with the runtime base. Maintainer |
+| Postgres | 18, the version tested | Until 14 November 2030; Postgres 19 was released on 19 November 2026 and is not tested yet | [PostgreSQL versioning](https://www.postgresql.org/support/versioning/) | Test 19 when a project needs it. Maintainer |
+| RabbitMQ | 4.4.1, the version tested; the adapter needs 4.4 or later | Not checked | None | Check the supported series before each release. Maintainer |
+| Minimum Rust version | 1.94 | The Rust project supports only the latest stable; the minimum is the template's own promise | [ADR 0020](../adr/0020-jobs-on-sqs.md) | Review every six months. Maintainer |
+| AWS SDK crates | Held at the releases that build on 1.94 | Newer fixes arrive only in newer releases | [ADR 0020](../adr/0020-jobs-on-sqs.md) | Raise the minimum when a fix needs it ([risks](risks.md), RISK-04). Maintainer |
+| Pinned service images | ElasticMQ 1.7.1, RabbitMQ 4.4.1, Grafana LGTM 0.42.0 | Not checked | None | Update them before each release. Maintainer |
+
+The repository's one credential is `CLAUDE_CODE_OAUTH_TOKEN`, added on 2026-12-04 for the Claude workflows of #15; its expiry is not recorded. Rotate it if it leaks, and remove it if those workflows go. No certificate or licence of the template expires.
+
+## Backlog and review
+
+The open maintenance work:
+- the actions in the [risk register](risks.md#actions);
+- the [known issues](known-issues.md), KI-01, KI-10 and KI-11 first;
+- the [technical debt register](tech-debt.md);
+- the "Next" items on the [roadmap](roadmap.md), of which an advisory check in CI is maintenance.
+
+No schedule has been agreed, so nothing is overdue yet. Review this plan before each release.
+
+## Maintaining delivery agents and controls
+
+Agents write most of the changes ([AI-assisted delivery](ai-assisted-delivery.md)).
+- **Context:** [AGENTS.md](../../AGENTS.md) is the agents' context. It changes in the same pull request as any command, rule or layout that it describes. Its commands were last run on `c615b15`, on 2026-12-05 ([test report](test-report.md)).
+- **Versions:** the agent's model and tool versions are not pinned. When they are known, the pull request records them. That is a limitation of the evidence.
+- **Access:** the agent acts with the GitHub credentials of the machine it runs on. Review them before each release, and revoke what is unused.
+- **Stopping:** the maintainer stops the session. Revoking the GitHub token stops whatever else is still running.
+
+## AI evaluation maintenance
+
+N/A: the template has no AI features.
+
+## Telemetry and AI control maintenance
+
+- **Telemetry:** OpenTelemetry's crates are released together. Upgrade them together, and check the semantic conventions when they change. Keep metric attributes to few values ([AGENTS.md](../../AGENTS.md)). Each project reviews its own telemetry's use, cost and retention ([observability plan](observability-plan.md)).
+- **AI controls:** N/A: there are no AI features.
+
+## Vulnerability and security operations loop
+
+This section is also the internal record behind [SECURITY.md](../../SECURITY.md), the public disclosure policy.
+
+- **Intake:**
+  - GitHub's private vulnerability reporting, which is on (checked 2026-12-05);
+  - an issue that asks for a contact, without details, for those who cannot use it.
+- **Owner:** Maintainer, with no backup.
+- **Applicability:** a report is assessed against the template's code and dependencies. A report about a project made from the template belongs to that project, and a report about a dependency to its maintainers.
+- **Deadlines:** none are promised in public. Internal targets are pending the maintainer's decision.
+- **Fixing:** in a private fork from the advisory. The advisory and the changelog then name the affected releases and what projects must change.
+- **Exceptions:** recorded in [known issues](known-issues.md).
+- **Dependencies:** Dependabot's alerts and security updates are on for `main`, and there were no alerts on 2026-12-05. Pull requests are not checked yet ([risks](risks.md), RISK-05).
+- **Secrets:** GitHub's secret scanning and push protection are on, for the patterns that GitHub knows.
+- **Publication record:**
+  - SECURITY.md was prepared in #16.
+  - It is published once #16 is merged onto `main`, where GitHub shows it in the repository's Security tab.
+  - The intake route has not been exercised with a test report: NOT RUN.
+- **security.txt:** N/A, since the template has no website.
+- **Vulnerability register:** none yet, since no vulnerability has been reported. The first report starts one.
+
+## Operational review cycles
+
+The template runs no service, so it has no access reviews of production, no test-data refresh, no responder exercises and no continuity checks. The cycles it does have are in the schedule above. Each project runs its own ([runbook](runbook.md)).
+
+## Upgrade execution and population reconciliation
+
+The template's upgrades change one repository. The population that matters is the projects made from it, and the template can neither list nor reach them ([ASM-08](assumptions.md)). The changelog is the only route: each fix says what a project must port, and each project reconciles itself.
+
+## Completion check
+
+- [x] Recurring and event-triggered work has owners, procedures, and evidence locations.
+- [x] Urgent changes and end-of-life risks are covered.
+- [ ] Overdue work and maintenance outcomes are reviewed. No schedule is agreed yet, so there is nothing to review.

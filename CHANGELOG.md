@@ -1,0 +1,47 @@
+# Changelog
+
+Notable changes to bento-rs, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). A version is a tag of this repository. What a version number promises for a template is still to be decided ([PRD](docs/product/prd.md#open-questions-and-decision)).
+
+Projects copy the template rather than depend on it, so they receive no change by themselves. Each fix below says what a project made from an earlier release must change to get it.
+
+## [Unreleased]
+
+Planned as 0.1.0, the first release: the initial template, with pull requests #1 to #14 and #16. It has not been released.
+
+### Added
+
+- **Accounts** (#1): sign-up, sign-in and sign-out, email verification and password reset. Passwords are hashed with Argon2id. Access tokens last 15 minutes, and refresh tokens rotate; reusing one ends its session.
+- **Authorization** (#1): IAM-style policies, attached to roles and denied unless allowed, with conditions. Admins change them at run time.
+- **Email** (#1, #8): sent through an outbox, which a worker delivers and retries. It goes over SMTP, or through Mailgun, Mailchimp Transactional, SendGrid, Postmark or Resend.
+- **Files** (#2): uploads, with records in Postgres and contents in a directory or S3. Every port has a contract suite that each adapter passes.
+- **Databases and caches per module** (#3): the central ones by default, or a module's own database, read replica or cache, set by one variable each.
+- **Feature flags** (#4): every feature is off until an admin turns it on, for named users, a share of users or everyone.
+- **Independent modules** (#5): no module depends on another, and bridges in `server` connect them.
+- **Identity providers** (#6): Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak can keep the accounts instead, over OpenID Connect.
+- **Telemetry** (#10): traces, metrics and logs over OpenTelemetry, and errors and panics to Sentry, each set by environment variables.
+- **Pagination** (#11): lists are read a page at a time by keyset, with opaque cursors over REST and Relay connections over GraphQL.
+- **Background jobs** (#12, #13, #14): jobs are retried with growing waits, and those that die are kept for admins. They wait in Postgres, SQS, or RabbitMQ 4.4 or later.
+- **Documentation** (#16):
+  - the product's documents, from status to maintenance, in [docs/product](docs/product/status.md);
+  - this changelog;
+  - a [security policy](SECURITY.md).
+
+### Required action
+
+None: this is the first release. To start a project, create a repository from the template and follow the [new project guide](docs/guides/new-project.md).
+
+### Known issues
+
+| Issue | Affected | Workaround | Tracking |
+|---|---|---|---|
+| The image's runtime base, `gcr.io/distroless/cc-debian12`, is no longer updated | Every image built from the template | Build on `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot` | [KI-01](docs/product/known-issues.md) |
+| Nothing limits how often a caller may sign in, sign up or ask for an email | Projects that expose the API | Limit requests per address in a gateway or proxy | [KI-02](docs/product/known-issues.md) |
+| `/graphql` reads a body of any size and runs batches of any length | Projects that expose the API | Limit the body size at the proxy, and rate-limit `/graphql` | [KI-10](docs/product/known-issues.md) |
+| The server accepts the example `AUTH_JWT_SECRET` | Projects deployed with it | Give each environment its own secret | [KI-11](docs/product/known-issues.md) |
+| Sent emails, with their working links, and other old rows are kept | Projects that hold real users' data | Restrict access to the tables, and delete old rows on a schedule | [KI-04, KI-05](docs/product/known-issues.md) |
+
+The full list is in [known issues](docs/product/known-issues.md).
+
+### Security
+
+No security advisory has been published.

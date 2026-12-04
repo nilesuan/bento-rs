@@ -1,0 +1,77 @@
+# Nonfunctional requirements
+
+| Field | Value |
+|---|---|
+| Document ID | DOC-06 |
+| Product or service | bento-rs, the Rust API template: its first release (0.1.0) |
+| Owner | Maintainer |
+| Reviewers | Maintainer, in pull request review |
+| Status | Draft |
+| Version | 0.1 |
+| Last reviewed | 2026-12-05 |
+| Review trigger | When a quality property changes, a check is added or removed from CI, or a project sets targets of its own |
+| Related work | [PRD](prd.md), [test report](test-report.md), [threat model](threat-model.md), [privacy](privacy.md), [observability plan](observability-plan.md), [testing](../testing.md) |
+
+## Scope and workload
+
+- **Product and critical journeys:** the template itself, as code that projects copy, and the service that it runs before a project changes it. The journeys are in the [PRD](prd.md#users-and-critical-journeys).
+- **Expected traffic, concurrency, payloads and data growth:** unknown. The template has no production traffic, and each project defines its own workload. Two limits are built in:
+  - job payloads of at most 64 KiB;
+  - uploads up to `FILES_MAX_BYTES`, held in memory ([architecture](../architecture.md#configuration)).
+- **Supported clients, environments and regions:**
+  - clients: any HTTP client, over REST or GraphQL;
+  - building: Rust 1.94 or later, on Linux or macOS;
+  - running: the distroless Linux container image, with configuration from the environment;
+  - regions: N/A, since the template is not deployed.
+- **Consequences of failure:** a defect in the template is copied into every project made from it. A security defect is the most expensive kind, because no update path reaches those projects ([assumptions](assumptions.md), ASM-08).
+
+## Quality requirements
+
+| ID | Category | Requirement and threshold | Measurement conditions and window | Verification method | Owner |
+|---|---|---|---|---|---|
+| NFR-01 | Maintainability | No inner layer uses a framework or I/O crate, and no module depends on another: zero violations | Every change, the whole workspace | `cargo xtask architecture`, which `cargo test` also runs ([xtask/src/architecture.rs](../../xtask/src/architecture.rs)) | Maintainer |
+| NFR-02 | Maintainability | Every adapter of a port passes that port's contract suite | Every change; service-backed suites in CI | The contract tests ([testing](../testing.md)) | Maintainer |
+| NFR-03 | Testability | `cargo test --workspace` needs no database, broker or network, and runs in seconds | After the tests are built, on a developer machine | Timed run | Maintainer |
+| NFR-04 | Compatibility | The workspace builds on Rust 1.94 and on the latest stable Rust | Every change | CI jobs "Minimum Rust version (1.94)" and "Format and lint" | Maintainer |
+| NFR-05 | Compatibility | The GraphQL schema changes only on purpose | Every change | `graphql_schema_matches_the_committed_snapshot` ([api contract](api-contract.md)) | Maintainer |
+| NFR-06 | Security | Access is denied unless a policy allows it; passwords are hashed with Argon2id; refresh tokens rotate, and a reused one ends its session | Every change | The API tests for identity and access; review against the [threat model](threat-model.md) | Maintainer |
+| NFR-07 | Security and privacy | No secret, and no email body, appears in Debug output or logs. Two exceptions are known: the `log` mail transport, which is for development ([KI-12](known-issues.md)), and the `Debug` details of internal errors ([KI-18](known-issues.md)) | Every change | Unit tests that format configuration and messages with Debug; review ([AGENTS.md](../../AGENTS.md) rule 14) | Maintainer |
+| NFR-08 | Privacy | Nothing leaves the process for a telemetry backend until it is configured | Default configuration | Telemetry tests; review ([observability plan](observability-plan.md)) | Maintainer |
+| NFR-09 | Reliability | Queued email and jobs survive a restart and an outage of what they call. Email is tried again after 1, 2, 4 and 8 minutes, then marked failed with its reason. Jobs are tried again with growing waits, and kept for an admin when they die | Every change | The jobs and notifications contract tests; [jobs.rs](../../server/tests/api/jobs.rs) | Maintainer |
+| NFR-10 | Reliability | On SIGTERM the server stops taking requests and claims, and finishes the work it holds | Every change | Shutdown handling in [server](../../server/src/main.rs); a run by hand | Maintainer |
+| NFR-11 | Data integrity | A merged migration is never edited; each module's migrations are its own and run in order | Every change | Review; migrations embedded in the binary ([data model](data-model.md)) | Maintainer |
+| NFR-12 | Portability | The service runs from one container image with configuration from the environment only | Every change | CI job "Docker image" ([build and deployment](build-and-deployment.md)) | Maintainer |
+| NFR-13 | Performance | No target. Lists read by keyset, so a later page costs what the first does | Each project sets its own workload and targets | Not measured | The project |
+| NFR-14 | Accessibility | N/A: the template has no user interface. GraphiQL is a developer tool | When a project adds a user interface | N/A | The project |
+| NFR-15 | Recovery | No target. All state is in Postgres and, where configured, the blob store and the broker | Each project sets its RTO and RPO | Not measured ([runbook](runbook.md)) | The project |
+| NFR-16 | Capacity and cost | No target. An idle worker polls its queue about once a second, a cost on SQS of some 2.6 million requests a month per idle instance | Each project sets its budget | Not measured ([guide](../guides/run-work-in-the-background.md#choosing-the-queue)) | The project |
+| NFR-17 | Supportability | Every command, rule and behaviour change is documented in the same pull request | Every change | The definition of done in [AGENTS.md](../../AGENTS.md#definition-of-done); review | Maintainer |
+
+## Tradeoffs and constraints
+
+- **One binary, two roles.** The API and the workers scale together unless a project runs `bento work` on its own. That is simpler to deploy, at the cost of independent scaling by default.
+- **At least once.** Jobs and email may run twice, so handlers are idempotent. Exactly once would need a transaction across the database and the broker, which the brokers do not offer.
+- **Test speed over realism.** Tests use in-memory adapters and cheap password hashing. Postgres, S3, SQS, RabbitMQ and Redis are tested by suites that are ignored by default and run in CI.
+- **The minimum Rust version holds some dependencies back.** The AWS SDK crates stay at the releases that build on 1.94 ([ADR 0020](../adr/0020-jobs-on-sqs.md)), so newer fixes wait for a version bump ([maintenance plan](maintenance-plan.md)).
+- **Polling with `basic.get` on RabbitMQ.** It is simpler and safer for leases than a consumer, at a small cost while idle ([ADR 0021](../adr/0021-jobs-on-rabbitmq.md)).
+- **Targets and commitments.** None of the thresholds above is a commitment to anyone. They are the template's own gates. A project that offers a service sets its own targets and commitments.
+
+## Evidence
+
+| Requirement | Build and environment | Result | Evidence | Gap and action |
+|---|---|---|---|---|
+| NFR-01, NFR-02, NFR-05, NFR-06, NFR-09 | `c615b15` (pull request #14), GitHub Actions | PASS | [CI run 47364609118](https://github.com/nilesuan/bento-rs/actions/runs/47364609118): the test job, with every ignored suite included | None |
+| NFR-03 | `c615b15`, an Apple M1 laptop with 8 cores, tests already built | PASS | `cargo test --workspace`: 493 passed and 85 ignored in 5 seconds, 2026-12-05 | None |
+| NFR-04 | `c615b15`, GitHub Actions | PASS | The "Minimum Rust version (1.94)" and "Format and lint" jobs of the same run | None |
+| NFR-12 | `c615b15`, GitHub Actions | PASS | The "Docker image" job of the same run | The image size has not been measured for this release |
+| NFR-07 | `c615b15`, GitHub Actions | PASS for `Debug` output | The same run: six tests show that the types holding a password, a key or an email body leave it out of their `Debug` output. Logs are not tested, and two exceptions are known ([KI-12, KI-18](known-issues.md)) | Decide KI-12 and KI-18; Maintainer |
+| NFR-10 | `c615b15`, an Apple M1 laptop, local Postgres | PASS | T-09 in the [test report](test-report.md): `bento serve` and `bento work` each exited 0 within 0.03 seconds of SIGTERM, on 2026-12-05 | Shutdown while a job runs was checked by hand only, in #13 and #14; CI does not test shutdown |
+| NFR-08, NFR-11, NFR-17 | `c615b15` | NOT RUN | Review only | Maintainer, at the release review |
+| NFR-13, NFR-15, NFR-16 | Not applicable to the template | NOT RUN | No targets | The project sets targets and tests them |
+| NFR-14 | Not applicable | N/A | No user interface | The project, if it adds one |
+
+## Completion check
+
+- [ ] Targets include units, scope, workload, and measurement windows. The template's own gates do; performance, recovery and capacity have no targets, by design.
+- [x] Tradeoffs and the difference between targets and commitments are explicit.
+- [x] Each requirement has a verification method and accountable owner.

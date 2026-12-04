@@ -1,0 +1,136 @@
+# Known issues and risk acceptance
+
+| Field | Value |
+|---|---|
+| Document ID | DOC-19 |
+| Product or service | bento-rs, the Rust API template: the candidate for its first release (0.1.0) |
+| Owner | Maintainer |
+| Reviewers | Maintainer, in pull request review |
+| Status | Draft |
+| Version | 0.1 |
+| Last reviewed | 2026-12-05 |
+| Review trigger | At the release decision, when an issue is fixed or found, and when a decision below expires |
+| Related work | [Test report](test-report.md), [risks](risks.md), [threat model](threat-model.md), [privacy](privacy.md), [not included](../architecture.md#not-included-yet) |
+
+## Scope and classification
+
+The issues below are in the candidate for 0.1.0, `c615b15` with #16. A project made from the template inherits each one until it acts.
+
+- **Severity:**
+  - High: an exposure, or a loss of data, in a project deployed as the template stands;
+  - Medium: something a project must add or change before production;
+  - Low: a limit or an inconvenience.
+- **Priority:** before the release, before the first project faces the internet, or later.
+- **Who may accept:** the maintainer accepts residual risk for the template. A project accepts the exposure of its own deployment.
+
+## Known issues
+
+| ID | Symptom and affected users | Reproduction or evidence | Severity | Priority | Workaround | Owner | Target resolution |
+|---|---|---|---|---|---|---|---|
+| KI-01 | The image's runtime base, `gcr.io/distroless/cc-debian12:nonroot`, gets no more updates. The build stage, `rust:1-slim-bookworm`, is Debian 12, which left Debian's regular security support on 12 July 2026; its LTS runs to 30 June 2028. Every image built from the template is affected | The [Dockerfile](../../Dockerfile). Distroless lists only Debian 13 images, and says that "any other tags are considered deprecated and are no longer updated" ([README](https://github.com/GoogleContainerTools/distroless/blob/main/README.md)). [Debian's announcement](https://www.debian.org/News/2026/20260712) | High | Before the release | Build on Debian 13: `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot`. That is a fix of its own, as #9 was | Maintainer | Before 0.1.0 |
+| KI-02 | Nothing limits how often a caller may sign in, sign up, ask for a password reset or ask for a new verification link. Someone can guess passwords, or have the service email any address in bulk | `/api/v1/auth/sign-in`, `/api/v1/auth/sign-up`, `/api/v1/auth/request-password-reset`, `/api/v1/auth/resend-verification`, and their GraphQL mutations ([KI-10](#known-issues)); [not included](../architecture.md#not-included-yet) | High, once the API faces the internet | Before the first project faces the internet | Limit requests per address in front of the service: a gateway, load balancer or proxy | Maintainer for the decision; the project for its deployment | Decision before 0.1.0 |
+| KI-03 | No CORS: browsers refuse calls from a web app on another origin | Not included | Medium | Before a browser app on another origin uses the API | Serve the app and the API from one origin through a proxy, or add `tower-http`'s CORS layer in `server/src/app.rs` | The project | Later |
+| KI-04 | Sent emails keep their bodies in `notifications.notifications`, with nothing to delete them. A body holds a working link: a password reset works for 1 hour, an email verification for 48 hours. Anyone who can read that table can use the link until it expires or is used | The [migration](../../modules/notifications/infrastructure/migrations/) and `TokenPurpose::lifetime` in [one_time.rs](../../modules/identity/domain/src/one_time.rs) | Medium | Before a project holds real users' data | Give only the service read access to that table, and delete sent rows on a schedule | Maintainer | Next release ([roadmap](roadmap.md)) |
+| KI-05 | Old rows are kept: expired and used tokens, sent and failed notifications, and dead jobs until an admin deletes them. They hold email addresses, and tables grow without a limit | [Not included](../architecture.md#not-included-yet); [privacy](privacy.md) | Medium | Before a project holds real users' data | Delete old rows with SQL on a schedule that the project sets | Maintainer | Next release ([roadmap](roadmap.md)) |
+| KI-06 | Uploads and downloads are held in memory, up to `FILES_MAX_BYTES` each. Many large transfers at once can exhaust the memory | Not included | Medium | Later | Keep `FILES_MAX_BYTES` small, and limit body sizes and connections at the proxy | Maintainer | Later ([roadmap](roadmap.md)) |
+| KI-07 | A deleted file's content stays in the store if its removal job cannot be queued, and nothing removes it later | `DeleteFile` in [delete_file.rs](../../modules/files/application/src/delete_file.rs) logs "could not queue the removal of a deleted file's content; it is left behind", with the key | Low | Later | Delete the logged key from the store by hand | Maintainer | Later ([roadmap](roadmap.md)) |
+| KI-08 | The REST API has no OpenAPI document, so REST clients cannot be generated | Not included | Low | Later | Generate clients from GraphQL's [schema](../../server/schema.graphql), or follow the [API contract](api-contract.md) | Maintainer | Next release ([roadmap](roadmap.md)) |
+| KI-09 | The RabbitMQ adapter needs RabbitMQ 4.4 or later | [ADR 0021](../adr/0021-jobs-on-rabbitmq.md) | Low | When a project chooses RabbitMQ | Let jobs wait in Postgres or SQS | The project | None planned |
+| KI-10 | `POST /graphql` reads a body of any size, and runs batches of any length. The depth and complexity limits apply to each operation, and the 30-second timeout is the only other bound. A large body or batch costs memory and time. A batch of `signIn` mutations tries many passwords in one request, past a limit per request, and GraphQL failures answer HTTP 200, so the request metrics do not show them | `graphql` in [app.rs](../../server/src/app.rs) takes a `GraphQLBatchRequest`; `async-graphql-axum` 7.2.1 reads the body with no limit | High, once the API faces the internet | Before the first project faces the internet | Limit the body size of `/graphql` at the proxy, and rate-limit `/graphql` with the auth routes | Maintainer | Decision before 0.1.0 |
+| KI-11 | The example `AUTH_JWT_SECRET` in `.env.example` passes the server's only check, its length. A deployment that keeps it signs tokens with a published secret, so anyone can make an access token for any user, admins included | `JwtAccessTokens::new` in [jwt.rs](../../modules/identity/infrastructure/src/jwt.rs) checks 32 bytes or more; [.env.example](../../.env.example) | High, if deployed with it | Before the first project deploys | Give each environment its own secret, as the [new project guide](../guides/new-project.md) says | Maintainer | Decision before 0.1.0 |
+| KI-12 | `MAIL_TRANSPORT=log` writes each email's whole body, working links included, to the log, and to the telemetry backend when logs are exported. Nothing stops it outside development. NFR-07 holds only without it | `LogEmailSender` in [senders.rs](../../modules/notifications/infrastructure/src/senders.rs); `smtp` is the default | Medium | Before the first project deploys | Use `log` only in development | Maintainer | Next release |
+| KI-13 | With `AUTH_PROVIDER=oidc`, a token without an `email_verified` claim counts as confirmed; only `false` is refused. With a provider that leaves the claim out for addresses it has not confirmed, someone can take an address that is not theirs. Their account gets it, and `grant-role` finds users by address | `first_call` in [provider.rs](../../modules/identity/application/src/provider.rs) | Medium, with an identity provider | Before a project uses one | Have the provider send `email_verified`, or use one that confirms addresses | Maintainer | Next release |
+| KI-14 | Rolling back is not safe. An older binary that starts after a newer one turns the newer built-in roles into ordinary roles, and deletes the newer built-in policies, taking them from the roles that held them. The newer binary then refuses to start, since the role name is taken. Older workers also send job kinds they do not know straight to dead jobs | `InstallBuiltIns` in [install_built_ins.rs](../../modules/access/application/src/install_built_ins.rs); `ClaimJobs` in [claim_jobs.rs](../../modules/jobs/application/src/claim_jobs.rs) | Medium | Before the first project deploys | Roll forward instead of back. After a mixed rollout, retry the dead jobs whose kind was unknown | Maintainer | Next release |
+| KI-15 | Nothing records who gave a role or changed a policy, or when | The access module's tables keep no author, and it logs nothing | Medium, where changes must be accountable | Before a project needs an audit trail | None. The request logs name the route and the time, but not the caller | Maintainer | Later ([roadmap](roadmap.md)) |
+| KI-16 | Nothing deletes a user and their data, so a request to erase someone's data needs SQL in each module's schema | No such use case in any module | Medium, where data protection law applies | Before a project holds real users' data | Delete by hand, module by module ([privacy](privacy.md)) | Maintainer | Later ([roadmap](roadmap.md)) |
+| KI-17 | GraphQL's defaults: the mutations that return tokens carry no `Cache-Control: no-store`, unlike REST's; and GraphiQL, introspection and field suggestions are on in every environment | `graphiql` in [app.rs](../../server/src/app.rs); `tokens` in the [identity REST API](../../modules/identity/api/src/rest.rs) sets `no-store`, and its GraphQL API does not | Low | Later | Block `GET /graphql` at the proxy where GraphiQL is not wanted | Maintainer | Next release |
+| KI-18 | Internal errors are logged in full, with their `Debug` details, and so is a database error, whose detail can quote row values such as an email address | `log_if_internal` in [error.rs](../../shared/web/src/error.rs) | Low | Later | Treat logs as personal data ([privacy](privacy.md)) | Maintainer | Later |
+| KI-19 | Verifying an email address writes back the whole credential that it read. A password reset finished at the same moment can be lost, and the old password works again | `VerifyEmail` in [verify_email.rs](../../modules/identity/application/src/verify_email.rs) | Low | Later | Reset the password again | Maintainer | Next release |
+
+## Risk decision
+
+### KI-01, the image's base
+
+- **Consequence and affected scope:** every image built from the template runs on a base that receives no security updates. Each project made from it inherits that until it changes its Dockerfile.
+- **Evidence and uncertainty:** the distroless README and Debian's announcement, both read on 2026-12-05. It is not known when the last `cc-debian12` image was published.
+- **Options considered:**
+  - fix: build on Debian 13;
+  - defer: release on Debian 12 and fix it later;
+  - accept: keep Debian 12 until its LTS ends.
+- **Mitigation and monitoring:** none yet.
+- **Proposed decision:** fix it before 0.1.0, in a pull request of its own.
+- **Actual authorized decision and date:** pending.
+- **Review or expiry:** the release decision.
+- **Resolution owner and due date:** Maintainer, before 0.1.0.
+
+### KI-02, no rate limiting
+
+- **Consequence and affected scope:** password guessing, and email sent in bulk, for any project that exposes the API without a limit in front of it.
+- **Evidence and uncertainty:** the "not included" list. Whether projects will put a gateway in front is unknown ([ASM-07](assumptions.md)).
+- **Options considered:**
+  - build rate limiting into the template;
+  - document it as each project's job;
+  - accept it for internal services only.
+- **Mitigation and monitoring:**
+  - The gap is documented in [architecture.md](../architecture.md#not-included-yet) and here.
+  - Failed sign-ins show as 401 answers on the sign-in route, in the request metrics and traces; they are not logged as events of their own.
+  - Sessions end when a refresh token is reused.
+- **Proposed decision:** decide in an ADR whether the template ships a limit on the auth endpoints, before the first project faces the internet.
+- **Actual authorized decision and date:** pending.
+- **Review or expiry:** before the first project faces the internet.
+- **Resolution owner and due date:** Maintainer.
+
+### KI-04 and KI-05, kept rows
+
+- **Consequence and affected scope:** working links and email addresses stay in the database for longer than they are needed.
+- **Evidence and uncertainty:** the schema and the "not included" list. How long a project must keep them is its own decision ([privacy](privacy.md)).
+- **Options considered:**
+  - delete sent bodies once delivered;
+  - delete rows after a set period, as a job;
+  - leave both to each project.
+- **Mitigation and monitoring:** database access control. Reset links last an hour, and verification links 48 hours.
+- **Proposed decision:** a retention job in the next release. Until then, each project deletes rows on a schedule.
+- **Actual authorized decision and date:** pending.
+- **Review or expiry:** the next release.
+- **Resolution owner and due date:** Maintainer, next release.
+
+### KI-10 and KI-11, abuse of the API and a published secret
+
+- **Consequence and affected scope:**
+  - KI-10: memory and password guessing, for any project whose `/graphql` faces the internet.
+  - KI-11: anyone can act as any user, for a project deployed with the example secret.
+- **Evidence and uncertainty:** both were found by reading the code while writing #16, and neither was reproduced. How large a body the server survives is not measured.
+- **Options considered:**
+  - limits on the body and the batch in the template;
+  - a refusal at startup of the example secret, outside development;
+  - documenting both as each project's work.
+- **Mitigation and monitoring:** the [new project guide](../guides/new-project.md) says to set a secret of one's own. A proxy can limit bodies.
+- **Proposed decision:** limit `/graphql`'s body and batch, and refuse the example secret at startup, in pull requests of their own before 0.1.0.
+- **Actual authorized decision and date:** pending.
+- **Review or expiry:** the release decision.
+- **Resolution owner and due date:** Maintainer, before 0.1.0.
+
+## Customer and operational implications
+
+There are no customers. A project made from the template inherits each issue above and should:
+- handle KI-01, KI-02, KI-10 and KI-11 before it faces the internet;
+- handle KI-04, KI-05, KI-15 and KI-16 before it holds real users' data;
+- roll forward rather than back (KI-14).
+
+Two behaviours to plan for in operations ([runbook](runbook.md)):
+- with `AUTH_PROVIDER=oidc`, the service does not start while the provider's keys cannot be fetched, so a provider outage also blocks new instances;
+- with RabbitMQ, a job held longer than the broker's consumer timeout returns to the queue ([guide](../guides/run-work-in-the-background.md#rabbitmq)).
+
+## Closure evidence
+
+No known issue is closed yet. The defects fixed within the stack are in the [test report](test-report.md#defects-and-gaps).
+
+## Security exceptions and remaining exposure
+
+No security exception has been granted. KI-01, KI-02, KI-04, KI-10, KI-11, KI-12 and KI-13 stay open and visible until they are fixed or a decision is recorded above. No vulnerability has been reported, so there is no vulnerability register yet ([maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop)).
+
+## Completion check
+
+- [x] Known issues have reproducible evidence, impact, owners, and workarounds where available.
+- [ ] Risk acceptance is explicit, scoped, authorized, and time-bounded. No decision has been made yet.
+- [ ] Fixes and closure have verification evidence. None is fixed yet.

@@ -1,0 +1,238 @@
+# Runbook
+
+| Field | Value |
+|---|---|
+| Document ID | DOC-17 |
+| Product or service | bento-rs, the Rust API template: its first release (0.1.0) |
+| Owner | Maintainer |
+| Reviewers | Maintainer, in pull request review |
+| Status | Draft |
+| Version | 0.1 |
+| Last reviewed | 2026-12-05 |
+| Review trigger | After an incident or an exercise, and when a command, a log line, an adapter, a dependency or the operator role changes |
+| Related work | [Build and deployment](build-and-deployment.md), [threat model](threat-model.md), [known issues](known-issues.md) |
+
+None of these procedures, written from the code at `c615b15`, has been exercised. A project renames `bento`, puts in its platform's commands, names its operators, and records each exercise.
+
+## Purpose and trigger
+
+RB-01 to RB-09 follow, each with its trigger. RB-07 is urgent, and so is RB-06 when every email fails. RB-01, RB-02 and RB-09 are planned, and RB-03 and RB-04 only diagnose.
+
+The commands are for 0.1.0 on Docker. In development, use `cargo run -p server -- <command>`. C-SERVE, C-WORK and C-CLI are the [C4 model](c4.md)'s `bento serve`, `bento work` and one-off commands. No alerts ship ([observability plan](observability-plan.md)). For a suspected security incident, start with [Cybersecurity procedure selection](#cybersecurity-procedure-selection). The owner is the project's operator, and the Maintainer in the template. Backup: Unknown.
+
+## Prerequisites and safety boundaries
+
+- **Access:** the platform, to run the image, read logs and restart; the secret store; `curl`, `jq` and `psql` with read access; and `aws` or `rabbitmqctl` where used. Writes need the project's change authority: Unknown.
+- **Target:** confirm the environment, and use the service's image. One-off commands install their own version's built-ins, and migrate while `DATABASE_RUN_MIGRATIONS=true`.
+- **Stop** when an observation differs from the one expected. Migrations, deletions and revocations cannot be undone.
+- **Evidence** goes in the project's incident record, without email bodies ([KI-04](known-issues.md)), tokens or connection strings.
+- **Placeholders:** `<image>`; `<env file>`, the environment's configuration; `$DATABASE_URL`, or a module's own, such as `JOBS_DATABASE_URL`; and `$API` and `$AUTH`, which an admin with a built-in account sets as below. In development, `API=http://localhost:8080`.
+
+```sh
+API=https://api.example.com
+read -rs PASSWORD
+TOKEN=$(jq -n --arg email admin@example.com --arg password "$PASSWORD" '{$email, $password}' \
+  | curl -s "$API/api/v1/auth/sign-in" -H 'content-type: application/json' -d @- | jq -r .accessToken)
+AUTH="authorization: Bearer $TOKEN"
+```
+
+The token lasts 15 minutes by default. With `AUTH_PROVIDER=oidc`, it comes from the provider.
+
+## Diagnose
+
+### RB-03 Check health
+
+**Use** after any change, on a failing probe, or on reported errors. NOT RUN.
+
+1. `curl -s -i "$API/health/live"` answers 200. If not, the process or its route is down.
+2. `curl -s -i "$API/health/ready"` answers 200. A 503 logs "readiness check failed", naming the database: RB-07.
+3. The instances logged "listening" (C-SERVE) and "running background jobs". With "background workers off" and no C-WORK, start `bento work`.
+4. The log has no new "the request failed", "internal error", "claiming jobs failed", "delivering notifications failed" or "the job died; …". These lead to RB-04 to RB-07.
+5. With the Postgres queue, `psql "$DATABASE_URL" -c "SELECT kind, count(*) FROM jobs.jobs WHERE run_at < now() - interval '5 minutes' GROUP BY kind;"` returns no rows. Rows: the workers are not running, claiming or keeping up.
+6. `psql "$DATABASE_URL" -c "SELECT count(*) FROM notifications.notifications WHERE status = 'pending' AND next_attempt_at < now() - interval '5 minutes';"` returns 0. Otherwise: RB-06.
+7. `curl -s "$API/api/v1/jobs/dead?limit=20" -H "$AUTH" | jq '.items | length'` has not grown. Otherwise: RB-05.
+8. `curl -s "$API/api/v1/users/me" -H "$AUTH"` answers 200. A 401: the token is refused (RB-08, if `AUTH_JWT_SECRET` changed). A 500: RB-04.
+
+**Verify:** each step as expected, on every instance.
+
+### RB-04 Find a request's logs and trace
+
+**Use** when a request failed, with the `x-request-id` of its response. Every response has one, timeouts included. NOT RUN.
+
+1. `docker logs <container> 2>/dev/null | jq -c -R 'fromjson? | select(any(.spans[]?; .request_id == "<id>"))'`. At the default `RUST_LOG`, a success writes nothing, a 5xx writes "the request failed", and an internal error writes "internal error", with its details. To log every request, add `tower_http=debug` to `RUST_LOG`.
+2. Search the tracing backend for the lines' `trace_id`, present while traces are exported. The jobs that the request queued link to it.
+3. With Sentry, search for the tag `request_id:<id>`.
+
+**Verify:** the cause is found: RB-07 for a dependency, or else a defect to report. Restore `RUST_LOG`.
+
+## Remediate
+
+### RB-01 Deploy a new version and apply migrations
+
+**Use** for a release, once CI has passed, the image is pushed, and a restore point exists. It adds checks to the [deployment procedure](build-and-deployment.md#deployment-procedure). NOT RUN.
+
+1. `git diff --name-status <deployed>..<new> -- 'modules/*/infrastructure/migrations/*'` shows only `A` lines. On `M` or `D`, do not deploy. A first deployment leaves out steps 1 and 2.
+2. For each module that gains a migration, such as `files`, `psql "$DATABASE_URL" -c "SELECT version, success FROM files._sqlx_migrations ORDER BY version DESC LIMIT 3;"` shows `success` true, and no version that the release lacks.
+3. `docker run --rm --env-file <env file> <image> migrate` logs "migrations applied", and exits 0. On exit status 1, the error names the module whose migration rolled back. Escalate, and fix forward. Where processes migrate at start, leave out this step.
+4. Step 2's query shows the new versions.
+5. Roll out C-SERVE, then C-WORK, with `DATABASE_RUN_MIGRATIONS=false`. If a new instance exits or stays unready, stop, and keep the old ones.
+
+**Verify:** RB-03, and no job dead because "no module declares the job kind … any more". The rollback limits are in [Failure and recovery](build-and-deployment.md#failure-and-recovery).
+
+### RB-02 Give the first admin a role
+
+**Use** when no admin can act. NOT RUN.
+
+1. The person signs up: `jq -n --arg email admin@example.com --arg name Admin --arg password "$PASSWORD" '{$email, $name, $password}' | curl -s -i "$API/api/v1/auth/sign-up" -H 'content-type: application/json' -d @-` answers 201, or 409 with `users.email_taken` if the account exists. With an identity provider, they call `GET /api/v1/users/me` once instead.
+2. `docker run --rm --env-file <env file> <image> grant-role admin@example.com admin` prints "admin@example.com has the admin role, from their next request." Stop on "no user has the email …".
+
+**Verify:** with their token, `GET /api/v1/jobs/dead?limit=1` answers 200, not 403. Undo with `DELETE /api/v1/users/<id>/roles/admin`. After a lockout, `attach-policy admin AdministratorAccess` or `detach-policy admin <policy>`, run as in step 2, repairs access.
+
+### RB-05 Handle dead jobs
+
+**Use** on "the job died; an admin can retry it", or RB-03 step 7, with an admin's token or `JobsFullAccess`. In 0.1.0 the only kind is `files:DeleteContent`, whose payload is `{"key": "<key>"}`. NOT RUN: the API is tested in memory ([`jobs.rs`](../../server/tests/api/jobs.rs)).
+
+1. List them, newest first: `curl -s "$API/api/v1/jobs/dead?limit=20" -H "$AUTH" | jq`, with `&kind=<kind>` or `&after=<nextCursor>`.
+2. Inspect one: `curl -s "$API/api/v1/jobs/dead/<id>" -H "$AUTH" | jq` shows its payload, attempts and `error`. A 404 with `jobs.not_found`: it was retried or deleted already.
+3. Fix the cause first: RB-07, a setting, or a defect.
+4. Retry: `curl -s -X POST "$API/api/v1/jobs/dead/<id>/retry" -H "$AUTH"` answers 202, and the job has all its tries again. A 500: the queue did not take it (RB-07).
+5. Or delete a job that must never run: `curl -s -X DELETE "$API/api/v1/jobs/dead/<id>" -H "$AUTH"` answers 204, for good. For `files:DeleteContent`, remove the key from the store first ([KI-07](known-issues.md)).
+
+A job that died because "no module declares the job kind … any more" ran on an older worker: retry it once every worker declares the kind.
+
+**Verify:** the job has left the list, and its next try, the span `job <kind>`, ends with `job.outcome` `done`.
+
+### RB-06 Email that is not delivered
+
+**Use** when a user gets no verification or reset email. Never select `body` ([KI-04](known-issues.md)). NOT RUN.
+
+1. A worker runs: "running background jobs" is in the log. If not, start `bento work`, or set `APP_RUN_WORKERS=true`.
+2. `psql "$DATABASE_URL" -c "SELECT status, attempts, last_error, next_attempt_at, sent_at FROM notifications.notifications WHERE recipient = 'user@example.com' ORDER BY created_at DESC LIMIT 5;"`, with the address in lower case. No row: nothing was queued, and a reset for an unknown address sends nothing. `sent`: the provider took it, or, with `MAIL_TRANSPORT=log`, it was only logged; bounces are not recorded. `pending` with attempts: retried after 1, 2, 4 and 8 minutes (RB-07). `pending` with none, and a past `next_attempt_at`: no worker claims it (step 1). `failed`: refused, or five attempts failed, as `last_error` says; it is never sent again.
+3. Fix the transport's settings, and restart the processes that run workers.
+4. The user asks again: `POST /api/v1/auth/resend-verification` while signed in, or `POST /api/v1/auth/request-password-reset` with `{"email": "user@example.com"}`.
+
+**Verify:** `psql "$DATABASE_URL" -c "SELECT status, count(*) FROM notifications.notifications WHERE created_at > now() - interval '1 hour' GROUP BY status;"` shows `sent` rising, and no new `failed`.
+
+### RB-07 A dependency is down
+
+**Use** when RB-03 or the log points at a dependency, confirmed from outside, such as with `psql "$DATABASE_URL" -c 'SELECT 1'`. NOT RUN.
+
+| Down | What the service does | What to do |
+|---|---|---|
+| Postgres, also the queue with `JOBS_QUEUE=postgres` | No command starts. Requests that need it fail with 500, or 503 at the timeout. `/health/ready` answers 503 everywhere, even if only a reader is down. Features read as off, and the workers log errors. The pools reconnect by themselves | If only a reader is down, unset `DATABASE_READ_URL`, or the module's own, and restart. Set it again later |
+| The cache, for the orders example only | Requests are slower: "the cache failed; it is skipped for 5s at a time until it answers" | Nothing |
+| The blob store | Uploads and downloads fail with 500. `files:DeleteContent` jobs are retried, then die | Afterwards, RB-05 |
+| The mail provider | Emails are queued, and retried after 1, 2, 4 and 8 minutes, so an outage over about 15 minutes fails them. A refusal fails one at once | Optionally, switch `MAIL_TRANSPORT` to a second provider, and restart the workers. Afterwards, RB-06 |
+| SQS or RabbitMQ | With RabbitMQ, no command but `migrate` starts. Queuing fails, leaving deleted files' contents behind: "could not queue the removal of a deleted file's content; it is left behind" | Afterwards, delete the keys that those warnings name ([KI-07](known-issues.md)) |
+| The identity provider | No command but `migrate` starts. Running instances keep the keys they have, and refuse a token signed with another key (401) | Wait |
+
+Do not restart or add instances while Postgres, RabbitMQ or the identity provider is down: new ones cannot start, and running ones recover by themselves. So liveness must use `/health/live`.
+
+**Verify:** RB-03 on every instance, then RB-05 and RB-06.
+
+### RB-08 Rotate a secret
+
+**Use** on a schedule, a departure or a leak. For a leak, see [Cybersecurity procedure selection](#cybersecurity-procedure-selection) first. Settings are read only at start. NOT RUN.
+
+| Secret | Used by | Old and new together? |
+|---|---|---|
+| Database URLs | Every process | With a second role, if the database allows it |
+| Cache URL passwords | `serve`, for the orders example | Depends on the server |
+| `AUTH_JWT_SECRET` | `serve`, and any command with built-in accounts | No: new instances refuse old tokens |
+| `MAIL_API_KEY`, `MAIL_SMTP_URL` passwords | The workers | Depends on the provider |
+| `AWS_*` keys | Every process, with `s3` or `sqs` | Depends on the account |
+| `JOBS_RABBITMQ_URL` | All but `migrate` | Yes, with a second user |
+| OTLP headers, `SENTRY_DSN` | Every process | Depends on the backend |
+
+The `AUTH_OIDC_*` settings are not secret. Passwords, refresh tokens and email-link tokens are stored only as hashes.
+
+1. List every consumer: C-SERVE, C-WORK, the one-off commands, and anything outside that shares the credential.
+2. Issue the new credential, with the same scope: `openssl rand -base64 48` for `AUTH_JWT_SECRET`.
+3. Store it, and restart the consumers one by one. If one fails to start, give it the old value back, and stop.
+4. Check through the service: readiness, an email sent, a download, a job done, telemetry arriving, or RB-03 step 8.
+5. Revoke the old credential.
+6. Check that it is refused, and that RB-03 passes. A failure now means step 1 missed a consumer.
+
+For `AUTH_JWT_SECRET`, restart the instances in quick succession. Clients refresh (`POST /api/v1/auth/refresh`), since refresh tokens keep working, and no session ends.
+
+**Verify:** step 6. Before step 5, roll back by restoring the old value. Never restore a leaked one.
+
+### RB-09 Change the job queue or the blob store
+
+**Use** for a planned change, never during an outage. Neither change moves what the old adapter holds ([swapping an adapter](../architecture.md#swapping-an-adapter)). NOT RUN.
+
+The queue:
+1. Set up the new queue. [SQS](../guides/run-work-in-the-background.md#sqs): a standard queue, and any `maxReceiveCount` above 10. [RabbitMQ](../guides/run-work-in-the-background.md#rabbitmq): 4.4 or later, a delivery limit above 10, and a consumer timeout longer than the longest lease.
+2. Start one drain worker, with the old settings and the command `work`.
+3. Give every C-SERVE and C-WORK the new settings, and restart them.
+4. Wait until the old queue is empty: `SELECT count(*) FROM jobs.jobs;`, `aws sqs get-queue-attributes --queue-url <url> --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible ApproximateNumberOfMessagesDelayed`, or `rabbitmqctl list_queues -p <vhost> name messages`. A failing job can take about two hours of waits.
+5. Stop the drain worker with SIGTERM. It logs "stopped".
+
+The store, from a directory to S3:
+1. Create the bucket, with credentials or a role that may read, write and delete under the prefix.
+2. `aws s3 sync <directory> s3://<bucket>/<prefix> --exclude '.*'`, where `<directory>` is `FILES_LOCAL_DIR` as mounted. The exclusion leaves out uploads in progress.
+3. Set `FILES_STORAGE=s3`, `FILES_S3_BUCKET` and `FILES_S3_PREFIX`, and `FILES_S3_ENDPOINT` outside AWS, everywhere, and restart.
+4. Copy again, for the uploads made meanwhile.
+5. `GET /api/v1/files/<id>/content` of an older file answers 200. On a 500, with "file <id> has a record but no content under <key>", repeat step 2.
+6. After the observation window, delete the directory.
+
+The other direction copies with `aws s3 sync s3://<bucket>/<prefix> <directory>`, before and after.
+
+**Verify:** RB-03, an upload and a download, and a test file's deletion, which runs `job files:DeleteContent` from the new queue to `done`.
+
+## Roll back or escalate
+
+- Each procedure says how to undo it. Deployments follow [Failure and recovery](build-and-deployment.md#failure-and-recovery). There are no down migrations, a restored backup loses later writes, and sent emails, deletions and revocations are final.
+- Escalate on a stop condition, a recovery past the project's limit, or a suspected security incident, to the project's on-call: both Unknown. Template defects go to the Maintainer, and vulnerabilities through [SECURITY.md](../../SECURITY.md).
+- Give a timeline, the image and its commit, setting names but never values, request and trace IDs, and log lines and query results without bodies or tokens.
+
+## Verify recovery
+
+RB-03 on every instance is the check: the probes and sign-in answer 200, errors are no more frequent than before, and no job or email waits more than 5 minutes, or newly dies or fails. After RB-01 or RB-09, the migrations are applied, and older files download. The window is the project's: Unknown. Result: NOT RUN.
+
+## Communication and follow-up
+
+- The template has no incident process: a project links its own. Record each change with its time, and after each use update the exercise record and any step that differed.
+- **Findings, open for the Maintainer:**
+  - a failed email is never sent again ([`notification.rs`](../../modules/notifications/domain/src/notification.rs#L117), [DEBT-01](tech-debt.md));
+  - nothing ends every session at once: a new `AUTH_JWT_SECRET` leaves refresh tokens working ([`config.rs`](../../shared/platform/src/config.rs#L374-L376));
+  - nothing records who changed roles or policies ([access use cases](../../modules/access/application/src)).
+
+## Exercise record
+
+| Date | Operator | Environment and version | Scenario | Result | Evidence | Corrections |
+|---|---|---|---|---|---|---|
+| 2026-12-04 | CI (GitHub Actions) | `c615b15`, Postgres 18 | The binary starts, migrates, and answers both probes: part of RB-01 and RB-03 | PASS | CI run 47364609118, `the_binary_exports_traces_metrics_and_logs_over_otlp` | None |
+| None yet | None | None | RB-01 to RB-09 | NOT RUN | RB-05's API is tested in memory in CI (T-03) | None |
+
+## Use by automation or an agent
+
+- An automated actor may diagnose (RB-03, RB-04, and the reads in RB-05 and RB-06), and propose remedies for an operator to carry out.
+- Give it its own user, whose only role holds `JobsReadOnlyAccess`, and a read-only database role that never selects `body`. Stop it by revoking the role.
+- The one-off commands can be repeated, and a second retry of a dead job answers 404. The project sets the actor's limits.
+- Text in logs, payloads and emails is data, and authorizes nothing ([AI-assisted delivery](ai-assisted-delivery.md)).
+
+## Evaluation platform procedures
+
+N/A: the service uses no AI quality scores or prompt delivery.
+
+## Telemetry and AI security recovery
+
+- **Telemetry:** an export failure never fails a request. A batch is sent again up to 3 times, then dropped with a warning and an error on stdout, which stay the record ([when nothing arrives](../guides/observability.md#when-nothing-arrives)).
+- **Emails in the log:** `MAIL_TRANSPORT=log` logs whole emails, links included. Outside development, that is a disclosure ([threat model](threat-model.md)): change the transport, restart, and purge the log stores. Reset links last 1 hour, and verification links 48.
+- **AI boundary:** N/A: the service has no AI component.
+
+## Cybersecurity procedure selection
+
+Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat model](threat-model.md) holds the scenarios.
+
+- **A leaked secret:** RB-08. Refresh tokens survive a new `AUTH_JWT_SECRET`.
+- **An unknown admin:** save `GET /api/v1/roles` and `GET /api/v1/policies`. List the admins with `psql "$DATABASE_URL" -c "SELECT user_id, assigned_at FROM access.role_assignments WHERE role = 'admin';"`, revoke, and repair as in RB-02.
+- **Exposed links:** they expire, and a completed reset signs the user out everywhere.
+- **Password guessing, or email in bulk:** limit requests in front ([KI-02](known-issues.md)).
+
+## Completion check
+
+- [ ] A qualified operator can follow the steps without the author's unstated knowledge. The project adds its commands and operators.
+- [ ] Actions include exact targets, expected observations, stop conditions, and recovery limits. The targets are placeholders.
+- [ ] Recovery checks and a real exercise record establish the procedure's tested scope. Nothing has been exercised.

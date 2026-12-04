@@ -319,7 +319,7 @@ The port follows the model of [OpenFeature](https://openfeature.dev), the open s
 
 ## Notifications
 
-The notifications module offers `notifications_contracts::Notifier`, which other modules reach through a bridge (identity's `EmailOutbox`). Sending does not talk to a mail server: it adds a row to the module's outbox (`notifications.notifications`). A worker in `bento serve` (`server/src/worker.rs`) delivers what is due every 5 seconds:
+The notifications module offers `notifications_contracts::Notifier`, which other modules reach through a bridge (identity's `EmailOutbox`). Sending does not talk to a mail server: it adds a row to the module's outbox (`notifications.notifications`). A worker in `bento serve`, or in `bento work` where the workers run apart (`server/src/worker.rs`), delivers what is due every 5 seconds:
 
 - A failed delivery is retried after 1, 2, 4, 8 minutes, up to 5 attempts, then marked failed. A refusal fails at once: an SMTP 5xx reply, an HTTP 4xx other than 408, 420, 425 and 429, or a recipient that Mailchimp rejects. The reason is kept in `last_error`.
 - Each batch is claimed with `FOR UPDATE SKIP LOCKED` and a 5-minute lease, so several instances can run workers side by side, and a notification held by a worker that crashed is retried when its lease ends.
@@ -345,14 +345,14 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 - **Content before record.** An upload stores the content, then the record. Deleting removes the record, then queues a job (`files:DeleteContent`) that removes the content, tried again while the store does not answer. A failure in between leaves content that no record points to, never a record without content.
 - **Uploads are REST only:** `POST /api/v1/files?name=<name>`, with the content as the body and its media type as `Content-Type`. The body is held in memory, up to `FILES_MAX_BYTES` (10 MiB by default); a larger one gets a 413 (`request.too_large`).
 - **Policies can test what is uploaded.** `files:ContentType` is the media type without parameters, lowercased, so a `Deny` on `text/html` also stops `Text/HTML; charset=utf-8`. `files:Size` is the size in bytes, for limits per role.
-- **Downloads cannot act as pages.** `GET /api/v1/files/{id}/content` answers with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, so an uploaded HTML or SVG file is saved, not run.
+- **Downloads cannot act as pages.** `GET /api/v1/files/{id}/content` answers with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, so an uploaded HTML or SVG file is saved, not run. It also carries `Cache-Control: private, no-store`, so no shared cache keeps a copy.
 - **Names** are what downloads are saved as: 1 to 255 characters, with no slashes, control characters or text-direction overrides (which can make `invoice‮fdp.exe` display as `invoiceexe.pdf`). Non-ASCII names reach the browser through `filename*` (RFC 8187).
 
 ## Composition root
 
 `server` is the only crate that sees everything:
 
-- `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(resources, email, blobs, settings, clock)` in production, where `resources` holds each module's database and cache, and `Modules::in_memory(email, clock)` for tests and demos (`Modules::in_memory_with(settings, email, clock)` for other settings, such as an identity provider's). `Settings::authentication` says who keeps the accounts: this server, which signs its own tokens, or an identity provider, whose keys `OidcTokens` fetches before the modules start. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), `feature_catalog()` every feature the modules declare (`FEATURES`), `job_catalog()` every kind of job (`JOBS`), with each module's `job_handlers()`, and `migrations()` lists every module by name, with its migrations.
+- `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(resources, email, blobs, job_queue, settings, clock)` in production, where `resources` holds each module's database and cache, and `Modules::in_memory(email, clock)` for tests and demos (`Modules::in_memory_with(settings, email, clock)` for other settings, such as an identity provider's). `Settings::authentication` says who keeps the accounts: this server, which signs its own tokens, or an identity provider, whose keys `OidcTokens` fetches before the modules start. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), `feature_catalog()` every feature the modules declare (`FEATURES`), `job_catalog()` every kind of job (`JOBS`), with each module's `job_handlers()`, and `migrations()` lists every module by name, with its migrations.
 - `src/bridges/` answers one module's ports with another module's contracts, one file per module whose ports it answers.
 - `src/app.rs` mounts each module's REST router, `/graphql` and the health probes, and adds middleware.
 - `src/auth.rs` is the middleware that turns a request's access token and address into its `Actor`.
@@ -385,7 +385,7 @@ flowchart LR
 ```
 
 - **Databases.** A module's schema and migration history are in the central database (`DATABASE_URL`), or in its own (`<MODULE>_DATABASE_URL`). Moving a module to its own database changes nothing in its code, because no module queries another's tables (rule 4 of AGENTS.md); its migrations run there.
-- **Writer and reader.** Postgres adapters take a `platform::database::Database`. Writes, and reads that must see them, go to `writer()`. Reads that may be a moment behind go to `reader()`: today, the lists of users, orders and files. The reader is `DATABASE_READ_URL`, a replica such as an Aurora reader endpoint, if it is set; a module with its own database reads from it, or from `<MODULE>_DATABASE_READ_URL`. With no replica, the reader is the writer. A replica that lags means a new order can be missing from a list for that long; reads that decide what a caller may do never use it.
+- **Writer and reader.** Postgres adapters take a `platform::database::Database`. Writes, and reads that must see them, go to `writer()`. Reads that may be a moment behind go to `reader()`: today, the lists of users, orders, files and dead jobs. The reader is `DATABASE_READ_URL`, a replica such as an Aurora reader endpoint, if it is set; a module with its own database reads from it, or from `<MODULE>_DATABASE_READ_URL`. With no replica, the reader is the writer. A replica that lags means a new order can be missing from a list for that long; reads that decide what a caller may do never use it.
 - **Pools.** There is one pool, of `DATABASE_MAX_CONNECTIONS`, per distinct URL, so modules on the same database share it, whatever variable names it.
 - **Caches.** `platform::cache::Cache` is a port: bytes under keys, each with a time to live. Without `CACHE_URL`, each module caches in the process's memory (`MemoryCache`). With it, modules share a server with the Redis protocol (`RedisCache`: Redis, Valkey, ElastiCache, MemoryDB), reading from `CACHE_READ_URL` if set, and keys are prefixed with the module's name, so modules never see each other's entries. A module can have its own: `<MODULE>_CACHE_URL`, `<MODULE>_CACHE_READ_URL`.
 - **A cache may forget anything.** An adapter that caches treats a failed cache like a miss and answers from its source. A Redis command has 500 ms. After a failure, the cache is skipped for 5 s; then one command tries it, and the others are skipped until it answers. So an outage costs requests almost nothing. It is logged when it starts and when it ends. The example is `orders_infrastructure::CachedCustomerDirectory`: it remembers in orders' cache which customers exist, so placing orders asks the users module once per customer, and it passes the same contract as the directory it wraps.
@@ -427,7 +427,7 @@ REST errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem detai
 
 GraphQL errors carry the same information in `extensions`: `{ "code": "CONFLICT", "reason": "users.email_taken" }`.
 
-Malformed requests are rejected in the same format: `request.invalid_body`, `request.invalid_path`, `request.invalid_query`, `page.invalid_limit`, and `request.too_large` (413) for a body over the route's limit. A use case behind a feature that is off for the caller answers `feature.unavailable` (404). Internal errors are logged with their source at the edge (`shared/web`); clients only ever see "internal error".
+Malformed REST requests are rejected in the same format: `request.invalid_body`, `request.invalid_path`, `request.invalid_query`, `page.invalid_limit`, and `request.too_large` (413) for a body over the route's limit. A use case behind a feature that is off for the caller answers `feature.unavailable` (404). Internal errors are logged with their source at the edge (`shared/web`); clients only ever see "internal error".
 
 Two codes come from the kernel and appear everywhere: `authentication.required` (401: sign in first) and `authorization.denied` (403: no policy allows it, or one denies it, as `detail` says). A 401 response carries `WWW-Authenticate: Bearer`.
 
@@ -489,7 +489,7 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 | `GET` | `/health/live` | anyone | Liveness: the process is up |
 | `GET` | `/health/ready` | anyone | Readiness: every database answers, writers and readers |
 
-Token responses (sign-up, sign-in, refresh) carry `Cache-Control: no-store`.
+Token responses (sign-up, sign-in, refresh) carry `Cache-Control: no-store` over REST. The GraphQL mutations that return tokens do not set it yet ([known issues](product/known-issues.md)).
 
 ### Lists
 

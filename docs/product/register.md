@@ -1,0 +1,145 @@
+# Document register
+
+| Field | Value |
+|---|---|
+| Document ID | DOC-02 |
+| Product or service | bento-rs, the Rust API template |
+| Owner | Maintainer |
+| Reviewers | Maintainer, in pull request review |
+| Status | Draft |
+| Version | 0.1 |
+| Last reviewed | 2026-12-05 |
+| Review trigger | When a document, owner, scope or authoritative location changes |
+| Related work | [Status](status.md), [docs index](../README.md), [AGENTS.md](../../AGENTS.md) |
+
+## Product and scope
+
+- **Product and lifecycle stage:** bento-rs, a template for Rust APIs. It has not been released, and the candidate for 0.1.0 is in build and verification ([status](status.md)).
+- **Documentation coordinator:** Maintainer.
+- **Shared terms and naming:**
+  - Terms are defined in [architecture.md](../architecture.md) and [conventions.md](../conventions.md).
+  - Product documents live in `docs/product/`, with IDs DOC-01 onwards.
+  - Requirements are FR-nn and NFR-nn, assumptions ASM-nn, risks RISK-nn, dependencies DEP-nn, known issues KI-nn and debt DEBT-nn.
+- **Access policy for sensitive documents:** none of these documents is sensitive, since the repository is public. Vulnerability reports stay in GitHub's private advisories ([SECURITY.md](../../SECURITY.md)).
+
+The documents describe the template itself. A project made from the template copies them; [new project](../guides/new-project.md) says to take them over or delete them.
+
+## Register
+
+Every document here is owned by the Maintainer and was last reviewed on 2026-12-05.
+
+| ID | Document or family | Authoritative location | Status | Audience | Next review |
+|---|---|---|---|---|---|
+| DOC-01 | Lifecycle status | [status.md](status.md) | Draft | Maintainer | At each boundary |
+| DOC-02 | Document register | This file | Draft | Maintainer | When a document changes |
+| DOC-03 | Product brief | [product-brief.md](product-brief.md) | Draft | Maintainer, adopters | The 0.1.0 release decision |
+| DOC-04 | Assumptions log | [assumptions.md](assumptions.md) | Draft | Maintainer | Each release, and the first project |
+| DOC-05 | Product requirements | [prd.md](prd.md) | Draft | Maintainer, contributors | When scope changes |
+| DOC-06 | Nonfunctional requirements | [nonfunctional-requirements.md](nonfunctional-requirements.md) | Draft | Maintainer, contributors | When a gate changes |
+| DOC-07 | Roadmap | [roadmap.md](roadmap.md) | Draft | Maintainer, adopters | Each release |
+| DOC-08 | Delivery plan, with the release gates and the definition of ready | [delivery-plan.md](delivery-plan.md) | Draft | Maintainer | When the stack changes |
+| DOC-09 | Risk and dependency register | [risks.md](risks.md) | Draft | Maintainer | Each release |
+| DOC-10 | Architecture views (C4) | [c4.md](c4.md) | Draft | Contributors, operators | When a module, adapter or container changes |
+| DOC-11 | Data model | [data-model.md](data-model.md) | Draft | Contributors | With each migration |
+| DOC-12 | API contract | [api-contract.md](api-contract.md), with [schema.graphql](../../server/schema.graphql) as the GraphQL source | Draft | Client developers | When a route, type or error code changes |
+| DOC-13 | Threat model, with the security design | [threat-model.md](threat-model.md) | Draft | Maintainer, reviewers | Each release, and each change to authentication, authorization or an external service |
+| DOC-14 | Privacy and data lifecycle | [privacy.md](privacy.md) | Draft | Maintainer, projects | When personal data changes |
+| DOC-15 | Build and deployment, with the delivery pipeline | [build-and-deployment.md](build-and-deployment.md) | Draft | Operators | When the image, CI or configuration changes |
+| DOC-16 | Observability plan | [observability-plan.md](observability-plan.md) | Draft | Operators | When telemetry changes |
+| DOC-17 | Runbook | [runbook.md](runbook.md) | Draft | Operators | When an operation changes |
+| DOC-18 | Test report | [test-report.md](test-report.md) | Draft | Maintainer | When the candidate changes |
+| DOC-19 | Known issues and risk acceptance | [known-issues.md](known-issues.md) | Draft | Maintainer, adopters | The release decision |
+| DOC-20 | Maintenance plan, with the vulnerability operations and supply chain | [maintenance-plan.md](maintenance-plan.md) | Draft | Maintainer | Each release |
+| DOC-21 | Technical debt register | [tech-debt.md](tech-debt.md) | Draft | Maintainer | Each release |
+| DOC-22 | AI-assisted delivery: authority, controls, review, context | [ai-assisted-delivery.md](ai-assisted-delivery.md) | Draft | Maintainer | When an agent's access or tools change |
+| DOC-23 | Vulnerability disclosure policy | [SECURITY.md](../../SECURITY.md), public copy; its internal record is in the [maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop) | Prepared, not published: published once #16 is merged | Reporters | Each release |
+| DOC-24 | Release notes | [CHANGELOG.md](../../CHANGELOG.md) | Unreleased section | Adopters | Each release |
+| DOC-25 | Architecture description | [architecture.md](../architecture.md) | Current | Contributors, agents | With each design change |
+| DOC-26 | Decision records | [adr/](../adr/README.md), 0001 to 0021 | Accepted, each as dated | Contributors, agents | When a decision changes |
+| DOC-27 | Engineering standards | [conventions.md](../conventions.md) | Current | Contributors, agents | With each convention |
+| DOC-28 | Test strategy | [testing.md](../testing.md) | Current | Contributors, agents | When the test approach changes |
+| DOC-29 | Developer guides | [guides/](../guides/) | Current | Contributors, agents | With the code they describe |
+| DOC-30 | Agent context, commands, rules and definition of done | [AGENTS.md](../../AGENTS.md), read by Claude Code through [CLAUDE.md](../../CLAUDE.md) | Current | Agents, contributors | With every command, rule or layout change |
+| DOC-31 | Contribution guide, and pull request and issue templates | [CONTRIBUTING.md](../../CONTRIBUTING.md), [pull request template](../../.github/pull_request_template.md), [issue templates](../../.github/ISSUE_TEMPLATE/) | Current | Contributors | When the process changes |
+| DOC-32 | Repository README, with the environment guide | [README.md](../../README.md), [.env.example](../../.env.example), [docker-compose.yml](../../docker-compose.yml) | Current | Everyone | With each command or setting |
+| DOC-33 | Licence | [LICENSE](../../LICENSE), MIT | Current | Everyone | If the licence changes |
+
+"Current" marks a document that existed before this register and is kept up to date by the definition of done. It was not re-assessed line by line for this release.
+
+## Applicability and combinations
+
+The handbook's areas, and what this repository does with each. Every decision is the Maintainer's.
+
+| Topic | Separate document, combined, or N/A | Location or rationale | Revisit trigger |
+|---|---|---|---|
+| Stakeholder map | N/A | One maintainer, and no other stakeholder yet | A second maintainer or a sponsor |
+| User research | Missing | No research beyond the maintainer's own need ([product brief](product-brief.md)) | A second adopter |
+| UX design and design specifications | N/A | No user interface; GraphiQL is a developer tool | A project adds a user interface |
+| Security design | Combined | In the [threat model](threat-model.md), with [architecture.md](../architecture.md#security) | None |
+| Build notes and environment guide | Combined | In the [README](../../README.md), `.env.example` and [build and deployment](build-and-deployment.md) | None |
+| Alert catalog, dashboard catalog, SLOs and error budgets, service tier, service ownership | N/A for the template; conditional for a project | Nothing is deployed. The [observability plan](observability-plan.md) holds the signals a project builds them from | A project deploys |
+| Incident response, backup and recovery | N/A for the template; conditional for a project | No service and no data. The [runbook](runbook.md) holds the template's procedures | A project deploys |
+| Analytics tracking | N/A | No product analytics | A project needs them |
+| Launch plan, rollout and rollback | Combined | The release steps are in the [delivery plan](delivery-plan.md); a tag is the rollout | None |
+| Production readiness | Conditional | Each project, before it faces users | A project deploys |
+| Go-to-market, onboarding, launch communications | N/A | An open-source template with no market plan; its README is the user guide | A decision to promote it |
+| Incident records, postmortems, operational and capacity reviews | Conditional | None yet | The first incident, or a deployed project |
+| Improvement review | Conditional | None yet | Three months into the first project |
+| Retirement | N/A | Not planned | A decision to stop maintaining the template |
+| Work items | Combined | GitHub issues, with the [issue templates](../../.github/ISSUE_TEMPLATE/), and pull requests | None |
+| Quality standards: definition of done, definition of ready, release gates, severity scale | Combined | The [definition of done](../../AGENTS.md#definition-of-done); the rest in the [delivery plan](delivery-plan.md#ready-and-done) and the [known issues](known-issues.md#scope-and-classification) | None |
+| Team delivery and engineering leadership | N/A | One maintainer | A second maintainer |
+| Branching strategy, commit messages, pull requests, code review | Combined | The [delivery plan](delivery-plan.md#ordered-work), [AGENTS.md](../../AGENTS.md), [CONTRIBUTING.md](../../CONTRIBUTING.md) and the [pull request template](../../.github/pull_request_template.md) | None |
+| Versioning and release policy | Missing | What a version promises for a template is undecided ([PRD](prd.md#open-questions-and-decision)) | Before 0.1.0 |
+| Security review of the stack | Missing | The threat model reviews the design; no review of the changes as a whole has been run | Before 0.1.0 |
+| Governance and commercial: strategy, budget, terms, agreements | N/A | MIT-licensed, unfunded, with no service agreement. The product brief holds the strategy | Funding or a commercial use |
+| Specialist packs: billing, mobile, data pipelines, AI evaluation | N/A | The template has none of them | A project adds one |
+| Localization | Conditional | Errors and emails are in English; stored names keep any language | A project serves other languages |
+| Supply chain security | Combined | In the [maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop): `Cargo.lock`, Dependabot, push protection | None |
+| Third-party notices | Missing | No list of the licences of the crates that the binary and the image ship with, and no licence check ([risks](risks.md), RISK-05) | Before a project distributes the binary or the image |
+| Configuration and secrets | Combined | [architecture.md](../architecture.md#configuration) and `.env.example` | None |
+| Repository governance | Combined | [Risks](risks.md) (RISK-09) and [AI-assisted delivery](ai-assisted-delivery.md#enforcement-design) | None |
+| Infrastructure design, resilience experiments | N/A for the template | No infrastructure | A project deploys |
+| Feature flag register and change records | N/A for the template | The template's features are declared in code (`FEATURES`); their rollouts are data in each deployment | A project deploys |
+| RFCs and deprecations | Combined | Decisions go in [ADRs](../adr/README.md) | None |
+| AI evaluation, AI security and model lifecycle | N/A | The template has no AI features | A project adds an AI feature |
+| Vulnerability register and security test report | Conditional and Missing | No report yet; no security test has been run | The first report; before 0.1.0 for the test |
+| Inherited software assessment | N/A | New code, not inherited | None |
+| Identity and access operations, access reviews | Combined | The design in [architecture.md](../architecture.md#security); repository access in the [maintenance plan](maintenance-plan.md#maintenance-schedule) | A project deploys |
+| Test data and suite maintenance | Combined | [testing.md](../testing.md) and the [test report](test-report.md#input-qualification-and-exclusions) | None |
+| Privacy operations: requests, retention | Combined and conditional | [Privacy](privacy.md); each project answers requests | A project holds real users' data |
+| Support and on-call, business continuity | N/A | No service; GitHub holds the repository | A project deploys |
+| Data operations | Combined | The [data model](data-model.md) | None |
+| Trust and safety | N/A | Files are private to their owner, and nothing is published | A project shares files or publishes content |
+| Accessibility operations | N/A | No user interface | A project adds one |
+| Acquisition and due diligence | N/A | None | An acquisition |
+
+## Gaps and actions
+
+| Missing or outdated information | Impact | Required evidence | Owner | Due |
+|---|---|---|---|---|
+| Versioning and release policy | Adopters cannot tell what a release promises | A written policy, in the delivery plan or an ADR | Maintainer | Before 0.1.0 |
+| Security review of the stack | Defects that no test shows may ship | A review of #1 to #14 against the [threat model](threat-model.md) | Maintainer | Before 0.1.0 |
+| Response targets in SECURITY.md | Reporters are promised no time | The maintainer's decision | Maintainer | Before 0.1.0 |
+| Third-party notices | The licence terms of the shipped crates are not shown | A generated list, such as from `cargo about` | Maintainer | Before a project distributes the image |
+| User research | The template fits one maintainer's needs, unconfirmed by anyone else | Interviews or the use of a second adopter | Maintainer | A second adopter |
+
+## Lifecycle checkpoints
+
+The current stage, the next boundary and its readiness are in the [lifecycle status](status.md). The authoritative list of gaps is the table above.
+
+- **Discovery decision:** proceed, from the maintainer's requests of 2026-12-04 ([product brief](product-brief.md#decision)).
+- **Build scope agreed:** each capability was asked for by the maintainer, with no separate sign-off ([PRD](prd.md#open-questions-and-decision)).
+- **Launch readiness:** pending, at the 0.1.0 release decision ([test report](test-report.md#recommendation)).
+- **Operational review:** N/A until a project deploys.
+- **Retirement decision:** N/A.
+
+## Acquisition information
+
+N/A: no acquisition is in scope.
+
+## Completion check
+
+- [x] Every applicable lifecycle area has an owner and an authoritative location.
+- [x] Combined or inapplicable documents have a recorded rationale.
+- [x] Documentation gaps have owners and follow-up dates.

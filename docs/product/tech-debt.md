@@ -1,0 +1,112 @@
+# Technical debt register
+
+| Field | Value |
+|---|---|
+| Document ID | DOC-21 |
+| Product or service | bento-rs, the Rust API template |
+| Owner | Maintainer |
+| Reviewers | Maintainer, in pull request review |
+| Status | Draft |
+| Version | 0.1 |
+| Last reviewed | 2026-12-05 |
+| Review trigger | At each release, and when an item's consequence is seen in a project |
+| Related work | [Known issues](known-issues.md), [maintenance plan](maintenance-plan.md), [roadmap](roadmap.md), [not included](../architecture.md#not-included-yet), [ADR index](../adr/README.md) |
+
+## Scope and prioritization
+
+Debt here is a condition of the code or the build that makes later work slower or riskier. Missing features are on the [roadmap](roadmap.md), and defects users would notice are in the [known issues](known-issues.md); an item can appear in both, linked.
+
+Priority weighs four things:
+- what a project made from the template pays for the item, since every project copies it;
+- the security or operating risk;
+- how often the item gets in the way;
+- the effort and risk of the change.
+
+An item that every project would otherwise fix on its own comes first.
+
+## Register
+
+| ID | Condition and origin | Consequence | Evidence and frequency | Proposed improvement | Effort and uncertainty | Priority | Owner |
+|---|---|---|---|---|---|---|---|
+| DEBT-01 | Two ways to run background work. The email outbox has its own worker and retry rule (#1), and the jobs module came later (#12) | Two retry policies, two workers and two sets of settings to learn. A failed email has no admin view, where a dead job has one | `server/src/worker.rs` and `server/src/jobs.rs`; email retries after 1, 2, 4 and 8 minutes, jobs after waits that grow with jitter | Send email through jobs: the outbox's delivery becomes a job kind, and its worker goes | Medium; the outbox's migration and tests change | High: every project runs both | Maintainer |
+| DEBT-02 | The AWS SDK crates are held at old releases. The workspace declares Rust 1.94, while their latest releases need 1.94.1 | Fixes in `aws-sdk-sqs` after 1.102.0, and in `aws-config` after 1.8.18, do not reach the build | `cargo info`: `aws-sdk-sqs` 1.123.0 and `aws-config` 1.13.4 need 1.94.1; the locked releases need 1.91.1. CI's minimum-version job already runs 1.94.1 | Raise `rust-version` to 1.94.1, with an ADR, and update the crates | Small | High: low cost, and it closes RISK-04 for now | Maintainer |
+| DEBT-03 | Nothing deletes old rows: tokens, sent notifications and their bodies, dead jobs | Tables grow, and working links and email addresses are kept ([KI-04, KI-05](known-issues.md)) | Not included; the schema | A retention job per module, with periods in configuration | Medium | High: privacy | Maintainer |
+| DEBT-04 | File contents pass through memory whole, on upload and on download | Memory grows with `FILES_MAX_BYTES` times the transfers in flight ([KI-06](known-issues.md)) | Not included | Stream through the `BlobStore` port, or hand out presigned S3 URLs | Large; the port and both stores change | Medium | Maintainer |
+| DEBT-05 | Nothing sweeps file contents that no record uses | Storage that nothing cleans up ([KI-07](known-issues.md)) | `DeleteFile` logs it; not included | A job that lists the store's keys and removes those without a record | Medium: listing a large bucket | Low | Maintainer |
+| DEBT-07 | `features-infrastructure` and `jobs-infrastructure` have no `build.rs`, so Cargo does not rebuild them when a migration is added. The other six infrastructure crates have one | A new migration in either module can be left out of an incremental build, and the binary runs without it | `ls modules/*/infrastructure/build.rs`; ADR 0005 asks every module for it | Copy `build.rs` from `users-infrastructure` | Small | High: small, and the failure is silent | Maintainer |
+| DEBT-08 | Workers log their errors with `?err` or `%error`, not as error values as the [observability guide](../guides/observability.md) asks | Their Sentry issues carry no exception type or cause chain | `server/src/worker.rs`, `server/src/jobs.rs`, `finish_job.rs` and `claim_jobs.rs` in the jobs module | Log `error = &err as &dyn std::error::Error` | Small | Medium | Maintainer |
+| DEBT-09 | Comments and descriptions that the code has outgrown | They mislead readers and agents | See the list below | Correct them in one pull request; leave accepted ADRs as written | Small | Medium: agents read them | Maintainer |
+| DEBT-06 | Traces reach Sentry over its OTLP endpoint, not through Sentry's own tracing, which needs OpenTelemetry 0.32 (#10) | Sentry's performance views see OTLP spans only | The description of #10 | Revisit when `sentry-opentelemetry` supports the OpenTelemetry release in use | Small, once it does | Low | Maintainer |
+
+DEBT-09's list, each checked against the code:
+- `shared/web/src/actor.rs` says a request with an invalid token gets a 401. It is served as an anonymous caller (`server/src/auth.rs`).
+- `shared/platform/src/cache.rs` says `ping_redis` serves the readiness probe, which checks only the databases.
+- `server/src/worker.rs` says the notification worker runs in the server, and leaves out `bento work`.
+- `shared/platform/src/config.rs` says `.env.example` lists every variable with its default; its `RUST_LOG` is more verbose than the default.
+- The `Dockerfile`'s last comment names `bento` and `bento migrate`, not `bento work` or the role commands.
+- `orders-infrastructure`'s package description names "the users-backed customer directory", which is a bridge in `server`.
+- `EmailAddress` says "at most 254 characters", and counts bytes.
+- The invalid role name message leaves out the limit of 63 bytes.
+- The example's `CancelOrder` reads and then writes without a condition, so two cancels at once both succeed.
+- ADR 0005 names `server::migrators()`, now `server::migrations()`, and ADR 0006 lists six error kinds of today's seven. Accepted ADRs stay as written.
+- Comments in the orders and access migrations, written before the bridges, say each module checks users through the users contract. Each now asks a port of its own, which a bridge in `server` answers with that contract. They stay too: editing a merged migration changes its checksum, and sqlx then refuses to run.
+
+## Detailed item
+
+### DEBT-01, two ways to run background work
+
+- **Affected components and dependencies:**
+  - the notifications module's outbox (`notifications.notifications`) and its worker;
+  - the jobs module;
+  - `APP_RUN_WORKERS`, which starts both.
+- **Why the current condition persists:** the outbox was built before the jobs module existed. Moving it was left out of #12 to keep that pull request to one change.
+- **Risk of changing it:**
+  - emails queued under the old rule must still be sent;
+  - an email must not be sent twice by both paths during the change.
+- **Options, including doing nothing:**
+  - Do nothing: both keep working, at the cost of two models.
+  - Move email onto jobs: one model. Failed emails become dead jobs that admins can see and retry.
+  - Keep the outbox and only share the retry rule.
+- **Incremental approach:**
+  1. add a send-email job kind;
+  2. queue it with each new email;
+  3. drain the old outbox;
+  4. remove its worker and table in a later release.
+- **Acceptance and regression evidence:** identity's emailed-link tests and the notifications contract still pass. A failed email appears in `/api/v1/jobs/dead`.
+- **Expected reduction:** one worker, one retry policy and one admin view, instead of two of each.
+- **Linked work and target review:** the [roadmap](roadmap.md), Next. Review at the next release.
+
+### DEBT-02, the AWS SDK crates
+
+- **Affected components and dependencies:** `jobs-infrastructure`'s SQS adapter, through `aws-config` and `aws-sdk-sqs`.
+- **Why the current condition persists:** the minimum Rust version is 1.94, so Cargo's resolver picks the newest releases that build on 1.94.0. The newer ones need 1.94.1.
+- **Risk of changing it:** low. Developers on 1.94.0 would need the 1.94.1 patch release.
+- **Options, including doing nothing:**
+  - Do nothing: the SQS adapter misses the SDK's fixes.
+  - Raise the minimum to 1.94.1.
+  - Raise it further, to whatever the newest crates need.
+- **Incremental approach:**
+  1. an ADR;
+  2. `rust-version = "1.94.1"`;
+  3. `cargo update -p aws-sdk-sqs -p aws-config`;
+  4. CI, including the SQS contract.
+- **Acceptance and regression evidence:** the four CI checks pass, and the SQS contract passes against ElasticMQ.
+- **Expected reduction:** the SDK's fixes up to its latest release reach the build.
+- **Linked work and target review:** [risks](risks.md), RISK-04. Review before 0.1.0.
+
+## Capacity and decisions
+
+No capacity has been agreed for debt. The proposal:
+- DEBT-02 and DEBT-07 before 0.1.0, since they are small;
+- DEBT-01 and DEBT-03 in the next release, alongside the security work on the [roadmap](roadmap.md);
+- the rest when a project needs it.
+
+## Closure
+
+No item is closed. An item closes when its change is merged and its acceptance evidence passes, and when the consequence is gone. For example, DEBT-01 closes once a failed email shows as a dead job.
+
+## Completion check
+
+- [x] Items describe concrete consequences supported by evidence.
+- [x] Priority considers both benefit and change risk.
+- [x] Closure requires verification and an outcome, not only a refactor being merged.

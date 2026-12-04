@@ -17,8 +17,9 @@ This repository is AI-first: most changes are expected to be written by coding a
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace
    ```
-4. Open a pull request with the template and link the issue.
-5. CI must be green. A person reviews every pull request, including those written by AI.
+4. Add an entry to the Unreleased section of [CHANGELOG.md](CHANGELOG.md) for a notable change. A fix says what a project made from the template must change to get it.
+5. Open a pull request with the template and link the issue.
+6. CI must be green. A person reviews every pull request, including those written by AI.
 
 ## Reviewing a pull request
 
@@ -38,6 +39,10 @@ CI already checks formatting, lints, tests, the dependency rule and the GraphQL 
 ## Commits
 
 [Conventional Commits](https://www.conventionalcommits.org/), scoped to a module or crate where it helps: `feat(orders): add refunds`, `fix(users): trim names`, `docs: explain contracts`. Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`.
+
+## Security
+
+Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes, never in an issue or a pull request.
 
 ## Architecture decisions
 

@@ -1,0 +1,138 @@
+# Build and deployment guide
+
+| Field | Value |
+|---|---|
+| Document ID | DOC-15 |
+| Product or service | bento-rs, the Rust API template: its first release (0.1.0) |
+| Owner | Maintainer |
+| Reviewers | Maintainer, in pull request review |
+| Status | Draft |
+| Version | 0.1 |
+| Last reviewed | 2026-12-05 |
+| Review trigger | When the toolchain, the lockfile, the Dockerfile, the CI workflow, the binary's commands, configuration, migrations or recovery steps change, and when a project records its own hosting |
+| Related work | [Configuration](../architecture.md#configuration), [runbook](runbook.md), [test report](test-report.md), [known issues](known-issues.md) |
+
+This guide describes the code at `c615b15`. A project made from the template takes it over, and `cargo xtask rename <name>` renames `bento` below.
+
+## Delivery model
+
+- **Source.** One Cargo workspace of 38 crates, with `Cargo.lock` committed. Release 0.1.0 is pull requests #1 to #14, then this documentation, #16, merged in order onto `main` ([delivery plan](delivery-plan.md)).
+- **Toolchain.** The latest stable Rust ([`rust-toolchain.toml`](../../rust-toolchain.toml)), edition 2024, and a floor of 1.94, which sqlx 0.9 sets ([`Cargo.toml`](../../Cargo.toml)). CI checks both.
+- **Artifacts.** The binary `bento`, from the `server` package, and the image from the [`Dockerfile`](../../Dockerfile). Nothing is published: there is no registry, release workflow, deployment manifest or infrastructure code.
+- **Environments.** None: [`docker-compose.yml`](../../docker-compose.yml) is for development. Each project decides, and records here, its hosting and TLS (the image serves plain HTTP on port 8080), registry, environments, probes, backups ([NFR-15](nonfunctional-requirements.md)) and secret store.
+
+## Build and verification
+
+The local commands are in the [README](../../README.md) and [testing](../testing.md). One CI workflow, [`ci.yml`](../../.github/workflows/ci.yml), runs on each pull request and each push to `main`. Its four jobs passed on `c615b15` ([test report](test-report.md), T-01 to T-04):
+
+| CI job | Command | Gate |
+|---|---|---|
+| Format and lint | `cargo fmt --all --check`, then `cargo clippy --workspace --all-targets --locked -- -D warnings` | No format change and no warning |
+| Test | `cargo test --workspace --locked -- --include-ignored`, with Postgres 18, S3Mock, ElasticMQ, RabbitMQ and Valkey as services | Every test, with each port's contract against every adapter, and the binary against Postgres |
+| Minimum Rust version (1.94) | `cargo +1.94 check --workspace --all-targets --locked` | It builds on the floor |
+| Docker image | `docker/build-push-action`, with `push: false` | The image builds. Nothing runs, scans or pushes it |
+
+- With `--locked`, CI fails if `Cargo.lock` would change. The toolchain and the base images ([KI-01](known-issues.md)) are not pinned, and actions are named by major version.
+- CI has no dependency audit, image scan, SBOM or signature.
+- On 2026-12-05, `main` had no branch protection and no rulesets, so merging does not require the jobs.
+
+**The image** has two Debian 12 stages. Their bases are recorded as [KI-01](known-issues.md): the runtime base gets no more updates. The build stage, on `rust:1-slim-bookworm`, runs `cargo build --release --locked --package server`. The run stage, on `gcr.io/distroless/cc-debian12:nonroot`, has no shell, runs as user 65532, and holds the binary and an empty `/data/files`. The image sets `APP_HOST=0.0.0.0`, `APP_PORT=8080`, `LOG_FORMAT=json` and `FILES_LOCAL_DIR=/data/files`. Its entrypoint is the binary, in exec form, with no arguments: it serves by default, and receives SIGTERM as PID 1. It holds no `.env` and no secret, and declares no `HEALTHCHECK`. Its size is Not measured.
+
+## Deployment procedure
+
+| Command ([`main.rs`](../../server/src/main.rs)) | Container ([C4](c4.md)) | What it does |
+|---|---|---|
+| `bento`, or `bento serve` | C-SERVE | Serves the API and the probes, and runs the workers unless `APP_RUN_WORKERS=false` |
+| `bento work` | C-WORK | Runs the job and email workers, with no listener |
+| `bento migrate` | C-CLI | Applies pending migrations |
+| `bento grant-role <email> <role>` | C-CLI | Gives a user a role: how the first admin is made |
+| `bento attach-policy` or `detach-policy <role> <policy>` | C-CLI | Repairs a lockout |
+
+Every command checks the configuration, connects to every database, and migrates while `DATABASE_RUN_MIGRATIONS=true`, the default. Every command but `migrate` then installs its own version's built-in roles and policies, and connects to RabbitMQ or the identity provider when they are configured. So run one-off commands with the service's image.
+
+To scale the workers apart, set `APP_RUN_WORKERS=false` on C-SERVE, and run C-WORK with the same image and configuration and the command `work` ([guide](../guides/run-work-in-the-background.md#running-the-workers)). With no worker anywhere, no job runs and no email is sent, silently.
+
+**Stopping.** On SIGTERM the process logs "shutting down", stops accepting connections, and lets requests finish within `APP_REQUEST_TIMEOUT_SECS`. The workers finish their tries, and their batch of up to 20 emails. It logs "stopped", sends its telemetry, allowing each signal up to 5 seconds, and exits 0. The listener closes at once: readiness never answers 503 first. The grace period should cover these waits, which are Not measured. A process killed early loses no queued work: its jobs and emails are claimed again when their leases end, after 2 minutes for a job with the default timeout and 5 for an email, which may then be sent twice.
+
+**Procedure**, for Docker. NOT RUN: nothing is deployed, though CI covers part of steps 5 and 6. The [runbook](runbook.md) adds checks.
+
+| Step | Action | Expected | Stop if |
+|---|---|---|---|
+| 1. Qualify | On a commit that passed CI, read the changelog, and run `git diff --name-status <deployed>..<new> -- 'modules/*/infrastructure/migrations/*'` | Only `A` lines | An `M` or `D` line, or a migration that the running release cannot work with |
+| 2. Build | `docker build -t <image> .`, with `<image>` named after the commit, and push it | Record the digest | |
+| 3. Configure | Set the [configuration](#configuration-and-data-changes) | | |
+| 4. Back up | Take a backup, or note a restore point | | Migrations, and no restore point |
+| 5. Migrate | `docker run --rm --env-file <env file> <image> migrate` | "migrations applied", and exit status 0 | Exit status 1: the error names the module |
+| 6. Roll out C-SERVE | With `DATABASE_RUN_MIGRATIONS=false` | "listening", and 200 from `/health/ready` | An instance exits or stays unready: keep the old ones |
+| 7. Roll out C-WORK | Where `APP_RUN_WORKERS=false`, with the command `work` | "running background jobs" | One exits |
+| 8. First admin | Once: `docker run --rm --env-file <env file> <image> grant-role admin@example.com admin` | "admin@example.com has the admin role, from their next request." | "no user has the email" (RB-02) |
+| 9. Verify | RB-03 | No new errors, dead jobs or failed emails | Roll back or fix forward |
+
+Where processes migrate at start, leave out step 5: the first instance migrates, and the others wait for its lock.
+
+## Configuration and data changes
+
+Configuration comes from environment variables, which [`platform::config`](../../shared/platform/src/config.rs) reads once, at start, so a change needs a restart. The [configuration table](../architecture.md#configuration) lists every variable and its default. A `.env` file never overrides the environment, and the image holds none. An invalid value stops the start, and the error names the variable. It repeats the value too, unless the value may hold a secret.
+
+The defaults suit development. A deployment sets `DATABASE_URL`; `AUTH_JWT_SECRET`, of 32 bytes or more, the same on every instance, different in each environment, and never the example from `.env.example`, which the server accepts ([KI-11](known-issues.md)), or an identity provider; `APP_WEB_URL`, for the links in emails; the mail, files and jobs settings, with a `MAIL_TRANSPORT` other than `log` ([KI-12](known-issues.md); [email](../guides/send-email.md), [jobs](../guides/run-work-in-the-background.md#choosing-the-queue)); `DATABASE_RUN_MIGRATIONS` and `APP_RUN_WORKERS`; `APP_CLIENT_IP_HEADER` behind a proxy; and telemetry ([guide](../guides/observability.md)). With `FILES_STORAGE=local`, every instance mounts one volume on `/data/files`. Each process opens up to `DATABASE_MAX_CONNECTIONS` connections to each database URL, and the total must fit the database's limit.
+
+Secrets belong in the secret store: the database URLs, the cache and SMTP URLs that hold a password, `AUTH_JWT_SECRET`, `MAIL_API_KEY`, the AWS keys unless a role is used, `JOBS_RABBITMQ_URL`, the OTLP headers and `SENTRY_DSN`. The configuration's Debug output redacts those it holds. RB-08 rotates them.
+
+**Migrations** are embedded in the binary, and each module keeps its history in `<module>._sqlx_migrations`. They run in the order of `migrations()` in [`modules.rs`](../../server/src/modules.rs), at each start or with `bento migrate`, under an advisory lock, each in a transaction with its record. The first start creates each module's schema, so the database role must be allowed to. Only PostgreSQL 18 is tested. Migrations are append-only ([AGENTS.md](../../AGENTS.md), rule 10), and have no down scripts. A changed migration stops every start, and an older binary that migrates at start refuses a newer history.
+
+**Mixed versions** share the database during a rollout:
+- A migration must leave the running release working. Only review checks this.
+- Each start but `migrate` brings the built-in roles and policies in step with its code ([`install_built_ins.rs`](../../modules/access/application/src/install_built_ins.rs)), deleting retired built-in policies with their attachments. The last instance to start decides. A stored role or policy with a name that has become built in stops the start.
+- An older worker kills the jobs of a kind it does not declare: "no module declares the job kind <kind> any more". Retry them once only new workers run (RB-05).
+
+The template takes no backups. Applying a migration, deleting a dead job or a file's content, and sending an email cannot be undone.
+
+## Verification and observation
+
+- **Probes**, in [`app.rs`](../../server/src/app.rs). Use `GET /health/live` for liveness: 200 while the process serves. Use `GET /health/ready` for readiness: 200 when every database answers, else 503, with the warning "readiness check failed" naming the variable. It checks no other dependency. `bento work` has no probe.
+- **Signals.** RB-03, and the [observability plan](observability-plan.md). No dashboard or alert ships.
+- **Deployment markers.** None: `service.version` is 0.1.0 for every build. Set `SENTRY_RELEASE`, and an attribute in `OTEL_RESOURCE_ATTRIBUTES`, to the tag or commit. Those attributes take priority over the code's.
+- **Observation period.** The project's: Unknown.
+
+## Failure and recovery
+
+A failed start exits with status 1, and `Error:` on stderr names what failed: the configuration, a database, a module's migrations, the built-ins, RabbitMQ, the identity provider, `FILES_LOCAL_DIR`, or binding the address. Fix the cause and start again. A failed migration rolls back, and those before it stay. Stop a rollout when a new instance exits, stays unready or brings new errors.
+
+Roll back by running the previous image with the previous configuration:
+
+| Change | Undone? | What to do |
+|---|---|---|
+| Code, configuration | Yes | Redeploy, and restart every process |
+| A migration | No: the previous binary refuses a newer history when it migrates at start | Fix forward. If the migrations only added things, run the previous image with `DATABASE_RUN_MIGRATIONS=false`. As a last resort, restore the backup from step 4, which loses later writes |
+| Built-in policies | Partly: the previous image restores its own documents, and deletes newer policies with their attachments | Rolling forward recreates them. Attach them to other roles again by hand |
+| Built-in roles | No: a newer role stays as an ordinary role, and its holders keep it | **Hazard:** rolling forward again stops at start, since an ordinary role holds a built-in name ([`install_built_ins.rs`](../../modules/access/application/src/install_built_ins.rs#L82)). Deleting the role lets it start, but takes the role from its holders |
+| Jobs of a newer kind | No: the older workers kill them | Retry them after rolling forward (RB-05) |
+| Emails sent, jobs run, contents deleted | No | None |
+| `JOBS_QUEUE` or `FILES_STORAGE` | No: jobs and contents stay where they were written | RB-09 |
+
+Once a migration has run, recovery is forward by default. The project's release owner decides, and the Maintainer for the template.
+
+## Evidence and maintenance
+
+- **Evidence.** CI run 47364609118 passed on `c615b15` (#14) on 2026-12-04, as on each lower pull request (T-06). Its test `the_binary_exports_traces_metrics_and_logs_over_otlp` starts the binary against Postgres, migrating at start, and gets 200 from both probes. Shutdown: T-09, run locally, since CI ends the binary with SIGKILL. Deployment and rollback: NOT RUN.
+- **Findings, open for the Maintainer** (the stop and rollout questions are also in the [PRD](prd.md#open-questions-and-decision)):
+  - the base images and Rust are not pinned, and the runtime base gets no updates ([`Dockerfile`](../../Dockerfile), [KI-01](known-issues.md));
+  - CI has no audit, scan, SBOM or signature, and `main` does not require its jobs ([`ci.yml`](../../.github/workflows/ci.yml));
+  - readiness does not fail before the listener closes ([`main.rs`](../../server/src/main.rs#L347));
+  - `bento work` has no health signal ([`main.rs`](../../server/src/main.rs#L292));
+  - telemetry carries the version, not the commit ([`main.rs`](../../server/src/main.rs#L101-L102));
+  - a rollback demotes a newer built-in role, and blocks rolling forward ([`install_built_ins.rs`](../../modules/access/application/src/install_built_ins.rs#L92-L104), [KI-14](known-issues.md)).
+
+## Integration and release identities
+
+The candidate is `c615b15` with this documentation (#16). There is no merge queue: a squash or a rebase gives `main` commits other than those tested on the pull request, and the CI run on each push to `main` qualifies them ([delivery plan](delivery-plan.md)). No artifact is distributed: projects copy the repository. There is no tag yet: the release will be `v0.1.0`, its GitHub release and a [changelog](../../CHANGELOG.md) section. A flag's feature reaches users only when an admin turns it on.
+
+## Adopt the platform walkthrough
+
+N/A: the template has no platform. Each project writes this per environment, from the procedure above. A start waits as long as another instance's migration holds the lock.
+
+## Completion check
+
+- [ ] Build inputs and release identity are reproducible and traceable. The toolchain and the base images float ([KI-01](known-issues.md)), and there is no tag yet.
+- [x] Deployment steps include prerequisites, expected results, and stop conditions.
+- [ ] Migration risks, verification, and recovery are documented and exercised where applicable. Nothing is deployed, so nothing is exercised.

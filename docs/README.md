@@ -10,4 +10,11 @@
 | [guides/add-a-module.md](guides/add-a-module.md) | add a business capability with its own data |
 | [guides/run-work-in-the-background.md](guides/run-work-in-the-background.md) | queue work as a job: retries, dead jobs, the worker |
 | [guides/new-project.md](guides/new-project.md) | start a new project from this template |
+| [guides/use-an-identity-provider.md](guides/use-an-identity-provider.md) | let Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak keep the accounts |
+| [guides/send-email.md](guides/send-email.md) | send email over SMTP or through a provider's API |
+| [guides/observability.md](guides/observability.md) | send traces, metrics, logs and errors to a backend |
 | [adr/](adr/) | learn why things are the way they are, and record new decisions |
+| [product/status.md](product/status.md) | see where the release stands, what blocks it and what comes next |
+| [product/register.md](product/register.md) | find every product document: requirements, plans, risks, designs, the test report, operations |
+| [../SECURITY.md](../SECURITY.md) | report a vulnerability |
+| [../CHANGELOG.md](../CHANGELOG.md) | see what changed in each release, and what a project must port |

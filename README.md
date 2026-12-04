@@ -205,7 +205,7 @@ Configuration is read from environment variables; see [the table](docs/architect
 
 1. Create your repository from this one: **Use this template** on GitHub, or `gh repo create --template`.
 2. Run `cargo xtask rename my-api` to rename the binary, database, docs and links.
-3. Keep `identity`, `access`, `features`, `notifications` and `users`, and `files` if you store files; remove `orders` and add your own modules.
+3. Keep `identity`, `access`, `features`, `notifications`, `jobs` and `users`, and `files` if you store files; remove `orders` and add your own modules.
 4. Give each environment its own `AUTH_JWT_SECRET`, or an identity provider ([guide](docs/guides/use-an-identity-provider.md)), an email provider ([guide](docs/guides/send-email.md)), the URL of your web app, somewhere to keep files, and a backend for its telemetry ([guide](docs/guides/observability.md)).
 
 The full steps are in [docs/guides/new-project.md](docs/guides/new-project.md).
@@ -230,9 +230,12 @@ To hand work to an agent, open an issue with the **Task** template (goal, accept
 | [docs/architecture.md](docs/architecture.md) | Modules, layers, the dependency rule, swapping adapters, security, notifications, files, data, databases and caches per module, errors, HTTP surface, configuration |
 | [docs/conventions.md](docs/conventions.md) | Naming, modelling, authorization, errors, logging, dependencies, git |
 | [docs/testing.md](docs/testing.md) | What to test where, and how to run it |
-| [docs/guides/](docs/guides/) | Add a use case, add a module, start a new project, use an identity provider, send email, send telemetry to a backend |
+| [docs/guides/](docs/guides/) | Add a use case, add a module, run work in the background, start a new project, use an identity provider, send email, send telemetry to a backend |
 | [docs/adr/](docs/adr/) | Architecture decision records |
+| [docs/product/](docs/product/status.md) | The product's documents: status, requirements, plans, risks, designs, the test report and operations, listed in the [register](docs/product/register.md) |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Workflow, review checklist, commits |
+| [SECURITY.md](SECURITY.md) | How to report a vulnerability |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each release |
 
 ## Not included yet
 

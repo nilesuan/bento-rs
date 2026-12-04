@@ -4,7 +4,17 @@
 
 ## How
 
-<!-- The key decisions, and anything a reviewer might find surprising. -->
+<!-- The key decisions, and anything a reviewer might find surprising. What is deliberately left out. -->
+
+## Tests
+
+<!-- What actually ran on this commit, and the result: commands, services, checks by hand. -->
+
+## Operations and release
+
+<!-- New settings, migrations, dependencies, or anything a deployment must do. "None" is an answer. -->
+
+<!-- If an agent wrote this: which one, and what it checked. If this is stacked on another pull request, say which. -->
 
 ## Checklist
 
@@ -16,3 +26,5 @@
 - [ ] Migrations are new files only; no merged migration was edited
 - [ ] Docs and AGENTS.md are updated if commands, rules, layout or behaviour changed
 - [ ] An ADR is added for any architectural decision
+- [ ] `CHANGELOG.md` has an entry for a notable change; a fix says what projects must change
+- [ ] `docs/product/` is updated if the release's scope, risks, known issues or evidence changed

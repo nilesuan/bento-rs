@@ -1,0 +1,128 @@
+# Product requirements document
+
+| Field | Value |
+|---|---|
+| Document ID | DOC-05 |
+| Product or service | bento-rs, the Rust API template: its first release (0.1.0) |
+| Owner | Maintainer |
+| Reviewers | Maintainer, in pull request review |
+| Status | Draft |
+| Version | 0.1 |
+| Last reviewed | 2026-12-05 |
+| Review trigger | When a capability is added to or dropped from the release, or a requirement's acceptance changes |
+| Related work | [Product brief](product-brief.md), [nonfunctional requirements](nonfunctional-requirements.md), [delivery plan](delivery-plan.md), [architecture](../architecture.md), [test report](test-report.md) |
+
+## Problem and evidence
+
+Every new Rust API needs the same foundations, and building them each time is slow and produces projects that differ for no reason ([product brief](product-brief.md)). The first release gives the maintainer, and teams like theirs, a template with those foundations built, tested and documented for people and agents. The evidence is the maintainer's requests of 2026-12-04; there is no wider research.
+
+## Goals and measures
+
+| Outcome | Metric and baseline | Target | Measurement window | Owner |
+|---|---|---|---|---|
+| A new project starts from working foundations | Time from creating the repository to a first new use case passing CI. Baseline: not measured | Not set | The first project made from 0.1.0 | Maintainer |
+| The release is trustworthy to copy | Every CI check passes on the release commit, including the tests against Postgres, S3, SQS, RabbitMQ and Redis | All pass | The release commit | Maintainer |
+| Agents can extend it | A coding agent adds a use case by following [add a use case](../guides/add-a-use-case.md), with no structural rework in review. Baseline: not measured | Not set | The first project's first month | Maintainer |
+
+## Users and critical journeys
+
+| Role | What they do | Critical path |
+|---|---|---|
+| Developer starting a project | Creates a repository from the template and renames it | [New project](../guides/new-project.md): `cargo xtask rename <name>`, `docker compose up -d`, `cargo run -p server` |
+| Developer or agent adding a feature | Adds a use case, a module, an adapter or a job | [Add a use case](../guides/add-a-use-case.md), [add a module](../guides/add-a-module.md), [run work in the background](../guides/run-work-in-the-background.md) |
+| API client and its end user | Signs up or signs in, then calls REST or GraphQL | Sign up, verify the email address, sign in, call an endpoint with the access token, refresh it |
+| Admin | Manages roles, policies, feature rollouts and dead jobs | Grant the first admin with `bento grant-role`, then use the admin endpoints |
+| Operator | Configures, deploys and watches the service | [Build and deployment](build-and-deployment.md), [runbook](runbook.md), [observability](../guides/observability.md) |
+
+The smallest useful end-to-end experience: a renamed project that serves sign-up, sign-in and one example module over REST and GraphQL, with its tests passing.
+
+## Scope and non-goals
+
+- **Included in this release:** the requirements below. They are the work of pull requests #1 to #14 and #16, on the initial template on `main` ([delivery plan](delivery-plan.md)).
+- **Explicit exclusions:** what [architecture.md](../architecture.md#not-included-yet) lists, including rate limiting, CORS, multi-factor authentication without a provider, account lockout, deleting old rows, SMS and push sending, integration events between modules, recurring jobs and an OpenAPI document. There is no user interface beyond GraphiQL.
+- **Later candidates:** the [roadmap](roadmap.md). Listing them there is not a commitment.
+- **Constraints:**
+  - one maintainer;
+  - Rust 1.94 or later;
+  - an MIT licence;
+  - RabbitMQ 4.4 or later for jobs in RabbitMQ.
+
+## Prioritized requirements
+
+Sources: "request" is the maintainer's request in the conversation that commissioned the template; the pull request is where the requirement was built.
+
+| Requirement ID | Need and expected behaviour | Priority and rationale | Source | Acceptance criterion |
+|---|---|---|---|---|
+| FR-01 | A modular monolith: each module is a set of crates, one per layer, built into one `bento` binary | Must: the template's shape | Request; initial template | `cargo build` produces one binary that serves every module |
+| FR-02 | The dependency rule holds: inner layers use no framework or I/O crate, and no module depends on another | Must: what keeps modules swappable | Request; initial template, #5 | `cargo xtask architecture` fails on a violation, and passes in CI ([xtask/src/architecture.rs](../../xtask/src/architecture.rs)) |
+| FR-03 | REST and GraphQL serve the same use cases, with one set of wire types; the GraphQL schema is committed | Must: requested | Request; initial template | [rest.rs](../../server/tests/api/rest.rs) and [graphql.rs](../../server/tests/api/graphql.rs) pass; `graphql_schema_matches_the_committed_snapshot` passes |
+| FR-04 | Accounts: sign-up, sign-in, sign-out, email verification and password reset. Argon2id hashes; short access tokens; refresh tokens that rotate, where reuse ends the session | Must: requested | Request; #1 | [identity.rs](../../server/tests/api/identity.rs) passes, including `refresh_tokens_rotate_and_a_reused_one_ends_the_session` and `weak_passwords_are_refused` |
+| FR-05 | An OIDC identity provider can keep the accounts instead, configured by environment variables, with tokens checked against its keys | Should: requested, swappable providers | Request; #6 | [provider.rs](../../server/tests/api/provider.rs) passes, including `tokens_it_did_not_sign_for_this_api_are_refused` |
+| FR-06 | IAM-style authorization: policies of actions, resources and conditions on roles, denied unless allowed; admins change them at run time; other people's data answers 404 | Must: requested | Request; #1 | [access.rs](../../server/tests/api/access.rs) passes, including `policies_admins_write_apply_at_once_and_a_deny_wins` |
+| FR-07 | Email goes through an outbox that a worker sends and retries, over SMTP or a provider's API; bodies never appear in Debug output | Must: requested | Request; #1, #7, #8 | The notifications contract and provider tests pass ([notifications tests](../../modules/notifications/infrastructure/)); identity's emailed-link tests pass |
+| FR-08 | Files: users upload, download, list and delete their own files; contents in a directory or S3; policies can limit uploads | Must: requested | Request; #2 | [files.rs](../../server/tests/api/files.rs) passes; the blob store contract passes for directory, S3 and memory |
+| FR-09 | Each module uses the central database and cache unless given its own database, read replica or cache by one variable | Should: requested | Request; #3 | The resource and configuration tests in [shared/platform](../../shared/platform/src/) pass |
+| FR-10 | Feature flags, off by default: released to named users, a share of users or everyone, at run time; a feature that is off does not exist for the caller | Must: requested | Request; #4 | [features.rs](../../server/tests/api/features.rs) passes, including `a_feature_is_off_until_an_admin_turns_it_on` |
+| FR-11 | Background jobs: queued by use cases, run with a timeout, retried with growing, jittered waits, and kept when they die for admins to retry or delete | Must: requested | Request; #12 | [jobs.rs](../../server/tests/api/jobs.rs) passes; the job queue contract passes |
+| FR-12 | Jobs can wait in Postgres, SQS or RabbitMQ, chosen by `JOBS_QUEUE`, with no change to modules | Should: requested adapters | Request; #12, #13, #14 | The job queue contract passes for memory, Postgres, SQS and RabbitMQ ([jobs tests](../../modules/jobs/infrastructure/tests/)) |
+| FR-13 | Lists come a page at a time by cursor: REST returns cursors, GraphQL returns Relay connections | Must: requested | Request; #11 | `lists_are_read_a_page_at_a_time` and `lists_are_relay_connections` pass |
+| FR-14 | One error model: stable codes, RFC 9457 problem details over REST, the same codes in GraphQL extensions | Must: consistent clients | Initial template | `errors_are_problem_details_with_a_stable_code` and `errors_carry_code_and_reason_extensions` pass |
+| FR-15 | Telemetry over OpenTelemetry and errors to Sentry, chosen by environment variables, with nothing exported until configured | Should: requested, switchable | Request; #10 | The telemetry and observability tests in [shared/platform](../../shared/platform/src/telemetry.rs) and [server](../../server/src/observability.rs) pass |
+| FR-16 | Production basics: configuration from the environment, structured logs, request ids, timeouts, health probes, graceful shutdown, a small container image | Must: a template must run as is | Initial template, #9 | `health_probes_answer` and `every_response_carries_a_request_id` pass; CI builds the image |
+| FR-17 | A new project takes its own name in one command | Must: the template's first step | Initial template | The tests in [xtask/src/rename.rs](../../xtask/src/rename.rs) pass |
+| FR-18 | `cargo test --workspace` needs no database, broker or network | Must: fast feedback for agents | Initial template | The default test run passes with no services running ([testing](../testing.md)) |
+| FR-19 | Agents have one instruction file, decision records, guides, and checks that say how to fix what they catch | Must: AI-first | Request; initial template | [AGENTS.md](../../AGENTS.md) and [ADRs](../adr/README.md) exist and match the code |
+| FR-20 | The product's documentation follows the maintainer's handbook | Should: requested | Request; #16 | The [document register](register.md) lists an owner and a location for every applicable subject |
+
+## Business rules and edge cases
+
+- **Authorization:** denied unless a policy allows it, and an explicit deny wins. Reading someone else's data answers 404, so its existence is not revealed. A caller without a token is anonymous, and only the `anonymous` role's policies apply to it ([architecture](../architecture.md#security)).
+- **Validation:** invalid input answers 422 with the field's problem, and a malformed request gets the same error format.
+- **Duplicates:** an email address can belong to one account only. A refresh token works once, and using it again ends its session.
+- **Features:** a feature that is off, or whose state cannot be read, behaves as if it does not exist.
+- **Jobs:**
+  - a job runs at least once, and its handler must be idempotent;
+  - order is best effort;
+  - a payload holds at most 64 KiB and never a secret;
+  - only `Internal` errors are retried; any other error kills the job at once ([background jobs](../architecture.md#background-jobs)).
+- **Files:** the configured maximum size applies to every upload, and a download cannot run as a page in the browser.
+- **Partial failure:** email waits in an outbox in Postgres, and jobs in their queue, until a worker delivers them. When the mail provider or the blob store fails, that work waits and is tried again, and what was queued is not lost. Saving a change and queueing its job are two steps, not one transaction, so a failure between them leaves the change saved. Most use cases then return the error. Deleting a file returns success instead, since its record is gone, and logs that its content is left behind. No sweeper removes such contents yet ([not included](../architecture.md#not-included-yet)).
+
+Shared terms are defined in [architecture.md](../architecture.md) and [conventions.md](../conventions.md).
+
+## Quality and operations
+
+[Nonfunctional requirements](nonfunctional-requirements.md) covers maintainability, compatibility, security, privacy, reliability, portability and observability. Performance, capacity and recovery targets belong to each project. [Observability plan](observability-plan.md), [threat model](threat-model.md), [privacy](privacy.md) and [runbook](runbook.md) hold the details.
+
+## Dependencies and rollout
+
+The release depends on pull requests #1 to #14 and #16 being merged in order onto `main`. Each is based on the one before it. There are no existing consumers, so 0.1.0 has no compatibility or migration concerns of its own. Projects are created from `main` once it is released. The sequence, release gates and communication are in the [delivery plan](delivery-plan.md).
+
+## Open questions and decision
+
+| Question or risk | Evidence needed | Owner | Due | Decision |
+|---|---|---|---|---|
+| Merge the stack one pull request at a time, or squash it? | The maintainer's review of the stack | Maintainer | Before 0.1.0 | Pending |
+| What does a version number promise for a template, where projects copy the code rather than depend on it? | A versioning policy ([delivery plan](delivery-plan.md)) | Maintainer | Before 0.1.0 | Pending |
+| Should the template include rate limiting and CORS rather than leave them to each project? | [ASM-07](assumptions.md); the threat model's residual risks | Maintainer | Before the first project faces the internet | Pending |
+| Should the email outbox move onto the jobs module? | A design for one worker model instead of two | Maintainer | After 0.1.0 | Pending |
+| What does the API promise its clients across releases: which changes break it, how a field or route is retired, whether 0.x releases may break without notice, and whether the changelog lists API changes? | A compatibility and deprecation policy; the [API contract](api-contract.md) | Maintainer | Before the first project ships an API | Pending |
+| Should every error answer in problem details, including unknown routes, wrong methods, timeouts and GraphQL requests that cannot be parsed? Today those have empty or plain-text bodies | The [API contract](api-contract.md) | Maintainer | Next release | Pending |
+| GraphQL declares `totalCents`, `sizeBytes` and `expiresIn` as `Int`, which the GraphQL specification limits to 32 bits, while the server holds 64. Keep `Int`, or move to a 64-bit scalar before clients depend on it? | Whether a project expects totals over 21 million in cents, or files over 2 GiB | Maintainer | Before the first project ships an API | Pending |
+| Which telemetry names are a stable interface that dashboards and alerts may rely on? Should GraphQL operations, job and outbox backlogs, and security events get spans and metrics of their own? Should an instance identifier be set by default, and should `baggage` stay a default propagator, given that jobs store it? | The [observability plan](observability-plan.md) | Maintainer | Next release | Pending |
+| How should a deployment stop and roll out: a delay before shutdown while readiness answers 503, a health signal for `bento work`, which serves no HTTP, a commit in `service.version` (now the crate's version), and rules for running two versions at once ([KI-14](known-issues.md))? | The [runbook](runbook.md) and [build and deployment](build-and-deployment.md) | Maintainer | Before the first project deploys | Pending |
+| Should `bento work` and the commands that repair access (`grant-role`, `attach-policy`, `detach-policy`), none of which checks a token, start while the identity provider is down, and the repair commands while RabbitMQ is down? Today every command that wires the modules contacts each, when configured, as it starts | A lockout drill with each down | Maintainer | Next release | Pending |
+| Which data does the template delete, and when? Periods for tokens, sent emails and dead jobs; erasing a person's data ([KI-16](known-issues.md)); dropping a removed module's schema | The [privacy](privacy.md) and [data model](data-model.md) records | Maintainer | Before the first project holds real users' data | Pending |
+| Should the server refuse, outside development, what is unsafe in production: the example `AUTH_JWT_SECRET` ([KI-11](known-issues.md)), the `log` mail transport ([KI-12](known-issues.md)), and provider tokens without `email_verified` ([KI-13](known-issues.md))? | A rule for telling development from production | Maintainer | Before 0.1.0 | Pending |
+
+Scope agreement: the maintainer asked for each capability above. No separate scope sign-off has been recorded. The release decision is open ([status](status.md)).
+
+## Business modeling and architecture handoff
+
+N/A: the template has no business domain of its own. The users and orders modules are examples to replace. A project made from the template writes this section for its own domain.
+
+## Completion check
+
+- [x] Requirements have priorities, source evidence, and observable acceptance criteria.
+- [x] Scope, exclusions, critical journeys, and quality requirements are explicit.
+- [ ] Material unknowns are resolved or have agreed owners and constraints before dependent work starts. The open questions have an owner, and are not yet decided.

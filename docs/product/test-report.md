@@ -1,0 +1,137 @@
+# Test report
+
+| Field | Value |
+|---|---|
+| Document ID | DOC-18 |
+| Product or service | bento-rs, the Rust API template: the candidate for its first release (0.1.0) |
+| Owner | Maintainer |
+| Reviewers | Maintainer, in pull request review |
+| Status | Draft |
+| Version | 0.1 |
+| Last reviewed | 2026-12-05 |
+| Review trigger | When the candidate changes: a new commit on a pull request in the stack, or the merge onto `main` |
+| Related work | [Testing](../testing.md), [PRD](prd.md), [nonfunctional requirements](nonfunctional-requirements.md), [known issues](known-issues.md), [delivery plan](delivery-plan.md) |
+
+## Run identity and scope
+
+- **Product, release, revision and build:** bento-rs, the candidate for 0.1.0. The candidate is `c615b15`, the head of `feat/jobs-rabbitmq` (#14), which holds every code change in the stack. #16 changes documentation only, and its own CI run is on that pull request.
+- **Environment, tool versions, configuration and data:**
+  - CI: GitHub Actions on `ubuntu-latest`, with rustc 1.100.1 (stable) for the lint and test jobs, and rustc 1.94.1 for the minimum-version job.
+  - CI's services: Postgres 18 (`postgres:18-alpine`), S3Mock 5 for S3, ElasticMQ 1.7.1 for SQS, RabbitMQ 4.4.1 and Valkey 9 for Redis ([ci.yml](../../.github/workflows/ci.yml)).
+  - Local: an Apple M1 laptop with 8 cores, on macOS, with rustc 1.100.1 and the services of [docker-compose.yml](../../docker-compose.yml).
+  - Data: every test makes its own. Fast tests use in-memory adapters. Service-backed tests make a scratch schema, bucket or queue, and remove it afterwards.
+- **Test dates and operators:**
+  - CI ran on 2026-12-04 (UTC), started by pushes to the pull requests.
+  - The local runs were on 2026-12-05, by the coding agent ([agent involvement](#agent-involvement-and-evidence-origin)).
+- **Strategy and requirement baseline:** [testing.md](../testing.md); FR-01 to FR-20 in the [PRD](prd.md); NFR-01 to NFR-17 in the [nonfunctional requirements](nonfunctional-requirements.md).
+
+## Results
+
+| Test or requirement | Command or method | Expected result | Actual observation | Status | Evidence |
+|---|---|---|---|---|---|
+| T-01 Format and lint | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings` | No change, no warning | None | PASS | [CI job, `c615b15`](https://github.com/nilesuan/bento-rs/actions/runs/47364609118/job/145150893120) |
+| T-02 Minimum Rust version | `cargo +1.94 check --workspace --all-targets --locked` on rustc 1.94.1 | Builds | Built | PASS | [CI job, `c615b15`](https://github.com/nilesuan/bento-rs/actions/runs/47364609118/job/145150892988) |
+| T-03 Every test, with services | `cargo test --workspace --locked -- --include-ignored`, with the five services | Every test passes | 92 test binaries: 578 passed, 0 failed, 0 ignored | PASS | [CI job, `c615b15`](https://github.com/nilesuan/bento-rs/actions/runs/47364609118/job/145150893088) |
+| T-04 Container image | `docker/build-push-action` builds the [Dockerfile](../../Dockerfile) | Builds | Built | PASS | [CI job, `c615b15`](https://github.com/nilesuan/bento-rs/actions/runs/47364609118/job/145150892430) |
+| T-05 Fast tests, no services (FR-18, NFR-03) | `cargo test --workspace --locked`, with the tests already built | Passes with no service running, in seconds | 493 passed, 0 failed, 85 ignored, in 5 seconds | PASS | Local run on `c615b15`, 2026-12-05 |
+| T-06 Each lower pull request on its own | The four CI checks at the head of each of #1 to #13 | All pass | All four pass on each ([runs](#ci-runs-of-the-stack)) | PASS | CI runs below |
+| T-07 FR-01 to FR-17 | The tests named in each acceptance criterion of the [PRD](prd.md#prioritized-requirements), within T-03 | They pass | They passed | PASS | T-03 |
+| T-08 FR-19 and FR-20 | Review: AGENTS.md and the ADRs match the code; the [register](register.md) covers every subject | They match | Not reviewed yet | NOT RUN | Review of #16 |
+| T-09 Shutdown (NFR-10) | `bento serve` and `bento work` against local Postgres, each sent SIGTERM while idle | Each exits 0 after its workers stop | Both exited 0 within 0.03 seconds of the signal, after logging "notification worker stopped", "job worker stopped" and "stopped" | PASS | Local run on `c615b15`, 2026-12-05. Also by hand in #13 and #14, after running jobs |
+| T-10 Telemetry, by hand (FR-15) | Against Grafana's otel-lgtm image and a fake Sentry DSN: an upload that fails, sent with a known `traceparent` | A trace, metrics and logs in one trace; a Sentry event; no token or query string in any of them | As expected. SIGTERM stopped the server in under a second | PASS | The description of #10, at its own head; not repeated on `c615b15` |
+| T-11 Jobs in SQS, end to end, by hand (FR-12) | The real binary on ElasticMQ, with `APP_RUN_WORKERS=false`, then `bento work` | A deleted file's job waits in the queue, and `bento work` runs it | As expected | PASS | The description of #13 |
+| T-12 Jobs in RabbitMQ, by hand (FR-12) | RabbitMQ 4.4.1: how each return changes the counts; a 5-second consumer timeout; the guide's policy; the real binary | Every return counts as a try; no second copy after a closed channel; the policy applies | As expected | PASS | The description of #14 |
+| T-13 RabbitMQ contract, repeated | The RabbitMQ set of the queue contract, eight times in a row | No failure, nothing left behind | No failure, about 3 seconds each, no queue left | PASS | The description of #14 |
+| T-14 Links in the documentation (#16) | A script that resolves every relative link and heading anchor in the repository's Markdown files | None broken | 63 files, none broken; the 24 reference-style links in `docs/product` resolve too. External links are not checked | PASS | Run locally on the tree committed as #16, 2026-12-05 |
+
+T-10 to T-13 were run during the work on each pull request. They were not repeated on the final candidate. The automated tests in T-03 cover the code they touched.
+
+### CI runs of the stack
+
+| Pull request | Head | Run, 2026-12-04 (UTC) | Result |
+|---|---|---|---|
+| #1 identity, access and notifications | `895ffb2` | [47275972130](https://github.com/nilesuan/bento-rs/actions/runs/47275972130), 05:43 | 4 of 4 pass |
+| #2 files | `5ca8037` | [47282837511](https://github.com/nilesuan/bento-rs/actions/runs/47282837511), 06:38 | 4 of 4 pass |
+| #3 database and cache per module | `38fa5fe` | [47287173089](https://github.com/nilesuan/bento-rs/actions/runs/47287173089), 07:11 | 4 of 4 pass |
+| #4 feature flags | `2ace2d0` | [47298130123](https://github.com/nilesuan/bento-rs/actions/runs/47298130123), 08:30 | 4 of 4 pass |
+| #5 independent modules | `4baca7e` | [47298626843](https://github.com/nilesuan/bento-rs/actions/runs/47298626843), 08:33 | 4 of 4 pass |
+| #6 identity providers | `25d44b6` | [47306569675](https://github.com/nilesuan/bento-rs/actions/runs/47306569675), 09:26 | 4 of 4 pass |
+| #7 email bodies out of Debug output | `1b2ace7` | [47315208202](https://github.com/nilesuan/bento-rs/actions/runs/47315208202), 10:21 | 4 of 4 pass |
+| #8 email providers | `774fbff` | [47320931415](https://github.com/nilesuan/bento-rs/actions/runs/47320931415), 10:58 | 4 of 4 pass |
+| #9 Docker build cache | `27b49c6` | [47324072174](https://github.com/nilesuan/bento-rs/actions/runs/47324072174), 11:18 | 4 of 4 pass |
+| #10 observability | `83e1788` | [47337886269](https://github.com/nilesuan/bento-rs/actions/runs/47337886269), 12:49 | 4 of 4 pass |
+| #11 pagination | `d82afe6` | [47339264513](https://github.com/nilesuan/bento-rs/actions/runs/47339264513), 12:58 | 4 of 4 pass |
+| #12 jobs | `f7c46f9` | [47345872060](https://github.com/nilesuan/bento-rs/actions/runs/47345872060), 13:39 | 4 of 4 pass |
+| #13 jobs in SQS | `a629c20` | [47350383996](https://github.com/nilesuan/bento-rs/actions/runs/47350383996), 14:06 | 4 of 4 pass |
+| #14 jobs in RabbitMQ (the candidate) | `c615b15` | [47364609118](https://github.com/nilesuan/bento-rs/actions/runs/47364609118), 15:25 | 4 of 4 pass |
+
+## Defects and gaps
+
+| ID | Reproduction and impact | Severity | Priority | Owner | State | Evidence |
+|---|---|---|---|---|---|---|
+| DEF-01 | Three types that hold an email's body derived `Debug`, so any `{:?}` printed the link in it, and with it a working token. Found while building #6 | High | Fix before release | Maintainer | Closed: fixed in #7 | The `debug_output_leaves_out_the_body` tests |
+| DEF-02 | A local image build could ship code compiled from another checkout. The build cache is shared on the machine, and Cargo skips a crate whose files are older than its last build. CI was not affected | Medium | Fix before release | Maintainer | Closed: fixed in #9 | The description of #9 |
+| DEF-03 | A job that RabbitMQ had back after a nack or a consumer timeout was not counted as a try, so it could run without end | High | Fix before release | Maintainer | Closed: fixed in #14 before it was pushed | `every_time_rabbitmq_has_a_job_back_counts_as_a_try` |
+| DEF-04 | The image's runtime base, `gcr.io/distroless/cc-debian12`, is no longer updated by its publisher | High | Fix before release | Maintainer | Open | [Known issues](known-issues.md), KI-01 |
+| DEF-05 | Found by reading the code while writing #16, and not reproduced: `/graphql` reads any body and any batch (KI-10); the example secret is accepted (KI-11); the `log` mail transport logs bodies (KI-12); an absent `email_verified` counts as confirmed (KI-13); rolling back changes access data (KI-14) | High to Medium | Decide before release | Maintainer | Open | [Known issues](known-issues.md) |
+| DEF-06 | Found the same way: GraphQL's token responses, GraphiQL and suggestions (KI-17); `Debug` details in error logs (KI-18); a race between verifying an address and a password reset (KI-19); two crates without `build.rs` (DEBT-07) | Low | Later | Maintainer | Open | [Known issues](known-issues.md), [technical debt](tech-debt.md) |
+| GAP-01 | AWS is not tested: ElasticMQ stands in for SQS and S3Mock for S3. Differences in limits, permissions and errors would go unseen | Medium | Before a project deploys on AWS | The project | Open | [testing.md](../testing.md) |
+| GAP-02 | The identity providers are tested through a fake OIDC provider, not through Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak | Medium | Before a project uses one | The project | Open | [provider.rs](../../server/tests/api/provider.rs) |
+| GAP-03 | The mail providers' APIs are tested against fakes, and SMTP against Mailpit | Low | Before a project uses one | The project | Open | The notifications tests |
+| GAP-04 | Telemetry was checked by hand against otel-lgtm and a fake Sentry DSN only, not against a hosted backend | Low | Before a project uses one | The project | Open | T-10 |
+| GAP-05 | No load, soak, fuzz or security testing. Dependabot watches `main`, which has none of the stack's new dependencies yet, and nothing checks the branches | Medium | Before a project faces the internet | Maintainer | Open | [Risks](risks.md), RISK-05 |
+| GAP-06 | Shutdown is not tested with a request or a job in flight | Low | Next release | Maintainer | Open | T-09 |
+| GAP-07 | Only Postgres 18 is tested | Low | When a project needs another version | The project | Open | [ci.yml](../../.github/workflows/ci.yml) |
+
+## Quality attributes and operational checks
+
+- **Performance and capacity:** not tested. There is no target ([NFR-13](nonfunctional-requirements.md)).
+- **Accessibility:** N/A. The template has no user interface.
+- **Security:** the authentication, session and authorization tests pass (T-03), including refresh-token reuse, tokens from another issuer, policies with conditions, and data hidden as 404. No penetration test, fuzzing or scan has been run. The [threat model](threat-model.md) is a design review, not a test.
+- **Compatibility:** builds on Rust 1.94 and the latest stable. Postgres 18 and RabbitMQ 4.4.1 are the versions tested.
+- **Data integrity:** every Postgres adapter passes its port's contract (T-03). Migrations run from an empty database in every CI run. Upgrading from an earlier release is N/A for the first one.
+- **Observability:** T-10, and `server/tests/telemetry.rs` within T-03, which runs the real binary against a fake OTLP collector.
+- **Migration, rollback and restore:** N/A for the template. Each project tests its own restore ([runbook](runbook.md)).
+
+## Recommendation
+
+- **Acceptance criteria met:** FR-01 to FR-18 have passing evidence on `c615b15`, and so do the gates NFR-01 to NFR-07, NFR-09, NFR-10 and NFR-12. FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on review, which has not happened yet.
+- **Remaining risks:** the [known issues](known-issues.md), above all KI-01, the image's base, and KI-10 and KI-11, the limits of `/graphql` and the example secret; the [risks](risks.md).
+- **Recommendation:** ready with conditions. Release 0.1.0 after the maintainer's review, once the image is built on Debian 13 (KI-01), `/graphql` has limits (KI-10), the example secret is refused (KI-11), and the other known issues have decisions.
+- **Actual release decision:** pending ([status](status.md)).
+
+## Review assessment
+
+N/A: no quality score is required for this release.
+
+## Agent involvement and evidence origin
+
+- A coding agent, Claude Code, wrote the code, the tests and these documents. It ran the local checks and pushed each pull request. The model recorded for the session that wrote #14 and #16 is `claude-opus-5-5`. For earlier pull requests no model version was recorded.
+- T-01 to T-04 and T-06 ran on GitHub's runners, and their results are GitHub's own records, linked above.
+- T-05 and T-09 were run by the agent on `c615b15`, on 2026-12-05. Their logs are not kept in the repository.
+- T-10 to T-13 are as the agent recorded them in the pull request descriptions. Reruns were not recorded.
+- No run records exist beyond the pull request descriptions ([AI-assisted delivery](ai-assisted-delivery.md)). An agent's statement that something passed is not the evidence; the CI records are.
+
+## AI experiment evidence
+
+N/A: the template has no AI features to evaluate.
+
+## Operating and security evidence
+
+Telemetry was exercised by hand (T-10). No alert or runbook has been exercised, since the template is not deployed. No AI security testing applies.
+
+## Security assessment evidence
+
+None: no security assessment has been run against the candidate. Each project assesses what it deploys.
+
+## Input qualification and exclusions
+
+- **Fixtures:** each suite makes its own data. The service-backed suites use scratch schemas, buckets and queues, which a drop guard removes even after a failure.
+- **Excluded checks:** 85 tests are ignored by default because they need a service. CI runs every one of them (T-03 reports none ignored). No test is recorded as flaky or retired.
+- **Reconciliation, for T-03:** 578 required, 578 attempted, 578 passed, 0 failed, 0 errored, 0 skipped, 0 pending.
+
+## Completion check
+
+- [x] Results identify the exact build, environment, method, and evidence.
+- [x] Failures, blocked checks, and untested scope are visible.
+- [x] The recommendation is supported by evidence and separated from release authority.

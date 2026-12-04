@@ -73,6 +73,7 @@ modules/<module>/
   api/                   REST routes (rest.rs), GraphQL resolvers (graphql.rs), wire types (dto.rs)
 xtask/                   `cargo xtask architecture | rename`; the rules are in src/architecture.rs
 docs/                    architecture, conventions, testing, guides, decision records (ADRs)
+docs/product/            the product's documents: status, requirements, plans, risks, test report, operations (register.md lists them)
 ```
 
 ## Rules
@@ -172,6 +173,8 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 - `server/schema.graphql` is regenerated and committed if the GraphQL schema changed.
 - Docs are updated when commands, rules, layout or behaviour change, including this file.
 - Architectural decisions are recorded in [docs/adr/](docs/adr/).
+- A notable change has an entry in the Unreleased section of [CHANGELOG.md](CHANGELOG.md). A fix says what a project made from the template must change to get it, since projects copy the code.
+- A change to the release's scope, risks, known issues or evidence updates its document in [docs/product/](docs/product/register.md).
 - Commits follow Conventional Commits: `feat(orders): …`, `fix(users): …`.
 
 ## Don't
