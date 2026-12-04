@@ -10,6 +10,7 @@ use notifications_domain::{
     NotificationStatus, Subject,
 };
 use notifications_infrastructure::{InMemoryNotificationRepository, PgNotificationRepository};
+use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
 
 kernel::contract_tests! {
@@ -25,7 +26,7 @@ kernel::contract_tests! {
 
     #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    postgres(pool: PgPool) => PgNotificationRepository::new(pool);
+    postgres(pool: PgPool) => PgNotificationRepository::new(with_read_only_reader(pool));
 }
 
 fn email_at(to: &str, at: DateTime<Utc>) -> Notification {

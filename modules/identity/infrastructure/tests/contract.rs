@@ -13,6 +13,7 @@ use identity_infrastructure::{
     PgCredentialRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository,
 };
 use kernel::{Clock, SystemClock};
+use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -154,7 +155,7 @@ mod credentials {
 
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PgCredentialRepository::new(pool);
+        postgres(pool: PgPool) => PgCredentialRepository::new(with_read_only_reader(pool));
     }
 }
 
@@ -169,7 +170,7 @@ mod refresh_tokens {
 
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PgRefreshTokenRepository::new(pool);
+        postgres(pool: PgPool) => PgRefreshTokenRepository::new(with_read_only_reader(pool));
     }
 }
 
@@ -184,6 +185,6 @@ mod one_time_tokens {
 
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PgOneTimeTokenRepository::new(pool);
+        postgres(pool: PgPool) => PgOneTimeTokenRepository::new(with_read_only_reader(pool));
     }
 }

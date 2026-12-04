@@ -12,6 +12,7 @@ use files_infrastructure::{
 };
 use kernel::PageRequest;
 use object_store::aws::AmazonS3Builder;
+use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -33,7 +34,7 @@ mod records {
 
         #[sqlx::test(migrator = "files_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PgFileRepository::new(pool);
+        postgres(pool: PgPool) => PgFileRepository::new(with_read_only_reader(pool));
     }
 
     fn file_at(owner: OwnerId, name: &str, at: DateTime<Utc>) -> File {

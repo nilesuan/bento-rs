@@ -24,9 +24,16 @@ use notifications_domain::{EmailSender, NotificationRepository};
 use notifications_infrastructure::{InMemoryNotificationRepository, PgNotificationRepository};
 use orders_application::OrdersUseCases;
 use orders_domain::{CustomerDirectory, OrderRepository};
-use orders_infrastructure::{InMemoryOrderRepository, PgOrderRepository, UsersCustomerDirectory};
-use platform::config::Config;
-use sqlx::{PgPool, migrate::Migrator};
+use orders_infrastructure::{
+    CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository, UsersCustomerDirectory,
+};
+use platform::{
+    cache::{Cache, MemoryCache},
+    config::Config,
+    database::Database,
+    resources::Resources,
+};
+use sqlx::migrate::Migrator;
 use users_application::{UserDirectoryService, UserRegistryService, UsersUseCases};
 use users_contracts::{UserDirectory, UserRegistry};
 use users_domain::UserRepository;
@@ -106,10 +113,12 @@ impl Settings {
     }
 }
 
-/// The adapters behind the ports that have more than one implementation.
+/// The adapters behind the ports that have more than one implementation,
+/// and the caches of the modules that use one.
 struct Adapters {
     users: Arc<dyn UserRepository>,
     orders: Arc<dyn OrderRepository>,
+    orders_cache: Arc<dyn Cache>,
     files: Arc<dyn FileRepository>,
     blobs: Arc<dyn BlobStore>,
     notifications: Arc<dyn NotificationRepository>,
@@ -124,31 +133,36 @@ struct Adapters {
 }
 
 impl Modules {
-    /// Production wiring: Postgres stores, Argon2 with the recommended
+    /// Production wiring: each module's Postgres stores on its database,
+    /// and its cache, from `resources`; Argon2 with the recommended
     /// settings, `email` to send email and `blobs` to keep file contents.
     /// Installs the built-in roles and policies, so the migrations must have
     /// run.
     pub async fn postgres(
-        pool: PgPool,
+        resources: &Resources,
         email: Arc<dyn EmailSender>,
         blobs: Arc<dyn BlobStore>,
         settings: &Settings,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
-        let access = PgAccessStore::new(pool.clone());
+        let database =
+            |module: &str| -> anyhow::Result<Database> { Ok(resources.module(module)?.database) };
+        let access = PgAccessStore::new(database("access")?);
+        let identity = database("identity")?;
         let adapters = Adapters {
-            users: Arc::new(PgUserRepository::new(pool.clone())),
-            orders: Arc::new(PgOrderRepository::new(pool.clone())),
-            files: Arc::new(PgFileRepository::new(pool.clone())),
+            users: Arc::new(PgUserRepository::new(database("users")?)),
+            orders: Arc::new(PgOrderRepository::new(database("orders")?)),
+            orders_cache: resources.module("orders")?.cache,
+            files: Arc::new(PgFileRepository::new(database("files")?)),
             blobs,
-            notifications: Arc::new(PgNotificationRepository::new(pool.clone())),
+            notifications: Arc::new(PgNotificationRepository::new(database("notifications")?)),
             email,
             policies: Arc::new(access.clone()),
             roles: Arc::new(access.clone()),
             policy_source: Arc::new(access),
-            credentials: Arc::new(PgCredentialRepository::new(pool.clone())),
-            refresh_tokens: Arc::new(PgRefreshTokenRepository::new(pool.clone())),
-            one_time_tokens: Arc::new(PgOneTimeTokenRepository::new(pool)),
+            credentials: Arc::new(PgCredentialRepository::new(identity.clone())),
+            refresh_tokens: Arc::new(PgRefreshTokenRepository::new(identity.clone())),
+            one_time_tokens: Arc::new(PgOneTimeTokenRepository::new(identity)),
             passwords: Arc::new(Argon2PasswordHasher::recommended()),
         };
         Self::wire(adapters, settings, clock).await
@@ -163,6 +177,7 @@ impl Modules {
         let adapters = Adapters {
             users: Arc::new(InMemoryUserRepository::default()),
             orders: Arc::new(InMemoryOrderRepository::default()),
+            orders_cache: Arc::new(MemoryCache::default()),
             files: Arc::new(InMemoryFileRepository::default()),
             blobs: Arc::new(InMemoryBlobStore::default()),
             notifications: Arc::new(InMemoryNotificationRepository::default()),
@@ -226,9 +241,12 @@ impl Modules {
         let user_registry: Arc<dyn UserRegistry> =
             Arc::new(UserRegistryService::new(users.register_user.clone()));
 
-        // orders: its CustomerDirectory port is answered through the users contract.
-        let customers: Arc<dyn CustomerDirectory> =
-            Arc::new(UsersCustomerDirectory::new(user_directory.clone()));
+        // orders: its CustomerDirectory port is answered through the users
+        // contract, and the customers it finds are remembered in its cache.
+        let customers: Arc<dyn CustomerDirectory> = Arc::new(CachedCustomerDirectory::new(
+            Arc::new(UsersCustomerDirectory::new(user_directory.clone())),
+            adapters.orders_cache,
+        ));
         let orders = OrdersUseCases::new(
             authorizer.clone(),
             adapters.orders,
@@ -272,15 +290,24 @@ impl Modules {
     }
 }
 
-/// Every module's migrations, in the order they run. Modules share no
-/// tables, so the order does not matter.
-pub fn migrators() -> [&'static Migrator; 6] {
+/// Every module, by name, with its migrations, in the order they run.
+/// Modules share no tables, so the order does not matter.
+///
+/// A module's name is its schema, and what its own settings start with:
+/// `FILES_DATABASE_URL`, `FILES_CACHE_URL`. Adding a module: add it here.
+pub fn migrations() -> [(&'static str, &'static Migrator); 6] {
     [
-        &users_infrastructure::MIGRATOR,
-        &orders_infrastructure::MIGRATOR,
-        &files_infrastructure::MIGRATOR,
-        &notifications_infrastructure::MIGRATOR,
-        &access_infrastructure::MIGRATOR,
-        &identity_infrastructure::MIGRATOR,
+        ("users", &users_infrastructure::MIGRATOR),
+        ("orders", &orders_infrastructure::MIGRATOR),
+        ("files", &files_infrastructure::MIGRATOR),
+        ("notifications", &notifications_infrastructure::MIGRATOR),
+        ("access", &access_infrastructure::MIGRATOR),
+        ("identity", &identity_infrastructure::MIGRATOR),
     ]
+}
+
+/// The name of every module, for the configuration to find each one's
+/// database and cache.
+pub fn module_names() -> [&'static str; 6] {
+    migrations().map(|(name, _)| name)
 }

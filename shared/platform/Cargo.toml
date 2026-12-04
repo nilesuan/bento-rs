@@ -1,6 +1,6 @@
 [package]
 name = "platform"
-description = "Runtime plumbing: configuration, telemetry and the Postgres pool. For server and infrastructure crates."
+description = "Runtime plumbing: configuration, telemetry, databases and caches. For server and infrastructure crates."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,10 +8,24 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Helpers for tests of Postgres adapters.
+testing = []
+
 [dependencies]
+kernel.workspace = true
+async-trait.workspace = true
+redis.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+kernel = { workspace = true, features = ["testing"] }
+tokio.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

@@ -15,13 +15,14 @@ One box, separate compartments: every module owns its code and its data, and mod
 - **Adapters you can swap.** Each port has one contract suite that every adapter of it must pass: in memory, Postgres, a local directory, S3. Passing it is what lets one adapter replace another.
 - **REST and GraphQL over the same use cases.** axum 0.8 and async-graphql 7 share one set of wire types. GraphiQL is included, and the GraphQL schema is committed as a snapshot that the tests compare against.
 - **PostgreSQL, partitioned by module.** sqlx 0.9; each module has its own schema and its own migration history; migrations are embedded in the binary.
+- **Central by default, separate when needed.** Every module uses the central database and cache, and any one of them can have its own database, read replica or Redis with one variable (`FILES_DATABASE_URL`). Lists read from a replica when there is one (`DATABASE_READ_URL`).
 - **Accounts and sign-in.** Sign-up, sign-in, email verification and password reset. Passwords are hashed with Argon2id; sessions are 15-minute JWT access tokens and refresh tokens that rotate on every use, and a stolen refresh token that gets used twice ends the session.
 - **IAM-style policies.** Who may do what to which resources, under which conditions, in the JSON grammar of AWS IAM, and everything else denied. Every use case asks before it acts, so REST and GraphQL enforce the same rules. Admins write policies and attach them to roles at run time, changes apply from the next request, and other people's data looks like it does not exist (404).
 - **Email that gets delivered.** Messages go into an outbox in Postgres; a background worker sends them over SMTP and retries failures. Mailpit catches them in development. SMS and push have a place to plug in.
 - **File storage, local or S3.** Users upload and download files; records live in Postgres and contents in a directory or an S3 bucket (AWS, or MinIO, R2 and others), chosen by one environment variable. Policies can test what is uploaded, and downloads cannot run as pages.
 - **One error model.** Stable error codes, [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details over REST, and the same codes in GraphQL `extensions`.
-- **Production basics.** Configuration from the environment, structured logs (pretty or JSON), request IDs, timeouts, health probes, graceful shutdown, and a distroless Docker image of about 95 MB.
-- **Fast tests.** In-memory adapters, an in-memory mailbox and cheap password hashing in tests mean `cargo test` needs no database or mail server and finishes in seconds. CI also runs the Postgres and S3 tests.
+- **Production basics.** Configuration from the environment, structured logs (pretty or JSON), request IDs, timeouts, health probes, graceful shutdown, and a distroless Docker image of about 100 MB.
+- **Fast tests.** In-memory adapters, an in-memory mailbox and cheap password hashing in tests mean `cargo test` needs no database or mail server and finishes in seconds. CI also runs the Postgres, S3 and Redis tests.
 - **AI-first.** [AGENTS.md](AGENTS.md), decision records, step-by-step guides, issue templates that double as prompts, and checks that say how to fix what they catch.
 
 ## Quick start
@@ -29,7 +30,7 @@ One box, separate compartments: every module owns its code and its data, and mod
 You need [Rust](https://rustup.rs) (`rust-toolchain.toml` selects the stable toolchain) and Docker.
 
 ```sh
-docker compose up -d     # PostgreSQL 18 on :5432, Mailpit (a test mail server) on :8025, S3Mock on :9090
+docker compose up -d     # PostgreSQL 18 on :5432, Mailpit (a test mail server) on :8025, S3Mock on :9090, Valkey on :6379
 cp .env.example .env
 cargo run -p server      # applies migrations, then listens on 127.0.0.1:8080
 ```
@@ -157,7 +158,7 @@ The design is described in [docs/architecture.md](docs/architecture.md), and the
 ```text
 server/                  the bento binary: composition root, router, auth middleware, email worker, end-to-end tests
 shared/kernel/           AppError, Actor and the Authorizer port, Clock, PageRequest (no I/O)
-shared/platform/         configuration, logging, Postgres pool and migrations
+shared/platform/         configuration, logging, each module's database and cache, migrations
 shared/web/              error mapping for REST and GraphQL, request extractors, the caller
 modules/identity/        authentication: credentials, sessions, email verification, password reset
 modules/access/          authorization: IAM-style policies, roles, who holds them
@@ -173,13 +174,13 @@ docs/                    architecture, conventions, testing, guides, decision re
 
 | Command | |
 | --- | --- |
-| `docker compose up -d` | Start Postgres, Mailpit (sent email at <http://localhost:8025>) and S3Mock (an S3 API on localhost:9090) |
+| `docker compose up -d` | Start Postgres, Mailpit (sent email at <http://localhost:8025>), S3Mock (an S3 API on localhost:9090) and Valkey (a Redis-compatible cache on localhost:6379) |
 | `cargo run -p server` | Run the API and the email worker |
 | `cargo run -p server -- migrate` | Apply migrations and exit |
 | `cargo run -p server -- grant-role <email> <role>` | Give a user a role, such as the first `admin` |
 | `cargo run -p server -- attach-policy <role> <policy>` | Attach a policy to a role; `detach-policy` takes it off. The way back after a lockout |
 | `cargo test --workspace` | Every test except Postgres; no database needed |
-| `cargo test --workspace -- --include-ignored` | Every test, with `DATABASE_URL` set to a running Postgres, and S3Mock running |
+| `cargo test --workspace -- --include-ignored` | Every test, with `DATABASE_URL` set to a running Postgres, and S3Mock and Valkey running |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lint, as CI does |
 | `cargo xtask architecture` | Check the dependency rule and migration layout |
 | `cargo xtask rename <name>` | Turn the template into your project |
@@ -213,7 +214,7 @@ To hand work to an agent, open an issue with the **Task** template (goal, accept
 | | |
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | Commands, rules, recipes and definition of done |
-| [docs/architecture.md](docs/architecture.md) | Modules, layers, the dependency rule, swapping adapters, security, notifications, files, data, errors, HTTP surface, configuration |
+| [docs/architecture.md](docs/architecture.md) | Modules, layers, the dependency rule, swapping adapters, security, notifications, files, data, databases and caches per module, errors, HTTP surface, configuration |
 | [docs/conventions.md](docs/conventions.md) | Naming, modelling, authorization, errors, logging, dependencies, git |
 | [docs/testing.md](docs/testing.md) | What to test where, and how to run it |
 | [docs/guides/](docs/guides/) | Add a use case, add a module, start a new project |

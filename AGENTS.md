@@ -18,7 +18,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Build | `cargo build --workspace` |
 | Test (no database needed) | `cargo test --workspace` |
 | Test one crate (fast loop) | `cargo test -p orders-application` |
-| Test everything, including Postgres and S3 | `docker compose up -d`, then `DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace -- --include-ignored` |
+| Test everything, including Postgres, S3 and Redis | `docker compose up -d`, then `DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace -- --include-ignored` |
 | Lint, exactly as CI does | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Format | `cargo fmt --all` |
 | Architecture check (also part of `cargo test`) | `cargo xtask architecture` |
@@ -43,7 +43,8 @@ server/                  the binary and composition root
   schema.graphql         GraphQL schema snapshot (generated, committed)
   tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 shared/kernel/           AppError and ErrorKind, Actor and the Authorizer port, Clock, PageRequest. No I/O.
-shared/platform/         configuration (env vars), telemetry, Postgres pool and migration runner
+shared/platform/         configuration (env vars), telemetry, each module's database (writer and reader)
+                         and cache (the Cache port: memory, Redis), migration runner
 shared/web/              problem-details errors, GraphQL error mapping, Json/Path/Query/Bytes extractors, CurrentActor
 modules/identity/        authentication: credentials, sessions, email links
 modules/access/          authorization: IAM-style policies, roles, who holds them; implements Authorizer
@@ -71,7 +72,7 @@ The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), cli
 1. **Dependencies point inward.** Inside a module: `api → application → domain ← infrastructure`, and `application` may use its own `contracts`. The full table is in [docs/architecture.md](docs/architecture.md#the-dependency-rule).
 2. **Inner layers stay pure.** `shared/kernel`, `contracts`, `domain` and `application` must not depend on axum, async-graphql, sqlx, tokio, tower or any other I/O crate. If you need I/O, define a trait (a port) in `domain` and implement it in `infrastructure`.
 3. **Modules meet only through contracts.** When module A needs module B, B exposes a trait and plain data types in `modules/b/contracts`. A defines the port it needs, in its own terms, in `a/domain`. `a/infrastructure` implements that port on top of B's contract, and `server/src/modules.rs` connects them. The worked example is orders → users: `orders_domain::CustomerDirectory` → `orders_infrastructure::UsersCustomerDirectory` → `users_contracts::UserDirectory`.
-4. **Modules own their data.** Each module has its own Postgres schema, which holds its tables and its migration history (`<module>._sqlx_migrations`, configured in `infrastructure/sqlx.toml`). Never query, join or add a foreign key to another module's tables.
+4. **Modules own their data.** Each module has its own Postgres schema, which holds its tables and its migration history (`<module>._sqlx_migrations`, configured in `infrastructure/sqlx.toml`). Never query, join or add a foreign key to another module's tables: a module may have a database of its own (`<MODULE>_DATABASE_URL`). Postgres adapters take a `platform::database::Database`: write, and read what must be current, through `writer()`; read only what may lag a moment, such as lists, through `reader()`.
 5. **Only `server` picks implementations.** Use cases receive ports as `Arc<dyn Trait>`. Concrete types are chosen in `server/src/modules.rs`, nowhere else.
 6. **One error type.** Ports and use cases return `kernel::AppError`. Each module's domain error enum converts into it, and that `From` impl defines the module's stable error codes (`users.email_taken`). Codes are part of the API: never change or reuse one that has shipped. For unexpected failures use `AppError::internal(source)`: the source is logged and the client only sees "internal error".
 7. **Handlers are thin.** REST handlers and GraphQL resolvers parse the input, call one use case and map the result. Business rules live in the domain and the use cases.
@@ -108,9 +109,13 @@ Walkthrough with code: [docs/guides/add-a-use-case.md](docs/guides/add-a-use-cas
 2. Add it to the port's contract, `infrastructure/tests/contract.rs`: one more line in `kernel::contract_tests!`, with the attributes it needs (`#[ignore = "needs …"]` for an external service) and its constructor. It may replace the others once it passes every check.
 3. Choose it in `server`: `src/main.rs` builds the adapters that depend on configuration (`blob_store`, the email sender), `src/modules.rs` the rest. Add its settings to `platform::config` and `.env.example`.
 
+### Cache something
+
+Caching is an adapter's concern: wrap the port in an adapter that takes the module's `Arc<dyn platform::cache::Cache>`, as `orders_infrastructure::CachedCustomerDirectory` does. Cache only what can go stale safely or not at all, and treat a cache error as a miss. Add the wrapper to the port's contract, and give it `resources.module("<module>")?.cache` in `Modules::postgres` and a `MemoryCache` in `Modules::in_memory`.
+
 ### Add a module
 
-Follow [docs/guides/add-a-module.md](docs/guides/add-a-module.md). In short: copy `modules/orders` and rename it, give it its own schema in `sqlx.toml`, register its crates in the root `Cargo.toml`, then wire it into `server/src/modules.rs` (its `MODULE_ACCESS` goes in `catalog()`), `app.rs` and `graphql.rs`.
+Follow [docs/guides/add-a-module.md](docs/guides/add-a-module.md). In short: copy `modules/orders` and rename it, give it its own schema in `sqlx.toml`, register its crates in the root `Cargo.toml`, then wire it into `server/src/modules.rs` (its name and migrations go in `migrations()`, its `MODULE_ACCESS` in `catalog()`), `app.rs` and `graphql.rs`.
 
 ### Add a dependency
 

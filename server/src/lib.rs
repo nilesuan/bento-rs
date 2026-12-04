@@ -16,5 +16,5 @@ mod worker;
 pub use app::App;
 pub use auth::ClientIp;
 pub use graphql::{AppSchema, Mutation, Query, build_schema};
-pub use modules::{Modules, Settings, migrators};
+pub use modules::{Modules, Settings, migrations, module_names};
 pub use worker::{POLL_INTERVAL, deliver_notifications};

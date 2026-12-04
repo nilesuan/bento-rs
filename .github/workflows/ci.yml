@@ -26,7 +26,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
-    name: Test (with Postgres and S3)
+    name: Test (with Postgres, S3 and Redis)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -49,6 +49,16 @@ jobs:
           COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: bento-test
         ports:
           - 9090:9090
+      # A cache with the Redis protocol, for the cache contract tests.
+      valkey:
+        image: valkey/valkey:9-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
       DATABASE_URL: postgres://bento:bento@localhost:5432/bento
     steps:
@@ -58,8 +68,9 @@ jobs:
       # The image has no health check the runner can use, so wait for its API.
       - name: Wait for S3Mock
         run: timeout 60 bash -c 'until curl -sf http://localhost:9090/ > /dev/null; do sleep 1; done'
-      # Every test, including the Postgres and S3 ones that are ignored by
-      # default, the architecture check and the GraphQL schema snapshot.
+      # Every test, including the Postgres, S3 and Redis ones that are
+      # ignored by default, the architecture check and the GraphQL schema
+      # snapshot.
       - run: cargo test --workspace --locked -- --include-ignored
 
   msrv:

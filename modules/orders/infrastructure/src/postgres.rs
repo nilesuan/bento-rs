@@ -2,18 +2,18 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use kernel::{AppError, PageRequest};
 use orders_domain::{CustomerId, Order, OrderError, OrderId, OrderRepository, OrderStatus};
-use sqlx::PgPool;
+use platform::database::Database;
 use uuid::Uuid;
 
 /// [`OrderRepository`] backed by the `orders.orders` table.
 #[derive(Debug, Clone)]
 pub struct PgOrderRepository {
-    pool: PgPool,
+    db: Database,
 }
 
 impl PgOrderRepository {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -72,7 +72,7 @@ impl OrderRepository for PgOrderRepository {
         .bind(status_column(order.status()))
         .bind(order.placed_at())
         .bind(order.cancelled_at())
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(())
@@ -84,7 +84,7 @@ impl OrderRepository for PgOrderRepository {
                 .bind(order.id().as_uuid())
                 .bind(status_column(order.status()))
                 .bind(order.cancelled_at())
-                .execute(&self.pool)
+                .execute(self.db.writer())
                 .await
                 .map_err(AppError::internal)?;
         if result.rows_affected() == 0 {
@@ -99,13 +99,14 @@ impl OrderRepository for PgOrderRepository {
              FROM orders.orders WHERE id = $1",
         )
         .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.db.writer())
         .await
         .map_err(AppError::internal)?
         .map(OrderRow::into_order)
         .transpose()
     }
 
+    // From the reader: a list may lag a moment behind the writes.
     async fn list_by_customer(
         &self,
         customer_id: CustomerId,
@@ -119,7 +120,7 @@ impl OrderRepository for PgOrderRepository {
         .bind(customer_id.as_uuid())
         .bind(i64::from(page.limit()))
         .bind(i64::from(page.offset()))
-        .fetch_all(&self.pool)
+        .fetch_all(self.db.reader())
         .await
         .map_err(AppError::internal)?
         .into_iter()

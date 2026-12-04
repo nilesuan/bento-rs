@@ -30,3 +30,4 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted |
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted |
 | [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted |
+| [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted |

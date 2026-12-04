@@ -99,6 +99,16 @@ lettre = { version = "0.11.25", default-features = false, features = [
 # S3, and any service with the same API. `aws` brings reqwest with rustls
 # and the aws-lc-rs crypto provider.
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
+# Redis, Valkey and services with the same protocol (ElastiCache, MemoryDB),
+# over TLS too (`rediss://`).
+redis = { version = "1.8.3", default-features = false, features = [
+    "connection-manager",
+    "tokio-comp",
+    "tokio-rustls-comp",
+    "tls-rustls-webpki-roots",
+] }
+# Only to choose rustls's crypto provider at startup; see server/src/main.rs.
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11.3"

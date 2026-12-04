@@ -5,19 +5,19 @@ use notifications_domain::{
     Email, EmailAddress, Message, Notification, NotificationId, NotificationRepository,
     NotificationStatus, Subject,
 };
-use sqlx::PgPool;
+use platform::database::Database;
 use uuid::Uuid;
 
 /// [`NotificationRepository`] backed by the `notifications.notifications`
 /// table.
 #[derive(Debug, Clone)]
 pub struct PgNotificationRepository {
-    pool: PgPool,
+    db: Database,
 }
 
 impl PgNotificationRepository {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -114,7 +114,7 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(notification.created_at())
         .bind(notification.next_attempt_at())
         .bind(notification.sent_at())
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(())
@@ -152,7 +152,7 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(now)
         .bind(lease_until)
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(self.db.writer())
         .await
         .map_err(AppError::internal)?
         .into_iter()
@@ -172,7 +172,7 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(notification.last_error())
         .bind(notification.next_attempt_at())
         .bind(notification.sent_at())
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(())

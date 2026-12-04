@@ -4,18 +4,18 @@ use files_domain::{
     BlobKey, ContentType, File, FileError, FileId, FileName, FileRepository, OwnerId,
 };
 use kernel::{AppError, PageRequest};
-use sqlx::PgPool;
+use platform::database::Database;
 use uuid::Uuid;
 
 /// [`FileRepository`] backed by the `files.files` table.
 #[derive(Debug, Clone)]
 pub struct PgFileRepository {
-    pool: PgPool,
+    db: Database,
 }
 
 impl PgFileRepository {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -73,7 +73,7 @@ impl FileRepository for PgFileRepository {
         .bind(size)
         .bind(file.blob_key().as_str())
         .bind(file.created_at())
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(())
@@ -86,13 +86,14 @@ impl FileRepository for PgFileRepository {
             " FROM files.files WHERE id = $1"
         ))
         .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.db.writer())
         .await
         .map_err(AppError::internal)?
         .map(FileRow::into_file)
         .transpose()
     }
 
+    // From the reader: a list may lag a moment behind the writes.
     async fn list_by_owner(
         &self,
         owner_id: OwnerId,
@@ -107,7 +108,7 @@ impl FileRepository for PgFileRepository {
         .bind(owner_id.as_uuid())
         .bind(i64::from(page.limit()))
         .bind(i64::from(page.offset()))
-        .fetch_all(&self.pool)
+        .fetch_all(self.db.reader())
         .await
         .map_err(AppError::internal)?
         .into_iter()
@@ -118,7 +119,7 @@ impl FileRepository for PgFileRepository {
     async fn delete(&self, id: FileId) -> Result<(), AppError> {
         let result = sqlx::query("DELETE FROM files.files WHERE id = $1")
             .bind(id.as_uuid())
-            .execute(&self.pool)
+            .execute(self.db.writer())
             .await
             .map_err(AppError::internal)?;
         if result.rows_affected() == 0 {

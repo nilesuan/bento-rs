@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-04
+- Extended by [0012](0012-module-resources.md): a module may have a database of its own, and reads may go to a replica
 
 ## Context
 

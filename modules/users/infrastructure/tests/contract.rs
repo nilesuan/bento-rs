@@ -10,6 +10,7 @@
 
 use chrono::{DateTime, TimeDelta, Utc};
 use kernel::{AppError, Clock, PageRequest, SystemClock};
+use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
 use users_domain::{Email, User, UserError, UserName, UserRepository};
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
@@ -27,7 +28,7 @@ kernel::contract_tests! {
 
     #[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    postgres(pool: PgPool) => PgUserRepository::new(pool);
+    postgres(pool: PgPool) => PgUserRepository::new(with_read_only_reader(pool));
 }
 
 fn user_at(email: &str, at: DateTime<Utc>) -> User {

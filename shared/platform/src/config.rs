@@ -2,6 +2,7 @@
 //! `.env.example` lists every variable and its default.
 
 use std::{
+    collections::BTreeMap,
     fmt,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -13,6 +14,12 @@ use std::{
 pub struct Config {
     pub http: HttpConfig,
     pub database: DatabaseConfig,
+    /// The central cache server (`CACHE_URL`, and `CACHE_READ_URL` for a
+    /// replica), if there is one.
+    pub cache: Option<Endpoints>,
+    /// Where each module keeps its data and its cache, by module name: the
+    /// central database and cache, unless the module has its own.
+    pub modules: BTreeMap<String, ModuleConfig>,
     pub log: LogConfig,
     pub auth: AuthConfig,
     pub mail: MailConfig,
@@ -42,24 +49,92 @@ impl HttpConfig {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct DatabaseConfig {
-    pub url: String,
+    /// The central database (`DATABASE_URL`), and its replica
+    /// (`DATABASE_READ_URL`) if it has one. Every module keeps its data
+    /// there unless it has its own.
+    pub central: Endpoints,
+    /// The size of each pool. There is one pool per distinct URL, so a
+    /// module with its own database adds one, and a replica another.
     pub max_connections: u32,
     /// Apply pending migrations when the server starts.
     pub run_migrations: bool,
 }
 
+/// The address of a database or cache server, and the variable that set it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub url: String,
+    /// Names the endpoint in errors and logs, which never show the URL:
+    /// `FILES_DATABASE_URL`.
+    pub variable: String,
+}
+
+impl Endpoint {
+    fn new(variable: impl Into<String>, url: String) -> Self {
+        Self {
+            url,
+            variable: variable.into(),
+        }
+    }
+}
+
 /// Written by hand so the URL, which usually holds a password, never reaches
 /// the logs.
-impl fmt::Debug for DatabaseConfig {
+impl fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DatabaseConfig")
-            .field("url", &"<redacted>")
-            .field("max_connections", &self.max_connections)
-            .field("run_migrations", &self.run_migrations)
-            .finish()
+        write!(f, "{} (<redacted>)", self.variable)
     }
+}
+
+/// A server to write to, and one to read from that may lag behind it: a
+/// replica. Without a replica, both are the writer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoints {
+    pub writer: Endpoint,
+    pub reader: Endpoint,
+}
+
+impl Endpoints {
+    fn new(writer: Endpoint, reader: Option<Endpoint>) -> Self {
+        Self {
+            reader: reader.unwrap_or_else(|| writer.clone()),
+            writer,
+        }
+    }
+
+    /// A module's endpoints: its own writer, with its own reader or else
+    /// that writer; or the central writer, with the module's own reader or
+    /// else the central reader. `Err` holds a reader of the module's that
+    /// has no writer to go with it.
+    fn resolve(
+        own_writer: Option<Endpoint>,
+        own_reader: Option<Endpoint>,
+        central: Option<&Self>,
+    ) -> Result<Option<Self>, Endpoint> {
+        match (own_writer, own_reader, central) {
+            (Some(writer), reader, _) => Ok(Some(Self::new(writer, reader))),
+            (None, Some(reader), Some(central)) => Ok(Some(Self {
+                writer: central.writer.clone(),
+                reader,
+            })),
+            (None, Some(reader), None) => Err(reader),
+            (None, None, central) => Ok(central.cloned()),
+        }
+    }
+}
+
+/// Where one module keeps its data and its cache. Each comes from the
+/// module's own variables, named after it (`FILES_DATABASE_URL`,
+/// `FILES_DATABASE_READ_URL`, `FILES_CACHE_URL`, `FILES_CACHE_READ_URL`),
+/// or else from the central ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleConfig {
+    pub database: Endpoints,
+    /// `None` when there is no cache server: the module then caches in this
+    /// process's memory.
+    pub cache: Option<Endpoints>,
 }
 
 /// Used when `RUST_LOG` is not set. Postgres notices such as "schema already
@@ -216,6 +291,8 @@ impl FromStr for StorageKind {
 pub enum ConfigError {
     #[error("missing required environment variable {0}")]
     Missing(&'static str),
+    #[error("{reader} is set, but not {writer}: a cache's replica needs the cache it copies")]
+    ReaderWithoutWriter { reader: String, writer: String },
     #[error("invalid value {value:?} for {name}: {reason}")]
     Invalid {
         name: &'static str,
@@ -225,15 +302,40 @@ pub enum ConfigError {
 }
 
 impl Config {
-    /// Reads the configuration from the process environment.
-    pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_lookup(|name| std::env::var(name).ok())
+    /// Reads the configuration from the process environment, with the
+    /// database and cache of each of `modules`, which are module names
+    /// such as `files`.
+    pub fn from_env(modules: &[&str]) -> Result<Self, ConfigError> {
+        Self::from_lookup(modules, |name| std::env::var(name).ok())
     }
 
     /// Reads the configuration through `lookup`, which returns the value of
     /// a variable if it is set. Lets tests avoid touching the real environment.
-    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+    pub fn from_lookup(
+        modules: &[&str],
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
         let env = Env(lookup);
+        let database = Endpoints::new(
+            Endpoint::new("DATABASE_URL", env.required("DATABASE_URL")?),
+            env.endpoint("DATABASE_READ_URL"),
+        );
+        let cache = Endpoints::resolve(
+            env.endpoint("CACHE_URL"),
+            env.endpoint("CACHE_READ_URL"),
+            None,
+        )
+        .map_err(|reader| ConfigError::ReaderWithoutWriter {
+            reader: reader.variable,
+            writer: "CACHE_URL".to_owned(),
+        })?;
+        let modules = modules
+            .iter()
+            .map(|module| {
+                let config = env.module(module, &database, cache.as_ref())?;
+                Ok(((*module).to_owned(), config))
+            })
+            .collect::<Result<_, ConfigError>>()?;
         Ok(Self {
             http: HttpConfig {
                 host: env.parse_or("APP_HOST", "127.0.0.1")?,
@@ -245,10 +347,12 @@ impl Config {
                 client_ip_header: env.optional("APP_CLIENT_IP_HEADER"),
             },
             database: DatabaseConfig {
-                url: env.required("DATABASE_URL")?,
+                central: database,
                 max_connections: env.parse_or("DATABASE_MAX_CONNECTIONS", "10")?,
                 run_migrations: env.parse_or("DATABASE_RUN_MIGRATIONS", "true")?,
             },
+            cache,
+            modules,
             log: LogConfig {
                 filter: env.parse_or("RUST_LOG", DEFAULT_LOG_FILTER)?,
                 format: env.parse_or("LOG_FORMAT", "pretty")?,
@@ -294,8 +398,39 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
     }
 
     /// The value, unless the variable is unset or blank.
-    fn optional(&self, name: &'static str) -> Option<String> {
+    fn optional(&self, name: &str) -> Option<String> {
         (self.0)(name).filter(|value| !value.trim().is_empty())
+    }
+
+    fn endpoint(&self, name: &str) -> Option<Endpoint> {
+        self.optional(name).map(|url| Endpoint::new(name, url))
+    }
+
+    /// `module`'s database and cache: its own, or else the central ones.
+    fn module(
+        &self,
+        module: &str,
+        database: &Endpoints,
+        cache: Option<&Endpoints>,
+    ) -> Result<ModuleConfig, ConfigError> {
+        let prefix = module.to_ascii_uppercase();
+        let own = |name: &str| self.endpoint(&format!("{prefix}_{name}"));
+        // With the central database to fall back on, there always is one.
+        let database = Endpoints::resolve(
+            own("DATABASE_URL"),
+            own("DATABASE_READ_URL"),
+            Some(database),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| database.clone());
+        let cache = Endpoints::resolve(own("CACHE_URL"), own("CACHE_READ_URL"), cache).map_err(
+            |reader| ConfigError::ReaderWithoutWriter {
+                reader: reader.variable,
+                writer: format!("{prefix}_CACHE_URL or CACHE_URL"),
+            },
+        )?;
+        Ok(ModuleConfig { database, cache })
     }
 
     fn parse_or<T>(&self, name: &'static str, default: &str) -> Result<T, ConfigError>
@@ -322,10 +457,23 @@ mod tests {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect();
-        Config::from_lookup(|name| vars.get(name).cloned())
+        Config::from_lookup(&["orders", "files"], |name| vars.get(name).cloned())
     }
 
     const SECRET: (&str, &str) = ("AUTH_JWT_SECRET", "a-secret-of-at-least-thirty-two-bytes");
+    const DATABASE: (&str, &str) = ("DATABASE_URL", "postgres://central/app");
+
+    fn endpoint(variable: &str, url: &str) -> Endpoint {
+        Endpoint::new(variable, url.to_owned())
+    }
+
+    fn endpoints(writer: Endpoint, reader: Endpoint) -> Endpoints {
+        Endpoints { writer, reader }
+    }
+
+    fn module<'a>(config: &'a Config, name: &str) -> &'a ModuleConfig {
+        &config.modules[name]
+    }
 
     #[test]
     fn only_the_database_url_and_the_jwt_secret_are_required() {
@@ -337,6 +485,7 @@ mod tests {
         assert_eq!(config.http.client_ip_header, None);
         assert_eq!(config.database.max_connections, 10);
         assert!(config.database.run_migrations);
+        assert_eq!(config.cache, None);
         assert_eq!(config.log.format, LogFormat::Pretty);
         assert_eq!(config.auth.access_token_ttl, Duration::from_secs(15 * 60));
         assert_eq!(
@@ -353,6 +502,138 @@ mod tests {
                 },
                 max_bytes: 10 * 1024 * 1024,
             }
+        );
+    }
+
+    #[test]
+    fn every_module_uses_the_central_database_and_no_cache_by_default() {
+        let config = config(&[DATABASE, SECRET]).unwrap();
+
+        let central = endpoint("DATABASE_URL", "postgres://central/app");
+        assert_eq!(
+            config.database.central,
+            endpoints(central.clone(), central.clone())
+        );
+        for name in ["orders", "files"] {
+            assert_eq!(
+                *module(&config, name),
+                ModuleConfig {
+                    database: endpoints(central.clone(), central.clone()),
+                    cache: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn modules_read_from_the_central_replica_unless_they_have_their_own_database() {
+        let config = config(&[
+            DATABASE,
+            SECRET,
+            ("DATABASE_READ_URL", "postgres://replica/app"),
+            ("FILES_DATABASE_URL", "postgres://files/app"),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            module(&config, "orders").database,
+            endpoints(
+                endpoint("DATABASE_URL", "postgres://central/app"),
+                endpoint("DATABASE_READ_URL", "postgres://replica/app"),
+            )
+        );
+        // The central replica copies the central database, not this one.
+        let files = endpoint("FILES_DATABASE_URL", "postgres://files/app");
+        assert_eq!(
+            module(&config, "files").database,
+            endpoints(files.clone(), files)
+        );
+    }
+
+    #[test]
+    fn a_module_may_have_its_own_replica_of_either_database() {
+        let config = config(&[
+            DATABASE,
+            SECRET,
+            ("ORDERS_DATABASE_READ_URL", "postgres://orders-replica/app"),
+            ("FILES_DATABASE_URL", "postgres://files/app"),
+            ("FILES_DATABASE_READ_URL", "postgres://files-replica/app"),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            module(&config, "orders").database,
+            endpoints(
+                endpoint("DATABASE_URL", "postgres://central/app"),
+                endpoint("ORDERS_DATABASE_READ_URL", "postgres://orders-replica/app"),
+            )
+        );
+        assert_eq!(
+            module(&config, "files").database,
+            endpoints(
+                endpoint("FILES_DATABASE_URL", "postgres://files/app"),
+                endpoint("FILES_DATABASE_READ_URL", "postgres://files-replica/app"),
+            )
+        );
+    }
+
+    #[test]
+    fn modules_use_the_central_cache_unless_they_have_their_own() {
+        let config = config(&[
+            DATABASE,
+            SECRET,
+            ("CACHE_URL", "redis://central:6379"),
+            ("CACHE_READ_URL", "redis://replica:6379"),
+            ("FILES_CACHE_URL", "redis://files:6379"),
+        ])
+        .unwrap();
+
+        let central = endpoints(
+            endpoint("CACHE_URL", "redis://central:6379"),
+            endpoint("CACHE_READ_URL", "redis://replica:6379"),
+        );
+        assert_eq!(config.cache, Some(central.clone()));
+        assert_eq!(module(&config, "orders").cache, Some(central));
+        let files = endpoint("FILES_CACHE_URL", "redis://files:6379");
+        assert_eq!(
+            module(&config, "files").cache,
+            Some(endpoints(files.clone(), files))
+        );
+    }
+
+    #[test]
+    fn a_cache_replica_needs_a_cache() {
+        let err = config(&[DATABASE, SECRET, ("CACHE_READ_URL", "redis://replica")]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "CACHE_READ_URL is set, but not CACHE_URL: a cache's replica needs the cache it copies"
+        );
+
+        let err = config(&[
+            DATABASE,
+            SECRET,
+            ("FILES_CACHE_READ_URL", "redis://replica"),
+        ])
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("FILES_CACHE_READ_URL is set, but not FILES_CACHE_URL or CACHE_URL"),
+            "{err}"
+        );
+
+        let config = config(&[
+            DATABASE,
+            SECRET,
+            ("CACHE_URL", "redis://central"),
+            ("FILES_CACHE_READ_URL", "redis://replica"),
+        ])
+        .unwrap();
+        assert_eq!(
+            module(&config, "files").cache,
+            Some(endpoints(
+                endpoint("CACHE_URL", "redis://central"),
+                endpoint("FILES_CACHE_READ_URL", "redis://replica"),
+            ))
         );
     }
 
@@ -416,10 +697,15 @@ mod tests {
     fn debug_output_redacts_secrets() {
         let config = config(&[
             ("DATABASE_URL", "postgres://user:hunter2@db/app"),
+            ("DATABASE_READ_URL", "postgres://user:hunter2@replica/app"),
+            ("FILES_DATABASE_URL", "postgres://user:hunter2@files/app"),
+            ("CACHE_URL", "rediss://user:hunter2@cache:6379"),
             ("AUTH_JWT_SECRET", "hunter2-hunter2-hunter2-hunter2-hunter2"),
             ("MAIL_SMTP_URL", "smtps://user:hunter2@mail.example.com"),
         ])
         .unwrap();
-        assert!(!format!("{config:?}").contains("hunter2"));
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(debug.contains("FILES_DATABASE_URL (<redacted>)"), "{debug}");
     }
 }

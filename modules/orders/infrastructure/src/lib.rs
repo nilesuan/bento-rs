@@ -4,7 +4,7 @@ mod customers;
 mod memory;
 mod postgres;
 
-pub use customers::UsersCustomerDirectory;
+pub use customers::{CachedCustomerDirectory, UsersCustomerDirectory};
 pub use memory::InMemoryOrderRepository;
 pub use postgres::PgOrderRepository;
 

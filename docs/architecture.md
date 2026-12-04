@@ -29,7 +29,7 @@ The first three are named after what they manage, not after the verbs "authentic
 | --- | --- |
 | `server` | The binary and **composition root**: wires modules to adapters, builds the router and the GraphQL schema, owns startup, shutdown and health. |
 | `shared/kernel` | What every module agrees on: `AppError`/`ErrorKind`, `Actor` (who is calling), `Authorizer` (the port that decides what they may do), `Clock`, `PageRequest`. No I/O. |
-| `shared/platform` | Runtime plumbing: configuration, telemetry, the Postgres pool and the migration runner. |
+| `shared/platform` | Runtime plumbing: configuration, telemetry, each module's database (a writer and a reader) and cache (the `Cache` port, in memory or Redis), and the migration runner. |
 | `shared/web` | Transport helpers: problem-details errors, GraphQL error mapping, extractors, the caller (`CurrentActor`, `graphql_actor`). |
 | `modules/<m>/contracts` | The module's public interface: traits and plain data types. Optional. |
 | `modules/<m>/domain` | Entities, value objects, rules, domain errors, and the **ports** (traits) the domain needs. |
@@ -280,22 +280,49 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 
 `server` is the only crate that sees everything:
 
-- `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(pool, email, blobs, settings, clock)` in production, `Modules::in_memory(email, clock)` for tests and demos. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), and `migrators()` lists each module's migrations.
+- `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(resources, email, blobs, settings, clock)` in production, where `resources` holds each module's database and cache, and `Modules::in_memory(email, clock)` for tests and demos. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), and `migrations()` lists every module by name, with its migrations.
 - `src/app.rs` mounts each module's REST router, `/graphql` and the health probes, and adds middleware.
 - `src/auth.rs` is the middleware that turns a request's access token and address into its `Actor`.
 - `src/graphql.rs` merges each module's query and mutation objects into one schema (`MergedObject`).
 - `src/worker.rs` delivers queued notifications in the background.
-- `src/main.rs` reads configuration, picks the email transport and the file storage, connects and migrates, then serves (`bento`), only migrates (`bento migrate`), gives a user a role (`bento grant-role <email> <role>`), or attaches a policy to a role or detaches it (`bento attach-policy <role> <policy>`, `bento detach-policy <role> <policy>`).
+- `src/main.rs` reads configuration, picks the email transport and the file storage, connects every module to its database and cache, migrates, then serves (`bento`), only migrates (`bento migrate`), gives a user a role (`bento grant-role <email> <role>`), or attaches a policy to a role or detaches it (`bento attach-policy <role> <policy>`, `bento detach-policy <role> <policy>`).
 
 ## Data
 
 - **PostgreSQL, one schema per module.** A module's tables and its migration history (`<module>._sqlx_migrations`) live in its own schema, configured in `infrastructure/sqlx.toml`. Migration versions never collide across modules.
 - **No cross-module joins or foreign keys.** A module refers to another module's data by id only (`orders.customer_id`) and asks the owner through its contract.
-- **Migrations** are SQL files in `infrastructure/migrations/`, embedded into the binary at compile time (`sqlx::migrate!`). They are applied at startup (`DATABASE_RUN_MIGRATIONS=true`) or with `bento migrate`, in the order given by `server::migrators()`.
+- **Migrations** are SQL files in `infrastructure/migrations/`, embedded into the binary at compile time (`sqlx::migrate!`). They are applied at startup (`DATABASE_RUN_MIGRATIONS=true`) or with `bento migrate`, in the order given by `server::migrations()`, each module's to its own database.
 - **Runtime-checked queries** (`sqlx::query_as` and `FromRow`), so building never needs a database. Postgres tests cover the SQL. See [ADR 0005](adr/0005-postgres-schema-per-module.md).
 - **Time** comes from `Clock`. `SystemClock` truncates to microseconds, Postgres' precision, so values survive a round trip.
 - **Secrets are never stored.** Passwords are Argon2id hashes; refresh tokens and email-link tokens are SHA-256 hashes.
 - **File contents are not in Postgres.** They are in the blob store (`FILES_STORAGE`); the files table holds each file's key into it.
+
+## Databases and caches per module
+
+Every module connects to the central database and cache server by default, and any module can be given its own ([ADR 0012](adr/0012-module-resources.md)).
+
+```mermaid
+flowchart LR
+    users & orders & access & identity & notifications --> central[("central database<br/>DATABASE_URL")]
+    central -.->|replicates| replica[("replica<br/>DATABASE_READ_URL")]
+    users & orders -.->|lists| replica
+    files --> own[("files' own database<br/>FILES_DATABASE_URL")]
+```
+
+- **Databases.** A module's schema and migration history are in the central database (`DATABASE_URL`), or in its own (`<MODULE>_DATABASE_URL`). Moving a module to its own database changes nothing in its code, because no module queries another's tables (rule 4 of AGENTS.md); its migrations run there.
+- **Writer and reader.** Postgres adapters take a `platform::database::Database`. Writes, and reads that must see them, go to `writer()`. Reads that may be a moment behind go to `reader()`: today, the lists of users, orders and files. The reader is `DATABASE_READ_URL`, a replica such as an Aurora reader endpoint, if it is set; a module with its own database reads from it, or from `<MODULE>_DATABASE_READ_URL`. With no replica, the reader is the writer. A replica that lags means a new order can be missing from a list for that long; reads that decide what a caller may do never use it.
+- **Pools.** There is one pool, of `DATABASE_MAX_CONNECTIONS`, per distinct URL, so modules on the same database share it, whatever variable names it.
+- **Caches.** `platform::cache::Cache` is a port: bytes under keys, each with a time to live. Without `CACHE_URL`, each module caches in the process's memory (`MemoryCache`). With it, modules share a server with the Redis protocol (`RedisCache`: Redis, Valkey, ElastiCache, MemoryDB), reading from `CACHE_READ_URL` if set, and keys are prefixed with the module's name, so modules never see each other's entries. A module can have its own: `<MODULE>_CACHE_URL`, `<MODULE>_CACHE_READ_URL`.
+- **A cache may forget anything.** An adapter that caches treats a failed cache like a miss and answers from its source. A Redis command has 500 ms. After a failure, the cache is skipped for 5 s; then one command tries it, and the others are skipped until it answers. So an outage costs requests almost nothing. It is logged when it starts and when it ends. The example is `orders_infrastructure::CachedCustomerDirectory`: it remembers in orders' cache which customers exist, so placing orders asks the users module once per customer, and it passes the same contract as the directory it wraps.
+- **Other services** a module alone uses are configured with variables named after it, as `FILES_S3_BUCKET` and `FILES_S3_ENDPOINT` are.
+- **Startup and readiness.** Before it serves, the server checks every distinct database, writers and readers, and stops with an error that names the variable of one that does not answer, never its URL. `/health/ready` checks the same databases. Caches are checked at startup too, but one that does not answer is only logged: requests work without it, so a cache outage must not stop instances from starting or take them out of service. A cache URL that cannot be parsed does stop the server.
+
+| A module's | Comes from | Or else |
+| --- | --- | --- |
+| database | `<MODULE>_DATABASE_URL` | `DATABASE_URL` |
+| replica | `<MODULE>_DATABASE_READ_URL` | its own database if it has one; else `DATABASE_READ_URL`; else the database |
+| cache | `<MODULE>_CACHE_URL` | `CACHE_URL`; else memory |
+| cache replica | `<MODULE>_CACHE_READ_URL` | its own cache if it has one; else `CACHE_READ_URL`; else the cache |
 
 ## Errors
 
@@ -368,7 +395,7 @@ Two codes come from the kernel and appear everywhere: `authentication.required` 
 | `POST` | `/graphql` | as above, per field | GraphQL queries and mutations |
 | `GET` | `/graphql` | anyone | GraphiQL |
 | `GET` | `/health/live` | anyone | Liveness: the process is up |
-| `GET` | `/health/ready` | anyone | Readiness: Postgres answers |
+| `GET` | `/health/ready` | anyone | Readiness: every database answers, writers and readers |
 
 Token responses (sign-up, sign-in, refresh) carry `Cache-Control: no-store`.
 
@@ -382,8 +409,9 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 
 | Variable | Default | |
 | --- | --- | --- |
-| `DATABASE_URL` | required | Postgres connection string |
-| `DATABASE_MAX_CONNECTIONS` | `10` | Pool size |
+| `DATABASE_URL` | required | The central database: a Postgres connection string |
+| `DATABASE_READ_URL` | unset | A replica of it, for reads that may lag behind |
+| `DATABASE_MAX_CONNECTIONS` | `10` | The size of each pool: one per distinct database URL |
 | `DATABASE_RUN_MIGRATIONS` | `true` | Apply pending migrations at startup |
 | `APP_HOST` | `127.0.0.1` | Bind address (the Docker image uses `0.0.0.0`) |
 | `APP_PORT` | `8080` | Bind port |
@@ -404,6 +432,9 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `FILES_S3_ENDPOINT` | unset (AWS) | A service other than AWS that speaks the S3 API: `http://localhost:9090` for the S3Mock of `docker-compose.yml`, or MinIO, Garage, R2 |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | unset | Credentials and region for `s3`, read as the AWS SDKs read them. Unset on AWS, the instance, task or pod role is used |
 | `FILES_MAX_BYTES` | `10485760` | The largest upload, in bytes (10 MiB). Uploads are held in memory while they are stored |
+| `CACHE_URL` | unset (memory) | The central cache server: `redis://host:6379/0`, `rediss://` for TLS |
+| `CACHE_READ_URL` | unset | A replica of it, to read from |
+| `<MODULE>_DATABASE_URL`, `<MODULE>_DATABASE_READ_URL`, `<MODULE>_CACHE_URL`, `<MODULE>_CACHE_READ_URL` | unset | A module's own database, replica, cache and cache replica, for it alone: `FILES_DATABASE_URL` ([above](#databases-and-caches-per-module)) |
 | `RUST_LOG` | `info,sqlx::postgres::notice=warn` | Log filter (`EnvFilter` syntax) |
 | `LOG_FORMAT` | `pretty` | `pretty` or `json` (the Docker image uses `json`) |
 
@@ -419,3 +450,4 @@ These are deliberate gaps, each a good first decision record and pull request:
 - An OpenAPI document for the REST API.
 - Streaming uploads and downloads, and presigned S3 URLs: contents pass through the server and are held in memory, up to `FILES_MAX_BYTES`. A sweeper for contents that a failure left without a record.
 - Metrics and OpenTelemetry export (tracing is in place).
+- A memcached adapter for the cache port: it is one adapter and one line in the cache's contract. Pool sizes per module, and cache invalidation between modules (it needs events).

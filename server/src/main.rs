@@ -22,10 +22,11 @@ use notifications_domain::EmailSender;
 use notifications_infrastructure::{LogEmailSender, SmtpEmailSender};
 use platform::{
     config::{Config, FileStorage, MailTransport},
-    database, telemetry,
+    database,
+    resources::Resources,
+    telemetry,
 };
-use server::{App, ClientIp, Modules, Settings, deliver_notifications, migrators};
-use sqlx::PgPool;
+use server::{App, ClientIp, Modules, Settings, deliver_notifications, migrations, module_names};
 use tokio::sync::watch;
 
 enum Command {
@@ -69,39 +70,54 @@ async fn main() -> anyhow::Result<()> {
 
     // A missing .env is fine: deployments set real environment variables.
     dotenvy::dotenv().ok();
-    let config = Config::from_env().context("reading configuration")?;
+    let config = Config::from_env(&module_names()).context("reading configuration")?;
     telemetry::init(&config.log).context("setting up logging")?;
 
-    let pool = database::connect(&config.database)
+    // Two crypto providers for rustls are compiled in: ring, which sqlx and
+    // lettre use, and aws-lc-rs, which the S3 client uses. Each of those
+    // names its own, but the Redis client asks rustls for the process's
+    // default, which rustls cannot choose between two. This makes it
+    // aws-lc-rs. It fails only if a default is already set.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let resources = Resources::connect(&config)
         .await
-        .context("connecting to Postgres")?;
+        .context("connecting to the databases")?;
 
     let migrate_only = matches!(command, Command::Migrate);
     if migrate_only || config.database.run_migrations {
-        database::migrate(&pool, &migrators())
-            .await
-            .context("running migrations")?;
+        // Each module's migrations run on its database: the central one,
+        // unless the module has one of its own.
+        for (module, migrator) in migrations() {
+            database::migrate(resources.module(module)?.database.writer(), &[migrator])
+                .await
+                .with_context(|| format!("running the {module} module's migrations"))?;
+        }
         tracing::info!("migrations applied");
     }
 
     match command {
         Command::Migrate => Ok(()),
         Command::GrantRole { email, role } => {
-            grant_role(&modules(&config, pool.clone()).await?, &email, &role).await
+            grant_role(&modules(&config, &resources).await?, &email, &role).await
         }
         Command::AttachPolicy { role, policy } => {
-            attach_policy(&modules(&config, pool.clone()).await?, &role, &policy).await
+            attach_policy(&modules(&config, &resources).await?, &role, &policy).await
         }
         Command::DetachPolicy { role, policy } => {
-            detach_policy(&modules(&config, pool.clone()).await?, &role, &policy).await
+            detach_policy(&modules(&config, &resources).await?, &role, &policy).await
         }
-        Command::Serve => serve(modules(&config, pool.clone()).await?, pool, &config).await,
+        Command::Serve => {
+            let modules = modules(&config, &resources).await?;
+            serve(modules, resources, &config).await
+        }
     }
 }
 
-/// The modules, wired to Postgres and to the configured mail transport and
-/// file storage. Installs the built-in roles and policies.
-async fn modules(config: &Config, pool: PgPool) -> anyhow::Result<Modules> {
+/// The modules, wired to their databases and caches, and to the configured
+/// mail transport and file storage. Installs the built-in roles and
+/// policies.
+async fn modules(config: &Config, resources: &Resources) -> anyhow::Result<Modules> {
     let email: Arc<dyn EmailSender> = match config.mail.transport {
         MailTransport::Smtp => Arc::new(
             SmtpEmailSender::new(&config.mail.smtp_url, &config.mail.from)
@@ -111,7 +127,7 @@ async fn modules(config: &Config, pool: PgPool) -> anyhow::Result<Modules> {
     };
     let settings = Settings::from_config(config)?;
     Modules::postgres(
-        pool,
+        resources,
         email,
         blob_store(config)?,
         &settings,
@@ -140,7 +156,16 @@ fn blob_store(config: &Config) -> anyhow::Result<Arc<dyn BlobStore>> {
 }
 
 /// Serves HTTP and delivers notifications until Ctrl-C or SIGTERM.
-async fn serve(modules: Modules, pool: PgPool, config: &Config) -> anyhow::Result<()> {
+async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyhow::Result<()> {
+    // A cache only saves work: without one, the server is slower, not
+    // broken, so it serves anyway.
+    if let Err(err) = resources.check_caches().await {
+        tracing::warn!(
+            error = %err,
+            "a cache does not answer; the modules that use it go without until it does"
+        );
+    }
+
     let (stop, stopped) = watch::channel(false);
     let worker = tokio::spawn(deliver_notifications(
         modules.notifications.deliver_due.clone(),
@@ -156,7 +181,7 @@ async fn serve(modules: Modules, pool: PgPool, config: &Config) -> anyhow::Resul
     };
     let app = App {
         modules,
-        database: Some(pool),
+        resources: Some(Arc::new(resources)),
         request_timeout: config.http.request_timeout,
         client_ip,
         max_upload_bytes: config.files.max_bytes,

@@ -7,7 +7,7 @@ use access_domain::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use kernel::AppError;
-use sqlx::PgPool;
+use platform::database::Database;
 use uuid::Uuid;
 
 /// The access ports backed by Postgres: [`PolicyRepository`],
@@ -18,12 +18,12 @@ use uuid::Uuid;
 /// order does not depend on the database's locale.
 #[derive(Debug, Clone)]
 pub struct PgAccessStore {
-    pool: PgPool,
+    db: Database,
 }
 
 impl PgAccessStore {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -144,7 +144,7 @@ impl PolicyRepository for PgAccessStore {
             "SELECT name, description, document::text AS document, built_in, created_at, updated_at \
              FROM access.policies ORDER BY name COLLATE \"C\"",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.db.writer())
         .await
         .map_err(AppError::internal)?
         .into_iter()
@@ -158,7 +158,7 @@ impl PolicyRepository for PgAccessStore {
              FROM access.policies WHERE name = $1",
         )
         .bind(name.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.db.writer())
         .await
         .map_err(AppError::internal)?
         .map(PolicyRow::into_policy)
@@ -182,7 +182,7 @@ impl PolicyRepository for PgAccessStore {
         .bind(policy.is_built_in())
         .bind(policy.created_at())
         .bind(policy.updated_at())
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(())
@@ -191,7 +191,7 @@ impl PolicyRepository for PgAccessStore {
     async fn delete(&self, name: &PolicyName) -> Result<(), AppError> {
         sqlx::query("DELETE FROM access.policies WHERE name = $1")
             .bind(name.as_str())
-            .execute(&self.pool)
+            .execute(self.db.writer())
             .await
             .map_err(|err| {
                 // The only foreign key that can stop it: an attachment.
@@ -220,7 +220,7 @@ impl RoleRepository for PgAccessStore {
              GROUP BY r.name \
              ORDER BY r.name COLLATE \"C\"",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.db.writer())
         .await
         .map_err(AppError::internal)?
         .into_iter()
@@ -239,7 +239,7 @@ impl RoleRepository for PgAccessStore {
              GROUP BY r.name",
         )
         .bind(name.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.db.writer())
         .await
         .map_err(AppError::internal)?
         .map(RoleRow::into_role)
@@ -255,7 +255,7 @@ impl RoleRepository for PgAccessStore {
         .bind(role.name().as_str())
         .bind(role.description())
         .bind(role.is_built_in())
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(())
@@ -265,7 +265,7 @@ impl RoleRepository for PgAccessStore {
         // Attachments and assignments go with it (ON DELETE CASCADE).
         sqlx::query("DELETE FROM access.roles WHERE name = $1")
             .bind(name.as_str())
-            .execute(&self.pool)
+            .execute(self.db.writer())
             .await
             .map_err(AppError::internal)?;
         Ok(())
@@ -284,7 +284,7 @@ impl RoleRepository for PgAccessStore {
         .bind(role.as_str())
         .bind(policy.as_str())
         .bind(at)
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(foreign_key)?;
         Ok(())
@@ -294,7 +294,7 @@ impl RoleRepository for PgAccessStore {
         sqlx::query("DELETE FROM access.role_policies WHERE role = $1 AND policy = $2")
             .bind(role.as_str())
             .bind(policy.as_str())
-            .execute(&self.pool)
+            .execute(self.db.writer())
             .await
             .map_err(AppError::internal)?;
         Ok(())
@@ -313,7 +313,7 @@ impl RoleRepository for PgAccessStore {
              ORDER BY r.name COLLATE \"C\"",
         )
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.db.writer())
         .await
         .map_err(AppError::internal)?
         .into_iter()
@@ -334,7 +334,7 @@ impl RoleRepository for PgAccessStore {
         .bind(user_id)
         .bind(role.as_str())
         .bind(at)
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(foreign_key)?;
         Ok(())
@@ -344,7 +344,7 @@ impl RoleRepository for PgAccessStore {
         sqlx::query("DELETE FROM access.role_assignments WHERE user_id = $1 AND role = $2")
             .bind(user_id)
             .bind(role.as_str())
-            .execute(&self.pool)
+            .execute(self.db.writer())
             .await
             .map_err(AppError::internal)?;
         Ok(())
@@ -373,7 +373,7 @@ impl PolicySource for PgAccessStore {
         )
         .bind(user_id)
         .bind(implicit.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         let mut roles = BTreeSet::new();

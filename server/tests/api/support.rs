@@ -112,7 +112,7 @@ impl TestApp {
         let modules = Modules::in_memory(Arc::new(mailbox.clone()), Arc::new(SystemClock)).await;
         let router = App {
             modules: modules.clone(),
-            database: None,
+            resources: None,
             request_timeout: Duration::from_secs(30),
             client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
             max_upload_bytes: MAX_UPLOAD_BYTES,

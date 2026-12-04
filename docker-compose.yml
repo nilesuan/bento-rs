@@ -34,5 +34,18 @@ services:
     ports:
       - "9090:9090"
 
+  # A cache with the Redis protocol, for CACHE_URL=redis://localhost:6379
+  # and for the Redis contract tests. Valkey is the open-source (BSD) fork
+  # of Redis; the redis:// URL and the client are the same for either.
+  valkey:
+    image: valkey/valkey:9-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
 volumes:
   postgres-data:

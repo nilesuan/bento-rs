@@ -8,7 +8,7 @@ use identity_domain::{
     RefreshToken, RefreshTokenRepository, SessionId, TokenHash, TokenPurpose,
 };
 use kernel::AppError;
-use sqlx::PgPool;
+use platform::database::Database;
 use uuid::Uuid;
 
 /// A stored hash that is not 32 bytes long: the table's check constraint
@@ -21,12 +21,12 @@ fn token_hash(bytes: &[u8], table: &str) -> Result<TokenHash, AppError> {
 /// [`CredentialRepository`] over `identity.credentials`.
 #[derive(Debug, Clone)]
 pub struct PgCredentialRepository {
-    pool: PgPool,
+    db: Database,
 }
 
 impl PgCredentialRepository {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -47,7 +47,7 @@ impl CredentialRepository for PgCredentialRepository {
              FROM identity.credentials WHERE user_id = $1",
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(row.map(|row| {
@@ -76,7 +76,7 @@ impl CredentialRepository for PgCredentialRepository {
         .bind(credential.email_verified_at())
         .bind(credential.created_at())
         .bind(credential.updated_at())
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(())
@@ -86,12 +86,12 @@ impl CredentialRepository for PgCredentialRepository {
 /// [`RefreshTokenRepository`] over `identity.refresh_tokens`.
 #[derive(Debug, Clone)]
 pub struct PgRefreshTokenRepository {
-    pool: PgPool,
+    db: Database,
 }
 
 impl PgRefreshTokenRepository {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -121,7 +121,7 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         .bind(token.expires_at())
         .bind(token.used_at())
         .bind(token.revoked_at())
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(())
@@ -133,7 +133,7 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
              FROM identity.refresh_tokens WHERE token_hash = $1",
         )
         .bind(hash.as_bytes().as_slice())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         row.map(|row| {
@@ -157,7 +157,7 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         )
         .bind(hash.as_bytes().as_slice())
         .bind(at)
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(result.rows_affected() == 1)
@@ -174,7 +174,7 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         )
         .bind(session_id.as_uuid())
         .bind(at)
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(())
@@ -187,7 +187,7 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         )
         .bind(user_id)
         .bind(at)
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(())
@@ -197,12 +197,12 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
 /// [`OneTimeTokenRepository`] over `identity.one_time_tokens`.
 #[derive(Debug, Clone)]
 pub struct PgOneTimeTokenRepository {
-    pool: PgPool,
+    db: Database,
 }
 
 impl PgOneTimeTokenRepository {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -247,7 +247,7 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
         .bind(token.issued_at())
         .bind(token.expires_at())
         .bind(token.used_at())
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(())
@@ -259,7 +259,7 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
              FROM identity.one_time_tokens WHERE token_hash = $1",
         )
         .bind(hash.as_bytes().as_slice())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         row.map(|row| {
@@ -282,7 +282,7 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
         )
         .bind(hash.as_bytes().as_slice())
         .bind(at)
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(result.rows_affected() == 1)
@@ -301,7 +301,7 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
         .bind(user_id)
         .bind(purpose_name(purpose))
         .bind(at)
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(())

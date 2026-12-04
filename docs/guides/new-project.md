@@ -26,7 +26,7 @@ This rewrites every `bento-rs` and `bento` in tracked files: the binary name, th
 1. Delete `modules/orders`.
 2. In the root `Cargo.toml`, remove its crates from `members` and `[workspace.dependencies]`.
 3. In `server/Cargo.toml`, remove its dependencies.
-4. In `server/src/modules.rs`, remove its field, its repository in `Adapters`, `postgres` and `in_memory`, its wiring in `wire`, its `MODULE_ACCESS` in `catalog()`, and its entry in `migrators()`. In `app.rs`, remove its `.merge(...)`. In `graphql.rs`, remove it from `Query`, `Mutation` and `build_schema`.
+4. In `server/src/modules.rs`, remove its field, its repository in `Adapters`, `postgres` and `in_memory`, its wiring in `wire`, its `MODULE_ACCESS` in `catalog()`, and its entry in `migrations()`. In `app.rs`, remove its `.merge(...)`. In `graphql.rs`, remove it from `Query`, `Mutation` and `build_schema`.
 5. Remove its tests from `server/tests/api/rest.rs` and `graphql.rs`.
 6. Nothing to do in `access`: the orders policies (`OrdersSelfService`, `OrdersReadOnlyAccess`, `OrdersFullAccess`) ship with the module, and the next startup detaches and deletes them.
 7. Run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema`, then the checks below.

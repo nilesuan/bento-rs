@@ -10,6 +10,7 @@ use access_domain::{
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
 use chrono::TimeDelta;
 use kernel::{Clock, SystemClock};
+use platform::testing::with_read_only_reader;
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -27,7 +28,7 @@ kernel::contract_tests! {
 
     #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    postgres(pool: PgPool) => PgAccessStore::new(pool);
+    postgres(pool: PgPool) => PgAccessStore::new(with_read_only_reader(pool));
 }
 
 /// The three ports, which both adapters implement on one store.

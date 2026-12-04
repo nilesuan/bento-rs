@@ -12,8 +12,8 @@ use axum::{
 };
 use kernel::SystemClock;
 use notifications_infrastructure::LogEmailSender;
+use platform::resources::Resources;
 use serde_json::{Value, json};
-use sqlx::PgPool;
 use tower::ServiceBuilder;
 use tower_http::{
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
@@ -32,8 +32,9 @@ use crate::{
 /// Everything the HTTP layer needs.
 pub struct App {
     pub modules: Modules,
-    /// Checked by `/health/ready`. `None` when running fully in memory.
-    pub database: Option<PgPool>,
+    /// Every database and cache server. `/health/ready` checks the
+    /// databases. `None` when running fully in memory.
+    pub resources: Option<Arc<Resources>>,
     pub request_timeout: Duration,
     /// Where callers' addresses come from.
     pub client_ip: ClientIp,
@@ -48,7 +49,7 @@ impl App {
     pub async fn in_memory() -> Self {
         Self {
             modules: Modules::in_memory(Arc::new(LogEmailSender), Arc::new(SystemClock)).await,
-            database: None,
+            resources: None,
             request_timeout: Duration::from_secs(30),
             client_ip: ClientIp::Peer,
             max_upload_bytes: 10 * 1024 * 1024,
@@ -79,7 +80,7 @@ impl App {
             ))
             .route("/graphql", get(graphiql).post(graphql).with_state(schema))
             .route("/health/live", get(live))
-            .route("/health/ready", get(ready).with_state(self.database))
+            .route("/health/ready", get(ready).with_state(self.resources))
             .layer(middleware::from_fn_with_state(
                 Auth {
                     authenticate: self.modules.identity.authenticate.clone(),
@@ -138,10 +139,12 @@ async fn live() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
-/// The process can serve traffic: the database answers.
-async fn ready(State(database): State<Option<PgPool>>) -> (StatusCode, Json<Value>) {
-    if let Some(pool) = database
-        && let Err(err) = platform::database::ping(&pool).await
+/// The process can serve traffic: every database answers, writers and
+/// readers alike. Caches are left out: requests work without them, so a
+/// cache outage must not take every instance out of service.
+async fn ready(State(resources): State<Option<Arc<Resources>>>) -> (StatusCode, Json<Value>) {
+    if let Some(resources) = resources
+        && let Err(err) = resources.check_databases().await
     {
         tracing::warn!(error = %err, "readiness check failed");
         return (
