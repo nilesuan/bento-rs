@@ -284,8 +284,9 @@ pub const OTLP_CHECKS: &[(&str, OtlpCheck)] = &[
 pub enum OtlpCheck {
     /// `http/protobuf`, the only protocol built in.
     Protocol,
-    /// `name=value` pairs, as [`check_headers`] reads them. May hold a
-    /// secret, so a bad value is not repeated.
+    /// `name=value` pairs, separated by commas, with percent-encoded values,
+    /// as the SDK reads them. May hold a secret, so a bad value is not
+    /// repeated.
     Headers,
     /// `gzip` or `none`.
     Compression,
