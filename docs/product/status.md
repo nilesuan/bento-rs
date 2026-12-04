@@ -22,7 +22,7 @@
 | Active parallel work | S6: the [test report](test-report.md) and [known issues](known-issues.md); S8: the [maintenance plan](maintenance-plan.md), for after the release. Outside the stack: #15, the maintainer's Claude Code workflows, based on `main` |
 | Last completed boundary | S1 to S3 for 0.1.0, on 2026-12-04: the maintainer asked for each capability, and the order is the stack ([delivery plan](delivery-plan.md)) |
 | Next boundary and target scope | The release decision for 0.1.0: merge the stack onto `main`, then tag and release |
-| Assessment | Not ready: KI-10, KI-11 and the review are open (below) |
+| Assessment | Not ready: KI-10 and the review are open (below) |
 | Next review and coordinator | When the maintainer has reviewed the stack; Maintainer |
 
 ## Stage position
@@ -34,7 +34,7 @@
 | S3 Planning | Complete for 0.1.0 | [Roadmap](roadmap.md), [delivery plan](delivery-plan.md) and [risks](risks.md) | Agree the release gates and the maintenance schedule |
 | S4 Design and build readiness | Complete for 0.1.0 | Each step's design was recorded before or with its build, in [ADRs](../adr/README.md) 0001 to 0022 and [architecture](../architecture.md). The [C4 views](c4.md), [data model](data-model.md), [API contract](api-contract.md) and [threat model](threat-model.md) were written afterwards, in #16 | Review the threat model against the code |
 | S5 Build | Active | The stack, each pull request with its own CI run ([delivery plan](delivery-plan.md#ordered-work)) | The maintainer's review of each pull request |
-| S6 Verification and operational readiness | Active | [Test report](test-report.md): passing on `c615b15`, with gaps; [known issues](known-issues.md) | Fix KI-10 and KI-11; decide KI-02, KI-04, KI-05 and KI-12 to KI-16; review the security of the stack |
+| S6 Verification and operational readiness | Active | [Test report](test-report.md): passing on `c615b15`, with gaps; [known issues](known-issues.md) | Fix KI-10; decide KI-02, KI-04, KI-05 and KI-12 to KI-16; review the security of the stack |
 | S7 Launch | Not started | The release is a merge, a tag and a GitHub release ([delivery plan](delivery-plan.md#milestones-and-decisions)) | After S6 |
 | S8 Operations | Not started | The [maintenance plan](maintenance-plan.md) is ready to use | After the release |
 | S9 Improvement | Not started | The first project's experience ([assumptions](assumptions.md#validation-plan)) | After the first project |
@@ -63,14 +63,14 @@ The boundary is the release decision for 0.1.0. The [register](register.md) hold
 
 | Priority | Blocking question or task | Work permitted while open | Completion evidence | Owner | Due |
 |---|---|---|---|---|---|
-| 1 | `/graphql` takes any body and batch, and the example secret is accepted ([KI-10, KI-11](known-issues.md)) | Review of the stack | Pull requests with limits and a startup check, with tests | Maintainer | 0.1.0 |
+| 1 | `/graphql` takes any body and batch ([KI-10](known-issues.md)) | Review of the stack | A pull request with limits, with tests | Maintainer | 0.1.0 |
 | 2 | Review of the stack | Fixes on the stack; the decisions below | Each pull request approved | Maintainer | 0.1.0 |
 | 3 | Decisions on KI-02, KI-04, KI-05 and KI-12 to KI-16, and the PRD's open questions | Review | Decisions recorded in [known issues](known-issues.md#risk-decision) and the [PRD](prd.md#open-questions-and-decision) | Maintainer | 0.1.0 |
 | 4 | Versioning policy and SECURITY.md's response targets | Review | Both written down | Maintainer | 0.1.0 |
 | 5 | Branch protection on `main` ([RISK-09](risks.md)) | Everything | The five checks required, What changed included | Maintainer | Before the first merge |
 
 The next actions, in order:
-1. Fix KI-10 and KI-11, each in a pull request of its own. None depends on the review. KI-01 is fixed by #18.
+1. Fix KI-10 in a pull request of its own; it does not depend on the review. KI-01 is fixed by #18, and KI-11 by #19.
 2. Review the stack from #1 up. Turn on branch protection before the first merge.
 3. Merge in order ([delivery plan](delivery-plan.md#ordered-work)).
 4. Record the decisions.
@@ -107,7 +107,7 @@ The telemetry is defined and was exercised by hand in #10 ([observability plan](
 
 - **Assets and controls:** the [threat model](threat-model.md).
 - **Vulnerabilities:** no report has come in. Dependabot shows no alert on `main` ([maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop)).
-- **Exposure:** KI-02, KI-04 and KI-10 to KI-13 are open, with no exception granted.
+- **Exposure:** KI-02, KI-04, KI-10, KI-12 and KI-13 are open, with no exception granted.
 - **Assessment:** no security assessment has been run.
 - **Intake:** private vulnerability reporting is on. [SECURITY.md](../../SECURITY.md) is published once #16 merges.
 - **Incidents:** none, and no incident is active.

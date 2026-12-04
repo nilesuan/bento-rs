@@ -37,7 +37,7 @@ The issues below were found in the candidate for 0.1.0, `c615b15` with #16 and #
 | KI-08 | The REST API has no OpenAPI document, so REST clients cannot be generated | Not included | Low | Later | Generate clients from GraphQL's [schema](../../server/schema.graphql), or follow the [API contract](api-contract.md) | Maintainer | Next release ([roadmap](roadmap.md)) |
 | KI-09 | The RabbitMQ adapter needs RabbitMQ 4.4 or later | [ADR 0021](../adr/0021-jobs-on-rabbitmq.md) | Low | When a project chooses RabbitMQ | Let jobs wait in Postgres or SQS | The project | None planned |
 | KI-10 | `POST /graphql` reads a body of any size, and runs batches of any length. The depth and complexity limits apply to each operation, and the 30-second timeout is the only other bound. A large body or batch costs memory and time. A batch of `signIn` mutations tries many passwords in one request, past a limit per request, and GraphQL failures answer HTTP 200, so the request metrics do not show them | `graphql` in [app.rs](../../server/src/app.rs) takes a `GraphQLBatchRequest`; `async-graphql-axum` 7.2.1 reads the body with no limit | High, once the API faces the internet | Before the first project faces the internet | Limit the body size of `/graphql` at the proxy, and rate-limit `/graphql` with the auth routes | Maintainer | Decision before 0.1.0 |
-| KI-11 | The example `AUTH_JWT_SECRET` in `.env.example` passes the server's only check, its length. A deployment that keeps it signs tokens with a published secret, so anyone can make an access token for any user, admins included | `JwtAccessTokens::new` in [jwt.rs](../../modules/identity/infrastructure/src/jwt.rs) checks 32 bytes or more; [.env.example](../../.env.example) | High, if deployed with it | Before the first project deploys | Give each environment its own secret, as the [new project guide](../guides/new-project.md) says | Maintainer | Decision before 0.1.0 |
+| KI-11 | **Fixed by #19**: the server refuses the published example at startup, and `.env.example` holds no secret. The example `AUTH_JWT_SECRET` in `.env.example` passed the server's only check, its length. A deployment that keeps it signs tokens with a published secret, so anyone can make an access token for any user, admins included | `JwtAccessTokens::new` in [jwt.rs](../../modules/identity/infrastructure/src/jwt.rs) checks 32 bytes or more; [.env.example](../../.env.example) | High, if deployed with it | Before the first project deploys | Give each environment its own secret, as the [new project guide](../guides/new-project.md) says | Maintainer | Decision before 0.1.0 |
 | KI-12 | `MAIL_TRANSPORT=log` writes each email's whole body, working links included, to the log, and to the telemetry backend when logs are exported. Nothing stops it outside development. NFR-07 holds only without it | `LogEmailSender` in [senders.rs](../../modules/notifications/infrastructure/src/senders.rs); `smtp` is the default | Medium | Before the first project deploys | Use `log` only in development | Maintainer | Next release |
 | KI-13 | With `AUTH_PROVIDER=oidc`, a token without an `email_verified` claim counts as confirmed; only `false` is refused. With a provider that leaves the claim out for addresses it has not confirmed, someone can take an address that is not theirs. Their account gets it, and `grant-role` finds users by address | `first_call` in [provider.rs](../../modules/identity/application/src/provider.rs) | Medium, with an identity provider | Before a project uses one | Have the provider send `email_verified`, or use one that confirms addresses | Maintainer | Next release |
 | KI-14 | Rolling back is not safe. An older binary that starts after a newer one turns the newer built-in roles into ordinary roles, and deletes the newer built-in policies, taking them from the roles that held them. The newer binary then refuses to start, since the role name is taken. Older workers also send job kinds they do not know straight to dead jobs | `InstallBuiltIns` in [install_built_ins.rs](../../modules/access/application/src/install_built_ins.rs); `ClaimJobs` in [claim_jobs.rs](../../modules/jobs/application/src/claim_jobs.rs) | Medium | Before the first project deploys | Roll forward instead of back. After a mixed rollout, retry the dead jobs whose kind was unknown | Maintainer | Next release |
@@ -106,14 +106,14 @@ The issues below were found in the candidate for 0.1.0, `c615b15` with #16 and #
   - documenting both as each project's work.
 - **Mitigation and monitoring:** the [new project guide](../guides/new-project.md) says to set a secret of one's own. A proxy can limit bodies.
 - **Proposed decision:** limit `/graphql`'s body and batch, and refuse the example secret at startup, in pull requests of their own before 0.1.0.
-- **Actual authorized decision and date:** pending.
-- **Review or expiry:** the release decision.
+- **Actual authorized decision and date:** fix both, as the maintainer asked on 2026-12-05. KI-11 is done in #19: the example secret is refused everywhere, not only outside development, and `.env.example` holds none, so development needs no exception.
+- **Review or expiry:** the release decision, for KI-10.
 - **Resolution owner and due date:** Maintainer, before 0.1.0.
 
 ## Customer and operational implications
 
 There are no customers. A project made from the template inherits each issue above and should:
-- handle KI-02, KI-10 and KI-11 before it faces the internet;
+- handle KI-02 and KI-10 before it faces the internet;
 - handle KI-04, KI-05, KI-15 and KI-16 before it holds real users' data;
 - roll forward rather than back (KI-14).
 
@@ -125,13 +125,14 @@ Two behaviours to plan for in operations ([runbook](runbook.md)):
 
 | Issue | Fixed by | Evidence |
 |---|---|---|
+| KI-11 | #19: `JwtAccessTokens::new` refuses the published example, and `.env.example` holds no secret | `the_published_example_secret_is_refused`. Run locally on 2026-12-05: with the old example, `bento` stops before serving and says how to make a secret; with none, it names `AUTH_JWT_SECRET`; the quick start's generated secret serves |
 | KI-01 | #18: `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot` | Built and run locally on 2026-12-05: `bento migrate` applied the migrations, and `bento serve` answered both probes with 200, signed a user up, and stopped on SIGTERM. CI's Docker image job runs on #18 |
 
 The defects fixed within the stack are in the [test report](test-report.md#defects-and-gaps).
 
 ## Security exceptions and remaining exposure
 
-No security exception has been granted. KI-02, KI-04, KI-10, KI-11, KI-12 and KI-13 stay open and visible until they are fixed or a decision is recorded above. No vulnerability has been reported, so there is no vulnerability register yet ([maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop)).
+No security exception has been granted. KI-02, KI-04, KI-10, KI-12 and KI-13 stay open and visible until they are fixed or a decision is recorded above. No vulnerability has been reported, so there is no vulnerability register yet ([maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop)).
 
 ## Completion check
 

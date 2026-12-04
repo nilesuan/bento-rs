@@ -74,7 +74,7 @@ The repository's one credential is `CLAUDE_CODE_OAUTH_TOKEN`, added on 2026-12-0
 
 The open maintenance work:
 - the actions in the [risk register](risks.md#actions);
-- the [known issues](known-issues.md), KI-10 and KI-11 first;
+- the [known issues](known-issues.md), KI-10 first;
 - the [technical debt register](tech-debt.md);
 - the "Next" items on the [roadmap](roadmap.md), of which an advisory check in CI is maintenance.
 

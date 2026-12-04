@@ -66,6 +66,7 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | #13 jobs in SQS | `a629c20` | [47350383996](https://github.com/nilesuan/bento-rs/actions/runs/47350383996), 14:06 | 4 of 4 pass |
 | #14 jobs in RabbitMQ (the candidate) | `c615b15` | [47364609118](https://github.com/nilesuan/bento-rs/actions/runs/47364609118), 15:25 | 4 of 4 pass |
 | #16 documentation | `a05a587` | [47409227449](https://github.com/nilesuan/bento-rs/actions/runs/47409227449), 19:31 | 4 of 4 pass |
+| #17 CI that checks what a change affects | `dacc5a8` | [47415023477](https://github.com/nilesuan/bento-rs/actions/runs/47415023477), 20:05 | 5 of 5 pass, everything checked |
 
 ## Defects and gaps
 
@@ -75,7 +76,7 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | DEF-02 | A local image build could ship code compiled from another checkout. The build cache is shared on the machine, and Cargo skips a crate whose files are older than its last build. CI was not affected | Medium | Fix before release | Maintainer | Closed: fixed in #9 | The description of #9 |
 | DEF-03 | A job that RabbitMQ had back after a nack or a consumer timeout was not counted as a try, so it could run without end | High | Fix before release | Maintainer | Closed: fixed in #14 before it was pushed | `every_time_rabbitmq_has_a_job_back_counts_as_a_try` |
 | DEF-04 | The image's runtime base, `gcr.io/distroless/cc-debian12`, is no longer updated by its publisher | High | Fix before release | Maintainer | Fixed by #18 | [Known issues](known-issues.md), KI-01 |
-| DEF-05 | Found by reading the code while writing #16, and not reproduced: `/graphql` reads any body and any batch (KI-10); the example secret is accepted (KI-11); the `log` mail transport logs bodies (KI-12); an absent `email_verified` counts as confirmed (KI-13); rolling back changes access data (KI-14) | High to Medium | Decide before release | Maintainer | Open | [Known issues](known-issues.md) |
+| DEF-05 | Found by reading the code while writing #16, and not reproduced: `/graphql` reads any body and any batch (KI-10); the example secret was accepted (KI-11, fixed by #19); the `log` mail transport logs bodies (KI-12); an absent `email_verified` counts as confirmed (KI-13); rolling back changes access data (KI-14) | High to Medium | Decide before release | Maintainer | Open | [Known issues](known-issues.md) |
 | DEF-06 | Found the same way: GraphQL's token responses, GraphiQL and suggestions (KI-17); `Debug` details in error logs (KI-18); a race between verifying an address and a password reset (KI-19); two crates without `build.rs` (DEBT-07) | Low | Later | Maintainer | Open | [Known issues](known-issues.md), [technical debt](tech-debt.md) |
 | GAP-01 | AWS is not tested: ElasticMQ stands in for SQS and S3Mock for S3. Differences in limits, permissions and errors would go unseen | Medium | Before a project deploys on AWS | The project | Open | [testing.md](../testing.md) |
 | GAP-02 | The identity providers are tested through a fake OIDC provider, not through Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak | Medium | Before a project uses one | The project | Open | [provider.rs](../../server/tests/api/provider.rs) |
@@ -98,8 +99,8 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 ## Recommendation
 
 - **Acceptance criteria met:** FR-01 to FR-18 have passing evidence on `c615b15`, and so do the gates NFR-01 to NFR-07, NFR-09, NFR-10 and NFR-12. FR-21 has local evidence on #17 (T-15). FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on review, which has not happened yet.
-- **Remaining risks:** the [known issues](known-issues.md), above all KI-10 and KI-11, the limits of `/graphql` and the example secret; the [risks](risks.md).
-- **Recommendation:** ready with conditions. Release 0.1.0 after the maintainer's review, once `/graphql` has limits (KI-10), the example secret is refused (KI-11), and the other known issues have decisions.
+- **Remaining risks:** the [known issues](known-issues.md), above all KI-10, the limits of `/graphql`; the [risks](risks.md).
+- **Recommendation:** ready with conditions. Release 0.1.0 after the maintainer's review, once `/graphql` has limits (KI-10), and the other known issues have decisions.
 - **Actual release decision:** pending ([status](status.md)).
 
 ## Review assessment

@@ -10,6 +10,11 @@ use uuid::Uuid;
 pub enum AccessTokenSetupError {
     #[error("the JWT secret must be at least {min} bytes long", min = JwtAccessTokens::MIN_SECRET_BYTES)]
     SecretTooShort,
+    #[error(
+        "the JWT secret is the example once published in .env.example, so anyone could sign \
+         tokens with it; generate one with `openssl rand -base64 48`"
+    )]
+    PublishedSecret,
     #[error("invalid JWT key: {0}")]
     Key(#[source] jsonwebtoken::errors::Error),
 }
@@ -41,11 +46,21 @@ impl JwtAccessTokens {
     /// 256 bits, the size of the HMAC-SHA256 key.
     pub const MIN_SECRET_BYTES: usize = 32;
 
+    /// Secrets that were published as examples, and are refused: anyone who
+    /// has read them could sign a token for any user.
+    const PUBLISHED_SECRETS: &[&str] = &["local-development-only-change-me-0123456789"];
+
     /// `issuer` goes in the `iss` claim, and tokens with another issuer
     /// are refused.
     pub fn new(secret: &[u8], issuer: &str) -> Result<Self, AccessTokenSetupError> {
         if secret.len() < Self::MIN_SECRET_BYTES {
             return Err(AccessTokenSetupError::SecretTooShort);
+        }
+        if Self::PUBLISHED_SECRETS
+            .iter()
+            .any(|published| published.as_bytes() == secret)
+        {
+            return Err(AccessTokenSetupError::PublishedSecret);
         }
         let mut validation = Validation::new(Algorithm::HS256);
         // The use case checks expiry against its clock, so tests can move time.
@@ -134,5 +149,21 @@ mod tests {
             JwtAccessTokens::new(b"too short", "bento"),
             Err(AccessTokenSetupError::SecretTooShort)
         ));
+    }
+
+    #[test]
+    fn the_published_example_secret_is_refused() {
+        let refused = JwtAccessTokens::new(b"local-development-only-change-me-0123456789", "bento");
+
+        assert!(matches!(
+            refused,
+            Err(AccessTokenSetupError::PublishedSecret)
+        ));
+        assert!(
+            refused
+                .err()
+                .is_some_and(|err| err.to_string().contains("openssl rand -base64 48")),
+            "the error says how to make a secret"
+        );
     }
 }

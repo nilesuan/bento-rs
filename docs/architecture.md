@@ -531,7 +531,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `APP_WEB_URL` | `http://localhost:3000` | The web app that links in emails point to (`/verify-email?token=…`, `/reset-password?token=…`) |
 | `APP_CLIENT_IP_HEADER` | unset | Behind a reverse proxy, the header it puts the client's address in (`X-Forwarded-For`); the rightmost address is used. Unset, the caller is the TCP peer. Policies test it as `request:SourceIp` |
 | `AUTH_PROVIDER` | `builtin` | Who keeps the accounts: `builtin`, this server, with passwords and its own tokens; or `oidc`, an identity provider, whose tokens clients send ([guide](guides/use-an-identity-provider.md)) |
-| `AUTH_JWT_SECRET` | required for `builtin` | Signs access tokens: at least 32 bytes, secret, the same on every instance (`openssl rand -base64 48`) |
+| `AUTH_JWT_SECRET` | required for `builtin` | Signs access tokens: at least 32 bytes, secret, the same on every instance (`openssl rand -base64 48`). The example once published in `.env.example` is refused |
 | `AUTH_JWT_ISSUER` | `bento` | The `iss` claim of access tokens |
 | `AUTH_ACCESS_TOKEN_TTL_SECS` | `900` | Access-token lifetime, and so how long a token keeps working after its session is signed out |
 | `AUTH_REFRESH_TOKEN_TTL_SECS` | `2592000` | How long a session lasts unused (30 days) |

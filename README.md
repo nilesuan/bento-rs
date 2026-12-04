@@ -37,6 +37,7 @@ You need [Rust](https://rustup.rs) (`rust-toolchain.toml` selects the stable too
 ```sh
 docker compose up -d     # PostgreSQL 18 on :5432, Mailpit (a test mail server) on :8025, S3Mock on :9090, ElasticMQ (SQS) on :9324, RabbitMQ on :5672, Valkey on :6379
 cp .env.example .env
+echo "AUTH_JWT_SECRET=$(openssl rand -base64 48)" >> .env   # signs access tokens; each environment has its own
 cargo run -p server      # applies migrations, then listens on 127.0.0.1:8080
 ```
 

@@ -25,7 +25,8 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Format | `cargo fmt --all` |
 | Architecture check (also part of `cargo test`) | `cargo xtask architecture` |
 | Update the GraphQL schema snapshot | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` |
-| Run the server | `docker compose up -d && cp .env.example .env && cargo run -p server` |
+| Make `.env`, once | `cp .env.example .env && echo "AUTH_JWT_SECRET=$(openssl rand -base64 48)" >> .env` |
+| Run the server | `docker compose up -d && cargo run -p server` |
 | Apply migrations and exit | `cargo run -p server -- migrate` |
 | Run only the background workers (jobs, email) | `cargo run -p server -- work` |
 | Give a user a role (the first admin) | `cargo run -p server -- grant-role ada@example.com admin` |

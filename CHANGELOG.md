@@ -33,6 +33,8 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 - **The image's base** (#18): both stages are Debian 13, `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot`, since distroless no longer updates its Debian 12 images ([KI-01](docs/product/known-issues.md)). A project made from an earlier commit changes the two `FROM` lines of its Dockerfile.
 
+- **The example `AUTH_JWT_SECRET` is refused** (#19): the server does not start with the secret `.env.example` used to hold, since anyone could sign tokens with it, and `.env.example` now holds none ([KI-11](docs/product/known-issues.md)). The quick start writes a generated secret to `.env`. A project that still uses the old example sets its own: the server says how.
+
 ### Required action
 
 None: this is the first release. To start a project, create a repository from the template and follow the [new project guide](docs/guides/new-project.md).
@@ -43,7 +45,6 @@ None: this is the first release. To start a project, create a repository from th
 |---|---|---|---|
 | Nothing limits how often a caller may sign in, sign up or ask for an email | Projects that expose the API | Limit requests per address in a gateway or proxy | [KI-02](docs/product/known-issues.md) |
 | `/graphql` reads a body of any size and runs batches of any length | Projects that expose the API | Limit the body size at the proxy, and rate-limit `/graphql` | [KI-10](docs/product/known-issues.md) |
-| The server accepts the example `AUTH_JWT_SECRET` | Projects deployed with it | Give each environment its own secret | [KI-11](docs/product/known-issues.md) |
 | Sent emails, with their working links, and other old rows are kept | Projects that hold real users' data | Restrict access to the tables, and delete old rows on a schedule | [KI-04, KI-05](docs/product/known-issues.md) |
 
 The full list is in [known issues](docs/product/known-issues.md).
