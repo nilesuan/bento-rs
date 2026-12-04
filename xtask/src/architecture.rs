@@ -391,11 +391,17 @@ struct Dependency {
 
 fn cargo_metadata(root: &Path) -> Result<Metadata, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
-    let output = Command::new(cargo)
+    let output = Command::new(&cargo)
         .args(["metadata", "--format-version", "1", "--no-deps"])
         .current_dir(root)
         .output()
-        .map_err(|err| format!("could not run cargo metadata: {err}"))?;
+        .map_err(|err| {
+            format!(
+                "could not run `{} metadata` in {}: {err}",
+                Path::new(&cargo).display(),
+                root.display()
+            )
+        })?;
     if !output.status.success() {
         return Err(format!(
             "cargo metadata failed:\n{}",
