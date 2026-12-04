@@ -6,7 +6,7 @@ Instructions for AI coding agents working in this repository. Codex, Cursor, Cop
 
 bento-rs is a boilerplate for Rust APIs: a **modular monolith** shipped as one binary (`bento`), made of **clean-architecture modules**, serving **REST and GraphQL** from the same use cases.
 
-- `identity` (authentication: sign-up, sign-in, sessions, email verification, password reset), `access` (authorization: IAM-style policies, attached to roles) and `notifications` (email through an outbox) are building blocks that projects keep.
+- `identity` (authentication: sign-up, sign-in, sessions, email verification, password reset), `access` (authorization: IAM-style policies, attached to roles), `notifications` (email through an outbox) and `files` (uploads: records in Postgres, contents in a directory or S3) are building blocks that projects keep.
 - `users` and `orders` are examples that show every pattern, including ownership and policies with conditions. New projects keep and extend `users`, and replace `orders` with their own modules.
 
 Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tracing.
@@ -18,7 +18,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Build | `cargo build --workspace` |
 | Test (no database needed) | `cargo test --workspace` |
 | Test one crate (fast loop) | `cargo test -p orders-application` |
-| Test everything, including Postgres | `docker compose up -d`, then `DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace -- --include-ignored` |
+| Test everything, including Postgres and S3 | `docker compose up -d`, then `DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace -- --include-ignored` |
 | Lint, exactly as CI does | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Format | `cargo fmt --all` |
 | Architecture check (also part of `cargo test`) | `cargo xtask architecture` |
@@ -44,10 +44,11 @@ server/                  the binary and composition root
   tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 shared/kernel/           AppError and ErrorKind, Actor and the Authorizer port, Clock, PageRequest. No I/O.
 shared/platform/         configuration (env vars), telemetry, Postgres pool and migration runner
-shared/web/              problem-details errors, GraphQL error mapping, Json/Path/Query extractors, CurrentActor
+shared/web/              problem-details errors, GraphQL error mapping, Json/Path/Query/Bytes extractors, CurrentActor
 modules/identity/        authentication: credentials, sessions, email links
 modules/access/          authorization: IAM-style policies, roles, who holds them; implements Authorizer
 modules/notifications/   email outbox and delivery (SMS and push later)
+modules/files/           uploads: records, and contents behind the BlobStore port (directory, S3, memory)
 modules/users/           example: users (extend it)
 modules/orders/          example: private data, ownership, policies with conditions (replace it)
 modules/<module>/
@@ -56,7 +57,8 @@ modules/<module>/
                          authorization.rs (actions, resources, condition keys: MODULE_ACCESS)
   domain/policies/       the module's built-in policies, IAM JSON
   application/           use cases, one file each, bundled in <Module>UseCases
-  infrastructure/        port implementations (Postgres and in-memory), migrations/, sqlx.toml
+  infrastructure/        port implementations (Postgres, in-memory, others), migrations/, sqlx.toml,
+                         tests/contract.rs: the checks every adapter of a port must pass
   api/                   REST routes (rest.rs), GraphQL resolvers (graphql.rs), wire types (dto.rs)
 xtask/                   `cargo xtask architecture | rename`; the rules are in src/architecture.rs
 docs/                    architecture, conventions, testing, guides, decision records (ADRs)
@@ -73,8 +75,8 @@ The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), cli
 5. **Only `server` picks implementations.** Use cases receive ports as `Arc<dyn Trait>`. Concrete types are chosen in `server/src/modules.rs`, nowhere else.
 6. **One error type.** Ports and use cases return `kernel::AppError`. Each module's domain error enum converts into it, and that `From` impl defines the module's stable error codes (`users.email_taken`). Codes are part of the API: never change or reuse one that has shipped. For unexpected failures use `AppError::internal(source)`: the source is logged and the client only sees "internal error".
 7. **Handlers are thin.** REST handlers and GraphQL resolvers parse the input, call one use case and map the result. Business rules live in the domain and the use cases.
-8. **Use `web::{Json, Path, Query}`**, never axum's own extractors, so bad input gets the standard problem-details response. In resolvers, convert errors with `.map_err(graphql_error)`.
-9. **REST and GraphQL stay in step.** Both use the same wire types from `api/src/dto.rs`, camelCase in both. A new use case usually gets a REST route and a GraphQL field.
+8. **Use `web::{Json, Path, Query, Bytes}`**, never axum's own extractors, so bad input gets the standard problem-details response. In resolvers, convert errors with `.map_err(graphql_error)`.
+9. **REST and GraphQL stay in step.** Both use the same wire types from `api/src/dto.rs`, camelCase in both. A new use case usually gets a REST route and a GraphQL field. Uploads are the exception: a GraphQL request is JSON, so file contents go over REST only (`POST /api/v1/files`).
 10. **Migrations are append-only.** Never edit a migration that has been merged. Add a new one named `<UTC timestamp>_<description>.sql` (`date -u +%Y%m%d%H%M%S`).
 11. **No `unwrap()` outside tests** (clippy enforces this). Use `?`, or `expect("why this cannot fail")` for real invariants.
 12. **Every implementation of a port behaves the same.** When you change a port, update every adapter, and add checks to the port's contract (`infrastructure/tests/contract.rs`), which `kernel::contract_tests!` runs against each of them.
@@ -86,7 +88,7 @@ The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), cli
 ### Add a use case
 
 1. **Domain**: add the behaviour to the entity. Add any new error variant together with its code in the `From<…Error> for AppError` impl. Add a port method if you need new data. Declare the use case's action in `authorization.rs` (see "Add an action or a policy").
-2. **Infrastructure**: implement new port methods in both `postgres.rs` and `memory.rs`. Add a migration if the schema changes.
+2. **Infrastructure**: implement new port methods in every adapter of the port (`postgres.rs`, `memory.rs`, and for contents also `local.rs` and `s3.rs`). Add a migration if the schema changes.
 3. **Application**: add `src/<verb_noun>.rs` with a `VerbNoun` struct, `new(…)` and `async fn execute(&self, actor: &Actor, …) -> Result<_, AppError>` that checks the actor first (rule 13), plus unit tests that use the in-memory adapters and `kernel::testing::FakeAuthorizer`: what the use case asks (`asked()`), and what a caller gets when the answer is no (403, or the 404 of someone's data; 401 when anonymous). Register it in `<Module>UseCases`.
 4. **API**: add a handler and route in `rest.rs` (take `CurrentActor`), a field in `graphql.rs` (use `graphql_actor(ctx)`) and wire types in `dto.rs`.
 5. **Tests**: end to end in `server/tests/api/`. A new port method gets checks in the port's contract, `infrastructure/tests/contract.rs`, which runs them against every adapter, Postgres included.
@@ -99,6 +101,12 @@ Walkthrough with code: [docs/guides/add-a-use-case.md](docs/guides/add-a-use-cas
 1. Declare the action in the checking module's `domain/src/authorization.rs` (`pub const EXPORT_ORDERS: Action = Action::new("orders:ExportOrders");`), add it to `MODULE_ACCESS.actions`, and ask for it in the use case. A new kind of resource goes in `resource_types`, a new fact that policies may test in `condition_keys`.
 2. To let users do it by default, allow it in a built-in policy: a JSON file in `domain/policies/`, listed in `MODULE_ACCESS.policies` with the roles it is attached to (`attach_to`). Every signed-in user holds `authenticated`, and callers without a token `anonymous`. The next startup installs the change. Admins hold `AdministratorAccess`, which allows everything.
 3. The rest is run-time data. Admins write policies (`PUT /api/v1/policies/{name}`), create roles (`PUT /api/v1/roles/{role}`), attach policies to roles (`PUT /api/v1/roles/{role}/policies/{policy}`) and give users roles (`PUT /api/v1/users/{id}/roles/{role}`, or `bento grant-role <email> <role>`). Changes apply from the caller's next request.
+
+### Add or swap an adapter
+
+1. Implement the port in `modules/<module>/infrastructure/src/<adapter>.rs`, such as an `AzureBlobStore` for `files_domain::BlobStore`, and export it from `lib.rs`.
+2. Add it to the port's contract, `infrastructure/tests/contract.rs`: one more line in `kernel::contract_tests!`, with the attributes it needs (`#[ignore = "needs …"]` for an external service) and its constructor. It may replace the others once it passes every check.
+3. Choose it in `server`: `src/main.rs` builds the adapters that depend on configuration (`blob_store`, the email sender), `src/modules.rs` the rest. Add its settings to `platform::config` and `.env.example`.
 
 ### Add a module
 

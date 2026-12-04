@@ -1,0 +1,27 @@
+[package]
+name = "files-infrastructure"
+description = "Files adapters: records in Postgres or memory; contents in a directory, S3 or memory."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kernel.workspace = true
+files-domain.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+object_store.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+uuid.workspace = true
+
+[dev-dependencies]
+kernel = { workspace = true, features = ["testing"] }
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

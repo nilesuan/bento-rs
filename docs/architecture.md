@@ -17,6 +17,7 @@ The [decision records](adr/) explain why each of these choices was made.
 | `identity` | **Authentication**: sign-up, sign-in, sessions (access and refresh tokens), email verification, password reset. Passwords and tokens live here; users live in `users`. | Yes: it is the authentication most APIs need. |
 | `access` | **Authorization**: IAM-style policies, the roles they are attached to, and who holds them. Decides what each caller may do. | Yes. |
 | `notifications` | Sends messages for other modules: email today (SMTP), with room for SMS and push. An outbox makes delivery reliable. | Yes. |
+| `files` | Files that users upload and download. Records live in Postgres; contents live in a directory or in S3 (`FILES_STORAGE`), behind a port. | Yes, if you store files; delete it otherwise. |
 | `users` | Who the users are: email, name. Other modules refer to users by id. | Usually; extend it. |
 | `orders` | An example business module: private data, ownership, and policies with conditions. | Delete it once you have your own. |
 
@@ -98,6 +99,18 @@ sequenceDiagram
 
 That inversion is what lets the use cases run against in-memory adapters in tests, and lets Postgres be swapped out without touching business code. Ports are `#[async_trait]` traits with `Send + Sync` supertraits, passed as `Arc<dyn Port>` ([ADR 0002](adr/0002-layers-as-crates.md)).
 
+### Swapping an adapter
+
+Adapters of a port are interchangeable because each passes the same contract: one suite of checks, in `infrastructure/tests/contract.rs`, that `kernel::contract_tests!` runs against every adapter. Where file contents are kept is the clearest example:
+
+| `FILES_STORAGE` | Adapter | Contents are kept |
+| --- | --- | --- |
+| `local` (default) | `LocalBlobStore` | as files in `FILES_LOCAL_DIR` |
+| `s3` | `S3BlobStore` | as objects in `FILES_S3_BUCKET`, on AWS or any service with the S3 API (`FILES_S3_ENDPOINT`) |
+| (tests, `Modules::in_memory`) | `InMemoryBlobStore` | in memory |
+
+The use cases take an `Arc<dyn BlobStore>`, and `server/src/main.rs` builds one from the configuration. Moving from a directory to S3 is a configuration change. Existing contents are not moved for you: a key is the file's name in the directory and the object's name after the prefix in the bucket, so copy them across before switching (`aws s3 sync data/files s3://<bucket>/<prefix> --exclude '.*'`). Until then, those files answer 500, and the log names each missing content. Another store, such as Azure Blob Storage, is one adapter and one more line in the contract's `contract_tests!`; when it passes, it can replace the others ([ADR 0011](adr/0011-file-storage.md)).
+
 ## Talking to another module
 
 Modules never use each other's internals. When orders needs to know whether a customer exists:
@@ -164,6 +177,7 @@ sequenceDiagram
 - **Use cases decide.** Every use case that reads or changes data takes `&Actor` first and asks its `kernel::Authorizer` before doing anything else:
   - `authorizer.authorize(actor, &LIST_USERS.on(ALL_USERS))` gives a 401 (`authentication.required`) to anonymous callers and a 403 (`authorization.denied`) to users who may not;
   - `authorizer.authorize_or_hide(actor, &request, UserError::NotFound.into())` for data that belongs to someone: a caller who may not see it gets the resource's own 404, so that nobody can tell another person's data from missing data;
+  - `authorizer.authorize_or_hide_unless_readable(actor, &request, read, hidden)` for changing someone's data: a caller who may read it but not change it gets a 403, and anyone else its 404;
   - a request carries the facts that policies test: `on_order(GET_ORDER, &order)` adds the order's customer, status and total.
 - **Policies** are JSON documents in the grammar of AWS IAM: who may do what to which resources, under which conditions. A policy applies to the roles it is attached to. Everything is denied unless a statement allows it, and a statement that denies it wins over any that allows it. Every signed-in user holds this one, through `authenticated`:
 
@@ -202,6 +216,9 @@ Operators: `StringEquals`, `StringNotEquals`, `StringEqualsIgnoreCase`, `StringN
 | `orders:Status` | `PLACED` or `CANCELLED` |
 | `orders:TotalCents` | the order's total, in cents |
 | `access:PolicyName` | the policy being attached to or detached from a role |
+| `files:OwnerId` | the owner of the file, whose files are listed, or who uploads one |
+| `files:ContentType` | the file's media type without parameters, lowercased: `image/png` |
+| `files:Size` | the size of the file's content, in bytes |
 
 The first four are global: the authorizer sets them, and a use case cannot forge them.
 
@@ -209,6 +226,7 @@ The first four are global: the authorizer sets them, and a use case cannot forge
 | --- | --- | --- |
 | `users` | `GetUser`, `ListUsers` | `users:user/<id>` |
 | `orders` | `PlaceOrder`, `GetOrder`, `ListOrders`, `CancelOrder` | `orders:order/<id>` |
+| `files` | `UploadFile`, `GetFile` (the record and the content), `ListFiles`, `DeleteFile` | `files:file/<id>` |
 | `access` | `ListPolicies`, `GetPolicy`, `PutPolicy`, `DeletePolicy`, `ListRoles`, `PutRole`, `DeleteRole`, `AttachRolePolicy`, `DetachRolePolicy`, `AssignRole`, `RevokeRole`, `ListUserRoles` | `access:policy/<name>`, `access:role/<name>`; `ListUserRoles` acts on `users:user/<id>` |
 
 - **Modules declare what they can be asked.** Each module lists its actions, resource types and condition keys, and the policies it ships, in `domain/src/authorization.rs` (`MODULE_ACCESS`), with the policy documents in `domain/policies/`. A policy is checked against these lists when it is written: an unknown action, resource type or condition key is a 422 (`access.invalid_policy`) that names the statement.
@@ -218,7 +236,7 @@ The first four are global: the authorizer sets them, and a use case cannot forge
 | --- | --- | --- |
 | `admin` | users given it | `AdministratorAccess` (everything) |
 | `support` | users given it | `UsersReadOnlyAccess`, `OrdersReadOnlyAccess` |
-| `authenticated` | every signed-in user | `AccessSelfService`, `UsersSelfService`, `OrdersSelfService` |
+| `authenticated` | every signed-in user | `AccessSelfService`, `UsersSelfService`, `OrdersSelfService`, `FilesSelfService` |
 | `anonymous` | every caller without a token | none |
 
 | Built-in policy | Allows |
@@ -231,6 +249,8 @@ The first four are global: the authorizer sets them, and a use case cannot forge
 | `OrdersSelfService` | placing, reading, listing and cancelling your own orders |
 | `OrdersReadOnlyAccess` | reading and listing any order |
 | `OrdersFullAccess` | everything with any order (attached to no role) |
+| `FilesSelfService` | uploading, reading, listing and deleting your own files |
+| `FilesReadOnlyAccess` | reading and listing anyone's files (attached to no role: files can be private documents) |
 
 - **Built-ins come from the code.** At startup, `InstallBuiltIns` creates the built-in roles and policies that are new, updates those the code changed, and detaches and deletes policies the code dropped. The API cannot change or delete them. Admins create their own roles and policies, and attach any policy to any role, through `/api/v1/policies` and `/api/v1/roles` or GraphQL.
 - **Changes apply at once.** The authorizer reads the caller's roles and policies on each request, so giving or taking a role, or changing a policy, applies from the caller's next request.
@@ -246,16 +266,26 @@ Other modules send messages through `notifications_contracts::Notifier`. Sending
 
 Email goes out through SMTP (`MAIL_TRANSPORT=smtp`), which is Mailpit in development (`docker compose up -d`, inbox at <http://localhost:8025>), or is written to the log (`MAIL_TRANSPORT=log`). A notification has a channel (`Message::Email` today); SMS or push is a new channel, a sender port and an adapter ([ADR 0010](adr/0010-notifications-module.md)).
 
+## Files
+
+The files module keeps what users upload. A file is a record in Postgres (`files.files`: owner, name, media type, size and key) and its content, in a `BlobStore` under that key ([ADR 0011](adr/0011-file-storage.md)).
+
+- **Content before record.** An upload stores the content, then the record; deleting removes the record, then the content. A failure in between leaves content that no record points to, never a record without content.
+- **Uploads are REST only:** `POST /api/v1/files?name=<name>`, with the content as the body and its media type as `Content-Type`. The body is held in memory, up to `FILES_MAX_BYTES` (10 MiB by default); a larger one gets a 413 (`request.too_large`).
+- **Policies can test what is uploaded.** `files:ContentType` is the media type without parameters, lowercased, so a `Deny` on `text/html` also stops `Text/HTML; charset=utf-8`. `files:Size` is the size in bytes, for limits per role.
+- **Downloads cannot act as pages.** `GET /api/v1/files/{id}/content` answers with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, so an uploaded HTML or SVG file is saved, not run.
+- **Names** are what downloads are saved as: 1 to 255 characters, with no slashes, control characters or text-direction overrides (which can make `invoice‮fdp.exe` display as `invoiceexe.pdf`). Non-ASCII names reach the browser through `filename*` (RFC 8187).
+
 ## Composition root
 
 `server` is the only crate that sees everything:
 
-- `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(pool, email, settings, clock)` in production, `Modules::in_memory(email, clock)` for tests and demos. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), and `migrators()` lists each module's migrations.
+- `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(pool, email, blobs, settings, clock)` in production, `Modules::in_memory(email, clock)` for tests and demos. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), and `migrators()` lists each module's migrations.
 - `src/app.rs` mounts each module's REST router, `/graphql` and the health probes, and adds middleware.
 - `src/auth.rs` is the middleware that turns a request's access token and address into its `Actor`.
 - `src/graphql.rs` merges each module's query and mutation objects into one schema (`MergedObject`).
 - `src/worker.rs` delivers queued notifications in the background.
-- `src/main.rs` reads configuration, connects and migrates, then serves (`bento`), only migrates (`bento migrate`), gives a user a role (`bento grant-role <email> <role>`), or attaches a policy to a role or detaches it (`bento attach-policy <role> <policy>`, `bento detach-policy <role> <policy>`).
+- `src/main.rs` reads configuration, picks the email transport and the file storage, connects and migrates, then serves (`bento`), only migrates (`bento migrate`), gives a user a role (`bento grant-role <email> <role>`), or attaches a policy to a role or detaches it (`bento attach-policy <role> <policy>`, `bento detach-policy <role> <policy>`).
 
 ## Data
 
@@ -265,6 +295,7 @@ Email goes out through SMTP (`MAIL_TRANSPORT=smtp`), which is Mailpit in develop
 - **Runtime-checked queries** (`sqlx::query_as` and `FromRow`), so building never needs a database. Postgres tests cover the SQL. See [ADR 0005](adr/0005-postgres-schema-per-module.md).
 - **Time** comes from `Clock`. `SystemClock` truncates to microseconds, Postgres' precision, so values survive a round trip.
 - **Secrets are never stored.** Passwords are Argon2id hashes; refresh tokens and email-link tokens are SHA-256 hashes.
+- **File contents are not in Postgres.** They are in the blob store (`FILES_STORAGE`); the files table holds each file's key into it.
 
 ## Errors
 
@@ -273,6 +304,7 @@ One error type, `kernel::AppError`, flows from ports through use cases to the tr
 | `ErrorKind` | HTTP | GraphQL `extensions.code` |
 | --- | --- | --- |
 | `Validation` | 422 | `BAD_USER_INPUT` |
+| `TooLarge` | 413 | `BAD_USER_INPUT` |
 | `NotFound` | 404 | `NOT_FOUND` |
 | `Conflict` | 409 | `CONFLICT` |
 | `Unauthorized` | 401 | `UNAUTHENTICATED` |
@@ -293,7 +325,7 @@ REST errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem detai
 
 GraphQL errors carry the same information in `extensions`: `{ "code": "CONFLICT", "reason": "users.email_taken" }`.
 
-Malformed requests are rejected in the same format: `request.invalid_body`, `request.invalid_path`, `request.invalid_query`, and `page.invalid_limit`. Internal errors are logged with their source at the edge (`shared/web`); clients only ever see "internal error".
+Malformed requests are rejected in the same format: `request.invalid_body`, `request.invalid_path`, `request.invalid_query`, `page.invalid_limit`, and `request.too_large` (413) for a body over the route's limit. Internal errors are logged with their source at the edge (`shared/web`); clients only ever see "internal error".
 
 Two codes come from the kernel and appear everywhere: `authentication.required` (401: sign in first) and `authorization.denied` (403: no policy allows it, or one denies it, as `detail` says). A 401 response carries `WWW-Authenticate: Bearer`.
 
@@ -328,6 +360,11 @@ Two codes come from the kernel and appear everywhere: `authentication.required` 
 | `GET` | `/api/v1/orders?customerId&limit&offset` | `orders:ListOrders`: yours | List a customer's orders (the caller's by default) |
 | `GET` | `/api/v1/orders/{id}` | `orders:GetOrder`: yours | Get an order |
 | `POST` | `/api/v1/orders/{id}/cancel` | `orders:CancelOrder`: yours | Cancel an order |
+| `POST` | `/api/v1/files?name` | `files:UploadFile`: for yourself | Upload the body as a file of the caller's (201); its `Content-Type` is the file's |
+| `GET` | `/api/v1/files?ownerId&limit&offset` | `files:ListFiles`: yours | List an owner's files (the caller's by default) |
+| `GET` | `/api/v1/files/{id}` | `files:GetFile`: yours | Get a file's record |
+| `GET` | `/api/v1/files/{id}/content` | `files:GetFile`: yours | Download its content, as an attachment |
+| `DELETE` | `/api/v1/files/{id}` | `files:DeleteFile`: yours | Delete it, record and content (204) |
 | `POST` | `/graphql` | as above, per field | GraphQL queries and mutations |
 | `GET` | `/graphql` | anyone | GraphiQL |
 | `GET` | `/health/live` | anyone | Liveness: the process is up |
@@ -360,6 +397,13 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `MAIL_TRANSPORT` | `smtp` | `smtp`, or `log` to write emails to the log instead |
 | `MAIL_SMTP_URL` | `smtp://localhost:1025` | The SMTP server (Mailpit in development); `smtps://user:password@host:465` for a provider |
 | `MAIL_FROM` | `no-reply@example.com` | The sender, such as `Shop <no-reply@shop.example>` |
+| `FILES_STORAGE` | `local` | Where file contents are kept: `local` (a directory) or `s3` |
+| `FILES_LOCAL_DIR` | `data/files` | The directory, for `local`, created at startup (the Docker image uses `/data/files`: mount a volume there). With more than one instance, it must be shared |
+| `FILES_S3_BUCKET` | required for `s3` | The bucket |
+| `FILES_S3_PREFIX` | empty | Put in front of every key, such as `uploads/` |
+| `FILES_S3_ENDPOINT` | unset (AWS) | A service other than AWS that speaks the S3 API: `http://localhost:9090` for the S3Mock of `docker-compose.yml`, or MinIO, Garage, R2 |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | unset | Credentials and region for `s3`, read as the AWS SDKs read them. Unset on AWS, the instance, task or pod role is used |
+| `FILES_MAX_BYTES` | `10485760` | The largest upload, in bytes (10 MiB). Uploads are held in memory while they are stored |
 | `RUST_LOG` | `info,sqlx::postgres::notice=warn` | Log filter (`EnvFilter` syntax) |
 | `LOG_FORMAT` | `pretty` | `pretty` or `json` (the Docker image uses `json`) |
 
@@ -373,4 +417,5 @@ These are deliberate gaps, each a good first decision record and pull request:
 - Deleting old rows: expired tokens and delivered notifications are kept for now.
 - Asynchronous integration events between modules.
 - An OpenAPI document for the REST API.
+- Streaming uploads and downloads, and presigned S3 URLs: contents pass through the server and are held in memory, up to `FILES_MAX_BYTES`. A sweeper for contents that a failure left without a record.
 - Metrics and OpenTelemetry export (tracing is in place).

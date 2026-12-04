@@ -4,6 +4,7 @@
 use std::{
     fmt,
     net::{IpAddr, SocketAddr},
+    path::PathBuf,
     str::FromStr,
     time::Duration,
 };
@@ -15,6 +16,7 @@ pub struct Config {
     pub log: LogConfig,
     pub auth: AuthConfig,
     pub mail: MailConfig,
+    pub files: FilesConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +162,56 @@ impl FromStr for MailTransport {
     }
 }
 
+/// The files module: where uploads are kept, and how large they may be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesConfig {
+    pub storage: FileStorage,
+    /// The largest upload accepted, in bytes. An upload is held in memory
+    /// while it is stored.
+    pub max_bytes: usize,
+}
+
+/// Where uploaded files are kept: `FILES_STORAGE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileStorage {
+    /// In a directory on this machine (`local`). With more than one
+    /// instance, it must be a directory they all share.
+    Local { dir: PathBuf },
+    /// In an S3 bucket, or one of another service with the same API (`s3`).
+    S3(S3Config),
+}
+
+/// Credentials and the region are not here: they come from the standard
+/// AWS environment variables, or from the instance, task or pod role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3Config {
+    pub bucket: String,
+    /// Put in front of every key, such as `uploads/`. Empty by default.
+    pub prefix: String,
+    /// A service other than AWS, such as S3Mock, MinIO, Garage or R2:
+    /// `http://localhost:9090`. Unset for AWS itself.
+    pub endpoint: Option<String>,
+}
+
+/// The values `FILES_STORAGE` takes.
+#[derive(Debug, Clone, Copy)]
+enum StorageKind {
+    Local,
+    S3,
+}
+
+impl FromStr for StorageKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "local" => Ok(Self::Local),
+            "s3" => Ok(Self::S3),
+            _ => Err("expected `local` or `s3`".to_owned()),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("missing required environment variable {0}")]
@@ -215,6 +267,20 @@ impl Config {
                 transport: env.parse_or("MAIL_TRANSPORT", "smtp")?,
                 smtp_url: env.parse_or("MAIL_SMTP_URL", "smtp://localhost:1025")?,
                 from: env.parse_or("MAIL_FROM", "no-reply@example.com")?,
+            },
+            files: FilesConfig {
+                storage: match env.parse_or("FILES_STORAGE", "local")? {
+                    StorageKind::Local => FileStorage::Local {
+                        dir: env.parse_or("FILES_LOCAL_DIR", "data/files")?,
+                    },
+                    StorageKind::S3 => FileStorage::S3(S3Config {
+                        bucket: env.required("FILES_S3_BUCKET")?,
+                        prefix: env.optional("FILES_S3_PREFIX").unwrap_or_default(),
+                        endpoint: env.optional("FILES_S3_ENDPOINT"),
+                    }),
+                },
+                // 10 MiB.
+                max_bytes: env.parse_or("FILES_MAX_BYTES", "10485760")?,
             },
         })
     }
@@ -279,6 +345,45 @@ mod tests {
         );
         assert_eq!(config.mail.transport, MailTransport::Smtp);
         assert_eq!(config.mail.smtp_url, "smtp://localhost:1025");
+        assert_eq!(
+            config.files,
+            FilesConfig {
+                storage: FileStorage::Local {
+                    dir: PathBuf::from("data/files")
+                },
+                max_bytes: 10 * 1024 * 1024,
+            }
+        );
+    }
+
+    #[test]
+    fn s3_storage_needs_a_bucket() {
+        let s3 = [
+            ("DATABASE_URL", "postgres://x"),
+            SECRET,
+            ("FILES_STORAGE", "s3"),
+        ];
+        assert!(matches!(
+            config(&s3),
+            Err(ConfigError::Missing("FILES_S3_BUCKET"))
+        ));
+
+        let config = config(&[
+            s3[0],
+            s3[1],
+            s3[2],
+            ("FILES_S3_BUCKET", "uploads"),
+            ("FILES_S3_ENDPOINT", "http://localhost:9090"),
+        ])
+        .unwrap();
+        assert_eq!(
+            config.files.storage,
+            FileStorage::S3(S3Config {
+                bucket: "uploads".to_owned(),
+                prefix: String::new(),
+                endpoint: Some("http://localhost:9090".to_owned()),
+            })
+        );
     }
 
     #[test]
@@ -295,7 +400,12 @@ mod tests {
 
     #[test]
     fn invalid_values_name_the_variable() {
-        for (name, value) in [("APP_PORT", "eighty"), ("MAIL_TRANSPORT", "pigeon")] {
+        for (name, value) in [
+            ("APP_PORT", "eighty"),
+            ("MAIL_TRANSPORT", "pigeon"),
+            ("FILES_STORAGE", "floppy"),
+            ("FILES_MAX_BYTES", "-1"),
+        ] {
             let err =
                 config(&[("DATABASE_URL", "postgres://x"), SECRET, (name, value)]).unwrap_err();
             assert!(err.to_string().contains(name), "{err}");

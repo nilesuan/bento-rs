@@ -87,7 +87,9 @@ impl Authorizer for FakeAuthorizer {
 ///
 /// That makes four tests: `in_memory::stores_and_finds_users`,
 /// `postgres::stores_and_finds_users`, and so on. A check added to the
-/// list runs against every adapter. A constructor may `.await`.
+/// list runs against every adapter. A constructor may `.await`, and the
+/// temporaries it makes live until the check returns, so a guard such as
+/// `tempfile::tempdir()` can be created inline.
 #[macro_export]
 macro_rules! contract_tests {
     (
@@ -114,6 +116,7 @@ macro_rules! contract_tests {
     (@check $check:ident [$(#[$attr:meta])+] [$($arg:ident: $ty:ty),*] [$make:expr]) => {
         $(#[$attr])+
         async fn $check($($arg: $ty),*) {
+            // One statement, so the temporaries of `$make` outlive the check.
             super::$check(&$make).await;
         }
     };

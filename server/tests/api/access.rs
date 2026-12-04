@@ -5,39 +5,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::support::{TestApp, TestUser};
-
-fn names(list: &Value) -> Vec<&str> {
-    list.as_array()
-        .expect("a list")
-        .iter()
-        .filter_map(|item| item["name"].as_str())
-        .collect()
-}
-
-/// Creates a policy as `admin` and attaches it to `role`, creating the
-/// role if needed.
-async fn grant(app: &TestApp, admin: &TestUser, role: &str, policy: &str, document: Value) {
-    let put = app
-        .put_json_as(
-            admin,
-            &format!("/api/v1/policies/{policy}"),
-            json!({ "description": "Test policy.", "document": document }),
-        )
-        .await;
-    assert_eq!(put.status, StatusCode::OK, "{put:?}");
-    let roles = app.get_as(admin, "/api/v1/roles").await;
-    if !names(&roles.body).contains(&role) {
-        let created = app
-            .put_json_as(admin, &format!("/api/v1/roles/{role}"), json!({}))
-            .await;
-        assert_eq!(created.status, StatusCode::OK, "{created:?}");
-    }
-    let attached = app
-        .put_as(admin, &format!("/api/v1/roles/{role}/policies/{policy}"))
-        .await;
-    assert_eq!(attached.status, StatusCode::NO_CONTENT, "{attached:?}");
-}
+use crate::support::{TestApp, names};
 
 #[tokio::test]
 async fn admins_see_every_role_and_policy_and_nobody_else_does() {
@@ -57,7 +25,12 @@ async fn admins_see_every_role_and_policy_and_nobody_else_does() {
             "name": "authenticated",
             "description": "Every signed-in user holds it, without being given it.",
             "builtIn": true,
-            "policies": ["AccessSelfService", "OrdersSelfService", "UsersSelfService"]
+            "policies": [
+                "AccessSelfService",
+                "FilesSelfService",
+                "OrdersSelfService",
+                "UsersSelfService"
+            ]
         })
     );
     let policies = app.get_as(&admin, "/api/v1/policies").await;
@@ -67,6 +40,8 @@ async fn admins_see_every_role_and_policy_and_nobody_else_does() {
             "AccessReadOnlyAccess",
             "AccessSelfService",
             "AdministratorAccess",
+            "FilesReadOnlyAccess",
+            "FilesSelfService",
             "OrdersFullAccess",
             "OrdersReadOnlyAccess",
             "OrdersSelfService",
@@ -193,8 +168,7 @@ async fn policies_admins_write_apply_at_once_and_a_deny_wins() {
     let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
     let admin = app.admin("admin@example.com").await;
-    grant(
-        &app,
+    app.grant(
         &admin,
         "auditor",
         "ListEveryone",
@@ -210,8 +184,7 @@ async fn policies_admins_write_apply_at_once_and_a_deny_wins() {
         StatusCode::OK
     );
 
-    grant(
-        &app,
+    app.grant(
         &admin,
         "auditor",
         "NoListing",
@@ -299,8 +272,7 @@ async fn built_in_roles_and_policies_and_policies_in_use_are_kept() {
     assert_eq!(in_use.status, StatusCode::CONFLICT);
     assert_eq!(in_use.body["code"], "access.built_in_policy");
 
-    grant(
-        &app,
+    app.grant(
         &admin,
         "auditor",
         "Audit",
@@ -341,8 +313,7 @@ async fn conditions_can_test_where_the_request_comes_from() {
     let app = TestApp::in_memory().await;
     let admin = app.admin("admin@example.com").await;
     let support = app.user_with_role("support@example.com", "support").await;
-    grant(
-        &app,
+    app.grant(
         &admin,
         "support",
         "SupportFromTheOffice",

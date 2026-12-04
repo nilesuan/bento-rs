@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust 1.94+](https://img.shields.io/badge/rust-1.94%2B-orange.svg)
 
-A Rust API boilerplate: a **modular monolith** built with **clean architecture**, serving **REST and GraphQL** from one binary, with accounts, IAM-style access policies and email ready to use. It is designed to be extended by AI coding agents, with people reviewing.
+A Rust API boilerplate: a **modular monolith** built with **clean architecture**, serving **REST and GraphQL** from one binary, with accounts, IAM-style access policies, email and file storage ready to use. It is designed to be extended by AI coding agents, with people reviewing.
 
 One box, separate compartments: every module owns its code and its data, and modules meet only through published contracts. The compiler and an architecture test keep it that way.
 
@@ -12,14 +12,16 @@ One box, separate compartments: every module owns its code and its data, and mod
 
 - **One binary, many modules.** Each module is a set of crates, one per layer: `contracts`, `domain`, `application`, `infrastructure`, `api`. The `server` crate wires them into a single `bento` binary.
 - **Dependency inversion, enforced.** The domain declares ports (traits), infrastructure implements them, and only `server` chooses the implementations. `cargo test` fails when a dependency points the wrong way or a framework leaks into an inner layer.
+- **Adapters you can swap.** Each port has one contract suite that every adapter of it must pass: in memory, Postgres, a local directory, S3. Passing it is what lets one adapter replace another.
 - **REST and GraphQL over the same use cases.** axum 0.8 and async-graphql 7 share one set of wire types. GraphiQL is included, and the GraphQL schema is committed as a snapshot that the tests compare against.
 - **PostgreSQL, partitioned by module.** sqlx 0.9; each module has its own schema and its own migration history; migrations are embedded in the binary.
 - **Accounts and sign-in.** Sign-up, sign-in, email verification and password reset. Passwords are hashed with Argon2id; sessions are 15-minute JWT access tokens and refresh tokens that rotate on every use, and a stolen refresh token that gets used twice ends the session.
 - **IAM-style policies.** Who may do what to which resources, under which conditions, in the JSON grammar of AWS IAM, and everything else denied. Every use case asks before it acts, so REST and GraphQL enforce the same rules. Admins write policies and attach them to roles at run time, changes apply from the next request, and other people's data looks like it does not exist (404).
 - **Email that gets delivered.** Messages go into an outbox in Postgres; a background worker sends them over SMTP and retries failures. Mailpit catches them in development. SMS and push have a place to plug in.
+- **File storage, local or S3.** Users upload and download files; records live in Postgres and contents in a directory or an S3 bucket (AWS, or MinIO, R2 and others), chosen by one environment variable. Policies can test what is uploaded, and downloads cannot run as pages.
 - **One error model.** Stable error codes, [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details over REST, and the same codes in GraphQL `extensions`.
-- **Production basics.** Configuration from the environment, structured logs (pretty or JSON), request IDs, timeouts, health probes, graceful shutdown, and a distroless Docker image of about 70 MB.
-- **Fast tests.** In-memory adapters, an in-memory mailbox and cheap password hashing in tests mean `cargo test` needs no database or mail server and finishes in seconds. CI also runs the Postgres tests.
+- **Production basics.** Configuration from the environment, structured logs (pretty or JSON), request IDs, timeouts, health probes, graceful shutdown, and a distroless Docker image of about 95 MB.
+- **Fast tests.** In-memory adapters, an in-memory mailbox and cheap password hashing in tests mean `cargo test` needs no database or mail server and finishes in seconds. CI also runs the Postgres and S3 tests.
 - **AI-first.** [AGENTS.md](AGENTS.md), decision records, step-by-step guides, issue templates that double as prompts, and checks that say how to fix what they catch.
 
 ## Quick start
@@ -27,7 +29,7 @@ One box, separate compartments: every module owns its code and its data, and mod
 You need [Rust](https://rustup.rs) (`rust-toolchain.toml` selects the stable toolchain) and Docker.
 
 ```sh
-docker compose up -d     # PostgreSQL 18 on localhost:5432, Mailpit (a test mail server) on localhost:8025
+docker compose up -d     # PostgreSQL 18 on :5432, Mailpit (a test mail server) on :8025, S3Mock on :9090
 cp .env.example .env
 cargo run -p server      # applies migrations, then listens on 127.0.0.1:8080
 ```
@@ -49,6 +51,16 @@ TOKEN=<the accessToken>
 curl -s localhost:8080/api/v1/orders -H "authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' -d '{"totalCents": 4200}'
 # {"id":"01a23e7c-fd37-75c4-97cc-3591321873fb","customerId":"01a23e7c-fcbf-77c7-b536-cd57d9f17e3f","totalCents":4200,"status":"PLACED",...}
+```
+
+Upload a file, and download it. Its content goes to `data/files`, the default `FILES_STORAGE=local`; with `FILES_STORAGE=s3` it would go to S3 instead, and nothing else would change:
+
+```sh
+curl -s 'localhost:8080/api/v1/files?name=notes.txt' -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: text/plain' --data-binary 'Hello, Ada'
+# {"id":"01a23e7d-1a4f-7c4e-9a0e-5b3c2f8d4e61","ownerId":"01a23e7c-fcbf-77c7-b536-cd57d9f17e3f","name":"notes.txt","contentType":"text/plain","sizeBytes":10,...}
+curl -s localhost:8080/api/v1/files/<the id>/content -H "authorization: Bearer $TOKEN"
+# Hello, Ada
 ```
 
 Errors carry a stable code. Listing every user needs a policy that allows `users:ListUsers`, and none of Ada's roles has one:
@@ -98,7 +110,7 @@ mutation {
 
 ## Architecture
 
-Five modules, each with its own code and data. They call each other only through contracts (dotted arrows):
+Six modules, each with its own code and data. They call each other only through contracts (dotted arrows):
 
 ```mermaid
 flowchart LR
@@ -108,6 +120,7 @@ flowchart LR
     server --> users["users"]
     server --> orders["orders<br/>example"]
     server --> notifications["notifications<br/>email outbox"]
+    server --> files["files<br/>uploads, local or S3"]
     identity -.-> users
     identity -.-> notifications
     access -.-> users
@@ -137,7 +150,7 @@ flowchart TB
 
 Every module also asks `access` what a caller may do, through a port in the shared kernel, so none of them depends on it.
 
-Arrows are compile-time dependencies, and they point inward: the domain depends on nothing, and everything else depends on it. `orders` checks that a customer exists through `users`' contract, never its internals or its tables. `identity`, `access` and `notifications` are modules you keep; `orders` is an example to replace with your own.
+Arrows are compile-time dependencies, and they point inward: the domain depends on nothing, and everything else depends on it. `orders` checks that a customer exists through `users`' contract, never its internals or its tables. `identity`, `access`, `notifications` and `files` are modules you keep; `orders` is an example to replace with your own.
 
 The design is described in [docs/architecture.md](docs/architecture.md), and the reasoning behind each choice in the [decision records](docs/adr/).
 
@@ -149,6 +162,7 @@ shared/web/              error mapping for REST and GraphQL, request extractors,
 modules/identity/        authentication: credentials, sessions, email verification, password reset
 modules/access/          authorization: IAM-style policies, roles, who holds them
 modules/notifications/   email outbox and delivery
+modules/files/           uploads: records in Postgres, contents in a directory or S3
 modules/users/           users and their profiles (keep and extend)
 modules/orders/          example module: ownership, policies with conditions, a contract call (replace it)
 xtask/                   cargo xtask architecture | rename
@@ -159,13 +173,13 @@ docs/                    architecture, conventions, testing, guides, decision re
 
 | Command | |
 | --- | --- |
-| `docker compose up -d` | Start Postgres and Mailpit (sent email at <http://localhost:8025>) |
+| `docker compose up -d` | Start Postgres, Mailpit (sent email at <http://localhost:8025>) and S3Mock (an S3 API on localhost:9090) |
 | `cargo run -p server` | Run the API and the email worker |
 | `cargo run -p server -- migrate` | Apply migrations and exit |
 | `cargo run -p server -- grant-role <email> <role>` | Give a user a role, such as the first `admin` |
 | `cargo run -p server -- attach-policy <role> <policy>` | Attach a policy to a role; `detach-policy` takes it off. The way back after a lockout |
 | `cargo test --workspace` | Every test except Postgres; no database needed |
-| `cargo test --workspace -- --include-ignored` | Every test, with `DATABASE_URL` set to a running Postgres |
+| `cargo test --workspace -- --include-ignored` | Every test, with `DATABASE_URL` set to a running Postgres, and S3Mock running |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lint, as CI does |
 | `cargo xtask architecture` | Check the dependency rule and migration layout |
 | `cargo xtask rename <name>` | Turn the template into your project |
@@ -177,8 +191,8 @@ Configuration is read from environment variables; see [the table](docs/architect
 
 1. Create your repository from this one: **Use this template** on GitHub, or `gh repo create --template`.
 2. Run `cargo xtask rename my-api` to rename the binary, database, docs and links.
-3. Keep `identity`, `access`, `notifications` and `users`; remove `orders` and add your own modules.
-4. Give each environment its own `AUTH_JWT_SECRET`, an SMTP server, and the URL of your web app.
+3. Keep `identity`, `access`, `notifications` and `users`, and `files` if you store files; remove `orders` and add your own modules.
+4. Give each environment its own `AUTH_JWT_SECRET`, an SMTP server, the URL of your web app, and somewhere to keep files.
 
 The full steps are in [docs/guides/new-project.md](docs/guides/new-project.md).
 
@@ -189,7 +203,7 @@ This repository is built to be changed by coding agents and reviewed by people:
 - **[AGENTS.md](AGENTS.md)** holds the commands, rules, recipes and definition of done. Codex, Cursor, Copilot, Gemini and others read it directly; Claude Code reads it through [CLAUDE.md](CLAUDE.md).
 - **Rules are executable.** Layer dependencies, framework-free inner layers, migration names, `unwrap` outside tests and changes to the GraphQL schema are all checked by `cargo test`, clippy and CI, with messages that explain the fix.
 - **Feedback is fast.** The test suite runs in seconds without a database, so agents can run it after every change.
-- **There are patterns to copy.** Five complete modules, and guides for [adding a use case](docs/guides/add-a-use-case.md) and [adding a module](docs/guides/add-a-module.md) whose code has been compiled and tested.
+- **There are patterns to copy.** Six complete modules, and guides for [adding a use case](docs/guides/add-a-use-case.md) and [adding a module](docs/guides/add-a-module.md) whose code has been compiled and tested.
 - **Decisions are written down** in [docs/adr/](docs/adr/), so they are not undone by accident.
 
 To hand work to an agent, open an issue with the **Task** template (goal, acceptance criteria, what is out of scope), then tell the agent: *"Implement issue #12, following AGENTS.md."*
@@ -199,7 +213,7 @@ To hand work to an agent, open an issue with the **Task** template (goal, accept
 | | |
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | Commands, rules, recipes and definition of done |
-| [docs/architecture.md](docs/architecture.md) | Modules, layers, the dependency rule, security, notifications, data, errors, HTTP surface, configuration |
+| [docs/architecture.md](docs/architecture.md) | Modules, layers, the dependency rule, swapping adapters, security, notifications, files, data, errors, HTTP surface, configuration |
 | [docs/conventions.md](docs/conventions.md) | Naming, modelling, authorization, errors, logging, dependencies, git |
 | [docs/testing.md](docs/testing.md) | What to test where, and how to run it |
 | [docs/guides/](docs/guides/) | Add a use case, add a module, start a new project |
@@ -208,7 +222,7 @@ To hand work to an agent, open an issue with the **Task** template (goal, accept
 
 ## Not included yet
 
-These are deliberate gaps, each a good first decision record and pull request: rate limiting (needed before the sign-in endpoints face the internet) and CORS, signing in with other providers (OAuth, OpenID Connect) and multi-factor authentication, SMS and push notifications, deleting expired tokens and old notifications, asynchronous events between modules, an OpenAPI document, and metrics and OpenTelemetry export.
+These are deliberate gaps, each a good first decision record and pull request: rate limiting (needed before the sign-in endpoints face the internet) and CORS, signing in with other providers (OAuth, OpenID Connect) and multi-factor authentication, SMS and push notifications, deleting expired tokens and old notifications, asynchronous events between modules, an OpenAPI document, streaming uploads and presigned S3 URLs, and metrics and OpenTelemetry export.
 
 ## License
 

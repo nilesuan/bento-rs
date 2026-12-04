@@ -5,6 +5,9 @@ use access_domain::{Catalog, PolicyRepository, PolicySource, RoleRepository};
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore, UsersKnownUsers};
 use anyhow::Context;
 use chrono::TimeDelta;
+use files_application::FilesUseCases;
+use files_domain::{BlobStore, FileRepository};
+use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepository};
 use identity_application::{IdentityPorts, IdentityUseCases, SessionSettings};
 use identity_domain::{
     CredentialRepository, OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository,
@@ -37,6 +40,7 @@ use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
 pub struct Modules {
     pub users: UsersUseCases,
     pub orders: OrdersUseCases,
+    pub files: FilesUseCases,
     pub notifications: NotificationsUseCases,
     pub access: AccessUseCases,
     pub identity: IdentityUseCases,
@@ -53,6 +57,7 @@ pub fn catalog() -> anyhow::Result<Catalog> {
         access_domain::authorization::MODULE_ACCESS,
         users_domain::authorization::MODULE_ACCESS,
         orders_domain::authorization::MODULE_ACCESS,
+        files_domain::authorization::MODULE_ACCESS,
     ])
     .map_err(anyhow::Error::msg)
     .context("the modules' authorization declarations are inconsistent")
@@ -105,6 +110,8 @@ impl Settings {
 struct Adapters {
     users: Arc<dyn UserRepository>,
     orders: Arc<dyn OrderRepository>,
+    files: Arc<dyn FileRepository>,
+    blobs: Arc<dyn BlobStore>,
     notifications: Arc<dyn NotificationRepository>,
     email: Arc<dyn EmailSender>,
     policies: Arc<dyn PolicyRepository>,
@@ -118,11 +125,13 @@ struct Adapters {
 
 impl Modules {
     /// Production wiring: Postgres stores, Argon2 with the recommended
-    /// settings, and `email` to send email. Installs the built-in roles and
-    /// policies, so the migrations must have run.
+    /// settings, `email` to send email and `blobs` to keep file contents.
+    /// Installs the built-in roles and policies, so the migrations must have
+    /// run.
     pub async fn postgres(
         pool: PgPool,
         email: Arc<dyn EmailSender>,
+        blobs: Arc<dyn BlobStore>,
         settings: &Settings,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
@@ -130,6 +139,8 @@ impl Modules {
         let adapters = Adapters {
             users: Arc::new(PgUserRepository::new(pool.clone())),
             orders: Arc::new(PgOrderRepository::new(pool.clone())),
+            files: Arc::new(PgFileRepository::new(pool.clone())),
+            blobs,
             notifications: Arc::new(PgNotificationRepository::new(pool.clone())),
             email,
             policies: Arc::new(access.clone()),
@@ -143,14 +154,17 @@ impl Modules {
         Self::wire(adapters, settings, clock).await
     }
 
-    /// Everything in memory, with [`Settings::for_tests`] and the cheapest
-    /// password hashing: for tests, and for trying the API without a
-    /// database. Every email goes to `email` once delivered.
+    /// Everything in memory, file contents included, with
+    /// [`Settings::for_tests`] and the cheapest password hashing: for tests,
+    /// and for trying the API without a database. Every email goes to
+    /// `email` once delivered.
     pub async fn in_memory(email: Arc<dyn EmailSender>, clock: Arc<dyn Clock>) -> Self {
         let access = InMemoryAccessStore::default();
         let adapters = Adapters {
             users: Arc::new(InMemoryUserRepository::default()),
             orders: Arc::new(InMemoryOrderRepository::default()),
+            files: Arc::new(InMemoryFileRepository::default()),
+            blobs: Arc::new(InMemoryBlobStore::default()),
             notifications: Arc::new(InMemoryNotificationRepository::default()),
             email,
             policies: Arc::new(access.clone()),
@@ -215,7 +229,15 @@ impl Modules {
         // orders: its CustomerDirectory port is answered through the users contract.
         let customers: Arc<dyn CustomerDirectory> =
             Arc::new(UsersCustomerDirectory::new(user_directory.clone()));
-        let orders = OrdersUseCases::new(authorizer, adapters.orders, customers, clock.clone());
+        let orders = OrdersUseCases::new(
+            authorizer.clone(),
+            adapters.orders,
+            customers,
+            clock.clone(),
+        );
+
+        // files: records and contents, each behind its own port.
+        let files = FilesUseCases::new(authorizer, adapters.files, adapters.blobs, clock.clone());
 
         // identity: users and notifications, each through its contract.
         let access_tokens =
@@ -241,6 +263,7 @@ impl Modules {
         Ok(Self {
             users,
             orders,
+            files,
             notifications,
             access,
             identity,
@@ -251,10 +274,11 @@ impl Modules {
 
 /// Every module's migrations, in the order they run. Modules share no
 /// tables, so the order does not matter.
-pub fn migrators() -> [&'static Migrator; 5] {
+pub fn migrators() -> [&'static Migrator; 6] {
     [
         &users_infrastructure::MIGRATOR,
         &orders_infrastructure::MIGRATOR,
+        &files_infrastructure::MIGRATOR,
         &notifications_infrastructure::MIGRATOR,
         &access_infrastructure::MIGRATOR,
         &identity_infrastructure::MIGRATOR,

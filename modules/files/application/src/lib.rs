@@ -1,0 +1,89 @@
+//! Files use cases, one file each.
+
+mod delete_file;
+mod download_file;
+mod get_file;
+mod list_files;
+mod upload_file;
+mod view;
+
+use std::sync::Arc;
+
+use files_domain::{BlobStore, FileRepository};
+use kernel::{Authorizer, Clock};
+
+pub use delete_file::DeleteFile;
+pub use download_file::DownloadFile;
+pub use get_file::GetFile;
+pub use list_files::ListFiles;
+pub use upload_file::{UploadFile, UploadFileInput};
+pub use view::{FileContent, FileView};
+
+/// Every files use case, cloned into each transport (REST, GraphQL).
+#[derive(Clone)]
+pub struct FilesUseCases {
+    pub upload_file: UploadFile,
+    pub get_file: GetFile,
+    pub download_file: DownloadFile,
+    pub list_files: ListFiles,
+    pub delete_file: DeleteFile,
+}
+
+impl FilesUseCases {
+    /// `authorizer` decides what each caller may do: the access module's,
+    /// in the server. `blobs` keeps the contents, wherever `server` decided.
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        files: Arc<dyn FileRepository>,
+        blobs: Arc<dyn BlobStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            upload_file: UploadFile::new(authorizer.clone(), files.clone(), blobs.clone(), clock),
+            get_file: GetFile::new(authorizer.clone(), files.clone()),
+            download_file: DownloadFile::new(authorizer.clone(), files.clone(), blobs.clone()),
+            list_files: ListFiles::new(authorizer.clone(), files.clone()),
+            delete_file: DeleteFile::new(authorizer, files, blobs),
+        }
+    }
+}
+
+/// Test doubles shared by the use-case tests. Authorization is faked with
+/// `kernel::testing::FakeAuthorizer`: these tests check which question a
+/// use case asks and what it does with each answer. What the real policies
+/// allow is tested end to end, in `server/tests/api/`.
+#[cfg(test)]
+mod testing {
+    use chrono::DateTime;
+    use files_domain::{BlobStore, ContentType, File, FileName, FileRepository, OwnerId};
+    use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
+    use kernel::{Actor, FixedClock};
+    use uuid::Uuid;
+
+    pub fn clock() -> FixedClock {
+        FixedClock(DateTime::from_timestamp(1_767_225_600, 0).unwrap())
+    }
+
+    /// A signed-in user.
+    pub fn user(id: Uuid) -> Actor {
+        Actor::user(id)
+    }
+
+    /// A file of `owner`, record and content already stored.
+    pub async fn stored_file(
+        files: &InMemoryFileRepository,
+        blobs: &InMemoryBlobStore,
+        owner: Uuid,
+    ) -> File {
+        let file = File::upload(
+            OwnerId::from_uuid(owner),
+            FileName::parse("notes.txt").unwrap(),
+            ContentType::parse("text/plain").unwrap(),
+            5,
+            clock().0,
+        );
+        blobs.put(file.blob_key(), b"hello".to_vec()).await.unwrap();
+        files.insert(&file).await.unwrap();
+        file
+    }
+}

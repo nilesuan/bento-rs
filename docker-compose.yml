@@ -24,5 +24,15 @@ services:
       - "1025:1025"
       - "8025:8025"
 
+  # An S3 API on http://localhost:9090, for FILES_STORAGE=s3 (bucket
+  # `bento`) and for the S3 contract tests (bucket `bento-test`). Contents
+  # are kept in memory: restarting it empties both buckets.
+  s3mock:
+    image: adobe/s3mock:5
+    environment:
+      COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: bento,bento-test
+    ports:
+      - "9090:9090"
+
 volumes:
   postgres-data:

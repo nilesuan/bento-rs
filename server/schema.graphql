@@ -6,6 +6,27 @@ The input/output is a string in RFC3339 format.
 scalar DateTime
 
 """
+A file's record. Its content is at `GET /api/v1/files/{id}/content`.
+"""
+type File {
+	id: UUID!
+	ownerId: UUID!
+	"""
+	What a download is saved as.
+	"""
+	name: String!
+	"""
+	The media type, with any parameters: `text/plain; charset=utf-8`.
+	"""
+	contentType: String!
+	"""
+	The size of the content, in bytes.
+	"""
+	sizeBytes: Int!
+	createdAt: DateTime!
+}
+
+"""
 A scalar that can represent any JSON value.
 """
 scalar JSON
@@ -60,6 +81,11 @@ type Mutation {
 	cancelled.
 	"""
 	cancelOrder(id: UUID!): Order!
+	"""
+	Deletes one of your files, or any that a policy lets you delete
+	(`files:DeleteFile`): its record and its content. Returns true.
+	"""
+	deleteFile(id: UUID!): Boolean!
 	"""
 	Creates a policy, or replaces an existing one's description and
 	document. Needs `access:PutPolicy` on `access:policy/<name>`.
@@ -211,6 +237,18 @@ type Query {
 	`orders:ListOrders` for them.
 	"""
 	orders(customerId: UUID, limit: Int, offset: Int): [Order!]!
+	"""
+	One file's record: one of yours, or any that a policy lets you read
+	(`files:GetFile`). Null if there is no such file you may read. Its
+	content is at `GET /api/v1/files/{id}/content`.
+	"""
+	file(id: UUID!): File
+	"""
+	An owner's files, oldest first: yours when `ownerId` is left out.
+	Someone else's files need a policy that allows `files:ListFiles`
+	for them.
+	"""
+	files(ownerId: UUID, limit: Int, offset: Int): [File!]!
 	"""
 	Every policy, by name. Needs `access:ListPolicies`.
 	"""

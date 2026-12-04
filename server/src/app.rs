@@ -37,6 +37,9 @@ pub struct App {
     pub request_timeout: Duration,
     /// Where callers' addresses come from.
     pub client_ip: ClientIp,
+    /// The largest file upload accepted, in bytes (`FILES_MAX_BYTES`).
+    /// Larger ones get a 413.
+    pub max_upload_bytes: usize,
 }
 
 impl App {
@@ -48,6 +51,7 @@ impl App {
             database: None,
             request_timeout: Duration::from_secs(30),
             client_ip: ClientIp::Peer,
+            max_upload_bytes: 10 * 1024 * 1024,
         }
     }
 
@@ -69,6 +73,10 @@ impl App {
             .merge(users_api::router(self.modules.users.clone()))
             .merge(access_api::router(self.modules.access.clone()))
             .merge(orders_api::router(self.modules.orders.clone()))
+            .merge(files_api::router(
+                self.modules.files.clone(),
+                self.max_upload_bytes,
+            ))
             .route("/graphql", get(graphiql).post(graphql).with_state(schema))
             .route("/health/live", get(live))
             .route("/health/ready", get(ready).with_state(self.database))

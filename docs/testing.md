@@ -1,6 +1,6 @@
 # Testing
 
-`cargo test --workspace` runs everything except the Postgres tests in a few seconds, with no database and no network. Fast feedback is the point: agents and humans can run it after every change.
+`cargo test --workspace` runs everything except the Postgres and S3 tests in a few seconds, with no database and no network. Fast feedback is the point: agents and humans can run it after every change.
 
 ## Levels
 
@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | Domain | `modules/*/domain/src/*.rs`, in `#[cfg(test)]` modules | rules and invariants | nothing |
 | Use case | `modules/*/application/src/*.rs` | orchestration, against in-memory adapters and fakes | nothing |
-| Adapter contract | `modules/*/infrastructure/tests/contract.rs` | every adapter of a port behaves the same: one suite of checks, run against the in-memory adapter and against real Postgres | `DATABASE_URL`, for Postgres |
+| Adapter contract | `modules/*/infrastructure/tests/contract.rs` | every adapter of a port behaves the same: one suite of checks, run against each adapter (in memory, real Postgres, a temporary directory, S3) | `DATABASE_URL` for Postgres; S3Mock on localhost:9090 for S3 |
 | API | `server/tests/api/` | routes, status codes, wire format, error format, GraphQL | nothing |
 | Schema snapshot | `server/tests/api/schema.rs` | GraphQL contract changes are deliberate | nothing |
 | Architecture | `xtask/tests/architecture.rs` | the dependency rule and the migration layout | nothing |
@@ -18,18 +18,18 @@ Test each behaviour at the lowest level that can show it. A validation rule, or 
 ## Commands
 
 ```sh
-cargo test --workspace                      # everything except Postgres
+cargo test --workspace                      # everything except Postgres and S3
 cargo test -p users-domain                  # one crate
 cargo test -p server --test api rest        # API tests whose name contains "rest"
 
-docker compose up -d                        # Postgres for the adapter tests
+docker compose up -d                        # Postgres and S3Mock, for the adapter tests
 DATABASE_URL=postgres://bento:bento@localhost:5432/bento \
   cargo test --workspace -- --include-ignored
 
 UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema   # accept a GraphQL schema change
 ```
 
-CI runs the full suite, Postgres tests included.
+CI runs the full suite, Postgres and S3 tests included.
 
 ## Writing tests
 
@@ -45,5 +45,7 @@ CI runs the full suite, Postgres tests included.
   - `refresh(user)` exchanges the refresh token.
   - `emails()` delivers the queued emails, as the server's worker does, and returns them; `emailed_token(to, "verify-email")` finds the token in the last such link.
 - To test who may do something, test both sides: someone a policy allows succeeds, and someone it does not gets a 403 (or a 404 for another person's data, or a 401 without a token).
+- S3 tests run against the S3Mock of `docker-compose.yml`, in its `bento-test` bucket, each under a prefix of its own. They are `#[ignore]`d like the Postgres tests.
+- An adapter that needs a directory can make it in its constructor: `local() => LocalBlobStore::new(tempfile::tempdir().expect("…").path())…`. The macro keeps the temporaries of a constructor until the check returns, and the directory is then removed.
 - Postgres tests use `#[sqlx::test(migrator = "<crate>::MIGRATOR")]`, which gives each test a fresh database with the module's migrations, and `#[ignore = "needs DATABASE_URL; run with --include-ignored"]` so the default run needs no database.
 - `unwrap()` is fine in tests (see `clippy.toml`). Prefer `expect("what was expected")` in helpers, where the message helps.

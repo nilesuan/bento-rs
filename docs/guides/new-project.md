@@ -19,7 +19,7 @@ This rewrites every `bento-rs` and `bento` in tracked files: the binary name, th
 
 ## 3. Keep or drop the example modules
 
-`identity`, `access` and `notifications` give the API accounts, sign-in, roles and email; most projects keep them. `identity` and `access` find users through `users-contracts`, so keep `users` as well, and extend it with your own profile fields.
+`identity`, `access` and `notifications` give the API accounts, sign-in, roles and email; most projects keep them. `files` stores uploads; keep it if users upload anything, and choose where contents go per environment (`FILES_STORAGE`: a directory, or an S3 bucket). To remove it, delete `modules/files` and its lines in the root `Cargo.toml`, `server/Cargo.toml`, `server/src/{modules,app,graphql,main}.rs` and `platform::config`, then update the schema snapshot. `identity` and `access` find users through `users-contracts`, so keep `users` as well, and extend it with your own profile fields.
 
 `orders` exists to show how modules talk and how use cases check the caller. Remove it once you have a module of your own:
 

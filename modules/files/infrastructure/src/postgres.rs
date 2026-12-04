@@ -1,0 +1,129 @@
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use files_domain::{
+    BlobKey, ContentType, File, FileError, FileId, FileName, FileRepository, OwnerId,
+};
+use kernel::{AppError, PageRequest};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// [`FileRepository`] backed by the `files.files` table.
+#[derive(Debug, Clone)]
+pub struct PgFileRepository {
+    pool: PgPool,
+}
+
+impl PgFileRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+/// The columns, in the order [`FileRow`] reads them.
+macro_rules! columns {
+    () => {
+        "id, owner_id, name, content_type, size_bytes, blob_key, created_at"
+    };
+}
+
+#[derive(sqlx::FromRow)]
+struct FileRow {
+    id: Uuid,
+    owner_id: Uuid,
+    name: String,
+    content_type: String,
+    size_bytes: i64,
+    blob_key: String,
+    created_at: DateTime<Utc>,
+}
+
+impl FileRow {
+    fn into_file(self) -> Result<File, AppError> {
+        let corrupt = |column: &str| {
+            AppError::internal(format!(
+                "files.files row {} has an invalid {column}",
+                self.id
+            ))
+        };
+        Ok(File::restore(
+            FileId::from_uuid(self.id),
+            OwnerId::from_uuid(self.owner_id),
+            FileName::parse(&self.name).map_err(|_| corrupt("name"))?,
+            ContentType::parse(&self.content_type).map_err(|_| corrupt("content_type"))?,
+            u64::try_from(self.size_bytes).map_err(|_| corrupt("size_bytes"))?,
+            BlobKey::parse(&self.blob_key).ok_or_else(|| corrupt("blob_key"))?,
+            self.created_at,
+        ))
+    }
+}
+
+#[async_trait]
+impl FileRepository for PgFileRepository {
+    async fn insert(&self, file: &File) -> Result<(), AppError> {
+        let size = i64::try_from(file.size_bytes()).map_err(AppError::internal)?;
+        sqlx::query(concat!(
+            "INSERT INTO files.files (",
+            columns!(),
+            ") VALUES ($1, $2, $3, $4, $5, $6, $7)"
+        ))
+        .bind(file.id().as_uuid())
+        .bind(file.owner_id().as_uuid())
+        .bind(file.name().as_str())
+        .bind(file.content_type().as_str())
+        .bind(size)
+        .bind(file.blob_key().as_str())
+        .bind(file.created_at())
+        .execute(&self.pool)
+        .await
+        .map_err(AppError::internal)?;
+        Ok(())
+    }
+
+    async fn find_by_id(&self, id: FileId) -> Result<Option<File>, AppError> {
+        sqlx::query_as::<_, FileRow>(concat!(
+            "SELECT ",
+            columns!(),
+            " FROM files.files WHERE id = $1"
+        ))
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(AppError::internal)?
+        .map(FileRow::into_file)
+        .transpose()
+    }
+
+    async fn list_by_owner(
+        &self,
+        owner_id: OwnerId,
+        page: PageRequest,
+    ) -> Result<Vec<File>, AppError> {
+        sqlx::query_as::<_, FileRow>(concat!(
+            "SELECT ",
+            columns!(),
+            " FROM files.files WHERE owner_id = $1 \
+             ORDER BY created_at, id LIMIT $2 OFFSET $3"
+        ))
+        .bind(owner_id.as_uuid())
+        .bind(i64::from(page.limit()))
+        .bind(i64::from(page.offset()))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(AppError::internal)?
+        .into_iter()
+        .map(FileRow::into_file)
+        .collect()
+    }
+
+    async fn delete(&self, id: FileId) -> Result<(), AppError> {
+        let result = sqlx::query("DELETE FROM files.files WHERE id = $1")
+            .bind(id.as_uuid())
+            .execute(&self.pool)
+            .await
+            .map_err(AppError::internal)?;
+        if result.rows_affected() == 0 {
+            return Err(FileError::NotFound.into());
+        }
+        Ok(())
+    }
+}

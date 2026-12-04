@@ -15,11 +15,13 @@ use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{Context, bail};
 use axum::http::HeaderName;
+use files_domain::BlobStore;
+use files_infrastructure::{LocalBlobStore, S3BlobStore, S3Settings};
 use kernel::{Actor, SystemClock};
 use notifications_domain::EmailSender;
 use notifications_infrastructure::{LogEmailSender, SmtpEmailSender};
 use platform::{
-    config::{Config, MailTransport},
+    config::{Config, FileStorage, MailTransport},
     database, telemetry,
 };
 use server::{App, ClientIp, Modules, Settings, deliver_notifications, migrators};
@@ -97,8 +99,8 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-/// The modules, wired to Postgres and to the configured mail transport.
-/// Installs the built-in roles and policies.
+/// The modules, wired to Postgres and to the configured mail transport and
+/// file storage. Installs the built-in roles and policies.
 async fn modules(config: &Config, pool: PgPool) -> anyhow::Result<Modules> {
     let email: Arc<dyn EmailSender> = match config.mail.transport {
         MailTransport::Smtp => Arc::new(
@@ -108,7 +110,33 @@ async fn modules(config: &Config, pool: PgPool) -> anyhow::Result<Modules> {
         MailTransport::Log => Arc::new(LogEmailSender),
     };
     let settings = Settings::from_config(config)?;
-    Modules::postgres(pool, email, &settings, Arc::new(SystemClock)).await
+    Modules::postgres(
+        pool,
+        email,
+        blob_store(config)?,
+        &settings,
+        Arc::new(SystemClock),
+    )
+    .await
+}
+
+/// Where file contents are kept: `FILES_STORAGE`. Swapping one for another
+/// changes nothing else; every store passes the same contract.
+fn blob_store(config: &Config) -> anyhow::Result<Arc<dyn BlobStore>> {
+    Ok(match &config.files.storage {
+        FileStorage::Local { dir } => Arc::new(
+            LocalBlobStore::new(dir)
+                .with_context(|| format!("creating FILES_LOCAL_DIR {}", dir.display()))?,
+        ),
+        FileStorage::S3(s3) => Arc::new(
+            S3BlobStore::from_env(&S3Settings {
+                bucket: s3.bucket.clone(),
+                prefix: s3.prefix.clone(),
+                endpoint: s3.endpoint.clone(),
+            })
+            .context("setting up S3 file storage (FILES_S3_*, AWS_*)")?,
+        ),
+    })
 }
 
 /// Serves HTTP and delivers notifications until Ctrl-C or SIGTERM.
@@ -131,6 +159,7 @@ async fn serve(modules: Modules, pool: PgPool, config: &Config) -> anyhow::Resul
         database: Some(pool),
         request_timeout: config.http.request_timeout,
         client_ip,
+        max_upload_bytes: config.files.max_bytes,
     };
     let addr = config.http.addr();
     let listener = tokio::net::TcpListener::bind(addr)

@@ -24,6 +24,10 @@ pub const PASSWORD: &str = "correct horse battery staple";
 /// proxy: requests sent in-process have no TCP peer.
 pub const CLIENT_IP_HEADER: &str = "x-forwarded-for";
 
+/// The largest upload the test app accepts, kept small so that a test can
+/// go over it cheaply.
+pub const MAX_UPLOAD_BYTES: usize = 64 * 1024;
+
 /// The app, driven in-process through `tower::ServiceExt::oneshot`.
 pub struct TestApp {
     router: Router,
@@ -40,6 +44,36 @@ pub struct TestResponse {
     pub content_type: Option<String>,
     pub headers: HeaderMap,
     pub body: Value,
+}
+
+/// A response whose body is not JSON, such as a download.
+#[derive(Debug)]
+pub struct RawResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+impl RawResponse {
+    /// The response with its body parsed as JSON.
+    pub fn json(self) -> TestResponse {
+        let content_type = self
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = if self.body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&self.body).expect("JSON body")
+        };
+        TestResponse {
+            status: self.status,
+            content_type,
+            headers: self.headers,
+            body,
+        }
+    }
 }
 
 /// A signed-in user and their tokens.
@@ -81,6 +115,7 @@ impl TestApp {
             database: None,
             request_timeout: Duration::from_secs(30),
             client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
+            max_upload_bytes: MAX_UPLOAD_BYTES,
         }
         .router();
         Self {
@@ -159,6 +194,31 @@ impl TestApp {
             .await
     }
 
+    /// POSTs `content` as the raw body, as `user`, with `content_type` as
+    /// its `Content-Type` if given.
+    pub async fn upload_as(
+        &self,
+        user: &TestUser,
+        uri: &str,
+        content_type: Option<&str>,
+        content: &[u8],
+    ) -> TestResponse {
+        let mut headers = vec![(header::AUTHORIZATION, bearer(user))];
+        if let Some(content_type) = content_type {
+            headers.push((header::CONTENT_TYPE, content_type.to_owned()));
+        }
+        self.send_raw(Method::POST, uri, Body::from(content.to_vec()), &headers)
+            .await
+            .json()
+    }
+
+    /// GETs a body that is not JSON, such as a file's content, as `user`.
+    pub async fn download_as(&self, user: &TestUser, uri: &str) -> RawResponse {
+        let headers = [(header::AUTHORIZATION, bearer(user))];
+        self.send_raw(Method::GET, uri, Body::empty(), &headers)
+            .await
+    }
+
     /// Runs a GraphQL operation anonymously and returns the whole response
     /// (`{ "data": ..., "errors": [...] }`).
     pub async fn graphql(&self, query: &str, variables: Value) -> Value {
@@ -234,6 +294,30 @@ impl TestApp {
         self.user_with_role(email, "admin").await
     }
 
+    /// Creates a policy as `admin` and attaches it to `role`, creating the
+    /// role if needed. It applies from its holders' next request.
+    pub async fn grant(&self, admin: &TestUser, role: &str, policy: &str, document: Value) {
+        let put = self
+            .put_json_as(
+                admin,
+                &format!("/api/v1/policies/{policy}"),
+                json!({ "description": "Test policy.", "document": document }),
+            )
+            .await;
+        assert_eq!(put.status, StatusCode::OK, "{put:?}");
+        let roles = self.get_as(admin, "/api/v1/roles").await;
+        if !names(&roles.body).contains(&role) {
+            let created = self
+                .put_json_as(admin, &format!("/api/v1/roles/{role}"), json!({}))
+                .await;
+            assert_eq!(created.status, StatusCode::OK, "{created:?}");
+        }
+        let attached = self
+            .put_as(admin, &format!("/api/v1/roles/{role}/policies/{policy}"))
+            .await;
+        assert_eq!(attached.status, StatusCode::NO_CONTENT, "{attached:?}");
+    }
+
     /// Delivers the queued emails, as the server's worker does, and returns
     /// every email delivered so far.
     pub async fn emails(&self) -> Vec<Email> {
@@ -282,7 +366,7 @@ impl TestApp {
         self.send_with(method, uri, body, &headers).await
     }
 
-    /// Sends any request, with these headers.
+    /// Sends any request, with these headers and a JSON body if given.
     pub async fn send_with(
         &self,
         method: Method,
@@ -290,17 +374,29 @@ impl TestApp {
         body: Option<String>,
         headers: &[(HeaderName, String)],
     ) -> TestResponse {
-        let mut request = Request::builder().method(method).uri(uri);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
+        let mut headers = headers.to_vec();
         let body = match body {
             Some(body) => {
-                request = request.header(header::CONTENT_TYPE, "application/json");
+                headers.push((header::CONTENT_TYPE, "application/json".to_owned()));
                 Body::from(body)
             }
             None => Body::empty(),
         };
+        self.send_raw(method, uri, body, &headers).await.json()
+    }
+
+    /// Sends any request, with these headers, and returns the body as it is.
+    pub async fn send_raw(
+        &self,
+        method: Method,
+        uri: &str,
+        body: Body,
+        headers: &[(HeaderName, String)],
+    ) -> RawResponse {
+        let mut request = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
         let response = self
             .router
             .clone()
@@ -310,25 +406,15 @@ impl TestApp {
 
         let status = response.status();
         let headers = response.headers().clone();
-        let content_type = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let bytes = response
+        let body = response
             .into_body()
             .collect()
             .await
             .expect("readable body")
-            .to_bytes();
-        let body = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes).expect("JSON body")
-        };
-        TestResponse {
+            .to_bytes()
+            .to_vec();
+        RawResponse {
             status,
-            content_type,
             headers,
             body,
         }
@@ -337,4 +423,13 @@ impl TestApp {
 
 fn bearer(user: &TestUser) -> String {
     format!("Bearer {}", user.access_token)
+}
+
+/// The `name` of each item of a JSON list, such as roles or policies.
+pub fn names(list: &Value) -> Vec<&str> {
+    list.as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .collect()
 }

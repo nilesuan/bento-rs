@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-04
+- Extended by [0011](0011-file-storage.md): the `TooLarge` kind (HTTP 413)
 
 ## Context
 

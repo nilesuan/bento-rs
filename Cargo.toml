@@ -29,6 +29,10 @@ members = [
     "modules/notifications/domain",
     "modules/notifications/application",
     "modules/notifications/infrastructure",
+    "modules/files/domain",
+    "modules/files/application",
+    "modules/files/infrastructure",
+    "modules/files/api",
     "xtask",
 ]
 
@@ -67,6 +71,10 @@ notifications-contracts = { path = "modules/notifications/contracts" }
 notifications-domain = { path = "modules/notifications/domain" }
 notifications-application = { path = "modules/notifications/application" }
 notifications-infrastructure = { path = "modules/notifications/infrastructure" }
+files-domain = { path = "modules/files/domain" }
+files-application = { path = "modules/files/application" }
+files-infrastructure = { path = "modules/files/infrastructure" }
+files-api = { path = "modules/files/api" }
 
 # External crates. Add new ones here and use `{ workspace = true }` in members.
 anyhow = "1.0.105"
@@ -88,6 +96,9 @@ lettre = { version = "0.11.25", default-features = false, features = [
     "smtp-transport",
     "tokio1-rustls-tls",
 ] }
+# S3, and any service with the same API. `aws` brings reqwest with rustls
+# and the aws-lc-rs crypto provider.
+object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11.3"
@@ -101,6 +112,7 @@ sqlx = { version = "0.9.1", default-features = false, features = [
     "tls-rustls-ring-webpki",
     "uuid",
 ] }
+tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5.3", features = ["util"] }

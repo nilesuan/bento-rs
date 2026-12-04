@@ -1,0 +1,19 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "YourOwnFiles",
+      "Effect": "Allow",
+      "Action": [
+        "files:UploadFile",
+        "files:GetFile",
+        "files:ListFiles",
+        "files:DeleteFile"
+      ],
+      "Resource": "files:file/*",
+      "Condition": {
+        "StringEquals": { "files:OwnerId": "${principal:Id}" }
+      }
+    }
+  ]
+}
