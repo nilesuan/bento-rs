@@ -11,14 +11,17 @@ use features_infrastructure::{InMemoryFeatureStore, PgFeatureStore};
 use files_application::FilesUseCases;
 use files_domain::{BlobStore, FileRepository};
 use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepository};
-use identity_application::{IdentityPorts, IdentityUseCases, SessionSettings};
+use identity_application::{IdentityPorts, IdentityUseCases, ProviderPorts, SessionSettings};
 use identity_domain::{
-    CredentialRepository, OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository,
+    CredentialRepository, ExternalIdentityRepository, OneTimeTokenRepository, PasswordHasher,
+    RefreshTokenRepository,
 };
 use identity_infrastructure::{
     Argon2PasswordHasher, EmailIdentityMailer, InMemoryCredentialRepository,
-    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, JwtAccessTokens,
-    PgCredentialRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository,
+    InMemoryExternalIdentityRepository, InMemoryOneTimeTokenRepository,
+    InMemoryRefreshTokenRepository, JwtAccessTokens, OidcSettings, OidcTokens,
+    PgCredentialRepository, PgExternalIdentityRepository, PgOneTimeTokenRepository,
+    PgRefreshTokenRepository,
 };
 use kernel::{Clock, FeatureFlags};
 use notifications_application::{NotificationsUseCases, NotifierService};
@@ -30,7 +33,7 @@ use orders_domain::{CustomerDirectory, OrderRepository};
 use orders_infrastructure::{CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository};
 use platform::{
     cache::{Cache, MemoryCache},
-    config::Config,
+    config::{AuthConfig, Config},
     database::Database,
     resources::Resources,
 };
@@ -88,16 +91,30 @@ pub fn feature_catalog() -> anyhow::Result<FeatureCatalog> {
         .context("the modules' feature declarations are inconsistent")
 }
 
-/// What the modules take from the configuration. Not `Debug`: it holds
+/// What the modules take from the configuration. Not `Debug`: it may hold
 /// the JWT secret.
 #[derive(Clone)]
 pub struct Settings {
-    pub sessions: SessionSettings,
-    /// Signs access tokens. At least 32 bytes.
-    pub jwt_secret: String,
-    pub jwt_issuer: String,
+    /// Who keeps the accounts.
+    pub authentication: Authentication,
     /// The web app that links in emails point to.
     pub web_url: String,
+}
+
+/// Who keeps the accounts, and signs the tokens that callers send
+/// (`AUTH_PROVIDER`).
+#[derive(Clone)]
+pub enum Authentication {
+    /// This server: people sign up and in with a password, and it signs
+    /// their access tokens.
+    Builtin {
+        sessions: SessionSettings,
+        /// Signs access tokens. At least 32 bytes.
+        jwt_secret: String,
+        jwt_issuer: String,
+    },
+    /// An identity provider, whose tokens are checked over OpenID Connect.
+    Provider(OidcSettings),
 }
 
 impl Settings {
@@ -105,28 +122,51 @@ impl Settings {
         let ttl = |duration, name| {
             TimeDelta::from_std(duration).with_context(|| format!("{name} is too large"))
         };
-        Ok(Self {
-            sessions: SessionSettings {
-                access_token_ttl: ttl(config.auth.access_token_ttl, "AUTH_ACCESS_TOKEN_TTL_SECS")?,
-                refresh_token_ttl: ttl(
-                    config.auth.refresh_token_ttl,
-                    "AUTH_REFRESH_TOKEN_TTL_SECS",
-                )?,
+        let authentication = match &config.auth {
+            AuthConfig::Builtin(auth) => Authentication::Builtin {
+                sessions: SessionSettings {
+                    access_token_ttl: ttl(auth.access_token_ttl, "AUTH_ACCESS_TOKEN_TTL_SECS")?,
+                    refresh_token_ttl: ttl(auth.refresh_token_ttl, "AUTH_REFRESH_TOKEN_TTL_SECS")?,
+                },
+                jwt_secret: auth.jwt_secret.clone(),
+                jwt_issuer: auth.jwt_issuer.clone(),
             },
-            jwt_secret: config.auth.jwt_secret.clone(),
-            jwt_issuer: config.auth.jwt_issuer.clone(),
+            AuthConfig::Oidc(oidc) => Authentication::Provider(OidcSettings {
+                issuer: oidc.issuer.clone(),
+                audience: oidc.audience.clone(),
+                audience_claim: oidc.audience_claim.clone(),
+                subject_claim: oidc.subject_claim.clone(),
+                email_claim: oidc.email_claim.clone(),
+                email_verified_claim: oidc.email_verified_claim.clone(),
+                name_claim: oidc.name_claim.clone(),
+                jwks_url: oidc.jwks_url.clone(),
+            }),
+        };
+        Ok(Self {
+            authentication,
             web_url: config.http.web_url.clone(),
         })
     }
 
-    /// For tests and demos. The secret is public: never use it to serve
-    /// real users.
+    /// For tests and demos: this server keeps the accounts, and signs
+    /// tokens with a secret that is public. Never use it to serve real
+    /// users.
     pub fn for_tests() -> Self {
         Self {
-            sessions: SessionSettings::default(),
-            jwt_secret: "a public secret, for tests and demos only".to_owned(),
-            jwt_issuer: "bento".to_owned(),
+            authentication: Authentication::Builtin {
+                sessions: SessionSettings::default(),
+                jwt_secret: "a public secret, for tests and demos only".to_owned(),
+                jwt_issuer: "bento".to_owned(),
+            },
             web_url: "http://localhost:3000".to_owned(),
+        }
+    }
+
+    /// The same settings, with `provider` keeping the accounts.
+    pub fn with_provider(self, provider: OidcSettings) -> Self {
+        Self {
+            authentication: Authentication::Provider(provider),
+            ..self
         }
     }
 }
@@ -149,6 +189,7 @@ struct Adapters {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
     passwords: Arc<dyn PasswordHasher>,
+    external_identities: Arc<dyn ExternalIdentityRepository>,
 }
 
 impl Modules {
@@ -182,8 +223,9 @@ impl Modules {
             policy_source: Arc::new(access),
             credentials: Arc::new(PgCredentialRepository::new(identity.clone())),
             refresh_tokens: Arc::new(PgRefreshTokenRepository::new(identity.clone())),
-            one_time_tokens: Arc::new(PgOneTimeTokenRepository::new(identity)),
+            one_time_tokens: Arc::new(PgOneTimeTokenRepository::new(identity.clone())),
             passwords: Arc::new(Argon2PasswordHasher::recommended()),
+            external_identities: Arc::new(PgExternalIdentityRepository::new(identity)),
         };
         Self::wire(adapters, settings, clock).await
     }
@@ -193,6 +235,19 @@ impl Modules {
     /// and for trying the API without a database. Every email goes to
     /// `email` once delivered.
     pub async fn in_memory(email: Arc<dyn EmailSender>, clock: Arc<dyn Clock>) -> Self {
+        Self::in_memory_with(&Settings::for_tests(), email, clock)
+            .await
+            .expect("the in-memory modules start")
+    }
+
+    /// Everything in memory, as [`Modules::in_memory`], with `settings`,
+    /// such as an identity provider's. Fails if the provider cannot be
+    /// reached.
+    pub async fn in_memory_with(
+        settings: &Settings,
+        email: Arc<dyn EmailSender>,
+        clock: Arc<dyn Clock>,
+    ) -> anyhow::Result<Self> {
         let access = InMemoryAccessStore::default();
         let adapters = Adapters {
             users: Arc::new(InMemoryUserRepository::default()),
@@ -210,10 +265,9 @@ impl Modules {
             refresh_tokens: Arc::new(InMemoryRefreshTokenRepository::default()),
             one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::default()),
             passwords: Arc::new(Argon2PasswordHasher::insecure_fast()),
+            external_identities: Arc::new(InMemoryExternalIdentityRepository::default()),
         };
-        Self::wire(adapters, &Settings::for_tests(), clock)
-            .await
-            .expect("the in-memory modules start")
+        Self::wire(adapters, settings, clock).await
     }
 
     async fn wire(
@@ -295,25 +349,54 @@ impl Modules {
 
         // identity: its accounts are the users module's users, and its
         // emails go to the notifications module's outbox, through bridges.
-        let access_tokens =
-            JwtAccessTokens::new(settings.jwt_secret.as_bytes(), &settings.jwt_issuer)
-                .context("invalid AUTH_JWT_SECRET")?;
-        let identity = IdentityUseCases::new(
-            &IdentityPorts {
-                credentials: adapters.credentials,
-                refresh_tokens: adapters.refresh_tokens,
-                one_time_tokens: adapters.one_time_tokens,
-                passwords: adapters.passwords,
-                access_tokens: Arc::new(access_tokens),
-                accounts: Arc::new(UsersAccounts::new(user_directory.clone(), user_registry)),
-                mailer: Arc::new(EmailIdentityMailer::new(
-                    Arc::new(NotificationsEmailOutbox::new(notifier)),
-                    &settings.web_url,
-                )),
-                clock,
-            },
-            settings.sessions,
-        );
+        // It keeps the accounts, or an identity provider does.
+        let accounts = Arc::new(UsersAccounts::new(user_directory.clone(), user_registry));
+        let identity = match &settings.authentication {
+            Authentication::Builtin {
+                sessions,
+                jwt_secret,
+                jwt_issuer,
+            } => {
+                let access_tokens = JwtAccessTokens::new(jwt_secret.as_bytes(), jwt_issuer)
+                    .context("invalid AUTH_JWT_SECRET")?;
+                IdentityUseCases::new(
+                    &IdentityPorts {
+                        credentials: adapters.credentials,
+                        refresh_tokens: adapters.refresh_tokens,
+                        one_time_tokens: adapters.one_time_tokens,
+                        passwords: adapters.passwords,
+                        access_tokens: Arc::new(access_tokens),
+                        accounts,
+                        mailer: Arc::new(EmailIdentityMailer::new(
+                            Arc::new(NotificationsEmailOutbox::new(notifier)),
+                            &settings.web_url,
+                        )),
+                        clock,
+                    },
+                    *sessions,
+                )
+            }
+            Authentication::Provider(provider) => {
+                let tokens = OidcTokens::discover(provider.clone())
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "setting up the identity provider {} (AUTH_OIDC_ISSUER)",
+                            provider.issuer
+                        )
+                    })?;
+                tracing::info!(
+                    issuer = %provider.issuer,
+                    "the identity provider keeps the accounts"
+                );
+                IdentityUseCases::with_provider(&ProviderPorts {
+                    tokens: Arc::new(tokens),
+                    identities: adapters.external_identities,
+                    accounts,
+                    clock,
+                })
+            }
+        };
 
         Ok(Self {
             users,

@@ -7,9 +7,15 @@
 //! [`RefreshToken`], which buys new tokens and works only once. Links in
 //! emails carry [`OneTimeToken`]s. Tokens are stored as SHA-256 hashes, so
 //! the database holds no secret that works.
+//!
+//! Or an identity provider keeps the accounts instead (`external`): it signs
+//! users in, the server checks its tokens ([`ExternalTokens`]), and each of
+//! its users gets an account here the first time they call, linked to their
+//! [`ExternalIdentity`].
 
 mod credential;
 mod error;
+mod external;
 mod one_time;
 mod password;
 mod ports;
@@ -18,11 +24,13 @@ mod token;
 
 pub use credential::Credential;
 pub use error::IdentityError;
+pub use external::{ExternalClaims, ExternalIdentity};
 pub use one_time::{OneTimeToken, TokenPurpose};
 pub use password::{Password, PasswordHash};
 pub use ports::{
-    AccessClaims, AccessTokens, Account, CredentialRepository, EmailOutbox, IdentityMailer,
-    OneTimeTokenRepository, OutgoingEmail, PasswordHasher, RefreshTokenRepository, UserAccounts,
+    AccessClaims, AccessTokens, Account, CredentialRepository, EmailOutbox,
+    ExternalIdentityRepository, ExternalTokens, IdentityMailer, OneTimeTokenRepository,
+    OutgoingEmail, PasswordHasher, RefreshTokenRepository, UserAccounts,
 };
 pub use session::{RefreshToken, RefreshTokenState, SessionId};
 pub use token::{SecretToken, TokenHash};

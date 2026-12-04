@@ -109,6 +109,8 @@ lettre = { version = "0.11.25", default-features = false, features = [
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
 # Redis, Valkey and services with the same protocol (ElastiCache, MemoryDB),
 # over TLS too (`rediss://`).
+# Fetches an identity provider's keys. The same TLS as the S3 client.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 redis = { version = "1.8.3", default-features = false, features = [
     "connection-manager",
     "tokio-comp",

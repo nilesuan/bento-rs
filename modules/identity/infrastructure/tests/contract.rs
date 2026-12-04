@@ -5,12 +5,14 @@
 
 use chrono::TimeDelta;
 use identity_domain::{
-    Credential, CredentialRepository, OneTimeToken, OneTimeTokenRepository, PasswordHash,
-    RefreshToken, RefreshTokenRepository, RefreshTokenState, SecretToken, SessionId, TokenPurpose,
+    Credential, CredentialRepository, ExternalIdentity, ExternalIdentityRepository, OneTimeToken,
+    OneTimeTokenRepository, PasswordHash, RefreshToken, RefreshTokenRepository, RefreshTokenState,
+    SecretToken, SessionId, TokenPurpose,
 };
 use identity_infrastructure::{
-    InMemoryCredentialRepository, InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository,
-    PgCredentialRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository,
+    InMemoryCredentialRepository, InMemoryExternalIdentityRepository,
+    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, PgCredentialRepository,
+    PgExternalIdentityRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository,
 };
 use kernel::{Clock, SystemClock};
 use platform::testing::with_read_only_reader;
@@ -144,6 +146,33 @@ async fn one_time_tokens_work_once(store: &dyn OneTimeTokenRepository) {
     assert!(other_purpose.is_usable_for(TokenPurpose::VerifyEmail, now));
 }
 
+async fn identities_are_linked_once(store: &dyn ExternalIdentityRepository) {
+    let now = SystemClock.now();
+    let identity = |issuer: &str, subject: &str| ExternalIdentity {
+        issuer: issuer.to_owned(),
+        subject: subject.to_owned(),
+    };
+    let ada = identity("https://issuer.example", "ada");
+    let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+    assert_eq!(store.find(&ada).await.expect("find"), None);
+
+    assert_eq!(store.link(&ada, first, now).await.expect("link"), first);
+    assert_eq!(
+        store.link(&ada, second, now).await.expect("link again"),
+        first,
+        "a link stays as it was made"
+    );
+
+    assert_eq!(store.find(&ada).await.expect("find"), Some(first));
+    for other in [
+        identity("https://issuer.example", "bob"),
+        identity("https://other.example", "ada"),
+        identity("https://issuer.example", "ADA"),
+    ] {
+        assert_eq!(store.find(&other).await.expect("find"), None, "{other:?}");
+    }
+}
+
 mod credentials {
     use super::*;
 
@@ -186,5 +215,20 @@ mod one_time_tokens {
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
         postgres(pool: PgPool) => PgOneTimeTokenRepository::new(with_read_only_reader(pool));
+    }
+}
+
+mod external_identities {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [identities_are_linked_once];
+
+        #[tokio::test]
+        in_memory() => InMemoryExternalIdentityRepository::default();
+
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PgExternalIdentityRepository::new(with_read_only_reader(pool));
     }
 }

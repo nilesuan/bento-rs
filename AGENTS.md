@@ -6,7 +6,7 @@ Instructions for AI coding agents working in this repository. Codex, Cursor, Cop
 
 bento-rs is a boilerplate for Rust APIs: a **modular monolith** shipped as one binary (`bento`), made of **clean-architecture modules**, serving **REST and GraphQL** from the same use cases.
 
-- `identity` (authentication: sign-up, sign-in, sessions, email verification, password reset), `access` (authorization: IAM-style policies, attached to roles), `features` (feature flags: every feature is off until an admin turns it on), `notifications` (email through an outbox) and `files` (uploads: records in Postgres, contents in a directory or S3) are building blocks that projects keep.
+- `identity` (authentication: sign-up, sign-in, sessions, email verification, password reset; or an identity provider's tokens, such as Firebase, Auth0, Cognito, Entra ID or Okta, over OpenID Connect), `access` (authorization: IAM-style policies, attached to roles), `features` (feature flags: every feature is off until an admin turns it on), `notifications` (email through an outbox) and `files` (uploads: records in Postgres, contents in a directory or S3) are building blocks that projects keep.
 - `users` and `orders` are examples that show every pattern, including ownership and policies with conditions. New projects keep and extend `users`, and replace `orders` with their own modules.
 
 Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tracing.
@@ -47,7 +47,7 @@ shared/kernel/           AppError and ErrorKind, Actor, the Authorizer and Featu
 shared/platform/         configuration (env vars), telemetry, each module's database (writer and reader)
                          and cache (the Cache port: memory, Redis), migration runner
 shared/web/              problem-details errors, GraphQL error mapping, Json/Path/Query/Bytes extractors, CurrentActor
-modules/identity/        authentication: credentials, sessions, email links
+modules/identity/        authentication: credentials, sessions, email links, or an identity provider's tokens (OIDC)
 modules/access/          authorization: IAM-style policies, roles, who holds them; implements Authorizer
 modules/features/        feature flags: who each feature is on for; implements FeatureFlags
 modules/notifications/   email outbox and delivery (SMS and push later)
@@ -120,6 +120,10 @@ Walkthrough with code: [docs/guides/add-a-use-case.md](docs/guides/add-a-use-cas
 1. Implement the port in `modules/<module>/infrastructure/src/<adapter>.rs`, such as an `AzureBlobStore` for `files_domain::BlobStore`, and export it from `lib.rs`.
 2. Add it to the port's contract, `infrastructure/tests/contract.rs`: one more line in `kernel::contract_tests!`, with the attributes it needs (`#[ignore = "needs …"]` for an external service) and its constructor. It may replace the others once it passes every check.
 3. Choose it in `server`: `src/main.rs` builds the adapters that depend on configuration (`blob_store`, the email sender), `src/modules.rs` the rest. Add its settings to `platform::config` and `.env.example`.
+
+### Use an identity provider
+
+Set `AUTH_PROVIDER=oidc`, `AUTH_OIDC_ISSUER` and `AUTH_OIDC_AUDIENCE`, and name the provider's claims if they differ from the defaults. No code changes: [docs/guides/use-an-identity-provider.md](docs/guides/use-an-identity-provider.md) has the settings for Firebase, Auth0, Cognito, Entra ID, Okta and Keycloak. Never link users by email address, and test with `identity_infrastructure::testing::FakeProvider`, as `server/tests/api/provider.rs` does.
 
 ### Cache something
 

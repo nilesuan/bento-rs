@@ -35,11 +35,12 @@ Then add your own modules: [add-a-module.md](add-a-module.md).
 
 ## 4. Configure sign-in and email
 
-- **`AUTH_JWT_SECRET`** signs access tokens. The one in `.env.example` is public: give every deployed environment its own, at least 32 bytes (`openssl rand -base64 48`), kept in your secret store.
+- **Who keeps the accounts**: this server, by default, or an identity provider such as Firebase, Auth0, Cognito, Entra ID or Okta (`AUTH_PROVIDER=oidc`). Decide before real users arrive: switching later means linking every existing user to their identity at the provider. See [use-an-identity-provider.md](use-an-identity-provider.md).
+- **`AUTH_JWT_SECRET`** signs access tokens, when this server keeps the accounts. The one in `.env.example` is public: give every deployed environment its own, at least 32 bytes (`openssl rand -base64 48`), kept in your secret store.
 - **`APP_WEB_URL`** is your web app. Verification and password-reset emails link to its `/verify-email?token=…` and `/reset-password?token=…` pages, which post the token to `POST /api/v1/auth/verify-email` and `POST /api/v1/auth/reset-password`.
 - **`MAIL_SMTP_URL` and `MAIL_FROM`**: your email provider's SMTP relay (`smtps://user:password@smtp.example.com:465`) and a sender address on a domain set up for it (SPF and DKIM).
 - **Rate limiting**: put it in front of `/api/v1/auth/*` (at a proxy or gateway, or as a tower layer) before real users arrive. It is not included.
-- **The first admin**: sign up, then run `my-api grant-role you@example.com admin` against the database (`cargo run -p server -- grant-role …` in development). If admins ever lock themselves out, `my-api attach-policy admin AdministratorAccess` restores their access.
+- **The first admin**: sign up (with a provider, call the API once with its token), then run `my-api grant-role you@example.com admin` against the database (`cargo run -p server -- grant-role …` in development). If admins ever lock themselves out, `my-api attach-policy admin AdministratorAccess` restores their access.
 - **Behind a reverse proxy**, set `APP_CLIENT_IP_HEADER` to the header that carries the client's address (`X-Forwarded-For`), so that policies see it as `request:SourceIp`. Only do so when the proxy always sets that header.
 
 See [Configuration](../architecture.md#configuration) for every variable.
@@ -49,7 +50,7 @@ See [Configuration](../architecture.md#configuration) for every variable.
 - Rewrite `README.md` for your project.
 - Check the copyright holder in `LICENSE`, or replace the license.
 - Update the first section of `AGENTS.md` ("What this is") so agents know what the product does.
-- Keep `docs/adr/`. The records explain the architecture you inherited. Add your own from `0011` on.
+- Keep `docs/adr/`. The records explain the architecture you inherited. Number your own after the last of them.
 
 ## 6. Check and push
 

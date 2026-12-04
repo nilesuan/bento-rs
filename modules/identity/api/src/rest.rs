@@ -14,7 +14,8 @@ use crate::dto::{
 };
 
 /// The identity REST routes, mounted by `server`. None needs an access
-/// token except `resend-verification`.
+/// token except `resend-verification`. When an identity provider keeps the
+/// accounts, each answers 404 `identity.provider_managed`.
 ///
 /// - `POST /api/v1/auth/sign-up` creates an account and signs in (201)
 /// - `POST /api/v1/auth/sign-in` starts a session
@@ -57,7 +58,11 @@ async fn sign_up(
     State(use_cases): State<IdentityUseCases>,
     Json(request): Json<SignUpRequest>,
 ) -> ApiResult<Response> {
-    let session = use_cases.sign_up.execute(request.into()).await?;
+    let session = use_cases
+        .accounts()?
+        .sign_up
+        .execute(request.into())
+        .await?;
     Ok(tokens(StatusCode::CREATED, session))
 }
 
@@ -65,7 +70,11 @@ async fn sign_in(
     State(use_cases): State<IdentityUseCases>,
     Json(request): Json<SignInRequest>,
 ) -> ApiResult<Response> {
-    let session = use_cases.sign_in.execute(request.into()).await?;
+    let session = use_cases
+        .accounts()?
+        .sign_in
+        .execute(request.into())
+        .await?;
     Ok(tokens(StatusCode::OK, session))
 }
 
@@ -74,6 +83,7 @@ async fn refresh(
     Json(request): Json<RefreshTokenRequest>,
 ) -> ApiResult<Response> {
     let session = use_cases
+        .accounts()?
         .refresh_session
         .execute(&request.refresh_token)
         .await?;
@@ -84,7 +94,11 @@ async fn sign_out(
     State(use_cases): State<IdentityUseCases>,
     Json(request): Json<RefreshTokenRequest>,
 ) -> ApiResult<StatusCode> {
-    use_cases.sign_out.execute(&request.refresh_token).await?;
+    use_cases
+        .accounts()?
+        .sign_out
+        .execute(&request.refresh_token)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -92,7 +106,11 @@ async fn verify_email(
     State(use_cases): State<IdentityUseCases>,
     Json(request): Json<LinkTokenRequest>,
 ) -> ApiResult<StatusCode> {
-    use_cases.verify_email.execute(&request.token).await?;
+    use_cases
+        .accounts()?
+        .verify_email
+        .execute(&request.token)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -100,7 +118,11 @@ async fn resend_verification(
     State(use_cases): State<IdentityUseCases>,
     CurrentActor(actor): CurrentActor,
 ) -> ApiResult<StatusCode> {
-    use_cases.resend_email_verification.execute(&actor).await?;
+    use_cases
+        .accounts()?
+        .resend_email_verification
+        .execute(&actor)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -109,6 +131,7 @@ async fn request_password_reset(
     Json(request): Json<EmailRequest>,
 ) -> ApiResult<StatusCode> {
     use_cases
+        .accounts()?
         .request_password_reset
         .execute(&request.email)
         .await?;
@@ -119,6 +142,10 @@ async fn reset_password(
     State(use_cases): State<IdentityUseCases>,
     Json(request): Json<ResetPasswordRequest>,
 ) -> ApiResult<StatusCode> {
-    use_cases.reset_password.execute(request.into()).await?;
+    use_cases
+        .accounts()?
+        .reset_password
+        .execute(request.into())
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }

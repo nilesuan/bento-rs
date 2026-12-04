@@ -19,6 +19,7 @@ kernel::contract_tests! {
     checks: [
         stores_and_finds_users,
         reports_a_duplicate_email_as_email_taken,
+        refuses_a_second_user_with_the_same_id,
         lists_users_oldest_first,
         pages_through_users,
     ];
@@ -81,6 +82,30 @@ async fn reports_a_duplicate_email_as_email_taken(users: &dyn UserRepository) {
         .expect_err("duplicate");
 
     assert_eq!(err.code(), AppError::from(UserError::EmailTaken).code());
+}
+
+async fn refuses_a_second_user_with_the_same_id(users: &dyn UserRepository) {
+    let ada = user("ada@example.com");
+    users.insert(&ada).await.expect("first insert");
+    let bob = User::register_with_id(
+        ada.id(),
+        Email::parse("bob@example.com").expect("valid email"),
+        UserName::parse("Bob").expect("valid name"),
+        SystemClock.now(),
+    );
+
+    let err = users.insert(&bob).await.expect_err("duplicate id");
+
+    assert_ne!(
+        err.code(),
+        AppError::from(UserError::EmailTaken).code(),
+        "the email is free; the id is not"
+    );
+    assert_eq!(users.find_by_id(ada.id()).await.expect("by id"), Some(ada));
+    assert_eq!(
+        users.find_by_email(bob.email()).await.expect("by email"),
+        None
+    );
 }
 
 async fn lists_users_oldest_first(users: &dyn UserRepository) {

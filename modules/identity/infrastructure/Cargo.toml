@@ -1,6 +1,6 @@
 [package]
 name = "identity-infrastructure"
-description = "Adapters for the identity domain's ports: Argon2 password hashing, JWT access tokens, Postgres and in-memory stores, the users/access/notifications adapters, and the module's migrations."
+description = "Adapters for the identity domain's ports: Argon2 password hashing, JWT access tokens, an identity provider's tokens (OpenID Connect), Postgres and in-memory stores, the identity emails, and the module's migrations."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,13 +16,24 @@ argon2.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 jsonwebtoken.workspace = true
+reqwest.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tracing.workspace = true
 uuid.workspace = true
+# For `testing`.
+getrandom = { workspace = true, optional = true }
+
+[features]
+# `testing::FakeProvider`: an identity provider on 127.0.0.1, for tests.
+testing = ["dep:getrandom"]
 
 [dev-dependencies]
+base64.workspace = true
+getrandom.workspace = true
 kernel = { workspace = true, features = ["testing"] }
 platform = { workspace = true, features = ["testing"] }
 

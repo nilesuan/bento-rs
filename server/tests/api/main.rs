@@ -7,6 +7,7 @@ mod features;
 mod files;
 mod graphql;
 mod identity;
+mod provider;
 mod rest;
 mod schema;
 mod support;

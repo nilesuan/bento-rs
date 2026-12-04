@@ -1,6 +1,7 @@
 //! Adapters for the identity domain's ports.
 //!
 //! - Passwords: [`Argon2PasswordHasher`]. Access tokens: [`JwtAccessTokens`].
+//! - An identity provider's tokens: [`OidcTokens`] (OpenID Connect).
 //! - Stores: `Pg*Repository` (Postgres) and `InMemory*Repository`.
 //! - Emails: [`EmailIdentityMailer`] writes them and posts them to the
 //!   `EmailOutbox` port.
@@ -12,16 +13,24 @@
 mod jwt;
 mod mailer;
 mod memory;
+mod oidc;
 mod passwords;
 mod postgres;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 pub use jwt::{AccessTokenSetupError, JwtAccessTokens};
 pub use mailer::EmailIdentityMailer;
 pub use memory::{
-    InMemoryCredentialRepository, InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository,
+    InMemoryCredentialRepository, InMemoryExternalIdentityRepository,
+    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository,
 };
+pub use oidc::{OidcSettings, OidcSetupError, OidcTokens};
 pub use passwords::Argon2PasswordHasher;
-pub use postgres::{PgCredentialRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository};
+pub use postgres::{
+    PgCredentialRepository, PgExternalIdentityRepository, PgOneTimeTokenRepository,
+    PgRefreshTokenRepository,
+};
 
 use sqlx::migrate::Migrator;
 

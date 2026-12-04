@@ -58,12 +58,10 @@ impl UserRepository for PgUserRepository {
         .bind(user.created_at())
         .execute(self.db.writer())
         .await
-        .map_err(|err| {
-            if is_unique_violation(&err) {
-                UserError::EmailTaken.into()
-            } else {
-                AppError::internal(err)
-            }
+        .map_err(|err| match unique_violation(&err) {
+            // The other unique constraint is the email's.
+            Some(constraint) if constraint != "users_pkey" => UserError::EmailTaken.into(),
+            _ => AppError::internal(err),
         })?;
         Ok(())
     }
@@ -109,7 +107,9 @@ impl UserRepository for PgUserRepository {
     }
 }
 
-fn is_unique_violation(err: &sqlx::Error) -> bool {
-    err.as_database_error()
-        .is_some_and(|db| db.is_unique_violation())
+/// The constraint that `err` violates, if it is a unique violation.
+fn unique_violation(err: &sqlx::Error) -> Option<&str> {
+    let db = err.as_database_error()?;
+    db.is_unique_violation()
+        .then(|| db.constraint().unwrap_or_default())
 }

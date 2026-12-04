@@ -39,6 +39,10 @@ pub struct Auth {
 /// as signing in or refreshing must keep working when a client sends a
 /// stale token. Such a request that ends in a 401 says why, in the
 /// `WWW-Authenticate` header (RFC 6750).
+///
+/// A good token that cannot be given an account, such as an identity
+/// provider's without an email address (`identity.email_required`, 403),
+/// ends the request with that error, as an internal error does.
 pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next: Next) -> Response {
     let mut token_refused = false;
     let actor = match request.headers().get(header::AUTHORIZATION) {
@@ -50,16 +54,22 @@ pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next:
             }
             Some(token) => match auth.authenticate.execute(token).await {
                 Ok(actor) => actor,
-                Err(err) if err.kind() == ErrorKind::Internal => {
-                    return ApiError(err).into_response();
-                }
-                Err(err) => {
+                Err(err) if err.kind() == ErrorKind::Unauthorized => {
                     tracing::debug!(
                         reason = err.code(),
                         "access token refused; caller is anonymous"
                     );
                     token_refused = true;
                     Actor::anonymous()
+                }
+                Err(err) => {
+                    if err.kind() != ErrorKind::Internal {
+                        tracing::info!(
+                            reason = err.code(),
+                            "no account for a good access token; request refused"
+                        );
+                    }
+                    return ApiError(err).into_response();
                 }
             },
         },

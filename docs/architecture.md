@@ -14,7 +14,7 @@ The [decision records](adr/) explain why each of these choices was made.
 
 | Module | Purpose | Keep it? |
 | --- | --- | --- |
-| `identity` | **Authentication**: sign-up, sign-in, sessions (access and refresh tokens), email verification, password reset. Passwords and tokens live here; users live in `users`. | Yes: it is the authentication most APIs need. |
+| `identity` | **Authentication**: sign-up, sign-in, sessions (access and refresh tokens), email verification, password reset. Or an identity provider keeps the accounts (Firebase, Auth0, Cognito, Entra ID, Okta, Keycloak), and identity checks its tokens. Passwords, tokens and links to providers live here; users live in `users`. | Yes: it is the authentication most APIs need. |
 | `access` | **Authorization**: IAM-style policies, the roles they are attached to, and who holds them. Decides what each caller may do. | Yes. |
 | `features` | **Feature flags**: which features are released, and to whom: everyone, a share of users or named users. Every feature is off until an admin turns it on. | Yes. |
 | `notifications` | Sends messages for other modules: email today (SMTP), with room for SMS and push. An outbox makes delivery reliable. | Yes. |
@@ -114,6 +114,8 @@ Adapters of a port are interchangeable because each passes the same contract: on
 
 The use cases take an `Arc<dyn BlobStore>`, and `server/src/main.rs` builds one from the configuration. Moving from a directory to S3 is a configuration change. Existing contents are not moved for you: a key is the file's name in the directory and the object's name after the prefix in the bucket, so copy them across before switching (`aws s3 sync data/files s3://<bucket>/<prefix> --exclude '.*'`). Until then, those files answer 500, and the log names each missing content. Another store, such as Azure Blob Storage, is one adapter and one more line in the contract's `contract_tests!`; when it passes, it can replace the others ([ADR 0011](adr/0011-file-storage.md)).
 
+Who keeps the accounts is chosen the same way. With `AUTH_PROVIDER=oidc`, identity's `ExternalTokens` port is answered by `OidcTokens`, for whichever provider `AUTH_OIDC_ISSUER` names: moving from Firebase to Cognito, or from Auth0 to Entra ID, changes the configuration and nothing else ([guide](guides/use-an-identity-provider.md)).
+
 ## Talking to another module
 
 Modules never depend on each other, not even in tests ([ADR 0014](adr/0014-independent-modules.md)), so each one builds, tests and can be removed or copied into another project on its own. When orders needs to know whether a customer exists:
@@ -179,7 +181,8 @@ sequenceDiagram
 ### Who is calling
 
 - **Signing in** returns an access token and a refresh token. The access token is a JWT (HS256) that lives 15 minutes and carries the user's id, so checking it needs no database query. The refresh token is a random secret, stored only as a SHA-256 hash, that buys a new pair once: using it again revokes the whole session ([ADR 0008](adr/0008-identity-module.md)).
-- **The caller** is a `kernel::Actor`: anonymous, a user, or the system, which is for the command line and background jobs and is never built from a request. It also carries the caller's address, from the TCP connection or, behind a proxy, from `APP_CLIENT_IP_HEADER`. `server/src/auth.rs` resolves it and stores it in the request. Handlers take it with `web::CurrentActor`, resolvers with `web::graphql_actor(ctx)`, and pass it to the use case. A missing, invalid or expired token makes the caller anonymous instead of failing the request, so that signing in and refreshing keep working when a client sends a stale token; a 401 then carries `WWW-Authenticate: Bearer error="invalid_token"`.
+- **Or an identity provider keeps the accounts** (`AUTH_PROVIDER=oidc`): clients sign in with Firebase, Auth0, Cognito, Entra ID, Okta, Keycloak or another OpenID Connect provider, and send its token. Identity checks the token against the provider's published keys, which it caches, and finds the user linked to the token's issuer and subject, creating the user on their first call. Users are never linked by email address. The account flows answer 404 `identity.provider_managed` ([ADR 0015](adr/0015-identity-providers.md), [guide](guides/use-an-identity-provider.md)).
+- **The caller** is a `kernel::Actor`: anonymous, a user, or the system, which is for the command line and background jobs and is never built from a request. It also carries the caller's address, from the TCP connection or, behind a proxy, from `APP_CLIENT_IP_HEADER`. `server/src/auth.rs` resolves it and stores it in the request. Handlers take it with `web::CurrentActor`, resolvers with `web::graphql_actor(ctx)`, and pass it to the use case. A missing, invalid or expired token makes the caller anonymous instead of failing the request, so that signing in and refreshing keep working when a client sends a stale token; a 401 then carries `WWW-Authenticate: Bearer error="invalid_token"`. A good token that cannot be given a user, such as a provider's without an email address, ends the request with the reason (`identity.email_required`, 403).
 
 ### What they may do
 
@@ -320,7 +323,7 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 
 `server` is the only crate that sees everything:
 
-- `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(resources, email, blobs, settings, clock)` in production, where `resources` holds each module's database and cache, and `Modules::in_memory(email, clock)` for tests and demos. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), `feature_catalog()` every feature the modules declare (`FEATURES`), and `migrations()` lists every module by name, with its migrations.
+- `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(resources, email, blobs, settings, clock)` in production, where `resources` holds each module's database and cache, and `Modules::in_memory(email, clock)` for tests and demos (`Modules::in_memory_with(settings, email, clock)` for other settings, such as an identity provider's). `Settings::authentication` says who keeps the accounts: this server, which signs its own tokens, or an identity provider, whose keys `OidcTokens` fetches before the modules start. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), `feature_catalog()` every feature the modules declare (`FEATURES`), and `migrations()` lists every module by name, with its migrations.
 - `src/bridges/` answers one module's ports with another module's contracts, one file per module whose ports it answers.
 - `src/app.rs` mounts each module's REST router, `/graphql` and the health probes, and adds middleware.
 - `src/auth.rs` is the middleware that turns a request's access token and address into its `Actor`.
@@ -463,10 +466,15 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `APP_REQUEST_TIMEOUT_SECS` | `30` | Per-request timeout |
 | `APP_WEB_URL` | `http://localhost:3000` | The web app that links in emails point to (`/verify-email?token=…`, `/reset-password?token=…`) |
 | `APP_CLIENT_IP_HEADER` | unset | Behind a reverse proxy, the header it puts the client's address in (`X-Forwarded-For`); the rightmost address is used. Unset, the caller is the TCP peer. Policies test it as `request:SourceIp` |
-| `AUTH_JWT_SECRET` | required | Signs access tokens: at least 32 bytes, secret, the same on every instance (`openssl rand -base64 48`) |
+| `AUTH_PROVIDER` | `builtin` | Who keeps the accounts: `builtin`, this server, with passwords and its own tokens; or `oidc`, an identity provider, whose tokens clients send ([guide](guides/use-an-identity-provider.md)) |
+| `AUTH_JWT_SECRET` | required for `builtin` | Signs access tokens: at least 32 bytes, secret, the same on every instance (`openssl rand -base64 48`) |
 | `AUTH_JWT_ISSUER` | `bento` | The `iss` claim of access tokens |
 | `AUTH_ACCESS_TOKEN_TTL_SECS` | `900` | Access-token lifetime, and so how long a token keeps working after its session is signed out |
 | `AUTH_REFRESH_TOKEN_TTL_SECS` | `2592000` | How long a session lasts unused (30 days) |
+| `AUTH_OIDC_ISSUER` | required for `oidc` | The identity provider, exactly as its tokens' `iss` says. Its discovery document is `<issuer>/.well-known/openid-configuration` |
+| `AUTH_OIDC_AUDIENCE` | required for `oidc` | This API, as the provider knows it: what a token's audience must hold |
+| `AUTH_OIDC_AUDIENCE_CLAIM`, `AUTH_OIDC_SUBJECT_CLAIM`, `AUTH_OIDC_EMAIL_CLAIM`, `AUTH_OIDC_EMAIL_VERIFIED_CLAIM`, `AUTH_OIDC_NAME_CLAIM` | `aud`, `sub`, `email`, `email_verified`, `name` | The claims of the provider's tokens that hold the audience, the user, their email address, whether it is verified, and their name: `client_id` for Cognito's access tokens, `oid` for Entra ID, `uid` for Okta |
+| `AUTH_OIDC_JWKS_URL` | from discovery | Where the provider's keys are, for a provider without a discovery document |
 | `MAIL_TRANSPORT` | `smtp` | `smtp`, or `log` to write emails to the log instead |
 | `MAIL_SMTP_URL` | `smtp://localhost:1025` | The SMTP server (Mailpit in development); `smtps://user:password@host:465` for a provider |
 | `MAIL_FROM` | `no-reply@example.com` | The sender, such as `Shop <no-reply@shop.example>` |
@@ -488,7 +496,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 These are deliberate gaps, each a good first decision record and pull request:
 
 - Rate limiting, which the sign-in, sign-up and password-reset endpoints need before they face the internet, and CORS.
-- Signing in with other providers (OAuth, OpenID Connect), multi-factor authentication, account lockout, and changing an email address.
+- Passwords and an identity provider together, or more than one provider (one or the other today), copying profile changes from a provider, multi-factor authentication without one, account lockout, and changing an email address.
 - SMS and push notifications (the channel and sender ports are ready for them), and email templates in HTML.
 - Deleting old rows: expired tokens and delivered notifications are kept for now.
 - Asynchronous integration events between modules.

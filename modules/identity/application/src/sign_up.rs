@@ -128,7 +128,7 @@ mod tests {
         let harness = Harness::new();
 
         let err = harness
-            .use_cases
+            .accounts
             .sign_up
             .execute(SignUpInput {
                 email: "ada@example.com".to_owned(),
@@ -140,7 +140,7 @@ mod tests {
 
         assert_eq!(err.code(), "identity.weak_password");
         assert_eq!(err.kind(), ErrorKind::Validation);
-        assert!(harness.accounts.all().is_empty());
+        assert!(harness.users.all().is_empty());
         assert!(
             !format!(
                 "{:?}",

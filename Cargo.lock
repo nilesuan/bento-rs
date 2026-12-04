@@ -1735,6 +1735,7 @@ dependencies = [
  "identity-infrastructure",
  "kernel",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -1758,15 +1759,20 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
+ "getrandom 0.4.3",
  "identity-domain",
  "jsonwebtoken",
  "kernel",
  "platform",
+ "reqwest",
  "serde",
+ "serde_json",
  "sqlx",
  "thiserror",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

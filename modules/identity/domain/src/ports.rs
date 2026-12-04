@@ -7,8 +7,8 @@ use kernel::AppError;
 use uuid::Uuid;
 
 use crate::{
-    Credential, OneTimeToken, Password, PasswordHash, RefreshToken, SecretToken, SessionId,
-    TokenHash, TokenPurpose,
+    Credential, ExternalClaims, ExternalIdentity, OneTimeToken, Password, PasswordHash,
+    RefreshToken, SecretToken, SessionId, TokenHash, TokenPurpose,
 };
 
 /// Where credentials are kept (Postgres and in-memory).
@@ -98,6 +98,33 @@ pub trait AccessTokens: Send + Sync {
     fn read(&self, token: &str) -> Option<AccessClaims>;
 }
 
+/// Checks the tokens of an identity provider (`OidcTokens`, over OpenID
+/// Connect).
+#[async_trait]
+pub trait ExternalTokens: Send + Sync {
+    /// The claims of a token that the provider signed for this server, or
+    /// `None` for any other string. Does not check expiry: use cases do,
+    /// with their clock. Fails only when the provider's keys cannot be had.
+    async fn verify(&self, token: &str) -> Result<Option<ExternalClaims>, AppError>;
+}
+
+/// Which account each user of an identity provider has here (Postgres and
+/// in-memory).
+#[async_trait]
+pub trait ExternalIdentityRepository: Send + Sync {
+    /// The account linked to `identity`, if any.
+    async fn find(&self, identity: &ExternalIdentity) -> Result<Option<Uuid>, AppError>;
+
+    /// Links `identity` to the account `user_id`, unless it is linked
+    /// already, and returns the account it is linked to.
+    async fn link(
+        &self,
+        identity: &ExternalIdentity,
+        user_id: Uuid,
+        at: DateTime<Utc>,
+    ) -> Result<Uuid, AppError>;
+}
+
 /// A user, as the identity module sees one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
@@ -114,6 +141,16 @@ pub trait UserAccounts: Send + Sync {
     /// which callers see as they are: with the users module,
     /// `users.invalid_email`, `users.invalid_name` or `users.email_taken`.
     async fn register(&self, email: &str, name: &str) -> Result<Account, AppError>;
+
+    /// Creates a user under `id`, or returns the one who has it already,
+    /// unchanged: the call can be repeated, and two calls racing under one
+    /// id get the same user. Otherwise it fails like [`register`](Self::register).
+    async fn register_with_id(
+        &self,
+        id: Uuid,
+        email: &str,
+        name: &str,
+    ) -> Result<Account, AppError>;
 
     async fn find(&self, id: Uuid) -> Result<Option<Account>, AppError>;
 

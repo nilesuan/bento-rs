@@ -142,7 +142,7 @@ mod tests {
         let harness = Harness::new();
         let session = harness.sign_up("ada@example.com").await;
         harness
-            .use_cases
+            .accounts
             .request_password_reset
             .execute("ada@example.com")
             .await
@@ -153,7 +153,7 @@ mod tests {
             .unwrap();
 
         harness
-            .use_cases
+            .accounts
             .reset_password
             .execute(input(&token, NEW_PASSWORD))
             .await
@@ -166,14 +166,14 @@ mod tests {
             .unwrap();
         assert!(signed_in.email_verified, "the link proved the address");
         let old_session = harness
-            .use_cases
+            .accounts
             .refresh_session
             .execute(&session.refresh_token)
             .await
             .unwrap_err();
         assert_eq!(old_session.code(), "identity.invalid_refresh_token");
         let reused = harness
-            .use_cases
+            .accounts
             .reset_password
             .execute(input(&token, NEW_PASSWORD))
             .await
@@ -186,7 +186,7 @@ mod tests {
         let harness = Harness::new();
 
         harness
-            .use_cases
+            .accounts
             .request_password_reset
             .execute("nobody@example.com")
             .await
@@ -204,7 +204,7 @@ mod tests {
             .last_link("verify-email", "ada@example.com")
             .unwrap();
         harness
-            .use_cases
+            .accounts
             .request_password_reset
             .execute("ada@example.com")
             .await
@@ -215,19 +215,19 @@ mod tests {
             .unwrap();
 
         let wrong_purpose = harness
-            .use_cases
+            .accounts
             .reset_password
             .execute(input(&verify, NEW_PASSWORD))
             .await
             .unwrap_err();
         let expired = harness
-            .at(TimeDelta::hours(1))
+            .accounts_at(TimeDelta::hours(1))
             .reset_password
             .execute(input(&reset, NEW_PASSWORD))
             .await
             .unwrap_err();
         let weak = harness
-            .use_cases
+            .accounts
             .reset_password
             .execute(input(&reset, "short"))
             .await

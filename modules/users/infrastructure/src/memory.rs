@@ -15,6 +15,12 @@ pub struct InMemoryUserRepository {
 impl UserRepository for InMemoryUserRepository {
     async fn insert(&self, user: &User) -> Result<(), AppError> {
         let mut users = self.users.write().unwrap_or_else(PoisonError::into_inner);
+        if users.iter().any(|existing| existing.id() == user.id()) {
+            return Err(AppError::internal(format!(
+                "a user with id {} exists",
+                user.id()
+            )));
+        }
         if users
             .iter()
             .any(|existing| existing.email() == user.email())

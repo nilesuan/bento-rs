@@ -33,3 +33,4 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted |
 | [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted |
 | [0014](0014-independent-modules.md) | Keep modules independent: only the server connects them | accepted |
+| [0015](0015-identity-providers.md) | Let an identity provider keep the accounts, over OpenID Connect | accepted |

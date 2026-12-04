@@ -82,13 +82,13 @@ mod tests {
         let first = harness.sign_up("ada@example.com").await;
 
         let second = harness
-            .use_cases
+            .accounts
             .refresh_session
             .execute(&first.refresh_token)
             .await
             .unwrap();
         let third = harness
-            .use_cases
+            .accounts
             .refresh_session
             .execute(&second.refresh_token)
             .await
@@ -103,7 +103,7 @@ mod tests {
     async fn reusing_a_refresh_token_revokes_the_session() {
         let harness = Harness::new();
         let stolen = harness.sign_up("ada@example.com").await.refresh_token;
-        let refresh = &harness.use_cases.refresh_session;
+        let refresh = &harness.accounts.refresh_session;
         let legitimate = refresh.execute(&stolen).await.unwrap();
 
         let reuse = refresh.execute(&stolen).await.unwrap_err();
@@ -120,7 +120,7 @@ mod tests {
     async fn an_expired_or_unknown_refresh_token_is_refused() {
         let harness = Harness::new();
         let session = harness.sign_up("ada@example.com").await;
-        let later = harness.at(TimeDelta::days(31));
+        let later = harness.accounts_at(TimeDelta::days(31));
 
         let expired = later
             .refresh_session
@@ -128,7 +128,7 @@ mod tests {
             .await
             .unwrap_err();
         let unknown = harness
-            .use_cases
+            .accounts
             .refresh_session
             .execute("made up")
             .await

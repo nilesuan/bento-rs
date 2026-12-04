@@ -9,11 +9,12 @@ use axum::{
     http::{HeaderMap, HeaderName, Method, Request, StatusCode, header},
 };
 use http_body_util::BodyExt;
+use identity_infrastructure::testing::FakeProvider;
 use kernel::{Actor, SystemClock};
 use notifications_domain::Email;
 use notifications_infrastructure::InMemoryMailbox;
 use serde_json::{Value, json};
-use server::{App, ClientIp, Modules};
+use server::{App, ClientIp, Modules, Settings};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -104,12 +105,35 @@ impl TestUser {
     pub fn uuid(&self) -> Uuid {
         Uuid::parse_str(&self.id).expect("a UUID")
     }
+
+    /// A caller with an identity provider's token, before the server knows
+    /// who it names. `id` is unknown until a call tells.
+    pub fn with_token(email: &str, access_token: String) -> Self {
+        Self {
+            id: String::new(),
+            email: email.to_owned(),
+            access_token,
+            refresh_token: String::new(),
+        }
+    }
 }
 
 impl TestApp {
     pub async fn in_memory() -> Self {
+        Self::with_settings(&Settings::for_tests()).await
+    }
+
+    /// The app, with `provider` keeping the accounts.
+    pub async fn with_provider(provider: &FakeProvider) -> Self {
+        Self::with_settings(&Settings::for_tests().with_provider(provider.settings())).await
+    }
+
+    async fn with_settings(settings: &Settings) -> Self {
         let mailbox = InMemoryMailbox::default();
-        let modules = Modules::in_memory(Arc::new(mailbox.clone()), Arc::new(SystemClock)).await;
+        let modules =
+            Modules::in_memory_with(settings, Arc::new(mailbox.clone()), Arc::new(SystemClock))
+                .await
+                .expect("the modules start");
         let router = App {
             modules: modules.clone(),
             resources: None,
@@ -281,13 +305,19 @@ impl TestApp {
     /// does. It applies from their next request.
     pub async fn user_with_role(&self, email: &str, role: &str) -> TestUser {
         let user = self.sign_up(email).await;
+        self.give_role(user.uuid(), role).await;
+        user
+    }
+
+    /// Gives the user `id` the `role`, the way `bento grant-role` does. It
+    /// applies from their next request.
+    pub async fn give_role(&self, id: Uuid, role: &str) {
         self.modules
             .access
             .assign_role
-            .execute(&Actor::system(), user.uuid(), role)
+            .execute(&Actor::system(), id, role)
             .await
             .expect("granting the role");
-        user
     }
 
     pub async fn admin(&self, email: &str) -> TestUser {

@@ -47,7 +47,7 @@ mod tests {
         let harness = Harness::new();
         let session = harness.sign_up("ada@example.com").await;
         let refreshed = harness
-            .use_cases
+            .accounts
             .refresh_session
             .execute(&session.refresh_token)
             .await
@@ -55,15 +55,15 @@ mod tests {
 
         // Any token of the session ends all of it.
         harness
-            .use_cases
+            .accounts
             .sign_out
             .execute(&session.refresh_token)
             .await
             .unwrap();
-        harness.use_cases.sign_out.execute("made up").await.unwrap();
+        harness.accounts.sign_out.execute("made up").await.unwrap();
 
         let err = harness
-            .use_cases
+            .accounts
             .refresh_session
             .execute(&refreshed.refresh_token)
             .await

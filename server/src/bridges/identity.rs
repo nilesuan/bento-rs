@@ -40,6 +40,18 @@ impl UserAccounts for UsersAccounts {
         self.registry.register_user(email, name).await.map(account)
     }
 
+    async fn register_with_id(
+        &self,
+        id: Uuid,
+        email: &str,
+        name: &str,
+    ) -> Result<Account, AppError> {
+        self.registry
+            .register_user_with_id(id, email, name)
+            .await
+            .map(account)
+    }
+
     async fn find(&self, id: Uuid) -> Result<Option<Account>, AppError> {
         Ok(self.directory.find_user(id).await?.map(account))
     }
@@ -119,6 +131,31 @@ mod tests {
 
         assert_eq!(taken.code(), "users.email_taken");
         assert_eq!(invalid.code(), "users.invalid_email");
+    }
+
+    #[tokio::test]
+    async fn an_account_made_under_an_id_is_made_once() {
+        let users = Users::default();
+        let accounts = UsersAccounts::new(users.directory.clone(), users.registry.clone());
+        let id = Uuid::now_v7();
+
+        let ada = accounts
+            .register_with_id(id, "ada@example.com", "Ada Lovelace")
+            .await
+            .unwrap();
+        let again = accounts
+            .register_with_id(id, "ada@example.com", "Ada Lovelace")
+            .await
+            .unwrap();
+        let taken = accounts
+            .register_with_id(Uuid::now_v7(), "ada@example.com", "Ada")
+            .await
+            .unwrap_err();
+
+        assert_eq!(ada.id, id);
+        assert_eq!(again, ada);
+        assert_eq!(accounts.find(id).await.unwrap(), Some(ada));
+        assert_eq!(taken.code(), "users.email_taken");
     }
 
     #[derive(Default)]

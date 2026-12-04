@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-04
 - Amended by [0014](0014-independent-modules.md): identity reaches users and notifications through bridges in the server, and writes its emails itself (`EmailIdentityMailer`)
+- Amended by [0015](0015-identity-providers.md): an identity provider can keep the accounts instead (`AUTH_PROVIDER=oidc`)
 
 ## Context
 

@@ -51,6 +51,7 @@ mod tests {
         let users = Arc::new(InMemoryUserRepository::default());
         let ada = RegisterUser::new(users.clone(), Arc::new(SystemClock))
             .execute(RegisterUserInput {
+                id: None,
                 email: "ada@example.com".to_owned(),
                 name: "Ada".to_owned(),
             })

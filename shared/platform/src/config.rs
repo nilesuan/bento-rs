@@ -168,8 +168,20 @@ impl FromStr for LogFormat {
     }
 }
 
+/// Who keeps the accounts, and signs the tokens that callers send
+/// (`AUTH_PROVIDER`).
+#[derive(Debug, Clone)]
+pub enum AuthConfig {
+    /// This server (`builtin`, the default): people sign up and in with a
+    /// password, and it signs their access tokens.
+    Builtin(BuiltinAuthConfig),
+    /// An OpenID Connect identity provider (`oidc`): Firebase, Auth0,
+    /// Amazon Cognito, Microsoft Entra ID, Okta, Keycloak and others.
+    Oidc(OidcConfig),
+}
+
 #[derive(Clone)]
-pub struct AuthConfig {
+pub struct BuiltinAuthConfig {
     /// Signs access tokens: at least 32 bytes, secret, and the same on
     /// every instance. Changing it signs everyone out of their current
     /// access token (refresh tokens keep working).
@@ -182,14 +194,57 @@ pub struct AuthConfig {
 }
 
 /// Written by hand so the secret never reaches the logs.
-impl fmt::Debug for AuthConfig {
+impl fmt::Debug for BuiltinAuthConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AuthConfig")
+        f.debug_struct("BuiltinAuthConfig")
             .field("jwt_secret", &"<redacted>")
             .field("jwt_issuer", &self.jwt_issuer)
             .field("access_token_ttl", &self.access_token_ttl)
             .field("refresh_token_ttl", &self.refresh_token_ttl)
             .finish()
+    }
+}
+
+/// The identity provider, and which claims of its tokens to read. Nothing
+/// here is secret: the provider's keys are public.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcConfig {
+    /// The provider, exactly as its tokens' `iss` says (`AUTH_OIDC_ISSUER`).
+    pub issuer: String,
+    /// This API, as the provider knows it: what a token's audience must
+    /// hold (`AUTH_OIDC_AUDIENCE`).
+    pub audience: String,
+    /// `AUTH_OIDC_AUDIENCE_CLAIM`: `aud`, or `client_id` for Cognito's
+    /// access tokens.
+    pub audience_claim: String,
+    /// `AUTH_OIDC_SUBJECT_CLAIM`: `sub`, or `uid` (Okta), `oid` (Entra ID).
+    pub subject_claim: String,
+    /// `AUTH_OIDC_EMAIL_CLAIM`: `email`.
+    pub email_claim: String,
+    /// `AUTH_OIDC_EMAIL_VERIFIED_CLAIM`: `email_verified`.
+    pub email_verified_claim: String,
+    /// `AUTH_OIDC_NAME_CLAIM`: `name`.
+    pub name_claim: String,
+    /// Where the provider's keys are (`AUTH_OIDC_JWKS_URL`), for one without
+    /// a discovery document.
+    pub jwks_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AuthProvider {
+    Builtin,
+    Oidc,
+}
+
+impl FromStr for AuthProvider {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "builtin" => Ok(Self::Builtin),
+            "oidc" => Ok(Self::Oidc),
+            _ => Err("expected `builtin` or `oidc`".to_owned()),
+        }
     }
 }
 
@@ -357,15 +412,28 @@ impl Config {
                 filter: env.parse_or("RUST_LOG", DEFAULT_LOG_FILTER)?,
                 format: env.parse_or("LOG_FORMAT", "pretty")?,
             },
-            auth: AuthConfig {
-                jwt_secret: env.required("AUTH_JWT_SECRET")?,
-                jwt_issuer: env.parse_or("AUTH_JWT_ISSUER", "bento")?,
-                access_token_ttl: Duration::from_secs(
-                    env.parse_or("AUTH_ACCESS_TOKEN_TTL_SECS", "900")?,
-                ),
-                refresh_token_ttl: Duration::from_secs(
-                    env.parse_or("AUTH_REFRESH_TOKEN_TTL_SECS", "2592000")?,
-                ),
+            auth: match env.parse_or("AUTH_PROVIDER", "builtin")? {
+                AuthProvider::Builtin => AuthConfig::Builtin(BuiltinAuthConfig {
+                    jwt_secret: env.required("AUTH_JWT_SECRET")?,
+                    jwt_issuer: env.parse_or("AUTH_JWT_ISSUER", "bento")?,
+                    access_token_ttl: Duration::from_secs(
+                        env.parse_or("AUTH_ACCESS_TOKEN_TTL_SECS", "900")?,
+                    ),
+                    refresh_token_ttl: Duration::from_secs(
+                        env.parse_or("AUTH_REFRESH_TOKEN_TTL_SECS", "2592000")?,
+                    ),
+                }),
+                AuthProvider::Oidc => AuthConfig::Oidc(OidcConfig {
+                    issuer: env.non_blank("AUTH_OIDC_ISSUER")?,
+                    audience: env.non_blank("AUTH_OIDC_AUDIENCE")?,
+                    audience_claim: env.optional_or("AUTH_OIDC_AUDIENCE_CLAIM", "aud"),
+                    subject_claim: env.optional_or("AUTH_OIDC_SUBJECT_CLAIM", "sub"),
+                    email_claim: env.optional_or("AUTH_OIDC_EMAIL_CLAIM", "email"),
+                    email_verified_claim: env
+                        .optional_or("AUTH_OIDC_EMAIL_VERIFIED_CLAIM", "email_verified"),
+                    name_claim: env.optional_or("AUTH_OIDC_NAME_CLAIM", "name"),
+                    jwks_url: env.optional("AUTH_OIDC_JWKS_URL"),
+                }),
             },
             mail: MailConfig {
                 transport: env.parse_or("MAIL_TRANSPORT", "smtp")?,
@@ -400,6 +468,16 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
     /// The value, unless the variable is unset or blank.
     fn optional(&self, name: &str) -> Option<String> {
         (self.0)(name).filter(|value| !value.trim().is_empty())
+    }
+
+    /// The value; a variable that is unset or blank is missing.
+    fn non_blank(&self, name: &'static str) -> Result<String, ConfigError> {
+        self.optional(name).ok_or(ConfigError::Missing(name))
+    }
+
+    /// The value, or `default` if the variable is unset or blank.
+    fn optional_or(&self, name: &str, default: &str) -> String {
+        self.optional(name).unwrap_or_else(|| default.to_owned())
     }
 
     fn endpoint(&self, name: &str) -> Option<Endpoint> {
@@ -487,11 +565,12 @@ mod tests {
         assert!(config.database.run_migrations);
         assert_eq!(config.cache, None);
         assert_eq!(config.log.format, LogFormat::Pretty);
-        assert_eq!(config.auth.access_token_ttl, Duration::from_secs(15 * 60));
-        assert_eq!(
-            config.auth.refresh_token_ttl,
-            Duration::from_secs(30 * 24 * 3600)
-        );
+        let AuthConfig::Builtin(auth) = &config.auth else {
+            panic!("this server keeps the accounts by default");
+        };
+        assert_eq!(auth.jwt_issuer, "bento");
+        assert_eq!(auth.access_token_ttl, Duration::from_secs(15 * 60));
+        assert_eq!(auth.refresh_token_ttl, Duration::from_secs(30 * 24 * 3600));
         assert_eq!(config.mail.transport, MailTransport::Smtp);
         assert_eq!(config.mail.smtp_url, "smtp://localhost:1025");
         assert_eq!(
@@ -680,9 +759,92 @@ mod tests {
     }
 
     #[test]
+    fn an_identity_provider_needs_its_issuer_and_audience_and_no_secret() {
+        const PROVIDER: (&str, &str) = ("AUTH_PROVIDER", "oidc");
+        const ISSUER: (&str, &str) = ("AUTH_OIDC_ISSUER", "https://issuer.example/");
+        const AUDIENCE: (&str, &str) = ("AUTH_OIDC_AUDIENCE", "https://api.example");
+        assert!(matches!(
+            config(&[DATABASE, PROVIDER, AUDIENCE]),
+            Err(ConfigError::Missing("AUTH_OIDC_ISSUER"))
+        ));
+        assert!(matches!(
+            config(&[DATABASE, PROVIDER, ISSUER]),
+            Err(ConfigError::Missing("AUTH_OIDC_AUDIENCE"))
+        ));
+        assert!(matches!(
+            config(&[DATABASE, PROVIDER, ISSUER, ("AUTH_OIDC_AUDIENCE", " ")]),
+            Err(ConfigError::Missing("AUTH_OIDC_AUDIENCE"))
+        ));
+
+        // A blank claim is unset: it has its default.
+        let config = config(&[
+            DATABASE,
+            PROVIDER,
+            ISSUER,
+            AUDIENCE,
+            ("AUTH_OIDC_NAME_CLAIM", ""),
+        ])
+        .unwrap();
+
+        let AuthConfig::Oidc(oidc) = config.auth else {
+            panic!("an identity provider keeps the accounts");
+        };
+        assert_eq!(
+            oidc,
+            OidcConfig {
+                issuer: "https://issuer.example/".to_owned(),
+                audience: "https://api.example".to_owned(),
+                audience_claim: "aud".to_owned(),
+                subject_claim: "sub".to_owned(),
+                email_claim: "email".to_owned(),
+                email_verified_claim: "email_verified".to_owned(),
+                name_claim: "name".to_owned(),
+                jwks_url: None,
+            }
+        );
+    }
+
+    #[test]
+    fn the_claims_of_a_providers_tokens_can_be_named() {
+        let config = config(&[
+            DATABASE,
+            ("AUTH_PROVIDER", "OIDC"),
+            (
+                "AUTH_OIDC_ISSUER",
+                "https://cognito-idp.eu-west-1.amazonaws.com/pool",
+            ),
+            ("AUTH_OIDC_AUDIENCE", "client"),
+            ("AUTH_OIDC_AUDIENCE_CLAIM", "client_id"),
+            ("AUTH_OIDC_SUBJECT_CLAIM", "uid"),
+            ("AUTH_OIDC_EMAIL_CLAIM", "https://example.com/email"),
+            (
+                "AUTH_OIDC_EMAIL_VERIFIED_CLAIM",
+                "https://example.com/email_verified",
+            ),
+            ("AUTH_OIDC_NAME_CLAIM", "nickname"),
+            ("AUTH_OIDC_JWKS_URL", "https://keys.example/jwks"),
+        ])
+        .unwrap();
+
+        let AuthConfig::Oidc(oidc) = config.auth else {
+            panic!("an identity provider keeps the accounts");
+        };
+        assert_eq!(oidc.audience_claim, "client_id");
+        assert_eq!(oidc.subject_claim, "uid");
+        assert_eq!(oidc.email_claim, "https://example.com/email");
+        assert_eq!(
+            oidc.email_verified_claim,
+            "https://example.com/email_verified"
+        );
+        assert_eq!(oidc.name_claim, "nickname");
+        assert_eq!(oidc.jwks_url.as_deref(), Some("https://keys.example/jwks"));
+    }
+
+    #[test]
     fn invalid_values_name_the_variable() {
         for (name, value) in [
             ("APP_PORT", "eighty"),
+            ("AUTH_PROVIDER", "ldap"),
             ("MAIL_TRANSPORT", "pigeon"),
             ("FILES_STORAGE", "floppy"),
             ("FILES_MAX_BYTES", "-1"),

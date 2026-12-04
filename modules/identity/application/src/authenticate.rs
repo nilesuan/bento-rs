@@ -3,39 +3,63 @@ use std::sync::Arc;
 use identity_domain::{AccessTokens, IdentityError};
 use kernel::{Actor, AppError, Clock};
 
-use crate::IdentityPorts;
+use crate::{IdentityPorts, ProviderPorts, provider::ProviderSignIn};
 
 /// Turns the access token a request carries into the [`Actor`] that use
 /// cases check. Fails with `identity.invalid_token` (401) for a token that
-/// this server did not sign or that has expired.
+/// was not signed for this server or that has expired.
 ///
-/// It checks the signature and the expiry, not storage, so it costs no
-/// database query. The token names the user only: what they may do is
-/// decided on each request by the `kernel::Authorizer`, from their roles'
-/// current policies.
+/// A token this server signed costs no database query: it checks the
+/// signature and the expiry, not storage. An identity provider's token also
+/// costs a lookup of the account it is linked to, and the first one of each
+/// of the provider's users makes that account (see
+/// [`IdentityUseCases::with_provider`](crate::IdentityUseCases::with_provider)).
+///
+/// The token names the user only: what they may do is decided on each
+/// request by the `kernel::Authorizer`, from their roles' current policies.
 #[derive(Clone)]
-pub struct Authenticate {
-    access_tokens: Arc<dyn AccessTokens>,
-    clock: Arc<dyn Clock>,
+pub struct Authenticate(Tokens);
+
+/// Who signs the tokens that callers send.
+#[derive(Clone)]
+enum Tokens {
+    /// This server: a token names one of its users.
+    Own {
+        access_tokens: Arc<dyn AccessTokens>,
+        clock: Arc<dyn Clock>,
+    },
+    /// An identity provider: a token names one of the provider's users.
+    Provider(ProviderSignIn),
 }
 
 impl Authenticate {
     pub fn new(ports: &IdentityPorts) -> Self {
-        Self {
+        Self(Tokens::Own {
             access_tokens: ports.access_tokens.clone(),
             clock: ports.clock.clone(),
-        }
+        })
+    }
+
+    pub fn with_provider(ports: &ProviderPorts) -> Self {
+        Self(Tokens::Provider(ProviderSignIn::new(ports)))
     }
 
     pub async fn execute(&self, access_token: &str) -> Result<Actor, AppError> {
-        let claims = self
-            .access_tokens
-            .read(access_token)
-            .ok_or(IdentityError::InvalidToken)?;
-        if claims.expires_at <= self.clock.now() {
-            return Err(IdentityError::InvalidToken.into());
+        match &self.0 {
+            Tokens::Own {
+                access_tokens,
+                clock,
+            } => {
+                let claims = access_tokens
+                    .read(access_token)
+                    .ok_or(IdentityError::InvalidToken)?;
+                if claims.expires_at <= clock.now() {
+                    return Err(IdentityError::InvalidToken.into());
+                }
+                Ok(Actor::user(claims.user_id))
+            }
+            Tokens::Provider(provider) => Ok(Actor::user(provider.user_id(access_token).await?)),
         }
-        Ok(Actor::user(claims.user_id))
     }
 }
 

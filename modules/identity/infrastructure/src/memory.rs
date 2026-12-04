@@ -9,8 +9,9 @@ use std::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use identity_domain::{
-    Credential, CredentialRepository, OneTimeToken, OneTimeTokenRepository, RefreshToken,
-    RefreshTokenRepository, SessionId, TokenHash, TokenPurpose,
+    Credential, CredentialRepository, ExternalIdentity, ExternalIdentityRepository, OneTimeToken,
+    OneTimeTokenRepository, RefreshToken, RefreshTokenRepository, SessionId, TokenHash,
+    TokenPurpose,
 };
 use kernel::AppError;
 use uuid::Uuid;
@@ -128,5 +129,27 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
                 token.mark_used(at);
             });
         Ok(())
+    }
+}
+
+/// [`ExternalIdentityRepository`] kept in memory.
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryExternalIdentityRepository {
+    links: Shared<ExternalIdentity, Uuid>,
+}
+
+#[async_trait]
+impl ExternalIdentityRepository for InMemoryExternalIdentityRepository {
+    async fn find(&self, identity: &ExternalIdentity) -> Result<Option<Uuid>, AppError> {
+        Ok(lock(&self.links).get(identity).copied())
+    }
+
+    async fn link(
+        &self,
+        identity: &ExternalIdentity,
+        user_id: Uuid,
+        _at: DateTime<Utc>,
+    ) -> Result<Uuid, AppError> {
+        Ok(*lock(&self.links).entry(identity.clone()).or_insert(user_id))
     }
 }

@@ -17,6 +17,7 @@ One box, separate compartments: every module owns its code and its data, and no 
 - **PostgreSQL, partitioned by module.** sqlx 0.9; each module has its own schema and its own migration history; migrations are embedded in the binary.
 - **Central by default, separate when needed.** Every module uses the central database and cache, and any one of them can have its own database, read replica or Redis with one variable (`FILES_DATABASE_URL`). Lists read from a replica when there is one (`DATABASE_READ_URL`).
 - **Accounts and sign-in.** Sign-up, sign-in, email verification and password reset. Passwords are hashed with Argon2id; sessions are 15-minute JWT access tokens and refresh tokens that rotate on every use, and a stolen refresh token that gets used twice ends the session.
+- **Or your identity provider.** Let Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak keep the accounts instead, with a few environment variables (`AUTH_PROVIDER=oidc`) and no code. The API checks their tokens against the provider's published keys, and creates each user on their first call.
 - **IAM-style policies.** Who may do what to which resources, under which conditions, in the JSON grammar of AWS IAM, and everything else denied. Every use case asks before it acts, so REST and GraphQL enforce the same rules. Admins write policies and attach them to roles at run time, changes apply from the next request, and other people's data looks like it does not exist (404).
 - **Feature flags, off by default.** Merge a feature before it is ready, then release it from the API, to named users, a share of users or everyone, and turn it off again without a deploy. A feature that is off does not exist for the caller, and one whose state cannot be read is off.
 - **Email that gets delivered.** Messages go into an outbox in Postgres; a background worker sends them over SMTP and retries failures. Mailpit catches them in development. SMS and push have a place to plug in.
@@ -117,7 +118,7 @@ Seven modules, each with its own code and data. None of them depends on another:
 ```mermaid
 flowchart LR
     clients(["REST and GraphQL clients"]) --> server["server<br/>the bento binary"]
-    server --> identity["identity<br/>sign-up, sign-in, sessions"]
+    server --> identity["identity<br/>sign-up, sign-in, sessions,<br/>or a provider's tokens"]
     server --> access["access<br/>policies, roles"]
     server --> features["features<br/>feature flags"]
     server --> users["users"]
@@ -164,7 +165,7 @@ server/                  the bento binary: composition root, bridges between mod
 shared/kernel/           AppError, Actor, the Authorizer and FeatureFlags ports, Clock, PageRequest (no I/O)
 shared/platform/         configuration, logging, each module's database and cache, migrations
 shared/web/              error mapping for REST and GraphQL, request extractors, the caller
-modules/identity/        authentication: credentials, sessions, email verification, password reset
+modules/identity/        authentication: credentials, sessions, email verification, password reset, or an identity provider's tokens
 modules/access/          authorization: IAM-style policies, roles, who holds them
 modules/features/        feature flags: who each feature is on for
 modules/notifications/   email outbox and delivery
@@ -198,7 +199,7 @@ Configuration is read from environment variables; see [the table](docs/architect
 1. Create your repository from this one: **Use this template** on GitHub, or `gh repo create --template`.
 2. Run `cargo xtask rename my-api` to rename the binary, database, docs and links.
 3. Keep `identity`, `access`, `features`, `notifications` and `users`, and `files` if you store files; remove `orders` and add your own modules.
-4. Give each environment its own `AUTH_JWT_SECRET`, an SMTP server, the URL of your web app, and somewhere to keep files.
+4. Give each environment its own `AUTH_JWT_SECRET`, or an identity provider ([guide](docs/guides/use-an-identity-provider.md)), an SMTP server, the URL of your web app, and somewhere to keep files.
 
 The full steps are in [docs/guides/new-project.md](docs/guides/new-project.md).
 
@@ -222,13 +223,13 @@ To hand work to an agent, open an issue with the **Task** template (goal, accept
 | [docs/architecture.md](docs/architecture.md) | Modules, layers, the dependency rule, swapping adapters, security, notifications, files, data, databases and caches per module, errors, HTTP surface, configuration |
 | [docs/conventions.md](docs/conventions.md) | Naming, modelling, authorization, errors, logging, dependencies, git |
 | [docs/testing.md](docs/testing.md) | What to test where, and how to run it |
-| [docs/guides/](docs/guides/) | Add a use case, add a module, start a new project |
+| [docs/guides/](docs/guides/) | Add a use case, add a module, start a new project, use an identity provider |
 | [docs/adr/](docs/adr/) | Architecture decision records |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Workflow, review checklist, commits |
 
 ## Not included yet
 
-These are deliberate gaps, each a good first decision record and pull request: rate limiting (needed before the sign-in endpoints face the internet) and CORS, signing in with other providers (OAuth, OpenID Connect) and multi-factor authentication, SMS and push notifications, deleting expired tokens and old notifications, asynchronous events between modules, an OpenAPI document, streaming uploads and presigned S3 URLs, and metrics and OpenTelemetry export.
+These are deliberate gaps, each a good first decision record and pull request: rate limiting (needed before the sign-in endpoints face the internet) and CORS, passwords and an identity provider together, multi-factor authentication without a provider, SMS and push notifications, deleting expired tokens and old notifications, asynchronous events between modules, an OpenAPI document, streaming uploads and presigned S3 URLs, and metrics and OpenTelemetry export.
 
 ## License
 

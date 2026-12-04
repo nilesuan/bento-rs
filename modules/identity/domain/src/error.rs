@@ -18,6 +18,15 @@ pub enum IdentityError {
     InvalidRefreshToken,
     #[error("this link is invalid, has expired or was already used")]
     InvalidLink,
+    #[error(
+        "accounts are kept by the identity provider: sign up, sign in and reset passwords there, \
+         and send its token as `Authorization: Bearer <token>`"
+    )]
+    ProviderManaged,
+    #[error("the identity provider sent no email address, and an account here needs one")]
+    EmailRequired,
+    #[error("confirm your email address with the identity provider first")]
+    EmailUnverified,
 }
 
 /// Where the module's error codes are defined. Codes are part of the API:
@@ -37,6 +46,15 @@ impl From<IdentityError> for AppError {
                 AppError::unauthorized("identity.invalid_refresh_token", message)
             }
             IdentityError::InvalidLink => AppError::validation("identity.invalid_link", message),
+            // The account flows do not exist on a server whose accounts an
+            // identity provider keeps.
+            IdentityError::ProviderManaged => {
+                AppError::not_found("identity.provider_managed", message)
+            }
+            IdentityError::EmailRequired => AppError::forbidden("identity.email_required", message),
+            IdentityError::EmailUnverified => {
+                AppError::forbidden("identity.email_unverified", message)
+            }
         }
     }
 }
