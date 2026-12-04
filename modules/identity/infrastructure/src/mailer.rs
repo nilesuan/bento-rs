@@ -1,0 +1,139 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use identity_domain::{Account, IdentityMailer, SecretToken, TokenPurpose};
+use kernel::AppError;
+use notifications_contracts::{EmailMessage, Notifier};
+
+/// Answers the identity domain's [`IdentityMailer`] port with the
+/// notifications module's public contract. It writes the emails: change
+/// the wording here.
+///
+/// Links point at the web app, not at this API:
+/// `<public URL>/verify-email?token=…` and `<public URL>/reset-password?token=…`.
+/// Those pages post the token to `/api/v1/auth/verify-email` or
+/// `/api/v1/auth/reset-password`.
+#[derive(Clone)]
+pub struct NotificationsIdentityMailer {
+    notifier: Arc<dyn Notifier>,
+    public_url: String,
+}
+
+impl NotificationsIdentityMailer {
+    /// `public_url` is the web app's address, such as `https://app.example.com`.
+    pub fn new(notifier: Arc<dyn Notifier>, public_url: &str) -> Self {
+        Self {
+            notifier,
+            public_url: public_url.trim_end_matches('/').to_owned(),
+        }
+    }
+
+    fn link(&self, page: &str, token: &SecretToken) -> String {
+        // The token is URL-safe base64: it needs no escaping.
+        format!("{}/{page}?token={}", self.public_url, token.expose())
+    }
+}
+
+/// "48 hours", "an hour".
+fn validity(purpose: TokenPurpose) -> String {
+    match purpose.lifetime().num_hours() {
+        1 => "an hour".to_owned(),
+        hours => format!("{hours} hours"),
+    }
+}
+
+#[async_trait]
+impl IdentityMailer for NotificationsIdentityMailer {
+    async fn send_email_verification(
+        &self,
+        to: &Account,
+        token: &SecretToken,
+    ) -> Result<(), AppError> {
+        let body = format!(
+            "Hi {name},\n\n\
+             Please confirm your email address by opening this link within {validity}:\n\n\
+             {link}\n\n\
+             If you did not create an account, you can ignore this email.\n",
+            name = to.name,
+            validity = validity(TokenPurpose::VerifyEmail),
+            link = self.link("verify-email", token),
+        );
+        self.notifier
+            .send_email(EmailMessage {
+                to: to.email.clone(),
+                subject: "Confirm your email address".to_owned(),
+                body,
+            })
+            .await
+    }
+
+    async fn send_password_reset(&self, to: &Account, token: &SecretToken) -> Result<(), AppError> {
+        let body = format!(
+            "Hi {name},\n\n\
+             Someone asked to reset the password of your account. If it was you, \
+             open this link within {validity} to choose a new one:\n\n\
+             {link}\n\n\
+             If it was not you, ignore this email: your password stays as it is.\n",
+            name = to.name,
+            validity = validity(TokenPurpose::ResetPassword),
+            link = self.link("reset-password", token),
+        );
+        self.notifier
+            .send_email(EmailMessage {
+                to: to.email.clone(),
+                subject: "Reset your password".to_owned(),
+                body,
+            })
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use uuid::Uuid;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Outbox(Mutex<Vec<EmailMessage>>);
+
+    #[async_trait]
+    impl Notifier for Outbox {
+        async fn send_email(&self, message: EmailMessage) -> Result<(), AppError> {
+            self.0.lock().unwrap().push(message);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn emails_link_to_the_web_app() {
+        let outbox = Arc::new(Outbox::default());
+        let mailer = NotificationsIdentityMailer::new(outbox.clone(), "https://app.example.com/");
+        let ada = Account {
+            id: Uuid::now_v7(),
+            email: "ada@example.com".to_owned(),
+            name: "Ada".to_owned(),
+        };
+        let token = SecretToken::generate();
+
+        mailer.send_email_verification(&ada, &token).await.unwrap();
+        mailer.send_password_reset(&ada, &token).await.unwrap();
+
+        let sent = outbox.0.lock().unwrap();
+        let verify = format!(
+            "https://app.example.com/verify-email?token={}",
+            token.expose()
+        );
+        let reset = format!(
+            "https://app.example.com/reset-password?token={}",
+            token.expose()
+        );
+        assert_eq!(sent[0].to, "ada@example.com");
+        assert!(sent[0].body.contains(&verify), "{}", sent[0].body);
+        assert!(sent[0].body.contains("48 hours"));
+        assert!(sent[1].body.contains(&reset), "{}", sent[1].body);
+        assert!(sent[1].body.contains("within an hour"));
+    }
+}

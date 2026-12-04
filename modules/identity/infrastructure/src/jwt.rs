@@ -1,0 +1,143 @@
+use chrono::DateTime;
+use identity_domain::{AccessClaims, AccessTokens};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use kernel::AppError;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// An access-token setting that cannot work. Reported at startup.
+#[derive(Debug, thiserror::Error)]
+pub enum AccessTokenSetupError {
+    #[error("the JWT secret must be at least {min} bytes long", min = JwtAccessTokens::MIN_SECRET_BYTES)]
+    SecretTooShort,
+    #[error("invalid JWT key: {0}")]
+    Key(#[source] jsonwebtoken::errors::Error),
+}
+
+/// What the JWT carries. `perms` holds the grants; the other names are
+/// registered claims (RFC 7519).
+#[derive(Serialize, Deserialize)]
+struct Claims {
+    sub: Uuid,
+    iss: String,
+    iat: i64,
+    exp: i64,
+    #[serde(default)]
+    perms: Vec<String>,
+}
+
+/// [`AccessTokens`] as JSON Web Tokens signed with HMAC-SHA256 (HS256).
+///
+/// Only this server reads its tokens, so a shared secret is enough. To let
+/// other services check tokens themselves, switch to an asymmetric
+/// algorithm such as EdDSA and publish the public key.
+#[derive(Clone)]
+pub struct JwtAccessTokens {
+    issuer: String,
+    encoding: EncodingKey,
+    decoding: DecodingKey,
+    validation: Validation,
+}
+
+impl JwtAccessTokens {
+    /// 256 bits, the size of the HMAC-SHA256 key.
+    pub const MIN_SECRET_BYTES: usize = 32;
+
+    /// `issuer` goes in the `iss` claim, and tokens with another issuer
+    /// are refused.
+    pub fn new(secret: &[u8], issuer: &str) -> Result<Self, AccessTokenSetupError> {
+        if secret.len() < Self::MIN_SECRET_BYTES {
+            return Err(AccessTokenSetupError::SecretTooShort);
+        }
+        let mut validation = Validation::new(Algorithm::HS256);
+        // The use case checks expiry against its clock, so tests can move time.
+        validation.validate_exp = false;
+        validation.set_required_spec_claims(&["exp", "iat", "iss", "sub"]);
+        validation.set_issuer(&[issuer]);
+        Ok(Self {
+            issuer: issuer.to_owned(),
+            encoding: EncodingKey::from_secret(secret).map_err(AccessTokenSetupError::Key)?,
+            decoding: DecodingKey::from_secret(secret).map_err(AccessTokenSetupError::Key)?,
+            validation,
+        })
+    }
+}
+
+impl AccessTokens for JwtAccessTokens {
+    fn sign(&self, claims: &AccessClaims) -> Result<String, AppError> {
+        let claims = Claims {
+            sub: claims.user_id,
+            iss: self.issuer.clone(),
+            iat: claims.issued_at.timestamp(),
+            exp: claims.expires_at.timestamp(),
+            perms: claims.grants.clone(),
+        };
+        jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &self.encoding)
+            .map_err(AppError::internal)
+    }
+
+    fn read(&self, token: &str) -> Option<AccessClaims> {
+        let claims = jsonwebtoken::decode::<Claims>(token, &self.decoding, &self.validation)
+            .ok()?
+            .claims;
+        Some(AccessClaims {
+            user_id: claims.sub,
+            grants: claims.perms,
+            issued_at: DateTime::from_timestamp(claims.iat, 0)?,
+            expires_at: DateTime::from_timestamp(claims.exp, 0)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{TimeDelta, Utc};
+
+    use super::*;
+
+    const SECRET: &[u8] = b"a test secret, at least 32 bytes long";
+
+    fn claims() -> AccessClaims {
+        let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+        AccessClaims {
+            user_id: Uuid::now_v7(),
+            grants: vec!["orders.*".to_owned()],
+            issued_at: now,
+            expires_at: now + TimeDelta::minutes(15),
+        }
+    }
+
+    #[test]
+    fn reads_back_what_it_signed() {
+        let tokens = JwtAccessTokens::new(SECRET, "bento").unwrap();
+        let claims = claims();
+
+        let token = tokens.sign(&claims).unwrap();
+
+        assert_eq!(tokens.read(&token), Some(claims));
+    }
+
+    #[test]
+    fn refuses_other_secrets_issuers_and_tampering() {
+        let tokens = JwtAccessTokens::new(SECRET, "bento").unwrap();
+        let token = tokens.sign(&claims()).unwrap();
+
+        let other_secret = JwtAccessTokens::new(b"another secret, at least 32 bytes long", "bento");
+        let other_issuer = JwtAccessTokens::new(SECRET, "elsewhere");
+        assert_eq!(other_secret.unwrap().read(&token), None);
+        assert_eq!(other_issuer.unwrap().read(&token), None);
+
+        let mut tampered = token.clone();
+        tampered.insert(tampered.len() - 2, 'x');
+        assert_eq!(tokens.read(&tampered), None);
+        assert_eq!(tokens.read("not a token"), None);
+    }
+
+    #[test]
+    fn short_secrets_are_refused() {
+        assert!(matches!(
+            JwtAccessTokens::new(b"too short", "bento"),
+            Err(AccessTokenSetupError::SecretTooShort)
+        ));
+    }
+}

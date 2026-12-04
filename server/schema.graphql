@@ -10,17 +10,58 @@ The GraphQL `Mutation` root: each module contributes its own fields.
 """
 type Mutation {
 	"""
-	Registers a user. Fails with `CONFLICT` if the email is taken.
+	Creates an account and signs in. Emails a link to confirm the address.
 	"""
-	registerUser(input: RegisterUserInput!): User!
+	signUp(input: SignUpInput!): Session!
 	"""
-	Places an order for an existing customer.
+	Starts a session.
+	"""
+	signIn(input: SignInInput!): Session!
+	"""
+	Exchanges a refresh token, once, for new tokens.
+	"""
+	refreshSession(refreshToken: String!): Session!
+	"""
+	Ends the session the refresh token belongs to. Always true.
+	"""
+	signOut(refreshToken: String!): Boolean!
+	"""
+	Confirms the email address with the token from the emailed link.
+	Always true.
+	"""
+	verifyEmail(token: String!): Boolean!
+	"""
+	Emails the signed-in user a new link to confirm their address.
+	Always true.
+	"""
+	resendEmailVerification: Boolean!
+	"""
+	Emails a password-reset link, if a user has this address. Always
+	true, so that nobody can find out which addresses have accounts.
+	"""
+	requestPasswordReset(email: String!): Boolean!
+	"""
+	Sets a new password with the token from the reset link and signs out
+	every session. Always true.
+	"""
+	resetPassword(input: ResetPasswordInput!): Boolean!
+	"""
+	Places an order for the signed-in user.
 	"""
 	placeOrder(input: PlaceOrderInput!): Order!
 	"""
-	Cancels an order. Fails with `CONFLICT` if it is already cancelled.
+	Cancels one of your orders, or any order with `orders.cancel_any`.
+	Fails with `CONFLICT` if it is already cancelled.
 	"""
 	cancelOrder(id: UUID!): Order!
+	"""
+	Gives a user a role. Needs `access.manage`. Always true.
+	"""
+	assignRole(userId: UUID!, role: String!): Boolean!
+	"""
+	Takes a role away from a user. Needs `access.manage`. Always true.
+	"""
+	revokeRole(userId: UUID!, role: String!): Boolean!
 }
 
 """
@@ -47,10 +88,10 @@ enum OrderStatus {
 }
 
 """
-Body of `POST /api/v1/orders`, input of the `placeOrder` mutation.
+Body of `POST /api/v1/orders`, input of the `placeOrder` mutation. The
+customer is the signed-in user.
 """
 input PlaceOrderInput {
-	customerId: UUID!
 	"""
 	The total, in cents. Must be positive.
 	"""
@@ -62,29 +103,111 @@ The GraphQL `Query` root: each module contributes its own fields.
 """
 type Query {
 	"""
-	The user with this id, or null if there is none.
+	The signed-in user, or null when signed out.
+	"""
+	me: User
+	"""
+	One user: yourself, or anyone with `users.read_any`. Null if there is
+	no such user you may read.
 	"""
 	user(id: UUID!): User
 	"""
-	Users, oldest first.
+	Every user, oldest first. Needs `users.list`.
 	"""
 	users(limit: Int, offset: Int): [User!]!
 	"""
-	The order with this id, or null if there is none.
+	One of your orders, or any order with `orders.read_any`. Null if
+	there is no such order you may read.
 	"""
 	order(id: UUID!): Order
 	"""
-	A customer's orders, oldest first.
+	A customer's orders, oldest first: yours when `customerId` is left
+	out. Another customer's orders need `orders.read_any`.
 	"""
-	orders(customerId: UUID!, limit: Int, offset: Int): [Order!]!
+	orders(customerId: UUID, limit: Int, offset: Int): [Order!]!
+	"""
+	Every role and what it grants. Needs `access.manage`.
+	"""
+	roles: [Role!]!
+	"""
+	The roles a user holds: your own, or anyone's with `access.manage`.
+	"""
+	userRoles(userId: UUID!): [Role!]!
 }
 
 """
-Body of `POST /api/v1/users`, input of the `registerUser` mutation.
+Body of `POST /api/v1/auth/reset-password`, input of the
+`resetPassword` mutation.
 """
-input RegisterUserInput {
+input ResetPasswordInput {
+	"""
+	The token from the link in the reset email.
+	"""
+	token: String!
+	"""
+	The new password: 12 to 128 characters.
+	"""
+	password: String!
+}
+
+"""
+A role: a named set of grants.
+"""
+type Role {
+	name: String!
+	description: String!
+	"""
+	Permission names (`users.list`) or wildcards (`orders.*`, `*`).
+	"""
+	grants: [String!]!
+}
+
+"""
+The tokens of a session, returned by sign-up, sign-in and refresh. The
+field names follow OAuth 2.0 token responses, in camelCase.
+"""
+type Session {
+	"""
+	Send it with every request: `Authorization: Bearer <accessToken>`.
+	"""
+	accessToken: String!
+	"""
+	Always `Bearer`.
+	"""
+	tokenType: String!
+	"""
+	Seconds until the access token expires.
+	"""
+	expiresIn: Int!
+	"""
+	Exchange it, once, for new tokens before the access token expires.
+	"""
+	refreshToken: String!
+	userId: UUID!
+	"""
+	Whether the user has confirmed their email address.
+	"""
+	emailVerified: Boolean!
+}
+
+"""
+Body of `POST /api/v1/auth/sign-in`, input of the `signIn` mutation.
+"""
+input SignInInput {
+	email: String!
+	password: String!
+}
+
+"""
+Body of `POST /api/v1/auth/sign-up`, input of the `signUp` mutation.
+"""
+input SignUpInput {
 	email: String!
 	name: String!
+	"""
+	12 to 128 characters.
+	"""
+	password: String!
 }
 
 """

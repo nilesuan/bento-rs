@@ -13,6 +13,8 @@ pub struct Config {
     pub http: HttpConfig,
     pub database: DatabaseConfig,
     pub log: LogConfig,
+    pub auth: AuthConfig,
+    pub mail: MailConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -21,6 +23,9 @@ pub struct HttpConfig {
     pub port: u16,
     /// Requests running longer than this get a 503.
     pub request_timeout: Duration,
+    /// The address of the web app. Links in emails point there, and the
+    /// web app posts their tokens to the API.
+    pub web_url: String,
 }
 
 impl HttpConfig {
@@ -80,6 +85,75 @@ impl FromStr for LogFormat {
     }
 }
 
+#[derive(Clone)]
+pub struct AuthConfig {
+    /// Signs access tokens: at least 32 bytes, secret, and the same on
+    /// every instance. Changing it signs everyone out of their current
+    /// access token (refresh tokens keep working).
+    pub jwt_secret: String,
+    /// The `iss` claim of access tokens.
+    pub jwt_issuer: String,
+    pub access_token_ttl: Duration,
+    /// How long a session lasts without being used.
+    pub refresh_token_ttl: Duration,
+}
+
+/// Written by hand so the secret never reaches the logs.
+impl fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("jwt_secret", &"<redacted>")
+            .field("jwt_issuer", &self.jwt_issuer)
+            .field("access_token_ttl", &self.access_token_ttl)
+            .field("refresh_token_ttl", &self.refresh_token_ttl)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct MailConfig {
+    pub transport: MailTransport,
+    /// `smtp://host:port` for a local server such as Mailpit;
+    /// `smtps://user:password@host:465` or
+    /// `smtp://user:password@host:587?tls=required` for a provider.
+    pub smtp_url: String,
+    /// The sender, such as `Shop <no-reply@shop.example>`.
+    pub from: String,
+}
+
+/// Written by hand so the SMTP URL, which may hold a password, never
+/// reaches the logs.
+impl fmt::Debug for MailConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailConfig")
+            .field("transport", &self.transport)
+            .field("smtp_url", &"<redacted>")
+            .field("from", &self.from)
+            .finish()
+    }
+}
+
+/// How email leaves the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailTransport {
+    /// Through the SMTP server at `MAIL_SMTP_URL`.
+    Smtp,
+    /// Written to the log instead of sent, links included. Development only.
+    Log,
+}
+
+impl FromStr for MailTransport {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "smtp" => Ok(Self::Smtp),
+            "log" => Ok(Self::Log),
+            _ => Err("expected `smtp` or `log`".to_owned()),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("missing required environment variable {0}")]
@@ -109,6 +183,7 @@ impl Config {
                 request_timeout: Duration::from_secs(
                     env.parse_or("APP_REQUEST_TIMEOUT_SECS", "30")?,
                 ),
+                web_url: env.parse_or("APP_WEB_URL", "http://localhost:3000")?,
             },
             database: DatabaseConfig {
                 url: env.required("DATABASE_URL")?,
@@ -118,6 +193,21 @@ impl Config {
             log: LogConfig {
                 filter: env.parse_or("RUST_LOG", DEFAULT_LOG_FILTER)?,
                 format: env.parse_or("LOG_FORMAT", "pretty")?,
+            },
+            auth: AuthConfig {
+                jwt_secret: env.required("AUTH_JWT_SECRET")?,
+                jwt_issuer: env.parse_or("AUTH_JWT_ISSUER", "bento")?,
+                access_token_ttl: Duration::from_secs(
+                    env.parse_or("AUTH_ACCESS_TOKEN_TTL_SECS", "900")?,
+                ),
+                refresh_token_ttl: Duration::from_secs(
+                    env.parse_or("AUTH_REFRESH_TOKEN_TTL_SECS", "2592000")?,
+                ),
+            },
+            mail: MailConfig {
+                transport: env.parse_or("MAIL_TRANSPORT", "smtp")?,
+                smtp_url: env.parse_or("MAIL_SMTP_URL", "smtp://localhost:1025")?,
+                from: env.parse_or("MAIL_FROM", "no-reply@example.com")?,
             },
         })
     }
@@ -157,34 +247,56 @@ mod tests {
         Config::from_lookup(|name| vars.get(name).cloned())
     }
 
+    const SECRET: (&str, &str) = ("AUTH_JWT_SECRET", "a-secret-of-at-least-thirty-two-bytes");
+
     #[test]
-    fn only_the_database_url_is_required() {
-        let config = config(&[("DATABASE_URL", "postgres://localhost/app")]).unwrap();
+    fn only_the_database_url_and_the_jwt_secret_are_required() {
+        let config = config(&[("DATABASE_URL", "postgres://localhost/app"), SECRET]).unwrap();
 
         assert_eq!(config.http.addr().to_string(), "127.0.0.1:8080");
         assert_eq!(config.http.request_timeout, Duration::from_secs(30));
+        assert_eq!(config.http.web_url, "http://localhost:3000");
         assert_eq!(config.database.max_connections, 10);
         assert!(config.database.run_migrations);
         assert_eq!(config.log.format, LogFormat::Pretty);
+        assert_eq!(config.auth.access_token_ttl, Duration::from_secs(15 * 60));
+        assert_eq!(
+            config.auth.refresh_token_ttl,
+            Duration::from_secs(30 * 24 * 3600)
+        );
+        assert_eq!(config.mail.transport, MailTransport::Smtp);
+        assert_eq!(config.mail.smtp_url, "smtp://localhost:1025");
     }
 
     #[test]
-    fn a_missing_database_url_is_an_error() {
+    fn missing_required_variables_are_errors() {
         assert!(matches!(
-            config(&[]),
+            config(&[SECRET]),
             Err(ConfigError::Missing("DATABASE_URL"))
+        ));
+        assert!(matches!(
+            config(&[("DATABASE_URL", "postgres://x")]),
+            Err(ConfigError::Missing("AUTH_JWT_SECRET"))
         ));
     }
 
     #[test]
     fn invalid_values_name_the_variable() {
-        let err = config(&[("DATABASE_URL", "postgres://x"), ("APP_PORT", "eighty")]).unwrap_err();
-        assert!(err.to_string().contains("APP_PORT"), "{err}");
+        for (name, value) in [("APP_PORT", "eighty"), ("MAIL_TRANSPORT", "pigeon")] {
+            let err =
+                config(&[("DATABASE_URL", "postgres://x"), SECRET, (name, value)]).unwrap_err();
+            assert!(err.to_string().contains(name), "{err}");
+        }
     }
 
     #[test]
-    fn debug_output_redacts_the_database_url() {
-        let config = config(&[("DATABASE_URL", "postgres://user:secret@db/app")]).unwrap();
-        assert!(!format!("{config:?}").contains("secret"));
+    fn debug_output_redacts_secrets() {
+        let config = config(&[
+            ("DATABASE_URL", "postgres://user:hunter2@db/app"),
+            ("AUTH_JWT_SECRET", "hunter2-hunter2-hunter2-hunter2-hunter2"),
+            ("MAIL_SMTP_URL", "smtps://user:hunter2@mail.example.com"),
+        ])
+        .unwrap();
+        assert!(!format!("{config:?}").contains("hunter2"));
     }
 }

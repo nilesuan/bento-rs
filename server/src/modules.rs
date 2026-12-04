@@ -1,12 +1,33 @@
 use std::sync::Arc;
 
+use access_application::{AccessUseCases, PermissionDirectoryService};
+use access_contracts::PermissionDirectory;
+use access_domain::RoleRepository;
+use access_infrastructure::{InMemoryRoleRepository, PgRoleRepository, UsersKnownUsers};
+use anyhow::Context;
+use chrono::TimeDelta;
+use identity_application::{IdentityPorts, IdentityUseCases, SessionSettings};
+use identity_domain::{
+    CredentialRepository, OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository,
+};
+use identity_infrastructure::{
+    AccessGrantedPermissions, Argon2PasswordHasher, InMemoryCredentialRepository,
+    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, JwtAccessTokens,
+    NotificationsIdentityMailer, PgCredentialRepository, PgOneTimeTokenRepository,
+    PgRefreshTokenRepository, UsersAccounts,
+};
 use kernel::Clock;
+use notifications_application::{NotificationsUseCases, NotifierService};
+use notifications_contracts::Notifier;
+use notifications_domain::{EmailSender, NotificationRepository};
+use notifications_infrastructure::{InMemoryNotificationRepository, PgNotificationRepository};
 use orders_application::OrdersUseCases;
 use orders_domain::{CustomerDirectory, OrderRepository};
 use orders_infrastructure::{InMemoryOrderRepository, PgOrderRepository, UsersCustomerDirectory};
+use platform::config::Config;
 use sqlx::{PgPool, migrate::Migrator};
-use users_application::{UserDirectoryService, UsersUseCases};
-use users_contracts::UserDirectory;
+use users_application::{UserDirectoryService, UserRegistryService, UsersUseCases};
+use users_contracts::{UserDirectory, UserRegistry};
 use users_domain::UserRepository;
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
 
@@ -18,50 +39,183 @@ use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
 pub struct Modules {
     pub users: UsersUseCases,
     pub orders: OrdersUseCases,
+    pub notifications: NotificationsUseCases,
+    pub access: AccessUseCases,
+    pub identity: IdentityUseCases,
+    /// The users module's contract, for the command line (`bento grant-role`).
+    pub user_directory: Arc<dyn UserDirectory>,
+}
+
+/// What the modules take from the configuration. Not `Debug`: it holds
+/// the JWT secret.
+#[derive(Clone)]
+pub struct Settings {
+    pub sessions: SessionSettings,
+    /// Signs access tokens. At least 32 bytes.
+    pub jwt_secret: String,
+    pub jwt_issuer: String,
+    /// The web app that links in emails point to.
+    pub web_url: String,
+}
+
+impl Settings {
+    pub fn from_config(config: &Config) -> anyhow::Result<Self> {
+        let ttl = |duration, name| {
+            TimeDelta::from_std(duration).with_context(|| format!("{name} is too large"))
+        };
+        Ok(Self {
+            sessions: SessionSettings {
+                access_token_ttl: ttl(config.auth.access_token_ttl, "AUTH_ACCESS_TOKEN_TTL_SECS")?,
+                refresh_token_ttl: ttl(
+                    config.auth.refresh_token_ttl,
+                    "AUTH_REFRESH_TOKEN_TTL_SECS",
+                )?,
+            },
+            jwt_secret: config.auth.jwt_secret.clone(),
+            jwt_issuer: config.auth.jwt_issuer.clone(),
+            web_url: config.http.web_url.clone(),
+        })
+    }
+
+    /// For tests and demos. The secret is public: never use it to serve
+    /// real users.
+    pub fn for_tests() -> Self {
+        Self {
+            sessions: SessionSettings::default(),
+            jwt_secret: "a public secret, for tests and demos only".to_owned(),
+            jwt_issuer: "bento".to_owned(),
+            web_url: "http://localhost:3000".to_owned(),
+        }
+    }
+}
+
+/// The adapters behind the ports that have more than one implementation.
+struct Adapters {
+    users: Arc<dyn UserRepository>,
+    orders: Arc<dyn OrderRepository>,
+    notifications: Arc<dyn NotificationRepository>,
+    email: Arc<dyn EmailSender>,
+    roles: Arc<dyn RoleRepository>,
+    credentials: Arc<dyn CredentialRepository>,
+    refresh_tokens: Arc<dyn RefreshTokenRepository>,
+    one_time_tokens: Arc<dyn OneTimeTokenRepository>,
+    passwords: Arc<dyn PasswordHasher>,
 }
 
 impl Modules {
-    /// Production wiring: repositories backed by Postgres.
-    pub fn postgres(pool: PgPool, clock: Arc<dyn Clock>) -> Self {
-        Self::wire(
-            Arc::new(PgUserRepository::new(pool.clone())),
-            Arc::new(PgOrderRepository::new(pool)),
-            clock,
-        )
+    /// Production wiring: Postgres stores, Argon2 with the recommended
+    /// settings, and `email` to send email.
+    pub fn postgres(
+        pool: PgPool,
+        email: Arc<dyn EmailSender>,
+        settings: &Settings,
+        clock: Arc<dyn Clock>,
+    ) -> anyhow::Result<Self> {
+        let adapters = Adapters {
+            users: Arc::new(PgUserRepository::new(pool.clone())),
+            orders: Arc::new(PgOrderRepository::new(pool.clone())),
+            notifications: Arc::new(PgNotificationRepository::new(pool.clone())),
+            email,
+            roles: Arc::new(PgRoleRepository::new(pool.clone())),
+            credentials: Arc::new(PgCredentialRepository::new(pool.clone())),
+            refresh_tokens: Arc::new(PgRefreshTokenRepository::new(pool.clone())),
+            one_time_tokens: Arc::new(PgOneTimeTokenRepository::new(pool)),
+            passwords: Arc::new(Argon2PasswordHasher::recommended()),
+        };
+        Self::wire(adapters, settings, clock)
     }
 
-    /// Everything in memory: for tests, and for trying the API without a database.
-    pub fn in_memory(clock: Arc<dyn Clock>) -> Self {
-        Self::wire(
-            Arc::new(InMemoryUserRepository::default()),
-            Arc::new(InMemoryOrderRepository::default()),
-            clock,
-        )
+    /// Everything in memory, with [`Settings::for_tests`] and the cheapest
+    /// password hashing: for tests, and for trying the API without a
+    /// database. Every email goes to `email` once delivered.
+    pub fn in_memory(email: Arc<dyn EmailSender>, clock: Arc<dyn Clock>) -> Self {
+        let adapters = Adapters {
+            users: Arc::new(InMemoryUserRepository::default()),
+            orders: Arc::new(InMemoryOrderRepository::default()),
+            notifications: Arc::new(InMemoryNotificationRepository::default()),
+            email,
+            roles: Arc::new(InMemoryRoleRepository::default()),
+            credentials: Arc::new(InMemoryCredentialRepository::default()),
+            refresh_tokens: Arc::new(InMemoryRefreshTokenRepository::default()),
+            one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::default()),
+            passwords: Arc::new(Argon2PasswordHasher::insecure_fast()),
+        };
+        Self::wire(adapters, &Settings::for_tests(), clock).expect("the test settings are valid")
     }
 
     fn wire(
-        user_repository: Arc<dyn UserRepository>,
-        order_repository: Arc<dyn OrderRepository>,
+        adapters: Adapters,
+        settings: &Settings,
         clock: Arc<dyn Clock>,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
+        // notifications: other modules queue messages through its contract.
+        let notifications =
+            NotificationsUseCases::new(adapters.notifications, adapters.email, clock.clone());
+        let notifier: Arc<dyn Notifier> =
+            Arc::new(NotifierService::new(notifications.queue_email.clone()));
+
         // users
-        let users = UsersUseCases::new(user_repository.clone(), clock.clone());
+        let users = UsersUseCases::new(adapters.users.clone(), clock.clone());
         let user_directory: Arc<dyn UserDirectory> =
-            Arc::new(UserDirectoryService::new(user_repository));
+            Arc::new(UserDirectoryService::new(adapters.users));
+        let user_registry: Arc<dyn UserRegistry> =
+            Arc::new(UserRegistryService::new(users.register_user.clone()));
 
         // orders: its CustomerDirectory port is answered through the users contract.
         let customers: Arc<dyn CustomerDirectory> =
-            Arc::new(UsersCustomerDirectory::new(user_directory));
-        let orders = OrdersUseCases::new(order_repository, customers, clock);
+            Arc::new(UsersCustomerDirectory::new(user_directory.clone()));
+        let orders = OrdersUseCases::new(adapters.orders, customers, clock.clone());
 
-        Self { users, orders }
+        // access: checks that users exist through the users contract.
+        let access = AccessUseCases::new(
+            adapters.roles.clone(),
+            Arc::new(UsersKnownUsers::new(user_directory.clone())),
+            clock.clone(),
+        );
+        let permissions: Arc<dyn PermissionDirectory> =
+            Arc::new(PermissionDirectoryService::new(adapters.roles));
+
+        // identity: users, access and notifications, each through its contract.
+        let access_tokens =
+            JwtAccessTokens::new(settings.jwt_secret.as_bytes(), &settings.jwt_issuer)
+                .context("invalid AUTH_JWT_SECRET")?;
+        let identity = IdentityUseCases::new(
+            &IdentityPorts {
+                credentials: adapters.credentials,
+                refresh_tokens: adapters.refresh_tokens,
+                one_time_tokens: adapters.one_time_tokens,
+                passwords: adapters.passwords,
+                access_tokens: Arc::new(access_tokens),
+                accounts: Arc::new(UsersAccounts::new(user_directory.clone(), user_registry)),
+                permissions: Arc::new(AccessGrantedPermissions::new(permissions)),
+                mailer: Arc::new(NotificationsIdentityMailer::new(
+                    notifier,
+                    &settings.web_url,
+                )),
+                clock,
+            },
+            settings.sessions,
+        );
+
+        Ok(Self {
+            users,
+            orders,
+            notifications,
+            access,
+            identity,
+            user_directory,
+        })
     }
 }
 
-/// Every module's migrations, in the order they run.
-pub fn migrators() -> [&'static Migrator; 2] {
+/// Every module's migrations, in the order they run. Modules share no
+/// tables, so the order does not matter.
+pub fn migrators() -> [&'static Migrator; 5] {
     [
         &users_infrastructure::MIGRATOR,
         &orders_infrastructure::MIGRATOR,
+        &notifications_infrastructure::MIGRATOR,
+        &access_infrastructure::MIGRATOR,
+        &identity_infrastructure::MIGRATOR,
     ]
 }

@@ -1,0 +1,20 @@
+[package]
+name = "identity-api"
+description = "Identity transport adapters: REST routes and GraphQL resolvers over the identity use cases."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+identity-application.workspace = true
+web.workspace = true
+async-graphql.workspace = true
+axum.workspace = true
+serde.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

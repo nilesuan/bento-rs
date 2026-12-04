@@ -1,28 +1,53 @@
 //! The bento binary.
 //!
-//! `bento` serves the API; `bento migrate` applies pending migrations and
-//! exits. All wiring lives in the `server` library so that tests build the
-//! same app; this file only reads configuration and runs the process.
+//! - `bento` (or `bento serve`) serves the API and delivers queued emails.
+//! - `bento migrate` applies pending migrations and exits.
+//! - `bento grant-role <email> <role>` gives a user a role, such as the
+//!   first `admin`.
+//!
+//! All wiring lives in the `server` library so that tests build the same
+//! app; this file only reads configuration and runs the process.
 
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
-use kernel::SystemClock;
-use platform::{config::Config, database, telemetry};
-use server::{App, Modules, migrators};
+use kernel::{Actor, SystemClock};
+use notifications_domain::EmailSender;
+use notifications_infrastructure::{LogEmailSender, SmtpEmailSender};
+use platform::{
+    config::{Config, MailTransport},
+    database, telemetry,
+};
+use server::{App, Modules, Settings, deliver_notifications, migrators};
+use sqlx::PgPool;
+use tokio::sync::watch;
 
 enum Command {
     Serve,
     Migrate,
+    GrantRole { email: String, role: String },
+}
+
+impl Command {
+    fn from_args() -> anyhow::Result<Self> {
+        let mut args = std::env::args().skip(1);
+        Ok(match args.next().as_deref() {
+            None | Some("serve") => Self::Serve,
+            Some("migrate") => Self::Migrate,
+            Some("grant-role") => match (args.next(), args.next()) {
+                (Some(email), Some(role)) => Self::GrantRole { email, role },
+                _ => bail!("usage: bento grant-role <email> <role>"),
+            },
+            Some(other) => bail!(
+                "unknown command {other:?}; expected `serve` (default), `migrate` or `grant-role <email> <role>`"
+            ),
+        })
+    }
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let command = match std::env::args().nth(1).as_deref() {
-        None | Some("serve") => Command::Serve,
-        Some("migrate") => Command::Migrate,
-        Some(other) => bail!("unknown command {other:?}; expected `serve` (default) or `migrate`"),
-    };
+    let command = Command::from_args()?;
 
     // A missing .env is fine: deployments set real environment variables.
     dotenvy::dotenv().ok();
@@ -40,16 +65,42 @@ async fn main() -> anyhow::Result<()> {
             .context("running migrations")?;
         tracing::info!("migrations applied");
     }
-    if migrate_only {
-        return Ok(());
+
+    match command {
+        Command::Migrate => Ok(()),
+        Command::GrantRole { email, role } => {
+            grant_role(&modules(&config, pool.clone())?, &email, &role).await
+        }
+        Command::Serve => serve(modules(&config, pool.clone())?, pool, &config).await,
     }
+}
+
+/// The modules, wired to Postgres and to the configured mail transport.
+fn modules(config: &Config, pool: PgPool) -> anyhow::Result<Modules> {
+    let email: Arc<dyn EmailSender> = match config.mail.transport {
+        MailTransport::Smtp => Arc::new(
+            SmtpEmailSender::new(&config.mail.smtp_url, &config.mail.from)
+                .context("setting up email (MAIL_SMTP_URL, MAIL_FROM)")?,
+        ),
+        MailTransport::Log => Arc::new(LogEmailSender),
+    };
+    let settings = Settings::from_config(config)?;
+    Modules::postgres(pool, email, &settings, Arc::new(SystemClock))
+}
+
+/// Serves HTTP and delivers notifications until Ctrl-C or SIGTERM.
+async fn serve(modules: Modules, pool: PgPool, config: &Config) -> anyhow::Result<()> {
+    let (stop, stopped) = watch::channel(false);
+    let worker = tokio::spawn(deliver_notifications(
+        modules.notifications.deliver_due.clone(),
+        stopped,
+    ));
 
     let app = App {
-        modules: Modules::postgres(pool.clone(), Arc::new(SystemClock)),
+        modules,
         database: Some(pool),
         request_timeout: config.http.request_timeout,
     };
-
     let addr = config.http.addr();
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -57,10 +108,35 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(%addr, "listening");
 
     axum::serve(listener, app.router())
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            stop.send_replace(true);
+        })
         .await
         .context("serving HTTP")?;
+    worker.await.context("the notification worker crashed")?;
     tracing::info!("stopped");
+    Ok(())
+}
+
+/// Gives a user a role, acting as the system. This is how the first admin
+/// is made; after that, admins can use the API.
+async fn grant_role(modules: &Modules, email: &str, role: &str) -> anyhow::Result<()> {
+    let user = modules
+        .user_directory
+        .find_user_by_email(email)
+        .await?
+        .with_context(|| format!("no user has the email {email:?}; sign up first"))?;
+    modules
+        .access
+        .assign_role
+        .execute(&Actor::System, user.id, role)
+        .await
+        .with_context(|| format!("giving {email} the {role:?} role"))?;
+    println!(
+        "{email} has the {role} role. It applies from their next access token: \
+         they should sign in again or refresh."
+    );
     Ok(())
 }
 

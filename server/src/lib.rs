@@ -2,13 +2,18 @@
 //!
 //! This is the only crate that knows every module and every adapter. It
 //! decides which implementation answers each port ([`Modules`]), builds the
-//! GraphQL schema and the HTTP router ([`App`]), and owns process concerns
-//! (configuration, startup, shutdown, health). Modules never depend on it.
+//! GraphQL schema and the HTTP router ([`App`]), resolves the caller of
+//! each request (`auth.rs`), runs background work
+//! ([`deliver_notifications`]), and owns process concerns (configuration,
+//! startup, shutdown, health). Modules never depend on it.
 
 mod app;
+mod auth;
 mod graphql;
 mod modules;
+mod worker;
 
 pub use app::App;
 pub use graphql::{AppSchema, Mutation, Query, build_schema};
-pub use modules::{Modules, migrators};
+pub use modules::{Modules, Settings, migrators};
+pub use worker::{POLL_INTERVAL, deliver_notifications};

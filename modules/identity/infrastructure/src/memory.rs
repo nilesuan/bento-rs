@@ -1,0 +1,132 @@
+//! In-memory stores, for tests and for running the server without a
+//! database. Each behaves like its Postgres twin in `postgres.rs`.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use identity_domain::{
+    Credential, CredentialRepository, OneTimeToken, OneTimeTokenRepository, RefreshToken,
+    RefreshTokenRepository, SessionId, TokenHash, TokenPurpose,
+};
+use kernel::AppError;
+use uuid::Uuid;
+
+/// A map behind a mutex, shared by clones.
+type Shared<K, V> = Arc<Mutex<HashMap<K, V>>>;
+
+fn lock<K, V>(map: &Shared<K, V>) -> std::sync::MutexGuard<'_, HashMap<K, V>> {
+    map.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// [`CredentialRepository`] kept in memory.
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryCredentialRepository {
+    credentials: Shared<Uuid, Credential>,
+}
+
+#[async_trait]
+impl CredentialRepository for InMemoryCredentialRepository {
+    async fn find(&self, user_id: Uuid) -> Result<Option<Credential>, AppError> {
+        Ok(lock(&self.credentials).get(&user_id).cloned())
+    }
+
+    async fn save(&self, credential: &Credential) -> Result<(), AppError> {
+        lock(&self.credentials).insert(credential.user_id(), credential.clone());
+        Ok(())
+    }
+}
+
+/// [`RefreshTokenRepository`] kept in memory.
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryRefreshTokenRepository {
+    tokens: Shared<TokenHash, RefreshToken>,
+}
+
+#[async_trait]
+impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
+    async fn insert(&self, token: &RefreshToken) -> Result<(), AppError> {
+        let mut tokens = lock(&self.tokens);
+        if tokens.contains_key(token.hash()) {
+            return Err(AppError::internal("duplicate refresh token hash"));
+        }
+        tokens.insert(*token.hash(), token.clone());
+        Ok(())
+    }
+
+    async fn find(&self, hash: &TokenHash) -> Result<Option<RefreshToken>, AppError> {
+        Ok(lock(&self.tokens).get(hash).cloned())
+    }
+
+    async fn mark_used(&self, hash: &TokenHash, at: DateTime<Utc>) -> Result<bool, AppError> {
+        Ok(lock(&self.tokens)
+            .get_mut(hash)
+            .is_some_and(|token| token.mark_used(at)))
+    }
+
+    async fn revoke_session(
+        &self,
+        session_id: SessionId,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        lock(&self.tokens)
+            .values_mut()
+            .filter(|token| token.session_id() == session_id)
+            .for_each(|token| token.revoke(at));
+        Ok(())
+    }
+
+    async fn revoke_all(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
+        lock(&self.tokens)
+            .values_mut()
+            .filter(|token| token.user_id() == user_id)
+            .for_each(|token| token.revoke(at));
+        Ok(())
+    }
+}
+
+/// [`OneTimeTokenRepository`] kept in memory.
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryOneTimeTokenRepository {
+    tokens: Shared<TokenHash, OneTimeToken>,
+}
+
+#[async_trait]
+impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
+    async fn insert(&self, token: &OneTimeToken) -> Result<(), AppError> {
+        let mut tokens = lock(&self.tokens);
+        if tokens.contains_key(token.hash()) {
+            return Err(AppError::internal("duplicate one-time token hash"));
+        }
+        tokens.insert(*token.hash(), token.clone());
+        Ok(())
+    }
+
+    async fn find(&self, hash: &TokenHash) -> Result<Option<OneTimeToken>, AppError> {
+        Ok(lock(&self.tokens).get(hash).cloned())
+    }
+
+    async fn mark_used(&self, hash: &TokenHash, at: DateTime<Utc>) -> Result<bool, AppError> {
+        Ok(lock(&self.tokens)
+            .get_mut(hash)
+            .is_some_and(|token| token.mark_used(at)))
+    }
+
+    async fn invalidate_all(
+        &self,
+        user_id: Uuid,
+        purpose: TokenPurpose,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        lock(&self.tokens)
+            .values_mut()
+            .filter(|token| token.user_id() == user_id && token.purpose() == purpose)
+            .for_each(|token| {
+                token.mark_used(at);
+            });
+        Ok(())
+    }
+}

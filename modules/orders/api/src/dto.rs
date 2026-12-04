@@ -51,12 +51,12 @@ impl From<OrderView> for OrderDto {
     }
 }
 
-/// Body of `POST /api/v1/orders`, input of the `placeOrder` mutation.
+/// Body of `POST /api/v1/orders`, input of the `placeOrder` mutation. The
+/// customer is the signed-in user.
 #[derive(Debug, Clone, Deserialize, InputObject)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "PlaceOrderInput")]
 pub struct PlaceOrderRequest {
-    pub customer_id: Uuid,
     /// The total, in cents. Must be positive.
     pub total_cents: i64,
 }
@@ -64,7 +64,6 @@ pub struct PlaceOrderRequest {
 impl From<PlaceOrderRequest> for PlaceOrderInput {
     fn from(request: PlaceOrderRequest) -> Self {
         Self {
-            customer_id: request.customer_id,
             total_cents: request.total_cents,
         }
     }

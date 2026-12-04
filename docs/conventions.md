@@ -6,17 +6,19 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 
 | Thing | Convention | Example |
 | --- | --- | --- |
-| Module | plural noun | `users`, `orders` |
+| Module | what it manages, a noun | `users`, `orders`, `identity`, `notifications` |
 | Crate | `<module>-<layer>` | `orders-application` |
-| Use case | verb-noun struct with `new` and `execute`, in `verb_noun.rs` | `RegisterUser` in `register_user.rs` |
+| Use case | verb-noun struct with `new` and `execute`, in `verb_noun.rs` | `PlaceOrder` in `place_order.rs` |
 | Use-case input / output | `<UseCase>Input` / `<Entity>View` | `PlaceOrderInput`, `OrderView` |
 | Bundle of a module's use cases | `<Module>UseCases` | `UsersUseCases` |
 | Storage port | `<Noun>Repository` | `OrderRepository` |
 | Lookup port | a role noun from the module's own vocabulary | `CustomerDirectory` |
 | Adapter | technology or source, then the port | `PgUserRepository`, `InMemoryUserRepository`, `UsersCustomerDirectory` |
-| Wire type | `<Entity>Dto`, `<UseCase>Request` | `UserDto`, `RegisterUserRequest` |
+| Wire type | `<Entity>Dto`, `<UseCase>Request` | `UserDto`, `PlaceOrderRequest` |
 | GraphQL type name | set explicitly, without the `Dto` suffix | `#[graphql(name = "User")]` |
 | Error code | `<module>.<snake_case>` | `orders.already_cancelled` |
+| Permission | `<module>.<action>`, a constant in the module's `domain/src/permissions.rs` | `orders.read_any` (`READ_ANY_ORDER`) |
+| Role | lower-case snake_case, defined in an access migration | `admin`, `support` |
 | REST path | `/api/v1/<plural>`, `/{id}`, actions as `POST /{id}/<verb>` | `POST /api/v1/orders/{id}/cancel` |
 | GraphQL field | camelCase; singular for one item, plural for lists; mutations start with a verb. Unique across modules. | `order`, `orders`, `placeOrder` |
 | Test | a sentence about behaviour | `refuses_an_email_that_is_already_taken` |
@@ -29,6 +31,15 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 - Time comes from the injected `Clock`; never call `Utc::now()` in domain or application code.
 - Money is an integer number of cents (`i64`).
 - State changes are methods that enforce their rules and return a domain error when they don't hold (`Order::cancel`).
+
+## Authorization
+
+- A use case that reads or changes data takes `actor: &Actor` as its first argument and checks it before anything else. Transports never decide; they pass `CurrentActor` or `graphql_actor(ctx)` along.
+- Take the acting user from the actor (`actor.require_user()?`), never from the request body. A `customerId` in a body would let anyone act for anyone.
+- For data that belongs to someone, use `actor.require_owner_or(owner, permission, NotFound)`: other users get the resource's 404, so they cannot tell it exists.
+- Name the permission after what it allows (`orders.cancel_any`), declare it in the module's domain, and grant it to a role in an access migration if an existing role should have it.
+- Calls between modules, through contracts, carry no actor. The module that the caller called decides.
+- `Actor::System` is for the command line and background jobs only.
 
 ## Errors
 
@@ -49,7 +60,7 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 
 - Use `tracing` with structured fields: `tracing::info!(order_id = %id, "order placed")`.
 - Internal errors are logged once, at the edge, by `shared/web`. Don't log and rethrow.
-- Never log secrets or personal data. `DatabaseConfig`'s `Debug` redacts the URL for this reason.
+- Never log secrets or personal data. Types that hold one write their own `Debug` that redacts it: `DatabaseConfig`, `AuthConfig`, `Password`, `SecretToken`, `SignInInput`. Wire types that carry a password or token do not derive `Debug` at all.
 
 ## Dependencies
 

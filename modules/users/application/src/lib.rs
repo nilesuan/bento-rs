@@ -14,13 +14,16 @@ use std::sync::Arc;
 use kernel::Clock;
 use users_domain::UserRepository;
 
-pub use directory::UserDirectoryService;
+pub use directory::{UserDirectoryService, UserRegistryService};
 pub use get_user::GetUser;
 pub use list_users::ListUsers;
 pub use register_user::{RegisterUser, RegisterUserInput};
 pub use view::UserView;
 
 /// Every users use case, cloned into each transport (REST, GraphQL).
+///
+/// `register_user` is not exposed by the users api: people sign up through
+/// the identity module, which calls it through [`UserRegistryService`].
 #[derive(Clone)]
 pub struct UsersUseCases {
     pub register_user: RegisterUser,

@@ -1,0 +1,87 @@
+use async_trait::async_trait;
+use lettre::{
+    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+    message::{Mailbox, header::ContentType},
+};
+use notifications_domain::{DeliveryError, Email, EmailSender};
+
+/// A mail setting that cannot work. Reported at startup.
+#[derive(Debug, thiserror::Error)]
+pub enum MailSetupError {
+    #[error("invalid SMTP URL: {0}")]
+    SmtpUrl(#[source] lettre::transport::smtp::Error),
+    #[error("invalid sender address {address:?}: {source}")]
+    From {
+        address: String,
+        #[source]
+        source: lettre::address::AddressError,
+    },
+}
+
+/// Sends email through an SMTP server, such as Mailpit in development or
+/// your provider's relay in production.
+#[derive(Clone)]
+pub struct SmtpEmailSender {
+    transport: AsyncSmtpTransport<Tokio1Executor>,
+    from: Mailbox,
+}
+
+impl SmtpEmailSender {
+    /// `url` is `smtp://host:port` (plain, for local servers),
+    /// `smtp://user:password@host:587?tls=required` (STARTTLS) or
+    /// `smtps://user:password@host:465` (TLS). `from` is an address such as
+    /// `Bento <no-reply@example.com>`.
+    pub fn new(url: &str, from: &str) -> Result<Self, MailSetupError> {
+        let transport = AsyncSmtpTransport::<Tokio1Executor>::from_url(url)
+            .map_err(MailSetupError::SmtpUrl)?
+            .build();
+        let from = from.parse().map_err(|source| MailSetupError::From {
+            address: from.to_owned(),
+            source,
+        })?;
+        Ok(Self { transport, from })
+    }
+}
+
+#[async_trait]
+impl EmailSender for SmtpEmailSender {
+    async fn send(&self, email: &Email) -> Result<(), DeliveryError> {
+        let to: Mailbox = email
+            .to()
+            .as_str()
+            .parse()
+            .map_err(|err| DeliveryError::permanent(format!("invalid recipient: {err}")))?;
+        let message = Message::builder()
+            .from(self.from.clone())
+            .to(to)
+            .subject(email.subject().as_str())
+            .header(ContentType::TEXT_PLAIN)
+            .body(email.body().to_owned())
+            .map_err(|err| DeliveryError::permanent(format!("cannot build the message: {err}")))?;
+        self.transport.send(message).await.map(drop).map_err(|err| {
+            if err.is_permanent() {
+                DeliveryError::permanent(err.to_string())
+            } else {
+                DeliveryError::temporary(err.to_string())
+            }
+        })
+    }
+}
+
+/// Logs each email instead of sending it. For development only: the log
+/// gets whole messages, including any sign-in links in them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LogEmailSender;
+
+#[async_trait]
+impl EmailSender for LogEmailSender {
+    async fn send(&self, email: &Email) -> Result<(), DeliveryError> {
+        tracing::info!(
+            to = %email.to(),
+            subject = email.subject().as_str(),
+            body = email.body(),
+            "email (not sent: MAIL_TRANSPORT=log)"
+        );
+        Ok(())
+    }
+}

@@ -1,10 +1,10 @@
 //! The wire types. Each is shared by REST (serde, camelCase JSON) and
 //! GraphQL (async-graphql, camelCase fields) so the two APIs stay identical.
 
-use async_graphql::{InputObject, SimpleObject};
+use async_graphql::SimpleObject;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
-use users_application::{RegisterUserInput, UserView};
+use serde::Serialize;
+use users_application::UserView;
 use uuid::Uuid;
 
 /// A registered user.
@@ -25,24 +25,6 @@ impl From<UserView> for UserDto {
             email: user.email,
             name: user.name,
             created_at: user.created_at,
-        }
-    }
-}
-
-/// Body of `POST /api/v1/users`, input of the `registerUser` mutation.
-#[derive(Debug, Clone, Deserialize, InputObject)]
-#[serde(rename_all = "camelCase")]
-#[graphql(name = "RegisterUserInput")]
-pub struct RegisterUserRequest {
-    pub email: String,
-    pub name: String,
-}
-
-impl From<RegisterUserRequest> for RegisterUserInput {
-    fn from(request: RegisterUserRequest) -> Self {
-        Self {
-            email: request.email,
-            name: request.name,
         }
     }
 }

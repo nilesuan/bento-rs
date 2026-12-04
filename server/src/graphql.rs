@@ -1,20 +1,25 @@
+use access_api::{AccessMutation, AccessQuery};
 use async_graphql::{EmptySubscription, MergedObject, Schema};
+use identity_api::IdentityMutation;
 use orders_api::{OrdersMutation, OrdersQuery};
-use users_api::{UsersMutation, UsersQuery};
+use users_api::UsersQuery;
 
 use crate::Modules;
 
 /// The GraphQL `Query` root: each module contributes its own fields.
 #[derive(MergedObject)]
-pub struct Query(UsersQuery, OrdersQuery);
+pub struct Query(UsersQuery, OrdersQuery, AccessQuery);
 
 /// The GraphQL `Mutation` root: each module contributes its own fields.
 #[derive(MergedObject)]
-pub struct Mutation(UsersMutation, OrdersMutation);
+pub struct Mutation(IdentityMutation, OrdersMutation, AccessMutation);
 
 pub type AppSchema = Schema<Query, Mutation, EmptySubscription>;
 
 /// Builds the schema. Field names must be unique across modules.
+///
+/// Resolvers find the caller with `web::graphql_actor`: the `/graphql`
+/// handler in `app.rs` adds it to every request's data.
 ///
 /// `server/schema.graphql` is a snapshot of the result. A test fails when
 /// they differ; see `server/tests/api/schema.rs`.
@@ -23,10 +28,12 @@ pub fn build_schema(modules: &Modules) -> AppSchema {
         Query(
             UsersQuery::new(modules.users.clone()),
             OrdersQuery::new(modules.orders.clone()),
+            AccessQuery::new(modules.access.clone()),
         ),
         Mutation(
-            UsersMutation::new(modules.users.clone()),
+            IdentityMutation::new(modules.identity.clone()),
             OrdersMutation::new(modules.orders.clone()),
+            AccessMutation::new(modules.access.clone()),
         ),
         EmptySubscription,
     )

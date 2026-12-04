@@ -8,7 +8,9 @@ A module is one business capability together with its data: `users`, `orders`, `
 cp -R modules/orders modules/billing
 ```
 
-In the copied `Cargo.toml` files, rename each package (`orders-domain` → `billing-domain`, and so on) and each internal dependency (`orders-domain.workspace = true` → `billing-domain.workspace = true`). In the Rust code, rename the crate paths (`orders_domain` → `billing_domain`) and the types, routes and GraphQL names, then replace the example's behaviour with yours.
+In the copied `Cargo.toml` files, rename each package (`orders-domain` → `billing-domain`, and so on) and each internal dependency (`orders-domain.workspace = true` → `billing-domain.workspace = true`). In the Rust code, rename the crate paths (`orders_domain` → `billing_domain`), the types, routes and GraphQL names, and the permissions in `domain/src/permissions.rs` (`orders.read_any` → `billing.read_any`). Then replace the example's behaviour with yours.
+
+Keep the example's pattern for callers: every use case takes `actor: &Actor` first and checks it (`require_user`, `require`, `require_owner_or`); handlers pass `CurrentActor` and resolvers `graphql_actor(ctx)`. See [Security](../architecture.md#security).
 
 Names must not clash with other modules:
 
@@ -60,19 +62,29 @@ Every table goes in the module's schema (`CREATE TABLE billing.invoices (...)`).
 
 - `server/Cargo.toml`: depend on `billing-domain`, `billing-application`, `billing-infrastructure` and `billing-api`.
 - `server/src/modules.rs`:
-  - add a `pub billing: BillingUseCases` field to `Modules`;
-  - create the billing adapters in `Modules::postgres` and `Modules::in_memory`, pass them to `wire`, and build `BillingUseCases::new(...)` there;
+  - add the module's repository to `Adapters` (`invoices: Arc<dyn InvoiceRepository>`), and create it in `Modules::postgres` (`PgInvoiceRepository::new(pool.clone())`) and `Modules::in_memory` (`InMemoryInvoiceRepository::default()`);
+  - build `BillingUseCases::new(...)` in `wire`, and return it in a new `pub billing: BillingUseCases` field of `Modules`;
   - add `&billing_infrastructure::MIGRATOR` to `migrators()` and update the array length.
 - `server/src/app.rs`: `.merge(billing_api::router(self.modules.billing.clone()))`.
 - `server/src/graphql.rs`: add `BillingQuery` to `Query(...)` and `BillingMutation` to `Mutation(...)`, both in the struct definitions and in `build_schema`.
 
-## 5. Expose a contract (optional)
+## 5. Grant its permissions (optional)
 
-If another module will need billing, add `modules/billing/contracts` (start from `modules/users/contracts`): a trait plus plain data types, never domain types. Implement the trait in `billing-application`, the way `UserDirectoryService` does, and register the crate as in step 2. `server/src/modules.rs` then passes the implementation to the consuming module's infrastructure adapter. The consumer still defines its own port; see [Talking to another module](../architecture.md#talking-to-another-module).
+Admins hold every permission already (`*`). To let another role use the module, add a migration to the access module, `modules/access/infrastructure/migrations/<date -u +%Y%m%d%H%M%S>_grant_billing.sql`:
 
-## 6. Test and check
+```sql
+UPDATE access.roles SET grants = array_append(grants, 'billing.read_any') WHERE name = 'support';
+```
 
-Add end-to-end tests for the new routes, for example `server/tests/api/billing.rs` registered in `server/tests/api/main.rs`. Then:
+Make the same change in `default_roles()` in `modules/access/infrastructure/src/memory.rs`; a Postgres test checks that the two agree.
+
+## 6. Expose a contract (optional)
+
+If another module will need billing, add `modules/billing/contracts` (start from `modules/users/contracts`): a trait plus plain data types, never domain types. Contract methods take no actor: the calling module has already checked its caller. Implement the trait in `billing-application`, the way `UserDirectoryService` does, and register the crate as in step 2. `server/src/modules.rs` then passes the implementation to the consuming module's infrastructure adapter. The consumer still defines its own port; see [Talking to another module](../architecture.md#talking-to-another-module).
+
+## 7. Test and check
+
+Add end-to-end tests for the new routes, for example `server/tests/api/billing.rs` registered in `server/tests/api/main.rs`. Sign users up with `app.sign_up(...)`, call the routes with `get_as` and `post_as`, and cover each kind of caller: the owner, someone with the permission (`app.user_with_role(...)`), another user, and an anonymous caller. Then:
 
 ```sh
 cargo xtask architecture                                  # layer rules, migration names, sqlx.toml

@@ -7,6 +7,7 @@
 mod email;
 mod error;
 mod name;
+pub mod permissions;
 mod ports;
 mod user;
 

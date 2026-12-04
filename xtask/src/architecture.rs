@@ -180,6 +180,7 @@ pub const FRAMEWORK_CRATES: &[&str] = &[
     "axum-core",
     "diesel",
     "hyper",
+    "lettre",
     "reqwest",
     "sea-orm",
     "sqlx",

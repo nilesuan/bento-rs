@@ -48,7 +48,7 @@ impl OrdersUseCases {
 mod testing {
     use async_trait::async_trait;
     use chrono::DateTime;
-    use kernel::{AppError, FixedClock};
+    use kernel::{Actor, AppError, FixedClock};
     use orders_domain::{CustomerDirectory, CustomerId};
     use uuid::Uuid;
 
@@ -64,5 +64,10 @@ mod testing {
 
     pub fn clock() -> FixedClock {
         FixedClock(DateTime::from_timestamp(1_767_225_600, 0).unwrap())
+    }
+
+    /// A signed-in customer without special permissions.
+    pub fn customer(id: Uuid) -> Actor {
+        Actor::user(id, Vec::<String>::new())
     }
 }

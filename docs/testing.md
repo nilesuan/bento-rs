@@ -13,7 +13,7 @@
 | Schema snapshot | `server/tests/api/schema.rs` | GraphQL contract changes are deliberate | nothing |
 | Architecture | `xtask/tests/architecture.rs` | the dependency rule and the migration layout | nothing |
 
-Test each behaviour at the lowest level that can show it. A validation rule is a domain test. "A duplicate email is rejected" is a use-case test. "A duplicate email is a 409 with code `users.email_taken`" is an API test.
+Test each behaviour at the lowest level that can show it. A validation rule is a domain test. "Another customer's order is not found" is a use-case test, with actors built by hand (`Actor::user(id, ["orders.read_any"])`). "Sign-up with a taken email is a 409 with code `users.email_taken`" is an API test.
 
 ## Commands
 
@@ -37,6 +37,11 @@ CI runs the full suite, Postgres tests included.
 - Separate arrange, act and assert with blank lines.
 - Pin time with `kernel::FixedClock`.
 - Use the in-memory adapters from the infrastructure crates. For a port without one, write a small fake in the test module (see `KnownCustomers` in `orders-application`).
-- For API tests, start with `TestApp::in_memory()` and use the helpers in `server/tests/api/support.rs`.
+- For API tests, start with `TestApp::in_memory()` and use the helpers in `server/tests/api/support.rs`:
+  - `sign_up(email)` returns a `TestUser` with an id and tokens; `admin(email)` and `user_with_role(email, role)` give them a role first, as `bento grant-role` does.
+  - `get_as`, `post_as`, `put_as`, `delete_as` and `graphql_as` send the user's access token; `get`, `post` and `graphql` are anonymous; `send` sets any `Authorization` header.
+  - `refresh(user)` exchanges the refresh token, for example after a role change.
+  - `emails()` delivers the queued emails, as the server's worker does, and returns them; `emailed_token(to, "verify-email")` finds the token in the last such link.
+- To test a role or permission, test both sides: someone who holds it succeeds, and someone who does not gets a 403 (or a 404 for another person's data).
 - Postgres tests use `#[sqlx::test(migrator = "<crate>::MIGRATOR")]`, which gives each test a fresh database with the module's migrations, and `#[ignore = "needs DATABASE_URL; run with --include-ignored"]` so the default run needs no database.
 - `unwrap()` is fine in tests (see `clippy.toml`). Prefer `expect("what was expected")` in helpers, where the message helps.

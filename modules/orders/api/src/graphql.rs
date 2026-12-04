@@ -1,8 +1,8 @@
-use async_graphql::{Object, Result};
+use async_graphql::{Context, Object, Result};
 use kernel::{ErrorKind, PageRequest};
 use orders_application::OrdersUseCases;
 use uuid::Uuid;
-use web::graphql_error;
+use web::{graphql_actor, graphql_error};
 
 use crate::dto::{OrderDto, PlaceOrderRequest};
 
@@ -19,19 +19,27 @@ impl OrdersQuery {
 
 #[Object]
 impl OrdersQuery {
-    /// The order with this id, or null if there is none.
-    async fn order(&self, id: Uuid) -> Result<Option<OrderDto>> {
-        match self.use_cases.get_order.execute(id).await {
+    /// One of your orders, or any order with `orders.read_any`. Null if
+    /// there is no such order you may read.
+    async fn order(&self, ctx: &Context<'_>, id: Uuid) -> Result<Option<OrderDto>> {
+        match self
+            .use_cases
+            .get_order
+            .execute(graphql_actor(ctx), id)
+            .await
+        {
             Ok(order) => Ok(Some(order.into())),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(graphql_error(err)),
         }
     }
 
-    /// A customer's orders, oldest first.
+    /// A customer's orders, oldest first: yours when `customerId` is left
+    /// out. Another customer's orders need `orders.read_any`.
     async fn orders(
         &self,
-        customer_id: Uuid,
+        ctx: &Context<'_>,
+        customer_id: Option<Uuid>,
         limit: Option<u32>,
         offset: Option<u32>,
     ) -> Result<Vec<OrderDto>> {
@@ -39,7 +47,7 @@ impl OrdersQuery {
         let orders = self
             .use_cases
             .list_customer_orders
-            .execute(customer_id, page)
+            .execute(graphql_actor(ctx), customer_id, page)
             .await
             .map_err(graphql_error)?;
         Ok(orders.into_iter().map(OrderDto::from).collect())
@@ -59,23 +67,24 @@ impl OrdersMutation {
 
 #[Object]
 impl OrdersMutation {
-    /// Places an order for an existing customer.
-    async fn place_order(&self, input: PlaceOrderRequest) -> Result<OrderDto> {
+    /// Places an order for the signed-in user.
+    async fn place_order(&self, ctx: &Context<'_>, input: PlaceOrderRequest) -> Result<OrderDto> {
         let order = self
             .use_cases
             .place_order
-            .execute(input.into())
+            .execute(graphql_actor(ctx), input.into())
             .await
             .map_err(graphql_error)?;
         Ok(order.into())
     }
 
-    /// Cancels an order. Fails with `CONFLICT` if it is already cancelled.
-    async fn cancel_order(&self, id: Uuid) -> Result<OrderDto> {
+    /// Cancels one of your orders, or any order with `orders.cancel_any`.
+    /// Fails with `CONFLICT` if it is already cancelled.
+    async fn cancel_order(&self, ctx: &Context<'_>, id: Uuid) -> Result<OrderDto> {
         let order = self
             .use_cases
             .cancel_order
-            .execute(id)
+            .execute(graphql_actor(ctx), id)
             .await
             .map_err(graphql_error)?;
         Ok(order.into())

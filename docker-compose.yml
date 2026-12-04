@@ -1,4 +1,4 @@
-# Local development database: `docker compose up -d`.
+# Local development services: `docker compose up -d`.
 services:
   postgres:
     image: postgres:18-alpine
@@ -15,6 +15,14 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  # Catches every email the app sends: SMTP on localhost:1025, and an inbox
+  # to read them at http://localhost:8025.
+  mailpit:
+    image: axllent/mailpit:v1
+    ports:
+      - "1025:1025"
+      - "8025:8025"
 
 volumes:
   postgres-data:

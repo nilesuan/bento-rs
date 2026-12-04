@@ -44,6 +44,10 @@ mod tests {
                 name: "Ada".to_owned(),
             }))
         }
+
+        async fn find_user_by_email(&self, _email: &str) -> Result<Option<UserSummary>, AppError> {
+            Ok(None)
+        }
     }
 
     #[tokio::test]

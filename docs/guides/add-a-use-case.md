@@ -1,8 +1,8 @@
 # Add a use case
 
-This walkthrough adds **renaming a user** to the users module and exposes it as `PATCH /api/v1/users/{id}` and as the `renameUser` mutation. Every step names a file and shows the code. Other use cases follow the same path.
+This walkthrough adds **renaming a user** to the users module and exposes it as `PATCH /api/v1/users/{id}` and as the `renameUser` mutation. Users may rename themselves; renaming anyone else needs a new permission, `users.update_any`. Every step names a file and shows the code. Other use cases follow the same path.
 
-## 1. Domain: the behaviour
+## 1. Domain: the behaviour and the permission
 
 `modules/users/domain/src/user.rs`, in `impl User`:
 
@@ -14,6 +14,15 @@ pub fn rename(&mut self, name: UserName) {
 ```
 
 No new error is needed: `UserName::parse` already rejects bad names with `users.invalid_name`. A new kind of failure would get a variant in `UserError` and its code in the `From<UserError> for AppError` impl in `error.rs`.
+
+`modules/users/domain/src/permissions.rs`:
+
+```rust
+/// Change any user, not only yourself.
+pub const UPDATE_ANY_USER: Permission = Permission::new("users.update_any");
+```
+
+Admins hold it already, through their `*` grant. To give it to another role, see "Add a permission or a role" in [AGENTS.md](../../AGENTS.md).
 
 ## 2. Domain: the port
 
@@ -79,13 +88,15 @@ No migration is needed because the `name` column exists. A schema change would b
 
 ## 4. Application: the use case
 
+The use case takes the caller, `&Actor`, as its first argument and checks it before anything else. `require_owner_or` lets the user themselves through, and anyone holding the permission. Everyone else gets the user's own not-found error, so they cannot tell whether the user exists; anonymous callers get a 401.
+
 New file `modules/users/application/src/rename_user.rs`:
 
 ```rust
 use std::sync::Arc;
 
-use kernel::AppError;
-use users_domain::{UserError, UserId, UserName, UserRepository};
+use kernel::{Actor, AppError};
+use users_domain::{UserError, UserId, UserName, UserRepository, permissions};
 use uuid::Uuid;
 
 use crate::UserView;
@@ -96,7 +107,8 @@ pub struct RenameUserInput {
     pub name: String,
 }
 
-/// Changes a user's display name.
+/// Changes a user's display name. Users may rename themselves; renaming
+/// anyone else needs [`permissions::UPDATE_ANY_USER`].
 #[derive(Clone)]
 pub struct RenameUser {
     users: Arc<dyn UserRepository>,
@@ -107,7 +119,12 @@ impl RenameUser {
         Self { users }
     }
 
-    pub async fn execute(&self, input: RenameUserInput) -> Result<UserView, AppError> {
+    pub async fn execute(
+        &self,
+        actor: &Actor,
+        input: RenameUserInput,
+    ) -> Result<UserView, AppError> {
+        actor.require_owner_or(input.id, permissions::UPDATE_ANY_USER, UserError::NotFound)?;
         let name = UserName::parse(&input.name)?;
         let mut user = self
             .users
@@ -128,18 +145,31 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn renames_a_user() {
-        let users = Arc::new(InMemoryUserRepository::default());
+    async fn register_ada(users: &InMemoryUserRepository) -> Uuid {
         let ada = User::register(
             Email::parse("ada@example.com").unwrap(),
             UserName::parse("Ada").unwrap(),
             SystemClock.now(),
         );
         users.insert(&ada).await.unwrap();
+        ada.id().as_uuid()
+    }
+
+    fn rename(id: Uuid) -> RenameUserInput {
+        RenameUserInput {
+            id,
+            name: "Ada King".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn users_rename_themselves() {
+        let users = Arc::new(InMemoryUserRepository::default());
+        let id = register_ada(&users).await;
+        let ada = Actor::user(id, Vec::<String>::new());
 
         let renamed = RenameUser::new(users)
-            .execute(RenameUserInput { id: ada.id().as_uuid(), name: "Ada King".to_owned() })
+            .execute(&ada, rename(id))
             .await
             .unwrap();
 
@@ -147,13 +177,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unknown_user_is_not_found() {
-        let err = RenameUser::new(Arc::new(InMemoryUserRepository::default()))
-            .execute(RenameUserInput { id: Uuid::now_v7(), name: "Ada".to_owned() })
+    async fn renaming_someone_else_needs_the_permission() {
+        let users = Arc::new(InMemoryUserRepository::default());
+        let id = register_ada(&users).await;
+        let rename_user = RenameUser::new(users);
+        let stranger = Actor::user(Uuid::now_v7(), Vec::<String>::new());
+        let admin = Actor::user(Uuid::now_v7(), ["users.update_any"]);
+
+        let err = rename_user
+            .execute(&stranger, rename(id))
             .await
             .unwrap_err();
-
         assert_eq!(err.code(), "users.not_found");
+        let err = rename_user
+            .execute(&Actor::Anonymous, rename(id))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "authentication.required");
+        assert!(rename_user.execute(&admin, rename(id)).await.is_ok());
     }
 }
 ```
@@ -169,11 +210,13 @@ pub struct UsersUseCases {
     pub rename_user: RenameUser,
 }
 
-// in UsersUseCases::new:
+// in UsersUseCases::new, above `list_users`, which takes `users` itself:
 rename_user: RenameUser::new(users.clone()),
 ```
 
 ## 5. API: REST and GraphQL
+
+Handlers and resolvers only pass the caller along; they never decide.
 
 Wire type in `modules/users/api/src/dto.rs`:
 
@@ -186,7 +229,9 @@ pub struct RenameUserRequest {
 }
 ```
 
-Route and handler in `modules/users/api/src/rest.rs`, importing `RenameUserRequest` and `users_application::RenameUserInput`:
+Add `Deserialize` to the file's `serde` import if it is not there yet.
+
+Route and handler in `modules/users/api/src/rest.rs`, importing `crate::dto::RenameUserRequest` and `users_application::RenameUserInput`:
 
 ```rust
 .route("/api/v1/users/{id}", get(get_user).patch(rename_user))
@@ -195,54 +240,103 @@ Route and handler in `modules/users/api/src/rest.rs`, importing `RenameUserReque
 ```rust
 async fn rename_user(
     State(use_cases): State<UsersUseCases>,
+    CurrentActor(actor): CurrentActor,
     Path(id): Path<Uuid>,
     Json(request): Json<RenameUserRequest>,
 ) -> ApiResult<Json<UserDto>> {
-    let input = RenameUserInput { id, name: request.name };
-    let user = use_cases.rename_user.execute(input).await?;
+    let input = RenameUserInput {
+        id,
+        name: request.name,
+    };
+    let user = use_cases.rename_user.execute(&actor, input).await?;
     Ok(Json(user.into()))
 }
 ```
 
-Mutation in `modules/users/api/src/graphql.rs`, in `impl UsersMutation`:
+The users module has no mutations yet, so `modules/users/api/src/graphql.rs` gets a `UsersMutation`, importing `users_application::RenameUserInput`:
 
 ```rust
-/// Changes a user's display name.
-async fn rename_user(&self, id: Uuid, name: String) -> Result<UserDto> {
-    let user = self
-        .use_cases
-        .rename_user
-        .execute(RenameUserInput { id, name })
-        .await
-        .map_err(graphql_error)?;
-    Ok(user.into())
+/// The users fields of the GraphQL `Mutation` root.
+pub struct UsersMutation {
+    use_cases: UsersUseCases,
 }
+
+impl UsersMutation {
+    pub fn new(use_cases: UsersUseCases) -> Self {
+        Self { use_cases }
+    }
+}
+
+#[Object]
+impl UsersMutation {
+    /// Changes a user's display name: your own, or anyone's with
+    /// `users.update_any`.
+    async fn rename_user(&self, ctx: &Context<'_>, id: Uuid, name: String) -> Result<UserDto> {
+        let user = self
+            .use_cases
+            .rename_user
+            .execute(graphql_actor(ctx), RenameUserInput { id, name })
+            .await
+            .map_err(graphql_error)?;
+        Ok(user.into())
+    }
+}
+```
+
+Export it from `modules/users/api/src/lib.rs` (`pub use graphql::{UsersMutation, UsersQuery};`), then add it to the `Mutation` root in `server/src/graphql.rs`, importing `users_api::UsersMutation`:
+
+```rust
+pub struct Mutation(
+    IdentityMutation,
+    UsersMutation,
+    OrdersMutation,
+    AccessMutation,
+);
+```
+
+```rust
+Mutation(
+    IdentityMutation::new(modules.identity.clone()),
+    UsersMutation::new(modules.users.clone()),
+    OrdersMutation::new(modules.orders.clone()),
+    AccessMutation::new(modules.access.clone()),
+),
 ```
 
 ## 6. End-to-end tests
 
-Add a `patch` helper next to `post` in `server/tests/api/support.rs`:
+Add a `patch_as` helper next to `post_as` in `server/tests/api/support.rs`:
 
 ```rust
-pub async fn patch(&self, uri: &str, body: Value) -> TestResponse {
-    self.send(Method::PATCH, uri, Some(body.to_string())).await
+pub async fn patch_as(&self, user: &TestUser, uri: &str, body: Value) -> TestResponse {
+    self.send(
+        Method::PATCH,
+        uri,
+        Some(body.to_string()),
+        Some(&bearer(user)),
+    )
+    .await
 }
 ```
 
-Then in `server/tests/api/rest.rs`:
+Then in `server/tests/api/rest.rs`, covering both sides of the rule:
 
 ```rust
 #[tokio::test]
-async fn renames_a_user() {
+async fn users_rename_themselves_but_nobody_else() {
     let app = TestApp::in_memory();
-    let id = register_user(&app, "ada@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    let uri = format!("/api/v1/users/{}", ada.id);
 
     let renamed = app
-        .patch(&format!("/api/v1/users/{id}"), json!({ "name": "Ada King" }))
+        .patch_as(&ada, &uri, json!({ "name": "Ada King" }))
         .await;
-
     assert_eq!(renamed.status, StatusCode::OK);
     assert_eq!(renamed.body["name"], "Ada King");
+
+    let other = app.patch_as(&bob, &uri, json!({ "name": "Mallory" })).await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND);
 }
 ```
 
@@ -250,18 +344,22 @@ And in `server/tests/api/graphql.rs`:
 
 ```rust
 #[tokio::test]
-async fn renames_a_user() {
+async fn renames_the_signed_in_user() {
     let app = TestApp::in_memory();
-    let id = register_user(&app, "ada@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
 
     let response = app
-        .graphql(
+        .graphql_as(
+            &ada,
             "mutation($id: UUID!) { renameUser(id: $id, name: \"Ada King\") { name } }",
-            json!({ "id": id }),
+            json!({ "id": ada.id }),
         )
         .await;
 
-    assert_eq!(response["data"]["renameUser"]["name"], "Ada King", "{response}");
+    assert_eq!(
+        response["data"]["renameUser"]["name"], "Ada King",
+        "{response}"
+    );
 }
 ```
 

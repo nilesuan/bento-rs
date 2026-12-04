@@ -26,3 +26,6 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted |
 | [0006](0006-one-error-model.md) | One error model with stable codes | accepted |
 | [0007](0007-ai-first-repository.md) | An AI-first repository | accepted |
+| [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted |
+| [0009](0009-access-module.md) | Authorize in use cases, with roles granting permissions | accepted |
+| [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted |

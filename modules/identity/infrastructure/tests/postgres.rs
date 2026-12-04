@@ -1,0 +1,170 @@
+//! The identity stores against a real database. Ignored by default; see
+//! `modules/users/infrastructure/tests/postgres.rs` for how to run them.
+//!
+//! Each test runs the same checks on the Postgres store and on the
+//! in-memory one, which shows that both behave the same.
+
+use chrono::TimeDelta;
+use identity_domain::{
+    Credential, CredentialRepository, OneTimeToken, OneTimeTokenRepository, PasswordHash,
+    RefreshToken, RefreshTokenRepository, RefreshTokenState, SecretToken, SessionId, TokenPurpose,
+};
+use identity_infrastructure::{
+    InMemoryCredentialRepository, InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository,
+    PgCredentialRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository,
+};
+use kernel::{Clock, SystemClock};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+async fn credentials_round_trip(store: &dyn CredentialRepository) {
+    let now = SystemClock.now();
+    let user_id = Uuid::now_v7();
+    let mut credential = Credential::new(user_id, PasswordHash::from_phc("$argon2id$one"), now);
+    store.save(&credential).await.expect("insert");
+
+    credential.change_password(PasswordHash::from_phc("$argon2id$two"), now);
+    credential.verify_email(now);
+    store.save(&credential).await.expect("upsert");
+
+    assert_eq!(store.find(user_id).await.expect("find"), Some(credential));
+    assert_eq!(store.find(Uuid::now_v7()).await.expect("find"), None);
+}
+
+async fn refresh_tokens_rotate_and_revoke(store: &dyn RefreshTokenRepository) {
+    let now = SystemClock.now();
+    let user_id = Uuid::now_v7();
+    let session = SessionId::new();
+    let issue = |session| {
+        RefreshToken::issue(
+            SecretToken::generate().hash(),
+            session,
+            user_id,
+            now,
+            TimeDelta::days(30),
+        )
+    };
+    let first = issue(session);
+    let second = issue(session);
+    let other_session = issue(SessionId::new());
+    for token in [&first, &second, &other_session] {
+        store.insert(token).await.expect("insert");
+    }
+    assert!(store.insert(&first).await.is_err(), "hashes are unique");
+
+    assert_eq!(
+        store.find(first.hash()).await.expect("find"),
+        Some(first.clone())
+    );
+    assert!(store.mark_used(first.hash(), now).await.expect("mark used"));
+    assert!(
+        !store
+            .mark_used(first.hash(), now)
+            .await
+            .expect("mark used again")
+    );
+    let used = store
+        .find(first.hash())
+        .await
+        .expect("find")
+        .expect("stored");
+    assert_eq!(used.state(now), RefreshTokenState::Used);
+
+    store
+        .revoke_session(session, now)
+        .await
+        .expect("revoke session");
+    let revoked = store
+        .find(second.hash())
+        .await
+        .expect("find")
+        .expect("stored");
+    assert_eq!(revoked.state(now), RefreshTokenState::Revoked);
+    assert!(
+        !store
+            .mark_used(second.hash(), now)
+            .await
+            .expect("mark revoked")
+    );
+    let untouched = store
+        .find(other_session.hash())
+        .await
+        .expect("find")
+        .expect("stored");
+    assert_eq!(untouched.state(now), RefreshTokenState::Active);
+
+    store.revoke_all(user_id, now).await.expect("revoke all");
+    let everywhere = store
+        .find(other_session.hash())
+        .await
+        .expect("find")
+        .expect("stored");
+    assert_eq!(everywhere.state(now), RefreshTokenState::Revoked);
+}
+
+async fn one_time_tokens_work_once(store: &dyn OneTimeTokenRepository) {
+    let now = SystemClock.now();
+    let user_id = Uuid::now_v7();
+    let issue =
+        |purpose| OneTimeToken::issue(SecretToken::generate().hash(), user_id, purpose, now);
+    let verify = issue(TokenPurpose::VerifyEmail);
+    let reset = issue(TokenPurpose::ResetPassword);
+    let older_reset = issue(TokenPurpose::ResetPassword);
+    for token in [&verify, &reset, &older_reset] {
+        store.insert(token).await.expect("insert");
+    }
+
+    assert_eq!(
+        store.find(verify.hash()).await.expect("find"),
+        Some(verify.clone())
+    );
+    assert!(store.mark_used(reset.hash(), now).await.expect("mark used"));
+    assert!(
+        !store
+            .mark_used(reset.hash(), now)
+            .await
+            .expect("mark used again")
+    );
+
+    store
+        .invalidate_all(user_id, TokenPurpose::ResetPassword, now)
+        .await
+        .expect("invalidate");
+    let older = store
+        .find(older_reset.hash())
+        .await
+        .expect("find")
+        .expect("stored");
+    assert!(!older.is_usable_for(TokenPurpose::ResetPassword, now));
+    let other_purpose = store
+        .find(verify.hash())
+        .await
+        .expect("find")
+        .expect("stored");
+    assert!(other_purpose.is_usable_for(TokenPurpose::VerifyEmail, now));
+}
+
+#[tokio::test]
+async fn in_memory_stores_behave_as_specified() {
+    credentials_round_trip(&InMemoryCredentialRepository::default()).await;
+    refresh_tokens_rotate_and_revoke(&InMemoryRefreshTokenRepository::default()).await;
+    one_time_tokens_work_once(&InMemoryOneTimeTokenRepository::default()).await;
+}
+
+#[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn postgres_credentials_round_trip(pool: PgPool) {
+    credentials_round_trip(&PgCredentialRepository::new(pool)).await;
+}
+
+#[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn postgres_refresh_tokens_rotate_and_revoke(pool: PgPool) {
+    refresh_tokens_rotate_and_revoke(&PgRefreshTokenRepository::new(pool)).await;
+}
+
+#[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn postgres_one_time_tokens_work_once(pool: PgPool) {
+    one_time_tokens_work_once(&PgOneTimeTokenRepository::new(pool)).await;
+}

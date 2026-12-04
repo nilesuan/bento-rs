@@ -1,6 +1,7 @@
 use std::{path::Path, sync::Arc};
 
 use kernel::SystemClock;
+use notifications_infrastructure::InMemoryMailbox;
 use server::{Modules, build_schema};
 
 /// `server/schema.graphql` is the GraphQL contract, committed so that every
@@ -8,7 +9,8 @@ use server::{Modules, build_schema};
 /// snapshot disagree.
 #[test]
 fn graphql_schema_matches_the_committed_snapshot() {
-    let sdl = build_schema(&Modules::in_memory(Arc::new(SystemClock))).sdl();
+    let modules = Modules::in_memory(Arc::new(InMemoryMailbox::default()), Arc::new(SystemClock));
+    let sdl = build_schema(&modules).sdl();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("schema.graphql");
 
     if std::env::var_os("UPDATE_SNAPSHOTS").is_some() {

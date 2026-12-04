@@ -2,7 +2,9 @@
 //! with in-memory adapters, so no database is needed. One test binary with
 //! one module per area keeps linking fast.
 
+mod access;
 mod graphql;
+mod identity;
 mod rest;
 mod schema;
 mod support;

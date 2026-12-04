@@ -1,15 +1,32 @@
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
 use axum::{
     Router,
     body::Body,
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
 use http_body_util::BodyExt;
+use kernel::{Actor, SystemClock};
+use notifications_domain::Email;
+use notifications_infrastructure::InMemoryMailbox;
 use serde_json::{Value, json};
+use server::{App, Modules};
 use tower::ServiceExt;
+use uuid::Uuid;
+
+/// The password every test user signs up with.
+pub const PASSWORD: &str = "correct horse battery staple";
 
 /// The app, driven in-process through `tower::ServiceExt::oneshot`.
 pub struct TestApp {
     router: Router,
+    modules: Modules,
+    mailbox: InMemoryMailbox,
+    /// Every email delivered so far, oldest first.
+    sent: Mutex<Vec<Email>>,
 }
 
 /// A response with its body parsed as JSON (`Value::Null` when empty).
@@ -21,46 +38,222 @@ pub struct TestResponse {
     pub body: Value,
 }
 
+/// A signed-in user and their tokens.
+#[derive(Debug, Clone)]
+pub struct TestUser {
+    pub id: String,
+    pub email: String,
+    pub access_token: String,
+    pub refresh_token: String,
+}
+
+impl TestUser {
+    fn from_session(email: &str, session: &Value) -> Self {
+        let field = |name: &str| {
+            session[name]
+                .as_str()
+                .unwrap_or_else(|| panic!("no {name} in {session}"))
+                .to_owned()
+        };
+        Self {
+            id: field("userId"),
+            email: email.to_owned(),
+            access_token: field("accessToken"),
+            refresh_token: field("refreshToken"),
+        }
+    }
+
+    pub fn uuid(&self) -> Uuid {
+        Uuid::parse_str(&self.id).expect("a UUID")
+    }
+}
+
 impl TestApp {
     pub fn in_memory() -> Self {
+        let mailbox = InMemoryMailbox::default();
+        let modules = Modules::in_memory(Arc::new(mailbox.clone()), Arc::new(SystemClock));
+        let router = App {
+            modules: modules.clone(),
+            database: None,
+            request_timeout: Duration::from_secs(30),
+        }
+        .router();
         Self {
-            router: server::App::in_memory().router(),
+            router,
+            modules,
+            mailbox,
+            sent: Mutex::default(),
         }
     }
 
     pub async fn get(&self, uri: &str) -> TestResponse {
-        self.send(Method::GET, uri, None).await
+        self.send(Method::GET, uri, None, None).await
+    }
+
+    pub async fn get_as(&self, user: &TestUser, uri: &str) -> TestResponse {
+        self.send(Method::GET, uri, None, Some(&bearer(user))).await
     }
 
     pub async fn post(&self, uri: &str, body: Value) -> TestResponse {
-        self.send(Method::POST, uri, Some(body.to_string())).await
+        self.send(Method::POST, uri, Some(body.to_string()), None)
+            .await
+    }
+
+    pub async fn post_as(&self, user: &TestUser, uri: &str, body: Value) -> TestResponse {
+        self.send(
+            Method::POST,
+            uri,
+            Some(body.to_string()),
+            Some(&bearer(user)),
+        )
+        .await
     }
 
     /// POST without a body.
     pub async fn post_empty(&self, uri: &str) -> TestResponse {
-        self.send(Method::POST, uri, None).await
+        self.send(Method::POST, uri, None, None).await
+    }
+
+    pub async fn post_empty_as(&self, user: &TestUser, uri: &str) -> TestResponse {
+        self.send(Method::POST, uri, None, Some(&bearer(user)))
+            .await
     }
 
     /// POST a raw (possibly invalid) JSON body.
     pub async fn post_raw(&self, uri: &str, body: &str) -> TestResponse {
-        self.send(Method::POST, uri, Some(body.to_owned())).await
+        self.send(Method::POST, uri, Some(body.to_owned()), None)
+            .await
     }
 
-    /// Runs a GraphQL operation and returns the whole response
+    pub async fn put_as(&self, user: &TestUser, uri: &str) -> TestResponse {
+        self.send(Method::PUT, uri, None, Some(&bearer(user))).await
+    }
+
+    pub async fn delete_as(&self, user: &TestUser, uri: &str) -> TestResponse {
+        self.send(Method::DELETE, uri, None, Some(&bearer(user)))
+            .await
+    }
+
+    /// Runs a GraphQL operation anonymously and returns the whole response
     /// (`{ "data": ..., "errors": [...] }`).
     pub async fn graphql(&self, query: &str, variables: Value) -> Value {
+        self.run_graphql(query, variables, None).await
+    }
+
+    /// Runs a GraphQL operation as `user`.
+    pub async fn graphql_as(&self, user: &TestUser, query: &str, variables: Value) -> Value {
+        self.run_graphql(query, variables, Some(&bearer(user)))
+            .await
+    }
+
+    async fn run_graphql(
+        &self,
+        query: &str,
+        variables: Value,
+        authorization: Option<&str>,
+    ) -> Value {
+        let body = json!({ "query": query, "variables": variables }).to_string();
         let response = self
-            .post(
-                "/graphql",
-                json!({ "query": query, "variables": variables }),
-            )
+            .send(Method::POST, "/graphql", Some(body), authorization)
             .await;
         assert_eq!(response.status, StatusCode::OK, "{response:?}");
         response.body
     }
 
-    async fn send(&self, method: Method, uri: &str, body: Option<String>) -> TestResponse {
+    /// Signs a user up over REST.
+    pub async fn sign_up(&self, email: &str) -> TestUser {
+        let response = self
+            .post(
+                "/api/v1/auth/sign-up",
+                json!({ "email": email, "name": "Ada Lovelace", "password": PASSWORD }),
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::CREATED, "{response:?}");
+        TestUser::from_session(email, &response.body)
+    }
+
+    pub async fn sign_in(&self, email: &str, password: &str) -> TestResponse {
+        self.post(
+            "/api/v1/auth/sign-in",
+            json!({ "email": email, "password": password }),
+        )
+        .await
+    }
+
+    /// Exchanges the user's refresh token for new tokens.
+    pub async fn refresh(&self, user: &TestUser) -> TestUser {
+        let response = self
+            .post(
+                "/api/v1/auth/refresh",
+                json!({ "refreshToken": user.refresh_token }),
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::OK, "{response:?}");
+        TestUser::from_session(&user.email, &response.body)
+    }
+
+    /// Signs a user up and gives them `role` the way `bento grant-role`
+    /// does, then signs them in again so the access token carries it.
+    pub async fn user_with_role(&self, email: &str, role: &str) -> TestUser {
+        let user = self.sign_up(email).await;
+        self.modules
+            .access
+            .assign_role
+            .execute(&Actor::System, user.uuid(), role)
+            .await
+            .expect("granting the role");
+        self.refresh(&user).await
+    }
+
+    pub async fn admin(&self, email: &str) -> TestUser {
+        self.user_with_role(email, "admin").await
+    }
+
+    /// Delivers the queued emails, as the server's worker does, and returns
+    /// every email delivered so far.
+    pub async fn emails(&self) -> Vec<Email> {
+        self.modules
+            .notifications
+            .deliver_due
+            .execute()
+            .await
+            .expect("delivering emails");
+        let mut sent = self.sent.lock().expect("not poisoned");
+        sent.extend(self.mailbox.take());
+        sent.clone()
+    }
+
+    /// The token in the last `page` link (`verify-email`, `reset-password`)
+    /// emailed to `to`.
+    pub async fn emailed_token(&self, to: &str, page: &str) -> String {
+        let marker = format!("/{page}?token=");
+        self.emails()
+            .await
+            .iter()
+            .rev()
+            .filter(|email| email.to().as_str() == to)
+            .find_map(|email| {
+                let start = email.body().find(&marker)? + marker.len();
+                email.body()[start..]
+                    .split_whitespace()
+                    .next()
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| panic!("no {page} link was emailed to {to}"))
+    }
+
+    /// Sends any request. `authorization` is the whole header value.
+    pub async fn send(
+        &self,
+        method: Method,
+        uri: &str,
+        body: Option<String>,
+        authorization: Option<&str>,
+    ) -> TestResponse {
         let mut request = Request::builder().method(method).uri(uri);
+        if let Some(value) = authorization {
+            request = request.header(header::AUTHORIZATION, value);
+        }
         let body = match body {
             Some(body) => {
                 request = request.header(header::CONTENT_TYPE, "application/json");
@@ -102,14 +295,6 @@ impl TestApp {
     }
 }
 
-/// Registers a user over REST and returns its id.
-pub async fn register_user(app: &TestApp, email: &str) -> String {
-    let response = app
-        .post(
-            "/api/v1/users",
-            json!({ "email": email, "name": "Ada Lovelace" }),
-        )
-        .await;
-    assert_eq!(response.status, StatusCode::CREATED, "{response:?}");
-    response.body["id"].as_str().expect("an id").to_owned()
+fn bearer(user: &TestUser) -> String {
+    format!("Bearer {}", user.access_token)
 }

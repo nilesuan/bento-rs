@@ -1,18 +1,16 @@
 use std::sync::Arc;
 
-use kernel::{AppError, Clock};
+use kernel::{Actor, AppError, Clock};
 use orders_domain::{CustomerDirectory, CustomerId, Order, OrderError, OrderRepository};
-use uuid::Uuid;
 
 use crate::OrderView;
 
 #[derive(Debug, Clone)]
 pub struct PlaceOrderInput {
-    pub customer_id: Uuid,
     pub total_cents: i64,
 }
 
-/// Places an order for an existing customer.
+/// Places an order for the signed-in user, who becomes its customer.
 #[derive(Clone)]
 pub struct PlaceOrder {
     orders: Arc<dyn OrderRepository>,
@@ -33,14 +31,18 @@ impl PlaceOrder {
         }
     }
 
-    pub async fn execute(&self, input: PlaceOrderInput) -> Result<OrderView, AppError> {
-        let customer_id = CustomerId::from_uuid(input.customer_id);
+    pub async fn execute(
+        &self,
+        actor: &Actor,
+        input: PlaceOrderInput,
+    ) -> Result<OrderView, AppError> {
+        let customer_id = CustomerId::from_uuid(actor.require_user()?);
         // Validate the order before paying for a lookup.
         let order = Order::place(customer_id, input.total_cents, self.clock.now())?;
+        // An access token outlives a deleted user by a few minutes.
         if !self.customers.exists(customer_id).await? {
             return Err(OrderError::UnknownCustomer.into());
         }
-
         self.orders.insert(&order).await?;
         Ok(OrderView::from(&order))
     }
@@ -51,9 +53,10 @@ mod tests {
     use kernel::ErrorKind;
     use orders_domain::OrderStatus;
     use orders_infrastructure::InMemoryOrderRepository;
+    use uuid::Uuid;
 
     use super::*;
-    use crate::testing::{KnownCustomers, clock};
+    use crate::testing::{KnownCustomers, clock, customer};
 
     fn place_order(customers: Vec<Uuid>) -> PlaceOrder {
         PlaceOrder::new(
@@ -64,14 +67,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn places_an_order_for_a_known_customer() {
+    async fn places_an_order_for_the_signed_in_customer() {
         let customer_id = Uuid::now_v7();
 
         let order = place_order(vec![customer_id])
-            .execute(PlaceOrderInput {
-                customer_id,
-                total_cents: 4_200,
-            })
+            .execute(
+                &customer(customer_id),
+                PlaceOrderInput { total_cents: 4_200 },
+            )
             .await
             .unwrap();
 
@@ -80,12 +83,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_an_unknown_customer() {
+    async fn anonymous_callers_must_sign_in() {
         let err = place_order(vec![])
-            .execute(PlaceOrderInput {
-                customer_id: Uuid::now_v7(),
-                total_cents: 4_200,
-            })
+            .execute(&Actor::Anonymous, PlaceOrderInput { total_cents: 4_200 })
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Unauthorized);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_customer_that_no_longer_exists() {
+        let err = place_order(vec![])
+            .execute(
+                &customer(Uuid::now_v7()),
+                PlaceOrderInput { total_cents: 4_200 },
+            )
             .await
             .unwrap_err();
 
@@ -98,10 +111,7 @@ mod tests {
         let customer_id = Uuid::now_v7();
 
         let err = place_order(vec![customer_id])
-            .execute(PlaceOrderInput {
-                customer_id,
-                total_cents: 0,
-            })
+            .execute(&customer(customer_id), PlaceOrderInput { total_cents: 0 })
             .await
             .unwrap_err();
 

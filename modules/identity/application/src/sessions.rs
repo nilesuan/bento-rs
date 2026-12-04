@@ -1,0 +1,115 @@
+use std::{fmt, sync::Arc};
+
+use chrono::TimeDelta;
+use identity_domain::{
+    AccessClaims, AccessTokens, GrantedPermissions, RefreshToken, RefreshTokenRepository,
+    SecretToken, SessionId,
+};
+use kernel::{AppError, Clock};
+use uuid::Uuid;
+
+use crate::IdentityPorts;
+
+/// How long tokens live. `server` reads them from the configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionSettings {
+    /// Also the longest a role change or sign-out takes to reach a client
+    /// that already holds an access token: they are not checked against
+    /// storage.
+    pub access_token_ttl: TimeDelta,
+    /// How long a session lasts without being used.
+    pub refresh_token_ttl: TimeDelta,
+}
+
+impl Default for SessionSettings {
+    fn default() -> Self {
+        Self {
+            access_token_ttl: TimeDelta::minutes(15),
+            refresh_token_ttl: TimeDelta::days(30),
+        }
+    }
+}
+
+/// What a client gets when it signs up, signs in or refreshes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Session {
+    pub user_id: Uuid,
+    /// Sent with every request, as `Authorization: Bearer <access token>`.
+    pub access_token: String,
+    pub expires_in_secs: i64,
+    /// Exchanged for new tokens (once) before the access token expires.
+    pub refresh_token: String,
+    pub email_verified: bool,
+}
+
+/// Written by hand so that tokens never reach the logs.
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("user_id", &self.user_id)
+            .field("access_token", &"<redacted>")
+            .field("expires_in_secs", &self.expires_in_secs)
+            .field("refresh_token", &"<redacted>")
+            .field("email_verified", &self.email_verified)
+            .finish()
+    }
+}
+
+/// Issues the tokens of a session: shared by sign-up, sign-in and refresh.
+#[derive(Clone)]
+pub(crate) struct SessionIssuer {
+    refresh_tokens: Arc<dyn RefreshTokenRepository>,
+    access_tokens: Arc<dyn AccessTokens>,
+    permissions: Arc<dyn GrantedPermissions>,
+    clock: Arc<dyn Clock>,
+    settings: SessionSettings,
+}
+
+impl SessionIssuer {
+    pub(crate) fn new(ports: &IdentityPorts, settings: SessionSettings) -> Self {
+        Self {
+            refresh_tokens: ports.refresh_tokens.clone(),
+            access_tokens: ports.access_tokens.clone(),
+            permissions: ports.permissions.clone(),
+            clock: ports.clock.clone(),
+            settings,
+        }
+    }
+
+    /// An access token carrying the user's current grants, and the next
+    /// refresh token of the session.
+    pub(crate) async fn issue(
+        &self,
+        user_id: Uuid,
+        session_id: SessionId,
+        email_verified: bool,
+    ) -> Result<Session, AppError> {
+        let now = self.clock.now();
+        let grants = self.permissions.grants_of(user_id).await?;
+        let access_token = self.access_tokens.sign(&AccessClaims {
+            user_id,
+            grants,
+            issued_at: now,
+            expires_at: now + self.settings.access_token_ttl,
+        })?;
+
+        let refresh_token = SecretToken::generate();
+        self.refresh_tokens
+            .insert(&RefreshToken::issue(
+                refresh_token.hash(),
+                session_id,
+                user_id,
+                now,
+                self.settings.refresh_token_ttl,
+            ))
+            .await?;
+
+        Ok(Session {
+            user_id,
+            access_token,
+            expires_in_secs: self.settings.access_token_ttl.num_seconds(),
+            refresh_token: refresh_token.expose().to_owned(),
+            email_verified,
+        })
+    }
+}

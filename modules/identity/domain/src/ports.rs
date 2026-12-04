@@ -1,0 +1,144 @@
+//! The ports: what the identity module needs from outside, in its own
+//! terms. `identity-infrastructure` implements each one.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use kernel::AppError;
+use uuid::Uuid;
+
+use crate::{
+    Credential, OneTimeToken, Password, PasswordHash, RefreshToken, SecretToken, SessionId,
+    TokenHash, TokenPurpose,
+};
+
+/// Where credentials are kept (Postgres and in-memory).
+#[async_trait]
+pub trait CredentialRepository: Send + Sync {
+    async fn find(&self, user_id: Uuid) -> Result<Option<Credential>, AppError>;
+
+    /// Inserts the credential, or replaces the user's existing one.
+    async fn save(&self, credential: &Credential) -> Result<(), AppError>;
+}
+
+/// Where refresh tokens are kept (Postgres and in-memory).
+#[async_trait]
+pub trait RefreshTokenRepository: Send + Sync {
+    async fn insert(&self, token: &RefreshToken) -> Result<(), AppError>;
+
+    async fn find(&self, hash: &TokenHash) -> Result<Option<RefreshToken>, AppError>;
+
+    /// Marks the token used if it is neither used nor revoked, atomically.
+    /// Returns whether this call did; `false` means another request got
+    /// there first.
+    async fn mark_used(&self, hash: &TokenHash, at: DateTime<Utc>) -> Result<bool, AppError>;
+
+    /// Revokes every token of the session.
+    async fn revoke_session(
+        &self,
+        session_id: SessionId,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+
+    /// Revokes every token of every session of the user: signs them out
+    /// everywhere.
+    async fn revoke_all(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError>;
+}
+
+/// Where the tokens in email links are kept (Postgres and in-memory).
+#[async_trait]
+pub trait OneTimeTokenRepository: Send + Sync {
+    async fn insert(&self, token: &OneTimeToken) -> Result<(), AppError>;
+
+    async fn find(&self, hash: &TokenHash) -> Result<Option<OneTimeToken>, AppError>;
+
+    /// Marks the token used if it is not yet, atomically. Returns whether
+    /// this call did.
+    async fn mark_used(&self, hash: &TokenHash, at: DateTime<Utc>) -> Result<bool, AppError>;
+
+    /// Marks every unused token of the user for `purpose` used, so that
+    /// older links stop working.
+    async fn invalidate_all(
+        &self,
+        user_id: Uuid,
+        purpose: TokenPurpose,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+}
+
+/// Hashes and checks passwords: Argon2id, slow on purpose.
+#[async_trait]
+pub trait PasswordHasher: Send + Sync {
+    async fn hash(&self, password: &Password) -> Result<PasswordHash, AppError>;
+
+    /// Whether `password` matches `hash`. Takes any string: passwords set
+    /// under an older policy still work.
+    async fn verify(&self, password: &str, hash: &PasswordHash) -> Result<bool, AppError>;
+
+    /// Does the work of a failed [`verify`](Self::verify) without a real
+    /// hash. Signing in with an unknown email calls it, so that it takes as
+    /// long as a wrong password and response times do not reveal which
+    /// emails have accounts.
+    async fn verify_decoy(&self, password: &str) -> Result<(), AppError>;
+}
+
+/// What an access token says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessClaims {
+    pub user_id: Uuid,
+    /// The grants of the user's roles when the token was issued.
+    pub grants: Vec<String>,
+    pub issued_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Signs and reads access tokens (JWT, HS256).
+pub trait AccessTokens: Send + Sync {
+    fn sign(&self, claims: &AccessClaims) -> Result<String, AppError>;
+
+    /// The claims of a token this server signed, or `None` for any other
+    /// string. Does not check expiry: use cases do, with their clock.
+    fn read(&self, token: &str) -> Option<AccessClaims>;
+}
+
+/// A user, as the identity module sees one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub id: Uuid,
+    pub email: String,
+    pub name: String,
+}
+
+/// The users the identity module signs in. Implemented on top of the users
+/// module's contract.
+#[async_trait]
+pub trait UserAccounts: Send + Sync {
+    /// Creates a user. Fails as the users module does: `users.invalid_email`,
+    /// `users.invalid_name` or `users.email_taken`.
+    async fn register(&self, email: &str, name: &str) -> Result<Account, AppError>;
+
+    async fn find(&self, id: Uuid) -> Result<Option<Account>, AppError>;
+
+    /// `None` when no user has this email, in any letter case.
+    async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError>;
+}
+
+/// What a user may do: the grants of their roles. Implemented on top of the
+/// access module's contract.
+#[async_trait]
+pub trait GrantedPermissions: Send + Sync {
+    async fn grants_of(&self, user_id: Uuid) -> Result<Vec<String>, AppError>;
+}
+
+/// Sends the identity module's emails. Implemented on top of the
+/// notifications module's contract; the adapter writes the text and builds
+/// the links.
+#[async_trait]
+pub trait IdentityMailer: Send + Sync {
+    async fn send_email_verification(
+        &self,
+        to: &Account,
+        token: &SecretToken,
+    ) -> Result<(), AppError>;
+
+    async fn send_password_reset(&self, to: &Account, token: &SecretToken) -> Result<(), AppError>;
+}

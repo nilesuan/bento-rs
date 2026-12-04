@@ -17,6 +17,19 @@ members = [
     "modules/orders/application",
     "modules/orders/infrastructure",
     "modules/orders/api",
+    "modules/access/contracts",
+    "modules/access/domain",
+    "modules/access/application",
+    "modules/access/infrastructure",
+    "modules/access/api",
+    "modules/identity/domain",
+    "modules/identity/application",
+    "modules/identity/infrastructure",
+    "modules/identity/api",
+    "modules/notifications/contracts",
+    "modules/notifications/domain",
+    "modules/notifications/application",
+    "modules/notifications/infrastructure",
     "xtask",
 ]
 
@@ -43,18 +56,43 @@ orders-domain = { path = "modules/orders/domain" }
 orders-application = { path = "modules/orders/application" }
 orders-infrastructure = { path = "modules/orders/infrastructure" }
 orders-api = { path = "modules/orders/api" }
+access-contracts = { path = "modules/access/contracts" }
+access-domain = { path = "modules/access/domain" }
+access-application = { path = "modules/access/application" }
+access-infrastructure = { path = "modules/access/infrastructure" }
+access-api = { path = "modules/access/api" }
+identity-domain = { path = "modules/identity/domain" }
+identity-application = { path = "modules/identity/application" }
+identity-infrastructure = { path = "modules/identity/infrastructure" }
+identity-api = { path = "modules/identity/api" }
+notifications-contracts = { path = "modules/notifications/contracts" }
+notifications-domain = { path = "modules/notifications/domain" }
+notifications-application = { path = "modules/notifications/application" }
+notifications-infrastructure = { path = "modules/notifications/infrastructure" }
 
 # External crates. Add new ones here and use `{ workspace = true }` in members.
 anyhow = "1.0.105"
+argon2 = "0.6.0"
 async-graphql = { version = "7.2.1", default-features = false, features = ["chrono", "graphiql", "uuid"] }
 async-graphql-axum = "7.2.1"
 async-trait = "0.1.92"
 axum = { version = "0.8.9", features = ["macros"] }
+base64 = "0.22.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
 dotenvy = "0.15.7"
+getrandom = "0.4.3"
 http-body-util = "0.1.5"
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
+lettre = { version = "0.11.25", default-features = false, features = [
+    "builder",
+    "hostname",
+    "pool",
+    "smtp-transport",
+    "tokio1-rustls-tls",
+] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = [
     "chrono",
     "macros",
@@ -66,7 +104,7 @@ sqlx = { version = "0.9.1", default-features = false, features = [
     "uuid",
 ] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["request-id", "timeout", "trace"] }
 tracing = "0.1.44"
@@ -83,3 +121,11 @@ todo = "warn"
 # Use `?`, or `expect("why this cannot fail")` for real invariants.
 # Allowed in tests (see clippy.toml).
 unwrap_used = "warn"
+
+# Argon2 is slow on purpose, and far slower again unoptimised: optimise it
+# even in debug builds, so signing in stays quick during development.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

@@ -1,0 +1,137 @@
+use std::fmt;
+
+use crate::NotificationError;
+
+/// An address that looks deliverable: `local@domain.tld`, without
+/// whitespace, at most 254 characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmailAddress(String);
+
+impl EmailAddress {
+    pub const MAX_LEN: usize = 254;
+
+    pub fn parse(raw: &str) -> Result<Self, NotificationError> {
+        let address = raw.trim();
+        let looks_valid = address.len() <= Self::MAX_LEN
+            && !address.chars().any(char::is_whitespace)
+            && address.split_once('@').is_some_and(|(local, domain)| {
+                !local.is_empty()
+                    && !domain.contains('@')
+                    && domain.split('.').count() >= 2
+                    && domain.split('.').all(|label| !label.is_empty())
+            });
+        if looks_valid {
+            Ok(Self(address.to_owned()))
+        } else {
+            Err(NotificationError::InvalidRecipient)
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for EmailAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A subject line: trimmed, 1 to [`Subject::MAX_CHARS`] characters, and a
+/// single line, so it cannot smuggle extra mail headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subject(String);
+
+impl Subject {
+    pub const MAX_CHARS: usize = 200;
+
+    pub fn parse(raw: &str) -> Result<Self, NotificationError> {
+        let subject = raw.trim();
+        let valid = (1..=Self::MAX_CHARS).contains(&subject.chars().count())
+            && !subject.contains(['\r', '\n']);
+        if valid {
+            Ok(Self(subject.to_owned()))
+        } else {
+            Err(NotificationError::InvalidSubject)
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A plain-text email.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Email {
+    to: EmailAddress,
+    subject: Subject,
+    body: String,
+}
+
+impl Email {
+    pub fn new(to: EmailAddress, subject: Subject, body: impl Into<String>) -> Self {
+        Self {
+            to,
+            subject,
+            body: body.into(),
+        }
+    }
+
+    pub fn to(&self) -> &EmailAddress {
+        &self.to
+    }
+
+    pub fn subject(&self) -> &Subject {
+        &self.subject
+    }
+
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_plausible_addresses_and_rejects_the_rest() {
+        assert_eq!(
+            EmailAddress::parse(" ada@example.com ").unwrap().as_str(),
+            "ada@example.com"
+        );
+        for raw in [
+            "",
+            "ada",
+            "ada@",
+            "@example.com",
+            "ada@example",
+            "a da@example.com",
+        ] {
+            assert_eq!(
+                EmailAddress::parse(raw),
+                Err(NotificationError::InvalidRecipient),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_subject_is_one_non_empty_line() {
+        assert_eq!(Subject::parse(" Welcome ").unwrap().as_str(), "Welcome");
+        for raw in ["", "   ", "Hi\r\nBcc: someone@example.com"] {
+            assert_eq!(
+                Subject::parse(raw),
+                Err(NotificationError::InvalidSubject),
+                "{raw:?}"
+            );
+        }
+        let long = "x".repeat(Subject::MAX_CHARS + 1);
+        assert_eq!(
+            Subject::parse(&long),
+            Err(NotificationError::InvalidSubject)
+        );
+    }
+}

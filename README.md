@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust 1.94+](https://img.shields.io/badge/rust-1.94%2B-orange.svg)
 
-A Rust API boilerplate: a **modular monolith** built with **clean architecture**, serving **REST and GraphQL** from one binary. It is designed to be extended by AI coding agents, with people reviewing.
+A Rust API boilerplate: a **modular monolith** built with **clean architecture**, serving **REST and GraphQL** from one binary, with accounts, roles and email ready to use. It is designed to be extended by AI coding agents, with people reviewing.
 
 One box, separate compartments: every module owns its code and its data, and modules meet only through published contracts. The compiler and an architecture test keep it that way.
 
@@ -14,9 +14,12 @@ One box, separate compartments: every module owns its code and its data, and mod
 - **Dependency inversion, enforced.** The domain declares ports (traits), infrastructure implements them, and only `server` chooses the implementations. `cargo test` fails when a dependency points the wrong way or a framework leaks into an inner layer.
 - **REST and GraphQL over the same use cases.** axum 0.8 and async-graphql 7 share one set of wire types. GraphiQL is included, and the GraphQL schema is committed as a snapshot that the tests compare against.
 - **PostgreSQL, partitioned by module.** sqlx 0.9; each module has its own schema and its own migration history; migrations are embedded in the binary.
+- **Accounts and sign-in.** Sign-up, sign-in, email verification and password reset. Passwords are hashed with Argon2id; sessions are 15-minute JWT access tokens and refresh tokens that rotate on every use, and a stolen refresh token that gets used twice ends the session.
+- **Roles and permissions.** Every use case checks its caller, so REST and GraphQL enforce the same rules. Roles grant permissions such as `orders.read_any`, and other people's data looks like it does not exist (404).
+- **Email that gets delivered.** Messages go into an outbox in Postgres; a background worker sends them over SMTP and retries failures. Mailpit catches them in development. SMS and push have a place to plug in.
 - **One error model.** Stable error codes, [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details over REST, and the same codes in GraphQL `extensions`.
 - **Production basics.** Configuration from the environment, structured logs (pretty or JSON), request IDs, timeouts, health probes, graceful shutdown, and a distroless Docker image of about 70 MB.
-- **Fast tests.** In-memory adapters mean `cargo test` needs no database and finishes in seconds. CI also runs the Postgres tests.
+- **Fast tests.** In-memory adapters, an in-memory mailbox and cheap password hashing in tests mean `cargo test` needs no database or mail server and finishes in seconds. CI also runs the Postgres tests.
 - **AI-first.** [AGENTS.md](AGENTS.md), decision records, step-by-step guides, issue templates that double as prompts, and checks that say how to fix what they catch.
 
 ## Quick start
@@ -24,44 +27,61 @@ One box, separate compartments: every module owns its code and its data, and mod
 You need [Rust](https://rustup.rs) (`rust-toolchain.toml` selects the stable toolchain) and Docker.
 
 ```sh
-docker compose up -d     # PostgreSQL 18 on localhost:5432
+docker compose up -d     # PostgreSQL 18 on localhost:5432, Mailpit (a test mail server) on localhost:8025
 cp .env.example .env
 cargo run -p server      # applies migrations, then listens on 127.0.0.1:8080
 ```
 
-Register a user, then place an order for them, over REST:
+Sign up over REST:
 
 ```sh
-curl -s localhost:8080/api/v1/users -H 'content-type: application/json' \
-  -d '{"email": "ada@example.com", "name": "Ada Lovelace"}'
-# {"id":"01a23e3e-d889-7343-9581-9a5ae99d6ec7","email":"ada@example.com","name":"Ada Lovelace","createdAt":"2026-12-03T23:30:35.785200Z"}
-
-curl -s localhost:8080/api/v1/orders -H 'content-type: application/json' \
-  -d '{"customerId": "<the user id>", "totalCents": 4200}'
-# {"id":"01a23e3e-d8ad-71a2-9849-249760305009","customerId":"01a23e3e-d889-...","totalCents":4200,"status":"PLACED",...}
+curl -s localhost:8080/api/v1/auth/sign-up -H 'content-type: application/json' \
+  -d '{"email": "ada@example.com", "name": "Ada Lovelace", "password": "correct horse battery staple"}'
+# {"accessToken":"eyJ0eXAiOiJKV1Qi…","tokenType":"Bearer","expiresIn":900,"refreshToken":"…","userId":"01a23e7c-fcbf-77c7-b536-cd57d9f17e3f","emailVerified":false}
 ```
 
-Errors carry a stable code:
+Signing up also sent an email to confirm the address: open Mailpit at <http://localhost:8025> to read it. Its link points at your web app (`APP_WEB_URL`), which posts the token to `POST /api/v1/auth/verify-email`.
+
+Place an order with the access token. The order belongs to the caller, so there is no customer id to send:
 
 ```sh
-curl -s localhost:8080/api/v1/users -H 'content-type: application/json' \
-  -d '{"email": "ada@example.com", "name": "Ada again"}'
-# HTTP 409, application/problem+json
-# {"type":"about:blank","title":"Conflict","status":409,"detail":"a user with this email already exists","code":"users.email_taken"}
+TOKEN=<the accessToken>
+curl -s localhost:8080/api/v1/orders -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"totalCents": 4200}'
+# {"id":"01a23e7c-fd37-75c4-97cc-3591321873fb","customerId":"01a23e7c-fcbf-77c7-b536-cd57d9f17e3f","totalCents":4200,"status":"PLACED",...}
 ```
 
-The same use cases over GraphQL:
+Errors carry a stable code. Listing every user needs a permission that Ada does not have yet:
 
 ```sh
-curl -s localhost:8080/graphql -H 'content-type: application/json' \
-  -d '{"query": "{ users { id email name } }"}'
+curl -s localhost:8080/api/v1/users -H "authorization: Bearer $TOKEN"
+# HTTP 403, application/problem+json
+# {"type":"about:blank","title":"Forbidden","status":403,"detail":"you need the users.list permission to do this","code":"authorization.denied"}
 ```
 
-Or open <http://localhost:8080/graphql> for GraphiQL and try:
+Give Ada the `admin` role from the command line. Roles travel in the access token, so get a new one with the refresh token:
+
+```sh
+cargo run -p server -- grant-role ada@example.com admin
+# ada@example.com has the admin role. It applies from their next access token: they should sign in again or refresh.
+
+curl -s localhost:8080/api/v1/auth/refresh -H 'content-type: application/json' \
+  -d '{"refreshToken": "<the refreshToken>"}'
+```
+
+With the new access token, `GET /api/v1/users` answers. The same use cases work over GraphQL:
+
+```sh
+curl -s localhost:8080/graphql -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"query": "{ me { email name } orders { totalCents status } }"}'
+# {"data":{"me":{"email":"ada@example.com","name":"Ada Lovelace"},"orders":[{"totalCents":4200,"status":"PLACED"}]}}
+```
+
+Or open <http://localhost:8080/graphql> for GraphiQL, add `{"Authorization": "Bearer <the accessToken>"}` under Headers, and try:
 
 ```graphql
 mutation {
-  placeOrder(input: { customerId: "<the user id>", totalCents: 4200 }) {
+  placeOrder(input: { totalCents: 4200 }) {
     id
     status
   }
@@ -69,6 +89,25 @@ mutation {
 ```
 
 ## Architecture
+
+Five modules, each with its own code and data. They call each other only through contracts (dotted arrows):
+
+```mermaid
+flowchart LR
+    clients(["REST and GraphQL clients"]) --> server["server<br/>the bento binary"]
+    server --> identity["identity<br/>sign-up, sign-in, sessions"]
+    server --> access["access<br/>roles, permissions"]
+    server --> users["users"]
+    server --> orders["orders<br/>example"]
+    server --> notifications["notifications<br/>email outbox"]
+    identity -.-> users
+    identity -.-> access
+    identity -.-> notifications
+    access -.-> users
+    orders -.-> users
+```
+
+Inside, every module has the same layers. Here is `orders` using `users`:
 
 ```mermaid
 flowchart TB
@@ -89,27 +128,32 @@ flowchart TB
     oinf --> pgo[("Postgres schema orders")]
 ```
 
-Arrows are compile-time dependencies, and they point inward: the domain depends on nothing, and everything else depends on it. `users` and `orders` are working examples. `orders` checks that a customer exists through `users`' contract, never its internals or its tables.
+Arrows are compile-time dependencies, and they point inward: the domain depends on nothing, and everything else depends on it. `orders` checks that a customer exists through `users`' contract, never its internals or its tables. `identity`, `access` and `notifications` are modules you keep; `orders` is an example to replace with your own.
 
 The design is described in [docs/architecture.md](docs/architecture.md), and the reasoning behind each choice in the [decision records](docs/adr/).
 
 ```text
-server/            the bento binary: composition root, router, GraphQL schema, end-to-end tests
-shared/kernel/     AppError, Clock, PageRequest (no I/O)
-shared/platform/   configuration, logging, Postgres pool and migrations
-shared/web/        error mapping for REST and GraphQL, request extractors
-modules/users/     example module: contracts, domain, application, infrastructure, api
-modules/orders/    example module that uses users through its contract
-xtask/             cargo xtask architecture | rename
-docs/              architecture, conventions, testing, guides, decision records
+server/                  the bento binary: composition root, router, auth middleware, email worker, end-to-end tests
+shared/kernel/           AppError, Actor and Permission, Clock, PageRequest (no I/O)
+shared/platform/         configuration, logging, Postgres pool and migrations
+shared/web/              error mapping for REST and GraphQL, request extractors, the caller
+modules/identity/        authentication: credentials, sessions, email verification, password reset
+modules/access/          authorization: roles, the permissions they grant, who holds them
+modules/notifications/   email outbox and delivery
+modules/users/           users and their profiles (keep and extend)
+modules/orders/          example module: ownership, permissions, a contract call (replace it)
+xtask/                   cargo xtask architecture | rename
+docs/                    architecture, conventions, testing, guides, decision records
 ```
 
 ## Commands
 
 | Command | |
 | --- | --- |
-| `cargo run -p server` | Run the API (start Postgres first: `docker compose up -d`) |
+| `docker compose up -d` | Start Postgres and Mailpit (sent email at <http://localhost:8025>) |
+| `cargo run -p server` | Run the API and the email worker |
 | `cargo run -p server -- migrate` | Apply migrations and exit |
+| `cargo run -p server -- grant-role <email> <role>` | Give a user a role, such as the first `admin` |
 | `cargo test --workspace` | Every test except Postgres; no database needed |
 | `cargo test --workspace -- --include-ignored` | Every test, with `DATABASE_URL` set to a running Postgres |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lint, as CI does |
@@ -123,7 +167,8 @@ Configuration is read from environment variables; see [the table](docs/architect
 
 1. Create your repository from this one: **Use this template** on GitHub, or `gh repo create --template`.
 2. Run `cargo xtask rename my-api` to rename the binary, database, docs and links.
-3. Keep `users` or remove it, remove `orders`, and add your own modules.
+3. Keep `identity`, `access`, `notifications` and `users`; remove `orders` and add your own modules.
+4. Give each environment its own `AUTH_JWT_SECRET`, an SMTP server, and the URL of your web app.
 
 The full steps are in [docs/guides/new-project.md](docs/guides/new-project.md).
 
@@ -134,7 +179,7 @@ This repository is built to be changed by coding agents and reviewed by people:
 - **[AGENTS.md](AGENTS.md)** holds the commands, rules, recipes and definition of done. Codex, Cursor, Copilot, Gemini and others read it directly; Claude Code reads it through [CLAUDE.md](CLAUDE.md).
 - **Rules are executable.** Layer dependencies, framework-free inner layers, migration names, `unwrap` outside tests and changes to the GraphQL schema are all checked by `cargo test`, clippy and CI, with messages that explain the fix.
 - **Feedback is fast.** The test suite runs in seconds without a database, so agents can run it after every change.
-- **There are patterns to copy.** Two complete modules, and guides for [adding a use case](docs/guides/add-a-use-case.md) and [adding a module](docs/guides/add-a-module.md) whose code has been compiled and tested.
+- **There are patterns to copy.** Five complete modules, and guides for [adding a use case](docs/guides/add-a-use-case.md) and [adding a module](docs/guides/add-a-module.md) whose code has been compiled and tested.
 - **Decisions are written down** in [docs/adr/](docs/adr/), so they are not undone by accident.
 
 To hand work to an agent, open an issue with the **Task** template (goal, acceptance criteria, what is out of scope), then tell the agent: *"Implement issue #12, following AGENTS.md."*
@@ -144,8 +189,8 @@ To hand work to an agent, open an issue with the **Task** template (goal, accept
 | | |
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | Commands, rules, recipes and definition of done |
-| [docs/architecture.md](docs/architecture.md) | Layers, the dependency rule, modules, data, errors, HTTP surface, configuration |
-| [docs/conventions.md](docs/conventions.md) | Naming, modelling, errors, logging, dependencies, git |
+| [docs/architecture.md](docs/architecture.md) | Modules, layers, the dependency rule, security, notifications, data, errors, HTTP surface, configuration |
+| [docs/conventions.md](docs/conventions.md) | Naming, modelling, authorization, errors, logging, dependencies, git |
 | [docs/testing.md](docs/testing.md) | What to test where, and how to run it |
 | [docs/guides/](docs/guides/) | Add a use case, add a module, start a new project |
 | [docs/adr/](docs/adr/) | Architecture decision records |
@@ -153,7 +198,7 @@ To hand work to an agent, open an issue with the **Task** template (goal, accept
 
 ## Not included yet
 
-These are deliberate gaps, each a good first decision record and pull request: authentication and authorization, asynchronous events between modules (outbox), an OpenAPI document, metrics and OpenTelemetry export, CORS and rate limiting.
+These are deliberate gaps, each a good first decision record and pull request: rate limiting (needed before the sign-in endpoints face the internet) and CORS, signing in with other providers (OAuth, OpenID Connect) and multi-factor authentication, SMS and push notifications, deleting expired tokens and old notifications, asynchronous events between modules, an OpenAPI document, and metrics and OpenTelemetry export.
 
 ## License
 

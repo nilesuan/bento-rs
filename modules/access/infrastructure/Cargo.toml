@@ -1,0 +1,24 @@
+[package]
+name = "access-infrastructure"
+description = "Adapters for the access domain's ports: Postgres and in-memory role stores, the users-module lookup, and the module's migrations."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kernel.workspace = true
+access-domain.workspace = true
+users-contracts.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+sqlx.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

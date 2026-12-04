@@ -6,6 +6,7 @@
 
 mod error;
 mod order;
+pub mod permissions;
 mod ports;
 
 pub use error::OrderError;

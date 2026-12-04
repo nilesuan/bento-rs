@@ -1,0 +1,28 @@
+[package]
+name = "identity-infrastructure"
+description = "Adapters for the identity domain's ports: Argon2 password hashing, JWT access tokens, Postgres and in-memory stores, the users/access/notifications adapters, and the module's migrations."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kernel.workspace = true
+identity-domain.workspace = true
+access-contracts.workspace = true
+notifications-contracts.workspace = true
+users-contracts.workspace = true
+argon2.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+jsonwebtoken.workspace = true
+serde.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

@@ -8,14 +8,15 @@ use kernel::PageRequest;
 use orders_application::OrdersUseCases;
 use serde::Deserialize;
 use uuid::Uuid;
-use web::{ApiResult, Json, Path, Query};
+use web::{ApiResult, CurrentActor, Json, Path, Query};
 
 use crate::dto::{OrderDto, PlaceOrderRequest};
 
-/// The orders REST routes, mounted by `server`.
+/// The orders REST routes, mounted by `server`. All of them need a signed-in
+/// user, who is the customer unless they hold an `orders.*_any` permission.
 ///
 /// - `POST /api/v1/orders` places an order (201)
-/// - `GET  /api/v1/orders?customerId&limit&offset` lists a customer's orders
+/// - `GET  /api/v1/orders?customerId&limit&offset` lists a customer's orders (yours by default)
 /// - `GET  /api/v1/orders/{id}` fetches one order
 /// - `POST /api/v1/orders/{id}/cancel` cancels an order
 pub fn router(use_cases: OrdersUseCases) -> Router {
@@ -28,44 +29,51 @@ pub fn router(use_cases: OrdersUseCases) -> Router {
 
 async fn place_order(
     State(use_cases): State<OrdersUseCases>,
+    CurrentActor(actor): CurrentActor,
     Json(request): Json<PlaceOrderRequest>,
 ) -> ApiResult<(StatusCode, Json<OrderDto>)> {
-    let order = use_cases.place_order.execute(request.into()).await?;
+    let order = use_cases
+        .place_order
+        .execute(&actor, request.into())
+        .await?;
     Ok((StatusCode::CREATED, Json(order.into())))
 }
 
 async fn get_order(
     State(use_cases): State<OrdersUseCases>,
+    CurrentActor(actor): CurrentActor,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<OrderDto>> {
-    let order = use_cases.get_order.execute(id).await?;
+    let order = use_cases.get_order.execute(&actor, id).await?;
     Ok(Json(order.into()))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ListOrdersParams {
-    customer_id: Uuid,
+    customer_id: Option<Uuid>,
     limit: Option<u32>,
     offset: Option<u32>,
 }
 
 async fn list_orders(
     State(use_cases): State<OrdersUseCases>,
+    CurrentActor(actor): CurrentActor,
     Query(params): Query<ListOrdersParams>,
 ) -> ApiResult<Json<Vec<OrderDto>>> {
     let page = PageRequest::new(params.limit, params.offset)?;
     let orders = use_cases
         .list_customer_orders
-        .execute(params.customer_id, page)
+        .execute(&actor, params.customer_id, page)
         .await?;
     Ok(Json(orders.into_iter().map(OrderDto::from).collect()))
 }
 
 async fn cancel_order(
     State(use_cases): State<OrdersUseCases>,
+    CurrentActor(actor): CurrentActor,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<OrderDto>> {
-    let order = use_cases.cancel_order.execute(id).await?;
+    let order = use_cases.cancel_order.execute(&actor, id).await?;
     Ok(Json(order.into()))
 }

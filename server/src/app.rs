@@ -1,15 +1,17 @@
 use std::{sync::Arc, time::Duration};
 
 use async_graphql::http::GraphiQLSource;
-use async_graphql_axum::GraphQL;
+use async_graphql_axum::{GraphQLBatchRequest, GraphQLResponse};
 use axum::{
     Json, Router,
     extract::{Request, State},
     http::StatusCode,
+    middleware,
     response::Html,
     routing::get,
 };
 use kernel::SystemClock;
+use notifications_infrastructure::LogEmailSender;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceBuilder;
@@ -19,7 +21,9 @@ use tower_http::{
     trace::TraceLayer,
 };
 
-use crate::{Modules, build_schema};
+use web::CurrentActor;
+
+use crate::{AppSchema, Modules, auth, build_schema};
 
 /// Everything the HTTP layer needs.
 pub struct App {
@@ -30,10 +34,11 @@ pub struct App {
 }
 
 impl App {
-    /// In-memory adapters and the system clock, for tests and demos.
+    /// In-memory adapters and the system clock, for demos. Emails are
+    /// written to the log. Tests build their own, to read the emails.
     pub fn in_memory() -> Self {
         Self {
-            modules: Modules::in_memory(Arc::new(SystemClock)),
+            modules: Modules::in_memory(Arc::new(LogEmailSender), Arc::new(SystemClock)),
             database: None,
             request_timeout: Duration::from_secs(30),
         }
@@ -44,15 +49,24 @@ impl App {
     /// - every module's REST routes under `/api/v1/...`
     /// - `POST /graphql` (queries and mutations), `GET /graphql` (GraphiQL)
     /// - `GET /health/live` and `GET /health/ready` (probes)
+    ///
+    /// Every request first goes through [`auth::resolve_actor`], which turns
+    /// its access token into the caller that use cases check.
     pub fn router(self) -> Router {
         let schema = build_schema(&self.modules);
 
         Router::new()
+            .merge(identity_api::router(self.modules.identity.clone()))
             .merge(users_api::router(self.modules.users.clone()))
+            .merge(access_api::router(self.modules.access.clone()))
             .merge(orders_api::router(self.modules.orders.clone()))
-            .route("/graphql", get(graphiql).post_service(GraphQL::new(schema)))
+            .route("/graphql", get(graphiql).post(graphql).with_state(schema))
             .route("/health/live", get(live))
             .route("/health/ready", get(ready).with_state(self.database))
+            .layer(middleware::from_fn_with_state(
+                self.modules.identity.authenticate.clone(),
+                auth::resolve_actor,
+            ))
             .layer(
                 ServiceBuilder::new()
                     .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
@@ -80,6 +94,19 @@ impl App {
                     )),
             )
     }
+}
+
+/// Runs GraphQL operations as the caller, which resolvers read with
+/// `web::graphql_actor`.
+async fn graphql(
+    State(schema): State<AppSchema>,
+    CurrentActor(actor): CurrentActor,
+    request: GraphQLBatchRequest,
+) -> GraphQLResponse {
+    schema
+        .execute_batch(request.into_inner().data(actor))
+        .await
+        .into()
 }
 
 async fn graphiql() -> Html<String> {
