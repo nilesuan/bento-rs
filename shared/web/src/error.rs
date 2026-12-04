@@ -76,6 +76,7 @@ pub fn graphql_error(err: AppError) -> async_graphql::Error {
 fn status_for(kind: ErrorKind) -> StatusCode {
     match kind {
         ErrorKind::Validation => StatusCode::UNPROCESSABLE_ENTITY,
+        ErrorKind::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         ErrorKind::NotFound => StatusCode::NOT_FOUND,
         ErrorKind::Conflict => StatusCode::CONFLICT,
         ErrorKind::Unauthorized => StatusCode::UNAUTHORIZED,
@@ -86,7 +87,7 @@ fn status_for(kind: ErrorKind) -> StatusCode {
 
 fn graphql_code(kind: ErrorKind) -> &'static str {
     match kind {
-        ErrorKind::Validation => "BAD_USER_INPUT",
+        ErrorKind::Validation | ErrorKind::TooLarge => "BAD_USER_INPUT",
         ErrorKind::NotFound => "NOT_FOUND",
         ErrorKind::Conflict => "CONFLICT",
         ErrorKind::Unauthorized => "UNAUTHENTICATED",

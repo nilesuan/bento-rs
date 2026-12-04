@@ -112,6 +112,12 @@ async fn malformed_requests_get_the_same_error_format() {
     assert_eq!(body.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(body.body["code"], "request.invalid_body");
 
+    // Over axum's default limit for a body, 2 MB.
+    let huge = format!(r#"{{"email": "{}"}}"#, "a".repeat(3 * 1024 * 1024));
+    let too_large = app.post_raw("/api/v1/auth/sign-in", &huge).await;
+    assert_eq!(too_large.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(too_large.body["code"], "request.too_large");
+
     let path = app.get_as(&admin, "/api/v1/users/not-a-uuid").await;
     assert_eq!(path.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(path.body["code"], "request.invalid_path");
