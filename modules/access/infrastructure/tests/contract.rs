@@ -1,8 +1,7 @@
 //! The contract of the access ports, run against both adapters: the
-//! in-memory store in a plain test, `PgAccessStore` against a real database
-//! (ignored by default; see `modules/users/infrastructure/tests/postgres.rs`
-//! for how to run them). Passing both shows that the adapters can replace
-//! each other.
+//! in-memory store, and `PgAccessStore` against a real database (ignored by
+//! default; see `modules/users/infrastructure/tests/contract.rs`). Passing
+//! both shows that the adapters can replace each other.
 
 use access_domain::{
     CallerPolicies, Policy, PolicyDocument, PolicyName, PolicyRepository, PolicySource, Role,
@@ -15,6 +14,23 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+kernel::contract_tests! {
+    checks: [
+        policies_round_trip,
+        roles_and_attachments,
+        assignments,
+        the_policies_of_a_caller,
+    ];
+
+    #[tokio::test]
+    in_memory() => InMemoryAccessStore::default();
+
+    #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    postgres(pool: PgPool) => PgAccessStore::new(pool);
+}
+
+/// The three ports, which both adapters implement on one store.
 trait AccessStore: PolicyRepository + RoleRepository + PolicySource {}
 impl<T: PolicyRepository + RoleRepository + PolicySource> AccessStore for T {}
 
@@ -314,36 +330,4 @@ async fn the_policies_of_a_caller(store: &dyn AccessStore) {
             .as_ref(),
         "the source returns whole policies"
     );
-}
-
-#[tokio::test]
-async fn in_memory_store_keeps_the_contract() {
-    policies_round_trip(&InMemoryAccessStore::default()).await;
-    roles_and_attachments(&InMemoryAccessStore::default()).await;
-    assignments(&InMemoryAccessStore::default()).await;
-    the_policies_of_a_caller(&InMemoryAccessStore::default()).await;
-}
-
-#[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
-#[ignore = "needs DATABASE_URL; run with --include-ignored"]
-async fn postgres_policies_round_trip(pool: PgPool) {
-    policies_round_trip(&PgAccessStore::new(pool)).await;
-}
-
-#[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
-#[ignore = "needs DATABASE_URL; run with --include-ignored"]
-async fn postgres_roles_and_attachments(pool: PgPool) {
-    roles_and_attachments(&PgAccessStore::new(pool)).await;
-}
-
-#[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
-#[ignore = "needs DATABASE_URL; run with --include-ignored"]
-async fn postgres_assignments(pool: PgPool) {
-    assignments(&PgAccessStore::new(pool)).await;
-}
-
-#[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
-#[ignore = "needs DATABASE_URL; run with --include-ignored"]
-async fn postgres_the_policies_of_a_caller(pool: PgPool) {
-    the_policies_of_a_caller(&PgAccessStore::new(pool)).await;
 }

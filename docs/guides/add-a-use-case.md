@@ -95,13 +95,10 @@ async fn update(&self, user: &User) -> Result<(), AppError> {
 }
 ```
 
-`modules/users/infrastructure/tests/postgres.rs`:
+`modules/users/infrastructure/tests/contract.rs` holds the port's contract: checks that every adapter must pass. Add two, which `contract_tests!` runs against the in-memory adapter and against Postgres:
 
 ```rust
-#[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
-#[ignore = "needs DATABASE_URL; run with --include-ignored"]
-async fn updates_a_users_name(pool: PgPool) {
-    let users = PgUserRepository::new(pool);
+async fn updates_a_users_name(users: &dyn UserRepository) {
     let mut ada = user("ada@example.com");
     users.insert(&ada).await.expect("insert");
 
@@ -110,6 +107,28 @@ async fn updates_a_users_name(pool: PgPool) {
 
     assert_eq!(users.find_by_id(ada.id()).await.expect("find"), Some(ada));
 }
+
+async fn updating_a_missing_user_is_not_found(users: &dyn UserRepository) {
+    let err = users
+        .update(&user("ada@example.com"))
+        .await
+        .expect_err("missing user");
+
+    assert_eq!(err.code(), "users.not_found");
+}
+```
+
+and list them in the macro at the top of the file:
+
+```rust
+kernel::contract_tests! {
+    checks: [
+        stores_and_finds_users,
+        // ...
+        updates_a_users_name,
+        updating_a_missing_user_is_not_found,
+    ];
+    // ...
 ```
 
 No migration is needed because the `name` column exists. A schema change would be a new file, `modules/users/infrastructure/migrations/<date -u +%Y%m%d%H%M%S>_<description>.sql`.

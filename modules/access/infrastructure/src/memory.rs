@@ -17,7 +17,7 @@ use uuid::Uuid;
 /// and for running the server without a database. Starts empty, like a
 /// fresh database; `InstallBuiltIns` adds the built-ins. Behaves like
 /// [`PgAccessStore`](crate::PgAccessStore); the contract tests in
-/// `tests/postgres.rs` check both.
+/// `tests/contract.rs` check both.
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryAccessStore {
     state: Arc<RwLock<State>>,

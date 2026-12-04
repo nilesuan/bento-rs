@@ -18,6 +18,7 @@ sqlx.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+kernel = { workspace = true, features = ["testing"] }
 tokio.workspace = true
 
 [lints]

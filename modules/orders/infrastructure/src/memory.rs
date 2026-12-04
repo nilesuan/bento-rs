@@ -40,9 +40,14 @@ impl OrderRepository for InMemoryOrderRepository {
         page: PageRequest,
     ) -> Result<Vec<Order>, AppError> {
         let orders = self.orders.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(orders
+        let mut mine: Vec<&Order> = orders
             .iter()
             .filter(|order| order.customer_id() == customer_id)
+            .collect();
+        // Oldest first, as in Postgres: by placement time, then by id.
+        mine.sort_by_key(|order| (order.placed_at(), order.id()));
+        Ok(mine
+            .into_iter()
             .skip(page.offset() as usize)
             .take(page.limit() as usize)
             .cloned()

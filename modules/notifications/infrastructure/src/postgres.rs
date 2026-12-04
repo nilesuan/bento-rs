@@ -128,17 +128,26 @@ impl NotificationRepository for PgNotificationRepository {
     ) -> Result<Vec<Notification>, AppError> {
         // SKIP LOCKED: concurrent workers each claim different rows instead
         // of waiting for one another. Moving next_attempt_at is the lease.
+        // UPDATE ... RETURNING has no order, so `due` keeps each row's due
+        // time for the final ORDER BY.
         sqlx::query_as::<_, NotificationRow>(concat!(
-            "UPDATE notifications.notifications SET next_attempt_at = $2 \
-             WHERE id IN ( \
-                 SELECT id FROM notifications.notifications \
+            "WITH due AS ( \
+                 SELECT id AS due_id, next_attempt_at AS due_at \
+                 FROM notifications.notifications \
                  WHERE status = 'pending' AND next_attempt_at <= $1 \
                  ORDER BY next_attempt_at, id \
                  LIMIT $3 \
                  FOR UPDATE SKIP LOCKED \
+             ), claimed AS ( \
+                 UPDATE notifications.notifications SET next_attempt_at = $2 \
+                 FROM due WHERE id = due.due_id \
+                 RETURNING ",
+            columns!(),
+            ", due.due_at \
              ) \
-             RETURNING ",
-            columns!()
+             SELECT ",
+            columns!(),
+            " FROM claimed ORDER BY due_at, id"
         ))
         .bind(now)
         .bind(lease_until)

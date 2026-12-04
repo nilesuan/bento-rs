@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | Domain | `modules/*/domain/src/*.rs`, in `#[cfg(test)]` modules | rules and invariants | nothing |
 | Use case | `modules/*/application/src/*.rs` | orchestration, against in-memory adapters and fakes | nothing |
-| Adapter | `modules/*/infrastructure/tests/postgres.rs` | SQL and row mapping, against real Postgres; in `identity` and `access`, one suite of checks that both adapters of a port pass | `DATABASE_URL` |
+| Adapter contract | `modules/*/infrastructure/tests/contract.rs` | every adapter of a port behaves the same: one suite of checks, run against the in-memory adapter and against real Postgres | `DATABASE_URL`, for Postgres |
 | API | `server/tests/api/` | routes, status codes, wire format, error format, GraphQL | nothing |
 | Schema snapshot | `server/tests/api/schema.rs` | GraphQL contract changes are deliberate | nothing |
 | Architecture | `xtask/tests/architecture.rs` | the dependency rule and the migration layout | nothing |
@@ -38,7 +38,7 @@ CI runs the full suite, Postgres tests included.
 - Pin time with `kernel::FixedClock`.
 - Use the in-memory adapters from the infrastructure crates. For a port without one, write a small fake in the test module (see `KnownCustomers` in `orders-application`).
 - Use cases ask a `kernel::testing::FakeAuthorizer` (the kernel's `testing` feature, a dev-dependency): `allow_all()`, `deny_all()`, or `allowing(|actor, request| …)` for a rule of your own. `asked()` returns what the use case asked, so a test can check the action, the resource and the facts. What the built-in policies allow is tested in the access module and end to end.
-- Test a port's adapters with one suite. Write each check once, as a function that takes the port (`async fn assignments(store: &dyn AccessStore)`), then call it from a plain test with the in-memory adapter and from an ignored `#[sqlx::test]` with the Postgres one. Both passing is what lets one replace the other.
+- Test a port's adapters with one suite, its contract, in `infrastructure/tests/contract.rs`. Write each check once, as an `async fn` that takes the port (`async fn lists_users_oldest_first(users: &dyn UserRepository)`), and list it in `kernel::contract_tests!`, which runs every check against every adapter: `in_memory::lists_users_oldest_first`, `postgres::lists_users_oldest_first`. Both passing is what lets one replace the other. A new adapter, such as one for another database, is one more line in the macro.
 - For API tests, start with `TestApp::in_memory().await` and use the helpers in `server/tests/api/support.rs`:
   - `sign_up(email)` returns a `TestUser` with an id and tokens; `admin(email)` and `user_with_role(email, role)` give them a role first, as `bento grant-role` does. Role and policy changes apply from the next request.
   - `get_as`, `post_as`, `put_as`, `put_json_as`, `delete_as` and `graphql_as` send the user's access token; `get`, `post` and `graphql` are anonymous; `get_as_from` also sets the caller's address; `send` and `send_with` set any header.

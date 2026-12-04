@@ -1,8 +1,7 @@
-//! The identity stores against a real database. Ignored by default; see
-//! `modules/users/infrastructure/tests/postgres.rs` for how to run them.
-//!
-//! Each test runs the same checks on the Postgres store and on the
-//! in-memory one, which shows that both behave the same.
+//! The contracts of the identity stores, each run against both of its
+//! adapters: the in-memory one, and the Postgres one against a real
+//! database (ignored by default; see
+//! `modules/users/infrastructure/tests/contract.rs`).
 
 use chrono::TimeDelta;
 use identity_domain::{
@@ -144,27 +143,47 @@ async fn one_time_tokens_work_once(store: &dyn OneTimeTokenRepository) {
     assert!(other_purpose.is_usable_for(TokenPurpose::VerifyEmail, now));
 }
 
-#[tokio::test]
-async fn in_memory_stores_behave_as_specified() {
-    credentials_round_trip(&InMemoryCredentialRepository::default()).await;
-    refresh_tokens_rotate_and_revoke(&InMemoryRefreshTokenRepository::default()).await;
-    one_time_tokens_work_once(&InMemoryOneTimeTokenRepository::default()).await;
+mod credentials {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [credentials_round_trip];
+
+        #[tokio::test]
+        in_memory() => InMemoryCredentialRepository::default();
+
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PgCredentialRepository::new(pool);
+    }
 }
 
-#[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
-#[ignore = "needs DATABASE_URL; run with --include-ignored"]
-async fn postgres_credentials_round_trip(pool: PgPool) {
-    credentials_round_trip(&PgCredentialRepository::new(pool)).await;
+mod refresh_tokens {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [refresh_tokens_rotate_and_revoke];
+
+        #[tokio::test]
+        in_memory() => InMemoryRefreshTokenRepository::default();
+
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PgRefreshTokenRepository::new(pool);
+    }
 }
 
-#[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
-#[ignore = "needs DATABASE_URL; run with --include-ignored"]
-async fn postgres_refresh_tokens_rotate_and_revoke(pool: PgPool) {
-    refresh_tokens_rotate_and_revoke(&PgRefreshTokenRepository::new(pool)).await;
-}
+mod one_time_tokens {
+    use super::*;
 
-#[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
-#[ignore = "needs DATABASE_URL; run with --include-ignored"]
-async fn postgres_one_time_tokens_work_once(pool: PgPool) {
-    one_time_tokens_work_once(&PgOneTimeTokenRepository::new(pool)).await;
+    kernel::contract_tests! {
+        checks: [one_time_tokens_work_once];
+
+        #[tokio::test]
+        in_memory() => InMemoryOneTimeTokenRepository::default();
+
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PgOneTimeTokenRepository::new(pool);
+    }
 }

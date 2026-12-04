@@ -65,3 +65,56 @@ impl Authorizer for FakeAuthorizer {
         })
     }
 }
+
+/// Runs a port's contract against each of its adapters, so that one can
+/// replace another. Each check is an `async fn` that takes the port
+/// (`users: &dyn UserRepository`) and panics when the adapter breaks the
+/// contract. Each adapter becomes a module with one test per check, built
+/// with the attributes and the constructor given:
+///
+/// ```ignore
+/// kernel::contract_tests! {
+///     checks: [stores_and_finds_users, pages_through_users_oldest_first];
+///
+///     #[tokio::test]
+///     in_memory() => InMemoryUserRepository::default();
+///
+///     #[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
+///     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+///     postgres(pool: PgPool) => PgUserRepository::new(pool);
+/// }
+/// ```
+///
+/// That makes four tests: `in_memory::stores_and_finds_users`,
+/// `postgres::stores_and_finds_users`, and so on. A check added to the
+/// list runs against every adapter. A constructor may `.await`.
+#[macro_export]
+macro_rules! contract_tests {
+    (
+        checks: $checks:tt;
+        $(
+            $(#[$attr:meta])+
+            $adapter:ident($($arg:ident: $ty:ty),* $(,)?) => $make:expr;
+        )+
+    ) => {
+        $(
+            mod $adapter {
+                // The checks and what the constructors name live in the
+                // module that uses the macro; a constructor may use none of it.
+                #[allow(unused_imports)]
+                use super::*;
+
+                $crate::contract_tests!(@checks $checks [$(#[$attr])+] [$($arg: $ty),*] [$make]);
+            }
+        )+
+    };
+    (@checks [$($check:ident),+ $(,)?] $attrs:tt $args:tt $make:tt) => {
+        $( $crate::contract_tests!(@check $check $attrs $args $make); )+
+    };
+    (@check $check:ident [$(#[$attr:meta])+] [$($arg:ident: $ty:ty),*] [$make:expr]) => {
+        $(#[$attr])+
+        async fn $check($($arg: $ty),*) {
+            super::$check(&$make).await;
+        }
+    };
+}

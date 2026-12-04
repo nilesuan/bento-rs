@@ -37,8 +37,11 @@ impl UserRepository for InMemoryUserRepository {
 
     async fn list(&self, page: PageRequest) -> Result<Vec<User>, AppError> {
         let users = self.users.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(users
-            .iter()
+        let mut sorted: Vec<&User> = users.iter().collect();
+        // Oldest first, as in Postgres: by creation time, then by id.
+        sorted.sort_by_key(|user| (user.created_at(), user.id()));
+        Ok(sorted
+            .into_iter()
             .skip(page.offset() as usize)
             .take(page.limit() as usize)
             .cloned()
