@@ -75,7 +75,7 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 
 - Use `tracing` with structured fields: `tracing::info!(order_id = %id, "order placed")`.
 - Internal errors are logged once, at the edge, by `shared/web`. Don't log and rethrow.
-- Never log secrets or personal data. Types that hold one write their own `Debug` that redacts it: `DatabaseConfig`, `AuthConfig`, `Password`, `SecretToken`, `SignInInput`. Wire types that carry a password or token do not derive `Debug` at all.
+- Never log secrets or personal data. Types that hold one write their own `Debug` that redacts it: `DatabaseConfig`, `BuiltinAuthConfig`, `Password`, `SecretToken`, `SignInInput`. So do the types that hold an email, whose body may carry a link that verifies an address or resets a password: `EmailMessage`, `QueueEmailInput`, `Email` and `OutgoingEmail` leave the body out. Wire types that carry a password or token do not derive `Debug` at all.
 
 ## Dependencies
 

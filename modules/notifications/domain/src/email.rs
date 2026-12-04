@@ -63,11 +63,24 @@ impl Subject {
 }
 
 /// A plain-text email.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Email {
     to: EmailAddress,
     subject: Subject,
     body: String,
+}
+
+/// Written by hand so that the body never reaches the logs: it may hold a
+/// link that verifies an address or resets a password. Notifications, and
+/// everything else that holds an email, print it this way.
+impl fmt::Debug for Email {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Email")
+            .field("to", &self.to)
+            .field("subject", &self.subject)
+            .field("body", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Email {
@@ -95,6 +108,21 @@ impl Email {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_output_leaves_out_the_body() {
+        let email = Email::new(
+            EmailAddress::parse("ada@example.com").unwrap(),
+            Subject::parse("Reset your password").unwrap(),
+            "https://app.example/reset-password?token=s3cr3t",
+        );
+
+        let debug = format!("{email:?}");
+
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(debug.contains("ada@example.com"), "{debug}");
+        assert!(debug.contains("Reset your password"), "{debug}");
+    }
 
     #[test]
     fn accepts_plausible_addresses_and_rejects_the_rest() {
