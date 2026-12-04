@@ -54,7 +54,7 @@ The evidence is the maintainer's own need: a starting point for "future projects
 
 ## Scope and constraints
 
-- **Initial scope:** the first release, 0.1.0: the capabilities in [the PRD](prd.md), built as pull requests #1 to #14 and #16.
+- **Initial scope:** the first release, 0.1.0: the capabilities in [the PRD](prd.md), built as pull requests #1 to #14, #16 and #17.
 - **Explicit exclusions:**
   - what [architecture.md](../architecture.md#not-included-yet) lists as not included, such as rate limiting, CORS and multi-factor authentication;
   - a user interface;

@@ -1,6 +1,8 @@
 //! Repository automation, run as `cargo xtask <command>` (see `main.rs`).
 
+pub mod affected;
 pub mod architecture;
+mod metadata;
 pub mod rename;
 
 use std::path::{Path, PathBuf};

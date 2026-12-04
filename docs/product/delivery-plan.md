@@ -47,9 +47,10 @@ Each pull request is based on the one before it, so each holds every change belo
 | 13 | #13 jobs in SQS | Maintainer | #12 | Done; in review | CI on the pull request |
 | 14 | #14 jobs in RabbitMQ | Maintainer | #13 | Done; in review | CI on the pull request |
 | 15 | #16 this documentation set | Maintainer | #14 | Done; in review | CI on the pull request |
-| 16 | Merge #1 to #14 and #16 in order onto `main` | Maintainer | Every review | Unknown: depends on review | CI passes on `main` after each merge |
-| 17 | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Step 16 | Unknown | The tag and the release on GitHub |
-| 18 | The first project made from 0.1.0 | Maintainer | Step 17 | Unknown | The project builds and passes CI after `cargo xtask rename` |
+| 16 | #17 CI that checks only what a change can affect | Maintainer | #16 | Done; in review | CI on the pull request |
+| 17 | Merge #1 to #14, #16 and #17 in order onto `main` | Maintainer | Every review | Unknown: depends on review | CI passes on `main` after each merge |
+| 18 | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Step 17 | Unknown | The tag and the release on GitHub |
+| 19 | The first project made from 0.1.0 | Maintainer | Step 18 | Unknown | The project builds and passes CI after `cargo xtask rename` |
 
 **#15 is not part of the stack.** The maintainer opened it to add the Claude Code GitHub workflows: a review of each pull request, and `@claude` mentions answered in GitHub Actions. It is based on `main`, touches only `.github/workflows/`, and can merge before or after the stack.
 
@@ -61,7 +62,7 @@ Each pull request is based on the one before it, so each holds every change belo
 
 | Milestone | Entry condition | Exit evidence | Target date or range | Decision owner |
 |---|---|---|---|---|
-| The stack is complete | Every requested capability has a pull request | #1 to #14 and #16 open, each with CI passing | Reached on 2026-12-05, once #16 passes CI | Maintainer |
+| The stack is complete | Every requested capability has a pull request | #1 to #14, #16 and #17 open, each with CI passing | 2026-12-05, once #17 passes CI. #1 to #14 and #16 pass | Maintainer |
 | Release 0.1.0 | The stack is reviewed and merged in order; the release gates below pass on `main` | A `v0.1.0` tag, a GitHub release and a dated section in the [changelog](../../CHANGELOG.md) | Not set | Maintainer |
 | The first project | 0.1.0 released | A repository created from the template that builds and passes CI | Not set | Maintainer |
 
@@ -89,13 +90,14 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
   - the [changelog](../../CHANGELOG.md) has the release's section;
   - [status](status.md) records the release.
 
-**Release gates.** The four CI checks on the release commit:
+**Release gates.** The CI checks on the release commit, from a run that checks everything, as each push to `main` does ([ADR 0022](../adr/0022-check-what-a-change-affects.md)):
+- What changed;
 - Format and lint;
 - Minimum Rust version (1.94);
 - Test (with Postgres, S3, SQS, RabbitMQ and Redis);
 - Docker image.
 
-`main` has no branch protection, so nothing enforces them before a merge but review. Requiring them is an open action ([risks](risks.md), RISK-09).
+`main` has no branch protection, so nothing enforces them before a merge but review. Requiring them, What changed included, is an open action ([risks](risks.md), RISK-09): on a pull request, a skipped check counts as passed.
 
 ## Verification and change handling
 

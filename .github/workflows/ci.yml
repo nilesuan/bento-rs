@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Run workflow, on any branch, checks everything, as a push to main does.
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -13,20 +15,68 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # A pull request checks only the packages its change can affect, and
+  # builds the image only when the binary or its recipe changes (ADR 0022).
+  # A change to the users module checks the users crates built from it,
+  # server, which links every module, and xtask; a change to the docs checks
+  # nothing. Anything else, a push to main included, checks everything.
+  #
+  # The other jobs are skipped when they have nothing to check, and a
+  # skipped job counts as passed. Require this job too, so that a pull
+  # request cannot merge when it fails.
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    outputs:
+      packages: ${{ steps.affected.outputs.packages }}
+      all: ${{ steps.affected.outputs.all }}
+      image: ${{ steps.affected.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # A pull request is checked out as its merge into the base branch,
+          # whose first parent is the base: those two commits hold the change.
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Prints `packages` (`--workspace`, or `-p <package>` for each
+      # affected one, or nothing), `all` and `image`, and explains them in
+      # the log.
+      - name: Find what the change can affect
+        id: affected
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            cargo --locked xtask affected --base HEAD^1 --github >> "$GITHUB_OUTPUT"
+          else
+            cargo --locked xtask affected --all --github >> "$GITHUB_OUTPUT"
+          fi
+
   lint:
     name: Format and lint
+    needs: changes
+    if: needs.changes.outputs.packages != ''
     runs-on: ubuntu-latest
+    env:
+      PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Only a run that builds everything saves the cache: the first
+          # save for a lockfile is the one kept, and a run that builds a few
+          # packages would leave the rest out of it.
+          save-if: ${{ needs.changes.outputs.all == 'true' }}
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # $PACKAGES is unquoted so that the shell splits it into arguments.
+      - run: cargo clippy $PACKAGES --all-targets --locked -- -D warnings
 
   test:
     name: Test (with Postgres, S3, SQS, RabbitMQ and Redis)
+    needs: changes
+    if: needs.changes.outputs.packages != ''
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -80,32 +130,45 @@ jobs:
           --health-retries 10
     env:
       DATABASE_URL: postgres://bento:bento@localhost:5432/bento
+      PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ needs.changes.outputs.all == 'true' }}
       # The image has no health check the runner can use, so wait for its API.
       - name: Wait for S3Mock
         run: timeout 60 bash -c 'until curl -sf http://localhost:9090/ > /dev/null; do sleep 1; done'
       - name: Wait for ElasticMQ
         run: timeout 60 bash -c 'until curl -sf "http://localhost:9324/?Action=ListQueues" > /dev/null; do sleep 1; done'
-      # Every test, including the Postgres, S3, SQS, RabbitMQ and Redis ones
-      # that are ignored by default, the architecture check and the GraphQL
-      # schema snapshot.
-      - run: cargo test --workspace --locked -- --include-ignored
+      # Every test of the affected packages, including the Postgres, S3,
+      # SQS, RabbitMQ and Redis ones that are ignored by default, the
+      # architecture check (xtask) and the GraphQL schema snapshot (server).
+      - run: cargo test $PACKAGES --locked -- --include-ignored
 
   msrv:
     name: Minimum Rust version (1.94)
+    needs: changes
+    if: needs.changes.outputs.packages != ''
     runs-on: ubuntu-latest
+    env:
+      PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.94
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ needs.changes.outputs.all == 'true' }}
       # `+1.94` beats rust-toolchain.toml, which asks for latest stable.
-      - run: cargo +1.94 check --workspace --all-targets --locked
+      - run: cargo +1.94 check $PACKAGES --all-targets --locked
 
+  # The image holds one binary, with every module in it (ADR 0001): a change
+  # to any module builds it again, and a change to tests or docs does not.
   docker:
     name: Docker image
+    needs: changes
+    if: needs.changes.outputs.image == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

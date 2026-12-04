@@ -14,7 +14,7 @@
 
 ## Scope and classification
 
-The issues below are in the candidate for 0.1.0, `c615b15` with #16. A project made from the template inherits each one until it acts.
+The issues below are in the candidate for 0.1.0, `c615b15` with #16 and #17. A project made from the template inherits each one until it acts.
 
 - **Severity:**
   - High: an exposure, or a loss of data, in a project deployed as the template stands;

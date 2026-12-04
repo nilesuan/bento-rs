@@ -16,25 +16,31 @@ This guide describes the code at `c615b15`. A project made from the template tak
 
 ## Delivery model
 
-- **Source.** One Cargo workspace of 38 crates, with `Cargo.lock` committed. Release 0.1.0 is pull requests #1 to #14, then this documentation, #16, merged in order onto `main` ([delivery plan](delivery-plan.md)).
+- **Source.** One Cargo workspace of 38 crates, with `Cargo.lock` committed. Release 0.1.0 is pull requests #1 to #14, then this documentation, #16, then #17, which checks only what a change can affect, merged in order onto `main` ([delivery plan](delivery-plan.md)).
 - **Toolchain.** The latest stable Rust ([`rust-toolchain.toml`](../../rust-toolchain.toml)), edition 2024, and a floor of 1.94, which sqlx 0.9 sets ([`Cargo.toml`](../../Cargo.toml)). CI checks both.
 - **Artifacts.** The binary `bento`, from the `server` package, and the image from the [`Dockerfile`](../../Dockerfile). Nothing is published: there is no registry, release workflow, deployment manifest or infrastructure code.
 - **Environments.** None: [`docker-compose.yml`](../../docker-compose.yml) is for development. Each project decides, and records here, its hosting and TLS (the image serves plain HTTP on port 8080), registry, environments, probes, backups ([NFR-15](nonfunctional-requirements.md)) and secret store.
 
 ## Build and verification
 
-The local commands are in the [README](../../README.md) and [testing](../testing.md). One CI workflow, [`ci.yml`](../../.github/workflows/ci.yml), runs on each pull request and each push to `main`. Its four jobs passed on `c615b15` ([test report](test-report.md), T-01 to T-04):
+The local commands are in the [README](../../README.md) and [testing](../testing.md). One CI workflow, [`ci.yml`](../../.github/workflows/ci.yml), runs on each pull request, on each push to `main`, and on demand (Run workflow).
 
-| CI job | Command | Gate |
-|---|---|---|
-| Format and lint | `cargo fmt --all --check`, then `cargo clippy --workspace --all-targets --locked -- -D warnings` | No format change and no warning |
-| Test | `cargo test --workspace --locked -- --include-ignored`, with Postgres 18, S3Mock, ElasticMQ, RabbitMQ and Valkey as services | Every test, with each port's contract against every adapter, and the binary against Postgres |
-| Minimum Rust version (1.94) | `cargo +1.94 check --workspace --all-targets --locked` | It builds on the floor |
-| Docker image | `docker/build-push-action`, with `push: false` | The image builds. Nothing runs, scans or pushes it |
+**Pull requests.** Since #17, a pull request checks only the packages its change can affect, and builds the image only when the binary can change ([ADR 0022](../adr/0022-check-what-a-change-affects.md), [testing](../testing.md#what-ci-runs)). A push to `main` and Run workflow check everything. Before #17, every run checked everything, and the four jobs passed on `c615b15` ([test report](test-report.md), T-01 to T-04).
+
+**Jobs.** `$PACKAGES` is `--workspace` when the run checks everything, or `-p` for each affected package:
+
+| CI job | Runs when | Command | Gate |
+|---|---|---|---|
+| What changed | Always | `cargo xtask affected --base HEAD^1` on a pull request, `--all` otherwise | Sets `$PACKAGES`, and whether the image is affected |
+| Format and lint | A package is affected | `cargo fmt --all --check`, then `cargo clippy $PACKAGES --all-targets --locked -- -D warnings` | No format change and no warning |
+| Test | A package is affected | `cargo test $PACKAGES --locked -- --include-ignored`, with Postgres 18, S3Mock, ElasticMQ, RabbitMQ and Valkey as services | Every test, with each port's contract against every adapter, and the binary against Postgres |
+| Minimum Rust version (1.94) | A package is affected | `cargo +1.94 check $PACKAGES --all-targets --locked` | It builds on the floor |
+| Docker image | The image is affected | `docker/build-push-action`, with `push: false` | The image builds. Nothing runs, scans or pushes it |
 
 - With `--locked`, CI fails if `Cargo.lock` would change. The toolchain and the base images ([KI-01](known-issues.md)) are not pinned, and actions are named by major version.
 - CI has no dependency audit, image scan, SBOM or signature.
-- On 2026-12-05, `main` had no branch protection and no rulesets, so merging does not require the jobs.
+- On 2026-12-05, `main` had no branch protection and no rulesets, so merging does not require the jobs. A skipped job counts as passed, so protection, once set, must require What changed along with the four others ([RISK-09](risks.md)).
+- The release's evidence comes from a run that checks everything: the push to `main`, or Run workflow on the candidate.
 
 **The image** has two Debian 12 stages. Their bases are recorded as [KI-01](known-issues.md): the runtime base gets no more updates. The build stage, on `rust:1-slim-bookworm`, runs `cargo build --release --locked --package server`. The run stage, on `gcr.io/distroless/cc-debian12:nonroot`, has no shell, runs as user 65532, and holds the binary and an empty `/data/files`. The image sets `APP_HOST=0.0.0.0`, `APP_PORT=8080`, `LOG_FORMAT=json` and `FILES_LOCAL_DIR=/data/files`. Its entrypoint is the binary, in exec form, with no arguments: it serves by default, and receives SIGTERM as PID 1. It holds no `.env` and no secret, and declares no `HEALTHCHECK`. Its size is Not measured.
 
@@ -125,7 +131,7 @@ Once a migration has run, recovery is forward by default. The project's release 
 
 ## Integration and release identities
 
-The candidate is `c615b15` with this documentation (#16). There is no merge queue: a squash or a rebase gives `main` commits other than those tested on the pull request, and the CI run on each push to `main` qualifies them ([delivery plan](delivery-plan.md)). No artifact is distributed: projects copy the repository. There is no tag yet: the release will be `v0.1.0`, its GitHub release and a [changelog](../../CHANGELOG.md) section. A flag's feature reaches users only when an admin turns it on.
+The candidate is `c615b15` with this documentation (#16) and #17, which changes the CI workflow, `xtask` and documentation, and nothing in the binary. There is no merge queue: a squash or a rebase gives `main` commits other than those tested on the pull request, and the CI run on each push to `main` qualifies them ([delivery plan](delivery-plan.md)). No artifact is distributed: projects copy the repository. There is no tag yet: the release will be `v0.1.0`, its GitHub release and a [changelog](../../CHANGELOG.md) section. A flag's feature reaches users only when an admin turns it on.
 
 ## Adopt the platform walkthrough
 

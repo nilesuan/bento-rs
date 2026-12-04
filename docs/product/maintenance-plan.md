@@ -46,7 +46,7 @@ The frequencies below are proposals. The maintainer has not agreed to them yet.
 ## Change handling
 
 - **A normal change:**
-  - a pull request with the four CI checks passing and the definition of done met ([AGENTS.md](../../AGENTS.md#definition-of-done));
+  - a pull request with its CI checks passing and the definition of done met ([AGENTS.md](../../AGENTS.md#definition-of-done));
   - reviewed before it merges;
   - an entry in the [changelog](../../CHANGELOG.md)'s unreleased section.
 - **An urgent change, such as a vulnerability:**

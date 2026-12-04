@@ -18,8 +18,10 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Build | `cargo build --workspace` |
 | Test (no database needed) | `cargo test --workspace` |
 | Test one crate (fast loop) | `cargo test -p orders-application` |
+| Test one module | `cargo test -p 'orders-*'` |
+| Test what your change can affect, as CI does on a pull request | `cargo test $(cargo xtask affected)` (`--base <branch>` if it does not merge into `main`) |
 | Test everything, including Postgres, S3, SQS, RabbitMQ and Redis | `docker compose up -d`, then `DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace -- --include-ignored` |
-| Lint, exactly as CI does | `cargo clippy --workspace --all-targets -- -D warnings` |
+| Lint, exactly as CI does on `main` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Format | `cargo fmt --all` |
 | Architecture check (also part of `cargo test`) | `cargo xtask architecture` |
 | Update the GraphQL schema snapshot | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` |
@@ -31,7 +33,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Read the emails the server sent | <http://localhost:8025> (Mailpit, started by `docker compose up -d`) |
 | See the traces, metrics and logs | `docker compose --profile observability up -d`, run the server with `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`, then open Grafana at <http://localhost:3001> |
 
-Before you call a change done, run fmt, clippy and the tests. CI runs the same commands and rejects any failure.
+Before you call a change done, run fmt, clippy and the tests. CI runs the same commands and rejects any failure. On a pull request, CI runs them only for the packages your change can affect, which `cargo xtask affected` lists ([docs/testing.md](docs/testing.md#what-ci-runs)).
 
 ## Where things are
 
@@ -71,7 +73,7 @@ modules/<module>/
   infrastructure/        port implementations (Postgres, in-memory, others), migrations/, sqlx.toml,
                          tests/contract.rs: the checks every adapter of a port must pass
   api/                   REST routes (rest.rs), GraphQL resolvers (graphql.rs), wire types (dto.rs)
-xtask/                   `cargo xtask architecture | rename`; the rules are in src/architecture.rs
+xtask/                   `cargo xtask affected | architecture | rename`; the rules are in src/architecture.rs, and what CI checks in src/affected.rs
 docs/                    architecture, conventions, testing, guides, decision records (ADRs)
 docs/product/            the product's documents: status, requirements, plans, risks, test report, operations (register.md lists them)
 ```

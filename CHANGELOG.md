@@ -6,7 +6,7 @@ Projects copy the template rather than depend on it, so they receive no change b
 
 ## [Unreleased]
 
-Planned as 0.1.0, the first release: the initial template, with pull requests #1 to #14 and #16. It has not been released.
+Planned as 0.1.0, the first release: the initial template, with pull requests #1 to #14, #16 and #17. It has not been released.
 
 ### Added
 
@@ -25,6 +25,9 @@ Planned as 0.1.0, the first release: the initial template, with pull requests #1
   - the product's documents, from status to maintenance, in [docs/product](docs/product/status.md);
   - this changelog;
   - a [security policy](SECURITY.md).
+- **CI that checks what a change can affect** (#17):
+  - a pull request lints, tests and checks only the packages its change can affect, and builds the image only when the binary can change;
+  - `cargo xtask affected` lists those packages, and a push to `main` checks everything ([ADR 0022](docs/adr/0022-check-what-a-change-affects.md)).
 
 ### Required action
 

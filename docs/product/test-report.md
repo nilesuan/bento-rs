@@ -14,7 +14,7 @@
 
 ## Run identity and scope
 
-- **Product, release, revision and build:** bento-rs, the candidate for 0.1.0. The candidate is `c615b15`, the head of `feat/jobs-rabbitmq` (#14), which holds every code change in the stack. #16 changes documentation only, and its own CI run is on that pull request.
+- **Product, release, revision and build:** bento-rs, the candidate for 0.1.0. The candidate is `c615b15`, the head of `feat/jobs-rabbitmq` (#14), which holds every code change in the stack. #16 changes documentation only, and its CI run passed ([below](#ci-runs-of-the-stack)). #17 changes the CI workflow, `xtask` and documentation, and its own CI run is on that pull request.
 - **Environment, tool versions, configuration and data:**
   - CI: GitHub Actions on `ubuntu-latest`, with rustc 1.100.1 (stable) for the lint and test jobs, and rustc 1.94.1 for the minimum-version job.
   - CI's services: Postgres 18 (`postgres:18-alpine`), S3Mock 5 for S3, ElasticMQ 1.7.1 for SQS, RabbitMQ 4.4.1 and Valkey 9 for Redis ([ci.yml](../../.github/workflows/ci.yml)).
@@ -23,7 +23,7 @@
 - **Test dates and operators:**
   - CI ran on 2026-12-04 (UTC), started by pushes to the pull requests.
   - The local runs were on 2026-12-05, by the coding agent ([agent involvement](#agent-involvement-and-evidence-origin)).
-- **Strategy and requirement baseline:** [testing.md](../testing.md); FR-01 to FR-20 in the [PRD](prd.md); NFR-01 to NFR-17 in the [nonfunctional requirements](nonfunctional-requirements.md).
+- **Strategy and requirement baseline:** [testing.md](../testing.md); FR-01 to FR-21 in the [PRD](prd.md); NFR-01 to NFR-17 in the [nonfunctional requirements](nonfunctional-requirements.md).
 
 ## Results
 
@@ -43,6 +43,7 @@
 | T-12 Jobs in RabbitMQ, by hand (FR-12) | RabbitMQ 4.4.1: how each return changes the counts; a 5-second consumer timeout; the guide's policy; the real binary | Every return counts as a try; no second copy after a closed channel; the policy applies | As expected | PASS | The description of #14 |
 | T-13 RabbitMQ contract, repeated | The RabbitMQ set of the queue contract, eight times in a row | No failure, nothing left behind | No failure, about 3 seconds each, no queue left | PASS | The description of #14 |
 | T-14 Links in the documentation (#16) | A script that resolves every relative link and heading anchor in the repository's Markdown files | None broken | 63 files, none broken; the 24 reference-style links in `docs/product` resolve too. External links are not checked | PASS | Run locally on the tree committed as #16, 2026-12-05 |
+| T-15 What CI checks (FR-21) | `cargo test -p xtask`. Its rules run on a model workspace, and on this one for a change to each module's crates. Then a users change's selection is timed against the whole workspace: every workspace file touched, as on a fresh checkout, and the five services running | No other module checked; nothing for docs; fewer tests built and run | The 13 new checks pass. Whole workspace: 55 test binaries built in 14 seconds, then 591 tests in 42. Users selection, 4 of 38 packages: 10 binaries in 9 seconds, then 119 tests in 7 | PASS | Local run on the tree committed as #17, 2026-12-05. CI has not run a partial selection yet: #17 changes the workflow, so its own run checks everything |
 
 T-10 to T-13 were run during the work on each pull request. They were not repeated on the final candidate. The automated tests in T-03 cover the code they touched.
 
@@ -64,6 +65,7 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | #12 jobs | `f7c46f9` | [47345872060](https://github.com/nilesuan/bento-rs/actions/runs/47345872060), 13:39 | 4 of 4 pass |
 | #13 jobs in SQS | `a629c20` | [47350383996](https://github.com/nilesuan/bento-rs/actions/runs/47350383996), 14:06 | 4 of 4 pass |
 | #14 jobs in RabbitMQ (the candidate) | `c615b15` | [47364609118](https://github.com/nilesuan/bento-rs/actions/runs/47364609118), 15:25 | 4 of 4 pass |
+| #16 documentation | `a05a587` | [47409227449](https://github.com/nilesuan/bento-rs/actions/runs/47409227449), 19:31 | 4 of 4 pass |
 
 ## Defects and gaps
 
@@ -95,7 +97,7 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 
 ## Recommendation
 
-- **Acceptance criteria met:** FR-01 to FR-18 have passing evidence on `c615b15`, and so do the gates NFR-01 to NFR-07, NFR-09, NFR-10 and NFR-12. FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on review, which has not happened yet.
+- **Acceptance criteria met:** FR-01 to FR-18 have passing evidence on `c615b15`, and so do the gates NFR-01 to NFR-07, NFR-09, NFR-10 and NFR-12. FR-21 has local evidence on #17 (T-15). FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on review, which has not happened yet.
 - **Remaining risks:** the [known issues](known-issues.md), above all KI-01, the image's base, and KI-10 and KI-11, the limits of `/graphql` and the example secret; the [risks](risks.md).
 - **Recommendation:** ready with conditions. Release 0.1.0 after the maintainer's review, once the image is built on Debian 13 (KI-01), `/graphql` has limits (KI-10), the example secret is refused (KI-11), and the other known issues have decisions.
 - **Actual release decision:** pending ([status](status.md)).

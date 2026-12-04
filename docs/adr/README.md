@@ -40,3 +40,4 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0019](0019-background-jobs.md) | Run background jobs from a queue behind a port, with retries and dead jobs | accepted; narrowed by 0020 |
 | [0020](0020-jobs-on-sqs.md) | Let jobs wait in SQS, and have every queue promise only what all of them keep | accepted |
 | [0021](0021-jobs-on-rabbitmq.md) | Let jobs wait in RabbitMQ 4.4 or later, in a quorum queue | accepted |
+| [0022](0022-check-what-a-change-affects.md) | Check only what a change can affect | accepted |

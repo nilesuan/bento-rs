@@ -19,7 +19,7 @@ This repository is AI-first: most changes are expected to be written by coding a
    ```
 4. Add an entry to the Unreleased section of [CHANGELOG.md](CHANGELOG.md) for a notable change. A fix says what a project made from the template must change to get it.
 5. Open a pull request with the template and link the issue.
-6. CI must be green. A person reviews every pull request, including those written by AI.
+6. CI must be green. On a pull request, it checks the packages your change can affect, and builds the image when the binary can change ([testing](docs/testing.md#what-ci-runs)). A push to `main` checks everything. A person reviews every pull request, including those written by AI.
 
 ## Reviewing a pull request
 

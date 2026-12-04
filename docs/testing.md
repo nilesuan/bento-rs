@@ -22,6 +22,8 @@ Test each behaviour at the lowest level that can show it. A validation rule, or 
 ```sh
 cargo test --workspace                      # everything except Postgres, S3, SQS, RabbitMQ and Redis
 cargo test -p users-domain                  # one crate
+cargo test -p 'users-*'                     # one module: every crate whose name starts with users-
+cargo test $(cargo xtask affected)          # what your change can affect, as CI chooses it
 cargo test -p server --test api rest        # API tests whose name contains "rest"
 
 docker compose up -d                        # Postgres, S3Mock, ElasticMQ, RabbitMQ and Valkey, for the adapter tests
@@ -31,7 +33,22 @@ DATABASE_URL=postgres://bento:bento@localhost:5432/bento \
 UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema   # accept a GraphQL schema change
 ```
 
-CI runs the full suite, Postgres, S3, SQS, RabbitMQ and Redis tests included.
+## What CI runs
+
+CI runs the tests with Postgres, S3, SQS, RabbitMQ and Redis, the ignored tests included. On a pull request it runs them only for the packages the change can affect, and builds the image only when the binary can change ([ADR 0022](adr/0022-check-what-a-change-affects.md)):
+
+| A change to | Checks | Image |
+| --- | --- | --- |
+| A module's code, such as `modules/users/application/src/` | That crate, the crates built from it, `server` and `xtask` | Built |
+| A crate's tests, such as `modules/users/infrastructure/tests/` | That crate and `xtask` | Skipped |
+| A shared crate, such as `shared/platform/` | Every crate that uses it, `server` and `xtask` | Built |
+| The root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `clippy.toml` or a workflow | Everything | Built |
+| The `Dockerfile` or `.dockerignore` | Nothing else | Built |
+| The docs, or any other file outside every crate | Nothing | Skipped |
+
+`server` links every module, so it is checked whenever any module changes, and so is `xtask`, whose architecture test reads every crate's manifest. A push to `main` checks everything, and so does Run workflow (Actions, then CI) on any branch.
+
+To see what CI will choose for your branch, run `cargo xtask affected --base <the branch it merges into>`. The default base is `origin/main`. It counts what you have not committed yet, and explains each file on stderr.
 
 ## Writing tests
 
