@@ -29,7 +29,7 @@ The evidence is the maintainer's own need: a starting point for "future projects
 |---|---|---|---|---|---|
 | The maintainer, starting a Rust API | Reach a first real endpoint with the foundations in place | Start from nothing, or copy an earlier project | Repeated work; projects drift apart | Create a repository from the template and run `cargo xtask rename <name>` ([new project](../guides/new-project.md)) | The maintainer's requests, 2026-12-04 |
 | A team that adopts the template | Write business modules without designing the plumbing | A web framework, or scaffolding of its own | A framework sets the structure; own scaffolding takes time | Plain crates and ports the project owns, with adapters chosen by configuration | Hypothesis: no other team has adopted it yet |
-| Coding agents working in a project | Make a change that fits and passes review | Infer the rules from nearby code | Changes that do not fit; rules that are not written down | [AGENTS.md](../../AGENTS.md): rules, recipes and a definition of done, with checks that say how to fix what they catch | Supported within limits: one agent built pull requests #1 to #14 and #16 under AGENTS.md |
+| Coding agents working in a project | Make a change that fits and passes review | Infer the rules from nearby code | Changes that do not fit; rules that are not written down | [AGENTS.md](../../AGENTS.md): rules, recipes and a definition of done, with checks that say how to fix what they catch | Supported within limits: one agent built the stack's pull requests under AGENTS.md |
 
 ## Product direction
 
@@ -54,7 +54,7 @@ The evidence is the maintainer's own need: a starting point for "future projects
 
 ## Scope and constraints
 
-- **Initial scope:** the first release, 0.1.0: the capabilities in [the PRD](prd.md), built as pull requests #1 to #14, #16 and #17.
+- **Initial scope:** the first release, 0.1.0: the capabilities in [the PRD](prd.md), built as the stack of pull requests in the [delivery plan](delivery-plan.md#ordered-work).
 - **Explicit exclusions:**
   - what [architecture.md](../architecture.md#not-included-yet) lists as not included, such as rate limiting, CORS and multi-factor authentication;
   - a user interface;

@@ -38,7 +38,7 @@ The smallest useful end-to-end experience: a renamed project that serves sign-up
 
 ## Scope and non-goals
 
-- **Included in this release:** the requirements below. They are the work of pull requests #1 to #14, #16 and #17, on the initial template on `main` ([delivery plan](delivery-plan.md)).
+- **Included in this release:** the requirements below. They are the work of the stack of pull requests in the [delivery plan](delivery-plan.md#ordered-work), on the initial template on `main`.
 - **Explicit exclusions:** what [architecture.md](../architecture.md#not-included-yet) lists, including rate limiting, CORS, multi-factor authentication without a provider, account lockout, deleting old rows, SMS and push sending, integration events between modules, recurring jobs and an OpenAPI document. There is no user interface beyond GraphiQL.
 - **Later candidates:** the [roadmap](roadmap.md). Listing them there is not a commitment.
 - **Constraints:**
@@ -97,7 +97,7 @@ Shared terms are defined in [architecture.md](../architecture.md) and [conventio
 
 ## Dependencies and rollout
 
-The release depends on pull requests #1 to #14, #16 and #17 being merged in order onto `main`. Each is based on the one before it. There are no existing consumers, so 0.1.0 has no compatibility or migration concerns of its own. Projects are created from `main` once it is released. The sequence, release gates and communication are in the [delivery plan](delivery-plan.md).
+The release depends on the stack's pull requests being merged in order onto `main`. Each is based on the one before it. There are no existing consumers, so 0.1.0 has no compatibility or migration concerns of its own. Projects are created from `main` once it is released. The sequence, release gates and communication are in the [delivery plan](delivery-plan.md).
 
 ## Open questions and decision
 

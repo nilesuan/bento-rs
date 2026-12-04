@@ -16,7 +16,7 @@ This record combines three of the handbook's templates for a one-maintainer repo
 
 ## Scope and authorization
 
-- **What agents do here:** implement the changes the maintainer asks for. That covers code, tests and documentation, commits, pushes to feature branches, and pull requests. Pull requests #1 to #14, #16 and #17 were all written this way.
+- **What agents do here:** implement the changes the maintainer asks for. That covers code, tests and documentation, commits, pushes to feature branches, and pull requests. Every pull request of the stack, listed in the [delivery plan](delivery-plan.md#ordered-work), was written this way.
 - **Accountable operator:** Maintainer, who reviews and merges every change.
 - **Identities:**
   - The agent runs on the maintainer's machine. It commits with the repository's local Git identity, a GitHub noreply address, so no personal address enters the history.
@@ -43,7 +43,7 @@ Standing authorization covers the routine work. Anything beyond it needs a new d
 | Edit files | Inside the repository | The same | Standing | The pull request's diff |
 | Run builds, tests, linters and local services | The developer machine | The same | Standing | The pull request's "Tests" section |
 | Commit | Feature branches only; Conventional Commits | The local Git configuration | Standing | The history |
-| Push, and open pull requests | Feature branches, each stacked on the one before | The GitHub CLI's credentials | Standing; each pull request says what it is stacked on | #1 to #14, #16 and #17 |
+| Push, and open pull requests | Feature branches, each stacked on the one before | The GitHub CLI's credentials | Standing; each pull request says what it is stacked on | Every pull request of the stack |
 | Look things up outside | Public documentation and registries, with generic clients and no personal details | Instruction only | Standing | Sources cited in ADRs and pull requests |
 | Merge, push to `main`, or delete a branch | Not allowed | Instruction only: the credentials allow it, and `main` has no protection | The maintainer, alone | None |
 | Change the repository's settings | Not allowed | Instruction only | The maintainer, alone | None |
@@ -125,7 +125,7 @@ None.
 
 ## Adoption evidence
 
-An agent wrote the sixteen pull requests of the stack, #1 to #14, #16 and #17. #1 to #14 and #16 pass CI, and #17's run is on its pull request. Review is still pending, so their quality after review is not known yet. No throughput, cost or rework is measured, and the handbook's adoption scorecard has not been used. The [assumptions log](assumptions.md) records the belief behind this way of working (ASM-03) and how to test it.
+An agent wrote every pull request of the stack ([delivery plan](delivery-plan.md#ordered-work)). Each one's CI run is on the pull request, and the [test report](test-report.md#ci-runs-of-the-stack) lists them. Review is still pending, so their quality after review is not known yet. No throughput, cost or rework is measured, and the handbook's adoption scorecard has not been used. The [assumptions log](assumptions.md) records the belief behind this way of working (ASM-03) and how to test it.
 
 ## Completion check
 

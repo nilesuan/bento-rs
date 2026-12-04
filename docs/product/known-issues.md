@@ -14,7 +14,7 @@
 
 ## Scope and classification
 
-The issues below are in the candidate for 0.1.0, `c615b15` with #16 and #17. A project made from the template inherits each one until it acts.
+The issues below were found in the candidate for 0.1.0, `c615b15` with #16 and #17. A fixed issue keeps its row, marked fixed, and its evidence is under [closure evidence](#closure-evidence). A project made from the template inherits each one until it acts.
 
 - **Severity:**
   - High: an exposure, or a loss of data, in a project deployed as the template stands;
@@ -27,7 +27,7 @@ The issues below are in the candidate for 0.1.0, `c615b15` with #16 and #17. A p
 
 | ID | Symptom and affected users | Reproduction or evidence | Severity | Priority | Workaround | Owner | Target resolution |
 |---|---|---|---|---|---|---|---|
-| KI-01 | The image's runtime base, `gcr.io/distroless/cc-debian12:nonroot`, gets no more updates. The build stage, `rust:1-slim-bookworm`, is Debian 12, which left Debian's regular security support on 12 July 2026; its LTS runs to 30 June 2028. Every image built from the template is affected | The [Dockerfile](../../Dockerfile). Distroless lists only Debian 13 images, and says that "any other tags are considered deprecated and are no longer updated" ([README](https://github.com/GoogleContainerTools/distroless/blob/main/README.md)). [Debian's announcement](https://www.debian.org/News/2026/20260712) | High | Before the release | Build on Debian 13: `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot`. That is a fix of its own, as #9 was | Maintainer | Before 0.1.0 |
+| KI-01 | **Fixed by #18**: both stages are Debian 13. The image's runtime base, `gcr.io/distroless/cc-debian12:nonroot`, got no more updates. The build stage, `rust:1-slim-bookworm`, is Debian 12, which left Debian's regular security support on 12 July 2026; its LTS runs to 30 June 2028. Every image built from the template is affected | The [Dockerfile](../../Dockerfile). Distroless lists only Debian 13 images, and says that "any other tags are considered deprecated and are no longer updated" ([README](https://github.com/GoogleContainerTools/distroless/blob/main/README.md)). [Debian's announcement](https://www.debian.org/News/2026/20260712) | High | Before the release | Build on Debian 13: `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot`. That is a fix of its own, as #9 was | Maintainer | Before 0.1.0 |
 | KI-02 | Nothing limits how often a caller may sign in, sign up, ask for a password reset or ask for a new verification link. Someone can guess passwords, or have the service email any address in bulk | `/api/v1/auth/sign-in`, `/api/v1/auth/sign-up`, `/api/v1/auth/request-password-reset`, `/api/v1/auth/resend-verification`, and their GraphQL mutations ([KI-10](#known-issues)); [not included](../architecture.md#not-included-yet) | High, once the API faces the internet | Before the first project faces the internet | Limit requests per address in front of the service: a gateway, load balancer or proxy | Maintainer for the decision; the project for its deployment | Decision before 0.1.0 |
 | KI-03 | No CORS: browsers refuse calls from a web app on another origin | Not included | Medium | Before a browser app on another origin uses the API | Serve the app and the API from one origin through a proxy, or add `tower-http`'s CORS layer in `server/src/app.rs` | The project | Later |
 | KI-04 | Sent emails keep their bodies in `notifications.notifications`, with nothing to delete them. A body holds a working link: a password reset works for 1 hour, an email verification for 48 hours. Anyone who can read that table can use the link until it expires or is used | The [migration](../../modules/notifications/infrastructure/migrations/) and `TokenPurpose::lifetime` in [one_time.rs](../../modules/identity/domain/src/one_time.rs) | Medium | Before a project holds real users' data | Give only the service read access to that table, and delete sent rows on a schedule | Maintainer | Next release ([roadmap](roadmap.md)) |
@@ -57,11 +57,11 @@ The issues below are in the candidate for 0.1.0, `c615b15` with #16 and #17. A p
   - fix: build on Debian 13;
   - defer: release on Debian 12 and fix it later;
   - accept: keep Debian 12 until its LTS ends.
-- **Mitigation and monitoring:** none yet.
+- **Mitigation and monitoring:** the [maintenance plan](maintenance-plan.md#supportability-and-end-of-life) checks the base images' support before each release.
 - **Proposed decision:** fix it before 0.1.0, in a pull request of its own.
-- **Actual authorized decision and date:** pending.
-- **Review or expiry:** the release decision.
-- **Resolution owner and due date:** Maintainer, before 0.1.0.
+- **Actual authorized decision and date:** fix, as the maintainer asked on 2026-12-05. Done in #18.
+- **Review or expiry:** none: fixed.
+- **Resolution owner and due date:** Maintainer, done.
 
 ### KI-02, no rate limiting
 
@@ -113,7 +113,7 @@ The issues below are in the candidate for 0.1.0, `c615b15` with #16 and #17. A p
 ## Customer and operational implications
 
 There are no customers. A project made from the template inherits each issue above and should:
-- handle KI-01, KI-02, KI-10 and KI-11 before it faces the internet;
+- handle KI-02, KI-10 and KI-11 before it faces the internet;
 - handle KI-04, KI-05, KI-15 and KI-16 before it holds real users' data;
 - roll forward rather than back (KI-14).
 
@@ -123,11 +123,15 @@ Two behaviours to plan for in operations ([runbook](runbook.md)):
 
 ## Closure evidence
 
-No known issue is closed yet. The defects fixed within the stack are in the [test report](test-report.md#defects-and-gaps).
+| Issue | Fixed by | Evidence |
+|---|---|---|
+| KI-01 | #18: `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot` | Built and run locally on 2026-12-05: `bento migrate` applied the migrations, and `bento serve` answered both probes with 200, signed a user up, and stopped on SIGTERM. CI's Docker image job runs on #18 |
+
+The defects fixed within the stack are in the [test report](test-report.md#defects-and-gaps).
 
 ## Security exceptions and remaining exposure
 
-No security exception has been granted. KI-01, KI-02, KI-04, KI-10, KI-11, KI-12 and KI-13 stay open and visible until they are fixed or a decision is recorded above. No vulnerability has been reported, so there is no vulnerability register yet ([maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop)).
+No security exception has been granted. KI-02, KI-04, KI-10, KI-11, KI-12 and KI-13 stay open and visible until they are fixed or a decision is recorded above. No vulnerability has been reported, so there is no vulnerability register yet ([maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop)).
 
 ## Completion check
 

@@ -60,8 +60,8 @@ The frequencies below are proposals. The maintainer has not agreed to them yet.
 
 | Item | In use | Support | Source | Action and owner |
 |---|---|---|---|---|
-| Runtime base image | `gcr.io/distroless/cc-debian12:nonroot` | No longer updated | [Distroless README](https://github.com/GoogleContainerTools/distroless/blob/main/README.md) | Move to `cc-debian13` before 0.1.0 ([KI-01](known-issues.md)). Maintainer |
-| Build base image | `rust:1-slim-bookworm` (Debian 12) | Debian 12 left regular support on 12 July 2026; its LTS runs to 30 June 2028 | [Debian](https://www.debian.org/News/2026/20260712) | Move to `rust:1-slim-trixie` with the runtime base. Maintainer |
+| Runtime base image | `gcr.io/distroless/cc-debian13:nonroot`, since #18 | Updated: distroless publishes only Debian 13 images | [Distroless README](https://github.com/GoogleContainerTools/distroless/blob/main/README.md) | Move with the build base when distroless moves to the next Debian. Maintainer |
+| Build base image | `rust:1-slim-trixie` (Debian 13), since #18 | Regular support until 9 August 2028, then LTS until 30 June 2030 | [Debian trixie](https://www.debian.org/releases/trixie/index.en.html) | Keep both stages on the same Debian release, since the binary needs the glibc it was linked against. Maintainer |
 | Postgres | 18, the version tested | Until 14 November 2030; Postgres 19 was released on 19 November 2026 and is not tested yet | [PostgreSQL versioning](https://www.postgresql.org/support/versioning/) | Test 19 when a project needs it. Maintainer |
 | RabbitMQ | 4.4.1, the version tested; the adapter needs 4.4 or later | Not checked | None | Check the supported series before each release. Maintainer |
 | Minimum Rust version | 1.94 | The Rust project supports only the latest stable; the minimum is the template's own promise | [ADR 0020](../adr/0020-jobs-on-sqs.md) | Review every six months. Maintainer |
@@ -74,7 +74,7 @@ The repository's one credential is `CLAUDE_CODE_OAUTH_TOKEN`, added on 2026-12-0
 
 The open maintenance work:
 - the actions in the [risk register](risks.md#actions);
-- the [known issues](known-issues.md), KI-01, KI-10 and KI-11 first;
+- the [known issues](known-issues.md), KI-10 and KI-11 first;
 - the [technical debt register](tech-debt.md);
 - the "Next" items on the [roadmap](roadmap.md), of which an advisory check in CI is maintenance.
 

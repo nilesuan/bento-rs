@@ -37,12 +37,12 @@ The local commands are in the [README](../../README.md) and [testing](../testing
 | Minimum Rust version (1.94) | A package is affected | `cargo +1.94 check $PACKAGES --all-targets --locked` | It builds on the floor |
 | Docker image | The image is affected | `docker/build-push-action`, with `push: false` | The image builds. Nothing runs, scans or pushes it |
 
-- With `--locked`, CI fails if `Cargo.lock` would change. The toolchain and the base images ([KI-01](known-issues.md)) are not pinned, and actions are named by major version.
+- With `--locked`, CI fails if `Cargo.lock` would change. The toolchain and the base images are not pinned, and actions are named by major version.
 - CI has no dependency audit, image scan, SBOM or signature.
 - On 2026-12-05, `main` had no branch protection and no rulesets, so merging does not require the jobs. A skipped job counts as passed, so protection, once set, must require What changed along with the four others ([RISK-09](risks.md)).
 - The release's evidence comes from a run that checks everything: the push to `main`, or Run workflow on the candidate.
 
-**The image** has two Debian 12 stages. Their bases are recorded as [KI-01](known-issues.md): the runtime base gets no more updates. The build stage, on `rust:1-slim-bookworm`, runs `cargo build --release --locked --package server`. The run stage, on `gcr.io/distroless/cc-debian12:nonroot`, has no shell, runs as user 65532, and holds the binary and an empty `/data/files`. The image sets `APP_HOST=0.0.0.0`, `APP_PORT=8080`, `LOG_FORMAT=json` and `FILES_LOCAL_DIR=/data/files`. Its entrypoint is the binary, in exec form, with no arguments: it serves by default, and receives SIGTERM as PID 1. It holds no `.env` and no secret, and declares no `HEALTHCHECK`. Its size is Not measured.
+**The image** has two Debian 13 stages (since #18; Debian 12 until [KI-01](known-issues.md) was fixed). The build stage, on `rust:1-slim-trixie`, runs `cargo build --release --locked --package server`. The run stage, on `gcr.io/distroless/cc-debian13:nonroot`, has no shell, runs as user 65532, and holds the binary and an empty `/data/files`. The image sets `APP_HOST=0.0.0.0`, `APP_PORT=8080`, `LOG_FORMAT=json` and `FILES_LOCAL_DIR=/data/files`. Its entrypoint is the binary, in exec form, with no arguments: it serves by default, and receives SIGTERM as PID 1. It holds no `.env` and no secret, and declares no `HEALTHCHECK`. Its size is Not measured.
 
 ## Deployment procedure
 
@@ -122,7 +122,7 @@ Once a migration has run, recovery is forward by default. The project's release 
 
 - **Evidence.** CI run 47364609118 passed on `c615b15` (#14) on 2026-12-04, as on each lower pull request (T-06). Its test `the_binary_exports_traces_metrics_and_logs_over_otlp` starts the binary against Postgres, migrating at start, and gets 200 from both probes. Shutdown: T-09, run locally, since CI ends the binary with SIGKILL. Deployment and rollback: NOT RUN.
 - **Findings, open for the Maintainer** (the stop and rollout questions are also in the [PRD](prd.md#open-questions-and-decision)):
-  - the base images and Rust are not pinned, and the runtime base gets no updates ([`Dockerfile`](../../Dockerfile), [KI-01](known-issues.md));
+  - the base images and Rust are not pinned ([`Dockerfile`](../../Dockerfile));
   - CI has no audit, scan, SBOM or signature, and `main` does not require its jobs ([`ci.yml`](../../.github/workflows/ci.yml));
   - readiness does not fail before the listener closes ([`main.rs`](../../server/src/main.rs#L347));
   - `bento work` has no health signal ([`main.rs`](../../server/src/main.rs#L292));
@@ -139,6 +139,6 @@ N/A: the template has no platform. Each project writes this per environment, fro
 
 ## Completion check
 
-- [ ] Build inputs and release identity are reproducible and traceable. The toolchain and the base images float ([KI-01](known-issues.md)), and there is no tag yet.
+- [ ] Build inputs and release identity are reproducible and traceable. The toolchain and the base images float, and there is no tag yet.
 - [x] Deployment steps include prerequisites, expected results, and stop conditions.
 - [ ] Migration risks, verification, and recovery are documented and exercised where applicable. Nothing is deployed, so nothing is exercised.

@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
 
 # ---- build ----
-FROM rust:1-slim-bookworm AS build
+# Debian 13 (trixie), like the run stage: the binary needs the glibc it was
+# linked against.
+FROM rust:1-slim-trixie AS build
 WORKDIR /app
 COPY . .
 # Cache mounts keep the cargo registry and the compiled dependencies between
@@ -24,7 +26,8 @@ RUN mkdir -p /data/files
 
 # ---- run ----
 # distroless/cc: glibc and libgcc only, no shell, runs as a non-root user.
-FROM gcr.io/distroless/cc-debian12:nonroot
+# Distroless updates only its Debian 13 images.
+FROM gcr.io/distroless/cc-debian13:nonroot
 COPY --from=build /usr/local/bin/bento /usr/local/bin/bento
 # Owned by the nonroot user (65532), so a volume mounted on /data/files
 # starts out writable: `docker run -v bento-files:/data/files …`.

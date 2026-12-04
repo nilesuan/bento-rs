@@ -48,9 +48,10 @@ Each pull request is based on the one before it, so each holds every change belo
 | 14 | #14 jobs in RabbitMQ | Maintainer | #13 | Done; in review | CI on the pull request |
 | 15 | #16 this documentation set | Maintainer | #14 | Done; in review | CI on the pull request |
 | 16 | #17 CI that checks only what a change can affect | Maintainer | #16 | Done; in review | CI on the pull request |
-| 17 | Merge #1 to #14, #16 and #17 in order onto `main` | Maintainer | Every review | Unknown: depends on review | CI passes on `main` after each merge |
-| 18 | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Step 17 | Unknown | The tag and the release on GitHub |
-| 19 | The first project made from 0.1.0 | Maintainer | Step 18 | Unknown | The project builds and passes CI after `cargo xtask rename` |
+| 17 | #18 fix: the image on Debian 13 (KI-01) | Maintainer | #17 | Done; in review | CI on the pull request |
+| Merge | Merge the stack in order onto `main`, from #1 up | Maintainer | Every review | Unknown: depends on review | CI passes on `main` after each merge |
+| Release | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Merge | Unknown | The tag and the release on GitHub |
+| First project | The first project made from 0.1.0 | Maintainer | Release | Unknown | The project builds and passes CI after `cargo xtask rename` |
 
 **#15 is not part of the stack.** The maintainer opened it to add the Claude Code GitHub workflows: a review of each pull request, and `@claude` mentions answered in GitHub Actions. It is based on `main`, touches only `.github/workflows/`, and can merge before or after the stack.
 
@@ -62,7 +63,7 @@ Each pull request is based on the one before it, so each holds every change belo
 
 | Milestone | Entry condition | Exit evidence | Target date or range | Decision owner |
 |---|---|---|---|---|
-| The stack is complete | Every requested capability has a pull request | #1 to #14, #16 and #17 open, each with CI passing | 2026-12-05, once #17 passes CI. #1 to #14 and #16 pass | Maintainer |
+| The stack is complete | Every requested capability has a pull request | #1 to #14, #16 and #17 open, each with CI passing | Reached on 2026-12-05. The fixes before 0.1.0 follow it | Maintainer |
 | Release 0.1.0 | The stack is reviewed and merged in order; the release gates below pass on `main` | A `v0.1.0` tag, a GitHub release and a dated section in the [changelog](../../CHANGELOG.md) | Not set | Maintainer |
 | The first project | 0.1.0 released | A repository created from the template that builds and passes CI | Not set | Maintainer |
 

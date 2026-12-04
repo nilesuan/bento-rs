@@ -6,7 +6,7 @@ Projects copy the template rather than depend on it, so they receive no change b
 
 ## [Unreleased]
 
-Planned as 0.1.0, the first release: the initial template, with pull requests #1 to #14, #16 and #17. It has not been released.
+Planned as 0.1.0, the first release: the initial template, with the pull requests below. It has not been released.
 
 ### Added
 
@@ -29,6 +29,10 @@ Planned as 0.1.0, the first release: the initial template, with pull requests #1
   - a pull request lints, tests and checks only the packages its change can affect, and builds the image only when the binary can change;
   - `cargo xtask affected` lists those packages, and a push to `main` checks everything ([ADR 0022](docs/adr/0022-check-what-a-change-affects.md)).
 
+### Fixed
+
+- **The image's base** (#18): both stages are Debian 13, `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot`, since distroless no longer updates its Debian 12 images ([KI-01](docs/product/known-issues.md)). A project made from an earlier commit changes the two `FROM` lines of its Dockerfile.
+
 ### Required action
 
 None: this is the first release. To start a project, create a repository from the template and follow the [new project guide](docs/guides/new-project.md).
@@ -37,7 +41,6 @@ None: this is the first release. To start a project, create a repository from th
 
 | Issue | Affected | Workaround | Tracking |
 |---|---|---|---|
-| The image's runtime base, `gcr.io/distroless/cc-debian12`, is no longer updated | Every image built from the template | Build on `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot` | [KI-01](docs/product/known-issues.md) |
 | Nothing limits how often a caller may sign in, sign up or ask for an email | Projects that expose the API | Limit requests per address in a gateway or proxy | [KI-02](docs/product/known-issues.md) |
 | `/graphql` reads a body of any size and runs batches of any length | Projects that expose the API | Limit the body size at the proxy, and rate-limit `/graphql` | [KI-10](docs/product/known-issues.md) |
 | The server accepts the example `AUTH_JWT_SECRET` | Projects deployed with it | Give each environment its own secret | [KI-11](docs/product/known-issues.md) |
