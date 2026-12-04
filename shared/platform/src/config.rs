@@ -26,7 +26,46 @@ pub struct Config {
     pub auth: AuthConfig,
     pub mail: MailConfig,
     pub files: FilesConfig,
+    pub jobs: JobsConfig,
     pub workers: WorkersConfig,
+}
+
+/// The jobs module: where jobs wait for a worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobsConfig {
+    pub queue: JobQueueConfig,
+}
+
+/// Where jobs wait for a worker: `JOBS_QUEUE`. Dead jobs stay in the jobs
+/// module's database, whatever the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobQueueConfig {
+    /// In the jobs module's database (`postgres`, the default).
+    Postgres,
+    /// In an SQS standard queue, or one of another service with its API,
+    /// such as ElasticMQ or LocalStack (`sqs`). Credentials, the region and
+    /// an endpoint other than AWS's (`AWS_ENDPOINT_URL_SQS`) are read as
+    /// every AWS SDK reads them.
+    Sqs { queue_url: String },
+}
+
+/// The values `JOBS_QUEUE` takes.
+#[derive(Debug, Clone, Copy)]
+enum QueueKind {
+    Postgres,
+    Sqs,
+}
+
+impl FromStr for QueueKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "postgres" => Ok(Self::Postgres),
+            "sqs" => Ok(Self::Sqs),
+            _ => Err("expected `postgres` or `sqs`".to_owned()),
+        }
+    }
 }
 
 /// The background workers: the one that runs the jobs the modules queue,
@@ -693,6 +732,14 @@ impl Config {
                 // 10 MiB.
                 max_bytes: env.parse_or("FILES_MAX_BYTES", "10485760")?,
             },
+            jobs: JobsConfig {
+                queue: match env.parse_or("JOBS_QUEUE", "postgres")? {
+                    QueueKind::Postgres => JobQueueConfig::Postgres,
+                    QueueKind::Sqs => JobQueueConfig::Sqs {
+                        queue_url: env.sqs_queue_url()?,
+                    },
+                },
+            },
             workers: WorkersConfig {
                 with_server: env.parse_or("APP_RUN_WORKERS", "true")?,
                 job_concurrency: env.parse_or("JOBS_CONCURRENCY", "8")?,
@@ -856,6 +903,20 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
                 reason: "expected `true` or `false`".to_owned(),
             }),
         }
+    }
+
+    /// `JOBS_SQS_QUEUE_URL`, the URL of a standard queue: a FIFO queue
+    /// cannot delay one message.
+    fn sqs_queue_url(&self) -> Result<String, ConfigError> {
+        let url = self.non_blank("JOBS_SQS_QUEUE_URL")?;
+        if url.trim_end_matches('/').ends_with(".fifo") {
+            return Err(ConfigError::Invalid {
+                name: "JOBS_SQS_QUEUE_URL",
+                value: url,
+                reason: "a FIFO queue cannot delay one message: use a standard queue".to_owned(),
+            });
+        }
+        Ok(url)
     }
 
     /// Email through `provider`'s HTTP API, with `MAIL_API_KEY`.
@@ -1076,6 +1137,7 @@ mod tests {
                 max_bytes: 10 * 1024 * 1024,
             }
         );
+        assert_eq!(config.jobs.queue, JobQueueConfig::Postgres);
         assert_eq!(
             config.workers,
             WorkersConfig {
@@ -1083,6 +1145,37 @@ mod tests {
                 job_concurrency: NonZeroU32::new(8).unwrap(),
             }
         );
+    }
+
+    #[test]
+    fn jobs_can_wait_in_an_sqs_standard_queue() {
+        let sqs = [DATABASE, SECRET, ("JOBS_QUEUE", "sqs")];
+        let url = "https://sqs.eu-west-1.amazonaws.com/123456789012/bento-jobs";
+
+        assert!(matches!(
+            config(&sqs),
+            Err(ConfigError::Missing("JOBS_SQS_QUEUE_URL"))
+        ));
+        assert_eq!(
+            config(&[sqs[0], sqs[1], sqs[2], ("JOBS_SQS_QUEUE_URL", url)])
+                .unwrap()
+                .jobs
+                .queue,
+            JobQueueConfig::Sqs {
+                queue_url: url.to_owned()
+            }
+        );
+        let fifo = config(&[
+            sqs[0],
+            sqs[1],
+            sqs[2],
+            (
+                "JOBS_SQS_QUEUE_URL",
+                "https://sqs.eu-west-1.amazonaws.com/1/jobs.fifo",
+            ),
+        ])
+        .unwrap_err();
+        assert!(fifo.to_string().contains("use a standard queue"), "{fifo}");
     }
 
     #[test]
@@ -1725,6 +1818,7 @@ mod tests {
             ("MAIL_TRANSPORT", "pigeon"),
             ("FILES_STORAGE", "floppy"),
             ("FILES_MAX_BYTES", "-1"),
+            ("JOBS_QUEUE", "carrier-pigeon"),
         ] {
             let err =
                 config(&[("DATABASE_URL", "postgres://x"), SECRET, (name, value)]).unwrap_err();

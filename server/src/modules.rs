@@ -25,9 +25,7 @@ use identity_infrastructure::{
 };
 use jobs_application::JobsUseCases;
 use jobs_domain::{DeadJobRepository, JobCatalog, JobQueue};
-use jobs_infrastructure::{
-    InMemoryDeadJobRepository, InMemoryJobQueue, PgDeadJobRepository, PgJobQueue,
-};
+use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue, PgDeadJobRepository};
 use kernel::{Clock, FeatureFlags, Jobs};
 use notifications_application::{NotificationsUseCases, NotifierService};
 use notifications_contracts::Notifier;
@@ -218,13 +216,15 @@ struct Adapters {
 impl Modules {
     /// Production wiring: each module's Postgres stores on its database,
     /// and its cache, from `resources`; Argon2 with the recommended
-    /// settings, `email` to send email and `blobs` to keep file contents.
-    /// Installs the built-in roles and policies, so the migrations must have
-    /// run.
+    /// settings, `email` to send email, `blobs` to keep file contents and
+    /// `job_queue` for jobs to wait in (dead jobs stay in the jobs module's
+    /// database). Installs the built-in roles and policies, so the
+    /// migrations must have run.
     pub async fn postgres(
         resources: &Resources,
         email: Arc<dyn EmailSender>,
         blobs: Arc<dyn BlobStore>,
+        job_queue: Arc<dyn JobQueue>,
         settings: &Settings,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
@@ -232,7 +232,6 @@ impl Modules {
             |module: &str| -> anyhow::Result<Database> { Ok(resources.module(module)?.database) };
         let access = PgAccessStore::new(database("access")?);
         let identity = database("identity")?;
-        let jobs = database("jobs")?;
         let adapters = Adapters {
             users: Arc::new(PgUserRepository::new(database("users")?)),
             orders: Arc::new(PgOrderRepository::new(database("orders")?)),
@@ -250,8 +249,8 @@ impl Modules {
             one_time_tokens: Arc::new(PgOneTimeTokenRepository::new(identity.clone())),
             passwords: Arc::new(Argon2PasswordHasher::recommended()),
             external_identities: Arc::new(PgExternalIdentityRepository::new(identity)),
-            job_queue: Arc::new(PgJobQueue::new(jobs.clone())),
-            dead_jobs: Arc::new(PgDeadJobRepository::new(jobs)),
+            job_queue,
+            dead_jobs: Arc::new(PgDeadJobRepository::new(database("jobs")?)),
         };
         Self::wire(adapters, settings, clock).await
     }

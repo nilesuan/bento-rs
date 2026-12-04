@@ -21,13 +21,15 @@ use anyhow::{Context, bail};
 use axum::http::HeaderName;
 use files_domain::BlobStore;
 use files_infrastructure::{LocalBlobStore, S3BlobStore, S3Settings};
-use kernel::{Actor, SystemClock};
+use jobs_domain::JobQueue;
+use jobs_infrastructure::{PgJobQueue, SqsJobQueue};
+use kernel::{Actor, Clock, SystemClock};
 use notifications_domain::EmailSender;
 use notifications_infrastructure::{
     ApiEmailSender, EmailApi, EmailApiSettings, LogEmailSender, SmtpEmailSender,
 };
 use platform::{
-    config::{Config, FileStorage, MailProvider, MailTransport},
+    config::{Config, FileStorage, JobQueueConfig, MailProvider, MailTransport},
     database,
     resources::Resources,
     telemetry::{self, Service},
@@ -151,18 +153,36 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
 }
 
 /// The modules, wired to their databases and caches, and to the configured
-/// mail transport and file storage. Installs the built-in roles and
-/// policies.
+/// mail transport, file storage and job queue. Installs the built-in roles
+/// and policies.
 async fn modules(config: &Config, resources: &Resources) -> anyhow::Result<Modules> {
     let settings = Settings::from_config(config)?;
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     Modules::postgres(
         resources,
         email_sender(config)?,
         blob_store(config)?,
+        job_queue(config, resources, clock.clone()).await?,
         &settings,
-        Arc::new(SystemClock),
+        clock,
     )
     .await
+}
+
+/// Where jobs wait for a worker: `JOBS_QUEUE`. Every queue passes the same
+/// contract, so choosing another changes nothing else. Dead jobs stay in
+/// the jobs module's database whatever the queue.
+async fn job_queue(
+    config: &Config,
+    resources: &Resources,
+    clock: Arc<dyn Clock>,
+) -> anyhow::Result<Arc<dyn JobQueue>> {
+    Ok(match &config.jobs.queue {
+        JobQueueConfig::Postgres => Arc::new(PgJobQueue::new(resources.module("jobs")?.database)),
+        JobQueueConfig::Sqs { queue_url } => {
+            Arc::new(SqsJobQueue::from_env(queue_url.clone(), clock).await)
+        }
+    })
 }
 
 /// How email leaves: `MAIL_TRANSPORT`. The notifications module sees only

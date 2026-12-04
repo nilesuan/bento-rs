@@ -21,13 +21,13 @@ One box, separate compartments: every module owns its code and its data, and no 
 - **IAM-style policies.** Who may do what to which resources, under which conditions, in the JSON grammar of AWS IAM, and everything else denied. Every use case asks before it acts, so REST and GraphQL enforce the same rules. Admins write policies and attach them to roles at run time, changes apply from the next request, and other people's data looks like it does not exist (404).
 - **Feature flags, off by default.** Merge a feature before it is ready, then release it from the API, to named users, a share of users or everyone, and turn it off again without a deploy. A feature that is off does not exist for the caller, and one whose state cannot be read is off.
 - **Email that gets delivered.** Messages go into an outbox in Postgres, and a background worker sends them and retries failures. They go over SMTP, or through the API of Mailgun, Mailchimp Transactional, SendGrid, Postmark or Resend, chosen by one environment variable. Mailpit catches them in development. SMS and push have a place to plug in.
-- **Background jobs that survive failures.** Modules queue work as jobs, and a worker runs them with a timeout, tries them again after longer and longer waits, with jitter, and keeps the jobs that die for an admin to retry or delete. The queue is Postgres, behind a port that SQS or RabbitMQ can implement, and `bento work` runs the workers apart from the API.
+- **Background jobs that survive failures.** Modules queue work as jobs, and a worker runs them with a timeout, tries them again after longer and longer waits, with jitter, and keeps the jobs that die for an admin to retry or delete. Jobs wait in Postgres or in SQS, chosen by one environment variable, and `bento work` runs the workers apart from the API.
 - **File storage, local or S3.** Users upload and download files; records live in Postgres and contents in a directory or an S3 bucket (AWS, or MinIO, R2 and others), chosen by one environment variable. Policies can test what is uploaded, and downloads cannot run as pages.
 - **Pagination by cursor.** Lists come a page at a time, read by keyset: pages hold still while rows are added and removed, and the thousandth page costs what the first does. REST returns the items with the cursors of the pages on either side; GraphQL returns Relay connections.
 - **One error model.** Stable error codes, [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details over REST, and the same codes in GraphQL `extensions`.
 - **Observability, wherever you send it.** Traces, metrics and logs over OpenTelemetry, to a collector or straight to Grafana, Honeycomb, New Relic, Dynatrace, Datadog or any backend that takes OTLP, and errors and panics to Sentry, chosen by environment variables. Each request is a trace named after its route, which continues its caller's, and its duration is measured. Nothing is exported until it is configured.
 - **Production basics.** Configuration from the environment, structured logs (pretty or JSON), request IDs, timeouts, health probes, graceful shutdown, and a distroless Docker image of about 100 MB.
-- **Fast tests.** In-memory adapters, an in-memory mailbox and cheap password hashing in tests mean `cargo test` needs no database or mail server and finishes in seconds. CI also runs the Postgres, S3 and Redis tests.
+- **Fast tests.** In-memory adapters, an in-memory mailbox and cheap password hashing in tests mean `cargo test` needs no database or mail server and finishes in seconds. CI also runs the Postgres, S3, SQS and Redis tests.
 - **AI-first.** [AGENTS.md](AGENTS.md), decision records, step-by-step guides, issue templates that double as prompts, and checks that say how to fix what they catch.
 
 ## Quick start
@@ -35,7 +35,7 @@ One box, separate compartments: every module owns its code and its data, and no 
 You need [Rust](https://rustup.rs) (`rust-toolchain.toml` selects the stable toolchain) and Docker.
 
 ```sh
-docker compose up -d     # PostgreSQL 18 on :5432, Mailpit (a test mail server) on :8025, S3Mock on :9090, Valkey on :6379
+docker compose up -d     # PostgreSQL 18 on :5432, Mailpit (a test mail server) on :8025, S3Mock on :9090, ElasticMQ (SQS) on :9324, Valkey on :6379
 cp .env.example .env
 cargo run -p server      # applies migrations, then listens on 127.0.0.1:8080
 ```
@@ -185,7 +185,7 @@ docs/                    architecture, conventions, testing, guides, decision re
 
 | Command | |
 | --- | --- |
-| `docker compose up -d` | Start Postgres, Mailpit (sent email at <http://localhost:8025>), S3Mock (an S3 API on localhost:9090) and Valkey (a Redis-compatible cache on localhost:6379) |
+| `docker compose up -d` | Start Postgres, Mailpit (sent email at <http://localhost:8025>), S3Mock (an S3 API on localhost:9090), ElasticMQ (an SQS API on localhost:9324) and Valkey (a Redis-compatible cache on localhost:6379) |
 | `docker compose --profile observability up -d` | Also start Grafana, with OTLP on localhost:4318 and its UI at <http://localhost:3001> ([guide](docs/guides/observability.md)) |
 | `cargo run -p server` | Run the API and the background workers: jobs and email |
 | `cargo run -p server -- work` | Run only the background workers, to scale them apart from the API (`APP_RUN_WORKERS=false` there) |
@@ -193,7 +193,7 @@ docs/                    architecture, conventions, testing, guides, decision re
 | `cargo run -p server -- grant-role <email> <role>` | Give a user a role, such as the first `admin` |
 | `cargo run -p server -- attach-policy <role> <policy>` | Attach a policy to a role; `detach-policy` takes it off. The way back after a lockout |
 | `cargo test --workspace` | Every test except Postgres; no database needed |
-| `cargo test --workspace -- --include-ignored` | Every test, with `DATABASE_URL` set to a running Postgres, and S3Mock and Valkey running |
+| `cargo test --workspace -- --include-ignored` | Every test, with `DATABASE_URL` set to a running Postgres, and S3Mock, ElasticMQ and Valkey running |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lint, as CI does |
 | `cargo xtask architecture` | Check the dependency rule and migration layout |
 | `cargo xtask rename <name>` | Turn the template into your project |

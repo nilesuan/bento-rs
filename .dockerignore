@@ -3,3 +3,5 @@ target
 .env
 # The image's own Rust toolchain is used; don't make rustup download another.
 rust-toolchain.toml
+# Configuration for the development services of docker-compose.yml.
+docker

@@ -208,6 +208,8 @@ pub const FRAMEWORK_CRATES: &[&str] = &[
     "actix-web",
     "async-graphql",
     "async-graphql-axum",
+    "aws-config",
+    "aws-sdk-sqs",
     "axum",
     "axum-core",
     "diesel",

@@ -34,6 +34,17 @@ services:
     ports:
       - "9090:9090"
 
+  # An SQS API on http://localhost:9324, for JOBS_QUEUE=sqs (the queue
+  # `bento-jobs`, from docker/elasticmq.conf) and for the SQS contract tests,
+  # which make queues of their own. Messages are kept in memory: restarting
+  # it empties every queue.
+  elasticmq:
+    image: softwaremill/elasticmq-native:1.7.1
+    ports:
+      - "9324:9324"
+    volumes:
+      - ./docker/elasticmq.conf:/opt/elasticmq.conf:ro
+
   # A cache with the Redis protocol, for CACHE_URL=redis://localhost:6379
   # and for the Redis contract tests. Valkey is the open-source (BSD) fork
   # of Redis; the redis:// URL and the client are the same for either.

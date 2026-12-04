@@ -8,6 +8,14 @@ pub enum JobsError {
     /// A module queued a job of a kind that no module declares: a bug.
     #[error("no module declares the job kind {0:?}; add it to the module's JOBS")]
     UnknownKind(String),
+    /// A module queued a job whose payload is larger than any queue takes:
+    /// a bug.
+    #[error(
+        "the payload of a {kind} job is {bytes} bytes, more than the {max} a job may carry: \
+         put ids in it, not records",
+        max = crate::MAX_PAYLOAD_BYTES
+    )]
+    PayloadTooLarge { kind: String, bytes: usize },
 }
 
 /// Where the module's error codes are defined. Codes are part of the API:
@@ -16,7 +24,9 @@ impl From<JobsError> for AppError {
     fn from(err: JobsError) -> Self {
         match err {
             JobsError::NotFound => AppError::not_found("jobs.not_found", err.to_string()),
-            JobsError::UnknownKind(_) => AppError::internal(err),
+            JobsError::UnknownKind(_) | JobsError::PayloadTooLarge { .. } => {
+                AppError::internal(err)
+            }
         }
     }
 }

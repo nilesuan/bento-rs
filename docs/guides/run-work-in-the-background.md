@@ -1,6 +1,6 @@
 # Run work in the background
 
-A **job** is work that a module queues and a worker runs later: work that can wait, such as a report, or that must outlast a failure of what it calls, such as a webhook or a clean-up in another store. The worker tries a job again while it fails, waiting longer each time, and keeps the jobs that die for an admin to retry or delete. The design is in [ADR 0019](../adr/0019-background-jobs.md).
+A **job** is work that a module queues and a worker runs later: work that can wait, such as a report, or that must outlast a failure of what it calls, such as a webhook or a clean-up in another store. The worker tries a job again while it fails, waiting longer each time, and keeps the jobs that die for an admin to retry or delete. Jobs wait in Postgres, or in SQS. The design is in [ADR 0019](../adr/0019-background-jobs.md), and what every queue promises in [ADR 0020](../adr/0020-jobs-on-sqs.md).
 
 This walkthrough follows the job that the files module already has, `files:DeleteContent`: deleting a file removes its record at once and queues the removal of its content, which is tried again while the blob store does not answer. A job of your own takes the same four steps.
 
@@ -88,7 +88,7 @@ async fn remove_content(&self, file: &File) -> Result<(), AppError> {
 ```
 
 - **Queue after the change is saved.** The queue is in another module, with no transaction in common, so queue once the change has happened. If queuing fails, the change stands: return the error, or log it when the job is only a clean-up, as `DeleteFile` does.
-- **Put ids in the payload, not records.** The job then reads what is current when it runs.
+- **Put ids in the payload, not records.** The job then reads what is current when it runs. A payload may be 64 KiB at most, whatever the queue: queuing a larger one fails.
 - **Never put a secret in a payload.** Payloads wait in the queue, and admins read those of the jobs that die.
 - **For later**, queue `NewJob::new(KIND, &payload)?.at(when)`. A job never runs before its time, and runs as soon after it as a worker is free.
 
@@ -109,6 +109,49 @@ async fn remove_content(&self, file: &File) -> Result<(), AppError> {
 | 3rd | 30 to 60 seconds | the 4th |
 | each after | twice as long, up to 30 to 60 minutes | until the kind's last try |
 | the last, or one that can never succeed | | the job dies |
+
+## Choosing the queue
+
+Jobs wait in Postgres unless told otherwise. Every queue passes the same contract, so choosing another changes nothing in the modules. Dead jobs, and the admin API, stay in Postgres whatever the queue.
+
+| `JOBS_QUEUE` | Jobs wait in | Needs |
+| --- | --- | --- |
+| `postgres` (default) | the jobs module's database (`jobs.jobs`) | nothing more |
+| `sqs` | the SQS standard queue at `JOBS_SQS_QUEUE_URL` | AWS, or a service with its API, such as ElasticMQ or LocalStack |
+
+What every queue promises is less than Postgres keeps, so code must not count on more:
+- a job runs at least once;
+- order is best effort;
+- a job pushed twice may run twice;
+- a worker that finishes after its lease ran out may run the job once more.
+
+### SQS
+
+1. **Create a standard queue.** A FIFO queue cannot delay one message, so it is refused at startup. The queue's own visibility timeout and delay do not matter: each claim and each message sets its own.
+2. **Set:**
+   ```sh
+   JOBS_QUEUE=sqs
+   JOBS_SQS_QUEUE_URL=https://sqs.eu-west-1.amazonaws.com/123456789012/bento-jobs
+   AWS_REGION=eu-west-1
+   ```
+   Credentials are read as every AWS SDK reads them: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, a profile, or the instance, task or pod role.
+3. **Allow** `sqs:SendMessage`, `sqs:ReceiveMessage` and `sqs:DeleteMessage` on the queue: the API instances send, and the workers do all three. A queue encrypted with a key of your own also needs `kms:GenerateDataKey` and `kms:Decrypt` on the key.
+4. **A redrive policy is optional.** It moves away messages that hold no job, which a worker logs and leaves alone. Its `maxReceiveCount` must be higher than the most tries of any kind of job (10 by default). Otherwise SQS moves a job to its own dead-letter queue before the job has had all its tries, and admins never see it.
+5. **Keep the retention period** (4 days by default) longer than any backlog you expect. A message that waits longer is lost. Retries and long waits send new messages, so only jobs that no worker reaches are at risk.
+
+Locally, `docker compose up -d` runs ElasticMQ, an SQS API, with a queue:
+
+```sh
+JOBS_QUEUE=sqs
+JOBS_SQS_QUEUE_URL=http://localhost:9324/000000000000/bento-jobs
+AWS_ENDPOINT_URL_SQS=http://localhost:9324
+AWS_REGION=elasticmq AWS_ACCESS_KEY_ID=x AWS_SECRET_ACCESS_KEY=x
+```
+
+What differs from Postgres:
+- **Tries.** They come from SQS's count of how often it has handed a message out, which SQS calls approximate.
+- **Long waits.** A job due more than 15 minutes ahead is sent again every 15 minutes until its time, at no cost in tries.
+- **Polling.** An idle worker keeps one long poll open, so it asks SQS for jobs about once a second: some 2.6 million requests a month for each idle instance.
 
 ## When a job dies
 

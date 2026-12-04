@@ -19,7 +19,7 @@ The [decision records](adr/) explain why each of these choices was made.
 | `features` | **Feature flags**: which features are released, and to whom: everyone, a share of users or named users. Every feature is off until an admin turns it on. | Yes. |
 | `notifications` | Sends messages for other modules: email today, over SMTP or through a provider's API (Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend), with room for SMS and push. An outbox makes delivery reliable. | Yes. |
 | `files` | Files that users upload and download. Records live in Postgres; contents live in a directory or in S3 (`FILES_STORAGE`), behind a port. | Yes, if you store files; delete it otherwise. |
-| `jobs` | **Background jobs**: work that modules queue through `kernel::Jobs`, which a worker runs with a timeout, tries again after longer and longer waits, and keeps for admins to retry or delete when it dies. The queue is Postgres, behind a port that SQS or RabbitMQ can implement. | Yes. |
+| `jobs` | **Background jobs**: work that modules queue through `kernel::Jobs`, which a worker runs with a timeout, tries again after longer and longer waits, and keeps for admins to retry or delete when it dies. Jobs wait in Postgres or in SQS (`JOBS_QUEUE`), behind a port; dead jobs stay in Postgres. | Yes. |
 | `users` | Who the users are: email, name. Other modules refer to users by id. | Usually; extend it. |
 | `orders` | An example business module: private data, ownership, and policies with conditions. | Delete it once you have your own. |
 
@@ -114,6 +114,16 @@ Adapters of a port are interchangeable because each passes the same contract: on
 | (tests, `Modules::in_memory`) | `InMemoryBlobStore` | in memory |
 
 The use cases take an `Arc<dyn BlobStore>`, and `server/src/main.rs` builds one from the configuration. Moving from a directory to S3 is a configuration change. Existing contents are not moved for you: a key is the file's name in the directory and the object's name after the prefix in the bucket, so copy them across before switching (`aws s3 sync data/files s3://<bucket>/<prefix> --exclude '.*'`). Until then, those files answer 500, and the log names each missing content. Another store, such as Azure Blob Storage, is one adapter and one more line in the contract's `contract_tests!`; when it passes, it can replace the others ([ADR 0011](adr/0011-file-storage.md)).
+
+Where jobs wait is chosen the same way:
+
+| `JOBS_QUEUE` | Adapter | Jobs wait |
+| --- | --- | --- |
+| `postgres` (default) | `PgJobQueue` | in the jobs module's database |
+| `sqs` | `SqsJobQueue` | as messages in the SQS standard queue `JOBS_SQS_QUEUE_URL`, on AWS or any service with its API (`AWS_ENDPOINT_URL_SQS`) |
+| (tests, `Modules::in_memory`) | `InMemoryJobQueue` | in memory |
+
+Jobs queued in one are not moved to another: let the workers empty the old queue before switching. Dead jobs stay in Postgres whatever the queue ([guide](guides/run-work-in-the-background.md#choosing-the-queue)).
 
 Who keeps the accounts is chosen the same way. With `AUTH_PROVIDER=oidc`, identity's `ExternalTokens` port is answered by `OidcTokens`, for whichever provider `AUTH_OIDC_ISSUER` names: moving from Firebase to Cognito, or from Auth0 to Entra ID, changes the configuration and nothing else ([guide](guides/use-an-identity-provider.md)).
 
@@ -318,11 +328,11 @@ Email goes out through SMTP (`MAIL_TRANSPORT=smtp`), which is Mailpit in develop
 
 ## Background jobs
 
-Work that can wait, or that must outlast a failure of what it calls, is a job ([ADR 0019](adr/0019-background-jobs.md), [guide](guides/run-work-in-the-background.md)). A module declares each kind of job (`domain/src/jobs.rs`: `JobKind::new("files:DeleteContent")`), queues jobs from its use cases through `kernel::Jobs`, and runs them with a `kernel::JobHandler` in its application layer. The jobs module implements the port, and keeps the jobs in its `JobQueue` (`jobs.jobs`) until they are done.
+Work that can wait, or that must outlast a failure of what it calls, is a job ([ADR 0019](adr/0019-background-jobs.md), [guide](guides/run-work-in-the-background.md)). A module declares each kind of job (`domain/src/jobs.rs`: `JobKind::new("files:DeleteContent")`), queues jobs from its use cases through `kernel::Jobs`, and runs them with a `kernel::JobHandler` in its application layer. The jobs module implements the port, and keeps the jobs in its `JobQueue` until they are done: in Postgres (`jobs.jobs`), or in SQS ([ADR 0020](adr/0020-jobs-on-sqs.md)).
 
-- **A worker in each instance** claims due jobs with `FOR UPDATE SKIP LOCKED` and runs up to `JOBS_CONCURRENCY` of them at once, each in a task of its own, with its kind's timeout (60 seconds by default). `bento serve` runs it beside the API, and `bento work` alone (`APP_RUN_WORKERS=false` keeps it out of `serve`).
-- **A claim is a try, and a lease.** The job is due again when the lease runs out, so the job of a worker that stops runs again. A try ends only with the claim that started it.
-- **At least once.** A job can run twice, so handlers are idempotent. Its id is the same on every try, for use as an idempotency key.
+- **A worker in each instance** claims due jobs and runs up to `JOBS_CONCURRENCY` of them at once, each in a task of its own, with its kind's timeout (60 seconds by default). Postgres hands each job to one claim (`FOR UPDATE SKIP LOCKED`), and so does SQS (it hides a message it has handed out). `bento serve` runs the worker beside the API, and `bento work` alone (`APP_RUN_WORKERS=false` keeps it out of `serve`).
+- **A claim is a try, and a lease.** The job is due again when the lease runs out, so the job of a worker that stops runs again, and that try counts.
+- **At least once.** A job can run twice: when it is queued twice, or when a worker finishes after its lease ran out. Handlers are idempotent. A job's id is the same on every try, for use as an idempotency key. Order is best effort.
 - **The error decides.** An `Internal` error (an outage, a timeout, a panic) is tried again: 15 seconds later, then twice as long after each failure, up to an hour, each wait cut by up to half (jitter), up to the kind's number of tries (10 by default). Any other error kills the job at once.
 - **Dead jobs are kept** in `jobs.dead_jobs` (the dead-letter queue), with their payload, tries and last error, until an admin retries or deletes them (`/api/v1/jobs/dead`). Retrying queues the same job, with all its tries ahead of it.
 - **Each try is a trace of its own**, a consumer span `job <kind>` linked to the trace that queued the job, and its duration is recorded in `jobs.try.duration`.
@@ -348,7 +358,7 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 - `src/graphql.rs` merges each module's query and mutation objects into one schema (`MergedObject`).
 - `src/jobs.rs` holds `TracedJobs`, the `kernel::Jobs` that every module gets, and the `Worker` that runs their jobs.
 - `src/worker.rs` delivers queued notifications in the background.
-- `src/main.rs` reads configuration, picks the email transport and the file storage, connects every module to its database and cache, migrates, then serves (`bento`), runs only the background workers (`bento work`), only migrates (`bento migrate`), gives a user a role (`bento grant-role <email> <role>`), or attaches a policy to a role or detaches it (`bento attach-policy <role> <policy>`, `bento detach-policy <role> <policy>`).
+- `src/main.rs` reads configuration, picks the email transport, the file storage and the job queue, connects every module to its database and cache, migrates, then serves (`bento`), runs only the background workers (`bento work`), only migrates (`bento migrate`), gives a user a role (`bento grant-role <email> <role>`), or attaches a policy to a role or detaches it (`bento attach-policy <role> <policy>`, `bento detach-policy <role> <policy>`).
 
 ## Data
 
@@ -540,10 +550,13 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `FILES_S3_BUCKET` | required for `s3` | The bucket |
 | `FILES_S3_PREFIX` | empty | Put in front of every key, such as `uploads/` |
 | `FILES_S3_ENDPOINT` | unset (AWS) | A service other than AWS that speaks the S3 API: `http://localhost:9090` for the S3Mock of `docker-compose.yml`, or MinIO, Garage, R2 |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | unset | Credentials and region for `s3`, read as the AWS SDKs read them. Unset on AWS, the instance, task or pod role is used |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | unset | Credentials and region for `s3` and `sqs`, read as the AWS SDKs read them. Unset on AWS, the instance, task or pod role is used |
 | `FILES_MAX_BYTES` | `10485760` | The largest upload, in bytes (10 MiB). Uploads are held in memory while they are stored |
 | `APP_RUN_WORKERS` | `true` | Whether `bento serve` also runs the background workers: the jobs and the email outbox. `false` where `bento work` runs them apart |
 | `JOBS_CONCURRENCY` | `8` | How many jobs each instance runs at once |
+| `JOBS_QUEUE` | `postgres` | Where jobs wait for a worker: `postgres`, the jobs module's database, or `sqs` ([guide](guides/run-work-in-the-background.md#choosing-the-queue)). Dead jobs stay in Postgres |
+| `JOBS_SQS_QUEUE_URL` | required for `sqs` | The URL of an SQS standard queue (FIFO queues cannot delay one message): `http://localhost:9324/000000000000/bento-jobs` for the ElasticMQ of `docker-compose.yml` |
+| `AWS_ENDPOINT_URL_SQS` | unset (AWS) | A service other than AWS that speaks the SQS API: `http://localhost:9324` for ElasticMQ, or LocalStack |
 | `CACHE_URL` | unset (memory) | The central cache server: `redis://host:6379/0`, `rediss://` for TLS |
 | `CACHE_READ_URL` | unset | A replica of it, to read from |
 | `<MODULE>_DATABASE_URL`, `<MODULE>_DATABASE_READ_URL`, `<MODULE>_CACHE_URL`, `<MODULE>_CACHE_READ_URL` | unset | A module's own database, replica, cache and cache replica, for it alone: `FILES_DATABASE_URL` ([above](#databases-and-caches-per-module)) |
@@ -565,7 +578,7 @@ These are deliberate gaps, each a good first decision record and pull request:
 - SMS and push notifications (the channel and sender ports are ready for them), email templates in HTML, and bounces that providers report after sending, through their webhooks.
 - Deleting old rows: expired tokens and delivered notifications are kept for now, and dead jobs until an admin deletes them.
 - Asynchronous integration events between modules.
-- Queues other than Postgres for jobs, such as SQS or RabbitMQ: each is an adapter of `JobQueue` that passes its contract. Jobs that recur on a schedule, a job's progress, and cancelling a job in flight.
+- Other queues for jobs, such as RabbitMQ: each is an adapter of `JobQueue` that passes its contract. Jobs that recur on a schedule, a job's progress, and cancelling a job in flight.
 - An OpenAPI document for the REST API.
 - Streaming uploads and downloads, and presigned S3 URLs: contents pass through the server and are held in memory, up to `FILES_MAX_BYTES`. A sweeper for contents that a failure left without a record.
 - OTLP over gRPC (a collector translates), and continuous profiling.

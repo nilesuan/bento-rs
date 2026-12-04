@@ -26,7 +26,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
-    name: Test (with Postgres, S3 and Redis)
+    name: Test (with Postgres, S3, SQS and Redis)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -49,6 +49,11 @@ jobs:
           COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: bento-test
         ports:
           - 9090:9090
+      # An SQS API for the SQS contract tests, which make queues of their own.
+      elasticmq:
+        image: softwaremill/elasticmq-native:1.7.1
+        ports:
+          - 9324:9324
       # A cache with the Redis protocol, for the cache contract tests.
       valkey:
         image: valkey/valkey:9-alpine
@@ -68,7 +73,9 @@ jobs:
       # The image has no health check the runner can use, so wait for its API.
       - name: Wait for S3Mock
         run: timeout 60 bash -c 'until curl -sf http://localhost:9090/ > /dev/null; do sleep 1; done'
-      # Every test, including the Postgres, S3 and Redis ones that are
+      - name: Wait for ElasticMQ
+        run: timeout 60 bash -c 'until curl -sf "http://localhost:9324/?Action=ListQueues" > /dev/null; do sleep 1; done'
+      # Every test, including the Postgres, S3, SQS and Redis ones that are
       # ignored by default, the architecture check and the GraphQL schema
       # snapshot.
       - run: cargo test --workspace --locked -- --include-ignored
