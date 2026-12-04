@@ -3,8 +3,9 @@ use chrono::{DateTime, Utc};
 use files_domain::{
     BlobKey, ContentType, File, FileError, FileId, FileName, FileRepository, OwnerId,
 };
-use kernel::{AppError, PageRequest};
-use platform::database::Database;
+use kernel::{AppError, Page, PageRequest, TimeAndId};
+use platform::database::{Database, push_page};
+use sqlx::QueryBuilder;
 use uuid::Uuid;
 
 /// [`FileRepository`] backed by the `files.files` table.
@@ -98,22 +99,23 @@ impl FileRepository for PgFileRepository {
         &self,
         owner_id: OwnerId,
         page: PageRequest,
-    ) -> Result<Vec<File>, AppError> {
-        sqlx::query_as::<_, FileRow>(concat!(
+    ) -> Result<Page<File>, AppError> {
+        let mut query = QueryBuilder::new(concat!(
             "SELECT ",
             columns!(),
-            " FROM files.files WHERE owner_id = $1 \
-             ORDER BY created_at, id LIMIT $2 OFFSET $3"
-        ))
-        .bind(owner_id.as_uuid())
-        .bind(i64::from(page.limit()))
-        .bind(i64::from(page.offset()))
-        .fetch_all(self.db.reader())
-        .await
-        .map_err(AppError::internal)?
-        .into_iter()
-        .map(FileRow::into_file)
-        .collect()
+            " FROM files.files WHERE owner_id = "
+        ));
+        query.push_bind(owner_id.as_uuid());
+        push_page(&mut query, &page, ("created_at", "id"), true)?;
+        let files = query
+            .build_query_as::<FileRow>()
+            .fetch_all(self.db.reader())
+            .await
+            .map_err(AppError::internal)?
+            .into_iter()
+            .map(FileRow::into_file)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(page.page(files, sort_key))
     }
 
     async fn delete(&self, id: FileId) -> Result<(), AppError> {
@@ -127,4 +129,9 @@ impl FileRepository for PgFileRepository {
         }
         Ok(())
     }
+}
+
+/// A file's place in its owner's list: when it was uploaded, then its id.
+pub(crate) fn sort_key(file: &File) -> TimeAndId {
+    TimeAndId::new(file.created_at(), file.id().as_uuid())
 }

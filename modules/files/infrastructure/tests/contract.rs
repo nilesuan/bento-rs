@@ -10,7 +10,7 @@ use files_infrastructure::{
     InMemoryBlobStore, InMemoryFileRepository, LocalBlobStore, PgFileRepository, S3BlobStore,
     S3Settings,
 };
-use kernel::PageRequest;
+use kernel::{AppError, PageRequest, TimeAndId};
 use object_store::aws::AmazonS3Builder;
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
@@ -24,7 +24,8 @@ mod records {
         checks: [
             stores_and_finds_files,
             lists_an_owners_files_oldest_first,
-            pages_through_an_owners_files,
+            pages_through_an_owners_files_both_ways,
+            a_new_file_does_not_move_the_next_page,
             deletes_files,
             deleting_a_missing_file_is_not_found,
         ];
@@ -79,28 +80,81 @@ mod records {
             .await
             .expect("list");
 
-        assert_eq!(listed, [older, newer]);
+        assert_eq!(listed.items(), [older, newer]);
     }
 
-    async fn pages_through_an_owners_files(files: &dyn FileRepository) {
-        let ada = owner();
-        let start = Utc::now();
-        let all: Vec<File> = (0..3)
-            .map(|i| file_at(ada, &format!("{i}.txt"), start + TimeDelta::seconds(i)))
-            .collect();
-        for file in &all {
-            files.insert(file).await.expect("insert");
-        }
-
-        let page = files
-            .list_by_owner(
+    /// Five files of one owner, the last two uploaded at the same moment,
+    /// as the list orders them; and someone else's file between them.
+    async fn five_files(files: &dyn FileRepository, ada: OwnerId) -> Vec<File> {
+        let now = Utc::now();
+        let mut all = Vec::new();
+        for (n, minutes_ago) in [4, 3, 2, 0, 0].into_iter().enumerate() {
+            let file = file_at(
                 ada,
-                PageRequest::new(Some(2), Some(1)).expect("a valid page"),
-            )
+                &format!("{n}.txt"),
+                now - TimeDelta::minutes(minutes_ago),
+            );
+            files.insert(&file).await.expect("insert");
+            all.push(file);
+        }
+        let other = file_at(owner(), "other.txt", now - TimeDelta::minutes(1));
+        files.insert(&other).await.expect("insert other");
+        all.sort_by_key(|file| TimeAndId::new(file.created_at(), file.id().as_uuid()));
+        all
+    }
+
+    async fn pages_through_an_owners_files_both_ways(files: &dyn FileRepository) {
+        let ada = owner();
+        let all = five_files(files, ada).await;
+        let page = |request: Result<PageRequest, AppError>| async move {
+            files
+                .list_by_owner(ada, request.expect("a valid page"))
+                .await
+                .expect("list")
+        };
+
+        let first = page(PageRequest::first(2)).await;
+        let second = page(PageRequest::after(
+            first.next_cursor().expect("more").clone(),
+            2,
+        ))
+        .await;
+        let third = page(PageRequest::after(
+            second.next_cursor().expect("more").clone(),
+            2,
+        ))
+        .await;
+
+        assert_eq!(first.items(), &all[..2]);
+        assert_eq!(second.items(), &all[2..4], "ties broken by id");
+        assert_eq!(third.items(), &all[4..], "only this owner's");
+        assert_eq!(third.next_cursor(), None);
+
+        let back = page(PageRequest::before(
+            third.previous_cursor().expect("before").clone(),
+            2,
+        ))
+        .await;
+        assert_eq!(back, second, "the same page, cursors included");
+        let last = page(PageRequest::last(2)).await;
+        assert_eq!(last.items(), &all[3..]);
+    }
+
+    async fn a_new_file_does_not_move_the_next_page(files: &dyn FileRepository) {
+        let ada = owner();
+        let all = five_files(files, ada).await;
+        let first = files
+            .list_by_owner(ada, PageRequest::first(2).expect("valid"))
             .await
             .expect("list");
+        let next =
+            PageRequest::after(first.next_cursor().expect("more").clone(), 2).expect("valid");
 
-        assert_eq!(page, all[1..]);
+        let earlier = file_at(ada, "earlier.txt", all[0].created_at() - TimeDelta::days(1));
+        files.insert(&earlier).await.expect("insert");
+
+        let second = files.list_by_owner(ada, next).await.expect("list");
+        assert_eq!(second.items(), &all[2..4]);
     }
 
     async fn deletes_files(files: &dyn FileRepository) {

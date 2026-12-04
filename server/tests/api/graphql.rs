@@ -43,11 +43,73 @@ async fn signs_up_places_an_order_and_reads_it_back() {
     assert_eq!(placed["data"]["placeOrder"]["customerId"], ada.id.as_str());
 
     let read = app
-        .graphql_as(&ada, "{ me { email } orders { totalCents } }", json!({}))
+        .graphql_as(
+            &ada,
+            "{ me { email } orders { nodes { totalCents } } }",
+            json!({}),
+        )
         .await;
     assert!(read.get("errors").is_none(), "{read}");
     assert_eq!(read["data"]["me"]["email"], "ada@example.com");
-    assert_eq!(read["data"]["orders"][0]["totalCents"], 1500);
+    assert_eq!(read["data"]["orders"]["nodes"][0]["totalCents"], 1500);
+}
+
+#[tokio::test]
+async fn lists_are_relay_connections() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    for name in ["ada", "bob", "cy"] {
+        app.sign_up(&format!("{name}@example.com")).await;
+    }
+    let query = "query($first: Int, $after: String, $last: Int, $before: String) {
+        users(first: $first, after: $after, last: $last, before: $before) {
+            edges { cursor node { email } }
+            pageInfo { hasNextPage hasPreviousPage startCursor endCursor }
+        }
+    }";
+    let page = |variables: serde_json::Value| {
+        let app = &app;
+        let admin = &admin;
+        async move {
+            let response = app.graphql_as(admin, query, variables).await;
+            assert!(response.get("errors").is_none(), "{response}");
+            response["data"]["users"].clone()
+        }
+    };
+    let emails = |page: &serde_json::Value| -> Vec<String> {
+        let edges = page["edges"].as_array().expect("edges");
+        edges
+            .iter()
+            .map(|edge| edge["node"]["email"].as_str().expect("an email").to_owned())
+            .collect()
+    };
+
+    let first = page(json!({ "first": 3 })).await;
+    assert_eq!(first["pageInfo"]["hasNextPage"], true);
+    assert_eq!(first["pageInfo"]["hasPreviousPage"], false);
+    assert_eq!(first["pageInfo"]["endCursor"], first["edges"][2]["cursor"]);
+
+    let rest = page(json!({ "first": 3, "after": first["pageInfo"]["endCursor"] })).await;
+    assert_eq!(emails(&rest).len(), 1);
+    assert_eq!(rest["pageInfo"]["hasNextPage"], false);
+    assert_eq!(rest["pageInfo"]["hasPreviousPage"], true);
+
+    let last = page(json!({ "last": 1 })).await;
+    assert_eq!(emails(&last), emails(&rest), "the last user, from the end");
+    let back = page(json!({ "last": 3, "before": last["pageInfo"]["startCursor"] })).await;
+    assert_eq!(emails(&back), emails(&first));
+
+    for (variables, reason) in [
+        (json!({ "first": 2, "last": 2 }), "page.invalid_cursor"),
+        (json!({ "after": "not-a-cursor" }), "page.invalid_cursor"),
+        (json!({ "first": -1 }), "page.invalid_limit"),
+        (json!({ "last": 101 }), "page.invalid_limit"),
+    ] {
+        let refused = app.graphql_as(&admin, query, variables.clone()).await;
+        let error = &refused["errors"][0]["extensions"];
+        assert_eq!(error["code"], "BAD_USER_INPUT", "{variables}");
+        assert_eq!(error["reason"], reason, "{variables}");
+    }
 }
 
 #[tokio::test]
@@ -75,7 +137,7 @@ async fn anonymous_callers_get_no_me_and_no_private_data() {
     assert!(me.get("errors").is_none(), "{me}");
     assert!(me["data"]["me"].is_null());
 
-    let orders = app.graphql("{ orders { id } }", json!({})).await;
+    let orders = app.graphql("{ orders { nodes { id } } }", json!({})).await;
     let error = &orders["errors"][0];
     assert_eq!(error["extensions"]["code"], "UNAUTHENTICATED", "{orders}");
     assert_eq!(error["extensions"]["reason"], "authentication.required");

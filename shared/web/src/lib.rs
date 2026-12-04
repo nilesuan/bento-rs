@@ -6,11 +6,16 @@
 //!   so that bad input is rejected in that same format. Always use these.
 //! - [`CurrentActor`] and [`graphql_actor`] give handlers and resolvers the
 //!   caller, to pass to use cases.
+//! - [`PageDto`], [`graphql_page`] and [`connection`] read and return the
+//!   pages of a list: a body with the items and their cursors over REST, a
+//!   Relay connection over GraphQL.
 
 mod actor;
 mod error;
 mod extract;
+mod page;
 
 pub use actor::{CurrentActor, graphql_actor};
 pub use error::{ApiError, ApiResult, graphql_error};
 pub use extract::{Bytes, Json, Path, Query};
+pub use page::{PageDto, connection, graphql_page};

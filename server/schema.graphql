@@ -49,6 +49,35 @@ type File {
 	createdAt: DateTime!
 }
 
+type FileConnection {
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [FileEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [File!]!
+}
+
+"""
+An edge in a connection.
+"""
+type FileEdge {
+	"""
+	The item at the end of the edge
+	"""
+	node: File!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
+}
+
 """
 A scalar that can represent any JSON value.
 """
@@ -179,12 +208,63 @@ type Order {
 	cancelledAt: DateTime
 }
 
+type OrderConnection {
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [OrderEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [Order!]!
+}
+
+"""
+An edge in a connection.
+"""
+type OrderEdge {
+	"""
+	The item at the end of the edge
+	"""
+	node: Order!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
+}
+
 """
 `PLACED` or `CANCELLED`, the same in JSON and GraphQL.
 """
 enum OrderStatus {
 	PLACED
 	CANCELLED
+}
+
+"""
+Information about pagination in a connection
+"""
+type PageInfo {
+	"""
+	When paginating backwards, are there more items?
+	"""
+	hasPreviousPage: Boolean!
+	"""
+	When paginating forwards, are there more items?
+	"""
+	hasNextPage: Boolean!
+	"""
+	When paginating backwards, the cursor to continue.
+	"""
+	startCursor: String
+	"""
+	When paginating forwards, the cursor to continue.
+	"""
+	endCursor: String
 }
 
 """
@@ -259,20 +339,24 @@ type Query {
 	"""
 	user(id: UUID!): User
 	"""
-	Every user, oldest first. Needs `users:ListUsers`.
+	Every user, oldest first, a page at a time: the `first` users
+	(20, at most 100) `after` a cursor, or the `last` ones `before` one.
+	Needs `users:ListUsers`.
 	"""
-	users(limit: Int, offset: Int): [User!]!
+	users(first: Int, after: String, last: Int, before: String): UserConnection!
 	"""
 	One order: one of yours, or any that a policy lets you read
 	(`orders:GetOrder`). Null if there is no such order you may read.
 	"""
 	order(id: UUID!): Order
 	"""
-	A customer's orders, oldest first: yours when `customerId` is left
-	out. Another customer's orders need a policy that allows
-	`orders:ListOrders` for them.
+	A customer's orders, oldest first, a page at a time: yours when
+	`customerId` is left out. Another customer's orders need a policy
+	that allows `orders:ListOrders` for them. Pages hold the `first`
+	orders (20, at most 100) `after` a cursor, or the `last` ones
+	`before` one.
 	"""
-	orders(customerId: UUID, limit: Int, offset: Int): [Order!]!
+	orders(customerId: UUID, first: Int, after: String, last: Int, before: String): OrderConnection!
 	"""
 	One file's record: one of yours, or any that a policy lets you read
 	(`files:GetFile`). Null if there is no such file you may read. Its
@@ -280,11 +364,12 @@ type Query {
 	"""
 	file(id: UUID!): File
 	"""
-	An owner's files, oldest first: yours when `ownerId` is left out.
-	Someone else's files need a policy that allows `files:ListFiles`
-	for them.
+	An owner's files, oldest first, a page at a time: yours when
+	`ownerId` is left out. Someone else's files need a policy that
+	allows `files:ListFiles` for them. Pages hold the `first` files (20,
+	at most 100) `after` a cursor, or the `last` ones `before` one.
 	"""
-	files(ownerId: UUID, limit: Int, offset: Int): [File!]!
+	files(ownerId: UUID, first: Int, after: String, last: Int, before: String): FileConnection!
 	"""
 	Every feature that is being released, by name, and who it is on
 	for. Needs `features:ListFeatures`.
@@ -459,6 +544,35 @@ type User {
 	email: String!
 	name: String!
 	createdAt: DateTime!
+}
+
+type UserConnection {
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [UserEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [User!]!
+}
+
+"""
+An edge in a connection.
+"""
+type UserEdge {
+	"""
+	The item at the end of the edge
+	"""
+	node: User!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
 }
 
 """

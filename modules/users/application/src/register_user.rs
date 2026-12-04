@@ -77,7 +77,7 @@ mod tests {
 
     use async_trait::async_trait;
     use chrono::DateTime;
-    use kernel::{ErrorKind, FixedClock, PageRequest};
+    use kernel::{ErrorKind, FixedClock, Page, PageRequest};
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
@@ -201,7 +201,7 @@ mod tests {
             self.inner.find_by_email(email).await
         }
 
-        async fn list(&self, page: PageRequest) -> Result<Vec<User>, AppError> {
+        async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError> {
             self.inner.list(page).await
         }
     }

@@ -94,7 +94,7 @@ mod tests {
     use async_trait::async_trait;
     use files_domain::{FileId, authorization::SIZE};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
-    use kernel::{PageRequest, testing::FakeAuthorizer};
+    use kernel::{Page, PageRequest, testing::FakeAuthorizer};
     use uuid::Uuid;
 
     use super::*;
@@ -184,7 +184,7 @@ mod tests {
             .list_by_owner(OwnerId::from_uuid(ada), PageRequest::default())
             .await
             .unwrap();
-        assert!(listed.is_empty());
+        assert!(listed.items().is_empty());
         assert!(blobs.is_empty());
     }
 
@@ -231,8 +231,8 @@ mod tests {
             Ok(None)
         }
 
-        async fn list_by_owner(&self, _: OwnerId, _: PageRequest) -> Result<Vec<File>, AppError> {
-            Ok(Vec::new())
+        async fn list_by_owner(&self, _: OwnerId, _: PageRequest) -> Result<Page<File>, AppError> {
+            Ok(Page::empty())
         }
 
         async fn delete(&self, _: FileId) -> Result<(), AppError> {

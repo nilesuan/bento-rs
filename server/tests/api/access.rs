@@ -394,7 +394,9 @@ async fn policies_and_roles_are_managed_over_graphql_too() {
     assert_eq!(read["data"]["policy"]["description"], "Lists users.");
     assert_eq!(read["data"]["missing"], Value::Null);
     assert_eq!(read["data"]["userRoles"][0]["name"], "auditor");
-    let users = app.graphql_as(&ada, "{ users { email } }", json!({})).await;
+    let users = app
+        .graphql_as(&ada, "{ users { nodes { email } } }", json!({}))
+        .await;
     assert!(users.get("errors").is_none(), "{users}");
 
     let refused = app

@@ -46,10 +46,10 @@ server/                  the binary and composition root
   schema.graphql         GraphQL schema snapshot (generated, committed)
   tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
   tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
-shared/kernel/           AppError and ErrorKind, Actor, the Authorizer and FeatureFlags ports, Clock, PageRequest. No I/O.
-shared/platform/         configuration (env vars), telemetry (stdout, OpenTelemetry, Sentry), each module's database (writer and reader)
+shared/kernel/           AppError and ErrorKind, Actor, the Authorizer and FeatureFlags ports, Clock, PageRequest and Page (keyset pagination). No I/O.
+shared/platform/         configuration (env vars), telemetry (stdout, OpenTelemetry, Sentry), each module's database (writer, reader, push_page)
                          and cache (the Cache port: memory, Redis), migration runner
-shared/web/              problem-details errors, GraphQL error mapping, Json/Path/Query/Bytes extractors, CurrentActor
+shared/web/              problem-details errors, GraphQL error mapping, Json/Path/Query/Bytes extractors, CurrentActor, PageDto, GraphQL connections
 modules/identity/        authentication: credentials, sessions, email links, or an identity provider's tokens (OIDC)
 modules/access/          authorization: IAM-style policies, roles, who holds them; implements Authorizer
 modules/features/        feature flags: who each feature is on for; implements FeatureFlags
@@ -103,6 +103,10 @@ The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), cli
 6. If the GraphQL schema changed, run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` and commit `server/schema.graphql`.
 
 Walkthrough with code: [docs/guides/add-a-use-case.md](docs/guides/add-a-use-case.md).
+
+### Page a list
+
+A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::Page<T>`, read by keyset: never an offset or page numbers ([ADR 0018](docs/adr/0018-keyset-pagination.md)). The Postgres adapter ends its `QueryBuilder` with `platform::database::push_page`; the in-memory one uses `page.read(items, sort_key)`, with the same `sort_key` function. REST takes `?limit&after&before` and returns `Json(PageDto::new(page))`; GraphQL takes `first`, `after`, `last` and `before` and returns `web::connection(page)`. Copy the list's contract checks from the users module, and index the filter, then the time, then the id. The details are in [docs/conventions.md](docs/conventions.md#lists).
 
 ### Add an action or a policy
 
@@ -171,4 +175,5 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 - Use a feature to decide who may do something (that is what policies are for), or reuse the name of a removed feature: its old rollout would come back with it.
 - Depend on another module's crate, even in a test. Declare a port in your module, and bridge it in `server/src/bridges/`.
 - Call OpenTelemetry, Sentry or another vendor's SDK from a module's inner layers. Record with `tracing`, and let `platform::telemetry` decide where it goes.
+- Page a list by offset or page number, or return a list that grows with use whole. Return a `Page`, read by keyset.
 - Mix unrelated changes in one pull request.

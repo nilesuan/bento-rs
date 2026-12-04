@@ -2,8 +2,9 @@
 
 use std::time::Duration;
 
+use kernel::{AppError, Direction, PageRequest, TimeAndId};
 use sqlx::{
-    PgPool,
+    PgPool, Postgres, QueryBuilder,
     migrate::{MigrateError, Migrator},
     postgres::PgPoolOptions,
 };
@@ -74,4 +75,83 @@ pub async fn migrate(pool: &PgPool, migrators: &[&Migrator]) -> Result<(), Migra
 /// A cheap round trip, used by the readiness probe.
 pub async fn ping(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT 1").execute(pool).await.map(drop)
+}
+
+/// Ends a query with the page that `page` asks for, in a list ordered by a
+/// time column, then an id column ([`TimeAndId`]):
+/// - the condition that starts the page next to its cursor, joined to the
+///   query's own `WHERE` with `AND` when it is `filtered`;
+/// - the order, ascending forward and descending backward;
+/// - the limit, one row more than the page holds.
+///
+/// The adapter then gives the rows to [`PageRequest::page`]. An index on
+/// the filter's columns, then the time and the id, lets Postgres seek to
+/// the cursor: `CREATE INDEX … ON orders (customer_id, placed_at, id)`.
+///
+/// The column names go into the SQL as they are written, so they are
+/// `'static`: names from code, never from a request. The cursor's values
+/// are bound.
+pub fn push_page(
+    query: &mut QueryBuilder<Postgres>,
+    page: &PageRequest,
+    (time, id): (&'static str, &'static str),
+    filtered: bool,
+) -> Result<(), AppError> {
+    let (operator, order) = match page.direction() {
+        Direction::Forward => (">", "ASC"),
+        Direction::Backward => ("<", "DESC"),
+    };
+    if let Some(position) = page.position::<TimeAndId>()? {
+        query
+            .push(if filtered { " AND (" } else { " WHERE (" })
+            .push(format_args!("{time}, {id}) {operator} ("))
+            .push_bind(position.time)
+            .push(", ")
+            .push_bind(position.id)
+            .push(")");
+    }
+    query
+        .push(format_args!(
+            " ORDER BY {time} {order}, {id} {order} LIMIT "
+        ))
+        .push_bind(i64::from(page.fetch()));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use kernel::CursorKey as _;
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn sql(page: &PageRequest, filtered: bool) -> String {
+        let mut query = QueryBuilder::new("SELECT * FROM orders");
+        if filtered {
+            query.push(" WHERE customer_id = ").push_bind(Uuid::nil());
+        }
+        push_page(&mut query, page, ("placed_at", "id"), filtered).unwrap();
+        query.into_string()
+    }
+
+    #[test]
+    fn a_page_seeks_past_its_cursor_in_the_direction_it_reads() {
+        let epoch = sqlx::types::chrono::DateTime::from_timestamp(0, 0).unwrap();
+        let cursor = TimeAndId::new(epoch, Uuid::nil()).to_cursor();
+
+        assert_eq!(
+            sql(&PageRequest::default(), false),
+            "SELECT * FROM orders ORDER BY placed_at ASC, id ASC LIMIT $1"
+        );
+        assert_eq!(
+            sql(&PageRequest::after(cursor.clone(), 5).unwrap(), false),
+            "SELECT * FROM orders WHERE (placed_at, id) > ($1, $2) \
+             ORDER BY placed_at ASC, id ASC LIMIT $3"
+        );
+        assert_eq!(
+            sql(&PageRequest::before(cursor, 5).unwrap(), true),
+            "SELECT * FROM orders WHERE customer_id = $1 AND (placed_at, id) < ($2, $3) \
+             ORDER BY placed_at DESC, id DESC LIMIT $4"
+        );
+    }
 }

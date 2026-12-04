@@ -51,7 +51,13 @@ async fn admins_list_and_read_every_user() {
 
     let users = app.get_as(&admin, "/api/v1/users?limit=10").await;
     assert_eq!(users.status, StatusCode::OK);
-    assert_eq!(users.body.as_array().map(Vec::len), Some(2));
+    assert_eq!(users.body["items"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        users.body["nextCursor"],
+        json!(null),
+        "one page holds them all"
+    );
+    assert_eq!(users.body["previousCursor"], json!(null));
 
     let user = app
         .get_as(&admin, &format!("/api/v1/users/{}", ada.id))
@@ -132,6 +138,56 @@ async fn malformed_requests_get_the_same_error_format() {
 }
 
 #[tokio::test]
+async fn lists_are_read_a_page_at_a_time() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    for name in ["ada", "bob", "cy"] {
+        app.sign_up(&format!("{name}@example.com")).await;
+    }
+    let emails = |page: &serde_json::Value| -> Vec<String> {
+        let items = page["items"].as_array().expect("items");
+        items
+            .iter()
+            .map(|user| user["email"].as_str().expect("an email").to_owned())
+            .collect()
+    };
+    let all = emails(&app.get_as(&admin, "/api/v1/users").await.body);
+    assert_eq!(all.len(), 4);
+
+    let first = app.get_as(&admin, "/api/v1/users?limit=3").await.body;
+    assert_eq!(emails(&first), all[..3]);
+    assert_eq!(first["previousCursor"], json!(null), "the first page");
+    let next = first["nextCursor"].as_str().expect("a next page");
+
+    let second = app
+        .get_as(&admin, &format!("/api/v1/users?limit=3&after={next}"))
+        .await
+        .body;
+    assert_eq!(emails(&second), all[3..]);
+    assert_eq!(second["nextCursor"], json!(null), "the last page");
+    let previous = second["previousCursor"].as_str().expect("a previous page");
+
+    let back = app
+        .get_as(&admin, &format!("/api/v1/users?limit=3&before={previous}"))
+        .await
+        .body;
+    assert_eq!(back, first, "back where it started, cursors included");
+
+    for (query, code) in [
+        ("after=not-a-cursor", "page.invalid_cursor"),
+        (
+            &*format!("after={next}&before={previous}"),
+            "page.invalid_cursor",
+        ),
+        ("limit=101", "page.invalid_limit"),
+    ] {
+        let refused = app.get_as(&admin, &format!("/api/v1/users?{query}")).await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+        assert_eq!(refused.body["code"], code, "{query}");
+    }
+}
+
+#[tokio::test]
 async fn customers_place_list_and_cancel_their_orders() {
     let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
@@ -147,7 +203,7 @@ async fn customers_place_list_and_cancel_their_orders() {
 
     let listed = app.get_as(&ada, "/api/v1/orders").await;
     assert_eq!(listed.status, StatusCode::OK);
-    assert_eq!(listed.body.as_array().map(Vec::len), Some(1));
+    assert_eq!(listed.body["items"].as_array().map(Vec::len), Some(1));
 
     let cancel = format!("/api/v1/orders/{id}/cancel");
     let cancelled = app.post_empty_as(&ada, &cancel).await;
@@ -207,7 +263,7 @@ async fn support_staff_read_any_order_but_cannot_cancel_it() {
     let list = app
         .get_as(&support, &format!("/api/v1/orders?customerId={}", ada.id))
         .await;
-    assert_eq!(list.body.as_array().map(Vec::len), Some(1));
+    assert_eq!(list.body["items"].as_array().map(Vec::len), Some(1));
 
     let cancel = app
         .post_empty_as(&support, &format!("/api/v1/orders/{id}/cancel"))

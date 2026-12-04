@@ -1,7 +1,7 @@
 use std::sync::{Arc, PoisonError, RwLock};
 
 use async_trait::async_trait;
-use kernel::{AppError, PageRequest};
+use kernel::{AppError, Page, PageRequest};
 use users_domain::{Email, User, UserError, UserId, UserRepository};
 
 /// [`UserRepository`] kept in memory, for tests and for running the server
@@ -41,16 +41,9 @@ impl UserRepository for InMemoryUserRepository {
         Ok(users.iter().find(|user| user.email() == email).cloned())
     }
 
-    async fn list(&self, page: PageRequest) -> Result<Vec<User>, AppError> {
+    async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError> {
         let users = self.users.read().unwrap_or_else(PoisonError::into_inner);
-        let mut sorted: Vec<&User> = users.iter().collect();
-        // Oldest first, as in Postgres: by creation time, then by id.
-        sorted.sort_by_key(|user| (user.created_at(), user.id()));
-        Ok(sorted
-            .into_iter()
-            .skip(page.offset() as usize)
-            .take(page.limit() as usize)
-            .cloned()
-            .collect())
+        // In Postgres's order: by creation time, then by id.
+        page.read(users.iter().cloned(), crate::postgres::sort_key)
     }
 }

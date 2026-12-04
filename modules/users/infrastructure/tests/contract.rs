@@ -9,7 +9,7 @@
 //! fresh database for each test and applies this module's migrations.
 
 use chrono::{DateTime, TimeDelta, Utc};
-use kernel::{AppError, Clock, PageRequest, SystemClock};
+use kernel::{AppError, Clock, PageRequest, SystemClock, TimeAndId};
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
 use users_domain::{Email, User, UserError, UserName, UserRepository};
@@ -21,7 +21,8 @@ kernel::contract_tests! {
         reports_a_duplicate_email_as_email_taken,
         refuses_a_second_user_with_the_same_id,
         lists_users_oldest_first,
-        pages_through_users,
+        pages_through_users_both_ways,
+        a_new_user_does_not_move_the_next_page,
     ];
 
     #[tokio::test]
@@ -65,7 +66,11 @@ async fn stores_and_finds_users(users: &dyn UserRepository) {
         None
     );
     assert_eq!(
-        users.list(PageRequest::default()).await.expect("list"),
+        users
+            .list(PageRequest::default())
+            .await
+            .expect("list")
+            .into_items(),
         vec![ada]
     );
 }
@@ -117,16 +122,86 @@ async fn lists_users_oldest_first(users: &dyn UserRepository) {
 
     let listed = users.list(PageRequest::default()).await.expect("list");
 
-    assert_eq!(listed, vec![older, newer], "by creation, not by insertion");
+    assert_eq!(
+        listed.items(),
+        [older, newer],
+        "by creation, not by insertion"
+    );
+    assert!(!listed.has_next() && !listed.has_previous());
 }
 
-async fn pages_through_users(users: &dyn UserRepository) {
-    let first = user("first@example.com");
-    let second = user("second@example.com");
-    users.insert(&first).await.expect("insert first");
-    users.insert(&second).await.expect("insert second");
+/// Five users, the last two registered at the same moment, as the list
+/// orders them: by registration, then by id.
+async fn five_users(users: &dyn UserRepository) -> Vec<User> {
+    let now = SystemClock.now();
+    let mut all = Vec::new();
+    for (n, minutes_ago) in [4, 3, 2, 0, 0].into_iter().enumerate() {
+        let user = user_at(
+            &format!("user{n}@example.com"),
+            now - TimeDelta::minutes(minutes_ago),
+        );
+        users.insert(&user).await.expect("insert");
+        all.push(user);
+    }
+    all.sort_by_key(|user| TimeAndId::new(user.created_at(), user.id().as_uuid()));
+    all
+}
 
-    let page = PageRequest::new(Some(1), Some(1)).expect("valid page");
+async fn pages_through_users_both_ways(users: &dyn UserRepository) {
+    let all = five_users(users).await;
+    let page = |request: Result<PageRequest, AppError>| async {
+        users
+            .list(request.expect("a valid page"))
+            .await
+            .expect("list")
+    };
 
-    assert_eq!(users.list(page).await.expect("list"), vec![second]);
+    let first = page(PageRequest::first(2)).await;
+    let second = page(PageRequest::after(
+        first.next_cursor().expect("more").clone(),
+        2,
+    ))
+    .await;
+    let third = page(PageRequest::after(
+        second.next_cursor().expect("more").clone(),
+        2,
+    ))
+    .await;
+
+    assert_eq!(first.items(), &all[..2]);
+    assert_eq!(second.items(), &all[2..4], "ties broken by id");
+    assert_eq!(third.items(), &all[4..]);
+    assert_eq!(third.next_cursor(), None, "the last page");
+
+    let back = page(PageRequest::before(
+        third.previous_cursor().expect("before").clone(),
+        2,
+    ))
+    .await;
+    assert_eq!(back, second, "the same page, cursors included");
+    let last = page(PageRequest::last(2)).await;
+    assert_eq!(last.items(), &all[3..]);
+    assert!(last.has_previous() && !last.has_next());
+}
+
+async fn a_new_user_does_not_move_the_next_page(users: &dyn UserRepository) {
+    let all = five_users(users).await;
+    let first = users
+        .list(PageRequest::first(2).expect("valid"))
+        .await
+        .expect("list");
+    let next = PageRequest::after(first.next_cursor().expect("more").clone(), 2).expect("valid");
+
+    let earlier = user_at(
+        "earlier@example.com",
+        all[0].created_at() - TimeDelta::days(1),
+    );
+    users.insert(&earlier).await.expect("insert");
+
+    let second = users.list(next).await.expect("list");
+    assert_eq!(
+        second.items(),
+        &all[2..4],
+        "an offset would have shown all[1] again"
+    );
 }

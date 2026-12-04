@@ -29,7 +29,7 @@ The first three are named after what they manage, not after the verbs "authentic
 | Crate | Role |
 | --- | --- |
 | `server` | The binary and **composition root**: wires modules to adapters, bridges modules to each other, builds the router and the GraphQL schema, owns startup, shutdown and health. |
-| `shared/kernel` | What every module agrees on: `AppError`/`ErrorKind`, `Actor` (who is calling), `Authorizer` (the port that decides what they may do), `FeatureFlags` (the port that says which features are on for them), `Clock`, `PageRequest`. No I/O. |
+| `shared/kernel` | What every module agrees on: `AppError`/`ErrorKind`, `Actor` (who is calling), `Authorizer` (the port that decides what they may do), `FeatureFlags` (the port that says which features are on for them), `Clock`, and the pages of lists (`PageRequest`, `Page`, `Cursor`). No I/O. |
 | `shared/platform` | Runtime plumbing: configuration, telemetry (stdout, OpenTelemetry, Sentry), each module's database (a writer and a reader) and cache (the `Cache` port, in memory or Redis), and the migration runner. |
 | `shared/web` | Transport helpers: problem-details errors, GraphQL error mapping, extractors, the caller (`CurrentActor`, `graphql_actor`). |
 | `modules/<m>/contracts` | What the module offers other modules: traits and plain data types, which only `server`'s bridges use. Optional. |
@@ -340,6 +340,7 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 - **Migrations** are SQL files in `infrastructure/migrations/`, embedded into the binary at compile time (`sqlx::migrate!`). They are applied at startup (`DATABASE_RUN_MIGRATIONS=true`) or with `bento migrate`, in the order given by `server::migrations()`, each module's to its own database.
 - **Runtime-checked queries** (`sqlx::query_as` and `FromRow`), so building never needs a database. Postgres tests cover the SQL. See [ADR 0005](adr/0005-postgres-schema-per-module.md).
 - **Time** comes from `Clock`. `SystemClock` truncates to microseconds, Postgres' precision, so values survive a round trip.
+- **Lists seek, never skip.** A list is ordered by a unique key, its time and then its id, and an index in that order lets Postgres go straight to the cursor (`(customer_id, placed_at, id)` for a customer's orders). `platform::database::push_page` writes the condition, the order and the limit ([Lists](#lists)).
 - **Secrets are never stored.** Passwords are Argon2id hashes; refresh tokens and email-link tokens are SHA-256 hashes.
 - **File contents are not in Postgres.** They are in the blob store (`FILES_STORAGE`); the files table holds each file's key into it.
 
@@ -425,7 +426,7 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 | `POST` | `/api/v1/auth/reset-password` | anyone | Set a new password with the emailed token (204) |
 | `GET` | `/api/v1/users/me` | signed in | The caller |
 | `GET` | `/api/v1/users/{id}` | `users:GetUser`: yourself | Get a user |
-| `GET` | `/api/v1/users?limit&offset` | `users:ListUsers` | List users |
+| `GET` | `/api/v1/users?limit&after&before` | `users:ListUsers` | A page of users ([Lists](#lists)) |
 | `GET` | `/api/v1/policies` | `access:ListPolicies` | List policies |
 | `GET` | `/api/v1/policies/{name}` | `access:GetPolicy` | Get a policy |
 | `PUT` | `/api/v1/policies/{name}` | `access:PutPolicy` | Create a policy, or replace its description and document |
@@ -439,12 +440,12 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 | `PUT` | `/api/v1/users/{id}/roles/{role}` | `access:AssignRole` | Give a user a role (204) |
 | `DELETE` | `/api/v1/users/{id}/roles/{role}` | `access:RevokeRole` | Take it away (204) |
 | `POST` | `/api/v1/orders` | `orders:PlaceOrder`: for yourself | Place an order for the caller |
-| `GET` | `/api/v1/orders?customerId&limit&offset` | `orders:ListOrders`: yours | List a customer's orders (the caller's by default) |
+| `GET` | `/api/v1/orders?customerId&limit&after&before` | `orders:ListOrders`: yours | A page of a customer's orders (the caller's by default) |
 | `GET` | `/api/v1/orders/{id}` | `orders:GetOrder`: yours | Get an order |
 | `POST` | `/api/v1/orders/{id}/cancel` | `orders:CancelOrder`: yours | Cancel an order |
 | `POST` | `/api/v1/orders/{id}/reorder` | `orders:GetOrder`, then `orders:PlaceOrder`: yours; behind `orders:Reorder` | Place the same order again (201) |
 | `POST` | `/api/v1/files?name` | `files:UploadFile`: for yourself | Upload the body as a file of the caller's (201); its `Content-Type` is the file's |
-| `GET` | `/api/v1/files?ownerId&limit&offset` | `files:ListFiles`: yours | List an owner's files (the caller's by default) |
+| `GET` | `/api/v1/files?ownerId&limit&after&before` | `files:ListFiles`: yours | A page of an owner's files (the caller's by default) |
 | `GET` | `/api/v1/files/{id}` | `files:GetFile`: yours | Get a file's record |
 | `GET` | `/api/v1/files/{id}/content` | `files:GetFile`: yours | Download its content, as an attachment |
 | `DELETE` | `/api/v1/files/{id}` | `files:DeleteFile`: yours | Delete it, record and content (204) |
@@ -457,6 +458,26 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 | `GET` | `/health/ready` | anyone | Readiness: every database answers, writers and readers |
 
 Token responses (sign-up, sign-in, refresh) carry `Cache-Control: no-store`.
+
+### Lists
+
+A list that grows with use comes a page at a time, oldest first, paged by keyset ([ADR 0018](adr/0018-keyset-pagination.md)). A page starts next to an item that a cursor names, never at an offset, so rows added or removed elsewhere do not move it. A deep page reads as few rows as the first.
+
+- **REST** takes `limit` (20 by default, at most 100) and a cursor that a page gave: `after` for the next page, `before` for the previous one. The body holds the items and the cursors of the pages on either side, `null` at the end of the list:
+
+  ```json
+  { "items": [{ "id": "…", "totalCents": 4200 }], "nextCursor": "AQEAAAGb…", "previousCursor": null }
+  ```
+
+- **GraphQL** returns a Relay connection: `first` and `after`, or `last` and `before`:
+
+  ```graphql
+  { orders(first: 20, after: "AQEAAAGb…") { nodes { id } pageInfo { hasNextPage endCursor } } }
+  ```
+
+- **Errors.** A cursor that no page gave fails with `page.invalid_cursor`, as do `after` and `before` sent together. A limit out of range fails with `page.invalid_limit`. Both are 422 over REST and `BAD_USER_INPUT` in GraphQL.
+- **Cursors are opaque.** Clients send back what they were given. A cursor is not a secret: it holds where its item is in the list, which the page shows anyway.
+- **What is not paged.** There are no page numbers and no total counts. Policies, roles and feature flags come whole, as admins write them and they stay small.
 
 Middleware, outermost first: a request ID (`x-request-id`, generated when absent and echoed in the response), a span per request, named after its route, that continues the caller's trace, carries the request ID and is measured ([Telemetry](#telemetry)), a timeout (`APP_REQUEST_TIMEOUT_SECS`, answered with 503), and the resolution of the caller from the access token (`server/src/auth.rs`).
 

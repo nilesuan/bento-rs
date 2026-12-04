@@ -1,8 +1,8 @@
-use async_graphql::{Context, Object, Result};
+use async_graphql::{Context, Object, Result, connection::Connection};
 use files_application::FilesUseCases;
-use kernel::{ErrorKind, PageRequest};
+use kernel::ErrorKind;
 use uuid::Uuid;
-use web::{graphql_actor, graphql_error};
+use web::{connection, graphql_actor, graphql_error, graphql_page};
 
 use crate::dto::FileDto;
 
@@ -36,24 +36,27 @@ impl FilesQuery {
         }
     }
 
-    /// An owner's files, oldest first: yours when `ownerId` is left out.
-    /// Someone else's files need a policy that allows `files:ListFiles`
-    /// for them.
+    /// An owner's files, oldest first, a page at a time: yours when
+    /// `ownerId` is left out. Someone else's files need a policy that
+    /// allows `files:ListFiles` for them. Pages hold the `first` files (20,
+    /// at most 100) `after` a cursor, or the `last` ones `before` one.
     async fn files(
         &self,
         ctx: &Context<'_>,
         owner_id: Option<Uuid>,
-        limit: Option<u32>,
-        offset: Option<u32>,
-    ) -> Result<Vec<FileDto>> {
-        let page = PageRequest::new(limit, offset).map_err(graphql_error)?;
+        first: Option<i32>,
+        after: Option<String>,
+        last: Option<i32>,
+        before: Option<String>,
+    ) -> Result<Connection<String, FileDto>> {
+        let page = graphql_page(first, after, last, before)?;
         let files = self
             .use_cases
             .list_files
             .execute(graphql_actor(ctx), owner_id, page)
             .await
             .map_err(graphql_error)?;
-        Ok(files.into_iter().map(FileDto::from).collect())
+        Ok(connection(files))
     }
 }
 

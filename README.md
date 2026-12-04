@@ -22,6 +22,7 @@ One box, separate compartments: every module owns its code and its data, and no 
 - **Feature flags, off by default.** Merge a feature before it is ready, then release it from the API, to named users, a share of users or everyone, and turn it off again without a deploy. A feature that is off does not exist for the caller, and one whose state cannot be read is off.
 - **Email that gets delivered.** Messages go into an outbox in Postgres, and a background worker sends them and retries failures. They go over SMTP, or through the API of Mailgun, Mailchimp Transactional, SendGrid, Postmark or Resend, chosen by one environment variable. Mailpit catches them in development. SMS and push have a place to plug in.
 - **File storage, local or S3.** Users upload and download files; records live in Postgres and contents in a directory or an S3 bucket (AWS, or MinIO, R2 and others), chosen by one environment variable. Policies can test what is uploaded, and downloads cannot run as pages.
+- **Pagination by cursor.** Lists come a page at a time, read by keyset: pages hold still while rows are added and removed, and the thousandth page costs what the first does. REST returns the items with the cursors of the pages on either side; GraphQL returns Relay connections.
 - **One error model.** Stable error codes, [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details over REST, and the same codes in GraphQL `extensions`.
 - **Observability, wherever you send it.** Traces, metrics and logs over OpenTelemetry, to a collector or straight to Grafana, Honeycomb, New Relic, Dynatrace, Datadog or any backend that takes OTLP, and errors and panics to Sentry, chosen by environment variables. Each request is a trace named after its route, which continues its caller's, and its duration is measured. Nothing is exported until it is configured.
 - **Production basics.** Configuration from the environment, structured logs (pretty or JSON), request IDs, timeouts, health probes, graceful shutdown, and a distroless Docker image of about 100 MB.
@@ -163,7 +164,7 @@ The design is described in [docs/architecture.md](docs/architecture.md), and the
 
 ```text
 server/                  the bento binary: composition root, bridges between modules, router, auth middleware, email worker, end-to-end tests
-shared/kernel/           AppError, Actor, the Authorizer and FeatureFlags ports, Clock, PageRequest (no I/O)
+shared/kernel/           AppError, Actor, the Authorizer and FeatureFlags ports, Clock, pages of lists (no I/O)
 shared/platform/         configuration, telemetry, each module's database and cache, migrations
 shared/web/              error mapping for REST and GraphQL, request extractors, the caller
 modules/identity/        authentication: credentials, sessions, email verification, password reset, or an identity provider's tokens

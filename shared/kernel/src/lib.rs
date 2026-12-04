@@ -19,4 +19,4 @@ pub use authorization::{
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use error::{AppError, ErrorKind};
 pub use features::{Feature, FeatureFlags};
-pub use page::PageRequest;
+pub use page::{Cursor, CursorKey, Direction, Page, PageRequest, TimeAndId};

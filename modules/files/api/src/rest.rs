@@ -11,7 +11,7 @@ use files_application::{FileContent, FilesUseCases, UploadFileInput};
 use kernel::PageRequest;
 use serde::Deserialize;
 use uuid::Uuid;
-use web::{ApiResult, Bytes, CurrentActor, Json, Path, Query};
+use web::{ApiResult, Bytes, CurrentActor, Json, PageDto, Path, Query};
 
 use crate::dto::FileDto;
 
@@ -23,8 +23,8 @@ use crate::dto::FileDto;
 ///   for the signed-in user (`files:UploadFile`, 201). Its `Content-Type`
 ///   is the file's media type, `application/octet-stream` if absent. A body
 ///   over `max_bytes` gets a 413.
-/// - `GET    /api/v1/files?ownerId&limit&offset` lists an owner's files,
-///   yours by default (`files:ListFiles`)
+/// - `GET    /api/v1/files?ownerId&limit&after&before` a page of an owner's
+///   files, yours by default (`files:ListFiles`)
 /// - `GET    /api/v1/files/{id}` fetches a file's record (`files:GetFile`)
 /// - `GET    /api/v1/files/{id}/content` downloads its content (`files:GetFile`)
 /// - `DELETE /api/v1/files/{id}` deletes it (`files:DeleteFile`, 204)
@@ -78,20 +78,25 @@ async fn upload_file(
 struct ListFilesParams {
     owner_id: Option<Uuid>,
     limit: Option<u32>,
-    offset: Option<u32>,
+    after: Option<String>,
+    before: Option<String>,
 }
 
 async fn list_files(
     State(use_cases): State<FilesUseCases>,
     CurrentActor(actor): CurrentActor,
     Query(params): Query<ListFilesParams>,
-) -> ApiResult<Json<Vec<FileDto>>> {
-    let page = PageRequest::new(params.limit, params.offset)?;
+) -> ApiResult<Json<PageDto<FileDto>>> {
+    let page = PageRequest::new(
+        params.limit,
+        params.after.as_deref(),
+        params.before.as_deref(),
+    )?;
     let files = use_cases
         .list_files
         .execute(&actor, params.owner_id, page)
         .await?;
-    Ok(Json(files.into_iter().map(FileDto::from).collect()))
+    Ok(Json(PageDto::new(files)))
 }
 
 async fn get_file(

@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use kernel::{AppError, PageRequest};
+use kernel::{AppError, Page, PageRequest};
 
 use crate::{CustomerId, Order, OrderId};
 
@@ -14,12 +14,13 @@ pub trait OrderRepository: Send + Sync {
 
     async fn find_by_id(&self, id: OrderId) -> Result<Option<Order>, AppError>;
 
-    /// A customer's orders, oldest first.
+    /// A page of a customer's orders, oldest first: by when they were
+    /// placed, then by id ([`TimeAndId`](kernel::TimeAndId)).
     async fn list_by_customer(
         &self,
         customer_id: CustomerId,
         page: PageRequest,
-    ) -> Result<Vec<Order>, AppError>;
+    ) -> Result<Page<Order>, AppError>;
 }
 
 /// Tells the orders module whether a customer exists.

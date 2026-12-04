@@ -65,6 +65,17 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 - **Binary**: `anyhow` is used only in `server/src/main.rs`, for startup failures.
 - `Display` of an `AppError` is safe to show a client; its `Debug` (with the source) is for logs.
 
+## Lists
+
+- A list that grows with use is paged ([ADR 0018](adr/0018-keyset-pagination.md)). Its port method takes a `PageRequest` and returns a `Page<T>`: `async fn list_by_owner(&self, owner_id: OwnerId, page: PageRequest) -> Result<Page<File>, AppError>`. A list that admins write and that stays small, such as roles, may return a `Vec`.
+- Build the `PageRequest` at the edge, with `PageRequest::new(limit, after, before)` in a handler and `web::graphql_page(first, after, last, before)` in a resolver, so that a use case never sees a bad limit or cursor. The use case authorizes first, then turns entities into views with `page.map(…)`.
+- Order a list by a unique key, `kernel::TimeAndId` (its time, then its id), and give both adapters one function for an item's key: `pub(crate) fn sort_key(file: &File) -> TimeAndId`, in `postgres.rs`.
+  - **Postgres:** build the query with `sqlx::QueryBuilder`, end it with `platform::database::push_page(&mut query, &page, ("created_at", "id"), filtered)`, and turn the rows into the page with `page.page(rows, sort_key)`. Read from `reader()` (rule 4).
+  - **In memory:** `page.read(items, crate::postgres::sort_key)`.
+  - **Index:** the filter's columns, then the time, then the id: `(owner_id, created_at, id)`.
+- REST returns `Json(PageDto::new(page))`, with `limit`, `after` and `before` in its query. GraphQL returns `Connection<String, Dto>`, from `web::connection(page)`, with `first`, `after`, `last` and `before`.
+- A list in another order needs a key of its own: a type that implements `CursorKey` (the trait's documentation has an example), unique for each item (end it with the id), with a kind that no other key uses. `push_page` writes the condition for `TimeAndId` only, so the adapter writes its key's, in the same shape.
+
 ## Async and traits
 
 - Ports are `#[async_trait]` traits with `Send + Sync` supertraits, held as `Arc<dyn Port>`. Native `async fn` in traits is not usable through `dyn` yet.

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use kernel::{Actor, AppError, Authorizer, PageRequest};
+use kernel::{Actor, AppError, Authorizer, Page, PageRequest};
 use users_domain::{
     UserRepository,
     authorization::{ALL_USERS, LIST_USERS},
@@ -8,7 +8,8 @@ use users_domain::{
 
 use crate::UserView;
 
-/// Lists users, oldest first. Needs `users:ListUsers` on `users:user/*`.
+/// Lists users, a page at a time, oldest first. Needs `users:ListUsers` on
+/// `users:user/*`.
 #[derive(Clone)]
 pub struct ListUsers {
     authorizer: Arc<dyn Authorizer>,
@@ -24,12 +25,12 @@ impl ListUsers {
         &self,
         actor: &Actor,
         page: PageRequest,
-    ) -> Result<Vec<UserView>, AppError> {
+    ) -> Result<Page<UserView>, AppError> {
         self.authorizer
             .authorize(actor, &LIST_USERS.on(ALL_USERS))
             .await?;
         let users = self.users.list(page).await?;
-        Ok(users.iter().map(UserView::from).collect())
+        Ok(users.map(|user| UserView::from(&user)))
     }
 }
 

@@ -5,7 +5,7 @@ use std::{
 
 use async_trait::async_trait;
 use files_domain::{BlobKey, BlobStore, File, FileError, FileId, FileRepository, OwnerId};
-use kernel::{AppError, PageRequest};
+use kernel::{AppError, Page, PageRequest};
 
 /// [`FileRepository`] kept in memory, for tests and for running the server
 /// without a database. Behaves like [`PgFileRepository`](crate::PgFileRepository).
@@ -31,20 +31,14 @@ impl FileRepository for InMemoryFileRepository {
         &self,
         owner_id: OwnerId,
         page: PageRequest,
-    ) -> Result<Vec<File>, AppError> {
+    ) -> Result<Page<File>, AppError> {
         let files = self.files.read().unwrap_or_else(PoisonError::into_inner);
-        let mut theirs: Vec<&File> = files
+        let theirs = files
             .iter()
             .filter(|file| file.owner_id() == owner_id)
-            .collect();
-        // Oldest first, as in Postgres: by upload time, then by id.
-        theirs.sort_by_key(|file| (file.created_at(), file.id()));
-        Ok(theirs
-            .into_iter()
-            .skip(page.offset() as usize)
-            .take(page.limit() as usize)
-            .cloned()
-            .collect())
+            .cloned();
+        // In Postgres's order: by upload time, then by id.
+        page.read(theirs, crate::postgres::sort_key)
     }
 
     async fn delete(&self, id: FileId) -> Result<(), AppError> {
