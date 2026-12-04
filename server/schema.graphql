@@ -6,6 +6,11 @@ The input/output is a string in RFC3339 format.
 scalar DateTime
 
 """
+A scalar that can represent any JSON value.
+"""
+scalar JSON
+
+"""
 The GraphQL `Mutation` root: each module contributes its own fields.
 """
 type Mutation {
@@ -50,16 +55,49 @@ type Mutation {
 	"""
 	placeOrder(input: PlaceOrderInput!): Order!
 	"""
-	Cancels one of your orders, or any order with `orders.cancel_any`.
-	Fails with `CONFLICT` if it is already cancelled.
+	Cancels one of your orders, or any that a policy lets you cancel
+	(`orders:CancelOrder`). Fails with `CONFLICT` if it is already
+	cancelled.
 	"""
 	cancelOrder(id: UUID!): Order!
 	"""
-	Gives a user a role. Needs `access.manage`. Always true.
+	Creates a policy, or replaces an existing one's description and
+	document. Needs `access:PutPolicy` on `access:policy/<name>`.
+	"""
+	putPolicy(name: String!, input: PutPolicyInput!): Policy!
+	"""
+	Deletes a policy that no role uses. Needs `access:DeletePolicy`.
+	Always true.
+	"""
+	deletePolicy(name: String!): Boolean!
+	"""
+	Creates a role, or changes an existing one's description. Needs
+	`access:PutRole` on `access:role/<name>`.
+	"""
+	putRole(name: String!, input: PutRoleInput!): Role!
+	"""
+	Deletes a role; its holders lose it. Needs `access:DeleteRole`.
+	Always true.
+	"""
+	deleteRole(name: String!): Boolean!
+	"""
+	Attaches a policy to a role. Needs `access:AttachRolePolicy` on
+	`access:role/<role>`. Always true.
+	"""
+	attachRolePolicy(role: String!, policy: String!): Boolean!
+	"""
+	Detaches a policy from a role. Needs `access:DetachRolePolicy` on
+	`access:role/<role>`. Always true.
+	"""
+	detachRolePolicy(role: String!, policy: String!): Boolean!
+	"""
+	Gives a user a role. Needs `access:AssignRole` on
+	`access:role/<role>`. Always true.
 	"""
 	assignRole(userId: UUID!, role: String!): Boolean!
 	"""
-	Takes a role away from a user. Needs `access.manage`. Always true.
+	Takes a role away from a user. Needs `access:RevokeRole` on
+	`access:role/<role>`. Always true.
 	"""
 	revokeRole(userId: UUID!, role: String!): Boolean!
 }
@@ -99,6 +137,53 @@ input PlaceOrderInput {
 }
 
 """
+A policy: statements that allow or deny actions on resources, in the
+grammar of AWS IAM. It applies to the roles it is attached to.
+"""
+type Policy {
+	name: String!
+	description: String!
+	"""
+	The policy document, in canonical form: `Version` first, then
+	`Statement` as an array.
+	"""
+	document: JSON!
+	"""
+	Ships with the code: it changes with the code, and cannot be changed
+	or deleted through the API.
+	"""
+	builtIn: Boolean!
+	createdAt: DateTime!
+	updatedAt: DateTime!
+}
+
+"""
+Body of `PUT /api/v1/policies/{name}`, input of the `putPolicy`
+mutation.
+"""
+input PutPolicyInput {
+	"""
+	What the policy is for.
+	"""
+	description: String! = ""
+	"""
+	The policy document, in the IAM grammar: `{ "Statement": [{ "Effect":
+	"Allow", "Action": "orders:GetOrder", "Resource": "orders:order/*" }] }`.
+	"""
+	document: JSON!
+}
+
+"""
+Body of `PUT /api/v1/roles/{role}`, input of the `putRole` mutation.
+"""
+input PutRoleInput {
+	"""
+	What the role is for.
+	"""
+	description: String! = ""
+}
+
+"""
 The GraphQL `Query` root: each module contributes its own fields.
 """
 type Query {
@@ -107,30 +192,41 @@ type Query {
 	"""
 	me: User
 	"""
-	One user: yourself, or anyone with `users.read_any`. Null if there is
-	no such user you may read.
+	One user: yourself, or anyone a policy lets you read
+	(`users:GetUser`). Null if there is no such user you may read.
 	"""
 	user(id: UUID!): User
 	"""
-	Every user, oldest first. Needs `users.list`.
+	Every user, oldest first. Needs `users:ListUsers`.
 	"""
 	users(limit: Int, offset: Int): [User!]!
 	"""
-	One of your orders, or any order with `orders.read_any`. Null if
-	there is no such order you may read.
+	One order: one of yours, or any that a policy lets you read
+	(`orders:GetOrder`). Null if there is no such order you may read.
 	"""
 	order(id: UUID!): Order
 	"""
 	A customer's orders, oldest first: yours when `customerId` is left
-	out. Another customer's orders need `orders.read_any`.
+	out. Another customer's orders need a policy that allows
+	`orders:ListOrders` for them.
 	"""
 	orders(customerId: UUID, limit: Int, offset: Int): [Order!]!
 	"""
-	Every role and what it grants. Needs `access.manage`.
+	Every policy, by name. Needs `access:ListPolicies`.
+	"""
+	policies: [Policy!]!
+	"""
+	One policy, with its document; null if there is none by that name.
+	Needs `access:GetPolicy` on `access:policy/<name>`.
+	"""
+	policy(name: String!): Policy
+	"""
+	Every role, by name, with its policies. Needs `access:ListRoles`.
 	"""
 	roles: [Role!]!
 	"""
-	The roles a user holds: your own, or anyone's with `access.manage`.
+	The roles a user was given. Everyone may list their own; anyone
+	else's needs `access:ListUserRoles` on `users:user/<id>`.
 	"""
 	userRoles(userId: UUID!): [Role!]!
 }
@@ -151,15 +247,21 @@ input ResetPasswordInput {
 }
 
 """
-A role: a named set of grants.
+A role: who the policies attached to it apply to. Every signed-in user
+holds `authenticated`, and every anonymous caller `anonymous`.
 """
 type Role {
 	name: String!
 	description: String!
 	"""
-	Permission names (`users.list`) or wildcards (`orders.*`, `*`).
+	Ships with the code, and cannot be changed or deleted; its policies
+	can be attached and detached.
 	"""
-	grants: [String!]!
+	builtIn: Boolean!
+	"""
+	The names of the policies attached to it.
+	"""
+	policies: [String!]!
 }
 
 """

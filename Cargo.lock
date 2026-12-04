@@ -15,7 +15,10 @@ dependencies = [
  "access-application",
  "async-graphql",
  "axum",
+ "chrono",
+ "kernel",
  "serde",
+ "serde_json",
  "uuid",
  "web",
 ]
@@ -24,21 +27,13 @@ dependencies = [
 name = "access-application"
 version = "0.1.0"
 dependencies = [
- "access-contracts",
  "access-domain",
  "access-infrastructure",
  "async-trait",
+ "chrono",
  "kernel",
+ "serde_json",
  "tokio",
- "uuid",
-]
-
-[[package]]
-name = "access-contracts"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "kernel",
  "uuid",
 ]
 
@@ -49,6 +44,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "kernel",
+ "serde_json",
  "thiserror",
  "uuid",
 ]
@@ -61,6 +57,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "kernel",
+ "serde_json",
  "sqlx",
  "tokio",
  "users-contracts",
@@ -1464,7 +1461,6 @@ dependencies = [
 name = "identity-infrastructure"
 version = "0.1.0"
 dependencies = [
- "access-contracts",
  "argon2",
  "async-trait",
  "chrono",
@@ -1555,7 +1551,9 @@ dependencies = [
 name = "kernel"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
+ "tokio",
  "uuid",
 ]
 
@@ -2452,6 +2450,8 @@ version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
 dependencies = [
+ "foldhash",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -2507,7 +2507,6 @@ version = "0.1.0"
 dependencies = [
  "access-api",
  "access-application",
- "access-contracts",
  "access-domain",
  "access-infrastructure",
  "anyhow",

@@ -10,7 +10,7 @@ use kernel::Actor;
 ///
 /// `server` resolves the `Authorization: Bearer` token and stores the actor
 /// in the request's extensions; requests without a token are
-/// [`Actor::Anonymous`]. Requests with an invalid token never reach a
+/// [`Actor::anonymous`]. Requests with an invalid token never reach a
 /// handler: they get a 401.
 #[derive(Debug, Clone)]
 pub struct CurrentActor(pub Actor);
@@ -24,7 +24,7 @@ impl<S: Send + Sync> FromRequestParts<S> for CurrentActor {
                 .extensions
                 .get::<Actor>()
                 .cloned()
-                .unwrap_or(Actor::Anonymous),
+                .unwrap_or_else(Actor::anonymous),
         ))
     }
 }
@@ -32,6 +32,6 @@ impl<S: Send + Sync> FromRequestParts<S> for CurrentActor {
 /// The actor of a GraphQL operation. `server` adds it to each request's
 /// data; without one the caller is anonymous.
 pub fn graphql_actor<'a>(ctx: &'a async_graphql::Context<'_>) -> &'a Actor {
-    static ANONYMOUS: Actor = Actor::Anonymous;
+    static ANONYMOUS: Actor = Actor::anonymous();
     ctx.data_opt::<Actor>().unwrap_or(&ANONYMOUS)
 }

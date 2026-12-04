@@ -20,7 +20,6 @@ platform.workspace = true
 web.workspace = true
 access-api.workspace = true
 access-application.workspace = true
-access-contracts.workspace = true
 access-domain.workspace = true
 access-infrastructure.workspace = true
 identity-api.workspace = true

@@ -139,7 +139,7 @@ mod tests {
         let harness = Harness::new();
         let session = harness.sign_up("ada@example.com").await;
         let first = harness.mailer.last_link("verify-email", "ada@example.com");
-        let ada = Actor::user(session.user_id, Vec::<String>::new());
+        let ada = Actor::user(session.user_id);
         let resend = &harness.use_cases.resend_email_verification;
 
         resend.execute(&ada).await.unwrap();
@@ -155,7 +155,7 @@ mod tests {
         resend.execute(&ada).await.unwrap();
         assert_eq!(harness.mailer.count("verify-email"), 2);
 
-        let anonymous = resend.execute(&Actor::Anonymous).await.unwrap_err();
+        let anonymous = resend.execute(&Actor::anonymous()).await.unwrap_err();
         assert_eq!(anonymous.code(), "authentication.required");
     }
 }

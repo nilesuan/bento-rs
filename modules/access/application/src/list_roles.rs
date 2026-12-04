@@ -1,76 +1,63 @@
 use std::sync::Arc;
 
-use access_domain::{RoleRepository, permissions};
-use kernel::{Actor, AppError};
-use uuid::Uuid;
+use access_domain::{
+    RoleRepository,
+    authorization::{ALL_ROLES, LIST_ROLES},
+};
+use kernel::{Actor, AppError, Authorizer};
 
 use crate::RoleView;
 
-/// Lists every role and what it grants. Needs [`permissions::MANAGE_ROLES`].
+/// Lists every role, by name, with its policies. Needs `access:ListRoles`
+/// on `access:role/*`.
 #[derive(Clone)]
 pub struct ListRoles {
+    authorizer: Arc<dyn Authorizer>,
     roles: Arc<dyn RoleRepository>,
 }
 
 impl ListRoles {
-    pub fn new(roles: Arc<dyn RoleRepository>) -> Self {
-        Self { roles }
+    pub fn new(authorizer: Arc<dyn Authorizer>, roles: Arc<dyn RoleRepository>) -> Self {
+        Self { authorizer, roles }
     }
 
     pub async fn execute(&self, actor: &Actor) -> Result<Vec<RoleView>, AppError> {
-        actor.require(permissions::MANAGE_ROLES)?;
+        self.authorizer
+            .authorize(actor, &LIST_ROLES.on(ALL_ROLES))
+            .await?;
         let roles = self.roles.list().await?;
-        Ok(roles.iter().map(RoleView::from).collect())
-    }
-}
-
-/// Lists the roles a user holds. Users may list their own; anyone else's
-/// need [`permissions::MANAGE_ROLES`].
-#[derive(Clone)]
-pub struct ListUserRoles {
-    roles: Arc<dyn RoleRepository>,
-}
-
-impl ListUserRoles {
-    pub fn new(roles: Arc<dyn RoleRepository>) -> Self {
-        Self { roles }
-    }
-
-    pub async fn execute(&self, actor: &Actor, user_id: Uuid) -> Result<Vec<RoleView>, AppError> {
-        if !actor.is(user_id) {
-            actor.require(permissions::MANAGE_ROLES)?;
-        }
-        let roles = self.roles.roles_of(user_id).await?;
         Ok(roles.iter().map(RoleView::from).collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use access_infrastructure::InMemoryRoleRepository;
-    use kernel::ErrorKind;
-
-    use super::*;
-    use crate::testing::{admin, user};
+    use crate::{RoleView, testing::Harness};
 
     #[tokio::test]
-    async fn only_role_managers_list_roles() {
-        let list = ListRoles::new(Arc::new(InMemoryRoleRepository::default()));
+    async fn admins_see_the_roles_and_their_policies() {
+        let harness = Harness::new().await;
+        let admin = harness.user_with(&["admin"]).await;
 
-        let roles = list.execute(&admin()).await.unwrap();
-        let err = list.execute(&user(Uuid::now_v7())).await.unwrap_err();
+        let roles = harness.use_cases.list_roles.execute(&admin).await.unwrap();
+        let denied = harness
+            .use_cases
+            .list_roles
+            .execute(&harness.user_with(&[]).await)
+            .await
+            .unwrap_err();
 
-        assert!(roles.iter().any(|role| role.name == "admin"));
-        assert_eq!(err.kind(), ErrorKind::Forbidden);
-    }
-
-    #[tokio::test]
-    async fn users_may_list_their_own_roles_only() {
-        let list = ListUserRoles::new(Arc::new(InMemoryRoleRepository::default()));
-        let ada = Uuid::now_v7();
-
-        assert_eq!(list.execute(&user(ada), ada).await.unwrap(), vec![]);
-        let err = list.execute(&user(Uuid::now_v7()), ada).await.unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Forbidden);
+        let names: Vec<&str> = roles.iter().map(|role| role.name.as_str()).collect();
+        assert_eq!(names, ["admin", "anonymous", "authenticated", "support"]);
+        assert_eq!(
+            roles[0],
+            RoleView {
+                name: "admin".to_owned(),
+                description: "Administrators: everything, through AdministratorAccess.".to_owned(),
+                built_in: true,
+                policies: vec!["AdministratorAccess".to_owned()],
+            }
+        );
+        assert_eq!(denied.code(), "authorization.denied");
     }
 }

@@ -1,0 +1,16 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadPoliciesAndRoles",
+      "Effect": "Allow",
+      "Action": [
+        "access:ListPolicies",
+        "access:GetPolicy",
+        "access:ListRoles",
+        "access:ListUserRoles"
+      ],
+      "Resource": "*"
+    }
+  ]
+}

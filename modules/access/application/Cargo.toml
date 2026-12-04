@@ -1,6 +1,6 @@
 [package]
 name = "access-application"
-description = "Access use cases: list roles, assign and revoke them, answer what a user may do."
+description = "Access use cases: policies, roles and who holds them; the policy authorizer every module asks; installing the built-in policies."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,9 +10,10 @@ publish.workspace = true
 
 [dependencies]
 kernel.workspace = true
-access-contracts.workspace = true
 access-domain.workspace = true
 async-trait.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

@@ -8,7 +8,7 @@ mod view;
 
 use std::sync::Arc;
 
-use kernel::Clock;
+use kernel::{Authorizer, Clock};
 use orders_domain::{CustomerDirectory, OrderRepository};
 
 pub use cancel_order::CancelOrder;
@@ -29,27 +29,39 @@ pub struct OrdersUseCases {
 }
 
 impl OrdersUseCases {
+    /// `authorizer` decides what each caller may do: the access module's,
+    /// in the server.
     pub fn new(
+        authorizer: Arc<dyn Authorizer>,
         orders: Arc<dyn OrderRepository>,
         customers: Arc<dyn CustomerDirectory>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
-            place_order: PlaceOrder::new(orders.clone(), customers, clock.clone()),
-            get_order: GetOrder::new(orders.clone()),
-            list_customer_orders: ListCustomerOrders::new(orders.clone()),
-            cancel_order: CancelOrder::new(orders, clock),
+            place_order: PlaceOrder::new(
+                authorizer.clone(),
+                orders.clone(),
+                customers,
+                clock.clone(),
+            ),
+            get_order: GetOrder::new(authorizer.clone(), orders.clone()),
+            list_customer_orders: ListCustomerOrders::new(authorizer.clone(), orders.clone()),
+            cancel_order: CancelOrder::new(authorizer, orders, clock),
         }
     }
 }
 
-/// Test doubles shared by the use-case tests.
+/// Test doubles shared by the use-case tests. Authorization is faked with
+/// `kernel::testing::FakeAuthorizer`: these tests check which question a
+/// use case asks and what it does with each answer. What the real policies
+/// allow is tested end to end, in `server/tests/api/`.
 #[cfg(test)]
 mod testing {
     use async_trait::async_trait;
     use chrono::DateTime;
     use kernel::{Actor, AppError, FixedClock};
-    use orders_domain::{CustomerDirectory, CustomerId};
+    use orders_domain::{CustomerDirectory, CustomerId, Order, OrderRepository};
+    use orders_infrastructure::InMemoryOrderRepository;
     use uuid::Uuid;
 
     /// A [`CustomerDirectory`] that knows a fixed set of customers.
@@ -66,8 +78,15 @@ mod testing {
         FixedClock(DateTime::from_timestamp(1_767_225_600, 0).unwrap())
     }
 
-    /// A signed-in customer without special permissions.
+    /// A signed-in customer.
     pub fn customer(id: Uuid) -> Actor {
-        Actor::user(id, Vec::<String>::new())
+        Actor::user(id)
+    }
+
+    /// An order of `customer`, already stored.
+    pub async fn stored_order(orders: &InMemoryOrderRepository, customer: Uuid) -> Order {
+        let order = Order::place(CustomerId::from_uuid(customer), 4_200, clock().0).unwrap();
+        orders.insert(&order).await.unwrap();
+        order
     }
 }

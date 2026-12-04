@@ -17,8 +17,8 @@ mod verify_email;
 use std::sync::Arc;
 
 use identity_domain::{
-    AccessTokens, CredentialRepository, GrantedPermissions, IdentityMailer, OneTimeTokenRepository,
-    PasswordHasher, RefreshTokenRepository, UserAccounts,
+    AccessTokens, CredentialRepository, IdentityMailer, OneTimeTokenRepository, PasswordHasher,
+    RefreshTokenRepository, UserAccounts,
 };
 use kernel::Clock;
 
@@ -40,7 +40,6 @@ pub struct IdentityPorts {
     pub passwords: Arc<dyn PasswordHasher>,
     pub access_tokens: Arc<dyn AccessTokens>,
     pub accounts: Arc<dyn UserAccounts>,
-    pub permissions: Arc<dyn GrantedPermissions>,
     pub mailer: Arc<dyn IdentityMailer>,
     pub clock: Arc<dyn Clock>,
 }

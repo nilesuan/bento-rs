@@ -11,7 +11,7 @@ mod view;
 
 use std::sync::Arc;
 
-use kernel::Clock;
+use kernel::{Authorizer, Clock};
 use users_domain::UserRepository;
 
 pub use directory::{UserDirectoryService, UserRegistryService};
@@ -32,11 +32,17 @@ pub struct UsersUseCases {
 }
 
 impl UsersUseCases {
-    pub fn new(users: Arc<dyn UserRepository>, clock: Arc<dyn Clock>) -> Self {
+    /// `authorizer` decides what each caller may do: the access module's,
+    /// in the server.
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        users: Arc<dyn UserRepository>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
             register_user: RegisterUser::new(users.clone(), clock),
-            get_user: GetUser::new(users.clone()),
-            list_users: ListUsers::new(users),
+            get_user: GetUser::new(authorizer.clone(), users.clone()),
+            list_users: ListUsers::new(authorizer, users),
         }
     }
 }

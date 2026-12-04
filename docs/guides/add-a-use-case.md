@@ -1,8 +1,8 @@
 # Add a use case
 
-This walkthrough adds **renaming a user** to the users module and exposes it as `PATCH /api/v1/users/{id}` and as the `renameUser` mutation. Users may rename themselves; renaming anyone else needs a new permission, `users.update_any`. Every step names a file and shows the code. Other use cases follow the same path.
+This walkthrough adds **renaming a user** to the users module and exposes it as `PATCH /api/v1/users/{id}` and as the `renameUser` mutation. It is a new action, `users:UpdateUser`: a built-in policy lets users rename themselves, and admins may rename anyone. Every step names a file and shows the code. Other use cases follow the same path.
 
-## 1. Domain: the behaviour and the permission
+## 1. Domain: the behaviour and the action
 
 `modules/users/domain/src/user.rs`, in `impl User`:
 
@@ -15,14 +15,42 @@ pub fn rename(&mut self, name: UserName) {
 
 No new error is needed: `UserName::parse` already rejects bad names with `users.invalid_name`. A new kind of failure would get a variant in `UserError` and its code in the `From<UserError> for AppError` impl in `error.rs`.
 
-`modules/users/domain/src/permissions.rs`:
+`modules/users/domain/src/authorization.rs`: declare the action, next to `GET_USER`, and add it to what the module can be asked:
 
 ```rust
-/// Change any user, not only yourself.
-pub const UPDATE_ANY_USER: Permission = Permission::new("users.update_any");
+pub const UPDATE_USER: Action = Action::new("users:UpdateUser");
 ```
 
-Admins hold it already, through their `*` grant. To give it to another role, see "Add a permission or a role" in [AGENTS.md](../../AGENTS.md).
+```rust
+pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
+    module: "users",
+    actions: &[GET_USER, LIST_USERS, UPDATE_USER],
+    // ...
+```
+
+Then decide who may do it by default. Every signed-in user holds `UsersSelfService`, through the `authenticated` role, so a statement there lets users rename themselves. In `modules/users/domain/policies/UsersSelfService.json`:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadYourself",
+      "Effect": "Allow",
+      "Action": "users:GetUser",
+      "Resource": "users:user/${principal:Id}"
+    },
+    {
+      "Sid": "RenameYourself",
+      "Effect": "Allow",
+      "Action": "users:UpdateUser",
+      "Resource": "users:user/${principal:Id}"
+    }
+  ]
+}
+```
+
+and in `MODULE_ACCESS`, its description becomes `"Read and rename yourself."`. The next startup installs the changed policy. Admins may rename anyone already, through `AdministratorAccess`. To let another role do it, an admin writes a policy and attaches it to that role at run time; see "Add an action or a policy" in [AGENTS.md](../../AGENTS.md).
 
 ## 2. Domain: the port
 
@@ -88,15 +116,18 @@ No migration is needed because the `name` column exists. A schema change would b
 
 ## 4. Application: the use case
 
-The use case takes the caller, `&Actor`, as its first argument and checks it before anything else. `require_owner_or` lets the user themselves through, and anyone holding the permission. Everyone else gets the user's own not-found error, so they cannot tell whether the user exists; anonymous callers get a 401.
+The use case takes the caller, `&Actor`, as its first argument and asks the authorizer before anything else: may this caller perform `users:UpdateUser` on `users:user/<id>`? Anonymous callers get a 401, and callers no policy allows a 403. The question needs nothing from the stored user, so it comes before the lookup, and a 403 tells a stranger nothing about whether the user exists. (Reads use `authorize_or_hide` instead, which answers with the user's 404, as `GetUser` does.)
 
 New file `modules/users/application/src/rename_user.rs`:
 
 ```rust
 use std::sync::Arc;
 
-use kernel::{Actor, AppError};
-use users_domain::{UserError, UserId, UserName, UserRepository, permissions};
+use kernel::{Actor, AppError, Authorizer};
+use users_domain::{
+    UserError, UserId, UserName, UserRepository,
+    authorization::{self, UPDATE_USER},
+};
 use uuid::Uuid;
 
 use crate::UserView;
@@ -107,16 +138,17 @@ pub struct RenameUserInput {
     pub name: String,
 }
 
-/// Changes a user's display name. Users may rename themselves; renaming
-/// anyone else needs [`permissions::UPDATE_ANY_USER`].
+/// Changes a user's display name. Needs `users:UpdateUser` on
+/// `users:user/<id>`: users rename themselves through `UsersSelfService`.
 #[derive(Clone)]
 pub struct RenameUser {
+    authorizer: Arc<dyn Authorizer>,
     users: Arc<dyn UserRepository>,
 }
 
 impl RenameUser {
-    pub fn new(users: Arc<dyn UserRepository>) -> Self {
-        Self { users }
+    pub fn new(authorizer: Arc<dyn Authorizer>, users: Arc<dyn UserRepository>) -> Self {
+        Self { authorizer, users }
     }
 
     pub async fn execute(
@@ -124,7 +156,9 @@ impl RenameUser {
         actor: &Actor,
         input: RenameUserInput,
     ) -> Result<UserView, AppError> {
-        actor.require_owner_or(input.id, permissions::UPDATE_ANY_USER, UserError::NotFound)?;
+        self.authorizer
+            .authorize(actor, &UPDATE_USER.on(authorization::user(input.id)))
+            .await?;
         let name = UserName::parse(&input.name)?;
         let mut user = self
             .users
@@ -139,20 +173,28 @@ impl RenameUser {
 
 #[cfg(test)]
 mod tests {
-    use kernel::{Clock, SystemClock};
-    use users_domain::{Email, User};
+    use kernel::{SystemClock, testing::FakeAuthorizer};
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
+    use crate::{RegisterUser, RegisterUserInput};
 
-    async fn register_ada(users: &InMemoryUserRepository) -> Uuid {
-        let ada = User::register(
-            Email::parse("ada@example.com").unwrap(),
-            UserName::parse("Ada").unwrap(),
-            SystemClock.now(),
-        );
-        users.insert(&ada).await.unwrap();
-        ada.id().as_uuid()
+    /// The use case, the authorizer it asks, and a stored user, Ada.
+    async fn setup(authorizer: FakeAuthorizer) -> (RenameUser, Arc<FakeAuthorizer>, Uuid) {
+        let users = Arc::new(InMemoryUserRepository::default());
+        let ada = RegisterUser::new(users.clone(), Arc::new(SystemClock))
+            .execute(RegisterUserInput {
+                email: "ada@example.com".to_owned(),
+                name: "Ada".to_owned(),
+            })
+            .await
+            .unwrap();
+        let authorizer = Arc::new(authorizer);
+        (
+            RenameUser::new(authorizer.clone(), users),
+            authorizer,
+            ada.id,
+        )
     }
 
     fn rename(id: Uuid) -> RenameUserInput {
@@ -163,41 +205,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn users_rename_themselves() {
-        let users = Arc::new(InMemoryUserRepository::default());
-        let id = register_ada(&users).await;
-        let ada = Actor::user(id, Vec::<String>::new());
+    async fn asks_to_update_the_user_then_renames_them() {
+        let (rename_user, authorizer, ada) = setup(FakeAuthorizer::allow_all()).await;
 
-        let renamed = RenameUser::new(users)
-            .execute(&ada, rename(id))
+        let renamed = rename_user
+            .execute(&Actor::user(ada), rename(ada))
             .await
             .unwrap();
 
         assert_eq!(renamed.name, "Ada King");
+        assert_eq!(
+            authorizer.asked(),
+            [UPDATE_USER.on(format!("users:user/{ada}"))]
+        );
     }
 
     #[tokio::test]
-    async fn renaming_someone_else_needs_the_permission() {
-        let users = Arc::new(InMemoryUserRepository::default());
-        let id = register_ada(&users).await;
-        let rename_user = RenameUser::new(users);
-        let stranger = Actor::user(Uuid::now_v7(), Vec::<String>::new());
-        let admin = Actor::user(Uuid::now_v7(), ["users.update_any"]);
+    async fn callers_that_no_policy_allows_are_refused() {
+        let (rename_user, _, ada) = setup(FakeAuthorizer::deny_all()).await;
 
-        let err = rename_user
-            .execute(&stranger, rename(id))
+        let stranger = rename_user
+            .execute(&Actor::user(Uuid::now_v7()), rename(ada))
             .await
             .unwrap_err();
-        assert_eq!(err.code(), "users.not_found");
-        let err = rename_user
-            .execute(&Actor::Anonymous, rename(id))
+        let anonymous = rename_user
+            .execute(&Actor::anonymous(), rename(ada))
             .await
             .unwrap_err();
-        assert_eq!(err.code(), "authentication.required");
-        assert!(rename_user.execute(&admin, rename(id)).await.is_ok());
+
+        assert_eq!(stranger.code(), "authorization.denied");
+        assert_eq!(anonymous.code(), "authentication.required");
     }
 }
 ```
+
+The fake authorizer stands in for the policies: `allow_all()`, `deny_all()`, or `allowing(|actor, request| …)` for a rule of your own, and `asked()` returns what the use case asked. What the policies themselves allow is tested end to end, in step 6.
 
 Register it in `modules/users/application/src/lib.rs`:
 
@@ -210,8 +252,9 @@ pub struct UsersUseCases {
     pub rename_user: RenameUser,
 }
 
-// in UsersUseCases::new, above `list_users`, which takes `users` itself:
-rename_user: RenameUser::new(users.clone()),
+// in UsersUseCases::new, above `list_users`, which takes `authorizer` and
+// `users` themselves:
+rename_user: RenameUser::new(authorizer.clone(), users.clone()),
 ```
 
 ## 5. API: REST and GraphQL
@@ -269,8 +312,8 @@ impl UsersMutation {
 
 #[Object]
 impl UsersMutation {
-    /// Changes a user's display name: your own, or anyone's with
-    /// `users.update_any`.
+    /// Changes a user's display name. Needs `users:UpdateUser`: by default,
+    /// on yourself.
     async fn rename_user(&self, ctx: &Context<'_>, id: Uuid, name: String) -> Result<UserDto> {
         let user = self
             .use_cases
@@ -323,10 +366,11 @@ Then in `server/tests/api/rest.rs`, covering both sides of the rule:
 
 ```rust
 #[tokio::test]
-async fn users_rename_themselves_but_nobody_else() {
-    let app = TestApp::in_memory();
+async fn users_rename_themselves_and_admins_rename_anyone() {
+    let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
     let bob = app.sign_up("bob@example.com").await;
+    let admin = app.admin("admin@example.com").await;
     let uri = format!("/api/v1/users/{}", ada.id);
 
     let renamed = app
@@ -336,7 +380,13 @@ async fn users_rename_themselves_but_nobody_else() {
     assert_eq!(renamed.body["name"], "Ada King");
 
     let other = app.patch_as(&bob, &uri, json!({ "name": "Mallory" })).await;
-    assert_eq!(other.status, StatusCode::NOT_FOUND);
+    assert_eq!(other.status, StatusCode::FORBIDDEN);
+    assert_eq!(other.body["code"], "authorization.denied");
+
+    let by_admin = app
+        .patch_as(&admin, &uri, json!({ "name": "Countess of Lovelace" }))
+        .await;
+    assert_eq!(by_admin.status, StatusCode::OK);
 }
 ```
 
@@ -345,7 +395,7 @@ And in `server/tests/api/graphql.rs`:
 ```rust
 #[tokio::test]
 async fn renames_the_signed_in_user() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
 
     let response = app

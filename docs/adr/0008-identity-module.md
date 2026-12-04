@@ -13,7 +13,7 @@ Sessions can be server-side (a session id in a cookie, looked up on every reques
 
 - An `identity` module holds credentials, sessions and the tokens in email links. Users stay in the `users` module: identity creates them through `users_contracts::UserRegistry` and finds them through `UserDirectory`.
 - **Passwords**: 12 to 128 characters, not trimmed, no composition rules. Stored as Argon2id hashes with OWASP's recommended settings (19 MiB, two passes, one lane), computed on tokio's blocking pool.
-- **Access tokens**: JWTs signed with HS256 (`AUTH_JWT_SECRET`), valid 15 minutes, carrying `sub`, `iss`, `iat`, `exp` and `perms`, the grants of the user's roles. They are checked without storage. The use case checks expiry against the injected `Clock`.
+- **Access tokens**: JWTs signed with HS256 (`AUTH_JWT_SECRET`), valid 15 minutes, carrying `sub`, `iss`, `iat` and `exp`. They say who the caller is, not what they may do: the access module decides that on each request ([ADR 0009](0009-access-module.md)). They are checked without storage. The use case checks expiry against the injected `Clock`.
 - **Refresh tokens**: 256 random bits, stored as SHA-256 hashes. Each works once and is exchanged for a new pair, valid another 30 days. A used token that comes back means a copy exists, so the whole session is revoked (refresh-token rotation, as in the OAuth 2.0 security best current practice).
 - **A bad access token makes the request anonymous** instead of failing it. Clients often attach their token to every request, including the one that refreshes it, so failing would lock them out. The resulting 401, if any, carries `WWW-Authenticate: Bearer error="invalid_token"`.
 - **Email links** carry one-time tokens (hashed, 48 hours to verify an address, 1 hour to reset a password), sent through the notifications module. Links point at the web app (`APP_WEB_URL`), which posts the token to the API: a GET that changed state would be triggered by mail scanners that follow links.
@@ -24,9 +24,9 @@ Sessions can be server-side (a session id in a cookie, looked up on every reques
 ## Consequences
 
 - Sign-up, sign-in and email flows work with no outside service, for any client: browser, mobile or another server.
-- Revoking a role or signing out takes up to the access-token lifetime to reach tokens already issued. Shorten `AUTH_ACCESS_TOKEN_TTL_SECS`, or check a denylist in `Authenticate`, if that is too slow.
+- Signing out takes up to the access-token lifetime to reach tokens already issued (role and policy changes apply at once). Shorten `AUTH_ACCESS_TOKEN_TTL_SECS`, or check a denylist in `Authenticate`, if that is too slow.
 - Changing `AUTH_JWT_SECRET` invalidates every access token; clients refresh and carry on.
 - Only this server can check its tokens. For other services to check them, switch to an asymmetric algorithm (EdDSA) and publish the public key.
 - The public endpoints need rate limiting before they face the internet; it is not included.
 - Expired refresh and one-time tokens accumulate until a cleanup job is added.
-- Moving to an identity provider later means replacing `Authenticate` with an OIDC token check that produces the same `kernel::Actor`, and retiring the identity flows. Use cases, permissions and roles do not change.
+- Moving to an identity provider later means replacing `Authenticate` with an OIDC token check that produces the same `kernel::Actor`, and retiring the identity flows. Use cases, policies and roles do not change.

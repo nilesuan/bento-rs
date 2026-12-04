@@ -12,13 +12,15 @@ use web::{ApiResult, CurrentActor, Json, Path, Query};
 
 use crate::dto::{OrderDto, PlaceOrderRequest};
 
-/// The orders REST routes, mounted by `server`. All of them need a signed-in
-/// user, who is the customer unless they hold an `orders.*_any` permission.
+/// The orders REST routes, mounted by `server`. Each needs the action in
+/// brackets; customers get them for their own orders from the built-in
+/// `OrdersSelfService` policy, and support staff read any order through
+/// `OrdersReadOnlyAccess`.
 ///
-/// - `POST /api/v1/orders` places an order (201)
-/// - `GET  /api/v1/orders?customerId&limit&offset` lists a customer's orders (yours by default)
-/// - `GET  /api/v1/orders/{id}` fetches one order
-/// - `POST /api/v1/orders/{id}/cancel` cancels an order
+/// - `POST /api/v1/orders` places an order for the signed-in user (`orders:PlaceOrder`, 201)
+/// - `GET  /api/v1/orders?customerId&limit&offset` lists a customer's orders, yours by default (`orders:ListOrders`)
+/// - `GET  /api/v1/orders/{id}` fetches one order (`orders:GetOrder`)
+/// - `POST /api/v1/orders/{id}/cancel` cancels an order (`orders:CancelOrder`)
 pub fn router(use_cases: OrdersUseCases) -> Router {
     Router::new()
         .route("/api/v1/orders", get(list_orders).post(place_order))

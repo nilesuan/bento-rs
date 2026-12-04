@@ -4,13 +4,17 @@
 //! - `bento migrate` applies pending migrations and exits.
 //! - `bento grant-role <email> <role>` gives a user a role, such as the
 //!   first `admin`.
+//! - `bento attach-policy <role> <policy>` and `bento detach-policy <role>
+//!   <policy>`: the way back when admins have locked themselves out, by
+//!   detaching `AdministratorAccess` from `admin` or attaching a `Deny`.
 //!
 //! All wiring lives in the `server` library so that tests build the same
 //! app; this file only reads configuration and runs the process.
 
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{Context, bail};
+use axum::http::HeaderName;
 use kernel::{Actor, SystemClock};
 use notifications_domain::EmailSender;
 use notifications_infrastructure::{LogEmailSender, SmtpEmailSender};
@@ -18,7 +22,7 @@ use platform::{
     config::{Config, MailTransport},
     database, telemetry,
 };
-use server::{App, Modules, Settings, deliver_notifications, migrators};
+use server::{App, ClientIp, Modules, Settings, deliver_notifications, migrators};
 use sqlx::PgPool;
 use tokio::sync::watch;
 
@@ -26,6 +30,8 @@ enum Command {
     Serve,
     Migrate,
     GrantRole { email: String, role: String },
+    AttachPolicy { role: String, policy: String },
+    DetachPolicy { role: String, policy: String },
 }
 
 impl Command {
@@ -38,8 +44,18 @@ impl Command {
                 (Some(email), Some(role)) => Self::GrantRole { email, role },
                 _ => bail!("usage: bento grant-role <email> <role>"),
             },
+            Some("attach-policy") => match (args.next(), args.next()) {
+                (Some(role), Some(policy)) => Self::AttachPolicy { role, policy },
+                _ => bail!("usage: bento attach-policy <role> <policy>"),
+            },
+            Some("detach-policy") => match (args.next(), args.next()) {
+                (Some(role), Some(policy)) => Self::DetachPolicy { role, policy },
+                _ => bail!("usage: bento detach-policy <role> <policy>"),
+            },
             Some(other) => bail!(
-                "unknown command {other:?}; expected `serve` (default), `migrate` or `grant-role <email> <role>`"
+                "unknown command {other:?}; expected `serve` (default), `migrate`, \
+                 `grant-role <email> <role>`, `attach-policy <role> <policy>` or \
+                 `detach-policy <role> <policy>`"
             ),
         })
     }
@@ -69,14 +85,21 @@ async fn main() -> anyhow::Result<()> {
     match command {
         Command::Migrate => Ok(()),
         Command::GrantRole { email, role } => {
-            grant_role(&modules(&config, pool.clone())?, &email, &role).await
+            grant_role(&modules(&config, pool.clone()).await?, &email, &role).await
         }
-        Command::Serve => serve(modules(&config, pool.clone())?, pool, &config).await,
+        Command::AttachPolicy { role, policy } => {
+            attach_policy(&modules(&config, pool.clone()).await?, &role, &policy).await
+        }
+        Command::DetachPolicy { role, policy } => {
+            detach_policy(&modules(&config, pool.clone()).await?, &role, &policy).await
+        }
+        Command::Serve => serve(modules(&config, pool.clone()).await?, pool, &config).await,
     }
 }
 
 /// The modules, wired to Postgres and to the configured mail transport.
-fn modules(config: &Config, pool: PgPool) -> anyhow::Result<Modules> {
+/// Installs the built-in roles and policies.
+async fn modules(config: &Config, pool: PgPool) -> anyhow::Result<Modules> {
     let email: Arc<dyn EmailSender> = match config.mail.transport {
         MailTransport::Smtp => Arc::new(
             SmtpEmailSender::new(&config.mail.smtp_url, &config.mail.from)
@@ -85,7 +108,7 @@ fn modules(config: &Config, pool: PgPool) -> anyhow::Result<Modules> {
         MailTransport::Log => Arc::new(LogEmailSender),
     };
     let settings = Settings::from_config(config)?;
-    Modules::postgres(pool, email, &settings, Arc::new(SystemClock))
+    Modules::postgres(pool, email, &settings, Arc::new(SystemClock)).await
 }
 
 /// Serves HTTP and delivers notifications until Ctrl-C or SIGTERM.
@@ -96,10 +119,18 @@ async fn serve(modules: Modules, pool: PgPool, config: &Config) -> anyhow::Resul
         stopped,
     ));
 
+    let client_ip = match &config.http.client_ip_header {
+        None => ClientIp::Peer,
+        Some(name) => ClientIp::Header(
+            HeaderName::try_from(name.as_str())
+                .with_context(|| format!("APP_CLIENT_IP_HEADER {name:?} is not a header name"))?,
+        ),
+    };
     let app = App {
         modules,
         database: Some(pool),
         request_timeout: config.http.request_timeout,
+        client_ip,
     };
     let addr = config.http.addr();
     let listener = tokio::net::TcpListener::bind(addr)
@@ -107,13 +138,17 @@ async fn serve(modules: Modules, pool: PgPool, config: &Config) -> anyhow::Resul
         .with_context(|| format!("binding {addr}"))?;
     tracing::info!(%addr, "listening");
 
-    axum::serve(listener, app.router())
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            stop.send_replace(true);
-        })
-        .await
-        .context("serving HTTP")?;
+    axum::serve(
+        listener,
+        app.router()
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        stop.send_replace(true);
+    })
+    .await
+    .context("serving HTTP")?;
     worker.await.context("the notification worker crashed")?;
     tracing::info!("stopped");
     Ok(())
@@ -130,13 +165,36 @@ async fn grant_role(modules: &Modules, email: &str, role: &str) -> anyhow::Resul
     modules
         .access
         .assign_role
-        .execute(&Actor::System, user.id, role)
+        .execute(&Actor::system(), user.id, role)
         .await
         .with_context(|| format!("giving {email} the {role:?} role"))?;
-    println!(
-        "{email} has the {role} role. It applies from their next access token: \
-         they should sign in again or refresh."
-    );
+    println!("{email} has the {role} role, from their next request.");
+    Ok(())
+}
+
+/// Attaches a policy to a role, acting as the system: the way back when
+/// `AdministratorAccess` was detached from `admin`.
+async fn attach_policy(modules: &Modules, role: &str, policy: &str) -> anyhow::Result<()> {
+    modules
+        .access
+        .attach_role_policy
+        .execute(&Actor::system(), role, policy)
+        .await
+        .with_context(|| format!("attaching {policy:?} to {role:?}"))?;
+    println!("{policy} is attached to {role}, from its holders' next request.");
+    Ok(())
+}
+
+/// Detaches a policy from a role, acting as the system: the way back when
+/// a `Deny` attached to `admin` locks admins out.
+async fn detach_policy(modules: &Modules, role: &str, policy: &str) -> anyhow::Result<()> {
+    modules
+        .access
+        .detach_role_policy
+        .execute(&Actor::system(), role, policy)
+        .await
+        .with_context(|| format!("detaching {policy:?} from {role:?}"))?;
+    println!("{policy} is detached from {role}, from its holders' next request.");
     Ok(())
 }
 

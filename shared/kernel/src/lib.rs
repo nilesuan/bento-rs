@@ -4,11 +4,17 @@
 //! small: a type belongs here only when several modules need the same meaning.
 
 mod actor;
+mod authorization;
 mod clock;
 mod error;
 mod page;
+#[cfg(feature = "testing")]
+pub mod testing;
 
-pub use actor::{Actor, Permission};
+pub use actor::Actor;
+pub use authorization::{
+    AccessRequest, Action, Authorizer, BuiltInPolicy, ConditionKey, Decision, ModuleAccess, denied,
+};
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use error::{AppError, ErrorKind};
 pub use page::PageRequest;

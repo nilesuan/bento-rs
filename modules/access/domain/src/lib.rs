@@ -1,16 +1,34 @@
-//! Access domain (authorization): roles and the permissions they grant.
+//! Access domain (authorization): IAM-style policies, the roles they are
+//! attached to, and how they are evaluated.
 //!
-//! A permission is something a module checks (`orders.read_any`, declared
-//! in that module's domain). A role is a named set of grants, defined in a
-//! migration. Users hold roles. The identity module puts the grants of a
-//! user's roles in their access token, and use cases check them through
-//! [`kernel::Actor`].
+//! - A **policy** is a JSON document of statements, in the grammar of AWS
+//!   IAM: each statement allows or denies **actions** (`orders:CancelOrder`)
+//!   on **resources** (`orders:order/*`), optionally under **conditions**
+//!   (`StringEquals orders:CustomerId ${principal:Id}`).
+//! - A **role** is who policies apply to. Users are given roles; every
+//!   signed-in user also holds `authenticated`, every anonymous caller
+//!   `anonymous`.
+//! - **Evaluation** denies by default; any matching `Deny` wins over any
+//!   `Allow`. Use cases never see this: they ask `kernel::Authorizer`,
+//!   which the access application layer implements.
 
+pub mod authorization;
+mod catalog;
+mod condition;
+mod document;
 mod error;
-pub mod permissions;
+mod evaluation;
+mod pattern;
+mod policy;
 mod ports;
 mod role;
 
+pub use catalog::Catalog;
+pub use document::{Effect, PolicyDocument, VERSION};
 pub use error::AccessError;
-pub use ports::{KnownUsers, RoleRepository};
+pub use evaluation::{
+    CURRENT_TIME, Context, GLOBAL_KEYS, PRINCIPAL_ID, PRINCIPAL_ROLE, SOURCE_IP, Verdict, evaluate,
+};
+pub use policy::{MAX_DESCRIPTION_CHARS, Policy, PolicyName};
+pub use ports::{CallerPolicies, KnownUsers, PolicyRepository, PolicySource, RoleRepository};
 pub use role::{Role, RoleName};

@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
-use kernel::{Actor, AppError, Clock};
-use orders_domain::{CustomerDirectory, CustomerId, Order, OrderError, OrderRepository};
+use kernel::{Actor, AppError, Authorizer, Clock};
+use orders_domain::{
+    CustomerDirectory, CustomerId, Order, OrderError, OrderRepository,
+    authorization::{ALL_ORDERS, CUSTOMER_ID, PLACE_ORDER, TOTAL_CENTS},
+};
 
 use crate::OrderView;
 
@@ -11,8 +14,13 @@ pub struct PlaceOrderInput {
 }
 
 /// Places an order for the signed-in user, who becomes its customer.
+///
+/// Needs `orders:PlaceOrder` on `orders:order/*`. The request carries the
+/// customer (`orders:CustomerId`) and the total (`orders:TotalCents`), so a
+/// policy can, for example, deny orders over some amount.
 #[derive(Clone)]
 pub struct PlaceOrder {
+    authorizer: Arc<dyn Authorizer>,
     orders: Arc<dyn OrderRepository>,
     customers: Arc<dyn CustomerDirectory>,
     clock: Arc<dyn Clock>,
@@ -20,11 +28,13 @@ pub struct PlaceOrder {
 
 impl PlaceOrder {
     pub fn new(
+        authorizer: Arc<dyn Authorizer>,
         orders: Arc<dyn OrderRepository>,
         customers: Arc<dyn CustomerDirectory>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
+            authorizer,
             orders,
             customers,
             clock,
@@ -36,6 +46,13 @@ impl PlaceOrder {
         actor: &Actor,
         input: PlaceOrderInput,
     ) -> Result<OrderView, AppError> {
+        let mut request = PLACE_ORDER
+            .on(ALL_ORDERS)
+            .with(TOTAL_CENTS, input.total_cents);
+        if let Some(id) = actor.user_id() {
+            request = request.with(CUSTOMER_ID, id);
+        }
+        self.authorizer.authorize(actor, &request).await?;
         let customer_id = CustomerId::from_uuid(actor.require_user()?);
         // Validate the order before paying for a lookup.
         let order = Order::place(customer_id, input.total_cents, self.clock.now())?;
@@ -50,7 +67,7 @@ impl PlaceOrder {
 
 #[cfg(test)]
 mod tests {
-    use kernel::ErrorKind;
+    use kernel::testing::FakeAuthorizer;
     use orders_domain::OrderStatus;
     use orders_infrastructure::InMemoryOrderRepository;
     use uuid::Uuid;
@@ -58,60 +75,77 @@ mod tests {
     use super::*;
     use crate::testing::{KnownCustomers, clock, customer};
 
-    fn place_order(customers: Vec<Uuid>) -> PlaceOrder {
+    fn place_order(authorizer: &Arc<FakeAuthorizer>, customers: Vec<Uuid>) -> PlaceOrder {
         PlaceOrder::new(
+            authorizer.clone(),
             Arc::new(InMemoryOrderRepository::default()),
             Arc::new(KnownCustomers(customers)),
             Arc::new(clock()),
         )
     }
 
-    #[tokio::test]
-    async fn places_an_order_for_the_signed_in_customer() {
-        let customer_id = Uuid::now_v7();
-
-        let order = place_order(vec![customer_id])
-            .execute(
-                &customer(customer_id),
-                PlaceOrderInput { total_cents: 4_200 },
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(order.customer_id, customer_id);
-        assert_eq!(order.status, OrderStatus::Placed);
+    fn total(total_cents: i64) -> PlaceOrderInput {
+        PlaceOrderInput { total_cents }
     }
 
     #[tokio::test]
-    async fn anonymous_callers_must_sign_in() {
-        let err = place_order(vec![])
-            .execute(&Actor::Anonymous, PlaceOrderInput { total_cents: 4_200 })
+    async fn places_an_order_for_the_signed_in_customer() {
+        let authorizer = Arc::new(FakeAuthorizer::allow_all());
+        let ada = Uuid::now_v7();
+
+        let order = place_order(&authorizer, vec![ada])
+            .execute(&customer(ada), total(4_200))
+            .await
+            .unwrap();
+
+        assert_eq!(order.customer_id, ada);
+        assert_eq!(order.status, OrderStatus::Placed);
+        assert_eq!(
+            authorizer.asked(),
+            [PLACE_ORDER
+                .on(ALL_ORDERS)
+                .with(TOTAL_CENTS, 4_200)
+                .with(CUSTOMER_ID, ada)]
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_callers_no_policy_allows() {
+        let authorizer = Arc::new(FakeAuthorizer::deny_all());
+        let place = place_order(&authorizer, vec![]);
+
+        let anonymous = place
+            .execute(&Actor::anonymous(), total(4_200))
+            .await
+            .unwrap_err();
+        let user = place
+            .execute(&customer(Uuid::now_v7()), total(4_200))
             .await
             .unwrap_err();
 
-        assert_eq!(err.kind(), ErrorKind::Unauthorized);
+        assert_eq!(anonymous.code(), "authentication.required");
+        assert_eq!(user.code(), "authorization.denied");
     }
 
     #[tokio::test]
     async fn refuses_a_customer_that_no_longer_exists() {
-        let err = place_order(vec![])
-            .execute(
-                &customer(Uuid::now_v7()),
-                PlaceOrderInput { total_cents: 4_200 },
-            )
+        let authorizer = Arc::new(FakeAuthorizer::allow_all());
+
+        let err = place_order(&authorizer, vec![])
+            .execute(&customer(Uuid::now_v7()), total(4_200))
             .await
             .unwrap_err();
 
-        assert_eq!(err.kind(), ErrorKind::Validation);
         assert_eq!(err.code(), "orders.unknown_customer");
     }
 
     #[tokio::test]
     async fn refuses_a_non_positive_total() {
-        let customer_id = Uuid::now_v7();
+        let authorizer = Arc::new(FakeAuthorizer::allow_all());
+        let ada = Uuid::now_v7();
 
-        let err = place_order(vec![customer_id])
-            .execute(&customer(customer_id), PlaceOrderInput { total_cents: 0 })
+        let err = place_order(&authorizer, vec![ada])
+            .execute(&customer(ada), total(0))
             .await
             .unwrap_err();
 

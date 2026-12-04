@@ -23,7 +23,11 @@ use tower_http::{
 
 use web::CurrentActor;
 
-use crate::{AppSchema, Modules, auth, build_schema};
+use crate::{
+    AppSchema, Modules,
+    auth::{self, Auth, ClientIp},
+    build_schema,
+};
 
 /// Everything the HTTP layer needs.
 pub struct App {
@@ -31,16 +35,19 @@ pub struct App {
     /// Checked by `/health/ready`. `None` when running fully in memory.
     pub database: Option<PgPool>,
     pub request_timeout: Duration,
+    /// Where callers' addresses come from.
+    pub client_ip: ClientIp,
 }
 
 impl App {
     /// In-memory adapters and the system clock, for demos. Emails are
     /// written to the log. Tests build their own, to read the emails.
-    pub fn in_memory() -> Self {
+    pub async fn in_memory() -> Self {
         Self {
-            modules: Modules::in_memory(Arc::new(LogEmailSender), Arc::new(SystemClock)),
+            modules: Modules::in_memory(Arc::new(LogEmailSender), Arc::new(SystemClock)).await,
             database: None,
             request_timeout: Duration::from_secs(30),
+            client_ip: ClientIp::Peer,
         }
     }
 
@@ -51,7 +58,9 @@ impl App {
     /// - `GET /health/live` and `GET /health/ready` (probes)
     ///
     /// Every request first goes through [`auth::resolve_actor`], which turns
-    /// its access token into the caller that use cases check.
+    /// its access token and address into the caller that use cases check.
+    /// Serve it with `into_make_service_with_connect_info::<SocketAddr>()`
+    /// so that the peer's address is known.
     pub fn router(self) -> Router {
         let schema = build_schema(&self.modules);
 
@@ -64,7 +73,10 @@ impl App {
             .route("/health/live", get(live))
             .route("/health/ready", get(ready).with_state(self.database))
             .layer(middleware::from_fn_with_state(
-                self.modules.identity.authenticate.clone(),
+                Auth {
+                    authenticate: self.modules.identity.authenticate.clone(),
+                    client_ip: self.client_ip,
+                },
                 auth::resolve_actor,
             ))
             .layer(

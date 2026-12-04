@@ -1,6 +1,6 @@
 [package]
 name = "access-domain"
-description = "Access domain (authorization): roles, the permissions they grant, and the ports they need. No I/O, no frameworks."
+description = "Access domain (authorization): IAM-style policies, the roles they are attached to, their evaluation, and the ports they need. No I/O, no frameworks."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ publish.workspace = true
 kernel.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 

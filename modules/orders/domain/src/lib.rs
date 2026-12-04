@@ -4,9 +4,9 @@
 //! [`CustomerDirectory`] port can vouch for; `orders-infrastructure` answers
 //! that port using the users module's public contract.
 
+pub mod authorization;
 mod error;
 mod order;
-pub mod permissions;
 mod ports;
 
 pub use error::OrderError;

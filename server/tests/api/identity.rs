@@ -7,7 +7,7 @@ use crate::support::{PASSWORD, TestApp};
 
 #[tokio::test]
 async fn signing_up_returns_a_session_that_is_never_cached() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
 
     let response = app
         .post(
@@ -28,7 +28,7 @@ async fn signing_up_returns_a_session_that_is_never_cached() {
 
 #[tokio::test]
 async fn weak_passwords_are_refused() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
 
     let response = app
         .post(
@@ -43,7 +43,7 @@ async fn weak_passwords_are_refused() {
 
 #[tokio::test]
 async fn signing_in_needs_the_right_password() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
 
     let signed_in = app.sign_in("ADA@example.com", PASSWORD).await;
@@ -65,7 +65,7 @@ async fn signing_in_needs_the_right_password() {
 
 #[tokio::test]
 async fn refresh_tokens_rotate_and_a_reused_one_ends_the_session() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
 
     let refreshed = app.refresh(&ada).await;
@@ -97,7 +97,7 @@ async fn refresh_tokens_rotate_and_a_reused_one_ends_the_session() {
 
 #[tokio::test]
 async fn signing_out_ends_the_session() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
     let body = json!({ "refreshToken": ada.refresh_token });
 
@@ -112,7 +112,7 @@ async fn signing_out_ends_the_session() {
 
 #[tokio::test]
 async fn the_emailed_link_verifies_the_address_once() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     app.sign_up("ada@example.com").await;
 
     let token = app.emailed_token("ada@example.com", "verify-email").await;
@@ -142,7 +142,7 @@ async fn the_emailed_link_verifies_the_address_once() {
 
 #[tokio::test]
 async fn signed_in_users_can_ask_for_a_new_verification_link() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
     let first = app.emailed_token("ada@example.com", "verify-email").await;
 
@@ -159,7 +159,7 @@ async fn signed_in_users_can_ask_for_a_new_verification_link() {
 
 #[tokio::test]
 async fn passwords_are_reset_through_the_emailed_link() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
     let new_password = "a brand new passphrase";
 
@@ -215,7 +215,7 @@ async fn passwords_are_reset_through_the_emailed_link() {
 
 #[tokio::test]
 async fn a_bad_access_token_makes_the_caller_anonymous() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     app.sign_up("ada@example.com").await;
     let sign_in = json!({ "email": "ada@example.com", "password": PASSWORD }).to_string();
 

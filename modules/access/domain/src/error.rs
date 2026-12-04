@@ -5,10 +5,29 @@ use kernel::AppError;
 pub enum AccessError {
     #[error("role names are lower-case letters, digits and underscores, starting with a letter")]
     InvalidRoleName,
+    #[error("policy names are 1 to 128 letters, digits and +=,.@_-")]
+    InvalidPolicyName,
+    /// The reason says where the document is wrong and how.
+    #[error("invalid policy document: {0}")]
+    InvalidPolicy(String),
+    #[error("descriptions are at most 1000 characters")]
+    DescriptionTooLong,
     #[error("role not found")]
     UnknownRole,
+    #[error("policy not found")]
+    UnknownPolicy,
     #[error("user not found")]
     UnknownUser,
+    #[error("built-in roles cannot be changed or deleted; create your own role instead")]
+    BuiltInRole,
+    #[error("built-in policies change with the code; create your own policy instead")]
+    BuiltInPolicy,
+    #[error(
+        "every signed-in user holds authenticated, and every anonymous caller anonymous; nobody can be given or lose them"
+    )]
+    ImplicitRole,
+    #[error("the policy is attached to a role; detach it first")]
+    PolicyInUse,
 }
 
 /// Where the module's error codes are defined. Codes are part of the API:
@@ -20,8 +39,20 @@ impl From<AccessError> for AppError {
             AccessError::InvalidRoleName => {
                 AppError::validation("access.invalid_role_name", message)
             }
+            AccessError::InvalidPolicyName => {
+                AppError::validation("access.invalid_policy_name", message)
+            }
+            AccessError::InvalidPolicy(_) => AppError::validation("access.invalid_policy", message),
+            AccessError::DescriptionTooLong => {
+                AppError::validation("access.invalid_description", message)
+            }
             AccessError::UnknownRole => AppError::not_found("access.unknown_role", message),
+            AccessError::UnknownPolicy => AppError::not_found("access.unknown_policy", message),
             AccessError::UnknownUser => AppError::not_found("access.unknown_user", message),
+            AccessError::BuiltInRole => AppError::conflict("access.built_in_role", message),
+            AccessError::BuiltInPolicy => AppError::conflict("access.built_in_policy", message),
+            AccessError::ImplicitRole => AppError::validation("access.implicit_role", message),
+            AccessError::PolicyInUse => AppError::conflict("access.policy_in_use", message),
         }
     }
 }

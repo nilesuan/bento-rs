@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust 1.94+](https://img.shields.io/badge/rust-1.94%2B-orange.svg)
 
-A Rust API boilerplate: a **modular monolith** built with **clean architecture**, serving **REST and GraphQL** from one binary, with accounts, roles and email ready to use. It is designed to be extended by AI coding agents, with people reviewing.
+A Rust API boilerplate: a **modular monolith** built with **clean architecture**, serving **REST and GraphQL** from one binary, with accounts, IAM-style access policies and email ready to use. It is designed to be extended by AI coding agents, with people reviewing.
 
 One box, separate compartments: every module owns its code and its data, and modules meet only through published contracts. The compiler and an architecture test keep it that way.
 
@@ -15,7 +15,7 @@ One box, separate compartments: every module owns its code and its data, and mod
 - **REST and GraphQL over the same use cases.** axum 0.8 and async-graphql 7 share one set of wire types. GraphiQL is included, and the GraphQL schema is committed as a snapshot that the tests compare against.
 - **PostgreSQL, partitioned by module.** sqlx 0.9; each module has its own schema and its own migration history; migrations are embedded in the binary.
 - **Accounts and sign-in.** Sign-up, sign-in, email verification and password reset. Passwords are hashed with Argon2id; sessions are 15-minute JWT access tokens and refresh tokens that rotate on every use, and a stolen refresh token that gets used twice ends the session.
-- **Roles and permissions.** Every use case checks its caller, so REST and GraphQL enforce the same rules. Roles grant permissions such as `orders.read_any`, and other people's data looks like it does not exist (404).
+- **IAM-style policies.** Who may do what to which resources, under which conditions, in the JSON grammar of AWS IAM, and everything else denied. Every use case asks before it acts, so REST and GraphQL enforce the same rules. Admins write policies and attach them to roles at run time, changes apply from the next request, and other people's data looks like it does not exist (404).
 - **Email that gets delivered.** Messages go into an outbox in Postgres; a background worker sends them over SMTP and retries failures. Mailpit catches them in development. SMS and push have a place to plug in.
 - **One error model.** Stable error codes, [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details over REST, and the same codes in GraphQL `extensions`.
 - **Production basics.** Configuration from the environment, structured logs (pretty or JSON), request IDs, timeouts, health probes, graceful shutdown, and a distroless Docker image of about 70 MB.
@@ -51,25 +51,33 @@ curl -s localhost:8080/api/v1/orders -H "authorization: Bearer $TOKEN" \
 # {"id":"01a23e7c-fd37-75c4-97cc-3591321873fb","customerId":"01a23e7c-fcbf-77c7-b536-cd57d9f17e3f","totalCents":4200,"status":"PLACED",...}
 ```
 
-Errors carry a stable code. Listing every user needs a permission that Ada does not have yet:
+Errors carry a stable code. Listing every user needs a policy that allows `users:ListUsers`, and none of Ada's roles has one:
 
 ```sh
 curl -s localhost:8080/api/v1/users -H "authorization: Bearer $TOKEN"
 # HTTP 403, application/problem+json
-# {"type":"about:blank","title":"Forbidden","status":403,"detail":"you need the users.list permission to do this","code":"authorization.denied"}
+# {"type":"about:blank","title":"Forbidden","status":403,"detail":"you may not perform users:ListUsers on users:user/*: no policy allows it","code":"authorization.denied"}
 ```
 
-Give Ada the `admin` role from the command line. Roles travel in the access token, so get a new one with the refresh token:
+Give Ada the `admin` role from the command line. It applies from Ada's next request, with the same access token:
 
 ```sh
 cargo run -p server -- grant-role ada@example.com admin
-# ada@example.com has the admin role. It applies from their next access token: they should sign in again or refresh.
-
-curl -s localhost:8080/api/v1/auth/refresh -H 'content-type: application/json' \
-  -d '{"refreshToken": "<the refreshToken>"}'
+# ada@example.com has the admin role, from their next request.
 ```
 
-With the new access token, `GET /api/v1/users` answers. The same use cases work over GraphQL:
+Now `GET /api/v1/users` answers, and Ada can manage access. This policy lets support staff cancel orders under $50, and attaching it to the `support` role puts it into effect:
+
+```sh
+curl -s -X PUT localhost:8080/api/v1/policies/CancelSmallOrders -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{
+    "description": "Cancel orders under $50.",
+    "document": {"Statement": {"Effect": "Allow", "Action": "orders:CancelOrder", "Resource": "orders:order/*",
+                               "Condition": {"NumericLessThan": {"orders:TotalCents": 5000}}}}}'
+curl -s -X PUT localhost:8080/api/v1/roles/support/policies/CancelSmallOrders -H "authorization: Bearer $TOKEN"
+```
+
+The same use cases work over GraphQL:
 
 ```sh
 curl -s localhost:8080/graphql -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
@@ -96,12 +104,11 @@ Five modules, each with its own code and data. They call each other only through
 flowchart LR
     clients(["REST and GraphQL clients"]) --> server["server<br/>the bento binary"]
     server --> identity["identity<br/>sign-up, sign-in, sessions"]
-    server --> access["access<br/>roles, permissions"]
+    server --> access["access<br/>policies, roles"]
     server --> users["users"]
     server --> orders["orders<br/>example"]
     server --> notifications["notifications<br/>email outbox"]
     identity -.-> users
-    identity -.-> access
     identity -.-> notifications
     access -.-> users
     orders -.-> users
@@ -128,20 +135,22 @@ flowchart TB
     oinf --> pgo[("Postgres schema orders")]
 ```
 
+Every module also asks `access` what a caller may do, through a port in the shared kernel, so none of them depends on it.
+
 Arrows are compile-time dependencies, and they point inward: the domain depends on nothing, and everything else depends on it. `orders` checks that a customer exists through `users`' contract, never its internals or its tables. `identity`, `access` and `notifications` are modules you keep; `orders` is an example to replace with your own.
 
 The design is described in [docs/architecture.md](docs/architecture.md), and the reasoning behind each choice in the [decision records](docs/adr/).
 
 ```text
 server/                  the bento binary: composition root, router, auth middleware, email worker, end-to-end tests
-shared/kernel/           AppError, Actor and Permission, Clock, PageRequest (no I/O)
+shared/kernel/           AppError, Actor and the Authorizer port, Clock, PageRequest (no I/O)
 shared/platform/         configuration, logging, Postgres pool and migrations
 shared/web/              error mapping for REST and GraphQL, request extractors, the caller
 modules/identity/        authentication: credentials, sessions, email verification, password reset
-modules/access/          authorization: roles, the permissions they grant, who holds them
+modules/access/          authorization: IAM-style policies, roles, who holds them
 modules/notifications/   email outbox and delivery
 modules/users/           users and their profiles (keep and extend)
-modules/orders/          example module: ownership, permissions, a contract call (replace it)
+modules/orders/          example module: ownership, policies with conditions, a contract call (replace it)
 xtask/                   cargo xtask architecture | rename
 docs/                    architecture, conventions, testing, guides, decision records
 ```
@@ -154,6 +163,7 @@ docs/                    architecture, conventions, testing, guides, decision re
 | `cargo run -p server` | Run the API and the email worker |
 | `cargo run -p server -- migrate` | Apply migrations and exit |
 | `cargo run -p server -- grant-role <email> <role>` | Give a user a role, such as the first `admin` |
+| `cargo run -p server -- attach-policy <role> <policy>` | Attach a policy to a role; `detach-policy` takes it off. The way back after a lockout |
 | `cargo test --workspace` | Every test except Postgres; no database needed |
 | `cargo test --workspace -- --include-ignored` | Every test, with `DATABASE_URL` set to a running Postgres |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lint, as CI does |

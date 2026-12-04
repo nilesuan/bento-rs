@@ -19,8 +19,8 @@ impl OrdersQuery {
 
 #[Object]
 impl OrdersQuery {
-    /// One of your orders, or any order with `orders.read_any`. Null if
-    /// there is no such order you may read.
+    /// One order: one of yours, or any that a policy lets you read
+    /// (`orders:GetOrder`). Null if there is no such order you may read.
     async fn order(&self, ctx: &Context<'_>, id: Uuid) -> Result<Option<OrderDto>> {
         match self
             .use_cases
@@ -35,7 +35,8 @@ impl OrdersQuery {
     }
 
     /// A customer's orders, oldest first: yours when `customerId` is left
-    /// out. Another customer's orders need `orders.read_any`.
+    /// out. Another customer's orders need a policy that allows
+    /// `orders:ListOrders` for them.
     async fn orders(
         &self,
         ctx: &Context<'_>,
@@ -78,8 +79,9 @@ impl OrdersMutation {
         Ok(order.into())
     }
 
-    /// Cancels one of your orders, or any order with `orders.cancel_any`.
-    /// Fails with `CONFLICT` if it is already cancelled.
+    /// Cancels one of your orders, or any that a policy lets you cancel
+    /// (`orders:CancelOrder`). Fails with `CONFLICT` if it is already
+    /// cancelled.
     async fn cancel_order(&self, ctx: &Context<'_>, id: Uuid) -> Result<OrderDto> {
         let order = self
             .use_cases

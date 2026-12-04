@@ -1,19 +1,23 @@
 use std::sync::Arc;
 
-use kernel::{Actor, AppError, PageRequest};
-use users_domain::{UserRepository, permissions};
+use kernel::{Actor, AppError, Authorizer, PageRequest};
+use users_domain::{
+    UserRepository,
+    authorization::{ALL_USERS, LIST_USERS},
+};
 
 use crate::UserView;
 
-/// Lists users, oldest first. Needs [`permissions::LIST_USERS`].
+/// Lists users, oldest first. Needs `users:ListUsers` on `users:user/*`.
 #[derive(Clone)]
 pub struct ListUsers {
+    authorizer: Arc<dyn Authorizer>,
     users: Arc<dyn UserRepository>,
 }
 
 impl ListUsers {
-    pub fn new(users: Arc<dyn UserRepository>) -> Self {
-        Self { users }
+    pub fn new(authorizer: Arc<dyn Authorizer>, users: Arc<dyn UserRepository>) -> Self {
+        Self { authorizer, users }
     }
 
     pub async fn execute(
@@ -21,7 +25,9 @@ impl ListUsers {
         actor: &Actor,
         page: PageRequest,
     ) -> Result<Vec<UserView>, AppError> {
-        actor.require(permissions::LIST_USERS)?;
+        self.authorizer
+            .authorize(actor, &LIST_USERS.on(ALL_USERS))
+            .await?;
         let users = self.users.list(page).await?;
         Ok(users.iter().map(UserView::from).collect())
     }
@@ -29,23 +35,32 @@ impl ListUsers {
 
 #[cfg(test)]
 mod tests {
-    use kernel::ErrorKind;
+    use kernel::testing::FakeAuthorizer;
     use users_infrastructure::InMemoryUserRepository;
     use uuid::Uuid;
 
     use super::*;
 
     #[tokio::test]
-    async fn listing_users_needs_the_permission() {
-        let list = ListUsers::new(Arc::new(InMemoryUserRepository::default()));
-        let user = Actor::user(Uuid::now_v7(), Vec::<String>::new());
-        let admin = Actor::user(Uuid::now_v7(), ["*"]);
+    async fn listing_users_needs_a_policy_that_allows_it() {
+        let list = |authorizer| {
+            ListUsers::new(
+                Arc::new(authorizer),
+                Arc::new(InMemoryUserRepository::default()),
+            )
+        };
+        let user = Actor::user(Uuid::now_v7());
 
-        let err = list
+        let err = list(FakeAuthorizer::deny_all())
             .execute(&user, PageRequest::default())
             .await
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Forbidden);
-        assert!(list.execute(&admin, PageRequest::default()).await.is_ok());
+        assert_eq!(err.code(), "authorization.denied");
+        assert!(
+            list(FakeAuthorizer::allow_all())
+                .execute(&user, PageRequest::default())
+                .await
+                .is_ok()
+        );
     }
 }

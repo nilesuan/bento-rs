@@ -1,5 +1,5 @@
 use async_graphql::{Context, Object, Result};
-use kernel::{Actor, ErrorKind, PageRequest};
+use kernel::{ErrorKind, PageRequest};
 use users_application::UsersUseCases;
 use uuid::Uuid;
 use web::{graphql_actor, graphql_error};
@@ -23,20 +23,20 @@ impl UsersQuery {
     /// The signed-in user, or null when signed out.
     async fn me(&self, ctx: &Context<'_>) -> Result<Option<UserDto>> {
         let actor = graphql_actor(ctx);
-        let Actor::User { id, .. } = actor else {
+        let Some(id) = actor.user_id() else {
             return Ok(None);
         };
         let user = self
             .use_cases
             .get_user
-            .execute(actor, *id)
+            .execute(actor, id)
             .await
             .map_err(graphql_error)?;
         Ok(Some(user.into()))
     }
 
-    /// One user: yourself, or anyone with `users.read_any`. Null if there is
-    /// no such user you may read.
+    /// One user: yourself, or anyone a policy lets you read
+    /// (`users:GetUser`). Null if there is no such user you may read.
     async fn user(&self, ctx: &Context<'_>, id: Uuid) -> Result<Option<UserDto>> {
         match self
             .use_cases
@@ -50,7 +50,7 @@ impl UsersQuery {
         }
     }
 
-    /// Every user, oldest first. Needs `users.list`.
+    /// Every user, oldest first. Needs `users:ListUsers`.
     async fn users(
         &self,
         ctx: &Context<'_>,

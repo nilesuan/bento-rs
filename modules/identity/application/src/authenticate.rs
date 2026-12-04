@@ -10,7 +10,9 @@ use crate::IdentityPorts;
 /// this server did not sign or that has expired.
 ///
 /// It checks the signature and the expiry, not storage, so it costs no
-/// database query.
+/// database query. The token names the user only: what they may do is
+/// decided on each request by the `kernel::Authorizer`, from their roles'
+/// current policies.
 #[derive(Clone)]
 pub struct Authenticate {
     access_tokens: Arc<dyn AccessTokens>,
@@ -33,21 +35,20 @@ impl Authenticate {
         if claims.expires_at <= self.clock.now() {
             return Err(IdentityError::InvalidToken.into());
         }
-        Ok(Actor::user(claims.user_id, claims.grants))
+        Ok(Actor::user(claims.user_id))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use chrono::TimeDelta;
-    use kernel::{ErrorKind, Permission};
+    use kernel::ErrorKind;
 
     use crate::testing::Harness;
 
     #[tokio::test]
-    async fn the_actor_carries_the_grants_of_the_users_roles() {
+    async fn the_actor_is_the_signed_in_user() {
         let harness = Harness::new();
-        harness.grants.set(&["orders.*"]);
         let session = harness.sign_up("ada@example.com").await;
 
         let actor = harness
@@ -57,8 +58,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(actor.can(Permission::new("orders.read_any")));
-        assert!(!actor.can(Permission::new("users.list")));
+        assert_eq!(actor.user_id(), Some(session.user_id));
     }
 
     #[tokio::test]

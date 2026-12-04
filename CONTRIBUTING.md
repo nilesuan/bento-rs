@@ -26,7 +26,7 @@ CI already checks formatting, lints, tests, the dependency rule and the GraphQL 
 
 - Does it do what the issue asked, and nothing more?
 - Are the business rules in the domain and the use cases, rather than in handlers, resolvers or adapters?
-- Does every use case that reads or changes data check its caller (`&Actor`) first, and do the tests try the callers who must be refused: another user, someone without the permission, nobody signed in?
+- Does every use case that reads or changes data ask the authorizer about its caller (`&Actor`) first, and do the tests try the callers who must be refused: another user, someone no policy allows, nobody signed in? Does a new action have a place in a built-in policy, or a reason not to?
 - Do passwords, tokens and other secrets stay out of logs, `Debug` output and error messages?
 - Do the tests show the behaviour, or do they just execute the code?
 - Is every new dependency needed, and is it in the right layer?

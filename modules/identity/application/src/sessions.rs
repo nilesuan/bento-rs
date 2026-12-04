@@ -2,8 +2,7 @@ use std::{fmt, sync::Arc};
 
 use chrono::TimeDelta;
 use identity_domain::{
-    AccessClaims, AccessTokens, GrantedPermissions, RefreshToken, RefreshTokenRepository,
-    SecretToken, SessionId,
+    AccessClaims, AccessTokens, RefreshToken, RefreshTokenRepository, SecretToken, SessionId,
 };
 use kernel::{AppError, Clock};
 use uuid::Uuid;
@@ -13,9 +12,10 @@ use crate::IdentityPorts;
 /// How long tokens live. `server` reads them from the configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionSettings {
-    /// Also the longest a role change or sign-out takes to reach a client
-    /// that already holds an access token: they are not checked against
-    /// storage.
+    /// Also the longest a sign-out takes to reach a client that already
+    /// holds an access token: tokens are not checked against storage. Role
+    /// and policy changes apply at once, since the authorizer reads them on
+    /// every request.
     pub access_token_ttl: TimeDelta,
     /// How long a session lasts without being used.
     pub refresh_token_ttl: TimeDelta,
@@ -60,7 +60,6 @@ impl fmt::Debug for Session {
 pub(crate) struct SessionIssuer {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
     access_tokens: Arc<dyn AccessTokens>,
-    permissions: Arc<dyn GrantedPermissions>,
     clock: Arc<dyn Clock>,
     settings: SessionSettings,
 }
@@ -70,14 +69,13 @@ impl SessionIssuer {
         Self {
             refresh_tokens: ports.refresh_tokens.clone(),
             access_tokens: ports.access_tokens.clone(),
-            permissions: ports.permissions.clone(),
             clock: ports.clock.clone(),
             settings,
         }
     }
 
-    /// An access token carrying the user's current grants, and the next
-    /// refresh token of the session.
+    /// An access token naming the user, and the next refresh token of the
+    /// session.
     pub(crate) async fn issue(
         &self,
         user_id: Uuid,
@@ -85,10 +83,8 @@ impl SessionIssuer {
         email_verified: bool,
     ) -> Result<Session, AppError> {
         let now = self.clock.now();
-        let grants = self.permissions.grants_of(user_id).await?;
         let access_token = self.access_tokens.sign(&AccessClaims {
             user_id,
-            grants,
             issued_at: now,
             expires_at: now + self.settings.access_token_ttl,
         })?;

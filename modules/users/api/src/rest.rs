@@ -11,8 +11,8 @@ use crate::dto::UserDto;
 /// identity module (`POST /api/v1/auth/sign-up`).
 ///
 /// - `GET /api/v1/users/me` the signed-in user
-/// - `GET /api/v1/users/{id}` one user: yourself, or anyone with `users.read_any`
-/// - `GET /api/v1/users?limit&offset` every user, oldest first; needs `users.list`
+/// - `GET /api/v1/users/{id}` one user: yourself, or anyone a policy lets you read (`users:GetUser`)
+/// - `GET /api/v1/users?limit&offset` every user, oldest first (`users:ListUsers`)
 pub fn router(use_cases: UsersUseCases) -> Router {
     Router::new()
         .route("/api/v1/users", get(list_users))

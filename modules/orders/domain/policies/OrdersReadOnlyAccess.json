@@ -1,0 +1,11 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadAnyOrder",
+      "Effect": "Allow",
+      "Action": ["orders:GetOrder", "orders:ListOrders"],
+      "Resource": "orders:order/*"
+    }
+  ]
+}

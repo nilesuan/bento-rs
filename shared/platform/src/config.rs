@@ -26,6 +26,12 @@ pub struct HttpConfig {
     /// The address of the web app. Links in emails point there, and the
     /// web app posts their tokens to the API.
     pub web_url: String,
+    /// The header in which a trusted reverse proxy passes the client's
+    /// address, such as `X-Forwarded-For`; the server reads the rightmost
+    /// address, the one the proxy added. Unset, the client is the TCP peer,
+    /// which is right only when nothing sits in front of the server.
+    /// Policies test the result as `request:SourceIp`.
+    pub client_ip_header: Option<String>,
 }
 
 impl HttpConfig {
@@ -184,6 +190,7 @@ impl Config {
                     env.parse_or("APP_REQUEST_TIMEOUT_SECS", "30")?,
                 ),
                 web_url: env.parse_or("APP_WEB_URL", "http://localhost:3000")?,
+                client_ip_header: env.optional("APP_CLIENT_IP_HEADER"),
             },
             database: DatabaseConfig {
                 url: env.required("DATABASE_URL")?,
@@ -218,6 +225,11 @@ struct Env<F>(F);
 impl<F: Fn(&str) -> Option<String>> Env<F> {
     fn required(&self, name: &'static str) -> Result<String, ConfigError> {
         (self.0)(name).ok_or(ConfigError::Missing(name))
+    }
+
+    /// The value, unless the variable is unset or blank.
+    fn optional(&self, name: &'static str) -> Option<String> {
+        (self.0)(name).filter(|value| !value.trim().is_empty())
     }
 
     fn parse_or<T>(&self, name: &'static str, default: &str) -> Result<T, ConfigError>
@@ -256,6 +268,7 @@ mod tests {
         assert_eq!(config.http.addr().to_string(), "127.0.0.1:8080");
         assert_eq!(config.http.request_timeout, Duration::from_secs(30));
         assert_eq!(config.http.web_url, "http://localhost:3000");
+        assert_eq!(config.http.client_ip_header, None);
         assert_eq!(config.database.max_connections, 10);
         assert!(config.database.run_migrations);
         assert_eq!(config.log.format, LogFormat::Pretty);

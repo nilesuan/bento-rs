@@ -1,0 +1,11 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadAnyUser",
+      "Effect": "Allow",
+      "Action": ["users:GetUser", "users:ListUsers"],
+      "Resource": "users:user/*"
+    }
+  ]
+}

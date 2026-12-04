@@ -8,8 +8,7 @@ use kernel::{AppError, Clock};
 use crate::{IdentityPorts, Session, SessionSettings, sessions::SessionIssuer};
 
 /// Exchanges a refresh token for a new access token and a new refresh
-/// token. The access token carries the user's grants as they are now, so
-/// role changes take effect at the next refresh.
+/// token.
 ///
 /// Each refresh token works once. If a used one comes back, someone has a
 /// copy of it: the whole session is revoked, the thief's tokens and the

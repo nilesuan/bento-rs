@@ -5,6 +5,6 @@ mod dto;
 mod graphql;
 mod rest;
 
-pub use dto::RoleDto;
+pub use dto::{PolicyDto, PutPolicyRequest, PutRoleRequest, RoleDto};
 pub use graphql::{AccessMutation, AccessQuery};
 pub use rest::router;

@@ -1,28 +1,34 @@
-# 0009. Authorize in use cases, with roles granting permissions
+# 0009. Authorize in use cases, with IAM-style policies
 
 - Status: accepted
 - Date: 2026-12-04
 
 ## Context
 
-Use cases must decide what a caller may do: list every user, read someone else's order. Checks can live in middleware (per route), in handlers, or in use cases. Rules can be role-based or come from a policy engine (Cedar, OPA, Casbin). The caller's permissions can be looked up on each request or carried in the access token.
+Use cases must decide what a caller may do: list every user, read someone else's order, cancel an order over a certain amount. The rules should say **who** may do **what** to **which resources**, optionally **under which conditions** (whose order it is, its status, the time, the caller's address), and deny everything else. Admins must be able to change them at run time, without a deploy, and the language should be one that people and agents already know.
+
+Checks can live in middleware (per route), in handlers, or in use cases. Rules can be role-based, come from a policy engine (Cedar, OPA, Casbin), or follow AWS IAM, whose JSON policy grammar is widely known. A first draft of this module had roles grant permission strings (`orders.read_any`) carried in the access token. That draft never shipped: it could not express conditions or rules about one resource, and a role change waited for the token to expire.
 
 The module needs a name. "Authorization" is a reserved word in PostgreSQL, so a module of that name could not use it as its schema without quoting every query.
 
 ## Decision
 
-- `shared/kernel` defines the caller, `Actor`: `Anonymous`, `User { id, grants }`, or `System` for the command line and background jobs, never built from a request. It also defines `Permission`.
-- **Use cases decide.** Every use case that reads or changes data takes `&Actor` as its first argument and checks it there: `require_user`, `require(permission)`, `require_owner_or(owner, permission, not_found)`. Transports only pass the actor along. Rules then hold for REST and GraphQL alike, are unit-tested without HTTP, and can look at the data, which ownership checks need.
-- **Permissions** are named `<module>.<action>` and declared as constants in the module's domain that checks them (`orders_domain::permissions::READ_ANY_ORDER`). A grant is a permission, a module wildcard (`orders.*`) or `*`.
-- **Roles** are named sets of grants, defined in the access module's migrations so that changing what a role may do is reviewed like code. Users get and lose roles at run time, through the API (`access.manage`) or `bento grant-role`. The seeded roles are `admin` (`*`) and `support` (read users and orders).
-- **Grants travel in the access token**, copied from `access_contracts::PermissionDirectory` when it is issued. No request looks them up.
-- **Other people's data is invisible**: a user who may not see a resource gets its 404, not a 403, so nobody can probe which ids exist. Someone who may see it but not change it gets a 403.
+- **Use cases decide, through a port in the kernel.** `shared/kernel` defines the caller, `Actor` (anonymous, a user, or the system; with the address it called from), and `Authorizer`, the port that decides. Every use case that reads or changes data takes `&Actor` first and asks the authorizer before anything else: `authorize` (a 401 for anonymous callers, a 403 for others), or `authorize_or_hide` for someone's data, which turns the 403 into the resource's own 404, so nobody can probe which ids exist. Transports only pass the actor along. Rules then hold for REST and GraphQL alike and can look at the data. Modules depend on the kernel's port only; the access module implements it (`PolicyAuthorizer`), and `server` hands it to every module.
+- **Requests and policies use the IAM vocabulary.** A request is an action (`orders:CancelOrder`) on a resource (`orders:order/<id>`) with facts, the condition keys (`orders:CustomerId`, `orders:Status`). Policies are IAM JSON documents: `Version`, `Statement`, `Sid`, `Effect`, `Action`/`NotAction`, `Resource`/`NotResource` and `Condition`, with wildcards, the String, Numeric, Date, Bool, IP address and Null operators, `ForAnyValue:`/`ForAllValues:`, `…IfExists`, and variables such as `${principal:Id}`. `Principal` is refused: a policy applies to the roles it is attached to.
+- **Evaluation follows IAM.** Everything is denied unless a statement allows it, and a statement that denies it wins over any that allows it. The system actor (command line, background jobs) is allowed everything and is never built from a request.
+- **Global condition keys cannot be forged.** `principal:Id`, `principal:Role`, `request:CurrentTime` and `request:SourceIp` come from the authorizer, never from a use case's request.
+- **Modules declare what they can be asked.** Each module's domain has `authorization.rs`: its actions, resource types and condition keys, and the policies it ships, as JSON files in `domain/policies/` (`MODULE_ACCESS`). The access module checks every policy against these declarations when it is written, so a misspelt action or key is a 422, not a statement that silently never applies.
+- **Users hold roles; policies are attached to roles.** Every signed-in user also holds `authenticated`, and every caller without a token `anonymous`: these implicit roles cannot be given or taken. `admin` gets `AdministratorAccess` (everything); `support` gets the read-only policies of `users` and `orders`.
+- **Built-ins come from the code.** Built-in roles and policies are installed at startup: created when they are new, updated when the code changes them, detached and deleted when the code drops them. The API refuses to change them. A role's other policies, and the roles and policies that admins create, live in the database.
+- **Decisions are made on each request.** The access token says who the caller is, not what they may do. The authorizer reads the caller's roles and policies when it decides, so changes apply from the next request.
+- **The command line is the way in, and back.** `bento grant-role <email> admin` makes the first admin. `bento attach-policy` and `bento detach-policy` repair a lockout, such as `AdministratorAccess` detached from `admin`.
 - The module is called `access`, the other half of identity and access management.
 
 ## Consequences
 
-- Each use case states its own rule next to its code, with tests. The risk is a use case that forgets to check: the actor parameter makes the question visible, and AGENTS.md and review guard it.
-- A role change applies from the user's next access token, within its lifetime (15 minutes by default).
-- Tokens grow with the number of grants. Wildcards keep them small; many fine-grained grants would call for a lookup per request instead.
-- Rules beyond roles and ownership (amounts, time, relationships) are written in use cases. A policy engine could later sit behind `Actor::can` without changing callers.
-- New roles need a migration.
+- Each use case states its rule next to its code, with tests that use `kernel::testing::FakeAuthorizer`. The risk is a use case that forgets to ask: the `&Actor` parameter makes the question visible, and AGENTS.md and review guard it.
+- Admins can grant and restrict access without a deploy, down to one resource or condition, and revoking access does not wait for tokens to expire.
+- Every authorized call reads the caller's policies: one indexed query. A cache can be put in front of `PolicySource` later, without touching use cases.
+- Admins can lock themselves out with a `Deny`; the command line is the way back.
+- The grammar is a subset of IAM. Documents written for AWS need their actions and resources rewritten, and their `Principal` removed.
+- A new module registers its `MODULE_ACCESS` in `server::modules::catalog()`; otherwise policies that name its actions are refused.

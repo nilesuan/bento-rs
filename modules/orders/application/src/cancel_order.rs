@@ -1,41 +1,66 @@
 use std::sync::Arc;
 
-use kernel::{Actor, AppError, Clock};
-use orders_domain::{OrderError, OrderId, OrderRepository, permissions};
+use kernel::{Actor, AppError, Authorizer, Clock, denied};
+use orders_domain::{
+    OrderError, OrderId, OrderRepository,
+    authorization::{self, CANCEL_ORDER, GET_ORDER, on_order},
+};
 use uuid::Uuid;
 
 use crate::OrderView;
 
-/// Cancels an order. Customers may cancel their own; anyone else needs
-/// [`permissions::CANCEL_ANY_ORDER`]. Fails with `orders.already_cancelled`
-/// the second time.
+/// Cancels an order. Needs `orders:CancelOrder` on `orders:order/<id>`,
+/// with the order's facts: customers cancel their own through
+/// `OrdersSelfService`. Fails with `orders.already_cancelled` the second
+/// time.
 ///
-/// Someone who may see the order but not cancel it (support staff, with
-/// [`permissions::READ_ANY_ORDER`]) is told so (403); to anyone else
-/// another customer's order does not exist (404).
+/// Someone who may read the order but not cancel it (support staff, with
+/// `OrdersReadOnlyAccess`) is told so (403); to anyone else the order does
+/// not exist (404).
 #[derive(Clone)]
 pub struct CancelOrder {
+    authorizer: Arc<dyn Authorizer>,
     orders: Arc<dyn OrderRepository>,
     clock: Arc<dyn Clock>,
 }
 
 impl CancelOrder {
-    pub fn new(orders: Arc<dyn OrderRepository>, clock: Arc<dyn Clock>) -> Self {
-        Self { orders, clock }
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        orders: Arc<dyn OrderRepository>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            authorizer,
+            orders,
+            clock,
+        }
     }
 
     pub async fn execute(&self, actor: &Actor, id: Uuid) -> Result<OrderView, AppError> {
-        actor.require_authenticated()?;
-        let mut order = self
-            .orders
-            .find_by_id(OrderId::from_uuid(id))
-            .await?
-            .ok_or(OrderError::NotFound)?;
-        let owner = order.customer_id().as_uuid();
-        if !actor.is(owner) && !actor.can(permissions::CANCEL_ANY_ORDER) {
-            actor.require_owner_or(owner, permissions::READ_ANY_ORDER, OrderError::NotFound)?;
-            actor.require(permissions::CANCEL_ANY_ORDER)?;
+        let id = OrderId::from_uuid(id);
+        let order = self.orders.find_by_id(id).await?;
+        let request = match &order {
+            Some(order) => on_order(CANCEL_ORDER, order),
+            None => CANCEL_ORDER.on(authorization::order(id)),
+        };
+        let decision = self.authorizer.decide(actor, &request).await?;
+        if !decision.is_allowed() {
+            let may_read = match &order {
+                Some(order) => self
+                    .authorizer
+                    .decide(actor, &on_order(GET_ORDER, order))
+                    .await?
+                    .is_allowed(),
+                None => false,
+            };
+            return Err(if may_read || actor.is_anonymous() {
+                denied(actor, &request, decision)
+            } else {
+                OrderError::NotFound.into()
+            });
         }
+        let mut order = order.ok_or(OrderError::NotFound)?;
         order.cancel(self.clock.now())?;
         self.orders.update(&order).await?;
         Ok(OrderView::from(&order))
@@ -44,90 +69,70 @@ impl CancelOrder {
 
 #[cfg(test)]
 mod tests {
-    use kernel::ErrorKind;
+    use kernel::testing::FakeAuthorizer;
     use orders_domain::OrderStatus;
     use orders_infrastructure::InMemoryOrderRepository;
 
     use super::*;
-    use crate::{
-        PlaceOrder, PlaceOrderInput,
-        testing::{KnownCustomers, clock, customer},
-    };
+    use crate::testing::{clock, customer, stored_order};
 
-    async fn placed_order(orders: Arc<InMemoryOrderRepository>, customer_id: Uuid) -> Uuid {
-        PlaceOrder::new(
-            orders,
-            Arc::new(KnownCustomers(vec![customer_id])),
-            Arc::new(clock()),
-        )
-        .execute(&customer(customer_id), PlaceOrderInput { total_cents: 100 })
-        .await
-        .unwrap()
-        .id
+    fn cancel(authorizer: FakeAuthorizer, orders: &Arc<InMemoryOrderRepository>) -> CancelOrder {
+        CancelOrder::new(Arc::new(authorizer), orders.clone(), Arc::new(clock()))
     }
 
     #[tokio::test]
-    async fn cancels_an_order_once() {
+    async fn cancels_an_order_once_asking_with_its_facts() {
         let orders = Arc::new(InMemoryOrderRepository::default());
         let ada = Uuid::now_v7();
-        let id = placed_order(orders.clone(), ada).await;
-        let cancel = CancelOrder::new(orders, Arc::new(clock()));
+        let order = stored_order(&orders, ada).await;
+        let authorizer = Arc::new(FakeAuthorizer::allow_all());
+        let cancel = CancelOrder::new(authorizer.clone(), orders, Arc::new(clock()));
+        let id = order.id().as_uuid();
 
         let cancelled = cancel.execute(&customer(ada), id).await.unwrap();
-        assert_eq!(cancelled.status, OrderStatus::Cancelled);
+        let again = cancel.execute(&customer(ada), id).await.unwrap_err();
 
-        let err = cancel.execute(&customer(ada), id).await.unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Conflict);
-        assert_eq!(err.code(), "orders.already_cancelled");
+        assert_eq!(cancelled.status, OrderStatus::Cancelled);
+        assert_eq!(again.code(), "orders.already_cancelled");
+        assert_eq!(authorizer.asked()[0], on_order(CANCEL_ORDER, &order));
     }
 
     #[tokio::test]
-    async fn other_customers_cannot_cancel_it() {
+    async fn callers_who_may_read_the_order_are_told_they_may_not_cancel_it() {
         let orders = Arc::new(InMemoryOrderRepository::default());
-        let id = placed_order(orders.clone(), Uuid::now_v7()).await;
-        let cancel = CancelOrder::new(orders, Arc::new(clock()));
+        let order = stored_order(&orders, Uuid::now_v7()).await;
+        let support = cancel(
+            FakeAuthorizer::allowing(|_, request| request.action() == GET_ORDER),
+            &orders,
+        );
 
-        let err = cancel
+        let err = support
+            .execute(&customer(Uuid::now_v7()), order.id().as_uuid())
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), "authorization.denied");
+    }
+
+    #[tokio::test]
+    async fn to_everyone_else_the_order_does_not_exist() {
+        let orders = Arc::new(InMemoryOrderRepository::default());
+        let id = stored_order(&orders, Uuid::now_v7()).await.id().as_uuid();
+        let denied = cancel(FakeAuthorizer::deny_all(), &orders);
+        let allowed = cancel(FakeAuthorizer::allow_all(), &orders);
+
+        let stranger = denied
             .execute(&customer(Uuid::now_v7()), id)
             .await
             .unwrap_err();
-
-        assert_eq!(err.code(), "orders.not_found");
-    }
-
-    #[tokio::test]
-    async fn staff_who_may_only_read_orders_are_told_they_cannot_cancel() {
-        let orders = Arc::new(InMemoryOrderRepository::default());
-        let id = placed_order(orders.clone(), Uuid::now_v7()).await;
-        let cancel = CancelOrder::new(orders, Arc::new(clock()));
-        let staff = |grant: &str| Actor::user(Uuid::now_v7(), [grant]);
-
-        let support = cancel
-            .execute(&staff("orders.read_any"), id)
-            .await
-            .unwrap_err();
-        assert_eq!(support.kind(), ErrorKind::Forbidden);
-        assert_eq!(support.code(), "authorization.denied");
-
-        let manager = cancel
-            .execute(&staff("orders.cancel_any"), id)
-            .await
-            .unwrap();
-        assert_eq!(manager.status, OrderStatus::Cancelled);
-    }
-
-    #[tokio::test]
-    async fn an_unknown_order_is_not_found() {
-        let cancel = CancelOrder::new(
-            Arc::new(InMemoryOrderRepository::default()),
-            Arc::new(clock()),
-        );
-
-        let err = cancel
+        let anonymous = denied.execute(&Actor::anonymous(), id).await.unwrap_err();
+        let missing = allowed
             .execute(&customer(Uuid::now_v7()), Uuid::now_v7())
             .await
             .unwrap_err();
 
-        assert_eq!(err.code(), "orders.not_found");
+        assert_eq!(stranger.code(), "orders.not_found");
+        assert_eq!(anonymous.code(), "authentication.required");
+        assert_eq!(missing.code(), "orders.not_found");
     }
 }

@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::AccessError;
+use crate::{AccessError, PolicyName, policy::check_description};
 
 /// A role's name: lower-case letters, digits and underscores, starting with
 /// a letter, at most 63 characters. Matches the check in the migration.
@@ -8,6 +8,11 @@ use crate::AccessError;
 pub struct RoleName(String);
 
 impl RoleName {
+    /// Held by every signed-in user, without being given.
+    pub const AUTHENTICATED: &'static str = "authenticated";
+    /// Held by every caller without an access token, without being given.
+    pub const ANONYMOUS: &'static str = "anonymous";
+
     pub fn parse(raw: &str) -> Result<Self, AccessError> {
         let valid = raw.len() <= 63
             && raw.starts_with(|c: char| c.is_ascii_lowercase())
@@ -21,6 +26,20 @@ impl RoleName {
         }
     }
 
+    pub fn authenticated() -> Self {
+        Self(Self::AUTHENTICATED.to_owned())
+    }
+
+    pub fn anonymous() -> Self {
+        Self(Self::ANONYMOUS.to_owned())
+    }
+
+    /// Whether callers hold the role by what they are (signed in or not)
+    /// rather than by being given it. Nobody can be given or lose it.
+    pub fn is_implicit(&self) -> bool {
+        self.0 == Self::AUTHENTICATED || self.0 == Self::ANONYMOUS
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -32,23 +51,85 @@ impl fmt::Display for RoleName {
     }
 }
 
-/// A named set of grants. Roles are defined in the module's migrations, so
-/// there is no way to create one at run time.
+/// A role: who a set of policies applies to. Users are given roles; every
+/// signed-in user also holds `authenticated`, and every anonymous caller
+/// `anonymous`.
+///
+/// Built-in roles come from the code and cannot be changed or deleted, but
+/// admins may attach and detach their policies and give them to users.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Role {
     name: RoleName,
     description: String,
-    grants: Vec<String>,
+    built_in: bool,
+    policies: Vec<PolicyName>,
 }
 
 impl Role {
-    /// Rebuilds a role from storage. For repository adapters only.
-    pub fn restore(name: RoleName, description: impl Into<String>, grants: Vec<String>) -> Self {
+    /// A role made by an admin, with no policies yet. The implicit roles
+    /// are built in, so their names are taken.
+    pub fn create(name: RoleName, description: &str) -> Result<Self, AccessError> {
+        if name.is_implicit() {
+            return Err(AccessError::BuiltInRole);
+        }
+        check_description(description)?;
+        Ok(Self {
+            name,
+            description: description.to_owned(),
+            built_in: false,
+            policies: Vec::new(),
+        })
+    }
+
+    /// A role that ships with the code.
+    pub fn built_in(name: RoleName, description: &str) -> Self {
         Self {
             name,
-            description: description.into(),
-            grants,
+            description: description.to_owned(),
+            built_in: true,
+            policies: Vec::new(),
         }
+    }
+
+    /// Rebuilds a role from storage. For repository adapters only.
+    pub fn restore(
+        name: RoleName,
+        description: String,
+        built_in: bool,
+        mut policies: Vec<PolicyName>,
+    ) -> Self {
+        policies.sort();
+        policies.dedup();
+        Self {
+            name,
+            description,
+            built_in,
+            policies,
+        }
+    }
+
+    /// Changes the description. Built-in roles refuse.
+    pub fn describe(&mut self, description: &str) -> Result<(), AccessError> {
+        if self.built_in {
+            return Err(AccessError::BuiltInRole);
+        }
+        check_description(description)?;
+        self.description = description.to_owned();
+        Ok(())
+    }
+
+    /// Marks the role built in (it ships with the code) or not, with the
+    /// code's description. Returns whether anything changed.
+    pub fn sync_built_in(&mut self, built_in: Option<&str>) -> bool {
+        let before = (self.built_in, self.description.clone());
+        match built_in {
+            Some(description) => {
+                self.built_in = true;
+                description.clone_into(&mut self.description);
+            }
+            None => self.built_in = false,
+        }
+        before != (self.built_in, self.description.clone())
     }
 
     pub fn name(&self) -> &RoleName {
@@ -59,9 +140,14 @@ impl Role {
         &self.description
     }
 
-    /// Permission names (`users.list`) or wildcards (`orders.*`, `*`).
-    pub fn grants(&self) -> &[String] {
-        &self.grants
+    pub fn is_built_in(&self) -> bool {
+        self.built_in
+    }
+
+    /// The policies attached to the role, by name. Attach and detach them
+    /// through the [`RoleRepository`](crate::RoleRepository).
+    pub fn policies(&self) -> &[PolicyName] {
+        &self.policies
     }
 }
 
@@ -88,5 +174,32 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn authenticated_and_anonymous_are_implicit() {
+        assert!(RoleName::authenticated().is_implicit());
+        assert!(RoleName::anonymous().is_implicit());
+        assert!(!RoleName::parse("admin").unwrap().is_implicit());
+    }
+
+    #[test]
+    fn admins_cannot_make_an_implicit_role() {
+        assert_eq!(
+            Role::create(RoleName::authenticated(), ""),
+            Err(AccessError::BuiltInRole)
+        );
+        assert!(Role::create(RoleName::parse("auditor").unwrap(), "Reads logs.").is_ok());
+    }
+
+    #[test]
+    fn built_in_roles_keep_their_description() {
+        let mut role = Role::built_in(RoleName::parse("support").unwrap(), "Support staff.");
+        assert_eq!(role.describe("Anything"), Err(AccessError::BuiltInRole));
+
+        assert!(!role.sync_built_in(Some("Support staff.")));
+        assert!(role.sync_built_in(None));
+        role.describe("Now ours").unwrap();
+        assert_eq!(role.description(), "Now ours");
     }
 }

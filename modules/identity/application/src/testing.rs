@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
-use identity_domain::{Account, GrantedPermissions, IdentityMailer, SecretToken, UserAccounts};
+use identity_domain::{Account, IdentityMailer, SecretToken, UserAccounts};
 use identity_infrastructure::{
     Argon2PasswordHasher, InMemoryCredentialRepository, InMemoryOneTimeTokenRepository,
     InMemoryRefreshTokenRepository, JwtAccessTokens,
@@ -56,23 +56,6 @@ impl UserAccounts for Accounts {
             .all()
             .into_iter()
             .find(|account| account.email.eq_ignore_ascii_case(email)))
-    }
-}
-
-/// Stands in for the access module: every user gets the same grants.
-#[derive(Default)]
-pub struct Grants(Mutex<Vec<String>>);
-
-impl Grants {
-    pub fn set(&self, grants: &[&str]) {
-        *self.0.lock().unwrap() = grants.iter().map(|grant| (*grant).to_owned()).collect();
-    }
-}
-
-#[async_trait]
-impl GrantedPermissions for Grants {
-    async fn grants_of(&self, _user_id: Uuid) -> Result<Vec<String>, AppError> {
-        Ok(self.0.lock().unwrap().clone())
     }
 }
 
@@ -132,7 +115,6 @@ impl IdentityMailer for Mailer {
 pub struct Harness {
     pub use_cases: IdentityUseCases,
     pub accounts: Arc<Accounts>,
-    pub grants: Arc<Grants>,
     pub mailer: Arc<Mailer>,
     ports: IdentityPorts,
     now: DateTime<Utc>,
@@ -142,7 +124,6 @@ impl Harness {
     pub fn new() -> Self {
         let now = SystemClock.now();
         let accounts = Arc::new(Accounts::default());
-        let grants = Arc::new(Grants::default());
         let mailer = Arc::new(Mailer::default());
         let ports = IdentityPorts {
             credentials: Arc::new(InMemoryCredentialRepository::default()),
@@ -153,14 +134,12 @@ impl Harness {
                 JwtAccessTokens::new(b"a test secret, at least 32 bytes long", "test").unwrap(),
             ),
             accounts: accounts.clone(),
-            permissions: grants.clone(),
             mailer: mailer.clone(),
             clock: Arc::new(FixedClock(now)),
         };
         Self {
             use_cases: IdentityUseCases::new(&ports, SessionSettings::default()),
             accounts,
-            grants,
             mailer,
             ports,
             now,

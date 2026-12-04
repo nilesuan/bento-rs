@@ -1,6 +1,8 @@
+use std::net::{IpAddr, SocketAddr};
+
 use axum::{
-    extract::{Request, State},
-    http::{HeaderValue, StatusCode, header},
+    extract::{ConnectInfo, Request, State},
+    http::{HeaderName, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -8,8 +10,28 @@ use identity_application::Authenticate;
 use kernel::{Actor, ErrorKind};
 use web::ApiError;
 
+/// Where the caller's address comes from, for policies that test
+/// `request:SourceIp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientIp {
+    /// The TCP peer. Right when clients connect to the server directly;
+    /// behind a proxy it is the proxy's address.
+    Peer,
+    /// The rightmost address in this header, the one a trusted reverse
+    /// proxy added (`X-Forwarded-For`, `X-Real-IP`). Only trust a header
+    /// that the proxy always sets: a client can send any header it likes.
+    Header(HeaderName),
+}
+
+/// What [`resolve_actor`] needs.
+#[derive(Clone)]
+pub struct Auth {
+    pub authenticate: Authenticate,
+    pub client_ip: ClientIp,
+}
+
 /// Works out who is calling from the `Authorization: Bearer <access token>`
-/// header and stores the [`Actor`] in the request, where
+/// header, and from where, and stores the [`Actor`] in the request, where
 /// `web::CurrentActor` and the GraphQL handler find it.
 ///
 /// A request without the header is anonymous. So is one whose token is
@@ -17,20 +39,16 @@ use web::ApiError;
 /// as signing in or refreshing must keep working when a client sends a
 /// stale token. Such a request that ends in a 401 says why, in the
 /// `WWW-Authenticate` header (RFC 6750).
-pub async fn resolve_actor(
-    State(authenticate): State<Authenticate>,
-    mut request: Request,
-    next: Next,
-) -> Response {
+pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next: Next) -> Response {
     let mut token_refused = false;
     let actor = match request.headers().get(header::AUTHORIZATION) {
-        None => Actor::Anonymous,
+        None => Actor::anonymous(),
         Some(value) => match bearer_token(value) {
             None => {
                 token_refused = true;
-                Actor::Anonymous
+                Actor::anonymous()
             }
-            Some(token) => match authenticate.execute(token).await {
+            Some(token) => match auth.authenticate.execute(token).await {
                 Ok(actor) => actor,
                 Err(err) if err.kind() == ErrorKind::Internal => {
                     return ApiError(err).into_response();
@@ -41,10 +59,14 @@ pub async fn resolve_actor(
                         "access token refused; caller is anonymous"
                     );
                     token_refused = true;
-                    Actor::Anonymous
+                    Actor::anonymous()
                 }
             },
         },
+    };
+    let actor = match source_ip(&auth.client_ip, &request) {
+        Some(ip) => actor.with_source_ip(ip),
+        None => actor,
     };
     request.extensions_mut().insert(actor);
 
@@ -58,6 +80,20 @@ pub async fn resolve_actor(
     response
 }
 
+/// The caller's address, if it is known.
+fn source_ip(client_ip: &ClientIp, request: &Request) -> Option<IpAddr> {
+    match client_ip {
+        ClientIp::Peer => request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(peer)| peer.ip()),
+        ClientIp::Header(name) => {
+            let last = request.headers().get_all(name).iter().next_back()?;
+            last.to_str().ok()?.rsplit(',').next()?.trim().parse().ok()
+        }
+    }
+}
+
 /// The token in `Bearer <token>`. The scheme is case-insensitive (RFC 9110).
 fn bearer_token(value: &HeaderValue) -> Option<&str> {
     let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
@@ -68,6 +104,34 @@ fn bearer_token(value: &HeaderValue) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_rightmost_address_of_the_proxy_header() {
+        let forwarded = HeaderName::from_static("x-forwarded-for");
+        let header = ClientIp::Header(forwarded.clone());
+        let request = |values: &[&str]| {
+            let mut request = Request::new(axum::body::Body::empty());
+            for value in values {
+                request
+                    .headers_mut()
+                    .append(forwarded.clone(), HeaderValue::from_str(value).unwrap());
+            }
+            request
+        };
+
+        let ip = |values: &[&str]| source_ip(&header, &request(values)).map(|ip| ip.to_string());
+        assert_eq!(
+            ip(&["198.51.100.1, 203.0.113.7"]).as_deref(),
+            Some("203.0.113.7")
+        );
+        assert_eq!(
+            ip(&["198.51.100.1", "2001:db8::1"]).as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(ip(&["unknown"]), None);
+        assert_eq!(ip(&[]), None);
+        assert_eq!(source_ip(&ClientIp::Peer, &request(&["203.0.113.7"])), None);
+    }
 
     #[test]
     fn reads_bearer_tokens_only() {

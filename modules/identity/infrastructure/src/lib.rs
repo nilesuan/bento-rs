@@ -2,12 +2,10 @@
 //!
 //! - Passwords: [`Argon2PasswordHasher`]. Access tokens: [`JwtAccessTokens`].
 //! - Stores: `Pg*Repository` (Postgres) and `InMemory*Repository`.
-//! - Other modules, through their contracts: [`UsersAccounts`] (users),
-//!   [`AccessGrantedPermissions`] (access) and
+//! - Other modules, through their contracts: [`UsersAccounts`] (users) and
 //!   [`NotificationsIdentityMailer`] (notifications), which writes the
 //!   emails.
 
-mod access;
 mod jwt;
 mod mailer;
 mod memory;
@@ -15,7 +13,6 @@ mod passwords;
 mod postgres;
 mod users;
 
-pub use access::AccessGrantedPermissions;
 pub use jwt::{AccessTokenSetupError, JwtAccessTokens};
 pub use mailer::NotificationsIdentityMailer;
 pub use memory::{

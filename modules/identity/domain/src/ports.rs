@@ -85,8 +85,6 @@ pub trait PasswordHasher: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessClaims {
     pub user_id: Uuid,
-    /// The grants of the user's roles when the token was issued.
-    pub grants: Vec<String>,
     pub issued_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
@@ -120,13 +118,6 @@ pub trait UserAccounts: Send + Sync {
 
     /// `None` when no user has this email, in any letter case.
     async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError>;
-}
-
-/// What a user may do: the grants of their roles. Implemented on top of the
-/// access module's contract.
-#[async_trait]
-pub trait GrantedPermissions: Send + Sync {
-    async fn grants_of(&self, user_id: Uuid) -> Result<Vec<String>, AppError>;
 }
 
 /// Sends the identity module's emails. Implemented on top of the

@@ -6,8 +6,8 @@ Instructions for AI coding agents working in this repository. Codex, Cursor, Cop
 
 bento-rs is a boilerplate for Rust APIs: a **modular monolith** shipped as one binary (`bento`), made of **clean-architecture modules**, serving **REST and GraphQL** from the same use cases.
 
-- `identity` (authentication: sign-up, sign-in, sessions, email verification, password reset), `access` (authorization: roles and permissions) and `notifications` (email through an outbox) are building blocks that projects keep.
-- `users` and `orders` are examples that show every pattern, including ownership and permission checks. New projects keep and extend `users`, and replace `orders` with their own modules.
+- `identity` (authentication: sign-up, sign-in, sessions, email verification, password reset), `access` (authorization: IAM-style policies, attached to roles) and `notifications` (email through an outbox) are building blocks that projects keep.
+- `users` and `orders` are examples that show every pattern, including ownership and policies with conditions. New projects keep and extend `users`, and replace `orders` with their own modules.
 
 Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tracing.
 
@@ -26,6 +26,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Run the server | `docker compose up -d && cp .env.example .env && cargo run -p server` |
 | Apply migrations and exit | `cargo run -p server -- migrate` |
 | Give a user a role (the first admin) | `cargo run -p server -- grant-role ada@example.com admin` |
+| Repair access after a lockout | `cargo run -p server -- attach-policy admin AdministratorAccess`, or `detach-policy <role> <policy>` |
 | Read the emails the server sent | <http://localhost:8025> (Mailpit, started by `docker compose up -d`) |
 
 Before you call a change done, run fmt, clippy and the tests. CI runs the same commands and rejects any failure.
@@ -36,22 +37,24 @@ Before you call a change done, run fmt, clippy and the tests. CI runs the same c
 server/                  the binary and composition root
   src/modules.rs         wiring: which adapter implements each port
   src/app.rs             HTTP router, middleware, health probes
-  src/auth.rs            middleware: access token -> kernel::Actor for each request
+  src/auth.rs            middleware: access token and address -> kernel::Actor for each request
   src/worker.rs          background delivery of queued notifications
   src/graphql.rs         the GraphQL schema, merged from every module
   schema.graphql         GraphQL schema snapshot (generated, committed)
   tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
-shared/kernel/           AppError and ErrorKind, Actor and Permission, Clock, PageRequest. No I/O.
+shared/kernel/           AppError and ErrorKind, Actor and the Authorizer port, Clock, PageRequest. No I/O.
 shared/platform/         configuration (env vars), telemetry, Postgres pool and migration runner
 shared/web/              problem-details errors, GraphQL error mapping, Json/Path/Query extractors, CurrentActor
 modules/identity/        authentication: credentials, sessions, email links
-modules/access/          authorization: roles, the permissions they grant, who holds them
+modules/access/          authorization: IAM-style policies, roles, who holds them; implements Authorizer
 modules/notifications/   email outbox and delivery (SMS and push later)
 modules/users/           example: users (extend it)
-modules/orders/          example: private data, ownership and permission checks (replace it)
+modules/orders/          example: private data, ownership, policies with conditions (replace it)
 modules/<module>/
   contracts/             the module's public interface; the only crate other modules may use (optional)
-  domain/                entities, value objects, domain errors and their codes, ports (traits), permissions.rs
+  domain/                entities, value objects, domain errors and their codes, ports (traits),
+                         authorization.rs (actions, resources, condition keys: MODULE_ACCESS)
+  domain/policies/       the module's built-in policies, IAM JSON
   application/           use cases, one file each, bundled in <Module>UseCases
   infrastructure/        port implementations (Postgres and in-memory), migrations/, sqlx.toml
   api/                   REST routes (rest.rs), GraphQL resolvers (graphql.rs), wire types (dto.rs)
@@ -75,31 +78,31 @@ The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), cli
 10. **Migrations are append-only.** Never edit a migration that has been merged. Add a new one named `<UTC timestamp>_<description>.sql` (`date -u +%Y%m%d%H%M%S`).
 11. **No `unwrap()` outside tests** (clippy enforces this). Use `?`, or `expect("why this cannot fail")` for real invariants.
 12. **Every implementation of a port behaves the same.** When you change a port, update the Postgres and the in-memory adapter, with tests for both.
-13. **Use cases authorize.** A use case that reads or changes data takes `actor: &Actor` as its first argument and checks it before anything else: `actor.require_user()?` for the signed-in user, `actor.require(permissions::X)?` for a permission, `actor.require_owner_or(owner, permissions::X, NotFound)?` for someone's data. Take the acting user from the actor, never from a request field. Handlers pass `CurrentActor`, resolvers pass `graphql_actor(ctx)`. Permissions are `<module>.<action>` constants in the module's `domain/src/permissions.rs`; roles that grant them are defined in `modules/access/infrastructure/migrations/`. See [docs/architecture.md](docs/architecture.md#security).
+13. **Use cases authorize.** A use case that reads or changes data takes `actor: &Actor` as its first argument and asks its `Authorizer` before anything else: `self.authorizer.authorize(actor, &ACTION.on(resource)).await?`, or `authorize_or_hide(actor, &request, NotFound)` for someone's data, so that callers who may not see it get its 404. Take the acting user from the actor, never from a request field. Handlers pass `CurrentActor`, resolvers pass `graphql_actor(ctx)`. Actions, resource types and condition keys are declared in the module's `domain/src/authorization.rs` (`MODULE_ACCESS`). Who may do what is decided by policies, never by code that checks roles. See [docs/architecture.md](docs/architecture.md#security).
 14. **Secrets stay secret.** Passwords and tokens are stored only as hashes, never logged, and never in a `Debug` output: types that hold one implement `Debug` by hand and redact it.
 
 ## Recipes
 
 ### Add a use case
 
-1. **Domain**: add the behaviour to the entity. Add any new error variant together with its code in the `From<…Error> for AppError` impl. Add a port method if you need new data, and a permission in `permissions.rs` if someone other than the owner may do it.
+1. **Domain**: add the behaviour to the entity. Add any new error variant together with its code in the `From<…Error> for AppError` impl. Add a port method if you need new data. Declare the use case's action in `authorization.rs` (see "Add an action or a policy").
 2. **Infrastructure**: implement new port methods in both `postgres.rs` and `memory.rs`. Add a migration if the schema changes.
-3. **Application**: add `src/<verb_noun>.rs` with a `VerbNoun` struct, `new(…)` and `async fn execute(&self, actor: &Actor, …) -> Result<_, AppError>` that checks the actor first (rule 13), plus unit tests that use the in-memory adapters: one for each kind of caller (owner, permission holder, other user, anonymous). Register it in `<Module>UseCases`.
+3. **Application**: add `src/<verb_noun>.rs` with a `VerbNoun` struct, `new(…)` and `async fn execute(&self, actor: &Actor, …) -> Result<_, AppError>` that checks the actor first (rule 13), plus unit tests that use the in-memory adapters and `kernel::testing::FakeAuthorizer`: what the use case asks (`asked()`), and what a caller gets when the answer is no (403, or the 404 of someone's data; 401 when anonymous). Register it in `<Module>UseCases`.
 4. **API**: add a handler and route in `rest.rs` (take `CurrentActor`), a field in `graphql.rs` (use `graphql_actor(ctx)`) and wire types in `dto.rs`.
 5. **Tests**: end to end in `server/tests/api/`. New SQL also gets Postgres tests in `infrastructure/tests/postgres.rs`.
 6. If the GraphQL schema changed, run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` and commit `server/schema.graphql`.
 
 Walkthrough with code: [docs/guides/add-a-use-case.md](docs/guides/add-a-use-case.md).
 
-### Add a permission or a role
+### Add an action or a policy
 
-1. Declare the permission in the checking module: `pub const EXPORT_ORDERS: Permission = Permission::new("orders.export");` in `domain/src/permissions.rs`, and check it in the use case.
-2. To grant it to a role, add a migration in `modules/access/infrastructure/migrations/` (`UPDATE access.roles SET grants = array_append(grants, 'orders.export') WHERE name = 'support';`, or an `INSERT` for a new role) and mirror it in `default_roles()` in `modules/access/infrastructure/src/memory.rs`. A Postgres test checks that the two agree.
-3. Users get roles through `PUT /api/v1/users/{id}/roles/{role}` (needs `access.manage`) or `bento grant-role <email> <role>`. A grant reaches a user's access token when they next refresh or sign in.
+1. Declare the action in the checking module's `domain/src/authorization.rs` (`pub const EXPORT_ORDERS: Action = Action::new("orders:ExportOrders");`), add it to `MODULE_ACCESS.actions`, and ask for it in the use case. A new kind of resource goes in `resource_types`, a new fact that policies may test in `condition_keys`.
+2. To let users do it by default, allow it in a built-in policy: a JSON file in `domain/policies/`, listed in `MODULE_ACCESS.policies` with the roles it is attached to (`attach_to`). Every signed-in user holds `authenticated`, and callers without a token `anonymous`. The next startup installs the change. Admins hold `AdministratorAccess`, which allows everything.
+3. The rest is run-time data. Admins write policies (`PUT /api/v1/policies/{name}`), create roles (`PUT /api/v1/roles/{role}`), attach policies to roles (`PUT /api/v1/roles/{role}/policies/{policy}`) and give users roles (`PUT /api/v1/users/{id}/roles/{role}`, or `bento grant-role <email> <role>`). Changes apply from the caller's next request.
 
 ### Add a module
 
-Follow [docs/guides/add-a-module.md](docs/guides/add-a-module.md). In short: copy `modules/orders` and rename it, give it its own schema in `sqlx.toml`, register its crates in the root `Cargo.toml`, then wire it into `server/src/modules.rs`, `app.rs` and `graphql.rs`.
+Follow [docs/guides/add-a-module.md](docs/guides/add-a-module.md). In short: copy `modules/orders` and rename it, give it its own schema in `sqlx.toml`, register its crates in the root `Cargo.toml`, then wire it into `server/src/modules.rs` (its `MODULE_ACCESS` goes in `catalog()`), `app.rs` and `graphql.rs`.
 
 ### Add a dependency
 
@@ -122,5 +125,6 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 - Put business logic in handlers, resolvers or adapters.
 - Commit `.env` or any secret.
 - Decide who may do something in a handler or resolver, or trust a user id sent in a request to say who is acting.
-- Build `Actor::System` from anything a request sent.
+- Build `Actor::system()` from anything a request sent.
+- Check a caller's roles in code (`if admin { … }`). Ask the authorizer, and let policies decide.
 - Mix unrelated changes in one pull request.

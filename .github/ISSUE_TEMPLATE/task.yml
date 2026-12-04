@@ -19,7 +19,7 @@ body:
         - POST /api/v1/orders/{id}/cancel returns 409 `orders.cancellation_window_closed` after 24 hours
         - The cancelOrder mutation behaves the same
         - Cancelling within 24 hours still works
-        - Who may do it: the customer, or staff with `orders.cancel_any`; anyone else gets 404
+        - Who may do it: the customer, or staff whose policies allow `orders:CancelOrder`; anyone else gets 404
     validations:
       required: true
   - type: textarea

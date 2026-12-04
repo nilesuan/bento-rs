@@ -1,26 +1,36 @@
 use std::sync::Arc;
 
-use kernel::{Actor, AppError};
-use users_domain::{UserError, UserId, UserRepository, permissions};
+use kernel::{Actor, AppError, Authorizer};
+use users_domain::{
+    UserError, UserId, UserRepository,
+    authorization::{self, GET_USER},
+};
 use uuid::Uuid;
 
 use crate::UserView;
 
-/// Fetches one user. Users may read themselves; anyone else needs
-/// [`permissions::READ_ANY_USER`]. Users the actor may not read are
-/// `users.not_found`, like users that do not exist.
+/// Fetches one user. Needs `users:GetUser` on `users:user/<id>`: users
+/// read themselves through `UsersSelfService`. A user the caller may not
+/// read is `users.not_found`, like one that does not exist.
 #[derive(Clone)]
 pub struct GetUser {
+    authorizer: Arc<dyn Authorizer>,
     users: Arc<dyn UserRepository>,
 }
 
 impl GetUser {
-    pub fn new(users: Arc<dyn UserRepository>) -> Self {
-        Self { users }
+    pub fn new(authorizer: Arc<dyn Authorizer>, users: Arc<dyn UserRepository>) -> Self {
+        Self { authorizer, users }
     }
 
     pub async fn execute(&self, actor: &Actor, id: Uuid) -> Result<UserView, AppError> {
-        actor.require_owner_or(id, permissions::READ_ANY_USER, UserError::NotFound)?;
+        self.authorizer
+            .authorize_or_hide(
+                actor,
+                &GET_USER.on(authorization::user(id)),
+                UserError::NotFound.into(),
+            )
+            .await?;
         self.users
             .find_by_id(UserId::from_uuid(id))
             .await?
@@ -31,13 +41,13 @@ impl GetUser {
 
 #[cfg(test)]
 mod tests {
-    use kernel::{ErrorKind, SystemClock};
+    use kernel::{SystemClock, testing::FakeAuthorizer};
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
     use crate::{RegisterUser, RegisterUserInput};
 
-    async fn setup() -> (GetUser, Uuid) {
+    async fn setup(authorizer: FakeAuthorizer) -> (GetUser, Arc<FakeAuthorizer>, Uuid) {
         let users = Arc::new(InMemoryUserRepository::default());
         let ada = RegisterUser::new(users.clone(), Arc::new(SystemClock))
             .execute(RegisterUserInput {
@@ -46,42 +56,49 @@ mod tests {
             })
             .await
             .unwrap();
-        (GetUser::new(users), ada.id)
+        let authorizer = Arc::new(authorizer);
+        (GetUser::new(authorizer.clone(), users), authorizer, ada.id)
     }
 
     #[tokio::test]
-    async fn users_can_read_themselves() {
-        let (get_user, ada) = setup().await;
+    async fn asks_about_the_user_and_returns_it() {
+        let (get_user, authorizer, ada) = setup(FakeAuthorizer::allow_all()).await;
 
-        let user = get_user
-            .execute(&Actor::user(ada, Vec::<String>::new()), ada)
-            .await
-            .unwrap();
+        let user = get_user.execute(&Actor::user(ada), ada).await.unwrap();
 
         assert_eq!(user.email, "ada@example.com");
+        assert_eq!(
+            authorizer.asked(),
+            [GET_USER.on(format!("users:user/{ada}"))]
+        );
     }
 
     #[tokio::test]
-    async fn other_users_need_the_permission() {
-        let (get_user, ada) = setup().await;
-        let stranger = Uuid::now_v7();
+    async fn users_the_caller_may_not_read_do_not_exist() {
+        let (get_user, _, ada) = setup(FakeAuthorizer::deny_all()).await;
 
-        let hidden = get_user
-            .execute(&Actor::user(stranger, Vec::<String>::new()), ada)
+        let stranger = get_user
+            .execute(&Actor::user(Uuid::now_v7()), ada)
             .await
             .unwrap_err();
-        assert_eq!(hidden.code(), "users.not_found");
+        let anonymous = get_user
+            .execute(&Actor::anonymous(), ada)
+            .await
+            .unwrap_err();
 
-        let support = Actor::user(stranger, ["users.read_any"]);
-        assert!(get_user.execute(&support, ada).await.is_ok());
+        assert_eq!(stranger.code(), "users.not_found");
+        assert_eq!(anonymous.code(), "authentication.required");
     }
 
     #[tokio::test]
-    async fn anonymous_callers_must_sign_in() {
-        let (get_user, ada) = setup().await;
+    async fn a_missing_user_is_not_found() {
+        let (get_user, _, _) = setup(FakeAuthorizer::allow_all()).await;
 
-        let err = get_user.execute(&Actor::Anonymous, ada).await.unwrap_err();
+        let err = get_user
+            .execute(&Actor::system(), Uuid::now_v7())
+            .await
+            .unwrap_err();
 
-        assert_eq!(err.kind(), ErrorKind::Unauthorized);
+        assert_eq!(err.code(), "users.not_found");
     }
 }

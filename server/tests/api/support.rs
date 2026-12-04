@@ -6,19 +6,23 @@ use std::{
 use axum::{
     Router,
     body::Body,
-    http::{HeaderMap, Method, Request, StatusCode, header},
+    http::{HeaderMap, HeaderName, Method, Request, StatusCode, header},
 };
 use http_body_util::BodyExt;
 use kernel::{Actor, SystemClock};
 use notifications_domain::Email;
 use notifications_infrastructure::InMemoryMailbox;
 use serde_json::{Value, json};
-use server::{App, Modules};
+use server::{App, ClientIp, Modules};
 use tower::ServiceExt;
 use uuid::Uuid;
 
 /// The password every test user signs up with.
 pub const PASSWORD: &str = "correct horse battery staple";
+
+/// Where the test app reads the caller's address, as it would behind a
+/// proxy: requests sent in-process have no TCP peer.
+pub const CLIENT_IP_HEADER: &str = "x-forwarded-for";
 
 /// The app, driven in-process through `tower::ServiceExt::oneshot`.
 pub struct TestApp {
@@ -69,13 +73,14 @@ impl TestUser {
 }
 
 impl TestApp {
-    pub fn in_memory() -> Self {
+    pub async fn in_memory() -> Self {
         let mailbox = InMemoryMailbox::default();
-        let modules = Modules::in_memory(Arc::new(mailbox.clone()), Arc::new(SystemClock));
+        let modules = Modules::in_memory(Arc::new(mailbox.clone()), Arc::new(SystemClock)).await;
         let router = App {
             modules: modules.clone(),
             database: None,
             request_timeout: Duration::from_secs(30),
+            client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
         }
         .router();
         Self {
@@ -92,6 +97,15 @@ impl TestApp {
 
     pub async fn get_as(&self, user: &TestUser, uri: &str) -> TestResponse {
         self.send(Method::GET, uri, None, Some(&bearer(user))).await
+    }
+
+    /// GET as `user`, calling from the address `ip`.
+    pub async fn get_as_from(&self, user: &TestUser, uri: &str, ip: &str) -> TestResponse {
+        let headers = [
+            (header::AUTHORIZATION, bearer(user)),
+            (HeaderName::from_static(CLIENT_IP_HEADER), ip.to_owned()),
+        ];
+        self.send_with(Method::GET, uri, None, &headers).await
     }
 
     pub async fn post(&self, uri: &str, body: Value) -> TestResponse {
@@ -127,6 +141,17 @@ impl TestApp {
 
     pub async fn put_as(&self, user: &TestUser, uri: &str) -> TestResponse {
         self.send(Method::PUT, uri, None, Some(&bearer(user))).await
+    }
+
+    /// PUT a JSON body as `user`.
+    pub async fn put_json_as(&self, user: &TestUser, uri: &str, body: Value) -> TestResponse {
+        self.send(
+            Method::PUT,
+            uri,
+            Some(body.to_string()),
+            Some(&bearer(user)),
+        )
+        .await
     }
 
     pub async fn delete_as(&self, user: &TestUser, uri: &str) -> TestResponse {
@@ -193,16 +218,16 @@ impl TestApp {
     }
 
     /// Signs a user up and gives them `role` the way `bento grant-role`
-    /// does, then signs them in again so the access token carries it.
+    /// does. It applies from their next request.
     pub async fn user_with_role(&self, email: &str, role: &str) -> TestUser {
         let user = self.sign_up(email).await;
         self.modules
             .access
             .assign_role
-            .execute(&Actor::System, user.uuid(), role)
+            .execute(&Actor::system(), user.uuid(), role)
             .await
             .expect("granting the role");
-        self.refresh(&user).await
+        user
     }
 
     pub async fn admin(&self, email: &str) -> TestUser {
@@ -250,9 +275,24 @@ impl TestApp {
         body: Option<String>,
         authorization: Option<&str>,
     ) -> TestResponse {
+        let headers: Vec<(HeaderName, String)> = authorization
+            .map(|value| (header::AUTHORIZATION, value.to_owned()))
+            .into_iter()
+            .collect();
+        self.send_with(method, uri, body, &headers).await
+    }
+
+    /// Sends any request, with these headers.
+    pub async fn send_with(
+        &self,
+        method: Method,
+        uri: &str,
+        body: Option<String>,
+        headers: &[(HeaderName, String)],
+    ) -> TestResponse {
         let mut request = Request::builder().method(method).uri(uri);
-        if let Some(value) = authorization {
-            request = request.header(header::AUTHORIZATION, value);
+        for (name, value) in headers {
+            request = request.header(name, value);
         }
         let body = match body {
             Some(body) => {

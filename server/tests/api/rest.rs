@@ -8,7 +8,7 @@ use crate::support::{PASSWORD, TestApp};
 
 #[tokio::test]
 async fn signed_in_users_see_themselves() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
 
     let me = app.get_as(&ada, "/api/v1/users/me").await;
@@ -24,8 +24,8 @@ async fn signed_in_users_see_themselves() {
 }
 
 #[tokio::test]
-async fn other_users_are_hidden_without_a_permission() {
-    let app = TestApp::in_memory();
+async fn other_users_are_hidden_unless_a_policy_lets_you_read_them() {
+    let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
     let bob = app.sign_up("bob@example.com").await;
 
@@ -45,7 +45,7 @@ async fn other_users_are_hidden_without_a_permission() {
 
 #[tokio::test]
 async fn admins_list_and_read_every_user() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
     let admin = app.admin("admin@example.com").await;
 
@@ -68,7 +68,7 @@ async fn admins_list_and_read_every_user() {
 
 #[tokio::test]
 async fn errors_are_problem_details_with_a_stable_code() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     app.sign_up("ada@example.com").await;
 
     let response = app
@@ -90,7 +90,7 @@ async fn errors_are_problem_details_with_a_stable_code() {
 
 #[tokio::test]
 async fn invalid_input_is_a_422() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
 
     let response = app
         .post(
@@ -105,7 +105,7 @@ async fn invalid_input_is_a_422() {
 
 #[tokio::test]
 async fn malformed_requests_get_the_same_error_format() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     let admin = app.admin("admin@example.com").await;
 
     let body = app.post_raw("/api/v1/auth/sign-in", "{ not json").await;
@@ -127,7 +127,7 @@ async fn malformed_requests_get_the_same_error_format() {
 
 #[tokio::test]
 async fn customers_place_list_and_cancel_their_orders() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
 
     let placed = app
@@ -156,7 +156,7 @@ async fn customers_place_list_and_cancel_their_orders() {
 
 #[tokio::test]
 async fn orders_are_private_to_their_customer() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
     let bob = app.sign_up("bob@example.com").await;
     let placed = app
@@ -188,7 +188,7 @@ async fn orders_are_private_to_their_customer() {
 
 #[tokio::test]
 async fn support_staff_read_any_order_but_cannot_cancel_it() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
     let support = app.user_with_role("support@example.com", "support").await;
     let placed = app
@@ -212,7 +212,7 @@ async fn support_staff_read_any_order_but_cannot_cancel_it() {
 
 #[tokio::test]
 async fn health_probes_answer() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
 
     assert_eq!(app.get("/health/live").await.status, StatusCode::OK);
     assert_eq!(app.get("/health/ready").await.status, StatusCode::OK);
@@ -220,7 +220,7 @@ async fn health_probes_answer() {
 
 #[tokio::test]
 async fn every_response_carries_a_request_id() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
 
     for response in [
         app.get("/health/live").await,

@@ -7,7 +7,7 @@ use crate::support::{PASSWORD, TestApp, TestUser};
 
 #[tokio::test]
 async fn signs_up_places_an_order_and_reads_it_back() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
 
     let signed_up = app
         .graphql(
@@ -52,7 +52,7 @@ async fn signs_up_places_an_order_and_reads_it_back() {
 
 #[tokio::test]
 async fn errors_carry_code_and_reason_extensions() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     app.sign_up("ada@example.com").await;
 
     let response = app
@@ -69,7 +69,7 @@ async fn errors_carry_code_and_reason_extensions() {
 
 #[tokio::test]
 async fn anonymous_callers_get_no_me_and_no_private_data() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
 
     let me = app.graphql("{ me { id } }", json!({})).await;
     assert!(me.get("errors").is_none(), "{me}");
@@ -83,7 +83,7 @@ async fn anonymous_callers_get_no_me_and_no_private_data() {
 
 #[tokio::test]
 async fn a_missing_user_is_null_not_an_error() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     let admin = app.admin("admin@example.com").await;
 
     let response = app
@@ -100,7 +100,7 @@ async fn a_missing_user_is_null_not_an_error() {
 
 #[tokio::test]
 async fn the_session_flows_work_over_graphql() {
-    let app = TestApp::in_memory();
+    let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
 
     let refreshed = app

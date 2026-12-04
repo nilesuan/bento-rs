@@ -1,0 +1,11 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SeeYourOwnRoles",
+      "Effect": "Allow",
+      "Action": "access:ListUserRoles",
+      "Resource": "users:user/${principal:Id}"
+    }
+  ]
+}

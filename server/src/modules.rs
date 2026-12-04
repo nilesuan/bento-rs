@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
-use access_application::{AccessUseCases, PermissionDirectoryService};
-use access_contracts::PermissionDirectory;
-use access_domain::RoleRepository;
-use access_infrastructure::{InMemoryRoleRepository, PgRoleRepository, UsersKnownUsers};
+use access_application::{AccessPorts, AccessUseCases};
+use access_domain::{Catalog, PolicyRepository, PolicySource, RoleRepository};
+use access_infrastructure::{InMemoryAccessStore, PgAccessStore, UsersKnownUsers};
 use anyhow::Context;
 use chrono::TimeDelta;
 use identity_application::{IdentityPorts, IdentityUseCases, SessionSettings};
@@ -11,10 +10,9 @@ use identity_domain::{
     CredentialRepository, OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository,
 };
 use identity_infrastructure::{
-    AccessGrantedPermissions, Argon2PasswordHasher, InMemoryCredentialRepository,
-    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, JwtAccessTokens,
-    NotificationsIdentityMailer, PgCredentialRepository, PgOneTimeTokenRepository,
-    PgRefreshTokenRepository, UsersAccounts,
+    Argon2PasswordHasher, InMemoryCredentialRepository, InMemoryOneTimeTokenRepository,
+    InMemoryRefreshTokenRepository, JwtAccessTokens, NotificationsIdentityMailer,
+    PgCredentialRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository, UsersAccounts,
 };
 use kernel::Clock;
 use notifications_application::{NotificationsUseCases, NotifierService};
@@ -44,6 +42,20 @@ pub struct Modules {
     pub identity: IdentityUseCases,
     /// The users module's contract, for the command line (`bento grant-role`).
     pub user_directory: Arc<dyn UserDirectory>,
+}
+
+/// What each module declares about authorization: the actions, resource
+/// types and condition keys its policies may name, and the policies it
+/// ships. Adding a module with use cases that authorize: add its
+/// `authorization::MODULE_ACCESS` here.
+pub fn catalog() -> anyhow::Result<Catalog> {
+    Catalog::new([
+        access_domain::authorization::MODULE_ACCESS,
+        users_domain::authorization::MODULE_ACCESS,
+        orders_domain::authorization::MODULE_ACCESS,
+    ])
+    .map_err(anyhow::Error::msg)
+    .context("the modules' authorization declarations are inconsistent")
 }
 
 /// What the modules take from the configuration. Not `Debug`: it holds
@@ -95,7 +107,9 @@ struct Adapters {
     orders: Arc<dyn OrderRepository>,
     notifications: Arc<dyn NotificationRepository>,
     email: Arc<dyn EmailSender>,
+    policies: Arc<dyn PolicyRepository>,
     roles: Arc<dyn RoleRepository>,
+    policy_source: Arc<dyn PolicySource>,
     credentials: Arc<dyn CredentialRepository>,
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
@@ -104,46 +118,55 @@ struct Adapters {
 
 impl Modules {
     /// Production wiring: Postgres stores, Argon2 with the recommended
-    /// settings, and `email` to send email.
-    pub fn postgres(
+    /// settings, and `email` to send email. Installs the built-in roles and
+    /// policies, so the migrations must have run.
+    pub async fn postgres(
         pool: PgPool,
         email: Arc<dyn EmailSender>,
         settings: &Settings,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
+        let access = PgAccessStore::new(pool.clone());
         let adapters = Adapters {
             users: Arc::new(PgUserRepository::new(pool.clone())),
             orders: Arc::new(PgOrderRepository::new(pool.clone())),
             notifications: Arc::new(PgNotificationRepository::new(pool.clone())),
             email,
-            roles: Arc::new(PgRoleRepository::new(pool.clone())),
+            policies: Arc::new(access.clone()),
+            roles: Arc::new(access.clone()),
+            policy_source: Arc::new(access),
             credentials: Arc::new(PgCredentialRepository::new(pool.clone())),
             refresh_tokens: Arc::new(PgRefreshTokenRepository::new(pool.clone())),
             one_time_tokens: Arc::new(PgOneTimeTokenRepository::new(pool)),
             passwords: Arc::new(Argon2PasswordHasher::recommended()),
         };
-        Self::wire(adapters, settings, clock)
+        Self::wire(adapters, settings, clock).await
     }
 
     /// Everything in memory, with [`Settings::for_tests`] and the cheapest
     /// password hashing: for tests, and for trying the API without a
     /// database. Every email goes to `email` once delivered.
-    pub fn in_memory(email: Arc<dyn EmailSender>, clock: Arc<dyn Clock>) -> Self {
+    pub async fn in_memory(email: Arc<dyn EmailSender>, clock: Arc<dyn Clock>) -> Self {
+        let access = InMemoryAccessStore::default();
         let adapters = Adapters {
             users: Arc::new(InMemoryUserRepository::default()),
             orders: Arc::new(InMemoryOrderRepository::default()),
             notifications: Arc::new(InMemoryNotificationRepository::default()),
             email,
-            roles: Arc::new(InMemoryRoleRepository::default()),
+            policies: Arc::new(access.clone()),
+            roles: Arc::new(access.clone()),
+            policy_source: Arc::new(access),
             credentials: Arc::new(InMemoryCredentialRepository::default()),
             refresh_tokens: Arc::new(InMemoryRefreshTokenRepository::default()),
             one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::default()),
             passwords: Arc::new(Argon2PasswordHasher::insecure_fast()),
         };
-        Self::wire(adapters, &Settings::for_tests(), clock).expect("the test settings are valid")
+        Self::wire(adapters, &Settings::for_tests(), clock)
+            .await
+            .expect("the in-memory modules start")
     }
 
-    fn wire(
+    async fn wire(
         adapters: Adapters,
         settings: &Settings,
         clock: Arc<dyn Clock>,
@@ -154,28 +177,47 @@ impl Modules {
         let notifier: Arc<dyn Notifier> =
             Arc::new(NotifierService::new(notifications.queue_email.clone()));
 
-        // users
-        let users = UsersUseCases::new(adapters.users.clone(), clock.clone());
         let user_directory: Arc<dyn UserDirectory> =
-            Arc::new(UserDirectoryService::new(adapters.users));
+            Arc::new(UserDirectoryService::new(adapters.users.clone()));
+
+        // access: its authorizer decides what callers may do, in every
+        // module. It checks that users exist through the users contract.
+        let access = AccessUseCases::new(
+            AccessPorts {
+                policies: adapters.policies,
+                roles: adapters.roles,
+                source: adapters.policy_source,
+                users: Arc::new(UsersKnownUsers::new(user_directory.clone())),
+                clock: clock.clone(),
+            },
+            catalog()?,
+        );
+        let installed = access
+            .install_built_ins
+            .execute()
+            .await
+            .context("installing the built-in roles and policies")?;
+        if !installed.is_empty() {
+            tracing::info!(
+                created = ?installed.created,
+                updated = ?installed.updated,
+                removed = ?installed.removed,
+                "built-in roles and policies brought in step with the code"
+            );
+        }
+        let authorizer = access.authorizer.clone();
+
+        // users
+        let users = UsersUseCases::new(authorizer.clone(), adapters.users, clock.clone());
         let user_registry: Arc<dyn UserRegistry> =
             Arc::new(UserRegistryService::new(users.register_user.clone()));
 
         // orders: its CustomerDirectory port is answered through the users contract.
         let customers: Arc<dyn CustomerDirectory> =
             Arc::new(UsersCustomerDirectory::new(user_directory.clone()));
-        let orders = OrdersUseCases::new(adapters.orders, customers, clock.clone());
+        let orders = OrdersUseCases::new(authorizer, adapters.orders, customers, clock.clone());
 
-        // access: checks that users exist through the users contract.
-        let access = AccessUseCases::new(
-            adapters.roles.clone(),
-            Arc::new(UsersKnownUsers::new(user_directory.clone())),
-            clock.clone(),
-        );
-        let permissions: Arc<dyn PermissionDirectory> =
-            Arc::new(PermissionDirectoryService::new(adapters.roles));
-
-        // identity: users, access and notifications, each through its contract.
+        // identity: users and notifications, each through its contract.
         let access_tokens =
             JwtAccessTokens::new(settings.jwt_secret.as_bytes(), &settings.jwt_issuer)
                 .context("invalid AUTH_JWT_SECRET")?;
@@ -187,7 +229,6 @@ impl Modules {
                 passwords: adapters.passwords,
                 access_tokens: Arc::new(access_tokens),
                 accounts: Arc::new(UsersAccounts::new(user_directory.clone(), user_registry)),
-                permissions: Arc::new(AccessGrantedPermissions::new(permissions)),
                 mailer: Arc::new(NotificationsIdentityMailer::new(
                     notifier,
                     &settings.web_url,

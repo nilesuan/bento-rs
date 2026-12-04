@@ -14,16 +14,14 @@ pub enum AccessTokenSetupError {
     Key(#[source] jsonwebtoken::errors::Error),
 }
 
-/// What the JWT carries. `perms` holds the grants; the other names are
-/// registered claims (RFC 7519).
+/// What the JWT carries: registered claims (RFC 7519) only. What the user
+/// may do is not in the token; the authorizer decides on every request.
 #[derive(Serialize, Deserialize)]
 struct Claims {
     sub: Uuid,
     iss: String,
     iat: i64,
     exp: i64,
-    #[serde(default)]
-    perms: Vec<String>,
 }
 
 /// [`AccessTokens`] as JSON Web Tokens signed with HMAC-SHA256 (HS256).
@@ -70,7 +68,6 @@ impl AccessTokens for JwtAccessTokens {
             iss: self.issuer.clone(),
             iat: claims.issued_at.timestamp(),
             exp: claims.expires_at.timestamp(),
-            perms: claims.grants.clone(),
         };
         jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &self.encoding)
             .map_err(AppError::internal)
@@ -82,7 +79,6 @@ impl AccessTokens for JwtAccessTokens {
             .claims;
         Some(AccessClaims {
             user_id: claims.sub,
-            grants: claims.perms,
             issued_at: DateTime::from_timestamp(claims.iat, 0)?,
             expires_at: DateTime::from_timestamp(claims.exp, 0)?,
         })
@@ -101,7 +97,6 @@ mod tests {
         let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
         AccessClaims {
             user_id: Uuid::now_v7(),
-            grants: vec!["orders.*".to_owned()],
             issued_at: now,
             expires_at: now + TimeDelta::minutes(15),
         }
