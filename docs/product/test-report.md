@@ -68,6 +68,7 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | #16 documentation | `a05a587` | [47409227449](https://github.com/nilesuan/bento-rs/actions/runs/47409227449), 19:31 | 4 of 4 pass |
 | #17 CI that checks what a change affects | `dacc5a8` | [47415023477](https://github.com/nilesuan/bento-rs/actions/runs/47415023477), 20:05 | 5 of 5 pass, everything checked |
 | #18 the image on Debian 13 | `6ca786f` | [47418463010](https://github.com/nilesuan/bento-rs/actions/runs/47418463010), 20:25 | 2 of 2 pass: What changed, and the image. The others had nothing to check |
+| #19 the example secret refused | `2e03803` | [47419320308](https://github.com/nilesuan/bento-rs/actions/runs/47419320308), 20:30 | 5 of 5 pass, for 4 affected packages |
 
 ## Defects and gaps
 
@@ -92,7 +93,7 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 - **Performance and capacity:** not tested. There is no target ([NFR-13](nonfunctional-requirements.md)).
 - **Accessibility:** N/A. The template has no user interface.
 - **Security:** the authentication, session and authorization tests pass (T-03), including refresh-token reuse, tokens from another issuer, policies with conditions, and data hidden as 404. No penetration test, fuzzing or scan has been run. The [threat model](threat-model.md) is a design review, not a test.
-- **Compatibility:** builds on Rust 1.94 and the latest stable. Postgres 18 and RabbitMQ 4.4.1 are the versions tested.
+- **Compatibility:** builds on Rust 1.94.1, the floor since #21, and the latest stable. Postgres 18 and RabbitMQ 4.4.1 are the versions tested.
 - **Data integrity:** every Postgres adapter passes its port's contract (T-03). Migrations run from an empty database in every CI run. Upgrading from an earlier release is N/A for the first one.
 - **Observability:** T-10, and `server/tests/telemetry.rs` within T-03, which runs the real binary against a fake OTLP collector.
 - **Migration, rollback and restore:** N/A for the template. Each project tests its own restore ([runbook](runbook.md)).

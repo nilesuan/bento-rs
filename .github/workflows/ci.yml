@@ -147,8 +147,10 @@ jobs:
       # architecture check (xtask) and the GraphQL schema snapshot (server).
       - run: cargo test $PACKAGES --locked -- --include-ignored
 
+  # The name leaves the version out, so that raising it does not rename a
+  # required check.
   msrv:
-    name: Minimum Rust version (1.94)
+    name: Minimum Rust version
     needs: changes
     if: needs.changes.outputs.packages != ''
     runs-on: ubuntu-latest
@@ -156,12 +158,23 @@ jobs:
       PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.94
+      # The `rust-version` of Cargo.toml, exactly (ADR 0023). A minor version
+      # alone, such as `1.94`, would install its newest patch release.
+      - id: msrv
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ needs.changes.outputs.all == 'true' }}
-      # `+1.94` beats rust-toolchain.toml, which asks for latest stable.
-      - run: cargo +1.94 check $PACKAGES --all-targets --locked
+      # `+<version>` beats rust-toolchain.toml, which asks for latest stable.
+      - run: cargo +"$MSRV" check $PACKAGES --all-targets --locked
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
 
   # The image holds one binary, with every module in it (ADR 0001): a change
   # to any module builds it again, and a change to tests or docs does not.

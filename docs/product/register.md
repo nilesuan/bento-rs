@@ -55,7 +55,7 @@ Every document here is owned by the Maintainer and was last reviewed on 2026-12-
 | DOC-23 | Vulnerability disclosure policy | [SECURITY.md](../../SECURITY.md), public copy; its internal record is in the [maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop) | Prepared, not published: published once #16 is merged | Reporters | Each release |
 | DOC-24 | Release notes | [CHANGELOG.md](../../CHANGELOG.md) | Unreleased section | Adopters | Each release |
 | DOC-25 | Architecture description | [architecture.md](../architecture.md) | Current | Contributors, agents | With each design change |
-| DOC-26 | Decision records | [adr/](../adr/README.md), 0001 to 0022 | Accepted, each as dated | Contributors, agents | When a decision changes |
+| DOC-26 | Decision records | [adr/](../adr/README.md), 0001 to 0023 | Accepted, each as dated | Contributors, agents | When a decision changes |
 | DOC-27 | Engineering standards | [conventions.md](../conventions.md) | Current | Contributors, agents | With each convention |
 | DOC-28 | Test strategy | [testing.md](../testing.md) | Current | Contributors, agents | When the test approach changes |
 | DOC-29 | Developer guides | [guides/](../guides/) | Current | Contributors, agents | With the code they describe |

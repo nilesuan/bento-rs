@@ -17,7 +17,7 @@ This guide describes the code at `c615b15`. A project made from the template tak
 ## Delivery model
 
 - **Source.** One Cargo workspace of 38 crates, with `Cargo.lock` committed. Release 0.1.0 is pull requests #1 to #14, then this documentation, #16, then #17, which checks only what a change can affect, merged in order onto `main` ([delivery plan](delivery-plan.md)).
-- **Toolchain.** The latest stable Rust ([`rust-toolchain.toml`](../../rust-toolchain.toml)), edition 2024, and a floor of 1.94, which sqlx 0.9 sets ([`Cargo.toml`](../../Cargo.toml)). CI checks both.
+- **Toolchain.** The latest stable Rust ([`rust-toolchain.toml`](../../rust-toolchain.toml)), edition 2024, and a floor of 1.94.1, which the AWS SDK crates set ([`Cargo.toml`](../../Cargo.toml), [ADR 0023](../adr/0023-minimum-rust-1-94-1.md)). CI checks both, the floor exactly.
 - **Artifacts.** The binary `bento`, from the `server` package, and the image from the [`Dockerfile`](../../Dockerfile). Nothing is published: there is no registry, release workflow, deployment manifest or infrastructure code.
 - **Environments.** None: [`docker-compose.yml`](../../docker-compose.yml) is for development. Each project decides, and records here, its hosting and TLS (the image serves plain HTTP on port 8080), registry, environments, probes, backups ([NFR-15](nonfunctional-requirements.md)) and secret store.
 
@@ -34,7 +34,7 @@ The local commands are in the [README](../../README.md) and [testing](../testing
 | What changed | Always | `cargo xtask affected --base HEAD^1` on a pull request, `--all` otherwise | Sets `$PACKAGES`, and whether the image is affected |
 | Format and lint | A package is affected | `cargo fmt --all --check`, then `cargo clippy $PACKAGES --all-targets --locked -- -D warnings` | No format change and no warning |
 | Test | A package is affected | `cargo test $PACKAGES --locked -- --include-ignored`, with Postgres 18, S3Mock, ElasticMQ, RabbitMQ and Valkey as services | Every test, with each port's contract against every adapter, and the binary against Postgres |
-| Minimum Rust version (1.94) | A package is affected | `cargo +1.94 check $PACKAGES --all-targets --locked` | It builds on the floor |
+| Minimum Rust version | A package is affected | `cargo +$MSRV check $PACKAGES --all-targets --locked`, where `MSRV` is the `rust-version` of `Cargo.toml` | It builds on the floor |
 | Docker image | The image is affected | `docker/build-push-action`, with `push: false` | The image builds. Nothing runs, scans or pushes it |
 
 - With `--locked`, CI fails if `Cargo.lock` would change. The toolchain and the base images are not pinned, and actions are named by major version.

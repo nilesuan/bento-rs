@@ -74,7 +74,7 @@ The next actions, in order:
 3. Record the decisions.
 4. Tag 0.1.0 and publish its release notes.
 
-DEBT-02, raising the minimum Rust to 1.94.1, can happen at any time ([tech debt](tech-debt.md)).
+DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are at their newest releases ([ADR 0023](../adr/0023-minimum-rust-1-94-1.md)).
 
 ## Boundary decision and updates
 

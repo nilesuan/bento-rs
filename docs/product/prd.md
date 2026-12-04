@@ -43,7 +43,7 @@ The smallest useful end-to-end experience: a renamed project that serves sign-up
 - **Later candidates:** the [roadmap](roadmap.md). Listing them there is not a commitment.
 - **Constraints:**
   - one maintainer;
-  - Rust 1.94 or later;
+  - Rust 1.94.1 or later;
   - an MIT licence;
   - RabbitMQ 4.4 or later for jobs in RabbitMQ.
 

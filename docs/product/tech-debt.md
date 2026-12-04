@@ -29,7 +29,7 @@ An item that every project would otherwise fix on its own comes first.
 | ID | Condition and origin | Consequence | Evidence and frequency | Proposed improvement | Effort and uncertainty | Priority | Owner |
 |---|---|---|---|---|---|---|---|
 | DEBT-01 | Two ways to run background work. The email outbox has its own worker and retry rule (#1), and the jobs module came later (#12) | Two retry policies, two workers and two sets of settings to learn. A failed email has no admin view, where a dead job has one | `server/src/worker.rs` and `server/src/jobs.rs`; email retries after 1, 2, 4 and 8 minutes, jobs after waits that grow with jitter | Send email through jobs: the outbox's delivery becomes a job kind, and its worker goes | Medium; the outbox's migration and tests change | High: every project runs both | Maintainer |
-| DEBT-02 | The AWS SDK crates are held at old releases. The workspace declares Rust 1.94, while their latest releases need 1.94.1 | Fixes in `aws-sdk-sqs` after 1.102.0, and in `aws-config` after 1.8.18, do not reach the build | `cargo info`: `aws-sdk-sqs` 1.123.0 and `aws-config` 1.13.4 need 1.94.1; the locked releases need 1.91.1. CI's minimum-version job already runs 1.94.1 | Raise `rust-version` to 1.94.1, with an ADR, and update the crates | Small | High: low cost, and it closes RISK-04 for now | Maintainer |
+| DEBT-02 | **Fixed by #21** ([ADR 0023](../adr/0023-minimum-rust-1-94-1.md)): the floor is 1.94.1, and the SDK crates are at their newest releases. The AWS SDK crates were held at old releases. The workspace declares Rust 1.94, while their latest releases need 1.94.1 | Fixes in `aws-sdk-sqs` after 1.102.0, and in `aws-config` after 1.8.18, do not reach the build | `cargo info`: `aws-sdk-sqs` 1.123.0 and `aws-config` 1.13.4 need 1.94.1; the locked releases need 1.91.1. CI's minimum-version job already runs 1.94.1 | Raise `rust-version` to 1.94.1, with an ADR, and update the crates | Small | High: low cost, and it closes RISK-04 for now | Maintainer |
 | DEBT-03 | Nothing deletes old rows: tokens, sent notifications and their bodies, dead jobs | Tables grow, and working links and email addresses are kept ([KI-04, KI-05](known-issues.md)) | Not included; the schema | A retention job per module, with periods in configuration | Medium | High: privacy | Maintainer |
 | DEBT-04 | File contents pass through memory whole, on upload and on download | Memory grows with `FILES_MAX_BYTES` times the transfers in flight ([KI-06](known-issues.md)) | Not included | Stream through the `BlobStore` port, or hand out presigned S3 URLs | Large; the port and both stores change | Medium | Maintainer |
 | DEBT-05 | Nothing sweeps file contents that no record uses | Storage that nothing cleans up ([KI-07](known-issues.md)) | `DeleteFile` logs it; not included | A job that lists the store's keys and removes those without a record | Medium: listing a large bucket | Low | Maintainer |
@@ -93,17 +93,18 @@ DEBT-09's list, each checked against the code:
 - **Acceptance and regression evidence:** the four CI checks pass, and the SQS contract passes against ElasticMQ.
 - **Expected reduction:** the SDK's fixes up to its latest release reach the build.
 - **Linked work and target review:** [risks](risks.md), RISK-04. Review before 0.1.0.
+- **Resolution:** #21 followed the steps above. CI's minimum-version job also reads the floor from `Cargo.toml` now: it used to install the newest 1.94 patch release, so it built 1.94.1 while the workspace declared 1.94.
 
 ## Capacity and decisions
 
 No capacity has been agreed for debt. The proposal:
-- DEBT-02 and DEBT-07 before 0.1.0, since they are small;
+- DEBT-07 before 0.1.0, since it is small; DEBT-02 is done in #21;
 - DEBT-01 and DEBT-03 in the next release, alongside the security work on the [roadmap](roadmap.md);
 - the rest when a project needs it.
 
 ## Closure
 
-No item is closed. An item closes when its change is merged and its acceptance evidence passes, and when the consequence is gone. For example, DEBT-01 closes once a failed email shows as a dead job.
+No item is closed yet. DEBT-02 closes when #21 merges: its evidence passed on the pull request, the SQS contract against ElasticMQ included. An item closes when its change is merged and its acceptance evidence passes, and when the consequence is gone. For example, DEBT-01 closes once a failed email shows as a dead job.
 
 ## Completion check
 

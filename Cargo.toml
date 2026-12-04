@@ -47,8 +47,9 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-# The floor set by sqlx 0.9. CI checks the workspace still builds with it.
-rust-version = "1.94"
+# The floor set by the AWS SDK crates; sqlx 0.9 needs 1.94. CI checks the
+# workspace still builds with it, reading the version from here (ADR 0023).
+rust-version = "1.94.1"
 license = "MIT"
 repository = "https://github.com/nilesuan/bento-rs"
 publish = false
@@ -104,12 +105,12 @@ async-trait = "0.1.92"
 # aws-lc-rs, the TLS of the rest; the SDK's `rustls` feature would add the
 # older hyper 0.14 client. Profiles that sign in with SSO need aws-config's
 # `sso` feature.
-aws-config = { version = "1.8.18", default-features = false, features = [
+aws-config = { version = "1.13.4", default-features = false, features = [
     "behavior-version-latest",
     "default-https-client",
     "rt-tokio",
 ] }
-aws-sdk-sqs = { version = "1.102.0", default-features = false, features = [
+aws-sdk-sqs = { version = "1.123.0", default-features = false, features = [
     "behavior-version-latest",
     "default-https-client",
     "rt-tokio",

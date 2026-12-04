@@ -16,7 +16,7 @@
 
 - **In scope:**
   - the workspace's crates and `Cargo.lock`;
-  - the Rust toolchain: the minimum, 1.94, and CI's stable;
+  - the Rust toolchain: the minimum, 1.94.1, and CI's stable;
   - the [CI workflow](../../.github/workflows/ci.yml) and the actions it uses;
   - the [Dockerfile](../../Dockerfile)'s base images;
   - the service images in [docker-compose.yml](../../docker-compose.yml) and CI;
@@ -36,8 +36,8 @@ The frequencies below are proposals. The maintainer has not agreed to them yet.
 
 | Activity | Asset or scope | Frequency or trigger | Owner and backup | Procedure | Evidence of completion | Escalation |
 |---|---|---|---|---|---|---|
-| Dependency and vulnerability review | `Cargo.lock`; the base and service images | Monthly and before each release; at once when an advisory names a crate in use | Maintainer; no backup | Read Dependabot's alerts and pull requests, which cover `main`. `cargo update`, kept within Rust 1.94. Check a branch's crates against the [RustSec advisories](https://rustsec.org/) with `cargo audit` or `cargo deny`, until CI does it ([risks](risks.md), RISK-05). Read the images' release notes | A pull request of updates, with CI passing | [SECURITY.md](../../SECURITY.md) |
-| Patching and upgrades | The minimum Rust version; the actions; the service images | The minimum: every six months, or when a fix needs a newer Rust. The rest: before each release | Maintainer; no backup | Raising the minimum takes an ADR, and changes `rust-version` in `Cargo.toml` and CI's 1.94 job | A pull request, with CI passing | None |
+| Dependency and vulnerability review | `Cargo.lock`; the base and service images | Monthly and before each release; at once when an advisory names a crate in use | Maintainer; no backup | Read Dependabot's alerts and pull requests, which cover `main`. `cargo update`, which stays within the minimum Rust version. Check a branch's crates against the [RustSec advisories](https://rustsec.org/) with `cargo audit` or `cargo deny`, until CI does it ([risks](risks.md), RISK-05). Read the images' release notes | A pull request of updates, with CI passing | [SECURITY.md](../../SECURITY.md) |
+| Patching and upgrades | The minimum Rust version; the actions; the service images | The minimum: every six months, or when a fix needs a newer Rust. The rest: before each release | Maintainer; no backup | Raising the minimum takes an ADR, and changes `rust-version` in `Cargo.toml`, which CI's job reads ([ADR 0023](../adr/0023-minimum-rust-1-94-1.md)) | A pull request, with CI passing | None |
 | Backup and recovery exercise | N/A: the template keeps no data, and GitHub holds the repository | None | None | None | None | None |
 | Access, key and certificate review | Who may push to and administer the repository; the GitHub credentials that agents use; the one repository secret, `CLAUDE_CODE_OAUTH_TOKEN`, which the Claude workflows of #15 use (`ci.yml` uses none) | Before each release | Maintainer; no backup | Review the repository's collaborators; revoke unused tokens | A line in [status](status.md) | None |
 | Capacity, cost and data retention review | N/A: no running service; CI is free for public repositories | None | None | None | None | None |
@@ -64,8 +64,8 @@ The frequencies below are proposals. The maintainer has not agreed to them yet.
 | Build base image | `rust:1-slim-trixie` (Debian 13), since #18 | Regular support until 9 August 2028, then LTS until 30 June 2030 | [Debian trixie](https://www.debian.org/releases/trixie/index.en.html) | Keep both stages on the same Debian release, since the binary needs the glibc it was linked against. Maintainer |
 | Postgres | 18, the version tested | Until 14 November 2030; Postgres 19 was released on 19 November 2026 and is not tested yet | [PostgreSQL versioning](https://www.postgresql.org/support/versioning/) | Test 19 when a project needs it. Maintainer |
 | RabbitMQ | 4.4.1, the version tested; the adapter needs 4.4 or later | Not checked | None | Check the supported series before each release. Maintainer |
-| Minimum Rust version | 1.94 | The Rust project supports only the latest stable; the minimum is the template's own promise | [ADR 0020](../adr/0020-jobs-on-sqs.md) | Review every six months. Maintainer |
-| AWS SDK crates | Held at the releases that build on 1.94 | Newer fixes arrive only in newer releases | [ADR 0020](../adr/0020-jobs-on-sqs.md) | Raise the minimum when a fix needs it ([risks](risks.md), RISK-04). Maintainer |
+| Minimum Rust version | 1.94.1, since #21 | The Rust project supports only the latest stable; the minimum is the template's own promise | [ADR 0023](../adr/0023-minimum-rust-1-94-1.md) | Review every six months. Maintainer |
+| AWS SDK crates | The newest releases, since #21: `aws-config` 1.13.4, `aws-sdk-sqs` 1.123.0 | Fixes arrive only in newer releases | [ADR 0023](../adr/0023-minimum-rust-1-94-1.md) | Update with the other crates; raise the minimum when a release needs it ([risks](risks.md), RISK-04). Maintainer |
 | Pinned service images | ElasticMQ 1.7.1, RabbitMQ 4.4.1, Grafana LGTM 0.42.0 | Not checked | None | Update them before each release. Maintainer |
 
 The repository's one credential is `CLAUDE_CODE_OAUTH_TOKEN`, added on 2026-12-04 for the Claude workflows of #15; its expiry is not recorded. Rotate it if it leaks, and remove it if those workflows go. No certificate or licence of the template expires.

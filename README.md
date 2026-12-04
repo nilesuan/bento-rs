@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/nilesuan/bento-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/nilesuan/bento-rs/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Rust 1.94+](https://img.shields.io/badge/rust-1.94%2B-orange.svg)
+![Rust 1.94.1+](https://img.shields.io/badge/rust-1.94.1%2B-orange.svg)
 
 A Rust API boilerplate: a **modular monolith** built with **clean architecture**, serving **REST and GraphQL** from one binary, with accounts, IAM-style access policies, feature flags, email and file storage ready to use. It is designed to be extended by AI coding agents, with people reviewing.
 

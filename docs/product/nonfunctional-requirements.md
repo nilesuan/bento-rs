@@ -20,7 +20,7 @@
   - uploads up to `FILES_MAX_BYTES`, held in memory ([architecture](../architecture.md#configuration)).
 - **Supported clients, environments and regions:**
   - clients: any HTTP client, over REST or GraphQL;
-  - building: Rust 1.94 or later, on Linux or macOS;
+  - building: Rust 1.94.1 or later, on Linux or macOS;
   - running: the distroless Linux container image, with configuration from the environment;
   - regions: N/A, since the template is not deployed.
 - **Consequences of failure:** a defect in the template is copied into every project made from it. A security defect is the most expensive kind, because no update path reaches those projects ([assumptions](assumptions.md), ASM-08).
@@ -32,7 +32,7 @@
 | NFR-01 | Maintainability | No inner layer uses a framework or I/O crate, and no module depends on another: zero violations | Every change, the whole workspace | `cargo xtask architecture`, which `cargo test` also runs ([xtask/src/architecture.rs](../../xtask/src/architecture.rs)) | Maintainer |
 | NFR-02 | Maintainability | Every adapter of a port passes that port's contract suite | Every change; service-backed suites in CI | The contract tests ([testing](../testing.md)) | Maintainer |
 | NFR-03 | Testability | `cargo test --workspace` needs no database, broker or network, and runs in seconds | After the tests are built, on a developer machine | Timed run | Maintainer |
-| NFR-04 | Compatibility | The workspace builds on Rust 1.94 and on the latest stable Rust | Every change | CI jobs "Minimum Rust version (1.94)" and "Format and lint" | Maintainer |
+| NFR-04 | Compatibility | The workspace builds on the Rust version `Cargo.toml` declares, 1.94.1, and on the latest stable Rust | Every change | CI jobs "Minimum Rust version" and "Format and lint" | Maintainer |
 | NFR-05 | Compatibility | The GraphQL schema changes only on purpose | Every change | `graphql_schema_matches_the_committed_snapshot` ([api contract](api-contract.md)) | Maintainer |
 | NFR-06 | Security | Access is denied unless a policy allows it; passwords are hashed with Argon2id; refresh tokens rotate, and a reused one ends its session | Every change | The API tests for identity and access; review against the [threat model](threat-model.md) | Maintainer |
 | NFR-07 | Security and privacy | No secret, and no email body, appears in Debug output or logs. Two exceptions are known: the `log` mail transport, which is for development ([KI-12](known-issues.md)), and the `Debug` details of internal errors ([KI-18](known-issues.md)) | Every change | Unit tests that format configuration and messages with Debug; review ([AGENTS.md](../../AGENTS.md) rule 14) | Maintainer |
@@ -52,7 +52,7 @@
 - **One binary, two roles.** The API and the workers scale together unless a project runs `bento work` on its own. That is simpler to deploy, at the cost of independent scaling by default.
 - **At least once.** Jobs and email may run twice, so handlers are idempotent. Exactly once would need a transaction across the database and the broker, which the brokers do not offer.
 - **Test speed over realism.** Tests use in-memory adapters and cheap password hashing. Postgres, S3, SQS, RabbitMQ and Redis are tested by suites that are ignored by default and run in CI.
-- **The minimum Rust version holds some dependencies back.** The AWS SDK crates stay at the releases that build on 1.94 ([ADR 0020](../adr/0020-jobs-on-sqs.md)), so newer fixes wait for a version bump ([maintenance plan](maintenance-plan.md)).
+- **The minimum Rust version can hold dependencies back.** Cargo picks the newest releases that build on it. Since #21 none is held back ([ADR 0023](../adr/0023-minimum-rust-1-94-1.md)); when one is, its fixes wait for a raise ([maintenance plan](maintenance-plan.md)).
 - **Polling with `basic.get` on RabbitMQ.** It is simpler and safer for leases than a consumer, at a small cost while idle ([ADR 0021](../adr/0021-jobs-on-rabbitmq.md)).
 - **Targets and commitments.** None of the thresholds above is a commitment to anyone. They are the template's own gates. A project that offers a service sets its own targets and commitments.
 
