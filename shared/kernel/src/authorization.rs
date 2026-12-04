@@ -173,6 +173,37 @@ pub trait Authorizer: Send + Sync {
             }
         })
     }
+
+    /// For changing someone's data. Like
+    /// [`authorize_or_hide`](Self::authorize_or_hide), except that a caller
+    /// who may make `read` (reading the same resource) is told they may not
+    /// make `request` (403) instead of getting `hidden`: they can already
+    /// see that it exists. Pass `None` for `read` when the resource does not
+    /// exist.
+    ///
+    /// Support staff who may read an order but not cancel it get a 403; to
+    /// other customers the order does not exist.
+    async fn authorize_or_hide_unless_readable(
+        &self,
+        actor: &Actor,
+        request: &AccessRequest,
+        read: Option<&AccessRequest>,
+        hidden: AppError,
+    ) -> Result<(), AppError> {
+        let decision = self.decide(actor, request).await?;
+        if decision.is_allowed() {
+            return Ok(());
+        }
+        let may_read = match read {
+            Some(read) => self.decide(actor, read).await?.is_allowed(),
+            None => false,
+        };
+        Err(if may_read || actor.is_anonymous() {
+            denied(actor, request, decision)
+        } else {
+            hidden
+        })
+    }
 }
 
 /// The error for a request that was not allowed: `authentication.required`
@@ -290,6 +321,60 @@ mod tests {
         assert!(
             Answer(Decision::Allow)
                 .authorize(&user, &request)
+                .await
+                .is_ok()
+        );
+    }
+
+    /// Allows reading orders and nothing else.
+    struct ReadOnly;
+
+    #[async_trait]
+    impl Authorizer for ReadOnly {
+        async fn decide(&self, _: &Actor, request: &AccessRequest) -> Result<Decision, AppError> {
+            Ok(if request.action() == GET_ORDER {
+                Decision::Allow
+            } else {
+                Decision::ImplicitDeny
+            })
+        }
+    }
+
+    const GET_ORDER: Action = Action::new("orders:GetOrder");
+
+    #[tokio::test]
+    async fn readers_are_told_no_and_everyone_else_gets_the_hidden_error() {
+        let cancel = CANCEL_ORDER.on("orders:order/1");
+        let read = GET_ORDER.on("orders:order/1");
+        let user = Actor::user(Uuid::now_v7());
+
+        let reader = ReadOnly
+            .authorize_or_hide_unless_readable(&user, &cancel, Some(&read), not_found())
+            .await
+            .unwrap_err();
+        assert_eq!(reader.code(), "authorization.denied");
+
+        let stranger = Answer(Decision::ImplicitDeny)
+            .authorize_or_hide_unless_readable(&user, &cancel, Some(&read), not_found())
+            .await
+            .unwrap_err();
+        assert_eq!(stranger.code(), "orders.not_found");
+
+        let missing = ReadOnly
+            .authorize_or_hide_unless_readable(&user, &cancel, None, not_found())
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code(), "orders.not_found");
+
+        let anonymous = Answer(Decision::ImplicitDeny)
+            .authorize_or_hide_unless_readable(&Actor::anonymous(), &cancel, None, not_found())
+            .await
+            .unwrap_err();
+        assert_eq!(anonymous.code(), "authentication.required");
+
+        assert!(
+            Answer(Decision::Allow)
+                .authorize_or_hide_unless_readable(&user, &cancel, None, not_found())
                 .await
                 .is_ok()
         );
