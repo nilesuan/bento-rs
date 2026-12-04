@@ -46,6 +46,8 @@ async fn admins_see_every_role_and_policy_and_nobody_else_does() {
             "FeaturesSelfService",
             "FilesReadOnlyAccess",
             "FilesSelfService",
+            "JobsFullAccess",
+            "JobsReadOnlyAccess",
             "OrdersFullAccess",
             "OrdersReadOnlyAccess",
             "OrdersSelfService",

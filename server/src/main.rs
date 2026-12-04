@@ -1,6 +1,10 @@
 //! The bento binary.
 //!
-//! - `bento` (or `bento serve`) serves the API and delivers queued emails.
+//! - `bento` (or `bento serve`) serves the API, and runs the background
+//!   workers (jobs, and the email outbox) unless `APP_RUN_WORKERS` is
+//!   `false`.
+//! - `bento work` runs only the background workers, for deployments that
+//!   scale them apart from the API.
 //! - `bento migrate` applies pending migrations and exits.
 //! - `bento grant-role <email> <role>` gives a user a role, such as the
 //!   first `admin`.
@@ -28,11 +32,14 @@ use platform::{
     resources::Resources,
     telemetry::{self, Service},
 };
-use server::{App, ClientIp, Modules, Settings, deliver_notifications, migrations, module_names};
-use tokio::sync::watch;
+use server::{
+    App, ClientIp, Modules, Settings, Worker, deliver_notifications, migrations, module_names,
+};
+use tokio::{sync::watch, task::JoinHandle};
 
 enum Command {
     Serve,
+    Work,
     Migrate,
     GrantRole { email: String, role: String },
     AttachPolicy { role: String, policy: String },
@@ -44,6 +51,7 @@ impl Command {
         let mut args = std::env::args().skip(1);
         Ok(match args.next().as_deref() {
             None | Some("serve") => Self::Serve,
+            Some("work") => Self::Work,
             Some("migrate") => Self::Migrate,
             Some("grant-role") => match (args.next(), args.next()) {
                 (Some(email), Some(role)) => Self::GrantRole { email, role },
@@ -58,7 +66,7 @@ impl Command {
                 _ => bail!("usage: bento detach-policy <role> <policy>"),
             },
             Some(other) => bail!(
-                "unknown command {other:?}; expected `serve` (default), `migrate`, \
+                "unknown command {other:?}; expected `serve` (default), `work`, `migrate`, \
                  `grant-role <email> <role>`, `attach-policy <role> <policy>` or \
                  `detach-policy <role> <policy>`"
             ),
@@ -135,6 +143,10 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
             let modules = modules(config, &resources).await?;
             serve(modules, resources, config).await
         }
+        Command::Work => {
+            let modules = modules(config, &resources).await?;
+            work(&modules, config).await
+        }
     }
 }
 
@@ -208,7 +220,57 @@ fn blob_store(config: &Config) -> anyhow::Result<Arc<dyn BlobStore>> {
     })
 }
 
-/// Serves HTTP and delivers notifications until Ctrl-C or SIGTERM.
+/// The background workers, running until `stopped` turns true: the one
+/// that runs the modules' jobs, and the one that delivers the email
+/// outbox. Each instance may run them; leases keep two instances from
+/// doing the same work.
+fn start_workers(
+    modules: &Modules,
+    config: &Config,
+    stopped: &watch::Receiver<bool>,
+) -> Vec<(&'static str, JoinHandle<()>)> {
+    let jobs = Worker::new(
+        &modules.jobs,
+        modules.job_handlers.clone(),
+        config.workers.job_concurrency,
+    );
+    tracing::info!(
+        concurrency = config.workers.job_concurrency.get(),
+        "running background jobs"
+    );
+    vec![
+        ("the job worker", tokio::spawn(jobs.run(stopped.clone()))),
+        (
+            "the notification worker",
+            tokio::spawn(deliver_notifications(
+                modules.notifications.deliver_due.clone(),
+                stopped.clone(),
+            )),
+        ),
+    ]
+}
+
+/// Waits for each of `workers` to end what it has in hand.
+async fn stop_workers(workers: Vec<(&'static str, JoinHandle<()>)>) -> anyhow::Result<()> {
+    for (name, worker) in workers {
+        worker.await.with_context(|| format!("{name} crashed"))?;
+    }
+    Ok(())
+}
+
+/// Runs the background workers, and nothing else, until Ctrl-C or SIGTERM.
+async fn work(modules: &Modules, config: &Config) -> anyhow::Result<()> {
+    let (stop, stopped) = watch::channel(false);
+    let workers = start_workers(modules, config, &stopped);
+    shutdown_signal().await;
+    stop.send_replace(true);
+    stop_workers(workers).await?;
+    tracing::info!("stopped");
+    Ok(())
+}
+
+/// Serves HTTP, and runs the background workers unless `APP_RUN_WORKERS`
+/// is false, until Ctrl-C or SIGTERM.
 async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyhow::Result<()> {
     // A cache only saves work: without one, the server is slower, not
     // broken, so it serves anyway.
@@ -220,10 +282,12 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
     }
 
     let (stop, stopped) = watch::channel(false);
-    let worker = tokio::spawn(deliver_notifications(
-        modules.notifications.deliver_due.clone(),
-        stopped,
-    ));
+    let workers = if config.workers.with_server {
+        start_workers(&modules, config, &stopped)
+    } else {
+        tracing::info!("background workers off (APP_RUN_WORKERS=false): run `bento work`");
+        Vec::new()
+    };
 
     let client_ip = match &config.http.client_ip_header {
         None => ClientIp::Peer,
@@ -256,7 +320,7 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
     })
     .await
     .context("serving HTTP")?;
-    worker.await.context("the notification worker crashed")?;
+    stop_workers(workers).await?;
     tracing::info!("stopped");
     Ok(())
 }

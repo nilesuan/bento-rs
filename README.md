@@ -21,6 +21,7 @@ One box, separate compartments: every module owns its code and its data, and no 
 - **IAM-style policies.** Who may do what to which resources, under which conditions, in the JSON grammar of AWS IAM, and everything else denied. Every use case asks before it acts, so REST and GraphQL enforce the same rules. Admins write policies and attach them to roles at run time, changes apply from the next request, and other people's data looks like it does not exist (404).
 - **Feature flags, off by default.** Merge a feature before it is ready, then release it from the API, to named users, a share of users or everyone, and turn it off again without a deploy. A feature that is off does not exist for the caller, and one whose state cannot be read is off.
 - **Email that gets delivered.** Messages go into an outbox in Postgres, and a background worker sends them and retries failures. They go over SMTP, or through the API of Mailgun, Mailchimp Transactional, SendGrid, Postmark or Resend, chosen by one environment variable. Mailpit catches them in development. SMS and push have a place to plug in.
+- **Background jobs that survive failures.** Modules queue work as jobs, and a worker runs them with a timeout, tries them again after longer and longer waits, with jitter, and keeps the jobs that die for an admin to retry or delete. The queue is Postgres, behind a port that SQS or RabbitMQ can implement, and `bento work` runs the workers apart from the API.
 - **File storage, local or S3.** Users upload and download files; records live in Postgres and contents in a directory or an S3 bucket (AWS, or MinIO, R2 and others), chosen by one environment variable. Policies can test what is uploaded, and downloads cannot run as pages.
 - **Pagination by cursor.** Lists come a page at a time, read by keyset: pages hold still while rows are added and removed, and the thousandth page costs what the first does. REST returns the items with the cursors of the pages on either side; GraphQL returns Relay connections.
 - **One error model.** Stable error codes, [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details over REST, and the same codes in GraphQL `extensions`.
@@ -115,7 +116,7 @@ mutation {
 
 ## Architecture
 
-Seven modules, each with its own code and data. None of them depends on another: where one needs another, the server answers its port with a bridge (dotted arrows):
+Eight modules, each with its own code and data. None of them depends on another: where one needs another, the server answers its port with a bridge (dotted arrows):
 
 ```mermaid
 flowchart LR
@@ -127,6 +128,7 @@ flowchart LR
     server --> orders["orders<br/>example"]
     server --> notifications["notifications<br/>email outbox"]
     server --> files["files<br/>uploads, local or S3"]
+    server --> jobs["jobs<br/>background jobs, dead jobs"]
     identity -.->|bridged| users
     identity -.->|bridged| notifications
     access -.->|bridged| users
@@ -156,15 +158,15 @@ flowchart TB
     oinf --> pgo[("Postgres schema orders")]
 ```
 
-Every module also asks `access` what a caller may do, and `features` what is released, through ports in the shared kernel, so none of them depends on those either.
+Every module also asks `access` what a caller may do, and `features` what is released, and queues its background work with `jobs`, through ports in the shared kernel, so none of them depends on those either.
 
 Arrows are compile-time dependencies, and they point inward: the domain depends on nothing, and everything else depends on it. `orders` checks that a customer exists through a port of its own, `CustomerDirectory`, which the server answers with `users`' contract: neither module knows the other, or the other's tables. `identity`, `access`, `notifications` and `files` are modules you keep; `orders` is an example to replace with your own.
 
 The design is described in [docs/architecture.md](docs/architecture.md), and the reasoning behind each choice in the [decision records](docs/adr/).
 
 ```text
-server/                  the bento binary: composition root, bridges between modules, router, auth middleware, email worker, end-to-end tests
-shared/kernel/           AppError, Actor, the Authorizer and FeatureFlags ports, Clock, pages of lists (no I/O)
+server/                  the bento binary: composition root, bridges between modules, router, auth middleware, background workers, end-to-end tests
+shared/kernel/           AppError, Actor, the Authorizer, FeatureFlags and Jobs ports, Clock, pages of lists (no I/O)
 shared/platform/         configuration, telemetry, each module's database and cache, migrations
 shared/web/              error mapping for REST and GraphQL, request extractors, the caller
 modules/identity/        authentication: credentials, sessions, email verification, password reset, or an identity provider's tokens
@@ -172,6 +174,7 @@ modules/access/          authorization: IAM-style policies, roles, who holds the
 modules/features/        feature flags: who each feature is on for
 modules/notifications/   email outbox and delivery
 modules/files/           uploads: records in Postgres, contents in a directory or S3
+modules/jobs/            background jobs: the queue, retries, dead jobs
 modules/users/           users and their profiles (keep and extend)
 modules/orders/          example module: ownership, policies with conditions, a port another module answers (replace it)
 xtask/                   cargo xtask architecture | rename
@@ -184,7 +187,8 @@ docs/                    architecture, conventions, testing, guides, decision re
 | --- | --- |
 | `docker compose up -d` | Start Postgres, Mailpit (sent email at <http://localhost:8025>), S3Mock (an S3 API on localhost:9090) and Valkey (a Redis-compatible cache on localhost:6379) |
 | `docker compose --profile observability up -d` | Also start Grafana, with OTLP on localhost:4318 and its UI at <http://localhost:3001> ([guide](docs/guides/observability.md)) |
-| `cargo run -p server` | Run the API and the email worker |
+| `cargo run -p server` | Run the API and the background workers: jobs and email |
+| `cargo run -p server -- work` | Run only the background workers, to scale them apart from the API (`APP_RUN_WORKERS=false` there) |
 | `cargo run -p server -- migrate` | Apply migrations and exit |
 | `cargo run -p server -- grant-role <email> <role>` | Give a user a role, such as the first `admin` |
 | `cargo run -p server -- attach-policy <role> <policy>` | Attach a policy to a role; `detach-policy` takes it off. The way back after a lockout |
@@ -213,7 +217,7 @@ This repository is built to be changed by coding agents and reviewed by people:
 - **[AGENTS.md](AGENTS.md)** holds the commands, rules, recipes and definition of done. Codex, Cursor, Copilot, Gemini and others read it directly; Claude Code reads it through [CLAUDE.md](CLAUDE.md).
 - **Rules are executable.** Layer dependencies, framework-free inner layers, migration names, `unwrap` outside tests and changes to the GraphQL schema are all checked by `cargo test`, clippy and CI, with messages that explain the fix.
 - **Feedback is fast.** The test suite runs in seconds without a database, so agents can run it after every change.
-- **There are patterns to copy.** Seven complete modules, and guides for [adding a use case](docs/guides/add-a-use-case.md) and [adding a module](docs/guides/add-a-module.md) whose code has been compiled and tested.
+- **There are patterns to copy.** Eight complete modules, and guides for [adding a use case](docs/guides/add-a-use-case.md), [adding a module](docs/guides/add-a-module.md) and [running work in the background](docs/guides/run-work-in-the-background.md) whose code has been compiled and tested.
 - **Decisions are written down** in [docs/adr/](docs/adr/), so they are not undone by accident.
 
 To hand work to an agent, open an issue with the **Task** template (goal, acceptance criteria, what is out of scope), then tell the agent: *"Implement issue #12, following AGENTS.md."*

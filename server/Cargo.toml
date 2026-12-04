@@ -34,6 +34,10 @@ identity-api.workspace = true
 identity-application.workspace = true
 identity-domain.workspace = true
 identity-infrastructure.workspace = true
+jobs-api.workspace = true
+jobs-application.workspace = true
+jobs-domain.workspace = true
+jobs-infrastructure.workspace = true
 notifications-application.workspace = true
 notifications-contracts.workspace = true
 notifications-domain.workspace = true
@@ -67,6 +71,7 @@ uuid.workspace = true
 [dev-dependencies]
 http-body-util.workspace = true
 identity-infrastructure = { workspace = true, features = ["testing"] }
+kernel = { workspace = true, features = ["testing"] }
 # A tracer and a meter that keep what they record.
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tracing-opentelemetry.workspace = true

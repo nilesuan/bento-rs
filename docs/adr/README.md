@@ -37,3 +37,4 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0016](0016-email-providers.md) | Send email through a provider's HTTP API, or over SMTP | accepted |
 | [0017](0017-observability.md) | Record with `tracing`, export over OpenTelemetry, and report errors to Sentry | accepted |
 | [0018](0018-keyset-pagination.md) | Page lists by keyset, with opaque cursors | accepted |
+| [0019](0019-background-jobs.md) | Run background jobs from a queue behind a port, with retries and dead jobs | accepted |

@@ -76,6 +76,7 @@ impl App {
                 self.max_upload_bytes,
             ))
             .merge(features_api::router(self.modules.features.clone()))
+            .merge(jobs_api::router(self.modules.jobs.clone()))
             .route("/graphql", get(graphiql).post(graphql).with_state(schema))
             .route("/health/live", get(live))
             .route("/health/ready", get(ready).with_state(self.resources))

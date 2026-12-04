@@ -1214,6 +1214,7 @@ dependencies = [
  "files-domain",
  "files-infrastructure",
  "kernel",
+ "serde",
  "tokio",
  "tracing",
  "uuid",
@@ -1983,6 +1984,59 @@ dependencies = [
 ]
 
 [[package]]
+name = "jobs-api"
+version = "0.1.0"
+dependencies = [
+ "async-graphql",
+ "axum",
+ "chrono",
+ "jobs-application",
+ "kernel",
+ "serde",
+ "serde_json",
+ "uuid",
+ "web",
+]
+
+[[package]]
+name = "jobs-application"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "jobs-domain",
+ "jobs-infrastructure",
+ "kernel",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "jobs-domain"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "kernel",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "jobs-infrastructure"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "jobs-domain",
+ "kernel",
+ "platform",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "jobserver"
 version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2031,6 +2085,8 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
+ "serde",
+ "serde_json",
  "tokio",
  "uuid",
 ]
@@ -3758,6 +3814,10 @@ dependencies = [
  "identity-application",
  "identity-domain",
  "identity-infrastructure",
+ "jobs-api",
+ "jobs-application",
+ "jobs-domain",
+ "jobs-infrastructure",
  "kernel",
  "notifications-application",
  "notifications-contracts",

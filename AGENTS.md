@@ -6,7 +6,7 @@ Instructions for AI coding agents working in this repository. Codex, Cursor, Cop
 
 bento-rs is a boilerplate for Rust APIs: a **modular monolith** shipped as one binary (`bento`), made of **clean-architecture modules**, serving **REST and GraphQL** from the same use cases.
 
-- `identity` (authentication: sign-up, sign-in, sessions, email verification, password reset; or an identity provider's tokens, such as Firebase, Auth0, Cognito, Entra ID or Okta, over OpenID Connect), `access` (authorization: IAM-style policies, attached to roles), `features` (feature flags: every feature is off until an admin turns it on), `notifications` (email through an outbox, over SMTP or a provider's API: Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend) and `files` (uploads: records in Postgres, contents in a directory or S3) are building blocks that projects keep.
+- `identity` (authentication: sign-up, sign-in, sessions, email verification, password reset; or an identity provider's tokens, such as Firebase, Auth0, Cognito, Entra ID or Okta, over OpenID Connect), `access` (authorization: IAM-style policies, attached to roles), `features` (feature flags: every feature is off until an admin turns it on), `notifications` (email through an outbox, over SMTP or a provider's API: Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend), `files` (uploads: records in Postgres, contents in a directory or S3) and `jobs` (background jobs: retries with backoff, and dead jobs for admins) are building blocks that projects keep.
 - `users` and `orders` are examples that show every pattern, including ownership and policies with conditions. New projects keep and extend `users`, and replace `orders` with their own modules.
 
 Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tracing, OpenTelemetry (OTLP) and Sentry.
@@ -25,6 +25,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Update the GraphQL schema snapshot | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` |
 | Run the server | `docker compose up -d && cp .env.example .env && cargo run -p server` |
 | Apply migrations and exit | `cargo run -p server -- migrate` |
+| Run only the background workers (jobs, email) | `cargo run -p server -- work` |
 | Give a user a role (the first admin) | `cargo run -p server -- grant-role ada@example.com admin` |
 | Repair access after a lockout | `cargo run -p server -- attach-policy admin AdministratorAccess`, or `detach-policy <role> <policy>` |
 | Read the emails the server sent | <http://localhost:8025> (Mailpit, started by `docker compose up -d`) |
@@ -41,12 +42,13 @@ server/                  the binary and composition root
   src/app.rs             HTTP router, middleware, health probes
   src/auth.rs            middleware: access token and address -> kernel::Actor for each request
   src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
+  src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
   src/worker.rs          background delivery of queued notifications
   src/graphql.rs         the GraphQL schema, merged from every module
   schema.graphql         GraphQL schema snapshot (generated, committed)
   tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
   tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
-shared/kernel/           AppError and ErrorKind, Actor, the Authorizer and FeatureFlags ports, Clock, PageRequest and Page (keyset pagination). No I/O.
+shared/kernel/           AppError and ErrorKind, Actor, the Authorizer, FeatureFlags and Jobs ports, JobHandler, Clock, PageRequest and Page (keyset pagination). No I/O.
 shared/platform/         configuration (env vars), telemetry (stdout, OpenTelemetry, Sentry), each module's database (writer, reader, push_page)
                          and cache (the Cache port: memory, Redis), migration runner
 shared/web/              problem-details errors, GraphQL error mapping, Json/Path/Query/Bytes extractors, CurrentActor, PageDto, GraphQL connections
@@ -55,13 +57,15 @@ modules/access/          authorization: IAM-style policies, roles, who holds the
 modules/features/        feature flags: who each feature is on for; implements FeatureFlags
 modules/notifications/   email outbox and delivery: SMTP, or providers' APIs (SMS and push later)
 modules/files/           uploads: records, and contents behind the BlobStore port (directory, S3, memory)
+modules/jobs/            background jobs: the JobQueue and DeadJobRepository ports (Postgres, memory), retries, dead jobs; implements Jobs
 modules/users/           example: users (extend it)
 modules/orders/          example: private data, ownership, policies with conditions (replace it)
 modules/<module>/
   contracts/             what the module offers others: traits and plain data, used only by server's bridges (optional)
   domain/                entities, value objects, domain errors and their codes, ports (traits),
                          authorization.rs (actions, resources, condition keys: MODULE_ACCESS),
-                         features.rs (the features it is releasing: FEATURES; optional)
+                         features.rs (the features it is releasing: FEATURES; optional),
+                         jobs.rs (the kinds of background job it runs: JOBS; optional)
   domain/policies/       the module's built-in policies, IAM JSON
   application/           use cases, one file each, bundled in <Module>UseCases
   infrastructure/        port implementations (Postgres, in-memory, others), migrations/, sqlx.toml,
@@ -77,7 +81,7 @@ The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), cli
 
 1. **Dependencies point inward.** Inside a module: `api → application → domain ← infrastructure`, and `application` may use its own `contracts`. The full table is in [docs/architecture.md](docs/architecture.md#the-dependency-rule).
 2. **Inner layers stay pure.** `shared/kernel`, `contracts`, `domain` and `application` must not depend on axum, async-graphql, sqlx, tokio, tower or any other I/O crate. If you need I/O, define a trait (a port) in `domain` and implement it in `infrastructure`.
-3. **Modules never depend on each other.** No crate of a module depends on a crate of another module, not even in tests: each module builds, tests and can be removed on its own, and only `server` sees them all. When module A needs module B, A declares the port it needs, in its own words, in `a/domain`; B offers what it has, a trait and plain data types, in `modules/b/contracts`; and a bridge in `server/src/bridges/a.rs` implements A's port with B's contract. A bridge translates and delegates, nothing more. The worked example is orders → users: `orders_domain::CustomerDirectory` ← `bridges::orders::UsersCustomerDirectory` → `users_contracts::UserDirectory`. What every module needs is a port in `shared/kernel` instead (`Authorizer`, `FeatureFlags`), implemented by one module and handed to all by `server`.
+3. **Modules never depend on each other.** No crate of a module depends on a crate of another module, not even in tests: each module builds, tests and can be removed on its own, and only `server` sees them all. When module A needs module B, A declares the port it needs, in its own words, in `a/domain`; B offers what it has, a trait and plain data types, in `modules/b/contracts`; and a bridge in `server/src/bridges/a.rs` implements A's port with B's contract. A bridge translates and delegates, nothing more. The worked example is orders → users: `orders_domain::CustomerDirectory` ← `bridges::orders::UsersCustomerDirectory` → `users_contracts::UserDirectory`. What every module needs is a port in `shared/kernel` instead (`Authorizer`, `FeatureFlags`, `Jobs`), implemented by one module and handed to all by `server`.
 4. **Modules own their data.** Each module has its own Postgres schema, which holds its tables and its migration history (`<module>._sqlx_migrations`, configured in `infrastructure/sqlx.toml`). Never query, join or add a foreign key to another module's tables: a module may have a database of its own (`<MODULE>_DATABASE_URL`). Postgres adapters take a `platform::database::Database`: write, and read what must be current, through `writer()`; read only what may lag a moment, such as lists, through `reader()`.
 5. **Only `server` picks implementations.** Use cases receive ports as `Arc<dyn Trait>`. Concrete types are chosen in `server/src/modules.rs`, nowhere else.
 6. **One error type.** Ports and use cases return `kernel::AppError`. Each module's domain error enum converts into it, and that `From` impl defines the module's stable error codes (`users.email_taken`). Codes are part of the API: never change or reuse one that has shipped. For unexpected failures use `AppError::internal(source)`: the source is logged and the client only sees "internal error".
@@ -122,6 +126,15 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 4. **Release it** at run time. An admin sets who it is on for with `PUT /api/v1/features/{name}`: `{"users": ["<id>"]}`, then `{"percent": 10}`, then `{"everyone": true}`; `{}` turns it off. Changes apply from the next request. Clients learn what is on for them from `GET /api/v1/features/enabled`.
 5. **Remove it** once it is on for everyone and has proved itself: delete the feature and its checks, and keep the code for on. Its name stays retired.
 
+### Run work in the background
+
+1. **Declare the kind of job** in the module's `domain/src/jobs.rs`, and add it to `JOBS`: `pub const SEND_RECEIPT: JobKind = JobKind::new("orders:SendReceipt");` (10 tries and a 60-second timeout unless `.with_max_attempts(n)` or `.with_timeout(d)` say otherwise). A module's first job also needs `pub mod jobs;` in `domain/src/lib.rs`, and its `JOBS` in `job_catalog()` in `server/src/modules.rs`.
+2. **Handle it** in the application layer: a struct that implements `kernel::JobHandler`, reading its payload with `job.payload::<T>()?`. Make it idempotent, since a job can run twice, and return `Internal` only for what may pass: that is tried again, after longer and longer waits, and any other error kills the job at once. List it in `<Module>UseCases::job_handlers()`, which `Modules::wire` adds; the server does not start while a kind has no handler.
+3. **Queue it** from a use case, after the change it follows is saved: `self.jobs.enqueue(NewJob::new(SEND_RECEIPT, &payload)?).await?`, with `jobs: Arc<dyn kernel::Jobs>` passed to `<Module>UseCases::new` by `server`. Payloads hold ids and values, never secrets. `.at(when)` runs it later.
+4. **Test** the use case with `kernel::testing::FakeJobs` (`enqueued()`), the handler on its own with `kernel::Job::new(…)`, and end to end with `app.run_jobs()`, as `server/tests/api/jobs.rs` does.
+
+Never `tokio::spawn` work from a use case. Jobs that die wait for an admin at `/api/v1/jobs/dead`. Walkthrough with code: [docs/guides/run-work-in-the-background.md](docs/guides/run-work-in-the-background.md); design: [ADR 0019](docs/adr/0019-background-jobs.md).
+
 ### Add or swap an adapter
 
 1. Implement the port in `modules/<module>/infrastructure/src/<adapter>.rs`, such as an `AzureBlobStore` for `files_domain::BlobStore`, and export it from `lib.rs`.
@@ -146,7 +159,7 @@ Caching is an adapter's concern: wrap the port in an adapter that takes the modu
 
 ### Add a module
 
-Follow [docs/guides/add-a-module.md](docs/guides/add-a-module.md). In short: copy `modules/orders` and rename it, give it its own schema in `sqlx.toml`, register its crates in the root `Cargo.toml`, then wire it into `server/src/modules.rs` (its name and migrations go in `migrations()`, its `MODULE_ACCESS` in `catalog()`, and its `FEATURES`, if it has any, in `feature_catalog()`), `app.rs` and `graphql.rs`. If it needs another module, give it a port and a bridge (rule 3).
+Follow [docs/guides/add-a-module.md](docs/guides/add-a-module.md). In short: copy `modules/orders` and rename it, give it its own schema in `sqlx.toml`, register its crates in the root `Cargo.toml`, then wire it into `server/src/modules.rs` (its name and migrations go in `migrations()`, its `MODULE_ACCESS` in `catalog()`, its `FEATURES`, if it has any, in `feature_catalog()`, and its `JOBS` and `job_handlers()`, if it runs jobs, in `job_catalog()` and `wire`), `app.rs` and `graphql.rs`. If it needs another module, give it a port and a bridge (rule 3).
 
 ### Add a dependency
 
@@ -176,4 +189,5 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 - Depend on another module's crate, even in a test. Declare a port in your module, and bridge it in `server/src/bridges/`.
 - Call OpenTelemetry, Sentry or another vendor's SDK from a module's inner layers. Record with `tracing`, and let `platform::telemetry` decide where it goes.
 - Page a list by offset or page number, or return a list that grows with use whole. Return a `Page`, read by keyset.
+- Spawn a task from a use case or a handler for work that must happen. Queue a job: it is retried, survives restarts, and is kept for an admin when it dies.
 - Mix unrelated changes in one pull request.

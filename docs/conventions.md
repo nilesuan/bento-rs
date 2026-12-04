@@ -76,6 +76,13 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 - REST returns `Json(PageDto::new(page))`, with `limit`, `after` and `before` in its query. GraphQL returns `Connection<String, Dto>`, from `web::connection(page)`, with `first`, `after`, `last` and `before`.
 - A list in another order needs a key of its own: a type that implements `CursorKey` (the trait's documentation has an example), unique for each item (end it with the id), with a kind that no other key uses. `push_page` writes the condition for `TimeAndId` only, so the adapter writes its key's, in the same shape.
 
+## Jobs
+
+- Work that can wait, or that must outlast a failure of what it calls, is a job ([ADR 0019](adr/0019-background-jobs.md), [guide](guides/run-work-in-the-background.md)). Never `tokio::spawn` it from a use case or a handler: nothing would retry it, and a restart would lose it.
+- A kind of job is a `kernel::JobKind` in `domain/src/jobs.rs`, named `<module>:<Job>` (`files:DeleteContent`), listed in the module's `JOBS`. Its handler implements `kernel::JobHandler` in the application layer, next to the use cases, and the module's `<Module>UseCases::job_handlers()` lists it.
+- A payload is a small `Serialize` struct of ids and values, never a whole record and never a secret: the job reads what is current when it runs, and admins read the payloads of the jobs that die.
+- Queue a job once the change it follows is saved. A handler is idempotent, acts as `Actor::system()`, and returns `Internal` for what may pass (it is tried again) and any other kind for what never will (it dies at once).
+
 ## Async and traits
 
 - Ports are `#[async_trait]` traits with `Send + Sync` supertraits, held as `Arc<dyn Port>`. Native `async fn` in traits is not usable through `dyn` yet.

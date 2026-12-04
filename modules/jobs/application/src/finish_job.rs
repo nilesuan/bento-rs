@@ -1,0 +1,249 @@
+use std::{error::Error as _, sync::Arc};
+
+use chrono::{DateTime, Utc};
+use jobs_domain::{ClaimedJob, DeadJob, DeadJobRepository, JobQueue, clip_error, retry_delay};
+use kernel::{AppError, Clock, ErrorKind};
+
+use crate::Claim;
+
+/// Ends a try with what its handler returned.
+#[derive(Clone)]
+pub struct FinishJob {
+    queue: Arc<dyn JobQueue>,
+    dead: Arc<dyn DeadJobRepository>,
+    clock: Arc<dyn Clock>,
+}
+
+/// What became of a job after a try.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The try succeeded: the job is done.
+    Done,
+    /// The try failed, and the job will be tried again from `at`.
+    Retried { at: DateTime<Utc> },
+    /// The job is kept as a dead job: the try failed for good, or it was
+    /// the last one the job's kind allows.
+    Dead,
+}
+
+impl Outcome {
+    /// `done`, `retried` or `dead`: for logs and metrics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Retried { .. } => "retried",
+            Self::Dead => "dead",
+        }
+    }
+}
+
+impl FinishJob {
+    pub fn new(
+        queue: Arc<dyn JobQueue>,
+        dead: Arc<dyn DeadJobRepository>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self { queue, dead, clock }
+    }
+
+    /// Ends `claim`'s try with what its handler returned:
+    /// - success completes the job;
+    /// - an `Internal` error gives it back, to be tried again after
+    ///   [`retry_delay`], while its kind allows more tries;
+    /// - any other error, or one on the last try, keeps it as a dead job.
+    ///
+    /// If the claim's lease has run out and another worker has claimed the
+    /// job since, this changes nothing.
+    pub async fn execute(
+        &self,
+        claim: &Claim,
+        outcome: Result<(), AppError>,
+    ) -> Result<Outcome, AppError> {
+        let err = match outcome {
+            Ok(()) => {
+                self.queue.complete(&claim.job).await?;
+                return Ok(Outcome::Done);
+            }
+            Err(err) => err,
+        };
+        let now = self.clock.now();
+        let job = claim.job.job();
+        let error = describe(&err);
+        if err.kind() == ErrorKind::Internal && job.attempts() < claim.kind.max_attempts() {
+            let at = now + retry_delay(job.id(), job.attempts());
+            self.queue
+                .retry(&claim.job, at, &clip_error(&error))
+                .await?;
+            tracing::warn!(error = %error, retry_at = %at, "the job failed; it will be tried again");
+            return Ok(Outcome::Retried { at });
+        }
+        bury(
+            &*self.queue,
+            &*self.dead,
+            &claim.job,
+            job.attempts(),
+            &error,
+            now,
+        )
+        .await?;
+        tracing::error!(error = %error, "the job died; an admin can retry it");
+        Ok(Outcome::Dead)
+    }
+}
+
+/// Keeps `job` as a dead job, dead at `now` after `tries` tries because of
+/// `error`, then takes it out of the queue.
+pub(crate) async fn bury(
+    queue: &dyn JobQueue,
+    dead: &dyn DeadJobRepository,
+    job: &ClaimedJob,
+    tries: u32,
+    error: &str,
+    now: DateTime<Utc>,
+) -> Result<(), AppError> {
+    // Kept before it leaves the queue: if taking it out fails, it is
+    // claimed and dies again, but it is never lost.
+    dead.insert(&DeadJob::new(job.job(), tries, error, now))
+        .await?;
+    queue.complete(job).await
+}
+
+/// Why a try failed, for admins and the logs: the error's code and
+/// message, then each of its causes.
+fn describe(err: &AppError) -> String {
+    let mut text = err.code().to_owned();
+    if err.kind() != ErrorKind::Internal {
+        // An internal error's message is only "internal error".
+        text.push_str(": ");
+        text.push_str(err.message());
+    }
+    let mut cause = err.source();
+    while let Some(source) = cause {
+        text.push_str(": ");
+        text.push_str(&source.to_string());
+        cause = source.source();
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeDelta;
+
+    use super::*;
+    use crate::testing::{Jobs, at, enqueue, internal};
+
+    #[tokio::test]
+    async fn a_job_that_succeeds_is_done() {
+        let jobs = Jobs::new();
+        enqueue(&jobs, at(0)).await;
+        let claims = jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
+
+        let outcome = jobs
+            .at(at(1))
+            .finish_job
+            .execute(&claims[0], Ok(()))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, Outcome::Done);
+        let later = jobs.at(at(86_400)).claim_jobs.execute(10).await.unwrap();
+        assert!(later.is_empty() && jobs.dead_jobs().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_internal_error_is_tried_again_after_a_wait() {
+        let jobs = Jobs::new();
+        enqueue(&jobs, at(0)).await;
+        let first = jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
+
+        let outcome = jobs
+            .at(at(1))
+            .finish_job
+            .execute(&first[0], Err(internal("the store did not answer")))
+            .await
+            .unwrap();
+
+        let Outcome::Retried { at: again } = outcome else {
+            panic!("{outcome:?}")
+        };
+        let wait = again - at(1);
+        assert!(
+            (TimeDelta::milliseconds(7_500)..=TimeDelta::seconds(15)).contains(&wait),
+            "{wait}"
+        );
+        let not_yet = again - TimeDelta::milliseconds(1);
+        assert!(
+            jobs.at(not_yet)
+                .claim_jobs
+                .execute(10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let second = jobs.at(again).claim_jobs.execute(10).await.unwrap();
+        assert_eq!(second[0].job().attempt(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_job_on_its_last_try_dies_of_any_error() {
+        let jobs = Jobs::new();
+        enqueue(&jobs, at(0)).await;
+        let first = jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
+        jobs.at(at(1))
+            .finish_job
+            .execute(&first[0], Err(internal("down")))
+            .await
+            .unwrap();
+        let second = jobs.at(at(60)).claim_jobs.execute(10).await.unwrap();
+
+        let outcome = jobs
+            .at(at(61))
+            .finish_job
+            .execute(&second[0], Err(internal("still down")))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, Outcome::Dead, "DELETE_CONTENT allows 2 tries");
+        let dead = jobs.dead_jobs().await;
+        assert_eq!(
+            (dead[0].attempts, dead[0].error.as_str(), dead[0].died_at),
+            (2, "internal: still down", at(61))
+        );
+        assert!(
+            jobs.at(at(86_400))
+                .claim_jobs
+                .execute(10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn any_other_error_kills_the_job_at_once() {
+        let jobs = Jobs::new();
+        let id = enqueue(&jobs, at(0)).await;
+        let claims = jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
+
+        let outcome = jobs
+            .at(at(1))
+            .finish_job
+            .execute(
+                &claims[0],
+                Err(AppError::not_found(
+                    "files.not_found",
+                    "no file has that id",
+                )),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, Outcome::Dead);
+        let dead = jobs.dead_jobs().await;
+        assert_eq!(dead[0].id, id);
+        assert_eq!(dead[0].attempts, 1);
+        assert_eq!(dead[0].error, "files.not_found: no file has that id");
+        assert_eq!(dead[0].payload, r#""files/1""#);
+    }
+}

@@ -23,7 +23,12 @@ use identity_infrastructure::{
     PgCredentialRepository, PgExternalIdentityRepository, PgOneTimeTokenRepository,
     PgRefreshTokenRepository,
 };
-use kernel::{Clock, FeatureFlags};
+use jobs_application::JobsUseCases;
+use jobs_domain::{DeadJobRepository, JobCatalog, JobQueue};
+use jobs_infrastructure::{
+    InMemoryDeadJobRepository, InMemoryJobQueue, PgDeadJobRepository, PgJobQueue,
+};
+use kernel::{Clock, FeatureFlags, Jobs};
 use notifications_application::{NotificationsUseCases, NotifierService};
 use notifications_contracts::Notifier;
 use notifications_domain::{EmailSender, NotificationRepository};
@@ -43,10 +48,13 @@ use users_contracts::{UserDirectory, UserRegistry};
 use users_domain::UserRepository;
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
 
-use crate::bridges::{
-    access::UsersKnownUsers,
-    identity::{NotificationsEmailOutbox, UsersAccounts},
-    orders::UsersCustomerDirectory,
+use crate::{
+    bridges::{
+        access::UsersKnownUsers,
+        identity::{NotificationsEmailOutbox, UsersAccounts},
+        orders::UsersCustomerDirectory,
+    },
+    jobs::{Handlers, TracedJobs},
 };
 
 /// Every module's use cases, wired to concrete adapters.
@@ -62,6 +70,9 @@ pub struct Modules {
     pub notifications: NotificationsUseCases,
     pub access: AccessUseCases,
     pub identity: IdentityUseCases,
+    pub jobs: JobsUseCases,
+    /// The handler of each kind of job, for the worker.
+    pub job_handlers: Handlers,
     /// The users module's contract, for the command line (`bento grant-role`).
     pub user_directory: Arc<dyn UserDirectory>,
 }
@@ -77,6 +88,7 @@ pub fn catalog() -> anyhow::Result<Catalog> {
         orders_domain::authorization::MODULE_ACCESS,
         files_domain::authorization::MODULE_ACCESS,
         features_domain::authorization::MODULE_ACCESS,
+        jobs_domain::authorization::MODULE_ACCESS,
     ])
     .map_err(anyhow::Error::msg)
     .context("the modules' authorization declarations are inconsistent")
@@ -89,6 +101,15 @@ pub fn feature_catalog() -> anyhow::Result<FeatureCatalog> {
     FeatureCatalog::new(orders_domain::features::FEATURES.iter().copied())
         .map_err(anyhow::Error::msg)
         .context("the modules' feature declarations are inconsistent")
+}
+
+/// Every kind of job that the modules run in the background. Adding a
+/// module with jobs: add its `jobs::JOBS` here, and its `job_handlers()` in
+/// `Modules::wire`.
+pub fn job_catalog() -> anyhow::Result<JobCatalog> {
+    JobCatalog::new(files_domain::jobs::JOBS.iter().copied())
+        .map_err(anyhow::Error::msg)
+        .context("the modules' job declarations are inconsistent")
 }
 
 /// What the modules take from the configuration. Not `Debug`: it may hold
@@ -190,6 +211,8 @@ struct Adapters {
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
     passwords: Arc<dyn PasswordHasher>,
     external_identities: Arc<dyn ExternalIdentityRepository>,
+    job_queue: Arc<dyn JobQueue>,
+    dead_jobs: Arc<dyn DeadJobRepository>,
 }
 
 impl Modules {
@@ -209,6 +232,7 @@ impl Modules {
             |module: &str| -> anyhow::Result<Database> { Ok(resources.module(module)?.database) };
         let access = PgAccessStore::new(database("access")?);
         let identity = database("identity")?;
+        let jobs = database("jobs")?;
         let adapters = Adapters {
             users: Arc::new(PgUserRepository::new(database("users")?)),
             orders: Arc::new(PgOrderRepository::new(database("orders")?)),
@@ -226,6 +250,8 @@ impl Modules {
             one_time_tokens: Arc::new(PgOneTimeTokenRepository::new(identity.clone())),
             passwords: Arc::new(Argon2PasswordHasher::recommended()),
             external_identities: Arc::new(PgExternalIdentityRepository::new(identity)),
+            job_queue: Arc::new(PgJobQueue::new(jobs.clone())),
+            dead_jobs: Arc::new(PgDeadJobRepository::new(jobs)),
         };
         Self::wire(adapters, settings, clock).await
     }
@@ -266,6 +292,8 @@ impl Modules {
             one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::default()),
             passwords: Arc::new(Argon2PasswordHasher::insecure_fast()),
             external_identities: Arc::new(InMemoryExternalIdentityRepository::default()),
+            job_queue: Arc::new(InMemoryJobQueue::default()),
+            dead_jobs: Arc::new(InMemoryDeadJobRepository::default()),
         };
         Self::wire(adapters, settings, clock).await
     }
@@ -315,6 +343,18 @@ impl Modules {
         }
         let authorizer = access.authorizer.clone();
 
+        // jobs: modules queue work through kernel::Jobs, which this module
+        // implements; the server's worker runs each job with the handler
+        // its module gives.
+        let jobs = JobsUseCases::new(
+            authorizer.clone(),
+            adapters.job_queue,
+            adapters.dead_jobs,
+            job_catalog()?,
+            clock.clone(),
+        );
+        let queue: Arc<dyn Jobs> = Arc::new(TracedJobs::new(jobs.enqueue_job.clone()));
+
         // features: who each feature is on for. Modules ask through
         // kernel::FeatureFlags, so none of them depends on this one.
         let features = FeaturesUseCases::new(
@@ -344,8 +384,18 @@ impl Modules {
             clock.clone(),
         );
 
-        // files: records and contents, each behind its own port.
-        let files = FilesUseCases::new(authorizer, adapters.files, adapters.blobs, clock.clone());
+        // files: records and contents, each behind its own port; contents
+        // are removed by a job.
+        let files = FilesUseCases::new(
+            authorizer,
+            adapters.files,
+            adapters.blobs,
+            queue,
+            clock.clone(),
+        );
+        let mut job_handlers = Handlers::default();
+        job_handlers.add(files.job_handlers())?;
+        job_handlers.check(&jobs.catalog)?;
 
         // identity: its accounts are the users module's users, and its
         // emails go to the notifications module's outbox, through bridges.
@@ -406,6 +456,8 @@ impl Modules {
             notifications,
             access,
             identity,
+            jobs,
+            job_handlers,
             user_directory,
         })
     }
@@ -416,7 +468,7 @@ impl Modules {
 ///
 /// A module's name is its schema, and what its own settings start with:
 /// `FILES_DATABASE_URL`, `FILES_CACHE_URL`. Adding a module: add it here.
-pub fn migrations() -> [(&'static str, &'static Migrator); 7] {
+pub fn migrations() -> [(&'static str, &'static Migrator); 8] {
     [
         ("users", &users_infrastructure::MIGRATOR),
         ("orders", &orders_infrastructure::MIGRATOR),
@@ -425,11 +477,12 @@ pub fn migrations() -> [(&'static str, &'static Migrator); 7] {
         ("notifications", &notifications_infrastructure::MIGRATOR),
         ("access", &access_infrastructure::MIGRATOR),
         ("identity", &identity_infrastructure::MIGRATOR),
+        ("jobs", &jobs_infrastructure::MIGRATOR),
     ]
 }
 
 /// The name of every module, for the configuration to find each one's
 /// database and cache.
-pub fn module_names() -> [&'static str; 7] {
+pub fn module_names() -> [&'static str; 8] {
     migrations().map(|(name, _)| name)
 }

@@ -19,6 +19,7 @@ The [decision records](adr/) explain why each of these choices was made.
 | `features` | **Feature flags**: which features are released, and to whom: everyone, a share of users or named users. Every feature is off until an admin turns it on. | Yes. |
 | `notifications` | Sends messages for other modules: email today, over SMTP or through a provider's API (Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend), with room for SMS and push. An outbox makes delivery reliable. | Yes. |
 | `files` | Files that users upload and download. Records live in Postgres; contents live in a directory or in S3 (`FILES_STORAGE`), behind a port. | Yes, if you store files; delete it otherwise. |
+| `jobs` | **Background jobs**: work that modules queue through `kernel::Jobs`, which a worker runs with a timeout, tries again after longer and longer waits, and keeps for admins to retry or delete when it dies. The queue is Postgres, behind a port that SQS or RabbitMQ can implement. | Yes. |
 | `users` | Who the users are: email, name. Other modules refer to users by id. | Usually; extend it. |
 | `orders` | An example business module: private data, ownership, and policies with conditions. | Delete it once you have your own. |
 
@@ -29,7 +30,7 @@ The first three are named after what they manage, not after the verbs "authentic
 | Crate | Role |
 | --- | --- |
 | `server` | The binary and **composition root**: wires modules to adapters, bridges modules to each other, builds the router and the GraphQL schema, owns startup, shutdown and health. |
-| `shared/kernel` | What every module agrees on: `AppError`/`ErrorKind`, `Actor` (who is calling), `Authorizer` (the port that decides what they may do), `FeatureFlags` (the port that says which features are on for them), `Clock`, and the pages of lists (`PageRequest`, `Page`, `Cursor`). No I/O. |
+| `shared/kernel` | What every module agrees on: `AppError`/`ErrorKind`, `Actor` (who is calling), `Authorizer` (the port that decides what they may do), `FeatureFlags` (the port that says which features are on for them), `Jobs` and `JobHandler` (the port that queues background jobs, and what runs them), `Clock`, and the pages of lists (`PageRequest`, `Page`, `Cursor`). No I/O. |
 | `shared/platform` | Runtime plumbing: configuration, telemetry (stdout, OpenTelemetry, Sentry), each module's database (a writer and a reader) and cache (the `Cache` port, in memory or Redis), and the migration runner. |
 | `shared/web` | Transport helpers: problem-details errors, GraphQL error mapping, extractors, the caller (`CurrentActor`, `graphql_actor`). |
 | `modules/<m>/contracts` | What the module offers other modules: traits and plain data types, which only `server`'s bridges use. Optional. |
@@ -233,6 +234,7 @@ Operators: `StringEquals`, `StringNotEquals`, `StringEqualsIgnoreCase`, `StringN
 | `files:OwnerId` | the owner of the file, whose files are listed, or who uploads one |
 | `files:ContentType` | the file's media type without parameters, lowercased: `image/png` |
 | `files:Size` | the size of the file's content, in bytes |
+| `jobs:Kind` | the kind of a dead job, such as `files:DeleteContent`, or of those listed |
 
 The first four are global: the authorizer sets them, and a use case cannot forge them.
 
@@ -242,6 +244,7 @@ The first four are global: the authorizer sets them, and a use case cannot forge
 | `orders` | `PlaceOrder`, `GetOrder`, `ListOrders`, `CancelOrder` | `orders:order/<id>` |
 | `files` | `UploadFile`, `GetFile` (the record and the content), `ListFiles`, `DeleteFile` | `files:file/<id>` |
 | `features` | `ListFeatures`, `UpdateFeature`, `ListEnabledFeatures` | `features:feature/<name>` |
+| `jobs` | `ListDeadJobs`, `GetDeadJob`, `RetryDeadJob`, `DeleteDeadJob` | `jobs:dead-job/<id>` |
 | `access` | `ListPolicies`, `GetPolicy`, `PutPolicy`, `DeletePolicy`, `ListRoles`, `PutRole`, `DeleteRole`, `AttachRolePolicy`, `DetachRolePolicy`, `AssignRole`, `RevokeRole`, `ListUserRoles` | `access:policy/<name>`, `access:role/<name>`; `ListUserRoles` acts on `users:user/<id>` |
 
 - **Modules declare what they can be asked.** Each module lists its actions, resource types and condition keys, and the policies it ships, in `domain/src/authorization.rs` (`MODULE_ACCESS`), with the policy documents in `domain/policies/`. A policy is checked against these lists when it is written: an unknown action, resource type or condition key is a 422 (`access.invalid_policy`) that names the statement.
@@ -269,6 +272,8 @@ The first four are global: the authorizer sets them, and a use case cannot forge
 | `FeaturesSelfService` | asking which features are on for you |
 | `FeaturesReadOnlyAccess` | seeing every feature and who it is on for |
 | `FeaturesFullAccess` | setting who any feature is on for (attached to no role) |
+| `JobsReadOnlyAccess` | seeing the jobs that died, their payloads and why (attached to no role: payloads can name people) |
+| `JobsFullAccess` | seeing, retrying and deleting the jobs that died (attached to no role) |
 
 - **Built-ins come from the code.** At startup, `InstallBuiltIns` creates the built-in roles and policies that are new, updates those the code changed, and detaches and deletes policies the code dropped. The API cannot change or delete them. Admins create their own roles and policies, and attach any policy to any role, through `/api/v1/policies` and `/api/v1/roles` or GraphQL.
 - **Changes apply at once.** The authorizer reads the caller's roles and policies on each request, so giving or taking a role, or changing a policy, applies from the caller's next request.
@@ -311,11 +316,22 @@ The notifications module offers `notifications_contracts::Notifier`, which other
 
 Email goes out through SMTP (`MAIL_TRANSPORT=smtp`), which is Mailpit in development (`docker compose up -d`, inbox at <http://localhost:8025>). It can also go through a provider's HTTP API (`mailgun`, `mailchimp`, `sendgrid`, `postmark` or `resend`, with `MAIL_API_KEY`), or be written to the log (`log`). Every transport sends the same emails and sorts failures by the same rule ([ADR 0016](adr/0016-email-providers.md), [guide](guides/send-email.md)). A notification has a channel (`Message::Email` today); SMS or push is a new channel, a sender port and an adapter ([ADR 0010](adr/0010-notifications-module.md)).
 
+## Background jobs
+
+Work that can wait, or that must outlast a failure of what it calls, is a job ([ADR 0019](adr/0019-background-jobs.md), [guide](guides/run-work-in-the-background.md)). A module declares each kind of job (`domain/src/jobs.rs`: `JobKind::new("files:DeleteContent")`), queues jobs from its use cases through `kernel::Jobs`, and runs them with a `kernel::JobHandler` in its application layer. The jobs module implements the port, and keeps the jobs in its `JobQueue` (`jobs.jobs`) until they are done.
+
+- **A worker in each instance** claims due jobs with `FOR UPDATE SKIP LOCKED` and runs up to `JOBS_CONCURRENCY` of them at once, each in a task of its own, with its kind's timeout (60 seconds by default). `bento serve` runs it beside the API, and `bento work` alone (`APP_RUN_WORKERS=false` keeps it out of `serve`).
+- **A claim is a try, and a lease.** The job is due again when the lease runs out, so the job of a worker that stops runs again. A try ends only with the claim that started it.
+- **At least once.** A job can run twice, so handlers are idempotent. Its id is the same on every try, for use as an idempotency key.
+- **The error decides.** An `Internal` error (an outage, a timeout, a panic) is tried again: 15 seconds later, then twice as long after each failure, up to an hour, each wait cut by up to half (jitter), up to the kind's number of tries (10 by default). Any other error kills the job at once.
+- **Dead jobs are kept** in `jobs.dead_jobs` (the dead-letter queue), with their payload, tries and last error, until an admin retries or deletes them (`/api/v1/jobs/dead`). Retrying queues the same job, with all its tries ahead of it.
+- **Each try is a trace of its own**, a consumer span `job <kind>` linked to the trace that queued the job, and its duration is recorded in `jobs.try.duration`.
+
 ## Files
 
 The files module keeps what users upload. A file is a record in Postgres (`files.files`: owner, name, media type, size and key) and its content, in a `BlobStore` under that key ([ADR 0011](adr/0011-file-storage.md)).
 
-- **Content before record.** An upload stores the content, then the record; deleting removes the record, then the content. A failure in between leaves content that no record points to, never a record without content.
+- **Content before record.** An upload stores the content, then the record. Deleting removes the record, then queues a job (`files:DeleteContent`) that removes the content, tried again while the store does not answer. A failure in between leaves content that no record points to, never a record without content.
 - **Uploads are REST only:** `POST /api/v1/files?name=<name>`, with the content as the body and its media type as `Content-Type`. The body is held in memory, up to `FILES_MAX_BYTES` (10 MiB by default); a larger one gets a 413 (`request.too_large`).
 - **Policies can test what is uploaded.** `files:ContentType` is the media type without parameters, lowercased, so a `Deny` on `text/html` also stops `Text/HTML; charset=utf-8`. `files:Size` is the size in bytes, for limits per role.
 - **Downloads cannot act as pages.** `GET /api/v1/files/{id}/content` answers with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, so an uploaded HTML or SVG file is saved, not run.
@@ -325,13 +341,14 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 
 `server` is the only crate that sees everything:
 
-- `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(resources, email, blobs, settings, clock)` in production, where `resources` holds each module's database and cache, and `Modules::in_memory(email, clock)` for tests and demos (`Modules::in_memory_with(settings, email, clock)` for other settings, such as an identity provider's). `Settings::authentication` says who keeps the accounts: this server, which signs its own tokens, or an identity provider, whose keys `OidcTokens` fetches before the modules start. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), `feature_catalog()` every feature the modules declare (`FEATURES`), and `migrations()` lists every module by name, with its migrations.
+- `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(resources, email, blobs, settings, clock)` in production, where `resources` holds each module's database and cache, and `Modules::in_memory(email, clock)` for tests and demos (`Modules::in_memory_with(settings, email, clock)` for other settings, such as an identity provider's). `Settings::authentication` says who keeps the accounts: this server, which signs its own tokens, or an identity provider, whose keys `OidcTokens` fetches before the modules start. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), `feature_catalog()` every feature the modules declare (`FEATURES`), `job_catalog()` every kind of job (`JOBS`), with each module's `job_handlers()`, and `migrations()` lists every module by name, with its migrations.
 - `src/bridges/` answers one module's ports with another module's contracts, one file per module whose ports it answers.
 - `src/app.rs` mounts each module's REST router, `/graphql` and the health probes, and adds middleware.
 - `src/auth.rs` is the middleware that turns a request's access token and address into its `Actor`.
 - `src/graphql.rs` merges each module's query and mutation objects into one schema (`MergedObject`).
+- `src/jobs.rs` holds `TracedJobs`, the `kernel::Jobs` that every module gets, and the `Worker` that runs their jobs.
 - `src/worker.rs` delivers queued notifications in the background.
-- `src/main.rs` reads configuration, picks the email transport and the file storage, connects every module to its database and cache, migrates, then serves (`bento`), only migrates (`bento migrate`), gives a user a role (`bento grant-role <email> <role>`), or attaches a policy to a role or detaches it (`bento attach-policy <role> <policy>`, `bento detach-policy <role> <policy>`).
+- `src/main.rs` reads configuration, picks the email transport and the file storage, connects every module to its database and cache, migrates, then serves (`bento`), runs only the background workers (`bento work`), only migrates (`bento migrate`), gives a user a role (`bento grant-role <email> <role>`), or attaches a policy to a role or detaches it (`bento attach-policy <role> <policy>`, `bento detach-policy <role> <policy>`).
 
 ## Data
 
@@ -410,7 +427,7 @@ Code records what happens with `tracing`, in any layer, and `platform::telemetry
 - **OpenTelemetry** sends traces, metrics and logs over OTLP once an endpoint is set;
 - **Sentry** gets errors and panics once `SENTRY_DSN` is set.
 
-Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every request is a server span named after its route (`GET /api/v1/orders/{id}`), which continues the caller's trace. Its duration goes into `http.server.request.duration`. An internal error becomes a Sentry issue, with the request's ID and trace. [guides/observability.md](guides/observability.md) has the settings for each backend.
+Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every request is a server span named after its route (`GET /api/v1/orders/{id}`), which continues the caller's trace. Its duration goes into `http.server.request.duration`. An internal error becomes a Sentry issue, with the request's ID and trace. Each try of a background job is a consumer span, `job <kind>`, in a trace of its own that links to the one that queued the job; its duration goes into `jobs.try.duration`. [guides/observability.md](guides/observability.md) has the settings for each backend.
 
 ## HTTP surface
 
@@ -448,10 +465,14 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 | `GET` | `/api/v1/files?ownerId&limit&after&before` | `files:ListFiles`: yours | A page of an owner's files (the caller's by default) |
 | `GET` | `/api/v1/files/{id}` | `files:GetFile`: yours | Get a file's record |
 | `GET` | `/api/v1/files/{id}/content` | `files:GetFile`: yours | Download its content, as an attachment |
-| `DELETE` | `/api/v1/files/{id}` | `files:DeleteFile`: yours | Delete it, record and content (204) |
+| `DELETE` | `/api/v1/files/{id}` | `files:DeleteFile`: yours | Delete it: the record at once, the content by a job (204) |
 | `GET` | `/api/v1/features` | `features:ListFeatures` | Every feature, and who it is on for |
 | `PUT` | `/api/v1/features/{name}` | `features:UpdateFeature` | Set who a feature is on for; `{}` turns it off |
 | `GET` | `/api/v1/features/enabled` | `features:ListEnabledFeatures`: anyone | The names of the features that are on for the caller |
+| `GET` | `/api/v1/jobs/dead?kind&limit&after&before` | `jobs:ListDeadJobs` | A page of the jobs that died, newest first: all, or those of one kind |
+| `GET` | `/api/v1/jobs/dead/{id}` | `jobs:GetDeadJob` | Get one: its payload, tries and last error |
+| `POST` | `/api/v1/jobs/dead/{id}/retry` | `jobs:RetryDeadJob` | Queue it again, with all its tries ahead of it (202) |
+| `DELETE` | `/api/v1/jobs/dead/{id}` | `jobs:DeleteDeadJob` | Forget it without running it (204) |
 | `POST` | `/graphql` | as above, per field | GraphQL queries and mutations |
 | `GET` | `/graphql` | anyone | GraphiQL |
 | `GET` | `/health/live` | anyone | Liveness: the process is up |
@@ -521,6 +542,8 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `FILES_S3_ENDPOINT` | unset (AWS) | A service other than AWS that speaks the S3 API: `http://localhost:9090` for the S3Mock of `docker-compose.yml`, or MinIO, Garage, R2 |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | unset | Credentials and region for `s3`, read as the AWS SDKs read them. Unset on AWS, the instance, task or pod role is used |
 | `FILES_MAX_BYTES` | `10485760` | The largest upload, in bytes (10 MiB). Uploads are held in memory while they are stored |
+| `APP_RUN_WORKERS` | `true` | Whether `bento serve` also runs the background workers: the jobs and the email outbox. `false` where `bento work` runs them apart |
+| `JOBS_CONCURRENCY` | `8` | How many jobs each instance runs at once |
 | `CACHE_URL` | unset (memory) | The central cache server: `redis://host:6379/0`, `rediss://` for TLS |
 | `CACHE_READ_URL` | unset | A replica of it, to read from |
 | `<MODULE>_DATABASE_URL`, `<MODULE>_DATABASE_READ_URL`, `<MODULE>_CACHE_URL`, `<MODULE>_CACHE_READ_URL` | unset | A module's own database, replica, cache and cache replica, for it alone: `FILES_DATABASE_URL` ([above](#databases-and-caches-per-module)) |
@@ -540,8 +563,9 @@ These are deliberate gaps, each a good first decision record and pull request:
 - Rate limiting, which the sign-in, sign-up and password-reset endpoints need before they face the internet, and CORS.
 - Passwords and an identity provider together, or more than one provider (one or the other today), copying profile changes from a provider, multi-factor authentication without one, account lockout, and changing an email address.
 - SMS and push notifications (the channel and sender ports are ready for them), email templates in HTML, and bounces that providers report after sending, through their webhooks.
-- Deleting old rows: expired tokens and delivered notifications are kept for now.
+- Deleting old rows: expired tokens and delivered notifications are kept for now, and dead jobs until an admin deletes them.
 - Asynchronous integration events between modules.
+- Queues other than Postgres for jobs, such as SQS or RabbitMQ: each is an adapter of `JobQueue` that passes its contract. Jobs that recur on a schedule, a job's progress, and cancelling a job in flight.
 - An OpenAPI document for the REST API.
 - Streaming uploads and downloads, and presigned S3 URLs: contents pass through the server and are held in memory, up to `FILES_MAX_BYTES`. A sweeper for contents that a failure left without a record.
 - OTLP over gRPC (a collector translates), and continuous profiling.

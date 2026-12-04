@@ -1,0 +1,162 @@
+//! Jobs use cases, one file each. [`EnqueueJob`] is the jobs module's side
+//! of `kernel::Jobs`. [`ClaimJobs`] and [`FinishJob`] are what the server's
+//! worker runs each try with. The rest is what admins do with dead jobs.
+
+mod claim_jobs;
+mod delete_dead_job;
+mod enqueue_job;
+mod finish_job;
+mod get_dead_job;
+mod list_dead_jobs;
+mod retry_dead_job;
+mod view;
+
+use std::sync::Arc;
+
+use jobs_domain::{DeadJobRepository, JobCatalog, JobQueue};
+use kernel::{Authorizer, Clock};
+
+pub use claim_jobs::{Claim, ClaimJobs, LEASE_GRACE};
+pub use delete_dead_job::DeleteDeadJob;
+pub use enqueue_job::EnqueueJob;
+pub use finish_job::{FinishJob, Outcome};
+pub use get_dead_job::GetDeadJob;
+pub use list_dead_jobs::ListDeadJobs;
+pub use retry_dead_job::RetryDeadJob;
+pub use view::DeadJobView;
+
+/// Every jobs use case, cloned into each transport (REST, GraphQL) and
+/// into the server's worker.
+#[derive(Clone)]
+pub struct JobsUseCases {
+    pub enqueue_job: EnqueueJob,
+    pub claim_jobs: ClaimJobs,
+    pub finish_job: FinishJob,
+    pub list_dead_jobs: ListDeadJobs,
+    pub get_dead_job: GetDeadJob,
+    pub retry_dead_job: RetryDeadJob,
+    pub delete_dead_job: DeleteDeadJob,
+    /// Every kind of job the modules declare.
+    pub catalog: Arc<JobCatalog>,
+}
+
+impl JobsUseCases {
+    /// `authorizer` decides what each caller may do with dead jobs: the
+    /// access module's, in the server. `queue` is where jobs wait, and
+    /// `dead` where those that die are kept, which may be another store.
+    /// `catalog` holds every kind of job the modules declare.
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        queue: Arc<dyn JobQueue>,
+        dead: Arc<dyn DeadJobRepository>,
+        catalog: JobCatalog,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let catalog = Arc::new(catalog);
+        Self {
+            enqueue_job: EnqueueJob::new(queue.clone(), catalog.clone(), clock.clone()),
+            claim_jobs: ClaimJobs::new(queue.clone(), dead.clone(), catalog.clone(), clock.clone()),
+            finish_job: FinishJob::new(queue.clone(), dead.clone(), clock.clone()),
+            list_dead_jobs: ListDeadJobs::new(authorizer.clone(), dead.clone()),
+            get_dead_job: GetDeadJob::new(authorizer.clone(), dead.clone()),
+            retry_dead_job: RetryDeadJob::new(authorizer.clone(), queue, dead.clone(), clock),
+            delete_dead_job: DeleteDeadJob::new(authorizer, dead),
+            catalog,
+        }
+    }
+}
+
+/// Test doubles shared by the use-case tests. Authorization is faked with
+/// `kernel::testing::FakeAuthorizer`: these tests check which question a
+/// use case asks and what it does with each answer. What the real policies
+/// allow is tested end to end, in `server/tests/api/`.
+#[cfg(test)]
+mod testing {
+    use std::{sync::Arc, time::Duration};
+
+    use chrono::{DateTime, Utc};
+    use jobs_domain::JobCatalog;
+    use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue};
+    use kernel::{
+        Actor, AppError, FixedClock, JobKind, NewJob, PageRequest, testing::FakeAuthorizer,
+    };
+    use uuid::Uuid;
+
+    use crate::{DeadJobView, JobsUseCases};
+
+    /// Tried twice at most.
+    pub const DELETE_CONTENT: JobKind = JobKind::new("files:DeleteContent").with_max_attempts(2);
+    /// The slowest kind: five minutes a try.
+    pub const SEND_RECEIPT: JobKind =
+        JobKind::new("orders:SendReceipt").with_timeout(Duration::from_secs(300));
+
+    pub fn at(seconds: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap()
+    }
+
+    pub fn internal(why: &str) -> AppError {
+        AppError::internal(why.to_owned())
+    }
+
+    /// One queue and one store of dead jobs, and the use cases on them at
+    /// any moment.
+    pub struct Jobs {
+        pub queue: Arc<InMemoryJobQueue>,
+        pub dead: Arc<InMemoryDeadJobRepository>,
+        pub authorizer: Arc<FakeAuthorizer>,
+    }
+
+    impl Jobs {
+        pub fn new() -> Self {
+            Self::with(FakeAuthorizer::allow_all())
+        }
+
+        pub fn with(authorizer: FakeAuthorizer) -> Self {
+            Self {
+                queue: Arc::default(),
+                dead: Arc::default(),
+                authorizer: Arc::new(authorizer),
+            }
+        }
+
+        /// The use cases, with the clock at `now`.
+        pub fn at(&self, now: DateTime<Utc>) -> JobsUseCases {
+            JobsUseCases::new(
+                self.authorizer.clone(),
+                self.queue.clone(),
+                self.dead.clone(),
+                JobCatalog::new([DELETE_CONTENT, SEND_RECEIPT]).unwrap(),
+                Arc::new(FixedClock(now)),
+            )
+        }
+
+        /// Every dead job, as the system sees them.
+        pub async fn dead_jobs(&self) -> Vec<DeadJobView> {
+            self.at(at(0))
+                .list_dead_jobs
+                .execute(&Actor::system(), None, PageRequest::default())
+                .await
+                .unwrap()
+                .into_items()
+        }
+    }
+
+    /// Queues a `files:DeleteContent` job at `now`, due then.
+    pub async fn enqueue(jobs: &Jobs, now: DateTime<Utc>) -> Uuid {
+        let job = NewJob::new(DELETE_CONTENT, &"files/1").unwrap();
+        jobs.at(now).enqueue_job.execute(job, None).await.unwrap()
+    }
+
+    /// Queues a job at `now` that dies of its first try.
+    pub async fn kill(jobs: &Jobs, now: DateTime<Utc>) -> Uuid {
+        let id = enqueue(jobs, now).await;
+        let claims = jobs.at(now).claim_jobs.execute(10).await.unwrap();
+        let gone = AppError::not_found("files.not_found", "no file has that id");
+        jobs.at(now)
+            .finish_job
+            .execute(&claims[0], Err(gone))
+            .await
+            .unwrap();
+        id
+    }
+}

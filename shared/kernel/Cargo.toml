@@ -1,6 +1,6 @@
 [package]
 name = "kernel"
-description = "Shared kernel: the error model, the actor, the authorization and feature-flag ports, clock and pagination every module agrees on. No I/O."
+description = "Shared kernel: the error model, the actor, the authorization, feature-flag and jobs ports, clock and pagination every module agrees on. No I/O."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,8 @@ testing = []
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

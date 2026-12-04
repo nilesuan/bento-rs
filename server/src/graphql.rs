@@ -3,6 +3,7 @@ use async_graphql::{EmptySubscription, MergedObject, Schema};
 use features_api::{FeaturesMutation, FeaturesQuery};
 use files_api::{FilesMutation, FilesQuery};
 use identity_api::IdentityMutation;
+use jobs_api::{JobsMutation, JobsQuery};
 use orders_api::{OrdersMutation, OrdersQuery};
 use users_api::UsersQuery;
 
@@ -16,6 +17,7 @@ pub struct Query(
     FilesQuery,
     FeaturesQuery,
     AccessQuery,
+    JobsQuery,
 );
 
 /// The GraphQL `Mutation` root: each module contributes its own fields.
@@ -26,6 +28,7 @@ pub struct Mutation(
     FilesMutation,
     FeaturesMutation,
     AccessMutation,
+    JobsMutation,
 );
 
 pub type AppSchema = Schema<Query, Mutation, EmptySubscription>;
@@ -45,6 +48,7 @@ pub fn build_schema(modules: &Modules) -> AppSchema {
             FilesQuery::new(modules.files.clone()),
             FeaturesQuery::new(modules.features.clone()),
             AccessQuery::new(modules.access.clone()),
+            JobsQuery::new(modules.jobs.clone()),
         ),
         Mutation(
             IdentityMutation::new(modules.identity.clone()),
@@ -52,6 +56,7 @@ pub fn build_schema(modules: &Modules) -> AppSchema {
             FilesMutation::new(modules.files.clone()),
             FeaturesMutation::new(modules.features.clone()),
             AccessMutation::new(modules.access.clone()),
+            JobsMutation::new(modules.jobs.clone()),
         ),
         EmptySubscription,
     )

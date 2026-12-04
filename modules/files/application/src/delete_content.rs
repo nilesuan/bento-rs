@@ -1,0 +1,90 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use files_domain::{BlobKey, BlobStore};
+use kernel::{AppError, Job, JobHandler};
+use serde::{Deserialize, Serialize};
+
+/// What a `files:DeleteContent` job carries: the key of the content to
+/// remove.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ContentToDelete {
+    pub key: String,
+}
+
+/// Runs `files:DeleteContent` jobs, which [`DeleteFile`](crate::DeleteFile)
+/// queues: removes the content of a deleted file. Content that is gone
+/// already is no error, so a job that runs twice does no harm.
+#[derive(Clone)]
+pub struct DeleteContent {
+    blobs: Arc<dyn BlobStore>,
+}
+
+impl DeleteContent {
+    pub fn new(blobs: Arc<dyn BlobStore>) -> Self {
+        Self { blobs }
+    }
+}
+
+#[async_trait]
+impl JobHandler for DeleteContent {
+    async fn handle(&self, job: &Job) -> Result<(), AppError> {
+        let content: ContentToDelete = job.payload()?;
+        let key = BlobKey::parse(&content.key).ok_or_else(|| {
+            AppError::validation(
+                "job.invalid_payload",
+                format!("{:?} is not the key of a file's content", content.key),
+            )
+        })?;
+        self.blobs.delete(&key).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::DateTime;
+    use files_domain::jobs::DELETE_CONTENT;
+    use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
+    use kernel::ErrorKind;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::testing::stored_file;
+
+    fn job(payload: &str) -> Job {
+        Job::new(
+            Uuid::now_v7(),
+            DELETE_CONTENT,
+            payload,
+            1,
+            DateTime::UNIX_EPOCH,
+        )
+    }
+
+    #[tokio::test]
+    async fn removes_the_content_and_does_no_harm_when_it_runs_again() {
+        let blobs = Arc::new(InMemoryBlobStore::default());
+        let file = stored_file(&InMemoryFileRepository::default(), &blobs, Uuid::now_v7()).await;
+        let handler = DeleteContent::new(blobs.clone());
+        let run = job(&format!(r#"{{"key":"{}"}}"#, file.blob_key()));
+
+        handler.handle(&run).await.unwrap();
+        handler.handle(&run).await.unwrap();
+
+        assert_eq!(blobs.get(file.blob_key()).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_payload_without_a_key_can_never_succeed() {
+        let handler = DeleteContent::new(Arc::new(InMemoryBlobStore::default()));
+
+        let missing = handler.handle(&job("{}")).await.unwrap_err();
+        let not_a_key = handler
+            .handle(&job(r#"{"key":"../etc"}"#))
+            .await
+            .unwrap_err();
+
+        assert_eq!(missing.kind(), ErrorKind::Validation, "never tried again");
+        assert_eq!(not_a_key.code(), "job.invalid_payload");
+    }
+}

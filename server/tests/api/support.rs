@@ -1,4 +1,5 @@
 use std::{
+    num::NonZeroU32,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -10,11 +11,11 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use identity_infrastructure::testing::FakeProvider;
-use kernel::{Actor, SystemClock};
+use kernel::{Actor, NewJob, SystemClock};
 use notifications_domain::Email;
 use notifications_infrastructure::InMemoryMailbox;
 use serde_json::{Value, json};
-use server::{App, ClientIp, Modules, Settings};
+use server::{App, ClientIp, Modules, Settings, Worker};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -346,6 +347,33 @@ impl TestApp {
             .put_as(admin, &format!("/api/v1/roles/{role}/policies/{policy}"))
             .await;
         assert_eq!(attached.status, StatusCode::NO_CONTENT, "{attached:?}");
+    }
+
+    /// Queues `job` as a module would, and returns its id.
+    pub async fn enqueue(&self, job: NewJob) -> Uuid {
+        self.modules
+            .jobs
+            .enqueue_job
+            .execute(job, None)
+            .await
+            .expect("queuing the job")
+    }
+
+    /// Runs the jobs that are due, and any that they queue, as the server's
+    /// worker does. Returns how many tries ran.
+    pub async fn run_jobs(&self) -> usize {
+        let worker = Worker::new(
+            &self.modules.jobs,
+            self.modules.job_handlers.clone(),
+            NonZeroU32::new(16).expect("not zero"),
+        );
+        let mut ran = 0;
+        loop {
+            match worker.run_due().await {
+                0 => return ran,
+                tries => ran += tries,
+            }
+        }
     }
 
     /// Delivers the queued emails, as the server's worker does, and returns

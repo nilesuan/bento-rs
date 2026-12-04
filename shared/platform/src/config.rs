@@ -5,6 +5,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     net::{IpAddr, SocketAddr},
+    num::NonZeroU32,
     path::PathBuf,
     str::FromStr,
     time::Duration,
@@ -25,6 +26,21 @@ pub struct Config {
     pub auth: AuthConfig,
     pub mail: MailConfig,
     pub files: FilesConfig,
+    pub workers: WorkersConfig,
+}
+
+/// The background workers: the one that runs the jobs the modules queue,
+/// and the one that delivers the notification outbox. `bento work` runs
+/// them, and so does `bento serve` unless told not to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkersConfig {
+    /// Whether `bento serve` runs them beside the API (`APP_RUN_WORKERS`,
+    /// `true` by default). Turn it off where `bento work` runs them apart,
+    /// so that each can be scaled on its own.
+    pub with_server: bool,
+    /// How many jobs each instance runs at once (`JOBS_CONCURRENCY`, 8 by
+    /// default).
+    pub job_concurrency: NonZeroU32,
 }
 
 #[derive(Debug, Clone)]
@@ -677,6 +693,10 @@ impl Config {
                 // 10 MiB.
                 max_bytes: env.parse_or("FILES_MAX_BYTES", "10485760")?,
             },
+            workers: WorkersConfig {
+                with_server: env.parse_or("APP_RUN_WORKERS", "true")?,
+                job_concurrency: env.parse_or("JOBS_CONCURRENCY", "8")?,
+            },
         })
     }
 }
@@ -1055,6 +1075,36 @@ mod tests {
                 },
                 max_bytes: 10 * 1024 * 1024,
             }
+        );
+        assert_eq!(
+            config.workers,
+            WorkersConfig {
+                with_server: true,
+                job_concurrency: NonZeroU32::new(8).unwrap(),
+            }
+        );
+    }
+
+    #[test]
+    fn workers_can_run_apart_from_the_server_and_run_at_least_one_job() {
+        let apart = config(&[
+            DATABASE,
+            SECRET,
+            ("APP_RUN_WORKERS", "false"),
+            ("JOBS_CONCURRENCY", "32"),
+        ])
+        .unwrap()
+        .workers;
+        let none = config(&[DATABASE, SECRET, ("JOBS_CONCURRENCY", "0")]).unwrap_err();
+
+        assert_eq!(
+            (apart.with_server, apart.job_concurrency.get()),
+            (false, 32)
+        );
+        assert!(
+            none.to_string()
+                .starts_with("invalid value \"0\" for JOBS_CONCURRENCY"),
+            "{none}"
         );
     }
 

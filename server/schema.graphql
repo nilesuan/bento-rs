@@ -6,6 +6,61 @@ The input/output is a string in RFC3339 format.
 scalar DateTime
 
 """
+A job that died: it could never succeed, or it ran out of tries. Retry
+it once what killed it is fixed, or delete it.
+"""
+type DeadJob {
+	id: UUID!
+	"""
+	Its kind, such as `files:DeleteContent`.
+	"""
+	kind: String!
+	"""
+	What it carried, as its module wrote it.
+	"""
+	payload: JSON!
+	"""
+	How many times it was tried.
+	"""
+	attempts: Int!
+	enqueuedAt: DateTime!
+	diedAt: DateTime!
+	"""
+	Why it died: the error of its last try, with its causes.
+	"""
+	error: String!
+}
+
+type DeadJobConnection {
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [DeadJobEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [DeadJob!]!
+}
+
+"""
+An edge in a connection.
+"""
+type DeadJobEdge {
+	"""
+	The item at the end of the edge
+	"""
+	node: DeadJob!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
+}
+
+"""
 A feature that is being released, and who it is on for.
 """
 type Feature {
@@ -191,6 +246,16 @@ type Mutation {
 	`access:role/<role>`. Always true.
 	"""
 	revokeRole(userId: UUID!, role: String!): Boolean!
+	"""
+	Queues a dead job again, to run as soon as a worker is free, with all
+	its tries ahead of it (`jobs:RetryDeadJob`). Always true.
+	"""
+	retryDeadJob(id: UUID!): Boolean!
+	"""
+	Forgets a dead job without running it (`jobs:DeleteDeadJob`). Always
+	true.
+	"""
+	deleteDeadJob(id: UUID!): Boolean!
 }
 
 """
@@ -399,6 +464,19 @@ type Query {
 	else's needs `access:ListUserRoles` on `users:user/<id>`.
 	"""
 	userRoles(userId: UUID!): [Role!]!
+	"""
+	Jobs that died, newest first, a page at a time: all of them, or those
+	of one `kind`, such as `files:DeleteContent` (`jobs:ListDeadJobs`).
+	Pages hold the `first` dead jobs (20, at most 100), older than the
+	one `after` names, or the `last` ones, newer than the one `before`
+	names.
+	"""
+	deadJobs(kind: String, first: Int, after: String, last: Int, before: String): DeadJobConnection!
+	"""
+	One dead job (`jobs:GetDeadJob`). Null if there is no such dead job
+	you may read.
+	"""
+	deadJob(id: UUID!): DeadJob
 }
 
 """
