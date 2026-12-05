@@ -1,0 +1,163 @@
+# Send email through a provider
+
+The notifications module puts every email in an outbox, and a worker delivers it ([ADR 0010](../adr/0010-notifications-module.md)). One setting, `MAIL_TRANSPORT`, decides how emails leave the server:
+- through any SMTP server, which every provider runs;
+- or through the HTTP API of Mailgun, Mailchimp Transactional, SendGrid, Postmark or Resend.
+
+Moving from one to another means changing settings, not code ([ADR 0016](../adr/0016-email-providers.md)).
+
+## Choose a transport
+
+| `MAIL_TRANSPORT` | Sends through | Also needs |
+| --- | --- | --- |
+| `smtp` (the default) | An SMTP server: Mailpit in development, or a provider's relay | `MAIL_SMTP_URL` |
+| `mailgun` | [Mailgun's messages API](https://documentation.mailgun.com/docs/mailgun/api-reference/send/mailgun/messages) | `MAIL_API_KEY`, `MAIL_MAILGUN_DOMAIN` |
+| `mailchimp` | [Mailchimp Transactional](https://mailchimp.com/developer/transactional/api/messages/send/) (formerly Mandrill) | `MAIL_API_KEY` |
+| `sendgrid` | [SendGrid's Mail Send API](https://www.twilio.com/docs/sendgrid/api-reference/mail-send/mail-send) | `MAIL_API_KEY` |
+| `postmark` | [Postmark's email API](https://postmarkapp.com/developer/api/email-api) | `MAIL_API_KEY`: the server's API token |
+| `resend` | [Resend's emails API](https://resend.com/docs/api-reference/emails/send-email) | `MAIL_API_KEY` |
+| `log` | Nowhere. The log gets each email's recipient and subject, never its body. For development only: to follow a link, use `smtp` and Mailpit | |
+
+Every transport needs `MAIL_FROM`, such as `Shop <no-reply@shop.example>`. Its domain must be one the provider has verified, with the SPF and DKIM records it asks for. Otherwise the provider refuses the emails, or they land in spam.
+
+**API or SMTP?** Both send the same emails, and failures are retried the same way. An API goes over HTTPS on port 443, which helps on hosts that block outgoing SMTP. When it refuses an email, it says why, and the reason is kept with the notification. SMTP works with every provider, including those that have no API here, such as Amazon SES and Brevo, and with Mailpit in development.
+
+## Settings
+
+| Variable | Default | |
+| --- | --- | --- |
+| `MAIL_TRANSPORT` | `smtp` | One of the transports above |
+| `MAIL_FROM` | `no-reply@example.com` | The sender: an address, or a name and an address |
+| `MAIL_SMTP_URL` | `smtp://localhost:1025` | For `smtp`, the server: [below](#smtp-relays) |
+| `MAIL_API_KEY` | required for an API | The provider's API key, or Postmark's server token. Keep it in your secret store; it never reaches the logs |
+| `MAIL_API_URL` | the provider's usual address | Only when the API is somewhere else, such as another region. `https` only, or `http` on localhost |
+| `MAIL_MAILGUN_DOMAIN` | required for `mailgun` | The sending domain you set up at Mailgun, such as `mg.shop.example` |
+| `MAIL_POSTMARK_STREAM` | `outbound` | For `postmark`, the message stream. `outbound` is the transactional stream that every server has |
+
+## Providers' APIs
+
+Run the exports for your provider in the same shell you use to start the server. Replace the API key placeholder with your provider's key.
+
+### Mailgun
+
+```sh
+export MAIL_TRANSPORT=mailgun
+export MAIL_API_KEY="<a Mailgun API key>"
+export MAIL_MAILGUN_DOMAIN=mg.shop.example
+export MAIL_FROM="Shop <no-reply@mg.shop.example>"
+# For a domain in the EU region:
+# export MAIL_API_URL=https://api.eu.mailgun.net
+```
+
+The server posts a form to `/v3/<domain>/messages`. The key is the password of basic authentication, with the user name `api`.
+
+### Mailchimp Transactional
+
+```sh
+export MAIL_TRANSPORT=mailchimp
+export MAIL_API_KEY="<a Mailchimp Transactional API key>"
+export MAIL_FROM="Shop <no-reply@shop.example>"
+```
+
+Mailchimp Transactional, formerly Mandrill, is an add-on to a Mailchimp account. Its API keys are made in its own settings: Mailchimp's marketing API keys do not work here. The server posts JSON to `https://mandrillapp.com/api/1.4/messages/send`, with the key in the body.
+
+Mailchimp can answer 200 and still refuse a recipient. A readable response that says `rejected` or `invalid` fails the email at once, with Mailchimp's reason, such as `hard-bounce`. Until the sending domain is verified, it rejects every email.
+
+### SendGrid
+
+```sh
+export MAIL_TRANSPORT=sendgrid
+export MAIL_API_KEY="SG.<a key with Mail Send access>"
+export MAIL_FROM="Shop <no-reply@shop.example>"
+# For an account in the EU region:
+# export MAIL_API_URL=https://api.eu.sendgrid.com
+```
+
+The server posts JSON to `/v3/mail/send`, with the key as a bearer token. The sender must be a verified Sender Identity: a single sender, or an address on an authenticated domain.
+
+### Postmark
+
+```sh
+export MAIL_TRANSPORT=postmark
+export MAIL_API_KEY="<the server's API token>"
+export MAIL_FROM="Shop <no-reply@shop.example>"
+# export MAIL_POSTMARK_STREAM=outbound
+```
+
+Each Postmark server has its own API tokens, under the server's API Tokens tab. Account tokens do not send email. The server posts JSON to `https://api.postmarkapp.com/email`, with the token in the `X-Postmark-Server-Token` header. The sender needs a confirmed sender signature, or a verified domain.
+
+### Resend
+
+```sh
+export MAIL_TRANSPORT=resend
+export MAIL_API_KEY="re_<a key with sending access>"
+export MAIL_FROM="Shop <no-reply@shop.example>"
+```
+
+The server posts JSON to `https://api.resend.com/emails`, with the key as a bearer token. The sending domain must be verified at Resend.
+
+## SMTP relays
+
+Every one of these providers also runs an SMTP relay, and so do others, such as Amazon SES and Brevo. `MAIL_SMTP_URL` holds the user name and password, as `scheme://user:password@host:port`:
+
+- `smtps://…:465` for TLS from the start.
+- `smtp://…:587?tls=required` for STARTTLS.
+- Never use plain `smtp://` without `?tls=required` outside your machine, since it sends the password and every email unencrypted.
+
+| Provider | `MAIL_SMTP_URL` | User name | Password |
+| --- | --- | --- | --- |
+| [Mailgun](https://documentation.mailgun.com/docs/mailgun/user-manual/sending-messages/send-smtp) | `smtps://postmaster%40mg.shop.example:<password>@smtp.mailgun.org:465` (EU: `smtp.eu.mailgun.org`) | The domain's SMTP login, such as `postmaster@mg.shop.example` | That login's SMTP password |
+| [Mailchimp Transactional](https://mailchimp.com/developer/transactional/docs/smtp-integration/) | `smtps://bento:<api-key>@smtp.mandrillapp.com:465` | Any name | An API key |
+| [SendGrid](https://www.twilio.com/docs/sendgrid/for-developers/sending-email/integrating-with-the-smtp-api) | `smtps://apikey:<api-key>@smtp.sendgrid.net:465` | `apikey`, as written | An API key with Mail Send access |
+| [Postmark](https://postmarkapp.com/developer/user-guide/send-email-with-smtp) | `smtp://<token>:<token>@smtp.postmarkapp.com:587?tls=required` | The server's API token | The same token |
+| [Resend](https://resend.com/docs/send-with-smtp) | `smtps://resend:<api-key>@smtp.resend.com:465` | `resend` | An API key |
+| [Amazon SES](https://docs.aws.amazon.com/ses/latest/dg/smtp-connect.html) | `smtps://<user>:<password>@email-smtp.<region>.amazonaws.com:465` | SES SMTP credentials for that region, not an AWS access key | |
+
+Characters such as `@`, `:` and `/` in a user name or password must be percent-encoded: `@` is `%40` and `/` is `%2F`. Mailgun's logins contain an `@`, and SES passwords are base64, which can contain `/`. To encode one, run this, paste the value, then press Enter and Ctrl-D:
+
+```sh
+python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip(), safe=""))'
+```
+
+## When sending fails
+
+Every transport sorts failures the same way.
+
+| What happened | Over HTTP | Over SMTP | Then |
+| --- | --- | --- | --- |
+| The provider took the email | 2xx | 250 | Sent |
+| It could not be reached, or did not answer in time (an API gets 5 seconds to connect, 15 in all) | | | Tried again after 1, 2, 4 and 8 minutes. After the fifth attempt, it is marked failed |
+| It asked to be asked later | 408, 420 (Mailgun's limit), 425, 429 | 4xx | Tried again |
+| It failed | 5xx | | Tried again |
+| It refused the email | Any other 4xx, or a recipient that Mailchimp rejects | 5xx | Failed at once |
+
+An email is refused for its recipient, such as an invalid or suppressed address, or for the message. It is also refused when the key, the account or the sender is not accepted: a wrong or revoked key, an unverified domain, or a plan that has run out. Emails then fail at once until you fix the cause, and the server does not send them again later. A user can ask for another link.
+
+Each failure's reason is kept with the notification, such as `SendGrid answered 403 Forbidden: The from address does not match a verified Sender Identity.` To see the latest:
+
+```sql
+SELECT recipient, subject, attempts, last_error, created_at
+FROM notifications.notifications
+WHERE status = 'failed'
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+Delivery is at least once. An email can go out twice if the server stops between sending it and recording that it did. Over HTTP, once the adapter receives a 2xx status, a body cut short does not cause a resend. Over SMTP, or if no HTTP status arrives, a cut-short reply can leave the server unsure whether the provider took the email, so a retry can send it twice.
+
+## Try it
+
+- In development, keep `smtp` and Mailpit: `docker compose up -d`, then read what the server sent at <http://localhost:8025>.
+- Before you go live, send one real email through the provider, from a staging server: sign up with your own address.
+- The adapter's tests check each provider's request and answers against a fake API on 127.0.0.1, with no network: `cargo test -p notifications-infrastructure`.
+
+## Add a provider
+
+A provider with an HTTP API like these takes four changes:
+
+1. A variant of `EmailApi` (`modules/notifications/infrastructure/src/api.rs`), with its name, usual address and path. Add a match arm in `ApiEmailSender::request` that calls the new request builder.
+2. A file in `src/api/` that builds its request, with tests against `FakeApi`. Declare the module in `api.rs` alongside the existing providers. Look at `resend.rs` for the simplest example.
+3. A variant of `MailProvider` and `TransportKind` in `platform::config`. Recognize its name in `MAIL_TRANSPORT` parsing and add a match arm for the new `TransportKind` where `Config` constructs the mail transport.
+4. A line in `email_sender`, in `server/src/main.rs`.
+
+If the provider answers in a way the shared rule does not read, give it an `outcome` of its own, as `mailchimp.rs` does for Mailchimp's 200s. Anything that is not such an API is a new `EmailSender` adapter: for example, SES's own API, which needs AWS request signing.

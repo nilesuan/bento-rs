@@ -1,3 +1,5 @@
+use std::error::Error as _;
+
 use async_graphql::ErrorExtensions;
 use axum::{
     http::{HeaderValue, StatusCode, header},
@@ -97,9 +99,15 @@ fn graphql_code(kind: ErrorKind) -> &'static str {
 }
 
 /// Internal errors are logged here, at the edge, with their source; the
-/// caller only gets the generic message.
+/// caller only gets the generic message. The source is logged twice: in
+/// `error` as an error, whose type and causes let error trackers such as
+/// Sentry tell one failure from another, and in `details` in full, since
+/// a JSON log keeps only an error's message.
 fn log_if_internal(err: &AppError) {
     if err.kind() == ErrorKind::Internal {
-        tracing::error!(error = ?err, "internal error");
+        match err.source() {
+            Some(source) => tracing::error!(error = source, details = ?source, "internal error"),
+            None => tracing::error!(details = ?err, "internal error"),
+        }
     }
 }

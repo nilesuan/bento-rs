@@ -2,12 +2,34 @@
 //!
 //! [`Authenticate`] turns a request's access token into the
 //! [`kernel::Actor`] every other use case checks; `server` calls it for each
-//! request. The rest are the account flows behind `/api/v1/auth/...`.
+//! request. The rest are the account flows behind `/api/v1/auth/...`
+//! ([`AccountUseCases`]), and service accounts: programs that exchange a
+//! client secret for an access token ([`ServiceAccountUseCases`]).
+//!
+//! Who keeps the accounts is chosen once, by `server`: this server, with
+//! passwords and its own access tokens ([`IdentityUseCases::new`]), or an
+//! identity provider such as Auth0 or Firebase, whose tokens it checks
+//! ([`IdentityUseCases::with_provider`]). Then the account flows are the
+//! provider's, and here they answer `identity.provider_managed`, as service
+//! accounts do. Programs cannot call the API behind a provider until its
+//! tokens are mapped to principals: the provider's machine-to-machine tokens
+//! name no user, and are refused.
 
 mod authenticate;
+mod create_client_secret;
+mod create_service_account;
+mod delete_service_account;
+mod directory;
+mod get_service_account;
+mod issue_service_token;
 mod links;
+mod list_client_secrets;
+mod list_service_accounts;
 mod password_reset;
+mod provider;
 mod refresh_session;
+mod revoke_client_secret;
+mod service_account_view;
 mod sessions;
 mod sign_in;
 mod sign_out;
@@ -17,21 +39,35 @@ mod verify_email;
 use std::sync::Arc;
 
 use identity_domain::{
-    AccessTokens, CredentialRepository, IdentityMailer, OneTimeTokenRepository, PasswordHasher,
-    RefreshTokenRepository, UserAccounts,
+    AccessTokens, ClientSecretRepository, CredentialRepository, ExternalIdentityRepository,
+    ExternalTokens, IdentityError, IdentityMailer, OneTimeTokenRepository, PasswordHasher,
+    PrincipalGrants, RefreshTokenRepository, RevokedTokens, ServiceAccountRepository, UserAccounts,
 };
-use kernel::Clock;
+use kernel::{AppError, Authorizer, Clock};
 
 pub use authenticate::Authenticate;
+pub use create_client_secret::CreateClientSecret;
+pub use create_service_account::CreateServiceAccount;
+pub use delete_service_account::DeleteServiceAccount;
+pub use directory::ServiceAccountDirectoryService;
+pub use get_service_account::GetServiceAccount;
+pub use issue_service_token::IssueServiceToken;
+pub use list_client_secrets::ListClientSecrets;
+pub use list_service_accounts::ListServiceAccounts;
 pub use password_reset::{RequestPasswordReset, ResetPassword, ResetPasswordInput};
 pub use refresh_session::RefreshSession;
-pub use sessions::{Session, SessionSettings};
+pub use revoke_client_secret::RevokeClientSecret;
+pub use service_account_view::{
+    ClientSecretView, NewClientSecret, ServiceAccountView, ServiceToken,
+};
+pub use sessions::{MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, Session, SessionSettings};
 pub use sign_in::{SignIn, SignInInput};
 pub use sign_out::SignOut;
 pub use sign_up::{SignUp, SignUpInput};
 pub use verify_email::{ResendEmailVerification, VerifyEmail};
 
-/// Every port the identity use cases need, chosen by `server`.
+/// Every port the identity use cases need when this server keeps the
+/// accounts, chosen by `server`.
 #[derive(Clone)]
 pub struct IdentityPorts {
     pub credentials: Arc<dyn CredentialRepository>,
@@ -41,13 +77,115 @@ pub struct IdentityPorts {
     pub access_tokens: Arc<dyn AccessTokens>,
     pub accounts: Arc<dyn UserAccounts>,
     pub mailer: Arc<dyn IdentityMailer>,
+    /// Decides who may manage service accounts.
+    pub authorizer: Arc<dyn Authorizer>,
+    pub service_accounts: Arc<dyn ServiceAccountRepository>,
+    pub client_secrets: Arc<dyn ClientSecretRepository>,
+    /// What deleted service accounts were given to do, to take away.
+    pub grants: Arc<dyn PrincipalGrants>,
+    /// The access tokens refused before they expire. Every instance of the
+    /// server must share it (ADR 0026).
+    pub revoked_tokens: Arc<dyn RevokedTokens>,
     pub clock: Arc<dyn Clock>,
 }
 
-/// Every identity use case, cloned into each transport (REST, GraphQL) and
+/// Every port the identity use cases need when an identity provider keeps
+/// the accounts, chosen by `server`.
+#[derive(Clone)]
+pub struct ProviderPorts {
+    /// Checks the provider's tokens.
+    pub tokens: Arc<dyn ExternalTokens>,
+    /// Which account each of the provider's users has here.
+    pub identities: Arc<dyn ExternalIdentityRepository>,
+    pub accounts: Arc<dyn UserAccounts>,
+    pub clock: Arc<dyn Clock>,
+}
+
+/// The identity use cases, cloned into each transport (REST, GraphQL) and
 /// into the server's authentication middleware.
 #[derive(Clone)]
 pub struct IdentityUseCases {
+    pub authenticate: Authenticate,
+    /// `None` when an identity provider keeps the accounts.
+    accounts: Option<AccountUseCases>,
+    /// `None` when an identity provider keeps the accounts.
+    service_accounts: Option<ServiceAccountUseCases>,
+}
+
+impl IdentityUseCases {
+    /// This server keeps the accounts: people sign up and in with a
+    /// password, and it signs their access tokens.
+    pub fn new(ports: &IdentityPorts, settings: SessionSettings) -> Self {
+        Self {
+            authenticate: Authenticate::new(ports),
+            accounts: Some(AccountUseCases::new(ports, settings)),
+            service_accounts: Some(ServiceAccountUseCases::new(ports, settings)),
+        }
+    }
+
+    /// An identity provider keeps the accounts: it signs people up and in,
+    /// and callers send its tokens. Each of its users gets an account here
+    /// the first time they call. The account flows answer
+    /// `identity.provider_managed`.
+    pub fn with_provider(ports: &ProviderPorts) -> Self {
+        Self {
+            authenticate: Authenticate::with_provider(ports),
+            accounts: None,
+            service_accounts: None,
+        }
+    }
+
+    /// The account flows, or `identity.provider_managed` (404) when an
+    /// identity provider keeps the accounts.
+    pub fn accounts(&self) -> Result<&AccountUseCases, AppError> {
+        self.accounts
+            .as_ref()
+            .ok_or_else(|| IdentityError::ProviderManaged.into())
+    }
+
+    /// Service accounts and their secrets, or `identity.provider_managed`
+    /// (404) when an identity provider keeps the accounts: this server
+    /// signs no tokens then.
+    pub fn service_accounts(&self) -> Result<&ServiceAccountUseCases, AppError> {
+        self.service_accounts
+            .as_ref()
+            .ok_or_else(|| IdentityError::ProviderManaged.into())
+    }
+}
+
+/// Service accounts, their client secrets, and the exchange of a secret for
+/// an access token: what this server does for programs that call it.
+#[derive(Clone)]
+pub struct ServiceAccountUseCases {
+    pub list_service_accounts: ListServiceAccounts,
+    pub create_service_account: CreateServiceAccount,
+    pub get_service_account: GetServiceAccount,
+    pub delete_service_account: DeleteServiceAccount,
+    pub list_client_secrets: ListClientSecrets,
+    pub create_client_secret: CreateClientSecret,
+    pub revoke_client_secret: RevokeClientSecret,
+    pub issue_service_token: IssueServiceToken,
+}
+
+impl ServiceAccountUseCases {
+    pub fn new(ports: &IdentityPorts, settings: SessionSettings) -> Self {
+        Self {
+            list_service_accounts: ListServiceAccounts::new(ports),
+            create_service_account: CreateServiceAccount::new(ports),
+            get_service_account: GetServiceAccount::new(ports),
+            delete_service_account: DeleteServiceAccount::new(ports),
+            list_client_secrets: ListClientSecrets::new(ports),
+            create_client_secret: CreateClientSecret::new(ports),
+            revoke_client_secret: RevokeClientSecret::new(ports),
+            issue_service_token: IssueServiceToken::new(ports, settings),
+        }
+    }
+}
+
+/// Signing up and in, sessions and email links: what this server does when
+/// it keeps the accounts.
+#[derive(Clone)]
+pub struct AccountUseCases {
     pub sign_up: SignUp,
     pub sign_in: SignIn,
     pub refresh_session: RefreshSession,
@@ -56,10 +194,9 @@ pub struct IdentityUseCases {
     pub resend_email_verification: ResendEmailVerification,
     pub request_password_reset: RequestPasswordReset,
     pub reset_password: ResetPassword,
-    pub authenticate: Authenticate,
 }
 
-impl IdentityUseCases {
+impl AccountUseCases {
     pub fn new(ports: &IdentityPorts, settings: SessionSettings) -> Self {
         Self {
             sign_up: SignUp::new(ports, settings),
@@ -70,7 +207,6 @@ impl IdentityUseCases {
             resend_email_verification: ResendEmailVerification::new(ports),
             request_password_reset: RequestPasswordReset::new(ports),
             reset_password: ResetPassword::new(ports),
-            authenticate: Authenticate::new(ports),
         }
     }
 }

@@ -1,0 +1,11 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SeeDeadJobs",
+      "Effect": "Allow",
+      "Action": ["jobs:ListDeadJobs", "jobs:GetDeadJob"],
+      "Resource": "urn:bento::jobs:dead-job/*"
+    }
+  ]
+}

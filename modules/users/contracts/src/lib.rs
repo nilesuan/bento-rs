@@ -34,10 +34,22 @@ pub trait UserDirectory: Send + Sync {
 }
 
 /// Lets other modules create users. The identity module signs people up
-/// through it.
+/// through it, and creates the users that an identity provider signs in.
 #[async_trait]
 pub trait UserRegistry: Send + Sync {
     /// Registers a user. Fails with `users.invalid_email`,
     /// `users.invalid_name` or `users.email_taken`.
     async fn register_user(&self, email: &str, name: &str) -> Result<UserSummary, AppError>;
+
+    /// Registers a user under an id the caller chose, such as one derived
+    /// from an identity provider's user. If a user has the id already, it
+    /// returns that user, unchanged: the call can be repeated, and two calls
+    /// racing under one id get the same user. Otherwise it fails like
+    /// [`register_user`](Self::register_user).
+    async fn register_user_with_id(
+        &self,
+        id: Uuid,
+        email: &str,
+        name: &str,
+    ) -> Result<UserSummary, AppError>;
 }

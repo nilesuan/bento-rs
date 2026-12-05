@@ -1,0 +1,275 @@
+//! The background-jobs port every module uses.
+//!
+//! Work that can wait, or that must outlast a failure of what it calls, is
+//! queued as a job. A module declares each kind of job it runs as a
+//! [`JobKind`] in `domain/src/jobs.rs`, queues jobs through [`Jobs`] from
+//! its use cases, and runs them with a [`JobHandler`] in its application
+//! layer. The jobs module implements the port, and the server's worker runs
+//! the handlers.
+//!
+//! A job runs at least once. It can run more than once, as when a worker
+//! stops partway through one and another worker takes it over, so a handler
+//! must be idempotent: running a job twice must leave things as running it
+//! once would. [`Job::id`] stays the same on every try, so that a handler
+//! can pass it on as an idempotency key.
+
+use std::{fmt, time::Duration};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Serialize, de::DeserializeOwned};
+use uuid::Uuid;
+
+use crate::AppError;
+
+/// A kind of job, named `<module>:<Job>` like an action:
+/// `files:DeleteContent`. Its module declares it in `domain/src/jobs.rs`
+/// and lists it in `JOBS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct JobKind {
+    name: &'static str,
+    max_attempts: u32,
+    timeout: Duration,
+}
+
+impl JobKind {
+    /// How many times a job is tried before it is kept as a dead job.
+    pub const DEFAULT_MAX_ATTEMPTS: u32 = 10;
+    /// How long one try may take before it counts as failed.
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+    pub const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            max_attempts: Self::DEFAULT_MAX_ATTEMPTS,
+            timeout: Self::DEFAULT_TIMEOUT,
+        }
+    }
+
+    /// The same kind, tried up to `attempts` times: at least once.
+    #[must_use]
+    pub const fn with_max_attempts(self, attempts: u32) -> Self {
+        Self {
+            max_attempts: if attempts == 0 { 1 } else { attempts },
+            ..self
+        }
+    }
+
+    /// The same kind, each try of which may take up to `timeout`.
+    #[must_use]
+    pub const fn with_timeout(self, timeout: Duration) -> Self {
+        Self { timeout, ..self }
+    }
+
+    pub const fn name(self) -> &'static str {
+        self.name
+    }
+
+    pub const fn max_attempts(self) -> u32 {
+        self.max_attempts
+    }
+
+    pub const fn timeout(self) -> Duration {
+        self.timeout
+    }
+}
+
+impl fmt::Display for JobKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name)
+    }
+}
+
+/// A job to queue: its kind, what it needs to know, and when it may run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewJob {
+    kind: JobKind,
+    payload: String,
+    run_at: Option<DateTime<Utc>>,
+}
+
+impl NewJob {
+    /// A job of `kind`, which gets `payload` as JSON. Put ids in the
+    /// payload rather than whole records, so that the job reads what is
+    /// current when it runs. Never put a secret in it: payloads wait in the
+    /// queue, and admins see those of the jobs that die.
+    pub fn new(kind: JobKind, payload: &impl Serialize) -> Result<Self, AppError> {
+        Ok(Self {
+            kind,
+            payload: serde_json::to_string(payload).map_err(AppError::internal)?,
+            run_at: None,
+        })
+    }
+
+    /// The same job, not run before `at`.
+    #[must_use]
+    pub fn at(self, at: DateTime<Utc>) -> Self {
+        Self {
+            run_at: Some(at),
+            ..self
+        }
+    }
+
+    pub fn kind(&self) -> JobKind {
+        self.kind
+    }
+
+    /// The payload, as JSON.
+    pub fn payload(&self) -> &str {
+        &self.payload
+    }
+
+    /// The earliest the job may run: `None` for as soon as a worker is free.
+    pub fn run_at(&self) -> Option<DateTime<Utc>> {
+        self.run_at
+    }
+}
+
+/// Queues jobs. The jobs module implements it, and `server` gives the
+/// implementation to every module that queues jobs.
+///
+/// Queue a job once the change it follows is saved: modules keep their data
+/// apart, so the two cannot share a transaction. If queuing fails, the
+/// change has happened anyway. Return the error, or log it when the job was
+/// only a clean-up.
+#[async_trait]
+pub trait Jobs: Send + Sync {
+    /// Queues `job`, to run once its time has come and a worker is free,
+    /// and returns its id. Fails if no module declares its kind.
+    async fn enqueue(&self, job: NewJob) -> Result<Uuid, AppError>;
+}
+
+/// One try of a job, as its handler gets it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    id: Uuid,
+    kind: JobKind,
+    payload: String,
+    attempt: u32,
+    enqueued_at: DateTime<Utc>,
+}
+
+impl Job {
+    /// What the jobs module gives a handler, and what tests build to call
+    /// one.
+    pub fn new(
+        id: Uuid,
+        kind: JobKind,
+        payload: impl Into<String>,
+        attempt: u32,
+        enqueued_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id,
+            kind,
+            payload: payload.into(),
+            attempt,
+            enqueued_at,
+        }
+    }
+
+    /// The same on every try, and when an admin retries a dead job: an
+    /// idempotency key for what the job calls.
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub fn kind(&self) -> JobKind {
+        self.kind
+    }
+
+    /// Which try this is: 1 for the first.
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    pub fn enqueued_at(&self) -> DateTime<Utc> {
+        self.enqueued_at
+    }
+
+    /// The payload, as `T`. Fails with `job.invalid_payload` if it is not
+    /// one: a validation error, so the job is not tried again.
+    pub fn payload<T: DeserializeOwned>(&self) -> Result<T, AppError> {
+        serde_json::from_str(&self.payload).map_err(|err| {
+            AppError::validation(
+                "job.invalid_payload",
+                format!(
+                    "the payload of this {} job cannot be read: {err}",
+                    self.kind
+                ),
+            )
+        })
+    }
+}
+
+/// Runs the jobs of one kind. A module implements it in its application
+/// layer, and `server` gives each handler, with its kind, to the worker.
+#[async_trait]
+pub trait JobHandler: Send + Sync {
+    /// Runs `job`, as the system: a handler that calls use cases passes
+    /// them `Actor::system()`, and does no more than the use case that
+    /// queued the job allowed. An error fails this try:
+    /// - an `Internal` one, such as a store that does not answer, is tried
+    ///   again later, with a longer wait after each failure;
+    /// - any other kind, such as `NotFound` or `Validation`, says that the
+    ///   job can never succeed, and it is kept as a dead job at once.
+    async fn handle(&self, job: &Job) -> Result<(), AppError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+
+    use super::*;
+
+    const DELETE_CONTENT: JobKind = JobKind::new("files:DeleteContent");
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    struct Payload {
+        key: String,
+    }
+
+    #[test]
+    fn kinds_have_defaults_that_each_one_can_change() {
+        let slow = DELETE_CONTENT
+            .with_max_attempts(3)
+            .with_timeout(Duration::from_secs(300));
+
+        assert_eq!(DELETE_CONTENT.max_attempts(), JobKind::DEFAULT_MAX_ATTEMPTS);
+        assert_eq!(DELETE_CONTENT.timeout(), JobKind::DEFAULT_TIMEOUT);
+        assert_eq!((slow.max_attempts(), slow.timeout().as_secs()), (3, 300));
+        assert_eq!(DELETE_CONTENT.with_max_attempts(0).max_attempts(), 1);
+        assert_eq!(slow.to_string(), "files:DeleteContent");
+    }
+
+    #[test]
+    fn a_payload_goes_in_as_json_and_comes_back_out() {
+        let payload = Payload {
+            key: "files/1".to_owned(),
+        };
+        let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+
+        let new = NewJob::new(DELETE_CONTENT, &payload).unwrap().at(at);
+        let job = Job::new(Uuid::nil(), new.kind(), new.payload(), 1, at);
+
+        assert_eq!(new.payload(), r#"{"key":"files/1"}"#);
+        assert_eq!(new.run_at(), Some(at));
+        assert_eq!(job.payload::<Payload>().unwrap(), payload);
+    }
+
+    #[test]
+    fn a_payload_that_cannot_be_read_is_never_tried_again() {
+        let job = Job::new(
+            Uuid::nil(),
+            DELETE_CONTENT,
+            "[1, 2]",
+            1,
+            DateTime::UNIX_EPOCH,
+        );
+
+        let err = job.payload::<Payload>().unwrap_err();
+
+        assert_eq!(err.code(), "job.invalid_payload");
+        assert_eq!(err.kind(), crate::ErrorKind::Validation);
+    }
+}

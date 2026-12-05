@@ -12,7 +12,6 @@ publish.workspace = true
 kernel.workspace = true
 platform.workspace = true
 orders-domain.workspace = true
-users-contracts.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 sqlx.workspace = true

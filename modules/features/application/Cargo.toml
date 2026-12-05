@@ -1,0 +1,25 @@
+[package]
+name = "features-application"
+description = "Features use cases: see every rollout, set one, ask which features are on; and the FeatureFlags that every module asks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kernel.workspace = true
+features-domain.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+kernel = { workspace = true, features = ["testing"] }
+features-infrastructure.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

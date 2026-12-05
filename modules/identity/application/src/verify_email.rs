@@ -113,14 +113,9 @@ mod tests {
             .last_link("verify-email", "ada@example.com")
             .unwrap();
 
-        harness
-            .use_cases
-            .verify_email
-            .execute(&token)
-            .await
-            .unwrap();
+        harness.accounts.verify_email.execute(&token).await.unwrap();
         let again = harness
-            .use_cases
+            .accounts
             .verify_email
             .execute(&token)
             .await
@@ -138,14 +133,14 @@ mod tests {
         let session = harness.sign_up("ada@example.com").await;
         let first = harness.mailer.last_link("verify-email", "ada@example.com");
         let ada = Actor::user(session.user_id);
-        let resend = &harness.use_cases.resend_email_verification;
+        let resend = &harness.accounts.resend_email_verification;
 
         resend.execute(&ada).await.unwrap();
         let second = harness.mailer.last_link("verify-email", "ada@example.com");
         assert_ne!(second, first);
 
         harness
-            .use_cases
+            .accounts
             .verify_email
             .execute(&second.unwrap())
             .await

@@ -1,0 +1,238 @@
+# Observability plan
+
+| Field | Value |
+|---|---|
+| Document ID | DOC-16 |
+| Product or service | bento-rs, the Rust API template: its first release (0.1.0) |
+| Owner | Maintainer |
+| Reviewers | Maintainer, in pull request review |
+| Status | Draft |
+| Version | 0.1 |
+| Last reviewed | 2026-12-05 |
+| Review trigger | When journeys, dependencies, failure modes, telemetry, or operating costs change, or a project takes this plan over |
+| Related work | [Architecture: Telemetry](../architecture.md#telemetry), [observability guide][guide], [ADR 0017](../adr/0017-observability.md) |
+
+This plan lists what the template's code records at 0.1.0, where it can send it, and what it leaves out; the [guide] covers configuration and [ADR 0017](../adr/0017-observability.md) the reasons. No backend, dashboard, alert or target ships: a project made from the template chooses them and takes this plan over.
+
+## Operational questions
+
+1. **Are API requests answered in time?** The request span and `http.server.request.duration`, by route; `the request failed`; `internal error`.
+2. **Can people sign in?** The same, for the sign-in and refresh routes; with an identity provider, its key warnings.
+3. **Do emails leave?** `notifications.deliveries`, and a WARN or ERROR for each email that failed, naming it; the reason is in its `last_error`, since a mail server's reply can repeat the address.
+4. **Do background jobs finish?** The `job <kind>` span, `jobs.try.duration` and the job events.
+5. **Do uploads and downloads work?** The request signals for the files routes.
+6. **Do the dependencies answer?** Only indirectly: readiness, cache, flag and broker warnings, slow SQL.
+7. **Is telemetry arriving?** Nothing in the template checks.
+
+Requirements: [PRD](prd.md), [non-functional requirements](nonfunctional-requirements.md). No objectives are set; see the [candidate indicators](#candidate-service-level-indicators).
+
+## Signal coverage
+
+The maintainer owns every signal below; in a project made from the template, the project does. No business metric ships.
+
+### Spans
+
+| Span, as exported | Kind | Attributes | Source |
+|---|---|---|---|
+| `{method} {route}`; the method alone if no route matched; `HTTP {route}` for a non-standard method | server | `http.request.method` (`_OTHER` if non-standard), `http.route`, `http.response.status_code`, `url.path` (no query), `url.scheme`, `request_id`, `trace_id`; `error.type` and status `ERROR` on a 5xx | [observability.rs] |
+| `job <kind>`, one per try | consumer | `job.id`, `job.kind`, `job.attempt`, `job.outcome` (`done`, `retried`, `dead`), `trace_id`; `error.type` (the error's code) and status `ERROR` when the try failed | [jobs.rs] |
+
+On stdout the spans are `request` and `job`; `trace_id` is set only while traces are exported. No module uses `#[instrument]`; with `JOBS_QUEUE=rabbitmq`, lapin adds an `INFO` root span, `io_loop`, per connection.
+
+### Metrics
+
+| Metric | Instrument, unit | Attributes | Recorded | Source |
+|---|---|---|---|---|
+| `http.server.request.duration` | histogram, `s`, buckets 0.005 to 10 | `http.request.method`, `url.scheme`, `http.response.status_code`, `http.route`, `error.type` | each request that returns, the timeout's 503s included; not one whose handler panics | [observability.rs] |
+| `jobs.try.duration` | histogram, `s`, buckets 0.005 to 300 | `job.kind`, `outcome` | each try whose end is recorded; not a job that dies when claimed | [jobs.rs] |
+| `notifications.deliveries` | counter, `{notification}` | `outcome` (`sent`, `retrying`, `failed`) | after each batch, for each outcome it had | [worker.rs] |
+
+### Log events
+
+| Level | Message | Fields | Source |
+|---|---|---|---|
+| ERROR | `internal error` | `error`, `details` (the cause's full `Debug`) | [error.rs] |
+| WARN | `the request failed` (a 5xx) | `status`, `latency_ms` | [observability.rs] |
+| WARN | `readiness check failed` | `error` | [app.rs] |
+| DEBUG | `access token refused; caller is anonymous` | `reason` | [auth.rs] |
+| INFO | `no account for a good access token; …` | `reason` | [auth.rs] |
+| INFO | `an account was made for a new user of …` | `user_id`, `issuer` | [provider.rs] |
+| WARN | `could not fetch the identity provider's keys; …` | `url`, `reason` | [oidc.rs] |
+| WARN | `the identity provider published no keys; …` | `url` | [oidc.rs] |
+| INFO | `notification delivery run` | `sent`, `retrying`, `failed` | [worker.rs] |
+| WARN | `a delivery failed and will be tried again; its reason is in last_error` | `notification`, `attempts`, `next_attempt_at` | [deliver_due.rs] |
+| ERROR | `a notification was given up on; its reason is in last_error` | `notification`, `attempts` | [deliver_due.rs] |
+| ERROR | `an outbox row cannot be read; it is marked failed` | `notification`, `error` (the field) | [outbox][outbox.rs] |
+| ERROR | `delivering notifications failed` | `error` | [worker.rs] |
+| INFO | `email (not sent: MAIL_TRANSPORT=log)` | `to`, `subject`; never exported | [senders.rs] |
+| WARN | `the job failed; it will be tried again` | `error`, `retry_at` | [finish_job.rs] |
+| ERROR | `the job died; an admin can retry it` | `error`; at claim time also `job.id`, `job.kind` | [finish_job.rs], [claim_jobs.rs] |
+| ERROR | `could not keep a dead job; …` | `error`, `job.id` | [claim_jobs.rs] |
+| ERROR | `claiming jobs failed` | `error` | [jobs.rs] |
+| ERROR | `ending the try failed; …` | `error` | [jobs.rs] |
+| ERROR | `a message on the job queue holds no job; …` | `message.id` | [sqs.rs], [rabbitmq.rs] |
+| WARN | `the channel to RabbitMQ closed; opening another` | `queue` | [rabbitmq.rs] |
+| WARN | `RabbitMQ handed out a job before its time: …` | `early_ms` | [rabbitmq.rs] |
+| WARN | `could not remove the content of a file whose record …` | `key`, `error` | [upload_file.rs] |
+| WARN | `could not queue the removal of a deleted file's content; …` | `key`, `error` | [delete_file.rs] |
+| WARN | `the cache failed; …`, until INFO `the cache answers again` | `cache` (its variable), `error` | [cache.rs] |
+| WARN | `the feature's rollout cannot be read, …` | `feature`, `error` | [flags.rs] |
+| INFO | `feature rollout set` | `feature`, `everyone`, `percent`, `users` (a count), `by` | [update_feature.rs] |
+| WARN | `slow statement: …` (sqlx, 1 second or more) | `summary`, `db.statement`, `elapsed_secs`, `slow_threshold` and others | sqlx defaults |
+| WARN | `could not send the last traces` (or `metrics`, `logs`) | `error` | [telemetry.rs] |
+
+Startup and shutdown events are in [main.rs] and [modules.rs].
+
+### What is not measured
+
+- **Successful requests** leave no log line at the default `RUST_LOG`: tower-http logs them at `DEBUG`.
+- **GraphQL:** one span and data point per request, without the operation; a failed operation answers 200 and counts as a success.
+- **Dependencies:** no span or metric for calls to databases, caches, the blob store, brokers, mail or the identity provider; no cache hits or pool metrics.
+- **The outbox:** no backlog, age, delivery time or event for a failed email.
+- **The job queue:** no depth, wait, lag or dead-job count. A job that dies when claimed has no `jobs.try.duration` point; one that runs twice counts twice.
+- **Panics:** no data point for the request; Sentry, when on, gets the panic.
+- **Resources and instances:** no process, runtime, in-flight or size metrics, no profiling ([not included yet](../architecture.md#not-included-yet)), and the resource does not name the instance.
+- **Data correctness:** a record without content, or content without a record, shows only as a failed download or a warning.
+
+## Instrumentation contract
+
+- **Naming, units, labels, and schema ownership:** HTTP signals follow OpenTelemetry's conventions; durations are in seconds; metric attributes take few values, never ids or paths ([conventions](../conventions.md)). The maintainer owns the names; unit tests catch a change.
+- **Request, job, and trace correlation:** `request_id` on the span, its stdout lines and the Sentry tag; trace and span IDs on OTLP log records; callers' traces continued; job tries linked to the trace that queued them. Emails and outgoing calls carry no trace.
+- **Environment, release, and deployment identifiers:** `service.name`, `service.version` and `OTEL_RESOURCE_ATTRIBUTES`; `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` and the host's name. The project adds the environment and, with several instances, an instance identifier.
+- **Sampling and high-cardinality limits:** all traces kept by default (`parentbased_always_on`), job tries sampled apart from their requests; logs filtered, not sampled ([limits](../guides/observability.md#limits)).
+- **Sensitive fields and redaction:** the [data policy](#telemetry-data-policy), under rule 14 of [AGENTS.md](../../AGENTS.md#rules).
+- **Collection, transport, storage, access, and retention:** the [export paths](#export-paths). Storage, access and retention are the project's; telemetry with user ids is personal data ([privacy](privacy.md)).
+- **Volume and cost budget:** Unknown: not measured, and no budget is set.
+
+### Export paths
+
+| Path | On when | What it gets |
+|---|---|---|
+| stdout | always | each event `RUST_LOG` lets through, as `pretty` text or `json` (`LOG_FORMAT`; the [Docker image](../../Dockerfile) sets `json`), with its span's fields |
+| OTLP over HTTP with protobuf | an OTLP endpoint is set, or `OTEL_<SIGNAL>_EXPORTER=otlp`; `OTEL_SDK_DISABLED=true` turns it off | traces, log records and metrics, in batches from background threads |
+| Sentry | `SENTRY_DSN` is set | `ERROR` events and panics as issues, earlier `INFO` and `WARN` events as breadcrumbs |
+
+The [settings](../guides/observability.md#settings) are checked at startup by [config.rs]; the exporters' own crates log to stdout only ([telemetry.rs]).
+
+### Telemetry data policy
+
+| Data | In telemetry? | Where, or how it is kept out |
+|---|---|---|
+| Passwords and tokens | No | Hashed, and redacted in `Debug`. Only the `x-request-id` header is recorded; `url.path` has no query |
+| Email bodies, with their links | No | Email types leave the body out of `Debug`, and since #32 the `log` transport logs `to` and `subject` only |
+| Connection strings and keys | No | `Endpoint`, `BuiltinAuthConfig`, `MailTransport`, `MailApiConfig`, `EmailApiSettings` and `SentryConfig` redact them in `Debug`. A bad OTLP header, `SENTRY_DSN` or `JOBS_RABBITMQ_URL` is reported by name only |
+| User ids | Yes | `url.path` (`/api/v1/users/{id}`); `user_id` and `by` in two `INFO` events; not the query filters (`ownerId`, `customerId`). Sentry gets event fields, not span fields |
+| Email addresses | Rarely | `to` with `MAIL_TRANSPORT=log`; error `details`. `bento grant-role` prints its address to stdout |
+| The caller's address and headers | No | Not recorded; Sentry's `send_default_pii` is off |
+| File names and contents; job payloads | No | Names travel in the query string. Payloads stay in the queue and `jobs.dead_jobs`; a `job.invalid_payload` error can quote a value |
+| Error details | Yes | `details` is the cause's full `Debug`; a Postgres constraint error can quote row values |
+| SQL | Slow statements | `db.statement`, with placeholders, without bound values |
+| A caller's `baggage` | Stored with jobs | While traces are exported, unless `OTEL_PROPAGATORS=tracecontext` |
+| The host's name | In Sentry | `server_name` |
+
+## Dashboards and alerting
+
+None ships, there is no catalogue, and the template provisions nothing in the local Grafana. Worth an alert, with conditions, thresholds and [runbook](runbook.md) procedures set by the project: dead jobs (`outcome` `dead`, or new `jobs.dead_jobs` rows, which include deaths at claim time); retries; `claiming jobs failed`; failed or retrying emails; 5xx and timeouts by route; readiness failures; a cache that stays out; unreadable rollouts; key fetch failures; slow SQL; bad queue messages; and no data from an instance that answers probes. Traces, logs, breadcrumbs, a dead job's details and an email's `last_error` support investigation. A series exists only after its first measurement, so alerting on absence needs a source that always reports.
+
+## Monitoring the telemetry system
+
+- The first log lines say what is exported; settings that cannot work stop the server ([when nothing arrives](../guides/observability.md#when-nothing-arrives)).
+- Retries, the warning and `ERROR` when they run out, and the shutdown flush are as the [guide] says. A full batch queue drops what overflows, with a warning at the first drop and the total at shutdown. All of this goes to stdout only, and nothing counts the loss.
+- Metrics leave every 60 seconds by default. Neither clocks nor arrival are checked.
+
+## Verification
+
+| Scenario | Expected signal and action | Safe exercise method | Environment | Actual result | Evidence |
+|---|---|---|---|---|---|
+| Request span and metric | named after the route, continuing the caller's trace, without the query; a 5xx is an error; series by route | unit tests ([observability.rs], [telemetry.rs]) | CI | PASS | CI run |
+| Jobs and deliveries | each try a trace linked to the one that queued it; tries and deliveries counted by outcome | unit tests ([jobs.rs], [enqueue_job.rs], [worker.rs]) | CI | PASS | CI run |
+| Logs and Sentry | log records in their trace; the exporters' crates on stdout only; `ERROR` events as issues | unit tests ([telemetry.rs]) | CI | PASS | CI run |
+| Settings and redaction | bad OTLP settings stop the server; secrets stay out of `Debug` | unit tests ([config.rs], redaction tests) | CI | PASS | CI run |
+| The binary exports | the three signals over OTLP | [server/tests/telemetry.rs](../../server/tests/telemetry.rs) | CI | PASS | CI run |
+| Real backends: otel-lgtm at this revision, the named backends, Sentry | the signals arrive, jobs included | the guide's [steps](../guides/observability.md#try-it-on-your-machine) and settings | local; each service | NOT RUN | pull request 10 reports a manual otel-lgtm run before jobs existed; no output kept |
+| A backend that does not answer | requests unaffected; a warning and an `ERROR` on stdout | a refusing endpoint | local | NOT RUN | none |
+| Trace sampling | a ratio sampler keeps its share | count the traces | local | NOT RUN | only the setting is checked |
+| Missing data | silence is noticed | stop the collector | local | NOT RUN | no check ships |
+| Alert delivery | N/A: no alert ships | N/A | N/A | N/A | N/A |
+
+The CI run is GitHub Actions run 47364609118 (2026-12-04, commit `c615b15`, this branch's code, [ci.yml](../../.github/workflows/ci.yml)); its log lists each test as `ok`. A PASS holds for that commit, not a deployment ([test report](test-report.md)).
+
+## Ownership and improvement
+
+The maintainer owns the instrumentation, the guide and this plan ([definition of done](../../AGENTS.md#definition-of-done)). The project owns collectors, backends, dashboards, alerts, routing, retention, access and cost, and sets the endpoint and key, names, instance identifier, sampler, `RUST_LOG`, `LOG_FORMAT`, `SENTRY_*` values, cost budget, SLO targets and a check that telemetry arrives. Reviews follow the trigger above, the [changelog](../../CHANGELOG.md) and the [maintenance plan](maintenance-plan.md).
+
+Findings, each checked against the code:
+
+- Three statements had fallen behind the code, and #16 corrects them. [conventions.md](../conventions.md) named `DatabaseConfig` among the types that write a redacting `Debug`; it derives `Debug`, and `Endpoint` redacts ([config.rs]). The [guide] said stdout lines carry `trace_id`, which they do only while traces are exported, and that a dropped batch logs a warning, where the SDK also logs an `ERROR`.
+- The [guide] asks workers to log errors as `&dyn Error`. [worker.rs] line 59, [jobs.rs] lines 159, 180 and 234, [finish_job.rs] line 89 and [claim_jobs.rs] line 80 use `?err` or `%error`, so Sentry gets no exception ([DEBT-08](tech-debt.md)).
+- A job that dies when claimed ([claim_jobs.rs] line 74) gets no `jobs.try.duration` point ([what is not measured](#what-is-not-measured)).
+
+Open questions for the maintainer, in the [PRD](prd.md#open-questions-and-decision): stable telemetry names; GraphQL operation names and error counts; outbox, queue and dead-job metrics; security events; an instance identifier by default; and `baggage` as a default propagator, given that jobs store it.
+
+## Observing delivery agents
+
+N/A: agents help write the code ([AI-assisted delivery](ai-assisted-delivery.md)), but none runs in CI or in a running service.
+
+## AI quality and evaluation health
+
+N/A: the template has no AI capability.
+
+## Detailed measurement and implementation records
+
+No separate catalogue exists: the linked code, the [guide] and [testing](../testing.md) are the records.
+
+### Candidate service level indicators
+
+Proposals only: the window, the SLO and the owner of each are the project's.
+
+| SLI ID and journey | Good event definition | Eligible events or denominator | Source or query |
+|---|---|---|---|
+| SLI-01 API requests | status below 500 | `/api/v1/` routes and `POST /graphql` | `http.server.request.duration` without `error.type`, over all |
+| SLI-02 API latency | below 500 within a threshold at a bucket boundary | as SLI-01 | the histogram's buckets |
+| SLI-03 Sign-in | below 500 within a threshold; a refused password counts as good | the sign-in and refresh routes (404 with an identity provider) | the same histogram |
+| SLI-04 Email delivery | sent within a threshold of being queued | emails past the threshold; `pending` or `failed` is bad | `notifications.notifications`: `status`, `created_at`, `sent_at` |
+| SLI-05 Background jobs | a try that ends done | tries that ended in the window | `jobs.try.duration` by `outcome`. Not from `jobs.dead_jobs`: retrying or deleting a dead job removes its row, which would take its death out of past windows. A job that dies when it is claimed, its tries spent, records no try, so it is not counted until such deaths are recorded as events |
+| SLI-06 File transfer | below 500 | `POST /api/v1/files`, `GET /api/v1/files/{id}/content` | the same histogram |
+
+Probes and `GET /graphql` are left out; a failed GraphQL operation answers 200 and counts as good; an empty window is Unknown. Allowed bad events = eligible × (1 − target); burn rate = observed bad fraction ÷ allowed bad fraction.
+
+## Security signal completeness
+
+- **Recorded:** status codes, 401 and 403 included; token refusals (`DEBUG`); good tokens without an account; new identity provider users; rollout changes with `by`; built-in roles and policies brought in step at startup.
+- **Not recorded:** refused sign-ins, sign-ups, password resets, reused refresh tokens, denials as events, and role and policy changes. The CLI repairs print to stdout only. No caller address is kept, so an incident's scope needs the proxy's logs. Rate limiting is [not included](../architecture.md#not-included-yet).
+- Sampled traces and filtered logs do not suffice for audit. No detection or evidence plan exists ([threat model](threat-model.md), [SECURITY.md](../../SECURITY.md)).
+
+## Completion check
+
+- [ ] Critical journeys and failure modes have meaningful signal coverage.
+- [ ] Telemetry handling covers correlation, privacy, retention, volume, and cost.
+- [ ] Signal generation, missing data, and alert delivery have verification plans and results.
+
+None is met: the gaps above remain, retention, volume and cost are Unknown, and missing data and alert delivery are NOT RUN.
+
+[guide]: ../guides/observability.md
+[observability.rs]: ../../server/src/observability.rs
+[jobs.rs]: ../../server/src/jobs.rs
+[worker.rs]: ../../server/src/worker.rs
+[app.rs]: ../../server/src/app.rs
+[auth.rs]: ../../server/src/auth.rs
+[main.rs]: ../../server/src/main.rs
+[modules.rs]: ../../server/src/modules.rs
+[telemetry.rs]: ../../shared/platform/src/telemetry.rs
+[config.rs]: ../../shared/platform/src/config.rs
+[cache.rs]: ../../shared/platform/src/cache.rs
+[error.rs]: ../../shared/web/src/error.rs
+[provider.rs]: ../../modules/identity/application/src/provider.rs
+[oidc.rs]: ../../modules/identity/infrastructure/src/oidc.rs
+[senders.rs]: ../../modules/notifications/infrastructure/src/senders.rs
+[deliver_due.rs]: ../../modules/notifications/application/src/deliver_due.rs
+[outbox.rs]: ../../modules/notifications/infrastructure/src/postgres.rs
+[finish_job.rs]: ../../modules/jobs/application/src/finish_job.rs
+[claim_jobs.rs]: ../../modules/jobs/application/src/claim_jobs.rs
+[enqueue_job.rs]: ../../modules/jobs/application/src/enqueue_job.rs
+[sqs.rs]: ../../modules/jobs/infrastructure/src/sqs.rs
+[rabbitmq.rs]: ../../modules/jobs/infrastructure/src/rabbitmq.rs
+[upload_file.rs]: ../../modules/files/application/src/upload_file.rs
+[delete_file.rs]: ../../modules/files/application/src/delete_file.rs
+[flags.rs]: ../../modules/features/application/src/flags.rs
+[update_feature.rs]: ../../modules/features/application/src/update_feature.rs

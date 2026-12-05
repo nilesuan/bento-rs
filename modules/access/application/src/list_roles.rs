@@ -9,7 +9,7 @@ use kernel::{Actor, AppError, Authorizer};
 use crate::RoleView;
 
 /// Lists every role, by name, with its policies. Needs `access:ListRoles`
-/// on `access:role/*`.
+/// on `urn:bento::access:role/*`.
 #[derive(Clone)]
 pub struct ListRoles {
     authorizer: Arc<dyn Authorizer>,
@@ -32,6 +32,8 @@ impl ListRoles {
 
 #[cfg(test)]
 mod tests {
+    use access_domain::{Role, RoleName};
+
     use crate::{RoleView, testing::Harness};
 
     #[tokio::test]
@@ -48,10 +50,17 @@ mod tests {
             .unwrap_err();
 
         let names: Vec<&str> = roles.iter().map(|role| role.name.as_str()).collect();
-        assert_eq!(names, ["admin", "anonymous", "authenticated", "support"]);
+        assert_eq!(
+            names,
+            ["admin", "anonymous", "authenticated", "service", "support"]
+        );
         assert_eq!(
             roles[0],
             RoleView {
+                // A built-in role's id comes from its name.
+                id: Role::built_in(RoleName::parse("admin").unwrap(), "")
+                    .id()
+                    .as_uuid(),
                 name: "admin".to_owned(),
                 description: "Administrators: everything, through AdministratorAccess.".to_owned(),
                 built_in: true,

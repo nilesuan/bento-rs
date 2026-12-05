@@ -1,0 +1,94 @@
+# Risk and dependency register
+
+| Field | Value |
+|---|---|
+| Document ID | DOC-09 |
+| Product or service | bento-rs, the Rust API template: its first release (0.1.0) |
+| Owner | Maintainer |
+| Reviewers | Maintainer, in pull request review |
+| Status | Draft |
+| Version | 0.1 |
+| Last reviewed | 2026-12-05 |
+| Review trigger | At each release decision, when a dependency changes, and when a risk's warning indicator fires |
+| Related work | [Delivery plan](delivery-plan.md), [assumptions](assumptions.md), [threat model](threat-model.md), [known issues](known-issues.md), [maintenance plan](maintenance-plan.md) |
+
+## Assessment method
+
+- **Likelihood:** Low (not expected within a year), Medium (could happen within a year), High (expected, or already happening).
+- **Impact:** Low (an inconvenience), Medium (rework, or a project held up), High (a security or data problem in projects made from the template).
+- **Priority:** the higher of the two, with ties broken by impact.
+
+The template's risk appetite is the maintainer's. They may accept a residual risk for the template itself. A risk that lands in a deployed project is accepted by that project.
+
+## Risks
+
+| ID | Cause and possible event | Consequence | Likelihood and impact | Evidence | Mitigation or contingency | Owner | Review date | State |
+|---|---|---|---|---|---|---|---|---|
+| RISK-01 | A defect, or a security defect, ships in a release and is copied into projects | Projects made earlier keep it, since no update path reaches them | Medium, High | [ASM-08](assumptions.md) | Fixes are listed in the [changelog](../../CHANGELOG.md) with what to port. [SECURITY.md](../../SECURITY.md) takes private reports. An update path is on the [roadmap](roadmap.md) | Maintainer | 0.1.0 release | Open |
+| RISK-02 | A long stack of pull requests is reviewed late, and an early one needs a change | The change has to be carried up through every later pull request, with conflicts | High, Medium | The stack's pull requests open at once ([delivery plan](delivery-plan.md#ordered-work)) | Review and merge from the bottom; rebase guidance in the [delivery plan](delivery-plan.md#ordered-work) | Maintainer | Weekly until merged | Open |
+| RISK-03 | A project exposes the API with no rate limiting ([KI-02](known-issues.md)) | Passwords guessed at sign-in; sign-up and password reset used to send email in bulk | Medium, High | [Not included](../architecture.md#not-included-yet); [threat model](threat-model.md) | Documented as a [known issue](known-issues.md); on the [roadmap](roadmap.md) as Next. Since #20, `/graphql` limits its body and batch and runs one costly field per request ([KI-10](known-issues.md)), so a limit per request holds for GraphQL too | Maintainer for the template; the project for its deployment | Before the first project faces the internet | Open |
+| RISK-04 | Dependencies held at the releases that build on the minimum Rust version miss later fixes, as the AWS SDK crates did | A known vulnerability stays in the build | Low, Medium: since #21, none is held back | [ADR 0023](../adr/0023-minimum-rust-1-94-1.md) | Review advisories at each release; raise the minimum Rust version when a fix needs it ([maintenance plan](maintenance-plan.md)) | Maintainer | Each release | Open |
+| RISK-05 | Dependabot's alerts and security updates are on, but they watch `main` only, which holds none of the stack's new dependencies yet. Since #28, a pull request that can change the image is scanned, for high and critical vulnerabilities with a fix in the binary's crates and Debian's packages. Nothing checks the other crates, lower severities, or licences | A vulnerable or incompatibly licensed crate is merged unnoticed | Medium, Medium | The repository's settings; no Dependabot alert on 2026-12-05; [ci.yml](../../.github/workflows/ci.yml) has no such check | Add an advisory and licence check to CI, such as `cargo deny` ([roadmap](roadmap.md), Next) | Maintainer | 0.1.0 release | Open |
+| RISK-06 | One maintainer reviews and releases everything | Work stops when they are away; review is a bottleneck | Medium, Medium | The repository's history | Docs and checks written so that others, and agents, can contribute ([CONTRIBUTING.md](../../CONTRIBUTING.md)) | Maintainer | Each release | Open |
+| RISK-07 | Agent-written code passes CI and review with a defect that neither shows | A subtle fault in the template, such as a miscounted retry | Medium, Medium | In #14, an experiment against a real broker found returns that went uncounted as tries, which the contract suite had not shown | Contract suites for every adapter; experiments against real services recorded in pull requests; review ([AI-assisted delivery](ai-assisted-delivery.md)) | Maintainer | Each release | Open |
+| RISK-08 | RabbitMQ 4.4 is not available where a project runs | The RabbitMQ adapter cannot be used there | Medium, Low | [ASM-09](assumptions.md); 4.4 came out in October 2026 | Jobs wait in Postgres or SQS instead | The project | When a project chooses RabbitMQ | Open |
+| RISK-09 | `main` has no branch protection | A change lands without passing the release gates | Low, Medium | GitHub reports the branch as not protected | Require the CI checks before merging, What changed included ([delivery plan](delivery-plan.md#ready-and-done)) | Maintainer | Before 0.1.0 | Open |
+| RISK-10 | Service images that CI and docker-compose use by floating tags change under the same tag: `postgres:18-alpine`, `axllent/mailpit:v1`, `adobe/s3mock:5`, `valkey/valkey:9-alpine`, and for the image `rust:1-slim-bookworm` and `gcr.io/distroless/cc-debian12:nonroot` | CI breaks, or the image changes, with no change in the repository | Medium, Low | [docker-compose.yml](../../docker-compose.yml), [ci.yml](../../.github/workflows/ci.yml), [Dockerfile](../../Dockerfile) | Pin exact versions or digests when a break happens; ElasticMQ, RabbitMQ and Grafana LGTM are already pinned | Maintainer | When CI breaks | Open |
+| RISK-12 | A project deploys with the example `AUTH_JWT_SECRET`, which the server accepts ([KI-11](known-issues.md)) | Anyone can act as any user, admins included | Medium, High | `.env.example`; the length-only check | Refuse the example secret at startup, and keep no secret in `.env.example` | Maintainer | Before 0.1.0 | Closed by #19 |
+| RISK-13 | A deployment rolls back, or runs two versions at once ([KI-14](known-issues.md)) | Built-in roles and policies change under the newer version, which then refuses to start; jobs die | Medium, Medium | The startup and claim code | Roll forward; document it in the [runbook](runbook.md); make startup leave unknown built-ins alone | Maintainer | Next release | Open |
+| RISK-11 | The image's base gets no more updates: distroless no longer updates `cc-debian12`, and Debian 12 has left regular support | Images built from the template, and the projects that copy it, carry system libraries without security fixes | High, High | [Known issues](known-issues.md), KI-01 | Build on Debian 13 before 0.1.0, and check the base images' support at each release ([maintenance plan](maintenance-plan.md#supportability-and-end-of-life)) | Maintainer | Before 0.1.0 | Closed by #18 |
+
+## Dependencies
+
+| ID | Needed deliverable or service | Providing owner | Required by | Confirmation evidence | Failure or delay impact | Alternative | State |
+|---|---|---|---|---|---|---|---|
+| DEP-01 | The maintainer's review of the stack | Maintainer | 0.1.0 | Pending | No release | Release the reviewed bottom of the stack first | Pending |
+| DEP-02 | GitHub: the repository, its template setting, Actions for CI, private vulnerability reporting, Dependabot, and secret scanning with push protection | GitHub | Now | In use; each is on, checked on 2026-12-05 | No CI, no "Use this template" | Another forge; CI elsewhere | Confirmed |
+| DEP-03 | Crates from crates.io, locked in `Cargo.lock` | Their authors | Every build | `cargo build --locked` in CI | A yanked or broken crate stops builds | Hold the locked version; replace the crate | Confirmed |
+| DEP-04 | Service images for tests and local development: Postgres, Mailpit, S3Mock, ElasticMQ, RabbitMQ, Valkey, Grafana LGTM | Their publishers, on Docker Hub | Every CI run | In use | The ignored suites cannot run | Other images of the same services | Confirmed |
+| DEP-05 | The build and runtime images: `rust:1-slim-trixie`, `gcr.io/distroless/base-nossl-debian13:nonroot` | The Rust project, Google | Every image build | CI's "Docker image" job | No image | Another minimal base image | Confirmed |
+| DEP-06 | What a deployed project connects to: Postgres, and as it chooses, a cache, S3, SQS, RabbitMQ 4.4 or later, a mail provider, an identity provider, a telemetry backend | The project | The project's first deployment | The project's own | The project cannot run as configured | Other adapters of the same port | Not applicable to the template |
+| DEP-07 | Claude Code in GitHub Actions: the Claude GitHub App, and the token behind `CLAUDE_CODE_OAUTH_TOKEN` | Anthropic | When #15 merges | #15 open; the secret added on 2026-12-04 | Automatic reviews and `@claude` answers stop | Agents on a developer's machine | Pending |
+
+## Triggers and escalation
+
+These indicators reopen a risk:
+- a CI check fails on `main` or on an open pull request;
+- an advisory names a crate in `Cargo.lock`;
+- a review asks for a change low in the stack;
+- a dependency needs a newer Rust than the minimum, 1.94.1;
+- a project reports a fix it could not port.
+
+The maintainer decides each case. There are no external commitments, so no date or customer is affected. A security report follows [SECURITY.md](../../SECURITY.md).
+
+## Acceptance and closure
+
+No risk has been accepted. Each decision below waits for the maintainer.
+
+| Risk ID | Residual risk | Actual decision | Authorized owner | Date and expiry | Evidence |
+|---|---|---|---|---|---|
+| RISK-03 | Projects must add rate limiting and CORS themselves | Pending | Maintainer | Before 0.1.0 | [Known issues](known-issues.md) |
+| RISK-06 | One person reviews and releases | Pending | Maintainer | Before 0.1.0 | None |
+| RISK-08 | The RabbitMQ adapter needs 4.4 or later | Pending | Maintainer | Before 0.1.0 | [ADR 0021](../adr/0021-jobs-on-rabbitmq.md) |
+| RISK-10 | Floating image tags | Pending | Maintainer | Before 0.1.0 | None |
+
+## Actions
+
+| Action | Risk or dependency | Owner | Due | Closure evidence |
+|---|---|---|---|---|
+| Build the image on Debian 13, in a pull request of its own | RISK-11 | Maintainer | Before 0.1.0 | The fix merged, with CI's image job passing |
+| Require the five CI checks on `main` | RISK-09 | Maintainer | Before 0.1.0 | Branch protection set |
+| Limit `/graphql`'s body and batch, and refuse the example secret at startup | RISK-03, RISK-12 | Maintainer | Before 0.1.0 | Both merged, with tests |
+| Review and merge the stack from the bottom | RISK-02, DEP-01 | Maintainer | Before 0.1.0 | The stack merged |
+| Add an advisory and licence check to CI | RISK-05, RISK-04 | Maintainer | Next release | A CI job that fails on an advisory |
+| Decide whether the template ships rate limiting and CORS | RISK-03 | Maintainer | Before the first project faces the internet | A decision in an ADR |
+
+## Cybersecurity risk and response dependencies
+
+The [threat model](threat-model.md) holds the security risks of the code, and their treatments. Vulnerability handling for the template is in the [maintenance plan](maintenance-plan.md) and [SECURITY.md](../../SECURITY.md). No vulnerability has been reported, so no vulnerability register exists yet. A project made from the template runs its own security operations.
+
+## Completion check
+
+- [x] Material risks and dependencies have named owners and evidence.
+- [x] Mitigation, contingency, and escalation triggers are actionable.
+- [ ] Accepted risks have an actual authorized decision and review or expiry. No risk is accepted yet; the decisions are pending.

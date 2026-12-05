@@ -10,13 +10,16 @@ publish.workspace = true
 
 [dependencies]
 kernel.workspace = true
+identity-contracts.workspace = true
 identity-domain.workspace = true
+async-trait.workspace = true
 chrono.workspace = true
+tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 identity-infrastructure.workspace = true
-async-trait.workspace = true
+kernel = { workspace = true, features = ["testing"] }
 tokio.workspace = true
 
 [lints]
