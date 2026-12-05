@@ -117,6 +117,9 @@ impl ContentType {
             normalized.push_str("; ");
             normalized.push_str(parameters);
         }
+        if normalized.len() > Self::MAX_LENGTH {
+            return Err(FileError::InvalidContentType);
+        }
         Ok(Self(normalized))
     }
 
@@ -320,6 +323,21 @@ mod tests {
         assert_eq!(
             ContentType::octet_stream().as_str(),
             "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn content_type_length_is_checked_after_normalization() {
+        let prefix = "Text/Plain;name=";
+        let suffix = "x".repeat(ContentType::MAX_LENGTH - prefix.len() - 1);
+        let value = format!("{prefix}{suffix}");
+        let normalized = ContentType::parse(&value).unwrap();
+
+        assert_eq!(normalized.as_str(), format!("text/plain; name={suffix}"));
+        assert_eq!(normalized.as_str().len(), 255);
+        assert_eq!(
+            ContentType::parse(&format!("{value}x")),
+            Err(FileError::InvalidContentType)
         );
     }
 

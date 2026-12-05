@@ -2965,6 +2965,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "redis",
+ "reqwest",
  "sentry",
  "sqlx",
  "thiserror",

@@ -140,10 +140,12 @@ impl DeadJobRepository for InMemoryDeadJobRepository {
         let jobs = self.jobs.read().unwrap_or_else(PoisonError::into_inner);
         let of_kind = jobs
             .values()
-            .filter(|job| kind.is_none_or(|kind| job.kind() == kind))
-            .cloned();
-        // Newest first, in Postgres's order.
-        page.read(of_kind, crate::postgres::sort_key)
+            .filter(|job| kind.is_none_or(|kind| job.kind() == kind));
+        // Newest first, in Postgres's order. Only the page's jobs are
+        // copied.
+        Ok(page
+            .read(of_kind, |job| crate::postgres::sort_key(job))?
+            .map(DeadJob::clone))
     }
 
     async fn delete(&self, id: JobId) -> Result<(), AppError> {
