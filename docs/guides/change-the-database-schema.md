@@ -117,7 +117,7 @@ To roll back, run the previous release: the schema only grew, so it still works.
 
 ## The check
 
-`cargo xtask migrations` finds the migrations that your branch adds or changes, compared with where it left `origin/main` (`--base <branch>` if releases are built from another). It counts uncommitted files. CI compares a pull request with where it left the default branch too, even when the pull request is stacked on another, so the migrations of the pull requests below it count as new. It fails on any change to a merged migration, and on any new migration that breaks the rules above:
+`cargo xtask migrations` finds the migrations that your branch adds or changes, compared with where it left `origin/main` (`--base <branch>` if releases are built from another). It counts uncommitted files. CI compares a pull request with where it left the default branch too, even when the pull request is stacked on another, so the migrations of the pull requests below it count as new, unless one has reached the default branch since: then it is merged, and a copy that differs is an edit. It fails on any change to a merged migration, and on any new migration that breaks the rules above:
 - a lock on an existing table with no finite `SET LOCAL lock_timeout` in effect, the lock that a foreign key takes on the table it references included: `0`, `DEFAULT` and `RESET` turn the timeout off;
 - a plain `SET lock_timeout`, which outlasts the migration, with or without `-- no-transaction`;
 - an index built or dropped without `CONCURRENTLY`, `CONCURRENTLY` in a transaction, or `IF NOT EXISTS` with it;

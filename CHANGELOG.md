@@ -71,7 +71,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 ### Changed
 
-- **A migration is merged once it is on `main`** (#26, [ADR 0027](docs/adr/0027-merged-means-on-the-default-branch.md)): CI compares a pull request's migrations with where it left the default branch, as the check does locally, so a pull request stacked on another may still change the migrations that one adds.
+- **A migration is merged once it is on `main`** (#26, [ADR 0027](docs/adr/0027-merged-means-on-the-default-branch.md)): CI compares a pull request's migrations with where it left the default branch, as the check does locally, so a pull request stacked on another may still change the migrations that one adds. A migration that a lower pull request has brought onto the default branch since, squashed or rebased, counts as merged too: a copy that differs is refused. Such a stack is merged from the top down.
 
 - **The minimum Rust version is 1.94.1** (#21), so the AWS SDK crates move to their newest releases, `aws-config` 1.13.4 and `aws-sdk-sqs` 1.123.0 ([ADR 0023](docs/adr/0023-minimum-rust-1-94-1.md)). CI's minimum-version job reads the version from `Cargo.toml`, and is named "Minimum Rust version", without the number. A project on a tracking toolchain, such as `stable`, gets a new enough compiler with `rustup update`. One pinned to 1.94.0, in `rust-toolchain.toml`, CI or a Dockerfile, changes the pin to 1.94.1 or later: `rustup update` leaves a pinned version as it is.
 

@@ -97,6 +97,11 @@ pub fn all(root: &Path) -> Result<Vec<Migration>, String> {
 
 /// The migrations a change adds, and those it edits, compared with where
 /// it left `base`. Uncommitted and new files count.
+///
+/// A migration that `base` has now, though it did not when the change left
+/// it, is merged too: a pull request below this one, squashed or rebased
+/// onto `base` since. A copy of it that differs is an edit, and the same
+/// copy is no change.
 pub fn changes(root: &Path, base: &str) -> Result<Changes, String> {
     let fork = git(root, &["merge-base", base, "HEAD"])?;
     let fork = fork.trim();
@@ -107,19 +112,23 @@ pub fn changes(root: &Path, base: &str) -> Result<Changes, String> {
         let Some(module) = module_of(&path) else {
             continue;
         };
-        let in_base = git(
-            root,
-            &[
-                "cat-file",
-                "-e",
-                &format!("{fork}:{prefix}{}", path.display()),
-            ],
-        )
-        .is_ok();
-        if in_base {
+        let at = |commit: &str| format!("{commit}:{prefix}{}", path.display());
+        if git(root, &["cat-file", "-e", &at(fork)]).is_ok() {
             changes.edited.push(path);
-        } else if root.join(&path).exists() {
-            changes.added.push(Migration { path, module });
+            continue;
+        }
+        if !root.join(&path).exists() {
+            continue;
+        }
+        match git(root, &["rev-parse", "--verify", "--quiet", &at(base)]) {
+            Ok(merged) => {
+                let file = path.to_string_lossy();
+                let here = git(root, &["hash-object", "--", &file])?;
+                if merged.trim() != here.trim() {
+                    changes.edited.push(path);
+                }
+            }
+            Err(_) => changes.added.push(Migration { path, module }),
         }
     }
     Ok(changes)
@@ -333,8 +342,20 @@ impl File<'_> {
             if item.is(at, "PRIMARY") && item.is(at + 1, "KEY") {
                 key = Some(item.names(at + 2));
             } else if item.is(at, "LIKE") {
-                // The columns, and maybe the key, are another table's.
-                return;
+                // The columns are another table's. So is its key, checked
+                // where that table was made, with `INCLUDING INDEXES` or
+                // `INCLUDING ALL`; a plain `LIKE` copies none.
+                let mut option = at + 2;
+                let mut copies_key = false;
+                while item.is(option, "INCLUDING") || item.is(option, "EXCLUDING") {
+                    if item.is(option + 1, "INDEXES") || item.is(option + 1, "ALL") {
+                        copies_key = item.is(option, "INCLUDING");
+                    }
+                    option += 2;
+                }
+                if copies_key {
+                    return;
+                }
             } else if at == 0
                 && !["UNIQUE", "CHECK", "FOREIGN", "EXCLUDE"]
                     .iter()
@@ -1682,8 +1703,21 @@ mod tests {
              user_id UUID NOT NULL,\n  \
              CONSTRAINT team_members_pkey PRIMARY KEY (team_id, user_id)\n);",
         );
-        // Their columns are another table's, or a query's.
+        // Their columns are another table's, or a query's, and so is the
+        // key when `LIKE` copies the indexes.
         passes("CREATE TABLE users.teams_copy (LIKE users.users INCLUDING ALL);");
+        passes("CREATE TABLE users.teams_copy (LIKE users.users INCLUDING INDEXES);");
+        passes("CREATE TABLE users.archive (LIKE users.users, PRIMARY KEY (id));");
+        for like in [
+            "LIKE users.users",
+            "LIKE users.users INCLUDING DEFAULTS INCLUDING CONSTRAINTS",
+            "LIKE users.users INCLUDING ALL EXCLUDING INDEXES",
+        ] {
+            fails(
+                &format!("CREATE TABLE users.teams_copy ({like});"),
+                "`users.teams_copy` has no primary key",
+            );
+        }
         fails(
             "CREATE TABLE users.teams (name TEXT PRIMARY KEY);",
             "the primary key of `users.teams` holds `name`, a `text`",
@@ -1890,6 +1924,75 @@ mod tests {
             "CREATE TABLE Users.Notes (id UUID PRIMARY KEY);\n\
              ALTER TABLE USERS.notes ADD COLUMN body TEXT NOT NULL;",
         );
+    }
+
+    /// The pull request below this one was squashed onto `main` after this
+    /// one left it, so the fork predates its migration.
+    #[test]
+    fn a_migration_squashed_onto_the_base_since_is_merged() {
+        let root = std::env::temp_dir().join(format!("bento-squash-{}", std::process::id()));
+        let migrations = "modules/users/infrastructure/migrations";
+        fs::create_dir_all(root.join(migrations)).unwrap();
+        let run = |args: &[&str]| {
+            let mut all = vec![
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ];
+            all.extend_from_slice(args);
+            git(&root, &all).unwrap();
+        };
+        let write = |name: &str, sql: &str| {
+            fs::write(root.join(migrations).join(name), sql).unwrap();
+        };
+        let first = "20270101000000_first.sql";
+        let second = "20270102000000_second.sql";
+        run(&["init", "-q", "-b", "main"]);
+        fs::write(root.join("README"), "").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "start"]);
+        run(&["checkout", "-q", "-b", "lower"]);
+        write(first, "CREATE TABLE users.a (id UUID PRIMARY KEY);\n");
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "lower"]);
+        run(&["checkout", "-q", "-b", "upper"]);
+        write(
+            first,
+            "CREATE TABLE users.a (id UUID PRIMARY KEY, b TEXT);\n",
+        );
+        write(second, "CREATE TABLE users.c (id UUID PRIMARY KEY);\n");
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "upper"]);
+        // Squash the lower one onto main, as it was then.
+        run(&["checkout", "-q", "main"]);
+        run(&["checkout", "-q", "lower", "--", "."]);
+        run(&["commit", "-q", "-m", "lower, squashed"]);
+        run(&["checkout", "-q", "upper"]);
+
+        let rewritten = changes(&root, "main").unwrap();
+        // The upper one no longer rewrites it.
+        run(&[
+            "checkout",
+            "-q",
+            "main",
+            "--",
+            &format!("{migrations}/{first}"),
+        ]);
+        let kept = changes(&root, "main").unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        let in_dir = |name: &str| Path::new(migrations).join(name);
+        assert_eq!(rewritten.edited, vec![in_dir(first)]);
+        let added = |changes: &Changes| -> Vec<PathBuf> {
+            changes.added.iter().map(|m| m.path.clone()).collect()
+        };
+        assert_eq!(added(&rewritten), vec![in_dir(second)]);
+        // The same copy as main's is no change.
+        assert!(kept.edited.is_empty(), "{:?}", kept.edited);
+        assert_eq!(added(&kept), vec![in_dir(second)]);
     }
 
     #[test]
