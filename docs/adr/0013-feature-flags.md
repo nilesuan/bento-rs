@@ -31,8 +31,8 @@ Alternatives:
 ## Consequences
 
 - Releasing, widening and withdrawing a feature are API calls, not deploys, and they apply at once on every instance.
-- Each check costs one query on the writer, and a use case behind several features makes several. If that becomes a cost, a cache can wrap the store, with a short time to live so that off stays prompt.
-- When the features database is down, every feature is off. The requests behind them get a 404 rather than a 500, and the rest of the API is unaffected.
+- Each check costs one query on the writer, and a use case behind several features makes several.
+- When the features database is down, every feature is off and REST requests to use cases gated by `require` get a 404 (GraphQL reports `NOT_FOUND`). By default, features shares the central database, so that outage also affects other modules that use it. `/health/ready` returns 503 when any database is down, including a separate features database configured with `FEATURES_DATABASE_URL`.
 - Features are meant to be removed. Removing one is a code change that deletes its checks. Its row stays in `features.rollouts`, unused, and its name must never be declared again.
 - Callers who are not signed in can only be given a feature through `everyone`: a percentage counts signed-in users.
 - Flags are on or off. Targeting by more than the user (an organization, a region) and flags with values are left for later.
