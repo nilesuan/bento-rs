@@ -61,7 +61,7 @@ The evidence is the maintainer's own need: a starting point for "future projects
   - deployment to any particular host.
 - **Constraints:**
   - one maintainer;
-  - every dependency must build on Rust 1.94, the minimum version CI checks;
+  - every dependency must build on Rust 1.94.1, the minimum version CI checks;
   - public and MIT-licensed;
   - jobs in RabbitMQ need RabbitMQ 4.4 or later ([ADR 0021](../adr/0021-jobs-on-rabbitmq.md)).
 - **Risks and assumptions:** [risk and dependency register](risks.md), [assumptions log](assumptions.md).

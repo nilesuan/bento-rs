@@ -5,7 +5,7 @@
       "Sid": "EveryOrder",
       "Effect": "Allow",
       "Action": "orders:*",
-      "Resource": "orders:order/*"
+      "Resource": "urn:bento::orders:order/*"
     }
   ]
 }

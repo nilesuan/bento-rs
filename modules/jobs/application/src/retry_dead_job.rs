@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 /// Queues a dead job again, to run as soon as a worker is free, with all
 /// its tries ahead of it. It keeps its id, so its handler sees the same
-/// job. Needs `jobs:RetryDeadJob` on `jobs:dead-job/<id>`, with its
+/// job. Needs `jobs:RetryDeadJob` on `urn:bento::jobs:dead-job/<id>`, with its
 /// `jobs:Kind`.
 ///
 /// Retry a job once what killed it is fixed: a deploy, or the data it
@@ -100,7 +100,7 @@ mod tests {
         assert_eq!((job.id(), job.attempt(), job.enqueued_at()), (id, 1, at(0)));
         assert_eq!(
             jobs.authorizer.asked()[0].resource(),
-            format!("jobs:dead-job/{id}")
+            format!("urn:bento::jobs:dead-job/{id}")
         );
     }
 

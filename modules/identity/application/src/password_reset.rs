@@ -1,12 +1,12 @@
 use std::{fmt, sync::Arc};
 
 use identity_domain::{
-    IdentityError, IdentityMailer, OneTimeTokenRepository, Password, PasswordHasher, TokenHash,
-    TokenPurpose, UserAccounts,
+    IdentityError, IdentityMailer, OneTimeTokenRepository, Password, PasswordHasher,
+    RefreshTokenRepository, RevokedTokens, TokenHash, TokenPurpose, UserAccounts,
 };
 use kernel::{AppError, Clock};
 
-use crate::{IdentityPorts, links::issue_link_token};
+use crate::{IdentityPorts, links::issue_link_token, sessions::REVOCATION_TTL};
 
 /// Emails a link to reset the password to `email`, if a user has that
 /// address. Succeeds either way, so that nobody can find out which
@@ -63,14 +63,17 @@ impl fmt::Debug for ResetPasswordInput {
 }
 
 /// Sets a new password with the token from a reset link, then signs the
-/// user out everywhere and voids their other reset links. The link proves
-/// that the user reads their email, so it confirms the address too.
+/// user out everywhere, access tokens included, and voids their other
+/// reset links. The link proves that the user reads their email, so it
+/// confirms the address too.
 ///
 /// A user who has no password yet, because sign-up failed half way, gets
 /// one: this is how such accounts are repaired.
 #[derive(Clone)]
 pub struct ResetPassword {
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
+    refresh_tokens: Arc<dyn RefreshTokenRepository>,
+    revoked: Arc<dyn RevokedTokens>,
     passwords: Arc<dyn PasswordHasher>,
     clock: Arc<dyn Clock>,
 }
@@ -79,6 +82,8 @@ impl ResetPassword {
     pub fn new(ports: &IdentityPorts) -> Self {
         Self {
             one_time_tokens: ports.one_time_tokens.clone(),
+            refresh_tokens: ports.refresh_tokens.clone(),
+            revoked: ports.revoked_tokens.clone(),
             passwords: ports.passwords.clone(),
             clock: ports.clock.clone(),
         }
@@ -96,7 +101,18 @@ impl ResetPassword {
             .ok_or(IdentityError::InvalidLink)?;
         let password_hash = self.passwords.hash(&password).await?;
         self.one_time_tokens
-            .reset_password(token.user_id(), &hash, password_hash, self.clock.now())
+            .reset_password(token.user_id(), &hash, password_hash, now)
+            .await?;
+        // The password, the link and the refresh tokens changed in one
+        // transaction. Then the access tokens of every session that issued
+        // one that may still work, under any setting, revoked before or not,
+        // so that if listing them fails, the next reset lists them again.
+        let sessions = self
+            .refresh_tokens
+            .revoke_all(token.user_id(), now, now - REVOCATION_TTL)
+            .await?;
+        self.revoked
+            .revoke_sessions(&sessions, REVOCATION_TTL)
             .await
     }
 }
@@ -140,11 +156,16 @@ mod tests {
             .unwrap();
 
         assert!(harness.sign_in("ada@example.com", PASSWORD).await.is_err());
+        assert!(
+            !harness.works(&session.access_token).await,
+            "the old session's access tokens stop"
+        );
         let signed_in = harness
             .sign_in("ada@example.com", NEW_PASSWORD)
             .await
             .unwrap();
         assert!(signed_in.email_verified, "the link proved the address");
+        assert!(harness.works(&signed_in.access_token).await);
         let old_session = harness
             .accounts
             .refresh_session

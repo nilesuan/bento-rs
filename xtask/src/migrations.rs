@@ -1,0 +1,2042 @@
+//! The rules of `docs/guides/change-the-database-schema.md`, as a check:
+//! `cargo xtask migrations`.
+//!
+//! A migration runs while the previous release is still serving. It must
+//! leave that release working, and must not hold a lock that stops it. The
+//! check reads each new migration statement by statement. It is a lint,
+//! not a parser: it knows the statements that break or block a running
+//! release. A person who has judged one of them safe says why in a
+//! `-- safe: <reason>` comment above it, and the check accepts it. Some
+//! rules take no such comment, because following them always costs little.
+//!
+//! It also holds new tables to the schema's own rule: every primary key is
+//! made of UUIDs (ADR 0028).
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
+
+use crate::affected::{changed_files, git};
+
+/// A rule that a migration breaks, with how to fix it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    /// The line where the statement starts, counted from 1.
+    pub line: usize,
+    pub message: String,
+}
+
+/// A migration file and the module it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Migration {
+    /// From the workspace root, such as
+    /// `modules/users/infrastructure/migrations/20270101120000_add_phone.sql`.
+    pub path: PathBuf,
+    pub module: String,
+}
+
+/// What a change does to the migrations.
+#[derive(Debug, Default)]
+pub struct Changes {
+    /// New migrations, which the rules apply to.
+    pub added: Vec<Migration>,
+    /// Migrations that the base already had where the change left it, and
+    /// that the change edits, deletes or renames: never allowed. The base is
+    /// the branch releases are built from, so a migration that only another
+    /// pull request adds can still change (ADR 0027).
+    pub edited: Vec<PathBuf>,
+}
+
+/// The modules: the directories under `modules/`.
+pub fn modules(root: &Path) -> Result<Vec<String>, String> {
+    let dir = root.join("modules");
+    let entries = fs::read_dir(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    let mut modules = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("{}: {err}", dir.display()))?;
+        if entry.path().is_dir() {
+            modules.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    modules.sort();
+    Ok(modules)
+}
+
+/// Every migration of every module.
+pub fn all(root: &Path) -> Result<Vec<Migration>, String> {
+    let mut migrations = Vec::new();
+    for module in modules(root)? {
+        let dir = Path::new("modules")
+            .join(&module)
+            .join("infrastructure/migrations");
+        let entries = match fs::read_dir(root.join(&dir)) {
+            Ok(entries) => entries,
+            // A module that keeps no data has no migrations.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            // Skipping it would pass the migrations that could not be read.
+            Err(err) => return Err(format!("{}: {err}", dir.display())),
+        };
+        let mut files = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("{}: {err}", dir.display()))?;
+            let path = dir.join(entry.file_name());
+            if path.extension().is_some_and(|ext| ext == "sql") {
+                files.push(path);
+            }
+        }
+        files.sort();
+        migrations.extend(files.into_iter().map(|path| Migration {
+            path,
+            module: module.clone(),
+        }));
+    }
+    Ok(migrations)
+}
+
+/// The migrations a change adds, and those it edits, compared with where
+/// it left `base`. Uncommitted and new files count.
+///
+/// A migration that `base` has now, though it did not when the change left
+/// it, is merged too: a pull request below this one, squashed or rebased
+/// onto `base` since. A copy of it that differs is an edit, and the same
+/// copy is no change.
+pub fn changes(root: &Path, base: &str) -> Result<Changes, String> {
+    let fork = git(root, &["merge-base", base, "HEAD"])?;
+    let fork = fork.trim();
+    let prefix = git(root, &["rev-parse", "--show-prefix"])?;
+    let prefix = prefix.trim_end_matches('\n');
+    let mut changes = Changes::default();
+    for path in changed_files(root, base)? {
+        let Some(module) = module_of(&path) else {
+            continue;
+        };
+        let at = |commit: &str| format!("{commit}:{prefix}{}", path.display());
+        if git(root, &["cat-file", "-e", &at(fork)]).is_ok() {
+            changes.edited.push(path);
+            continue;
+        }
+        if !root.join(&path).exists() {
+            continue;
+        }
+        match git(root, &["rev-parse", "--verify", "--quiet", &at(base)]) {
+            Ok(merged) => {
+                let file = path.to_string_lossy();
+                let here = git(root, &["hash-object", "--", &file])?;
+                if merged.trim() != here.trim() {
+                    changes.edited.push(path);
+                }
+            }
+            Err(_) => changes.added.push(Migration { path, module }),
+        }
+    }
+    Ok(changes)
+}
+
+/// The module whose migration this is, if it is one.
+fn module_of(path: &Path) -> Option<String> {
+    let parts: Vec<&str> = path.iter().filter_map(|part| part.to_str()).collect();
+    match parts.as_slice() {
+        ["modules", module, "infrastructure", "migrations", file] if file.ends_with(".sql") => {
+            Some((*module).to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// The rules each new migration of `module` must follow. `modules` names
+/// every module, so that a reference to another's schema is caught.
+pub fn lint(module: &str, modules: &[String], sql: &str) -> Vec<Finding> {
+    let mut file = File {
+        module,
+        others: modules
+            .iter()
+            .filter(|other| *other != module)
+            .map(String::as_str)
+            .collect(),
+        // sqlx's own test, to the byte.
+        no_transaction: sql.starts_with("-- no-transaction"),
+        created: BTreeSet::new(),
+        constraints: BTreeSet::new(),
+        lock_timeout: false,
+        asked_for_lock_timeout: false,
+        findings: Vec::new(),
+    };
+    let statements = statements(sql);
+    // sqlx sends a migration to Postgres as one message, and Postgres runs
+    // the statements of one message in one transaction.
+    if file.no_transaction
+        && let Some(second) = statements.get(1)
+    {
+        file.report(
+            second.line,
+            "a `-- no-transaction` migration holds one statement. sqlx sends a migration as \
+             one message, and Postgres runs the statements of one message in a transaction \
+             all the same, where `CONCURRENTLY` fails. Put the statement that cannot run in a \
+             transaction alone in a migration of its own.",
+        );
+    }
+    for statement in &statements {
+        file.check(statement);
+    }
+    file.findings
+}
+
+/// What the check knows about one migration as it reads it.
+struct File<'a> {
+    module: &'a str,
+    others: Vec<&'a str>,
+    no_transaction: bool,
+    /// Tables this migration creates: changing them blocks no one.
+    created: BTreeSet<String>,
+    /// Constraints this migration adds, by name.
+    constraints: BTreeSet<String>,
+    lock_timeout: bool,
+    asked_for_lock_timeout: bool,
+    findings: Vec<Finding>,
+}
+
+impl File<'_> {
+    fn check(&mut self, statement: &Statement) {
+        if statement.safe.as_deref() == Some("") {
+            self.report(
+                statement.line,
+                "`-- safe:` needs a reason after it: why this statement cannot break or block \
+                 the release that is running.",
+            );
+        }
+        self.check_schemas(statement);
+        let words = Words::new(&statement.tokens);
+        if words.starts_with(&["SET"]) {
+            self.set(statement, &words);
+        } else if words.starts_with(&["CREATE"]) {
+            self.create(statement, &words);
+        } else if words.starts_with(&["ALTER", "TABLE"]) {
+            self.alter_table(statement, &words);
+        } else if words.starts_with(&["DROP", "INDEX"]) {
+            self.drop_index(statement, &words);
+        } else if words.starts_with(&["DROP"]) || words.starts_with(&["TRUNCATE"]) {
+            self.drop(statement, &words);
+        } else if words.starts_with(&["RESET"]) {
+            // `RESET lock_timeout` or `RESET ALL`: back to the server's
+            // setting, which is no timeout unless someone configured one.
+            if words.is(1, "LOCK_TIMEOUT") || words.is(1, "ALL") {
+                self.lock_timeout = false;
+            }
+        } else if words.starts_with(&["UPDATE"]) || words.starts_with(&["DELETE"]) {
+            self.backfill(statement, &words);
+        } else if words.starts_with(&["WITH"]) {
+            self.with(statement, &words);
+        } else if words.starts_with(&["INSERT", "INTO"])
+            && let Some(table) = words.get(2)
+        {
+            self.qualified(statement.line, table);
+        }
+        if words.starts_with(&["CREATE"]) || words.starts_with(&["ALTER"]) {
+            self.references(statement, &words);
+        }
+    }
+
+    /// A foreign key locks the table it references against writes until
+    /// the migration ends, even when the table that holds the key is new.
+    fn references(&mut self, statement: &Statement, words: &Words) {
+        for at in 0..words.tokens.len() {
+            if words.is(at, "REFERENCES")
+                && let Some(table) = words.get(at + 1)
+                && self.exists(table)
+            {
+                self.ask_for_lock_timeout(
+                    statement.line,
+                    &format!(
+                        "a foreign key locks `{table}`, the table it references, against writes \
+                         until the migration ends, even when the table that holds the key is new"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// `SET LOCAL lock_timeout`, which ends with the migration's transaction.
+    /// The timeout counts only while it is finite: zero, or `DEFAULT`, turns
+    /// it off for the statements that follow.
+    fn set(&mut self, statement: &Statement, words: &Words) {
+        if !words.has("LOCK_TIMEOUT") {
+            return;
+        }
+        if self.no_transaction {
+            // Alone in its migration, or with the second statement that
+            // `lint` reports: neither `SET LOCAL` nor a `RESET` can help.
+            if !words.is(1, "LOCAL") {
+                self.report(
+                    statement.line,
+                    "a plain `SET` lasts for the session, on a pooled connection that the \
+                     server goes on using, and a `-- no-transaction` migration holds one \
+                     statement, so nothing can reset it. `SET LOCAL` does nothing outside a \
+                     transaction. Leave the lock timeout out: `CONCURRENTLY` takes a lock that \
+                     reads and writes do not wait for, and needs none.",
+                );
+            }
+            return;
+        }
+        if words.is(1, "LOCAL") {
+            self.lock_timeout = bounded_timeout(statement, words);
+        } else {
+            self.report(
+                statement.line,
+                "a plain `SET` lasts after the migration's transaction, on a pooled connection \
+                 that the server goes on using. Write `SET LOCAL lock_timeout = '5s';`.",
+            );
+        }
+    }
+
+    fn create(&mut self, statement: &Statement, words: &Words) {
+        let mut at = 1;
+        while ["OR", "REPLACE", "UNLOGGED", "UNIQUE", "CONSTRAINT"]
+            .iter()
+            .any(|word| words.is(at, word))
+        {
+            at += 1;
+        }
+        if words.is(at, "TABLE") {
+            at += 1;
+            // `IF NOT EXISTS` skips a table that exists, so the table may
+            // be an old one that the running release uses.
+            let conditional = words.is(at, "IF");
+            if conditional {
+                at += 3;
+            }
+            if let Some(table) = words.get(at) {
+                self.qualified(statement.line, table);
+                if !conditional {
+                    self.created.insert(table.to_owned());
+                }
+                self.primary_key(statement, words, table, at + 1);
+            }
+        } else if words.is(at, "INDEX") {
+            self.create_index(statement, words, at);
+        } else if words.is(at, "TRIGGER") {
+            // Blocks writes to its table while it is created.
+            let Some(table) = words.position("ON").and_then(|on| words.get(on + 1)) else {
+                return;
+            };
+            self.qualified(statement.line, table);
+            if self.exists(table) {
+                self.needs_lock_timeout(statement.line, table);
+            }
+        }
+    }
+
+    /// Every table's primary key is made of UUIDs (ADR 0028): its own `id`,
+    /// or, for a table that links two others, the pair of their ids. `open`
+    /// is where the table's columns start.
+    fn primary_key(&mut self, statement: &Statement, words: &Words, table: &str, open: usize) {
+        // `AS SELECT`, `OF <type>` and `PARTITION OF` list no columns.
+        if !words.is(open, "(") {
+            return;
+        }
+        let mut types = BTreeMap::new();
+        let mut key = None;
+        for item in words.items(open) {
+            let at = if item.is(0, "CONSTRAINT") { 2 } else { 0 };
+            if item.is(at, "PRIMARY") && item.is(at + 1, "KEY") {
+                key = Some(item.names(at + 2));
+            } else if item.is(at, "LIKE") {
+                // The columns are another table's. So is its key, checked
+                // where that table was made, with `INCLUDING INDEXES` or
+                // `INCLUDING ALL`; a plain `LIKE` copies none.
+                let mut option = at + 2;
+                let mut copies_key = false;
+                while item.is(option, "INCLUDING") || item.is(option, "EXCLUDING") {
+                    if item.is(option + 1, "INDEXES") || item.is(option + 1, "ALL") {
+                        copies_key = item.is(option, "INCLUDING");
+                    }
+                    option += 2;
+                }
+                if copies_key {
+                    return;
+                }
+            } else if at == 0
+                && !["UNIQUE", "CHECK", "FOREIGN", "EXCLUDE"]
+                    .iter()
+                    .any(|word| item.is(0, word))
+                && let (Some(column), Some(kind)) = (item.get(0), item.get(1))
+            {
+                let column = column.to_lowercase();
+                if item.has_sequence(&["PRIMARY", "KEY"]) {
+                    key = Some(vec![column.clone()]);
+                }
+                types.insert(column, kind.to_lowercase());
+            }
+        }
+        let advice = "Give it `id UUID PRIMARY KEY`, a version 7 UUID from `Uuid::now_v7()`, \
+                      and make what callers look a row up by, such as a name or a hash, \
+                      `NOT NULL UNIQUE` beside it. A table that links two others is keyed by \
+                      the pair of their ids (ADR 0028).";
+        let Some(key) = key else {
+            self.report(
+                statement.line,
+                &format!("`{table}` has no primary key. {advice}"),
+            );
+            return;
+        };
+        for column in key {
+            if let Some(kind) = types.get(&column)
+                && kind != "uuid"
+            {
+                self.report(
+                    statement.line,
+                    &format!(
+                        "the primary key of `{table}` holds `{column}`, a `{kind}`, and every \
+                         primary key is made of UUIDs. {advice}"
+                    ),
+                );
+            }
+        }
+    }
+
+    fn create_index(&mut self, statement: &Statement, words: &Words, at: usize) {
+        let concurrently = words.is(at + 1, "CONCURRENTLY");
+        let Some(on) = words.position("ON") else {
+            return;
+        };
+        let table = if words.is(on + 1, "ONLY") {
+            words.get(on + 2)
+        } else {
+            words.get(on + 1)
+        };
+        let Some(table) = table else {
+            return;
+        };
+        self.qualified(statement.line, table);
+        if !concurrently {
+            if self.exists(table) {
+                self.needs_lock_timeout(statement.line, table);
+                self.unless_safe(
+                    statement,
+                    &format!(
+                        "`CREATE INDEX` on `{table}`, a table that exists already, blocks every \
+                         write to it until the index is built. Use `CREATE INDEX CONCURRENTLY`, \
+                         alone in a migration whose first line is `-- no-transaction`."
+                    ),
+                );
+            }
+            return;
+        }
+        // CONCURRENTLY takes a lock that reads and writes do not wait for,
+        // so it needs no lock timeout.
+        if !self.no_transaction {
+            self.not_in_a_transaction(statement.line);
+        }
+        if words.has_sequence(&["IF", "NOT", "EXISTS"]) {
+            self.unless_safe(
+                statement,
+                "a `CREATE INDEX CONCURRENTLY` that fails leaves an invalid index behind, and \
+                 `IF NOT EXISTS` would skip it when the migration runs again: the migration \
+                 would succeed with an index that Postgres never uses. Leave `IF NOT EXISTS` \
+                 out, so that the next run fails until someone drops the invalid index.",
+            );
+        }
+    }
+
+    fn drop_index(&mut self, statement: &Statement, words: &Words) {
+        let concurrently = words.is(2, "CONCURRENTLY");
+        let mut at = if concurrently { 3 } else { 2 };
+        if words.is(at, "IF") {
+            at += 2;
+        }
+        if let Some(index) = words.get(at) {
+            self.qualified(statement.line, index);
+            if !concurrently {
+                self.needs_lock_timeout(statement.line, index);
+            }
+        }
+        if concurrently {
+            if !self.no_transaction {
+                self.not_in_a_transaction(statement.line);
+            }
+        } else {
+            self.unless_safe(
+                statement,
+                "`DROP INDEX` blocks every query on its table until it ends. Use `DROP INDEX \
+                 CONCURRENTLY`, alone in a migration whose first line is `-- no-transaction`.",
+            );
+        }
+    }
+
+    /// `DROP TABLE`, `DROP SCHEMA`, `TRUNCATE` and the like: the running
+    /// release may still use what they remove.
+    fn drop(&mut self, statement: &Statement, words: &Words) {
+        let kind = if words.starts_with(&["TRUNCATE"]) {
+            "TRUNCATE"
+        } else {
+            "DROP"
+        };
+        let mut at = 1;
+        if words.is(at, "TABLE") {
+            at += 1;
+        } else if kind == "DROP" {
+            // DROP SCHEMA, TYPE, VIEW, FUNCTION, SEQUENCE...
+            let what = words.get(1).unwrap_or_default().to_uppercase();
+            self.unless_safe(
+                statement,
+                &format!(
+                    "`DROP {what}` removes something that the running release may still use. \
+                     Drop it only in a release after the one whose code stopped using it, and \
+                     say so above the statement: `-- safe: <that release> stopped using it`."
+                ),
+            );
+            return;
+        }
+        if words.is(at, "IF") {
+            at += 2;
+        }
+        // `DROP TABLE a, b` and `TRUNCATE a, ONLY b *` lock and empty them all.
+        let mut tables = Vec::new();
+        loop {
+            if words.is(at, "ONLY") {
+                at += 1;
+            }
+            let Some(table) = words.get(at) else {
+                break;
+            };
+            tables.push(table);
+            at += 1;
+            if words.is(at, "*") {
+                at += 1;
+            }
+            if !words.is(at, ",") {
+                break;
+            }
+            at += 1;
+        }
+        for table in tables {
+            self.qualified(statement.line, table);
+            if !self.exists(table) {
+                continue;
+            }
+            self.needs_lock_timeout(statement.line, table);
+            self.unless_safe(
+                statement,
+                &format!(
+                    "`{kind}` of `{table}` removes data that the running release may still read \
+                     or write. Do it only in a release after the one whose code stopped using \
+                     the table, and say so above the statement: `-- safe: <that release> \
+                     stopped using it`."
+                ),
+            );
+        }
+    }
+
+    /// `UPDATE` and `DELETE`: a backfill in the migration's transaction.
+    fn backfill(&mut self, statement: &Statement, words: &Words) {
+        let mut at = if words.starts_with(&["DELETE"]) { 2 } else { 1 };
+        if words.is(at, "ONLY") {
+            at += 1;
+        }
+        let Some(table) = words.get(at) else {
+            return;
+        };
+        self.qualified(statement.line, table);
+        if self.exists(table) {
+            let verb = words.get(0).unwrap_or_default().to_uppercase();
+            self.unless_safe(
+                statement,
+                &format!(
+                    "`{verb}` of `{table}`, a table that exists already, locks every row it \
+                     touches until the migration ends, while the release serves. Change many \
+                     rows in batches, from a job or a command, not in a migration. For a few \
+                     rows, say so above the statement: `-- safe: <why there are few>`."
+                ),
+            );
+        }
+    }
+
+    /// A `WITH` statement changes data when its main statement, or one of
+    /// its queries, is an `UPDATE`, `DELETE` or `INSERT`. `SELECT … FOR
+    /// UPDATE` and `ON DELETE` change nothing, and `ON CONFLICT DO UPDATE`
+    /// belongs to its `INSERT`.
+    fn with(&mut self, statement: &Statement, words: &Words) {
+        for at in 0..words.tokens.len() {
+            let after_lock_or_conflict = at > 0
+                && ["FOR", "KEY", "DO", "ON"]
+                    .iter()
+                    .any(|k| words.is(at - 1, k));
+            let update = words.is(at, "UPDATE") && !after_lock_or_conflict;
+            let delete = words.is(at, "DELETE") && words.is(at + 1, "FROM");
+            if update || delete {
+                self.backfill(statement, &Words::new(&words.tokens[at..]));
+            } else if words.is(at, "INSERT")
+                && words.is(at + 1, "INTO")
+                && let Some(table) = words.get(at + 2)
+            {
+                self.qualified(statement.line, table);
+            }
+        }
+    }
+
+    fn alter_table(&mut self, statement: &Statement, words: &Words) {
+        let mut at = 2;
+        if words.is(at, "IF") {
+            at += 2;
+        }
+        if words.is(at, "ONLY") {
+            at += 1;
+        }
+        let Some(table) = words.get(at) else {
+            return;
+        };
+        self.qualified(statement.line, table);
+        let existing = self.exists(table);
+        if existing {
+            self.needs_lock_timeout(statement.line, table);
+        }
+        for action in words.actions(at + 1) {
+            self.alter_action(statement, table, existing, &action);
+        }
+    }
+
+    fn alter_action(&mut self, statement: &Statement, table: &str, existing: bool, action: &Words) {
+        if action.starts_with(&["ADD"]) {
+            let mut at = 1;
+            let constraint = if action.is(1, "CONSTRAINT") {
+                if let Some(name) = action.get(2) {
+                    self.constraints.insert(name.to_owned());
+                }
+                at = 3;
+                true
+            } else {
+                ["CHECK", "FOREIGN", "UNIQUE", "PRIMARY", "EXCLUDE"]
+                    .iter()
+                    .any(|kind| action.is(1, kind))
+            };
+            if !existing {
+                return;
+            }
+            if constraint {
+                self.add_constraint(statement, table, action, at);
+            } else {
+                self.add_column(statement, table, action);
+            }
+            return;
+        }
+        // A constraint this migration added keeps its rule under a new name:
+        // validating it still waits for a later migration.
+        if action.starts_with(&["RENAME", "CONSTRAINT"])
+            && let (Some(old), Some(new)) = (action.get(2), action.get(4))
+            && self.constraints.remove(old)
+        {
+            self.constraints.insert(new.to_owned());
+        }
+        if !existing {
+            return;
+        }
+        if action.starts_with(&["DROP"]) {
+            if action.is(1, "CONSTRAINT") {
+                let name = if action.is(2, "IF") {
+                    action.get(4)
+                } else {
+                    action.get(2)
+                };
+                if name.is_some_and(|name| !self.constraints.contains(name)) {
+                    self.unless_safe(
+                        statement,
+                        &format!(
+                            "dropping a constraint of `{table}` may break the running release: \
+                             a primary key or unique constraint is the index that its lookups \
+                             and `ON CONFLICT` need, and a check or foreign key keeps out the \
+                             rows its code does not expect. Drop it only when no release that \
+                             runs relies on it, such as a `CHECK (… IS NOT NULL)` that `SET NOT \
+                             NULL` replaced, and say so above the statement."
+                        ),
+                    );
+                }
+            } else {
+                self.contract(statement, table, "dropping a column");
+            }
+        } else if action.starts_with(&["RENAME"]) {
+            if !action.is(1, "CONSTRAINT") {
+                self.unless_safe(
+                    statement,
+                    &format!(
+                        "renaming `{table}` or one of its columns breaks the running release, \
+                         which still uses the old name. Add the new column, write to both, \
+                         backfill, read the new one, and drop the old one in a later release."
+                    ),
+                );
+            }
+        } else if action.starts_with(&["ALTER"]) {
+            if action.has("TYPE") {
+                self.unless_safe(
+                    statement,
+                    &format!(
+                        "changing a column's type rewrites `{table}` while it blocks every \
+                         query on it, unless Postgres can keep the stored values as they are \
+                         (`varchar(n)` to `text`, for one), and the running release may not \
+                         handle the new type. Add a column of the new type, write to both, \
+                         backfill, read the new one, and drop the old one in a later release."
+                    ),
+                );
+            } else if action.has_sequence(&["SET", "NOT", "NULL"]) {
+                self.unless_safe(
+                    statement,
+                    &format!(
+                        "`SET NOT NULL` reads every row of `{table}` while it blocks every \
+                         query on it, and fails the running release's inserts that leave the \
+                         column out. Once the release that runs always sets it: add `CHECK \
+                         (<column> IS NOT NULL) NOT VALID`, validate it in a later migration, \
+                         and then `SET NOT NULL`, which trusts the valid constraint instead of \
+                         reading the rows."
+                    ),
+                );
+            } else if action.has_sequence(&["DROP", "DEFAULT"]) {
+                self.contract(statement, table, "dropping a column's default");
+            }
+        } else if action.starts_with(&["SET"]) {
+            if ["SCHEMA", "TABLESPACE", "LOGGED", "UNLOGGED", "WITHOUT"]
+                .iter()
+                .any(|what| action.is(1, what))
+            {
+                let what = action.get(1).unwrap_or_default().to_uppercase();
+                self.unless_safe(
+                    statement,
+                    &format!(
+                        "`SET {what}` rewrites or moves `{table}`, and blocks every query on it \
+                         meanwhile."
+                    ),
+                );
+            }
+        } else if action.starts_with(&["VALIDATE"]) {
+            let name = action.get(2).unwrap_or_default();
+            if self.constraints.contains(name) {
+                self.report(
+                    statement.line,
+                    &format!(
+                        "`VALIDATE CONSTRAINT {name}` runs in the transaction that added the \
+                         constraint, so the lock taken to add it is held while every row is \
+                         checked. Validate it in a later migration."
+                    ),
+                );
+            }
+        }
+    }
+
+    fn add_constraint(
+        &mut self,
+        statement: &Statement,
+        table: &str,
+        action: &Words,
+        kind_at: usize,
+    ) {
+        let kind = action.get(kind_at).unwrap_or_default().to_uppercase();
+        match kind.as_str() {
+            "CHECK" | "FOREIGN" if !action.has_sequence(&["NOT", "VALID"]) => {
+                let kind = if kind == "CHECK" {
+                    "CHECK"
+                } else {
+                    "FOREIGN KEY"
+                };
+                self.unless_safe(
+                    statement,
+                    &format!(
+                        "adding a `{kind}` constraint to `{table}` checks every row while it \
+                         blocks writes. Add it `NOT VALID`, then `VALIDATE CONSTRAINT` in a \
+                         later migration."
+                    ),
+                );
+            }
+            "UNIQUE" | "PRIMARY" if !action.has_sequence(&["USING", "INDEX"]) => {
+                let kind = if kind == "UNIQUE" {
+                    "UNIQUE"
+                } else {
+                    "PRIMARY KEY"
+                };
+                let not_null = if kind == "PRIMARY KEY" {
+                    " Make its columns `NOT NULL` first, as for `SET NOT NULL`."
+                } else {
+                    ""
+                };
+                self.unless_safe(
+                    statement,
+                    &format!(
+                        "a `{kind}` constraint builds its index while it blocks writes to \
+                         `{table}`. Build the index first with `CREATE UNIQUE INDEX \
+                         CONCURRENTLY`, in a migration of its own, then `ADD CONSTRAINT … {kind} \
+                         USING INDEX`.{not_null}"
+                    ),
+                );
+            }
+            "PRIMARY" => {
+                self.unless_safe(
+                    statement,
+                    &format!(
+                        "`PRIMARY KEY USING INDEX` sets each of its columns `NOT NULL`, and for \
+                         a column that is not `NOT NULL` already, that reads every row of \
+                         `{table}` while it blocks every query on it. Make the columns `NOT \
+                         NULL` first: `CHECK (<column> IS NOT NULL) NOT VALID`, validated in a \
+                         later migration, then `SET NOT NULL`. Then say so above this \
+                         statement: `-- safe: <columns> are NOT NULL already`."
+                    ),
+                );
+            }
+            "EXCLUDE" => {
+                self.unless_safe(
+                    statement,
+                    &format!(
+                        "an `EXCLUDE` constraint builds its index while it blocks writes to \
+                         `{table}`."
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn add_column(&mut self, statement: &Statement, table: &str, action: &Words) {
+        if action.has("CHECK") {
+            self.unless_safe(
+                statement,
+                &format!(
+                    "a column added with a `CHECK` is checked against every row while it \
+                     blocks every query on `{table}`. Add the column, then the constraint \
+                     `NOT VALID`, and validate it in a later migration."
+                ),
+            );
+        }
+        if action.has_sequence(&["NOT", "NULL"]) && !action.has_value_default() {
+            self.unless_safe(
+                statement,
+                &format!(
+                    "a `NOT NULL` column without a `DEFAULT`, or with `DEFAULT NULL`, cannot be \
+                     added to `{table}` once it has rows, and the running release's inserts do not set it. Add it \
+                     nullable, or with a constant `DEFAULT`, and make it `NOT NULL` in a later \
+                     release."
+                ),
+            );
+        }
+        if action.has("UNIQUE") || action.has_sequence(&["PRIMARY", "KEY"]) {
+            self.unless_safe(
+                statement,
+                &format!(
+                    "a column added with `UNIQUE` or `PRIMARY KEY` builds its index while it \
+                     blocks writes to `{table}`. Add the column, then build a unique index \
+                     concurrently in a migration of its own."
+                ),
+            );
+        }
+        if action.has("REFERENCES") {
+            self.unless_safe(
+                statement,
+                &format!(
+                    "a column added with `REFERENCES` is checked against every row while it \
+                     blocks writes to `{table}`. Add the column, then the constraint `NOT \
+                     VALID`, and validate it in a later migration."
+                ),
+            );
+        }
+        let rewrites = action.default_calls().iter().any(|call| {
+            [
+                "gen_random_uuid",
+                "uuidv4",
+                "uuidv7",
+                "random",
+                "clock_timestamp",
+                "timeofday",
+                "nextval",
+            ]
+            .contains(&call.as_str())
+        }) || ["SERIAL", "BIGSERIAL", "SMALLSERIAL", "IDENTITY", "STORED"]
+            .iter()
+            .any(|word| action.has(word));
+        if rewrites {
+            self.unless_safe(
+                statement,
+                &format!(
+                    "this column's value is computed for every existing row, so adding it \
+                     rewrites `{table}` while it blocks every query. Add the column without the \
+                     default, set the default in a statement of its own, and backfill in \
+                     batches."
+                ),
+            );
+        }
+    }
+
+    fn contract(&mut self, statement: &Statement, table: &str, what: &str) {
+        self.unless_safe(
+            statement,
+            &format!(
+                "{what} on `{table}` breaks the running release, which may still use it. Do it \
+                 only in a release after the one whose code stopped needing it, and say so above \
+                 the statement: `-- safe: <that release> stopped using it`."
+            ),
+        );
+    }
+
+    fn not_in_a_transaction(&mut self, line: usize) {
+        self.report(
+            line,
+            "`CONCURRENTLY` cannot run in a transaction. Make `-- no-transaction` the \
+             migration's first line, and keep the statement alone in it.",
+        );
+    }
+
+    fn needs_lock_timeout(&mut self, line: usize, table: &str) {
+        self.ask_for_lock_timeout(line, &format!("this locks `{table}`, which exists already"));
+    }
+
+    /// Reports, once, that `lock` needs a lock timeout before it.
+    fn ask_for_lock_timeout(&mut self, line: usize, lock: &str) {
+        if self.lock_timeout || self.asked_for_lock_timeout {
+            return;
+        }
+        self.asked_for_lock_timeout = true;
+        let fix = if self.no_transaction {
+            "A `-- no-transaction` migration holds one statement, so it cannot set one: take \
+             `-- no-transaction` away, since only statements that cannot run in a transaction \
+             need it, and start the migration with `SET LOCAL lock_timeout = '5s';`."
+        } else {
+            "Start the migration with `SET LOCAL lock_timeout = '5s';`."
+        };
+        self.report(
+            line,
+            &format!(
+                "{lock}. No lock timeout is set: while it waits for a long transaction to \
+                 release the table, every query that its lock would block waits behind it. {fix}"
+            ),
+        );
+    }
+
+    /// A table this migration did not create.
+    fn exists(&self, table: &str) -> bool {
+        !self.created.contains(table)
+    }
+
+    /// Names a table or index as `<module>.<name>`.
+    fn qualified(&mut self, line: usize, name: &str) {
+        match name.split_once('.') {
+            Some((schema, _)) if schema == self.module => {}
+            // Reported by check_schemas.
+            Some((schema, _)) if self.others.contains(&schema) => {}
+            _ => {
+                let module = self.module;
+                let short = name.rsplit('.').next().unwrap_or_default();
+                self.report(
+                    line,
+                    &format!(
+                        "`{name}` is not in the {module} schema. Name it `{module}.{short}`: \
+                         each module's tables live in its own schema."
+                    ),
+                );
+            }
+        }
+    }
+
+    /// No statement may name another module's schema.
+    fn check_schemas(&mut self, statement: &Statement) {
+        let other = statement.tokens.iter().find_map(|token| {
+            let (schema, rest) = token.split_once('.')?;
+            (!rest.is_empty() && self.others.contains(&schema)).then_some(schema)
+        });
+        if let Some(schema) = other {
+            self.report(
+                statement.line,
+                &format!(
+                    "`{schema}` is the {schema} module's schema. A module's migrations change \
+                     only its own schema: another module's data is reached through its \
+                     contracts, never in SQL."
+                ),
+            );
+        }
+    }
+
+    /// A finding, unless a `-- safe:` comment with a reason vouches for
+    /// the statement.
+    fn unless_safe(&mut self, statement: &Statement, message: &str) {
+        if statement
+            .safe
+            .as_deref()
+            .is_some_and(|reason| !reason.is_empty())
+        {
+            return;
+        }
+        self.report(
+            statement.line,
+            &format!(
+                "{message} If a person has judged it safe, say why above the statement: \
+                 `-- safe: <reason>`."
+            ),
+        );
+    }
+
+    fn report(&mut self, line: usize, message: &str) {
+        self.findings.push(Finding {
+            line,
+            message: message.to_owned(),
+        });
+    }
+}
+
+/// One SQL statement, without its comments.
+#[derive(Debug)]
+struct Statement {
+    /// The line its first word is on, counted from 1.
+    line: usize,
+    /// Its words and punctuation. Words are in lower case, as Postgres folds
+    /// them, but a quoted name keeps its case. Schema-qualified names are one
+    /// word, spaces around the dot or not, and each quoted string is a
+    /// single `'`.
+    tokens: Vec<String>,
+    /// What each quoted string holds, in order.
+    literals: Vec<String>,
+    /// The reason in a `-- safe: <reason>` comment above or inside it.
+    safe: Option<String>,
+}
+
+/// Splits a migration into statements, skipping comments and the inside of
+/// quoted strings, where a `;` ends nothing.
+fn statements(sql: &str) -> Vec<Statement> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut statements = Vec::new();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut literals: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut safe = None;
+    let mut first_line = None;
+    let mut line = 1;
+    let mut at = 0;
+
+    let end_word = |word: &mut String, tokens: &mut Vec<String>| {
+        if !word.is_empty() {
+            tokens.push(std::mem::take(word));
+        }
+    };
+
+    while at < chars.len() {
+        let c = chars[at];
+        let next = chars.get(at + 1).copied();
+        if c == '-' && next == Some('-') {
+            end_word(&mut word, &mut tokens);
+            let end = chars[at..]
+                .iter()
+                .position(|&c| c == '\n')
+                .map_or(chars.len(), |offset| at + offset);
+            let comment: String = chars[at + 2..end].iter().collect();
+            if let Some(reason) = comment.trim().strip_prefix("safe:") {
+                safe = Some(reason.trim().to_owned());
+            }
+            at = end;
+        } else if c == '/' && next == Some('*') {
+            end_word(&mut word, &mut tokens);
+            let mut depth = 0;
+            while at < chars.len() {
+                if chars[at] == '/' && chars.get(at + 1) == Some(&'*') {
+                    depth += 1;
+                    at += 2;
+                } else if chars[at] == '*' && chars.get(at + 1) == Some(&'/') {
+                    depth -= 1;
+                    at += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    if chars[at] == '\n' {
+                        line += 1;
+                    }
+                    at += 1;
+                }
+            }
+        } else if c == '\'' {
+            let escapes = word.eq_ignore_ascii_case("E");
+            if escapes {
+                word.clear();
+            }
+            end_word(&mut word, &mut tokens);
+            first_line.get_or_insert(line);
+            at += 1;
+            let mut literal = String::new();
+            while at < chars.len() {
+                match chars[at] {
+                    '\\' if escapes => {
+                        literal.extend(chars.get(at + 1));
+                        at += 2;
+                    }
+                    '\'' if chars.get(at + 1) == Some(&'\'') => {
+                        literal.push('\'');
+                        at += 2;
+                    }
+                    '\'' => break,
+                    c => {
+                        if c == '\n' {
+                            line += 1;
+                        }
+                        literal.push(c);
+                        at += 1;
+                    }
+                }
+            }
+            at += 1;
+            tokens.push("'".to_owned());
+            literals.push(literal);
+        } else if c == '"' {
+            // A quoted name joins the word it is part of, without its quotes.
+            first_line.get_or_insert(line);
+            at += 1;
+            while at < chars.len() {
+                if chars[at] == '"' && chars.get(at + 1) == Some(&'"') {
+                    word.push('"');
+                    at += 2;
+                } else if chars[at] == '"' {
+                    at += 1;
+                    break;
+                } else {
+                    word.push(chars[at]);
+                    at += 1;
+                }
+            }
+        } else if c == '$' && word.is_empty() && dollar_tag(&chars[at..]).is_some() {
+            let tag = dollar_tag(&chars[at..]).unwrap_or_default();
+            first_line.get_or_insert(line);
+            at += tag.len();
+            let closing: Vec<char> = tag.chars().collect();
+            let mut literal = String::new();
+            while at < chars.len() && !chars[at..].starts_with(&closing) {
+                if chars[at] == '\n' {
+                    line += 1;
+                }
+                literal.push(chars[at]);
+                at += 1;
+            }
+            at += closing.len();
+            tokens.push("'".to_owned());
+            literals.push(literal);
+        } else if c == ';' {
+            end_word(&mut word, &mut tokens);
+            if let Some(first) = first_line.take() {
+                statements.push(Statement {
+                    line: first,
+                    tokens: join_qualified(std::mem::take(&mut tokens)),
+                    literals: std::mem::take(&mut literals),
+                    safe: safe.take(),
+                });
+            }
+            tokens.clear();
+            literals.clear();
+            safe = None;
+            at += 1;
+        } else if c.is_whitespace() {
+            end_word(&mut word, &mut tokens);
+            if c == '\n' {
+                line += 1;
+            }
+            at += 1;
+        } else if c.is_alphanumeric() || c == '_' || c == '.' || c == '$' {
+            first_line.get_or_insert(line);
+            // Postgres folds unquoted names to lower case, ASCII only.
+            word.push(c.to_ascii_lowercase());
+            at += 1;
+        } else {
+            end_word(&mut word, &mut tokens);
+            first_line.get_or_insert(line);
+            tokens.push(c.to_string());
+            at += 1;
+        }
+    }
+    end_word(&mut word, &mut tokens);
+    if let Some(first) = first_line {
+        statements.push(Statement {
+            line: first,
+            tokens: join_qualified(tokens),
+            literals,
+            safe,
+        });
+    }
+    statements
+}
+
+/// Joins `schema . name`, with spaces around the dot, into `schema.name`,
+/// as Postgres reads it.
+fn join_qualified(tokens: Vec<String>) -> Vec<String> {
+    let name = |token: &str| {
+        token
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '$')
+    };
+    let mut joined: Vec<String> = Vec::new();
+    for token in tokens {
+        if let Some(last) = joined.last_mut()
+            && name(last)
+            && name(&token)
+            && (last.ends_with('.')
+                || token == "."
+                || (token.starts_with('.')
+                    && !token[1..].starts_with(|c: char| c.is_ascii_digit())))
+        {
+            last.push_str(&token);
+        } else {
+            joined.push(token);
+        }
+    }
+    joined
+}
+
+/// Whether `SET LOCAL lock_timeout …` sets a finite timeout: a number above
+/// zero, of milliseconds or with a unit. Zero turns the timeout off, and
+/// `DEFAULT` restores the server's setting, which is off unless configured.
+fn bounded_timeout(statement: &Statement, words: &Words) -> bool {
+    let Some(at) = words.position("=").or_else(|| words.position("TO")) else {
+        return false;
+    };
+    let value = match words.get(at + 1) {
+        // The only string of a `SET`.
+        Some("'") => statement.literals.first().map(String::as_str),
+        other => other,
+    };
+    let Some(value) = value.map(str::trim) else {
+        return false;
+    };
+    let number: String = value
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let unit = value[number.len()..].trim().to_ascii_lowercase();
+    number.parse::<f64>().is_ok_and(|number| number > 0.0)
+        && ["", "us", "ms", "s", "min", "h", "d"].contains(&unit.as_str())
+}
+
+/// The `$tag$` that opens a dollar-quoted string here, if one does.
+fn dollar_tag(chars: &[char]) -> Option<String> {
+    let close = chars.iter().skip(1).position(|&c| c == '$')? + 1;
+    let tag = &chars[1..close];
+    let valid = tag
+        .first()
+        .is_none_or(|first| first.is_alphabetic() || *first == '_')
+        && tag.iter().all(|c| c.is_alphanumeric() || *c == '_');
+    valid.then(|| chars[..=close].iter().collect())
+}
+
+/// A statement's tokens, read without regard to case.
+struct Words<'a> {
+    tokens: &'a [String],
+}
+
+impl<'a> Words<'a> {
+    fn new(tokens: &'a [String]) -> Self {
+        Self { tokens }
+    }
+
+    fn get(&self, at: usize) -> Option<&'a str> {
+        self.tokens.get(at).map(String::as_str)
+    }
+
+    fn is(&self, at: usize, keyword: &str) -> bool {
+        self.get(at)
+            .is_some_and(|word| word.eq_ignore_ascii_case(keyword))
+    }
+
+    fn starts_with(&self, keywords: &[&str]) -> bool {
+        keywords
+            .iter()
+            .enumerate()
+            .all(|(at, keyword)| self.is(at, keyword))
+    }
+
+    fn has(&self, keyword: &str) -> bool {
+        self.position(keyword).is_some()
+    }
+
+    fn position(&self, keyword: &str) -> Option<usize> {
+        self.tokens
+            .iter()
+            .position(|word| word.eq_ignore_ascii_case(keyword))
+    }
+
+    fn has_sequence(&self, keywords: &[&str]) -> bool {
+        (0..self.tokens.len()).any(|at| {
+            keywords
+                .iter()
+                .enumerate()
+                .all(|(offset, keyword)| self.is(at + offset, keyword))
+        })
+    }
+
+    /// The functions called in a `DEFAULT`'s expression, parentheses or
+    /// not, in lower case.
+    fn default_calls(&self) -> Vec<String> {
+        // The words that end a column's default and start its next clause.
+        const ENDS: [&str; 9] = [
+            "NOT",
+            "NULL",
+            "CONSTRAINT",
+            "CHECK",
+            "UNIQUE",
+            "PRIMARY",
+            "REFERENCES",
+            "GENERATED",
+            "COLLATE",
+        ];
+        let mut calls = Vec::new();
+        for start in (0..self.tokens.len()).filter(|&at| self.is(at, "DEFAULT")) {
+            let mut depth = 0usize;
+            for at in start + 1..self.tokens.len() {
+                match self.tokens[at].as_str() {
+                    "(" => depth += 1,
+                    ")" => depth = depth.saturating_sub(1),
+                    _ if depth == 0 && ENDS.iter().any(|end| self.is(at, end)) => break,
+                    call if self.is(at + 1, "(") => {
+                        calls.push(call.rsplit('.').next().unwrap_or(call).to_lowercase());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        calls
+    }
+
+    /// Whether a `DEFAULT` gives a value: `DEFAULT NULL`, parentheses or
+    /// not, gives none.
+    fn has_value_default(&self) -> bool {
+        let Some(mut at) = self.position("DEFAULT") else {
+            return false;
+        };
+        at += 1;
+        while self.is(at, "(") {
+            at += 1;
+        }
+        !self.is(at, "NULL")
+    }
+
+    /// The comma-separated items between the `(` at `open` and the `)`
+    /// that closes it, such as the columns and constraints of a table.
+    fn items(&self, open: usize) -> Vec<Words<'a>> {
+        let mut items = Vec::new();
+        let mut depth = 0usize;
+        let mut start = open + 1;
+        for at in open + 1..self.tokens.len() {
+            match self.tokens[at].as_str() {
+                "(" => depth += 1,
+                ")" if depth == 0 => {
+                    if start < at {
+                        items.push(Words::new(&self.tokens[start..at]));
+                    }
+                    return items;
+                }
+                ")" => depth -= 1,
+                "," if depth == 0 => {
+                    items.push(Words::new(&self.tokens[start..at]));
+                    start = at + 1;
+                }
+                _ => {}
+            }
+        }
+        items
+    }
+
+    /// The names listed in the parentheses at `open`, in lower case, as in
+    /// `PRIMARY KEY (role_id, policy_id)`.
+    fn names(&self, open: usize) -> Vec<String> {
+        self.items(open)
+            .iter()
+            .filter_map(|item| item.get(0))
+            .map(str::to_lowercase)
+            .collect()
+    }
+
+    /// The comma-separated actions of an `ALTER TABLE`, from `from` on.
+    fn actions(&self, from: usize) -> Vec<Words<'a>> {
+        let mut actions = Vec::new();
+        let mut depth = 0usize;
+        let mut start = from;
+        let end = self.tokens.len();
+        for at in from..end {
+            match self.tokens[at].as_str() {
+                "(" => depth += 1,
+                ")" => depth = depth.saturating_sub(1),
+                "," if depth == 0 => {
+                    actions.push(Words::new(&self.tokens[start..at]));
+                    start = at + 1;
+                }
+                _ => {}
+            }
+        }
+        if start < end {
+            actions.push(Words::new(&self.tokens[start..end]));
+        }
+        actions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn modules() -> Vec<String> {
+        ["orders", "users"].map(str::to_owned).to_vec()
+    }
+
+    fn findings(sql: &str) -> Vec<String> {
+        lint("users", &modules(), sql)
+            .into_iter()
+            .map(|finding| format!("{}: {}", finding.line, finding.message))
+            .collect()
+    }
+
+    fn passes(sql: &str) {
+        let found = findings(sql);
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    fn fails(sql: &str, expected: &str) {
+        let found = findings(sql);
+        assert!(
+            found.iter().any(|finding| finding.contains(expected)),
+            "expected {expected:?} in {found:#?}"
+        );
+    }
+
+    #[test]
+    fn new_tables_and_their_indexes_need_nothing() {
+        passes(
+            "-- The users.\n\
+             CREATE TABLE users.users (\n  id UUID PRIMARY KEY,\n  email TEXT NOT NULL UNIQUE\n);\n\
+             CREATE INDEX users_email_idx ON users.users (email);\n\
+             ALTER TABLE users.users ADD COLUMN name TEXT NOT NULL;",
+        );
+    }
+
+    #[test]
+    fn an_existing_table_needs_a_lock_timeout() {
+        fails(
+            "ALTER TABLE users.users ADD COLUMN phone TEXT;",
+            "SET LOCAL lock_timeout = '5s';",
+        );
+        passes("SET LOCAL lock_timeout = '5s';\nALTER TABLE users.users ADD COLUMN phone TEXT;");
+    }
+
+    #[test]
+    fn a_plain_set_would_outlive_the_transaction() {
+        fails(
+            "SET lock_timeout = '5s';\nALTER TABLE users.users ADD COLUMN phone TEXT;",
+            "lasts after the migration's transaction",
+        );
+    }
+
+    #[test]
+    fn indexes_on_existing_tables_are_built_concurrently_outside_a_transaction() {
+        fails(
+            "SET LOCAL lock_timeout = '5s';\nCREATE INDEX users_phone_idx ON users.users (phone);",
+            "CREATE INDEX CONCURRENTLY",
+        );
+        fails(
+            "SET LOCAL lock_timeout = '5s';\n\
+             CREATE INDEX CONCURRENTLY users_phone_idx ON users.users (phone);",
+            "cannot run in a transaction",
+        );
+        passes(
+            "-- no-transaction\n\
+             -- Phone numbers are looked up at sign-in.\n\
+             CREATE INDEX CONCURRENTLY users_phone_idx ON users.users (phone);",
+        );
+        passes("-- no-transaction\nDROP INDEX CONCURRENTLY users.users_phone_idx;");
+        fails(
+            "-- no-transaction\n\
+             CREATE INDEX CONCURRENTLY IF NOT EXISTS users_phone_idx ON users.users (phone);",
+            "invalid index",
+        );
+    }
+
+    /// Postgres runs the statements of one message in one transaction, as
+    /// a local Postgres 18 showed: `ERROR: CREATE INDEX CONCURRENTLY cannot
+    /// run inside a transaction block`.
+    #[test]
+    fn a_migration_without_a_transaction_holds_one_statement() {
+        fails(
+            "-- no-transaction\nSET lock_timeout = '5s';\n\
+             CREATE INDEX CONCURRENTLY users_phone_idx ON users.users (phone);\n\
+             RESET lock_timeout;",
+            "holds one statement",
+        );
+        fails(
+            "-- no-transaction\nALTER TABLE users.users ADD COLUMN phone TEXT;",
+            "take `-- no-transaction` away",
+        );
+    }
+
+    /// A foreign key takes a `SHARE ROW EXCLUSIVE` lock on the table it
+    /// references, as a local Postgres 18 showed: while a transaction wrote
+    /// to that table, `CREATE TABLE … REFERENCES` waited for its lock until
+    /// the lock timeout canceled it.
+    #[test]
+    fn a_foreign_key_to_an_existing_table_needs_a_lock_timeout() {
+        for sql in [
+            "CREATE TABLE users.sessions (user_id UUID NOT NULL REFERENCES users.users (id));",
+            "CREATE TABLE users.sessions (\n  user_id UUID,\n  \
+             FOREIGN KEY (user_id) REFERENCES users.users (id)\n);",
+            "CREATE TABLE users.sessions (user_id UUID);\n\
+             ALTER TABLE users.sessions ADD FOREIGN KEY (user_id) REFERENCES users.users (id);",
+        ] {
+            fails(sql, "a foreign key locks `users.users`");
+        }
+        passes(
+            "SET LOCAL lock_timeout = '5s';\n\
+             CREATE TABLE users.sessions (\n  id UUID PRIMARY KEY,\n  \
+             user_id UUID NOT NULL REFERENCES users.users (id)\n);",
+        );
+        passes(
+            "CREATE TABLE users.teams (id UUID PRIMARY KEY);\n\
+             CREATE TABLE users.members (\n  id UUID PRIMARY KEY,\n  \
+             team_id UUID REFERENCES users.teams (id),\n  \
+             mentor_id UUID REFERENCES users.members (id)\n);",
+        );
+    }
+
+    #[test]
+    fn a_trigger_on_an_existing_table_needs_a_lock_timeout() {
+        fails(
+            "CREATE TRIGGER users_touch BEFORE UPDATE ON users.users \
+             FOR EACH ROW EXECUTE FUNCTION users.touch();",
+            "SET LOCAL lock_timeout",
+        );
+        passes(
+            "CREATE TABLE users.notes (id UUID PRIMARY KEY);\n\
+             CREATE OR REPLACE TRIGGER notes_touch BEFORE UPDATE ON users.notes \
+             FOR EACH ROW EXECUTE FUNCTION users.touch();",
+        );
+    }
+
+    #[test]
+    fn contracting_needs_a_reason() {
+        for statement in [
+            "ALTER TABLE users.users DROP COLUMN legacy_name",
+            "ALTER TABLE users.users DROP legacy_name",
+            "ALTER TABLE users.users ALTER COLUMN phone DROP DEFAULT",
+        ] {
+            fails(
+                &format!("SET LOCAL lock_timeout = '5s';\n{statement};"),
+                "breaks the running release",
+            );
+            passes(&format!(
+                "SET LOCAL lock_timeout = '5s';\n\
+                 -- safe: 0.4.0 stopped using the column, and every row has a value.\n\
+                 {statement};"
+            ));
+        }
+        fails(
+            "SET LOCAL lock_timeout = '5s';\nDROP TABLE users.legacy;",
+            "removes data",
+        );
+        fails(
+            "SET LOCAL lock_timeout = '5s';\n-- safe:\nDROP TABLE users.legacy;",
+            "needs a reason",
+        );
+    }
+
+    #[test]
+    fn renaming_is_never_one_step() {
+        fails(
+            "SET LOCAL lock_timeout = '5s';\nALTER TABLE users.users RENAME COLUMN name TO full_name;",
+            "Add the new column, write to both",
+        );
+        passes(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users RENAME CONSTRAINT users_pkey TO users_id_pkey;",
+        );
+    }
+
+    #[test]
+    fn a_type_or_not_null_change_has_its_own_recipe() {
+        for (statement, expected) in [
+            (
+                "ALTER TABLE users.users ALTER COLUMN name TYPE VARCHAR(100)",
+                "Add a column of the new type",
+            ),
+            (
+                "ALTER TABLE users.users ALTER COLUMN name SET DATA TYPE VARCHAR(100)",
+                "Add a column of the new type",
+            ),
+            (
+                "ALTER TABLE users.users ALTER COLUMN phone SET NOT NULL",
+                "IS NOT NULL) NOT VALID",
+            ),
+        ] {
+            fails(
+                &format!("SET LOCAL lock_timeout = '5s';\n{statement};"),
+                expected,
+            );
+            passes(&format!(
+                "SET LOCAL lock_timeout = '5s';\n\
+                 -- safe: users_phone_not_null was validated in 20270102000000.\n\
+                 {statement};"
+            ));
+        }
+    }
+
+    #[test]
+    fn expanding_is_safe() {
+        passes(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users ADD COLUMN phone TEXT,\n\
+                 ADD COLUMN locale TEXT NOT NULL DEFAULT 'en',\n\
+                 ALTER COLUMN name DROP NOT NULL,\n\
+                 ALTER COLUMN locale SET DEFAULT 'en-GB';",
+        );
+    }
+
+    #[test]
+    fn new_columns_on_existing_tables() {
+        fails(
+            "SET LOCAL lock_timeout = '5s';\nALTER TABLE users.users ADD COLUMN locale TEXT NOT NULL;",
+            "without a `DEFAULT`",
+        );
+        fails(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users ADD COLUMN token UUID DEFAULT gen_random_uuid();",
+            "rewrites `users.users`",
+        );
+        fails(
+            "SET LOCAL lock_timeout = '5s';\nALTER TABLE users.users ADD COLUMN number BIGSERIAL;",
+            "rewrites `users.users`",
+        );
+        fails(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users ADD COLUMN number BIGINT GENERATED ALWAYS AS IDENTITY;",
+            "rewrites `users.users`",
+        );
+        fails(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users ADD COLUMN age INT CHECK (age > 0);",
+            "checked against every row",
+        );
+        fails(
+            "SET LOCAL lock_timeout = '5s';\nALTER TABLE users.users ADD COLUMN handle TEXT UNIQUE;",
+            "builds its index",
+        );
+        passes(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users ADD COLUMN created_on DATE NOT NULL DEFAULT now();",
+        );
+    }
+
+    #[test]
+    fn constraints_on_existing_tables_are_validated_later() {
+        fails(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users ADD CONSTRAINT phone_e164 CHECK (phone ~ '^\\+[0-9]+$');",
+            "Add it `NOT VALID`",
+        );
+        passes(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users ADD CONSTRAINT phone_e164 CHECK (phone ~ '^\\+[0-9]+$') NOT VALID;",
+        );
+        fails(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users ADD CONSTRAINT phone_e164 CHECK (phone <> '') NOT VALID;\n\
+             ALTER TABLE users.users VALIDATE CONSTRAINT phone_e164;",
+            "Validate it in a later migration",
+        );
+        passes(
+            "SET LOCAL lock_timeout = '5s';\nALTER TABLE users.users VALIDATE CONSTRAINT phone_e164;",
+        );
+        fails(
+            "SET LOCAL lock_timeout = '5s';\nALTER TABLE users.users ADD UNIQUE (phone);",
+            "USING INDEX",
+        );
+        passes(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users ADD CONSTRAINT users_phone_key UNIQUE USING INDEX users_phone_idx;",
+        );
+    }
+
+    #[test]
+    fn backfills_belong_in_batches() {
+        fails(
+            "UPDATE users.users SET locale = 'en' WHERE locale IS NULL;",
+            "in batches",
+        );
+        passes(
+            "-- safe: the table holds one row per role, a handful.\n\
+             UPDATE users.roles SET description = '' WHERE description IS NULL;",
+        );
+        passes(
+            "CREATE TABLE users.settings (id UUID PRIMARY KEY, value INT);\n\
+             UPDATE users.settings SET value = 1;",
+        );
+    }
+
+    #[test]
+    fn a_module_stays_in_its_own_schema() {
+        fails(
+            "CREATE TABLE users.addresses (order_id UUID REFERENCES orders.orders (id));",
+            "the orders module's schema",
+        );
+        fails(
+            "CREATE TABLE addresses (id UUID);",
+            "Name it `users.addresses`",
+        );
+        fails(
+            "CREATE TABLE public.addresses (id UUID);",
+            "Name it `users.addresses`",
+        );
+    }
+
+    #[test]
+    fn quoted_text_and_comments_hide_nothing_and_add_nothing() {
+        passes(
+            "/* DROP TABLE users.users; */\n\
+             -- ALTER TABLE users.users DROP COLUMN name;\n\
+             CREATE TABLE users.notes (\n  id UUID PRIMARY KEY,\n  \
+             body TEXT DEFAULT 'DROP TABLE users.users; it''s fine'\n);\n\
+             CREATE FUNCTION users.touch() RETURNS trigger AS $body$\n\
+             BEGIN UPDATE users.users SET name = 'x'; RETURN NEW; END;\n\
+             $body$ LANGUAGE plpgsql;",
+        );
+    }
+
+    #[test]
+    fn every_primary_key_is_made_of_uuids() {
+        passes("CREATE TABLE users.teams (id UUID PRIMARY KEY, name TEXT NOT NULL UNIQUE);");
+        passes("CREATE TABLE IF NOT EXISTS users.teams (id uuid NOT NULL PRIMARY KEY);");
+        passes(
+            "CREATE TABLE users.teams (id UUID PRIMARY KEY);\n\
+             CREATE TABLE users.team_members (\n  \
+             team_id UUID NOT NULL REFERENCES users.teams (id),\n  \
+             user_id UUID NOT NULL,\n  \
+             CONSTRAINT team_members_pkey PRIMARY KEY (team_id, user_id)\n);",
+        );
+        // Their columns are another table's, or a query's, and so is the
+        // key when `LIKE` copies the indexes.
+        passes("CREATE TABLE users.teams_copy (LIKE users.users INCLUDING ALL);");
+        passes("CREATE TABLE users.teams_copy (LIKE users.users INCLUDING INDEXES);");
+        passes("CREATE TABLE users.archive (LIKE users.users, PRIMARY KEY (id));");
+        for like in [
+            "LIKE users.users",
+            "LIKE users.users INCLUDING DEFAULTS INCLUDING CONSTRAINTS",
+            "LIKE users.users INCLUDING ALL EXCLUDING INDEXES",
+        ] {
+            fails(
+                &format!("CREATE TABLE users.teams_copy ({like});"),
+                "`users.teams_copy` has no primary key",
+            );
+        }
+        fails(
+            "CREATE TABLE users.teams (name TEXT PRIMARY KEY);",
+            "the primary key of `users.teams` holds `name`, a `text`",
+        );
+        fails(
+            "CREATE TABLE users.teams (id BIGSERIAL PRIMARY KEY);",
+            "holds `id`, a `bigserial`",
+        );
+        fails(
+            "CREATE TABLE users.team_members (\n  team_id UUID NOT NULL,\n  \
+             role TEXT NOT NULL,\n  PRIMARY KEY (team_id, role)\n);",
+            "holds `role`, a `text`",
+        );
+        fails(
+            "CREATE TABLE users.teams (id UUID, name TEXT UNIQUE);",
+            "`users.teams` has no primary key",
+        );
+        fails(
+            "CREATE TABLE users.teams (name TEXT PRIMARY KEY);",
+            "`id UUID PRIMARY KEY`",
+        );
+    }
+
+    #[test]
+    fn a_timeout_of_zero_or_reset_bounds_nothing() {
+        let alter = "ALTER TABLE users.users ADD COLUMN phone TEXT;";
+        for set in [
+            "SET LOCAL lock_timeout = '5s';\nSET LOCAL lock_timeout = '0';",
+            "SET LOCAL lock_timeout = 0;",
+            "SET LOCAL lock_timeout TO DEFAULT;",
+            "SET LOCAL lock_timeout = '5s';\nRESET lock_timeout;",
+            "SET LOCAL lock_timeout = '5s';\nRESET ALL;",
+        ] {
+            fails(&format!("{set}\n{alter}"), "No lock timeout is set");
+        }
+        for set in [
+            "SET LOCAL lock_timeout = 5000;",
+            "SET LOCAL lock_timeout TO '5s';",
+            "SET LOCAL lock_timeout = '0';\nSET LOCAL lock_timeout = '2min';",
+        ] {
+            passes(&format!("{set}\n{alter}"));
+        }
+    }
+
+    #[test]
+    fn a_plain_set_outlives_a_migration_without_a_transaction() {
+        let found = findings("-- no-transaction\nSET lock_timeout = '5s';");
+        assert!(
+            found
+                .iter()
+                .any(|finding| finding.contains("lasts for the session")),
+            "{found:#?}"
+        );
+        assert!(
+            found
+                .iter()
+                .all(|finding| !finding.contains("SET LOCAL lock_timeout = '5s'")),
+            "SET LOCAL does nothing outside a transaction: {found:#?}"
+        );
+    }
+
+    #[test]
+    fn a_with_statement_that_changes_rows_is_a_backfill() {
+        for sql in [
+            "WITH batch AS (SELECT id FROM users.users) \
+             DELETE FROM users.users WHERE id IN (SELECT id FROM batch);",
+            "WITH gone AS (DELETE FROM users.users RETURNING id) SELECT count(*) FROM gone;",
+            "WITH moved AS (UPDATE users.users SET locale = 'en' RETURNING id) \
+             SELECT count(*) FROM moved;",
+        ] {
+            fails(sql, "in batches");
+        }
+        passes(
+            "WITH picked AS (SELECT id FROM users.users FOR NO KEY UPDATE) \
+             SELECT count(*) FROM picked;",
+        );
+    }
+
+    #[test]
+    fn a_table_created_if_not_exists_may_be_an_old_one() {
+        fails(
+            "CREATE TABLE IF NOT EXISTS users.users (id UUID);\n\
+             CREATE INDEX users_email_idx ON users.users (email);",
+            "CREATE INDEX CONCURRENTLY",
+        );
+    }
+
+    #[test]
+    fn every_table_dropped_or_emptied_is_checked() {
+        for statement in [
+            "TRUNCATE users.scratch, users.users",
+            "TRUNCATE TABLE users.scratch, ONLY users.users * RESTART IDENTITY",
+            "DROP TABLE users.scratch, users.users CASCADE",
+        ] {
+            fails(
+                &format!(
+                    "CREATE TABLE users.scratch (id UUID PRIMARY KEY);\nSET LOCAL lock_timeout = '5s';\n\
+                     {statement};"
+                ),
+                "of `users.users` removes data",
+            );
+        }
+        passes(
+            "CREATE TABLE users.a (id UUID PRIMARY KEY);\nCREATE TABLE users.b (id UUID PRIMARY KEY);\n\
+             TRUNCATE users.a, users.b;",
+        );
+    }
+
+    #[test]
+    fn dropping_a_constraint_needs_a_reason() {
+        fails(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users DROP CONSTRAINT users_pkey CASCADE;",
+            "dropping a constraint of `users.users`",
+        );
+        fails(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users DROP CONSTRAINT IF EXISTS users_email_key;",
+            "dropping a constraint of `users.users`",
+        );
+        passes(
+            "SET LOCAL lock_timeout = '5s';\n\
+             -- safe: SET NOT NULL in 20270103000000 replaced it.\n\
+             ALTER TABLE users.users DROP CONSTRAINT users_phone_not_null;",
+        );
+    }
+
+    #[test]
+    fn a_renamed_constraint_is_still_validated_later() {
+        fails(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users ADD CONSTRAINT phone_set CHECK (phone <> '') NOT VALID;\n\
+             ALTER TABLE users.users RENAME CONSTRAINT phone_set TO phone_present;\n\
+             ALTER TABLE users.users VALIDATE CONSTRAINT phone_present;",
+            "Validate it in a later migration",
+        );
+    }
+
+    #[test]
+    fn a_primary_key_from_an_index_needs_columns_not_null_first() {
+        let statement = "ALTER TABLE users.users ADD CONSTRAINT users_pkey PRIMARY KEY USING INDEX users_id_idx;";
+        fails(
+            &format!("SET LOCAL lock_timeout = '5s';\n{statement}"),
+            "Make the columns `NOT NULL` first",
+        );
+        passes(&format!(
+            "SET LOCAL lock_timeout = '5s';\n-- safe: id has been NOT NULL since 20270102000000.\n\
+             {statement}"
+        ));
+    }
+
+    #[test]
+    fn a_null_default_fills_no_row() {
+        for default in ["DEFAULT NULL", "DEFAULT (NULL)"] {
+            fails(
+                &format!(
+                    "SET LOCAL lock_timeout = '5s';\n\
+                     ALTER TABLE users.users ADD COLUMN locale TEXT NOT NULL {default};"
+                ),
+                "with `DEFAULT NULL`",
+            );
+        }
+    }
+
+    #[test]
+    fn a_volatile_default_in_parentheses_still_rewrites_the_table() {
+        fails(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users ADD COLUMN token UUID DEFAULT (gen_random_uuid());",
+            "rewrites `users.users`",
+        );
+        fails(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users ADD COLUMN token INT NOT NULL DEFAULT (random() * 10)::int;",
+            "rewrites `users.users`",
+        );
+        passes(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users ADD COLUMN created_on DATE NOT NULL DEFAULT (now());",
+        );
+    }
+
+    #[test]
+    fn names_are_read_as_postgres_reads_them() {
+        fails(
+            "INSERT INTO users.notes SELECT * FROM orders . orders;",
+            "the orders module's schema",
+        );
+        fails(
+            "INSERT INTO users.notes SELECT * FROM \"orders\" . \"orders\";",
+            "the orders module's schema",
+        );
+        // A quoted name keeps its case, so this table is not users.users.
+        fails(
+            "CREATE TABLE users.\"Users\" (id UUID PRIMARY KEY);\n\
+             ALTER TABLE users.users ADD COLUMN phone TEXT;",
+            "SET LOCAL lock_timeout",
+        );
+        passes(
+            "CREATE TABLE users.\"Notes\" (id UUID PRIMARY KEY);\n\
+             ALTER TABLE users.\"Notes\" ADD COLUMN body TEXT NOT NULL;",
+        );
+        passes(
+            "CREATE TABLE Users.Notes (id UUID PRIMARY KEY);\n\
+             ALTER TABLE USERS.notes ADD COLUMN body TEXT NOT NULL;",
+        );
+    }
+
+    /// The pull request below this one was squashed onto `main` after this
+    /// one left it, so the fork predates its migration.
+    #[test]
+    fn a_migration_squashed_onto_the_base_since_is_merged() {
+        let root = std::env::temp_dir().join(format!("bento-squash-{}", std::process::id()));
+        let migrations = "modules/users/infrastructure/migrations";
+        fs::create_dir_all(root.join(migrations)).unwrap();
+        let run = |args: &[&str]| {
+            let mut all = vec![
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ];
+            all.extend_from_slice(args);
+            git(&root, &all).unwrap();
+        };
+        let write = |name: &str, sql: &str| {
+            fs::write(root.join(migrations).join(name), sql).unwrap();
+        };
+        let first = "20270101000000_first.sql";
+        let second = "20270102000000_second.sql";
+        run(&["init", "-q", "-b", "main"]);
+        fs::write(root.join("README"), "").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "start"]);
+        run(&["checkout", "-q", "-b", "lower"]);
+        write(first, "CREATE TABLE users.a (id UUID PRIMARY KEY);\n");
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "lower"]);
+        run(&["checkout", "-q", "-b", "upper"]);
+        write(
+            first,
+            "CREATE TABLE users.a (id UUID PRIMARY KEY, b TEXT);\n",
+        );
+        write(second, "CREATE TABLE users.c (id UUID PRIMARY KEY);\n");
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "upper"]);
+        // Squash the lower one onto main, as it was then.
+        run(&["checkout", "-q", "main"]);
+        run(&["checkout", "-q", "lower", "--", "."]);
+        run(&["commit", "-q", "-m", "lower, squashed"]);
+        run(&["checkout", "-q", "upper"]);
+
+        let rewritten = changes(&root, "main").unwrap();
+        // The upper one no longer rewrites it.
+        run(&[
+            "checkout",
+            "-q",
+            "main",
+            "--",
+            &format!("{migrations}/{first}"),
+        ]);
+        let kept = changes(&root, "main").unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        let in_dir = |name: &str| Path::new(migrations).join(name);
+        assert_eq!(rewritten.edited, vec![in_dir(first)]);
+        let added = |changes: &Changes| -> Vec<PathBuf> {
+            changes.added.iter().map(|m| m.path.clone()).collect()
+        };
+        assert_eq!(added(&rewritten), vec![in_dir(second)]);
+        // The same copy as main's is no change.
+        assert!(kept.edited.is_empty(), "{:?}", kept.edited);
+        assert_eq!(added(&kept), vec![in_dir(second)]);
+    }
+
+    #[test]
+    fn migrations_that_cannot_be_listed_fail_the_check() {
+        let root = std::env::temp_dir().join(format!("bento-xtask-{}", std::process::id()));
+        let module = root.join("modules/users/infrastructure");
+        fs::create_dir_all(&module).unwrap();
+        // A file where the directory should be: read_dir fails, not with
+        // NotFound.
+        fs::write(module.join("migrations"), "").unwrap();
+        fs::create_dir_all(root.join("modules/empty")).unwrap();
+
+        let found = all(&root);
+        fs::remove_dir_all(&root).unwrap();
+
+        let err = found.unwrap_err();
+        assert!(
+            err.contains("modules/users/infrastructure/migrations"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn findings_name_the_statement_line() {
+        let found = lint(
+            "users",
+            &modules(),
+            "-- Phones.\n\nALTER TABLE users.users\n  ADD COLUMN phone TEXT;",
+        );
+        assert_eq!(found.first().map(|finding| finding.line), Some(3));
+    }
+
+    #[test]
+    fn module_of_reads_migration_paths_only() {
+        assert_eq!(
+            module_of(Path::new(
+                "modules/users/infrastructure/migrations/20270101120000_add_phone.sql"
+            )),
+            Some("users".to_owned())
+        );
+        assert_eq!(
+            module_of(Path::new("modules/users/infrastructure/src/lib.rs")),
+            None
+        );
+        assert_eq!(module_of(Path::new("docs/guides/migrations/x.sql")), None);
+    }
+}
