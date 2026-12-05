@@ -15,15 +15,26 @@ testing = []
 [dependencies]
 kernel.workspace = true
 async-trait.workspace = true
+opentelemetry.workspace = true
+opentelemetry-appender-tracing.workspace = true
+opentelemetry-otlp.workspace = true
+opentelemetry_sdk.workspace = true
 redis.workspace = true
+# The exporters' HTTP clients, built here to follow no redirects.
+reqwest = { workspace = true, features = ["blocking"] }
+sentry.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
 kernel = { workspace = true, features = ["testing"] }
+# In-memory exporters, and a Sentry client that keeps its events.
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+sentry = { workspace = true, features = ["test"] }
 tokio.workspace = true
 uuid.workspace = true
 

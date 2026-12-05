@@ -1,0 +1,48 @@
+# Security policy
+
+## Reporting a vulnerability
+
+Please report a suspected vulnerability in bento-rs privately, through GitHub. On the repository's **Security** tab, choose **Report a vulnerability**, or open the [form](https://github.com/nilesuan/bento-rs/security/advisories/new) directly. Only the maintainer, and anyone they add to work on the fix, can read your report.
+
+Please don't open a public issue, discussion or pull request about it. If you cannot use GitHub's form, open an issue that asks for another way to send a report, and leave every detail of the problem out of it.
+
+A useful report says:
+
+- what is affected: the file, endpoint, setting or dependency, and the commit or release;
+- how to reproduce it, as briefly as you can, against a copy of the template that you run yourself;
+- what an attacker could gain;
+- whether it is already known in public.
+
+Don't send passwords, tokens, personal data or anyone else's data. If your evidence holds some, say so in the report, and we will agree on how to share only what is needed.
+
+## What this covers
+
+| Product | Supported | Testing | Not covered |
+|---|---|---|---|
+| bento-rs, the template in this repository | `main`, and the latest release once there is one | This policy authorizes no testing of any system. Test a copy that you run yourself | Projects made from the template, which belong to their own maintainers. The crates it depends on, whose maintainers or the [RustSec advisory database](https://rustsec.org/) take reports. The services it connects to, such as AWS, RabbitMQ, and mail and identity providers, which take reports through their vendors |
+
+This project runs no service of its own, so there is nothing live to test. Reporting here gives no one rights over anybody else's systems. If you are not sure whether something is covered, ask in a private report before you go further.
+
+## Reporting safely
+
+- Work against your own copy, with data you made.
+- If you come across someone else's data, stop. Don't keep it or share it, and tell us in the report.
+- Don't run load or denial-of-service tests, or anything that harms a service or its users.
+
+Your report and your contact details stay in GitHub's private advisory, where only the people working on it can see them.
+
+## What to expect
+
+bento-rs has one maintainer, and no response time is promised. You will hear back in the advisory's thread:
+
+- whether the report is confirmed;
+- what is planned;
+- when a fix is ready.
+
+If the problem lies in a dependency, or in a project made from the template, you will be pointed to the people who can fix it. If we disagree about a finding, we talk it through in the same thread.
+
+## Disclosure and credit
+
+A confirmed vulnerability is fixed in private and released. It is then published as a GitHub security advisory, which names the affected releases. Projects made from the template do not receive fixes by themselves, so the advisory and the [changelog](CHANGELOG.md) also say what such a project must change.
+
+Please keep the details private until the advisory is published, or until a date we agree on. If you wish, the advisory names you; or it leaves you out. There is no bug bounty.

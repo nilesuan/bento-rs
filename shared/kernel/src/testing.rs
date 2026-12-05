@@ -10,7 +10,11 @@ use std::sync::{Mutex, PoisonError};
 
 use async_trait::async_trait;
 
-use crate::{AccessRequest, Actor, AppError, Authorizer, Decision, Feature, FeatureFlags};
+use uuid::Uuid;
+
+use crate::{
+    AccessRequest, Actor, AppError, Authorizer, Decision, Feature, FeatureFlags, Jobs, NewJob,
+};
 
 type Rule = Box<dyn Fn(&Actor, &AccessRequest) -> bool + Send + Sync>;
 
@@ -99,6 +103,53 @@ impl FeatureFlags for FakeFeatures {
     }
 }
 
+/// A [`Jobs`] for use-case tests: it keeps the jobs it is given, and runs
+/// none. Check what a use case queues with [`enqueued`](Self::enqueued),
+/// and test each job's handler on its own. What the worker does with a job
+/// is tested in the jobs module and end to end.
+#[derive(Debug, Default)]
+pub struct FakeJobs {
+    enqueued: Mutex<Vec<NewJob>>,
+    down: bool,
+}
+
+impl FakeJobs {
+    /// Takes every job.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fails to queue anything, as a queue that does not answer would.
+    pub fn down() -> Self {
+        Self {
+            down: true,
+            ..Self::default()
+        }
+    }
+
+    /// Every job queued so far, oldest first.
+    pub fn enqueued(&self) -> Vec<NewJob> {
+        self.enqueued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[async_trait]
+impl Jobs for FakeJobs {
+    async fn enqueue(&self, job: NewJob) -> Result<Uuid, AppError> {
+        if self.down {
+            return Err(AppError::internal("the queue does not answer"));
+        }
+        self.enqueued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(job);
+        Ok(Uuid::now_v7())
+    }
+}
+
 /// Runs a port's contract against each of its adapters, so that one can
 /// replace another. Each check is an `async fn` that takes the port
 /// (`users: &dyn UserRepository`) and panics when the adapter breaks the
@@ -107,7 +158,7 @@ impl FeatureFlags for FakeFeatures {
 ///
 /// ```ignore
 /// kernel::contract_tests! {
-///     checks: [stores_and_finds_users, pages_through_users_oldest_first];
+///     checks: [stores_and_finds_users, lists_users_newest_first];
 ///
 ///     #[tokio::test]
 ///     in_memory() => InMemoryUserRepository::default();

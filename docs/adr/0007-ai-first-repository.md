@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-04
+- Amended by [0031](0031-instructions-per-folder.md): each folder with rules of its own has an AGENTS.md too, which adds to the root's, and a check keeps the files paired, linked and within Codex's budget
 
 ## Context
 

@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-04
 - Amended by [0014](0014-independent-modules.md): other modules reach the notifier through bridges in the server; identity's emails are written by `EmailIdentityMailer`
+- Amended by [0016](0016-email-providers.md): email also goes out through the HTTP APIs of Mailgun, Mailchimp Transactional, SendGrid, Postmark and Resend, and failures are sorted by one rule for SMTP and HTTP
 
 ## Context
 

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use kernel::{Actor, AppError, Authorizer, PageRequest};
+use kernel::{Actor, AppError, Authorizer, Page, PageRequest};
 use users_domain::{
     UserRepository,
     authorization::{ALL_USERS, LIST_USERS},
@@ -8,7 +8,8 @@ use users_domain::{
 
 use crate::UserView;
 
-/// Lists users, oldest first. Needs `users:ListUsers` on `users:user/*`.
+/// Lists users, a page at a time, newest first. Needs `users:ListUsers` on
+/// `urn:bento::users:user/*`.
 #[derive(Clone)]
 pub struct ListUsers {
     authorizer: Arc<dyn Authorizer>,
@@ -24,12 +25,12 @@ impl ListUsers {
         &self,
         actor: &Actor,
         page: PageRequest,
-    ) -> Result<Vec<UserView>, AppError> {
+    ) -> Result<Page<UserView>, AppError> {
         self.authorizer
             .authorize(actor, &LIST_USERS.on(ALL_USERS))
             .await?;
         let users = self.users.list(page).await?;
-        Ok(users.iter().map(UserView::from).collect())
+        Ok(users.map(|user| UserView::from(&user)))
     }
 }
 
@@ -62,5 +63,35 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn pages_keep_their_cursors() {
+        let users = Arc::new(InMemoryUserRepository::default());
+        let now = chrono::Utc::now();
+        for (email, minutes_ago) in [("older@example.com", 1), ("newer@example.com", 0)] {
+            let user = users_domain::User::register(
+                users_domain::Email::parse(email).unwrap(),
+                users_domain::UserName::parse("Ada").unwrap(),
+                now - chrono::TimeDelta::minutes(minutes_ago),
+            );
+            users.insert(&user).await.unwrap();
+        }
+        let list = ListUsers::new(Arc::new(FakeAuthorizer::allow_all()), users);
+        let actor = Actor::user(Uuid::now_v7());
+
+        let first = list
+            .execute(&actor, PageRequest::first(1).unwrap())
+            .await
+            .unwrap();
+        let next = PageRequest::after(first.next_cursor().expect("a next page").clone(), 1);
+        let second = list.execute(&actor, next.unwrap()).await.unwrap();
+
+        let emails = |page: &Page<UserView>| -> Vec<String> {
+            page.items().iter().map(|user| user.email.clone()).collect()
+        };
+        assert_eq!(emails(&first), ["newer@example.com"]);
+        assert_eq!(emails(&second), ["older@example.com"]);
+        assert_eq!(second.next_cursor(), None);
     }
 }
