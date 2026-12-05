@@ -156,7 +156,9 @@ impl NotificationRepository for PgNotificationRepository {
 
         // A row that cannot be read is given up on, with the reason, so
         // that it neither holds back the rest of the batch nor comes back
-        // each time its lease ends.
+        // each time its lease ends. Only while this claim holds it, as
+        // `update` requires: a worker that stalled past its lease must not
+        // overwrite what another recorded since.
         let mut claimed = Vec::with_capacity(rows.len());
         for row in rows {
             let id = row.id;
@@ -170,10 +172,13 @@ impl NotificationRepository for PgNotificationRepository {
                     );
                     sqlx::query(
                         "UPDATE notifications.notifications \
-                         SET status = 'failed', last_error = $2, body = '' WHERE id = $1",
+                         SET status = 'failed', last_error = $2, body = '' \
+                         WHERE id = $1 AND status = 'pending' AND next_attempt_at = $3 \
+                           AND next_attempt_at > clock_timestamp()",
                     )
                     .bind(id)
                     .bind(format!("unreadable: {err}"))
+                    .bind(lease_until)
                     .execute(self.db.writer())
                     .await
                     .map_err(AppError::internal)?;

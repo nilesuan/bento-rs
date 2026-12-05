@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::{HeaderName, HeaderValue, header},
+    http::{HeaderName, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -40,20 +40,22 @@ pub struct Auth {
 /// stale token. The response to such a request says why, in the
 /// `WWW-Authenticate` header (RFC 6750): a 401, and any other answer too,
 /// as RFC 9110 allows, since GraphQL answers 200 with an `UNAUTHENTICATED`
-/// error and a client must still tell a refused token from none. One that
-/// asks for other credentials keeps its challenge: the OAuth token endpoint
-/// asks for HTTP Basic.
+/// error and a client must still tell a refused token from none. Other
+/// credentials, such as the HTTP Basic that the OAuth token endpoint reads,
+/// are reported only on a 401, since that endpoint accepts them; and a 401
+/// that asks for other credentials keeps its challenge.
 ///
 /// A good token that cannot be given an account, such as an identity
 /// provider's without an email address (`identity.email_required`, 403),
 /// ends the request with that error, as an internal error does.
 pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next: Next) -> Response {
     let mut token_refused = false;
+    let mut other_credentials = false;
     let actor = match request.headers().get(header::AUTHORIZATION) {
         None => Actor::anonymous(),
         Some(value) => match bearer_token(value) {
             None => {
-                token_refused = true;
+                other_credentials = true;
                 Actor::anonymous()
             }
             Some(token) => match auth.authenticate.execute(token).await {
@@ -89,7 +91,9 @@ pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next:
         .headers()
         .get(header::WWW_AUTHENTICATE)
         .is_none_or(|challenge| challenge.as_bytes().starts_with(b"Bearer"));
-    if token_refused && asks_for_bearer {
+    let refused =
+        token_refused || (other_credentials && response.status() == StatusCode::UNAUTHORIZED);
+    if refused && asks_for_bearer {
         response.headers_mut().insert(
             header::WWW_AUTHENTICATE,
             HeaderValue::from_static(r#"Bearer error="invalid_token""#),
