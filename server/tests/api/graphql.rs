@@ -162,6 +162,41 @@ async fn a_missing_user_is_null_not_an_error() {
 }
 
 #[tokio::test]
+async fn support_reads_another_users_profile_and_orders_and_a_customer_cannot() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    let support = app.user_with_role("support@example.com", "support").await;
+    app.graphql_as(
+        &ada,
+        "mutation { placeOrder(input: { totalCents: 1500 }) { id } }",
+        json!({}),
+    )
+    .await;
+    let profile = "query($id: UUID!) { user(id: $id) { email } }";
+    let orders = "query($id: UUID!) { orders(customerId: $id) { nodes { totalCents } } }";
+    let ada_id = json!({ "id": ada.id });
+
+    let read = app.graphql_as(&support, profile, ada_id.clone()).await;
+    let listed = app.graphql_as(&support, orders, ada_id.clone()).await;
+    assert!(read.get("errors").is_none(), "{read}");
+    assert_eq!(read["data"]["user"]["email"], "ada@example.com");
+    assert!(listed.get("errors").is_none(), "{listed}");
+    assert_eq!(listed["data"]["orders"]["nodes"][0]["totalCents"], 1500);
+
+    let hidden = app.graphql_as(&bob, profile, ada_id.clone()).await;
+    let refused = app.graphql_as(&bob, orders, ada_id).await;
+    assert!(
+        hidden["data"]["user"].is_null(),
+        "another customer's profile is hidden: {hidden}"
+    );
+    assert_eq!(
+        refused["errors"][0]["extensions"]["reason"], "authorization.denied",
+        "{refused}"
+    );
+}
+
+#[tokio::test]
 async fn the_session_flows_work_over_graphql() {
     let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;

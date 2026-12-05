@@ -3193,6 +3193,7 @@ dependencies = [
  "notifications-domain",
  "notifications-infrastructure",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -4923,6 +4924,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sqlx",
+ "tempfile",
  "tokio",
  "tower",
  "tower-http 0.7.1",

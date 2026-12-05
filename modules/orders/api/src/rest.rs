@@ -54,8 +54,10 @@ async fn get_order(
     Ok(Json(order.into()))
 }
 
+/// Unknown parameters are refused, so that a misspelt filter such as
+/// `customer_id` fails instead of listing the caller's own orders.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ListOrdersParams {
     customer_id: Option<Uuid>,
     /// As sent, so that any value out of range is `page.invalid_limit`.

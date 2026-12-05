@@ -60,7 +60,7 @@ pub use revoke_client_secret::RevokeClientSecret;
 pub use service_account_view::{
     ClientSecretView, NewClientSecret, ServiceAccountView, ServiceToken,
 };
-pub use sessions::{MAX_ACCESS_TOKEN_TTL, Session, SessionSettings};
+pub use sessions::{MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, Session, SessionSettings};
 pub use sign_in::{SignIn, SignInInput};
 pub use sign_out::SignOut;
 pub use sign_up::{SignUp, SignUpInput};

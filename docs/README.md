@@ -2,7 +2,8 @@
 
 | Document | Read it to |
 | --- | --- |
-| [../AGENTS.md](../AGENTS.md) | work in the repository: commands, rules, recipes, definition of done |
+| [../AGENTS.md](../AGENTS.md) | work in the repository: commands, rules, definition of done, and the folders that have instructions of their own |
+| [AGENTS.md](AGENTS.md) | change these docs: decision records, guides, the product's documents |
 | [architecture.md](architecture.md) | understand the design: modules, layers, the dependency rule, security, feature flags, notifications, background jobs, data, errors, HTTP surface, configuration |
 | [conventions.md](conventions.md) | write code that fits: naming, modelling, authorization, feature flags, errors, lists, jobs, logging, dependencies, git |
 | [testing.md](testing.md) | decide what to test where, and run it |

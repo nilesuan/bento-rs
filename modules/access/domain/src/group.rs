@@ -169,7 +169,11 @@ mod tests {
 
         assert_eq!(
             group.describe(&"x".repeat(1001)),
-            Err(AccessError::DescriptionTooLong)
+            Err(AccessError::InvalidDescription)
+        );
+        assert_eq!(
+            group.describe("Builds\u{0}things."),
+            Err(AccessError::InvalidDescription)
         );
         assert_eq!(group.description(), "Builds things.");
     }

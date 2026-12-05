@@ -14,7 +14,7 @@ use files_application::FilesUseCases;
 use files_domain::{BlobStore, FileRepository};
 use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepository};
 use identity_application::{
-    IdentityPorts, IdentityUseCases, MAX_ACCESS_TOKEN_TTL, ProviderPorts,
+    IdentityPorts, IdentityUseCases, MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, ProviderPorts,
     ServiceAccountDirectoryService, SessionSettings,
 };
 use identity_domain::{
@@ -96,9 +96,18 @@ pub fn catalog() -> anyhow::Result<Catalog> {
         features_domain::authorization::MODULE_ACCESS,
         jobs_domain::authorization::MODULE_ACCESS,
     ])
+    .and_then(|catalog| catalog.retiring(RETIRED_BUILT_IN_POLICIES))
     .map_err(anyhow::Error::msg)
     .context("the modules' authorization declarations are inconsistent")
 }
+
+/// The built-in policies that the code no longer ships, by name, never to
+/// be reused. The next start detaches each from every role, group and
+/// principal, and deletes it. A built-in policy that is in neither the
+/// modules nor this list is left as it is, since a newer release may have
+/// installed it. Removing a module, or a policy from one: list its built-in
+/// policies here.
+pub const RETIRED_BUILT_IN_POLICIES: &[&str] = &[];
 
 /// Every feature that the modules are releasing, each off until an admin
 /// turns it on. Adding a module with features: add its `features::FEATURES`
@@ -159,18 +168,32 @@ fn access_token_ttl(duration: std::time::Duration) -> anyhow::Result<TimeDelta> 
     })
 }
 
+/// `AUTH_REFRESH_TOKEN_TTL_SECS`, at most [`MAX_REFRESH_TOKEN_TTL`], so
+/// that the expiry of a new session's token is always a date.
+fn refresh_token_ttl(duration: std::time::Duration) -> anyhow::Result<TimeDelta> {
+    let ttl = TimeDelta::from_std(duration)
+        .ok()
+        .filter(|ttl| *ttl <= MAX_REFRESH_TOKEN_TTL);
+    ttl.with_context(|| {
+        format!(
+            "AUTH_REFRESH_TOKEN_TTL_SECS may be at most {} (ten years)",
+            MAX_REFRESH_TOKEN_TTL.num_seconds()
+        )
+    })
+}
+
 impl Settings {
     pub fn from_config(config: &Config) -> anyhow::Result<Self> {
-        let ttl = |duration, name| {
-            TimeDelta::from_std(duration).with_context(|| format!("{name} is too large"))
-        };
         let authentication = match &config.auth {
             AuthConfig::Builtin(auth) => Authentication::Builtin {
                 sessions: SessionSettings {
                     access_token_ttl: access_token_ttl(auth.access_token_ttl)?,
-                    refresh_token_ttl: ttl(auth.refresh_token_ttl, "AUTH_REFRESH_TOKEN_TTL_SECS")?,
+                    refresh_token_ttl: refresh_token_ttl(auth.refresh_token_ttl)?,
                 },
-                jwt_secret: auth.jwt_secret.clone(),
+                jwt_secret: auth.jwt_secret.clone().context(
+                    "missing required environment variable AUTH_JWT_SECRET: every command but \
+                     `migrate` signs or checks access tokens",
+                )?,
                 jwt_issuer: auth.jwt_issuer.clone(),
             },
             AuthConfig::Oidc(oidc) => Authentication::Provider(OidcSettings {
@@ -392,6 +415,21 @@ impl Modules {
                 "built-in roles and policies brought in step with the code"
             );
         }
+        if !installed.unknown.is_empty() {
+            tracing::warn!(
+                unknown = ?installed.unknown,
+                "built-in roles and policies that this build does not know are left as they \
+                 are: a newer build made them. If the code dropped them, retire them by name \
+                 (RETIRED_BUILT_IN_POLICIES, access_domain::authorization::RETIRED_ROLES)"
+            );
+        }
+        if !installed.stale.is_empty() {
+            tracing::warn!(
+                stale = ?installed.stale,
+                "stored policies name actions, resources or keys that no module declares any \
+                 more, so a statement in them may never apply: fix or delete them"
+            );
+        }
         let authorizer = access.authorizer.clone();
 
         // jobs: modules queue work through kernel::Jobs, which this module
@@ -594,5 +632,21 @@ mod tests {
         );
         let err = access_token_ttl(Duration::from_secs(3601)).unwrap_err();
         assert!(err.to_string().contains("at most 3600"), "{err}");
+    }
+
+    #[test]
+    fn a_session_may_last_ten_years_at_most() {
+        assert_eq!(
+            refresh_token_ttl(Duration::from_secs(2_592_000)).unwrap(),
+            TimeDelta::days(30)
+        );
+        assert_eq!(
+            refresh_token_ttl(MAX_REFRESH_TOKEN_TTL.to_std().unwrap()).unwrap(),
+            MAX_REFRESH_TOKEN_TTL
+        );
+        for secs in [315_360_001, 9_999_999_999_999, u64::MAX] {
+            let err = refresh_token_ttl(Duration::from_secs(secs)).unwrap_err();
+            assert!(err.to_string().contains("at most 315360000"), "{err}");
+        }
     }
 }
