@@ -195,7 +195,7 @@ docs/                    architecture, conventions, testing, guides, decision re
 | `cargo run -p server -- attach-policy <role> <policy>` | Attach a policy to a role; `detach-policy` takes it off. The way back after a lockout |
 | `cargo test --workspace` | Every test except Postgres; no database needed |
 | `cargo test -p 'users-*'` | One module's tests: every crate whose name starts with `users-` |
-| `cargo xtask affected` | The packages your change can affect, which CI checks on a pull request: `cargo test $(cargo xtask affected)` |
+| `cargo xtask affected` | The packages your change can affect, which CI checks on a pull request: `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi`, which tests nothing when nothing is affected |
 | `cargo test --workspace -- --include-ignored` | Every test, with `DATABASE_URL` set to a running Postgres, and S3Mock, ElasticMQ, RabbitMQ and Valkey running |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lint, as CI does |
 | `cargo xtask architecture` | Check the dependency rule and migration layout |

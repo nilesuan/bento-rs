@@ -19,7 +19,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Test (no database needed) | `cargo test --workspace` |
 | Test one crate (fast loop) | `cargo test -p orders-application` |
 | Test one module | `cargo test -p 'orders-*'` |
-| Test what your change can affect, as CI does on a pull request | `cargo test $(cargo xtask affected)` (`--base <branch>` if it does not merge into `main`) |
+| Test what your change can affect, as CI does on a pull request | `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi` (`--base <branch>` if it does not merge into `main`). A change that affects nothing, such as one to the docs, tests nothing |
 | Test everything, including Postgres, S3, SQS, RabbitMQ and Redis | `docker compose up -d`, then `DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace -- --include-ignored` |
 | Lint, exactly as CI does on `main` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Format | `cargo fmt --all` |

@@ -23,7 +23,9 @@ Test each behaviour at the lowest level that can show it. A validation rule, or 
 cargo test --workspace                      # everything except Postgres, S3, SQS, RabbitMQ and Redis
 cargo test -p users-domain                  # one crate
 cargo test -p 'users-*'                     # one module: every crate whose name starts with users-
-cargo test $(cargo xtask affected)          # what your change can affect, as CI chooses it
+if packages=$(cargo xtask affected); then [ -z "$packages" ] || cargo test $packages; fi
+                                            # what your change can affect, as CI chooses it:
+                                            # nothing when nothing is, and no test if it fails
 cargo test -p server --test api rest        # API tests whose name contains "rest"
 
 docker compose up -d                        # Postgres, S3Mock, ElasticMQ, RabbitMQ and Valkey, for the adapter tests
