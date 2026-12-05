@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use access_domain::{GroupRepository, Principal, authorization::LIST_USER_GROUPS};
+use access_domain::{GroupRepository, KnownPrincipals, Principal, authorization::LIST_USER_GROUPS};
 use kernel::{Actor, AppError, Authorizer};
 
 use crate::GroupView;
+use crate::lookup::known_principal;
 
 /// The groups a user or a service account is a member of, by name, with
 /// their roles and policies. Needs `access:ListUserGroups` on the principal,
@@ -13,11 +14,20 @@ use crate::GroupView;
 pub struct ListUserGroups {
     authorizer: Arc<dyn Authorizer>,
     groups: Arc<dyn GroupRepository>,
+    principals: Arc<dyn KnownPrincipals>,
 }
 
 impl ListUserGroups {
-    pub fn new(authorizer: Arc<dyn Authorizer>, groups: Arc<dyn GroupRepository>) -> Self {
-        Self { authorizer, groups }
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        groups: Arc<dyn GroupRepository>,
+        principals: Arc<dyn KnownPrincipals>,
+    ) -> Self {
+        Self {
+            authorizer,
+            groups,
+            principals,
+        }
     }
 
     pub async fn execute(
@@ -28,6 +38,7 @@ impl ListUserGroups {
         self.authorizer
             .authorize(actor, &LIST_USER_GROUPS.on(principal.resource()))
             .await?;
+        known_principal(self.principals.as_ref(), principal).await?;
         let groups = self.groups.groups_of(principal.id()).await?;
         Ok(groups.iter().map(GroupView::from).collect())
     }

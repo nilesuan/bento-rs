@@ -1,9 +1,12 @@
 use std::sync::Arc;
 
-use access_domain::{PolicyRepository, Principal, authorization::LIST_USER_POLICIES};
+use access_domain::{
+    KnownPrincipals, PolicyRepository, Principal, authorization::LIST_USER_POLICIES,
+};
 use kernel::{Actor, AppError, Authorizer};
 
 use crate::PolicyView;
+use crate::lookup::known_principal;
 
 /// The policies attached to a user or a service account directly, by
 /// name: not those of its roles or groups. Needs `access:ListUserPolicies`
@@ -13,13 +16,19 @@ use crate::PolicyView;
 pub struct ListUserPolicies {
     authorizer: Arc<dyn Authorizer>,
     policies: Arc<dyn PolicyRepository>,
+    principals: Arc<dyn KnownPrincipals>,
 }
 
 impl ListUserPolicies {
-    pub fn new(authorizer: Arc<dyn Authorizer>, policies: Arc<dyn PolicyRepository>) -> Self {
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        policies: Arc<dyn PolicyRepository>,
+        principals: Arc<dyn KnownPrincipals>,
+    ) -> Self {
         Self {
             authorizer,
             policies,
+            principals,
         }
     }
 
@@ -31,6 +40,7 @@ impl ListUserPolicies {
         self.authorizer
             .authorize(actor, &LIST_USER_POLICIES.on(principal.resource()))
             .await?;
+        known_principal(self.principals.as_ref(), principal).await?;
         let policies = self.policies.policies_of(principal.id()).await?;
         Ok(policies.iter().map(PolicyView::from).collect())
     }
