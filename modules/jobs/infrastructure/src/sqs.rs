@@ -199,8 +199,12 @@ impl JobQueue for SqsJobQueue {
         Ok(claimed)
     }
 
-    async fn complete(&self, job: &ClaimedJob) -> Result<(), AppError> {
-        self.delete(job.lease().as_str()).await
+    /// SQS cannot tell a lease that ran out from one that holds: deleting
+    /// with an old receipt may succeed. So this says `true`, whatever it
+    /// removed.
+    async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError> {
+        self.delete(job.lease().as_str()).await?;
+        Ok(true)
     }
 
     async fn retry(
