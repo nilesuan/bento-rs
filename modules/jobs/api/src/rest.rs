@@ -36,7 +36,8 @@ pub fn router(use_cases: JobsUseCases) -> Router {
 #[serde(rename_all = "camelCase")]
 struct ListDeadJobsParams {
     kind: Option<String>,
-    limit: Option<u32>,
+    /// As sent, so that any value out of range is `page.invalid_limit`.
+    limit: Option<String>,
     after: Option<String>,
     before: Option<String>,
 }
@@ -47,7 +48,7 @@ async fn list_dead_jobs(
     Query(params): Query<ListDeadJobsParams>,
 ) -> ApiResult<Json<PageDto<DeadJobDto>>> {
     let page = PageRequest::new(
-        params.limit,
+        params.limit.as_deref(),
         params.after.as_deref(),
         params.before.as_deref(),
     )?;

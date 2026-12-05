@@ -61,11 +61,12 @@
 | Requirement | Build and environment | Result | Evidence | Gap and action |
 |---|---|---|---|---|
 | NFR-01, NFR-02, NFR-05, NFR-06, NFR-09 | `c615b15` (pull request #14), GitHub Actions | PASS | [CI run 47364609118](https://github.com/nilesuan/bento-rs/actions/runs/47364609118): the test job, with every ignored suite included | None |
-| NFR-03 | `c615b15`, an Apple M1 laptop with 8 cores, tests already built | PASS | `cargo test --workspace`: 493 passed and 85 ignored in 5 seconds, 2026-12-05 | None |
+| NFR-03 | `c615b15`, an Apple M1 laptop with 8 cores, tests already built | NOT RUN: no retained evidence | T-05: a local run of `cargo test --workspace` passed 493 and ignored 85 in 5 seconds, 2026-12-05, but its output was not kept | Rerun, and keep the output; Maintainer |
 | NFR-04 | `c615b15`, GitHub Actions | PASS | The "Minimum Rust version (1.94)" and "Format and lint" jobs of the same run | None |
 | NFR-12 | `c615b15`, GitHub Actions | PASS | The "Docker image" job of the same run | The image size has not been measured for this release |
 | NFR-07 | `c615b15`, GitHub Actions | PASS for `Debug` output | The same run: six tests show that the types holding a password, a key or an email body leave it out of their `Debug` output. Logs are not tested, and two exceptions are known ([KI-12, KI-18](known-issues.md)) | Decide KI-12 and KI-18; Maintainer |
-| NFR-10 | `c615b15`, an Apple M1 laptop, local Postgres | PASS | T-09 in the [test report](test-report.md): `bento serve` and `bento work` each exited 0 within 0.03 seconds of SIGTERM, on 2026-12-05 | Shutdown while a job runs was checked by hand only, in #13 and #14; CI does not test shutdown |
+| NFR-10, idle | `c615b15`, an Apple M1 laptop, local Postgres | NOT RUN: no retained evidence | T-09: `bento serve` and `bento work`, idle, each exited 0 within 0.03 seconds of SIGTERM, 2026-12-05, but the output was not kept | Rerun, and keep the output; Maintainer |
+| NFR-10, work in progress | `c615b15` | NOT RUN | Checked by hand only, in #13 and #14. No run starts a job or an email before SIGTERM and shows that it finishes (GAP-06), and CI does not test shutdown | A test that does; Maintainer |
 | NFR-08, NFR-11, NFR-17 | `c615b15` | NOT RUN | Review only | Maintainer, at the release review |
 | NFR-13, NFR-15, NFR-16 | Not applicable to the template | NOT RUN | No targets | The project sets targets and tests them |
 | NFR-14 | Not applicable | N/A | No user interface | The project, if it adds one |

@@ -58,7 +58,8 @@ async fn get_order(
 #[serde(rename_all = "camelCase")]
 struct ListOrdersParams {
     customer_id: Option<Uuid>,
-    limit: Option<u32>,
+    /// As sent, so that any value out of range is `page.invalid_limit`.
+    limit: Option<String>,
     after: Option<String>,
     before: Option<String>,
 }
@@ -69,7 +70,7 @@ async fn list_orders(
     Query(params): Query<ListOrdersParams>,
 ) -> ApiResult<Json<PageDto<OrderDto>>> {
     let page = PageRequest::new(
-        params.limit,
+        params.limit.as_deref(),
         params.after.as_deref(),
         params.before.as_deref(),
     )?;

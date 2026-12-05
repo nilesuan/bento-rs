@@ -13,7 +13,7 @@ mod error;
 mod ports;
 mod rollout;
 
-pub use catalog::FeatureCatalog;
+pub use catalog::{FeatureCatalog, FeatureCatalogError};
 pub use error::FeatureError;
 pub use ports::FeatureStore;
 pub use rollout::{FeatureState, Rollout, bucket};

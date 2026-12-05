@@ -37,12 +37,13 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 - **The image's base** (#18): both stages are Debian 13, `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot`, since distroless no longer updates its Debian 12 images ([KI-01](docs/product/known-issues.md)). A project made from an earlier commit changes the two `FROM` lines of its Dockerfile.
 
-- **The example `AUTH_JWT_SECRET` is refused** (#19): the server does not start with the secret `.env.example` used to hold, since anyone could sign tokens with it, and `.env.example` now holds none ([KI-11](docs/product/known-issues.md)). The quick start writes a generated secret to `.env`. A project that still uses the old example sets its own: the server says how.
+- **The example `AUTH_JWT_SECRET` is refused** (#19): the server does not start with the secret `.env.example` used to hold, since anyone could sign tokens with it, and `.env.example` now holds none ([KI-11](docs/product/known-issues.md)). The quick start writes a generated secret to `.env`. Projects copied from an earlier template must port the validation from [`JwtAccessTokens::new`](modules/identity/infrastructure/src/jwt.rs) to their JWT constructor so it rejects the published example at startup even if their configuration changes later. Replace the example with a generated secret wherever it is still configured.
 
 - **Limits on `/graphql`** (#20) ([KI-10](docs/product/known-issues.md)):
   - it reads a JSON body of up to 2 MB, and a batch of up to 10 operations; past either it answers 413, and a body that is not a GraphQL request gets a 422, all as problem details, as over REST;
   - one HTTP request runs one field that checks a password or sends an email, whatever its aliases and batch, so a rate limit per request holds for GraphQL as it does for REST;
-  - a client that batched more than 10 operations, or ran two such fields in one request, splits them. Multipart GraphQL requests are no longer read: no field takes a file.
+  - a client that batched more than 10 operations, or ran two such fields in one request, splits them. A refused field does not undo the fields before it in the same request: an email sent or a password changed stays so, even when the error hides their result, so check what happened before sending again, and send the refused field alone. Multipart GraphQL requests are no longer read: no field takes a file;
+  - projects copied from an earlier template port it from four places: `shared/web/src/costly.rs` (the `Costly` guard and `CostlyCalls`, exported from `shared/web/src/lib.rs`); the `graphql` handler in `server/src/app.rs`, which reads the body with `web::Bytes`, refuses a batch over `MAX_BATCH`, and gives each request a fresh `CostlyCalls`; `server/src/graphql.rs`, for the limits; and `#[graphql(guard = "Costly")]` on every field that hashes or checks a password or sends an email, as in `modules/identity/api/src/graphql.rs`.
 
 ### Required action
 

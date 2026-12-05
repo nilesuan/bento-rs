@@ -7,8 +7,11 @@ usage: cargo xtask <command>
 
 commands:
   affected        the packages a change can affect, which CI checks: prints
-                  the arguments that select them, `cargo test $(cargo xtask
-                  affected)`, and explains the choice on stderr
+                  the arguments that select them, or nothing when none is
+                  affected, and explains the choice on stderr. Test them with
+                  `if packages=$(cargo xtask affected); then
+                  [ -z \"$packages\" ] || cargo test $packages; fi`: a bare
+                  `cargo test` would test the whole workspace
     --base <ref>    the change is what differs from <ref>, from where this
                     branch left it, uncommitted and new files included
                     (default: origin/main)
@@ -162,6 +165,6 @@ fn explain(packages: &[xtask::affected::Package], changed: &[std::path::PathBuf]
             Owner::Tests(name) => format!("{name}, its tests only"),
             Owner::Nothing => "no package".to_owned(),
         };
-        eprintln!("  {}  ->  {owner}", path.display());
+        eprintln!("  {}  ->  {owner}", xtask::affected::printable(path));
     }
 }
