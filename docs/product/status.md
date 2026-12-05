@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-06 |
+| Last reviewed | 2026-12-05 |
 | Review trigger | At each boundary below, when the stack changes, and when evidence or ownership changes |
 | Related work | [Register](register.md), [delivery plan](delivery-plan.md), [test report](test-report.md), [known issues](known-issues.md), [open pull requests](https://github.com/nilesuan/bento-rs/pulls) |
 
@@ -18,11 +18,11 @@
 |---|---|
 | Tracked scope and baseline | Release 0.1.0: `main` at `ce0be9a`, which holds the whole stack of the [delivery plan](delivery-plan.md#ordered-work) since 2026-12-05; the candidate is `main` |
 | Parent product operating state | Not live: nothing has been released, and no project has been made from the template |
-| Current delivery stage | S5 Build, closing: every pull request is built and passes CI, and review is pending. S6 Verification has started alongside it |
-| Active parallel work | S6: the [test report](test-report.md) and [known issues](known-issues.md); S8: the [maintenance plan](maintenance-plan.md), for after the release. Outside the stack: #15, the maintainer's Claude Code workflows, based on `main` |
+| Current delivery stage | S5 Build, closed on 2026-12-05: the stack is merged into `main`, and CI passes there. S6 Verification is under way |
+| Active parallel work | S6: the [test report](test-report.md) and [known issues](known-issues.md); S8: the [maintenance plan](maintenance-plan.md), for after the release. #15 and #31, the Claude Code workflows, are merged |
 | Last completed boundary | S1 to S3 for 0.1.0, on 2026-12-04: the maintainer asked for each capability, and the order is the stack ([delivery plan](delivery-plan.md)) |
-| Next boundary and target scope | The release decision for 0.1.0: merge the stack onto `main`, then tag and release |
-| Assessment | Not ready: the review is open (below) |
+| Next boundary and target scope | The release decision for 0.1.0: the security review, the decisions and the versioning policy, then tag and release |
+| Assessment | Not ready: the security review, the decisions and the versioning policy are open (below) |
 | Next review and coordinator | When the maintainer has reviewed the stack; Maintainer |
 
 ## Stage position
@@ -63,15 +63,17 @@ The boundary is the release decision for 0.1.0. The [register](register.md) hold
 
 | Priority | Blocking question or task | Work permitted while open | Completion evidence | Owner | Due |
 |---|---|---|---|---|---|
-| 1 | Decisions on KI-02, KI-04, KI-05 and KI-12 to KI-16, and the PRD's open questions | Review | Decisions recorded in [known issues](known-issues.md#risk-decision) and the [PRD](prd.md#open-questions-and-decision) | Maintainer | 0.1.0 |
-| 2 | Versioning policy and SECURITY.md's response targets | Review | Both written down | Maintainer | 0.1.0 |
+| 1 | Security review of the stack, against the [threat model](threat-model.md) ([register](register.md)) | Everything but the tag | Its findings recorded, and each fixed or accepted | Maintainer | 0.1.0 |
+| 2 | Decisions on KI-02, KI-04, KI-05 and KI-12 to KI-16, and the PRD's open questions | Review | Decisions recorded in [known issues](known-issues.md#risk-decision) and the [PRD](prd.md#open-questions-and-decision) | Maintainer | 0.1.0 |
+| 3 | Versioning policy and SECURITY.md's response targets | Review | Both written down | Maintainer | 0.1.0 |
 
-Done on 2026-12-05 and 2026-12-06: the stack is merged into `main` (`ce0be9a`), with the fixes for KI-01 (#18), KI-11 (#19), KI-10 (#20), KI-21 (#30), KI-04 and KI-12 (#32), and an image whose scan passes (#33); `main` requires CI's six checks ([RISK-09](risks.md)). No pull request carries an approving review on GitHub: the maintainer merged after the review of #1 and its fixes.
+Done on 2026-12-05: the stack is merged into `main` (`ce0be9a`), with the fixes for KI-01 (#18), KI-11 (#19), KI-10 (#20), KI-21 (#30), KI-04 and KI-12 (#32), and an image whose scan passes (#33); `main` requires CI's six checks ([RISK-09](risks.md)). No pull request carries an approving review on GitHub: the maintainer merged after the review of #1 and its fixes.
 
 The next actions, in order:
-1. Record the decisions.
-2. Write the versioning policy and SECURITY.md's response targets.
-3. Tag 0.1.0 and publish its release notes.
+1. Run the security review of the stack against the [threat model](threat-model.md), and fix or accept what it finds ([register](register.md)).
+2. Record the decisions.
+3. Write the versioning policy and SECURITY.md's response targets.
+4. Tag 0.1.0 and publish its release notes.
 
 DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are at their newest releases ([ADR 0023](../adr/0023-minimum-rust-1-94-1.md)).
 

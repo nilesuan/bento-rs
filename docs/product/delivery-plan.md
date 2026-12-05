@@ -67,7 +67,7 @@ Each pull request is based on the one before it, so each holds every change belo
 | Release | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Merge | Unknown | The tag and the release on GitHub |
 | First project | The first project made from 0.1.0 | Maintainer | Release | Unknown | The project builds and passes CI after `cargo xtask rename` |
 
-**#15 and #31 were not part of the stack.** #15 added the Claude Code GitHub workflows, and #31 made the review check a pull request's head and base before it queues. Both were squash-merged into `main` on 2026-12-05, before the stack. Since 2026-12-06 the review workflow is turned off, and only the maintainer starts Claude in GitHub, until the maintainer decides otherwise ([AI-assisted delivery](ai-assisted-delivery.md#enforcement-design)).
+**#15 and #31 were not part of the stack.** #15 added the Claude Code GitHub workflows, and #31 made the review check a pull request's head and base before it queues. Both were squash-merged into `main` on 2026-12-05, before the stack. Since 2026-12-05 the review workflow is turned off, and only the maintainer starts Claude in GitHub, until the maintainer decides otherwise ([AI-assisted delivery](ai-assisted-delivery.md#enforcement-design)).
 
 **How the stack merged.** On 2026-12-05 the maintainer merged it from the top down, with merge commits: #33 into #32, each pull request into the one below it, then #1 into `main`. Each branch already held the one below it, so every merge carried the code that #33's CI had tested; #1's CI passed on it with `main`'s own commits, #15 and #31. No pull request carries an approving review on GitHub: the maintainer merged after the review of #1 and its fixes (#32). The merged branches were then deleted.
 
@@ -112,7 +112,7 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
 - Test (with Postgres, S3, SQS, RabbitMQ and Redis);
 - Docker image.
 
-Since 2026-12-06, branch protection on `main` requires them, What changed included, since on a pull request a skipped check counts as passed ([risks](risks.md), RISK-09). It asks for no approving review, since one maintainer cannot approve their own pull request, and an admin can pass it only deliberately, with `gh pr merge --admin`.
+Since 2026-12-05, branch protection on `main` requires them, What changed included, since on a pull request a skipped check counts as passed ([risks](risks.md), RISK-09). It asks for no approving review, since one maintainer cannot approve their own pull request, and an admin can pass it only deliberately, with `gh pr merge --admin`.
 
 ## Verification and change handling
 
