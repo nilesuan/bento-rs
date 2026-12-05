@@ -66,6 +66,8 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | #13 jobs in SQS | `a629c20` | [47350383996](https://github.com/nilesuan/bento-rs/actions/runs/47350383996), 14:06 | 4 of 4 pass |
 | #14 jobs in RabbitMQ (the candidate) | `c615b15` | [47364609118](https://github.com/nilesuan/bento-rs/actions/runs/47364609118), 15:25 | 4 of 4 pass |
 | #16 documentation | `a05a587` | [47409227449](https://github.com/nilesuan/bento-rs/actions/runs/47409227449), 19:31 | 4 of 4 pass |
+| #17 what CI checks | The pull request's head | On #17 itself, which changes the workflow, so it is not repeated here | See #17 |
+| #18 the image on Debian 13 | The pull request's head | Pending | Pending |
 
 ## Defects and gaps
 

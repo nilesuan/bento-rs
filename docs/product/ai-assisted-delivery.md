@@ -125,7 +125,7 @@ None.
 
 ## Adoption evidence
 
-An agent wrote every pull request of the stack ([delivery plan](delivery-plan.md#ordered-work)). Each one's CI run is on the pull request, and the [test report](test-report.md#ci-runs-of-the-stack) lists them. Review is still pending, so their quality after review is not known yet. No throughput, cost or rework is measured, and the handbook's adoption scorecard has not been used. The [assumptions log](assumptions.md) records the belief behind this way of working (ASM-03) and how to test it.
+An agent wrote every pull request of the stack ([delivery plan](delivery-plan.md#ordered-work)). Each one's CI run is on the pull request, and the [test report](test-report.md#ci-runs-of-the-stack) lists them, up to #16. #17's run is on #17 itself, since it changes the workflow, and #18's is pending there. Review is still pending, so their quality after review is not known yet. No throughput, cost or rework is measured, and the handbook's adoption scorecard has not been used. The [assumptions log](assumptions.md) records the belief behind this way of working (ASM-03) and how to test it.
 
 ## Completion check
 
