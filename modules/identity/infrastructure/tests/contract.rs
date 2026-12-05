@@ -20,10 +20,14 @@ async fn credentials_round_trip(store: &dyn CredentialRepository) {
     let now = SystemClock.now();
     let user_id = Uuid::now_v7();
     let mut credential = Credential::new(user_id, PasswordHash::from_phc("$argon2id$one"), now);
-    store.save(&credential).await.expect("insert");
+    assert!(store.insert(&credential).await.expect("insert"));
 
-    credential.change_password(PasswordHash::from_phc("$argon2id$two"), now);
-    store.save(&credential).await.expect("upsert");
+    let mut late = credential.clone();
+    late.change_password(PasswordHash::from_phc("$argon2id$two"), now);
+    assert!(
+        !store.insert(&late).await.expect("insert again"),
+        "a second insert must not replace the stored credential"
+    );
     store
         .verify_email(user_id, now)
         .await

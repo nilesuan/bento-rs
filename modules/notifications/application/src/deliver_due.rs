@@ -39,6 +39,9 @@ impl DeliverDueNotifications {
     /// that then died is retried after this.
     const LEASE: TimeDelta = TimeDelta::minutes(5);
 
+    // Leave time for the outbox write after the send finishes or times out.
+    const UPDATE_RESERVE: TimeDelta = TimeDelta::seconds(5);
+
     pub fn new(
         notifications: Arc<dyn NotificationRepository>,
         email: Arc<dyn EmailSender>,
@@ -52,7 +55,10 @@ impl DeliverDueNotifications {
     }
 
     pub async fn execute(&self) -> Result<DeliveryReport, AppError> {
-        let deadline = std::time::Instant::now() + Self::LEASE.to_std().expect("positive lease");
+        let send_budget = (Self::LEASE - Self::UPDATE_RESERVE)
+            .to_std()
+            .expect("positive send budget");
+        let batch_send_deadline = std::time::Instant::now() + send_budget;
         let now = self.clock.now();
         let due = self
             .notifications
@@ -62,7 +68,13 @@ impl DeliverDueNotifications {
         let mut report = DeliveryReport::default();
         for mut notification in due {
             let lease = notification.next_attempt_at();
-            if self.clock.now() >= lease || std::time::Instant::now() >= deadline {
+            let started = std::time::Instant::now();
+            let Ok(remaining_budget) = (lease - self.clock.now() - Self::UPDATE_RESERVE).to_std()
+            else {
+                break;
+            };
+            let deadline = batch_send_deadline.min(started + remaining_budget);
+            if std::time::Instant::now() >= deadline {
                 break;
             }
             let outcome = match notification.message() {
@@ -129,14 +141,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skips_sending_when_the_update_reserve_is_reached() {
+        assert_batch_does_not_send(TimeDelta::minutes(5) - TimeDelta::seconds(1)).await;
+    }
+
+    #[tokio::test]
     async fn skips_a_batch_that_expired_during_claim() {
-        struct DelayedClaimClock(std::sync::atomic::AtomicBool);
+        assert_batch_does_not_send(TimeDelta::minutes(6)).await;
+    }
+
+    async fn assert_batch_does_not_send(elapsed: TimeDelta) {
+        struct DelayedClaimClock(std::sync::atomic::AtomicBool, TimeDelta);
         impl Clock for DelayedClaimClock {
             fn now(&self) -> chrono::DateTime<chrono::Utc> {
                 let after_claim = self.0.swap(true, std::sync::atomic::Ordering::SeqCst);
                 SystemClock.now()
                     + if after_claim {
-                        TimeDelta::minutes(6)
+                        self.1
                     } else {
                         TimeDelta::zero()
                     }
@@ -148,7 +169,7 @@ mod tests {
         let worker = DeliverDueNotifications::new(
             outbox,
             mailbox.clone(),
-            Arc::new(DelayedClaimClock(false.into())),
+            Arc::new(DelayedClaimClock(false.into(), elapsed)),
         );
         assert_eq!(worker.execute().await.unwrap().attempted(), 0);
         assert!(mailbox.take().is_empty());

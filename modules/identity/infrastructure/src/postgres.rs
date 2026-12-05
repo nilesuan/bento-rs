@@ -84,15 +84,12 @@ impl CredentialRepository for PgCredentialRepository {
         Ok(())
     }
 
-    async fn save(&self, credential: &Credential) -> Result<(), AppError> {
-        sqlx::query(
+    async fn insert(&self, credential: &Credential) -> Result<bool, AppError> {
+        let result = sqlx::query(
             "INSERT INTO identity.credentials \
                  (user_id, password_hash, email_verified_at, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT (user_id) DO UPDATE SET \
-                 password_hash = EXCLUDED.password_hash, \
-                 email_verified_at = EXCLUDED.email_verified_at, \
-                 updated_at = EXCLUDED.updated_at",
+             ON CONFLICT (user_id) DO NOTHING",
         )
         .bind(credential.user_id())
         .bind(credential.password_hash().as_str())
@@ -102,7 +99,7 @@ impl CredentialRepository for PgCredentialRepository {
         .execute(&self.pool)
         .await
         .map_err(AppError::internal)?;
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 }
 

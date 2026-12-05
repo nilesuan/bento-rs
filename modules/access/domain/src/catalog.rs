@@ -114,18 +114,10 @@ impl Catalog {
         let module = self.module_of(source)?;
         let rest = source.split_once(':').map_or("", |(_, rest)| rest);
         let resource_type = rest.split('/').next().unwrap_or_default();
-        let selector = Pattern::parse(
-            resource_type,
-            crate::pattern::Syntax {
-                wildcards: true,
-                variables: true,
-            },
-        )?;
-        if !module
-            .resource_types
-            .iter()
-            .any(|ty| selector.could_match(ty))
-        {
+        if !module.resource_types.iter().any(|ty| {
+            let name = format!("{}:{ty}", module.module);
+            pattern.could_match(&name, false) || pattern.could_match(&format!("{name}/"), true)
+        }) {
             return Err(format!(
                 "the resource {source:?} has no type {resource_type:?}. {} has {}",
                 module.module,
@@ -218,7 +210,7 @@ mod tests {
         check(json!({
             "Effect": "Allow",
             "Action": ["orders:GetOrder", "orders:*", "orders:*Order", "*"],
-            "Resource": ["orders:order/*", "orders:*", "*"],
+            "Resource": ["orders:order/*", "orders:order?*", "orders:order/exact-id", "orders:*", "*"],
             "Condition": {
                 "StringEquals": { "orders:customerid": "${principal:Id}" },
                 "IpAddress": { "request:SourceIp": "10.0.0.0/8" }

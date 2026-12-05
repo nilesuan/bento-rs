@@ -19,8 +19,10 @@ pub trait CredentialRepository: Send + Sync {
     /// Confirms the current credential without replacing its password.
     async fn verify_email(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError>;
 
-    /// Inserts the credential, or replaces the user's existing one.
-    async fn save(&self, credential: &Credential) -> Result<(), AppError>;
+    /// Stores the user's first credential. Returns `false`, and changes
+    /// nothing, if the user has one already: a password reset may have set
+    /// it while sign-up was still running, and it must not be replaced.
+    async fn insert(&self, credential: &Credential) -> Result<bool, AppError>;
 }
 
 /// Where refresh tokens are kept (Postgres and in-memory).

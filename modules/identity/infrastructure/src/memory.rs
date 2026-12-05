@@ -42,9 +42,13 @@ impl CredentialRepository for InMemoryCredentialRepository {
         Ok(())
     }
 
-    async fn save(&self, credential: &Credential) -> Result<(), AppError> {
-        lock(&self.credentials).insert(credential.user_id(), credential.clone());
-        Ok(())
+    async fn insert(&self, credential: &Credential) -> Result<bool, AppError> {
+        let mut credentials = lock(&self.credentials);
+        if credentials.contains_key(&credential.user_id()) {
+            return Ok(false);
+        }
+        credentials.insert(credential.user_id(), credential.clone());
+        Ok(true)
     }
 }
 

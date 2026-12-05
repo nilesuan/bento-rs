@@ -18,6 +18,8 @@ pub enum IdentityError {
     InvalidRefreshToken,
     #[error("this link is invalid, has expired or was already used")]
     InvalidLink,
+    #[error("this account has a password already; sign in, or reset the password")]
+    AccountExists,
 }
 
 /// Where the module's error codes are defined. Codes are part of the API:
@@ -37,6 +39,7 @@ impl From<IdentityError> for AppError {
                 AppError::unauthorized("identity.invalid_refresh_token", message)
             }
             IdentityError::InvalidLink => AppError::validation("identity.invalid_link", message),
+            IdentityError::AccountExists => AppError::conflict("identity.account_exists", message),
         }
     }
 }

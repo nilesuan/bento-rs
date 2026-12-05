@@ -148,6 +148,11 @@ impl Harness {
         }
     }
 
+    /// The ports the use cases run on.
+    pub fn ports(&self) -> IdentityPorts {
+        self.ports.clone()
+    }
+
     /// The same use cases and stores, `later` than the harness's clock.
     pub fn at(&self, later: TimeDelta) -> IdentityUseCases {
         let ports = IdentityPorts {
