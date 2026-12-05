@@ -83,12 +83,13 @@ mod records {
         assert_eq!(listed.items(), [newer, older]);
     }
 
-    /// Five files of one owner, the newest two uploaded at the same moment,
-    /// as the list orders them; and someone else's file between them.
+    /// Five files of one owner, as the list orders them, the second and
+    /// third uploaded at the same moment, so that a page of two ends
+    /// between them; and someone else's file at that moment too.
     async fn five_files(files: &dyn FileRepository, ada: OwnerId) -> Vec<File> {
         let now = Utc::now();
         let mut all = Vec::new();
-        for (n, minutes_ago) in [4, 3, 2, 0, 0].into_iter().enumerate() {
+        for (n, minutes_ago) in [3, 2, 1, 1, 0].into_iter().enumerate() {
             let file = file_at(
                 ada,
                 &format!("{n}.txt"),
@@ -125,8 +126,13 @@ mod records {
         ))
         .await;
 
+        assert_eq!(
+            all[1].created_at(),
+            all[2].created_at(),
+            "a tie between pages"
+        );
         assert_eq!(first.items(), &all[..2]);
-        assert_eq!(second.items(), &all[2..4], "ties broken by id");
+        assert_eq!(second.items(), &all[2..4], "past a tie, by id");
         assert_eq!(third.items(), &all[4..], "only this owner's");
         assert_eq!(third.next_cursor(), None);
 
@@ -136,6 +142,18 @@ mod records {
         ))
         .await;
         assert_eq!(back, second, "the same page, cursors included");
+        let across = page(PageRequest::after(
+            first.next_cursor().expect("more").clone(),
+            1,
+        ))
+        .await;
+        assert_eq!(across.items(), &all[2..3], "on past a tie, by id");
+        let tie = page(PageRequest::before(
+            second.previous_cursor().expect("before").clone(),
+            1,
+        ))
+        .await;
+        assert_eq!(tie.items(), &all[1..2], "back before a tie, by id");
         let last = page(PageRequest::last(2)).await;
         assert_eq!(last.items(), &all[3..]);
     }
