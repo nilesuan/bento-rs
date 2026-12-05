@@ -96,12 +96,18 @@ async fn rejects_stale_results(outbox: &dyn NotificationRepository) {
         .await
         .expect("claim first lease")
         .remove(0);
+    stale.record_delivery(first);
+    assert!(
+        !outbox
+            .update(&stale, first, first + TimeDelta::microseconds(1))
+            .await
+            .expect("reject an expired lease even without a reclaim")
+    );
     let mut current = outbox
         .claim_due(first, second, 1)
         .await
         .expect("claim second lease")
         .remove(0);
-    stale.record_delivery(now);
     assert!(
         !outbox
             .update(&stale, first, now)

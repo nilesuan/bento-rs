@@ -61,7 +61,7 @@ impl EmailSender for SmtpEmailSender {
         if std::time::Instant::now() >= deadline {
             return Err(DeliveryError::temporary("delivery lease expired"));
         }
-        // Leave time to record a transient failure even if the relay stalls.
+        // The worker supplies a deadline that reserves time to save the result.
         let timeout = deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(30));
         tokio::select! {
             biased;
