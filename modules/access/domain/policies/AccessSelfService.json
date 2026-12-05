@@ -9,7 +9,7 @@
         "access:ListUserGroups",
         "access:ListUserPolicies"
       ],
-      "Resource": "users:user/${principal:Id}"
+      "Resource": "urn:bento::users:user/${principal:Id}"
     }
   ]
 }

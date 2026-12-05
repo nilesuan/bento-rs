@@ -19,7 +19,7 @@ pub struct UploadFileInput {
 
 /// Stores a file for the signed-in user, who becomes its owner.
 ///
-/// Needs `files:UploadFile` on `files:file/<id>` of the new file, with its
+/// Needs `files:UploadFile` on `urn:bento::files:file/<id>` of the new file, with its
 /// owner (`files:OwnerId`), media type (`files:ContentType`) and size
 /// (`files:Size`), so that a policy can, for example, accept only images,
 /// or cap the size for a role.

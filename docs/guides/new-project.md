@@ -15,7 +15,7 @@ cd my-api
 cargo xtask rename my-api
 ```
 
-This rewrites every `bento-rs` and `bento` in tracked files: the binary name, the database name and credentials in `docker-compose.yml`, `.env.example` and CI, the default issuer of access tokens, the docs, and the license holder. If the `origin` remote points at your new repository, the repository URL becomes that. Only this guide is left as it is, because it describes the template you started from. Review the result with `git diff`.
+This rewrites every `bento-rs` and `bento` in tracked files: the binary name, the database name and credentials in `docker-compose.yml`, `.env.example` and CI, the default issuer of access tokens, the application in resource names (`urn:bento::orders:order/<id>` becomes `urn:my-api::orders:order/<id>`), the docs, and the license holder. If the `origin` remote points at your new repository, the repository URL becomes that. Only this guide is left as it is, because it describes the template you started from. Review the result with `git diff`.
 
 ## 3. Keep or drop the example modules
 

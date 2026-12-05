@@ -82,7 +82,7 @@ pub struct PutPolicyRequest {
     #[graphql(default)]
     pub description: String,
     /// The policy document, in the IAM grammar: `{ "Statement": [{ "Effect":
-    /// "Allow", "Action": "orders:GetOrder", "Resource": "orders:order/*" }] }`.
+    /// "Allow", "Action": "orders:GetOrder", "Resource": "urn:bento::orders:order/*" }] }`.
     pub document: JsonScalar<Value>,
 }
 

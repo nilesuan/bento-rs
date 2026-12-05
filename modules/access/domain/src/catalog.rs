@@ -1,4 +1,4 @@
-use kernel::{BuiltInPolicy, ModuleAccess};
+use kernel::{APP, BuiltInPolicy, ModuleAccess};
 
 use crate::{
     AccessError, PolicyDocument,
@@ -106,23 +106,79 @@ impl Catalog {
         }
     }
 
+    /// A resource is `*`, or a pattern that matches the names of resources
+    /// of a type that a module declares: `urn:<app>::<module>:<type>/<id>`
+    /// ([`kernel::urn`]). The app, tenant, module and type are checked in
+    /// turn, wildcards and all. A `*` may stand for any run of characters,
+    /// `:` and `/` included, so what comes after one is not checked.
     fn check_resource(&self, pattern: &Pattern) -> Result<(), String> {
         let source = pattern.source();
         if source == "*" {
             return Ok(());
         }
-        let module = self.module_of(source)?;
-        let rest = source.split_once(':').map_or("", |(_, rest)| rest);
-        let resource_type = rest.split('/').next().unwrap_or_default();
-        let literal = !resource_type.contains(['*', '?', '$']);
-        if literal && !module.resource_types.contains(&resource_type) {
+        let app = format!("urn:{APP}:");
+        if !pattern.could_match_from(&app) {
             return Err(format!(
-                "the resource {source:?} has no type {resource_type:?}. {} has {}",
-                module.module,
-                list(module.resource_types)
+                "the resource {source:?} is not one of this application's, whose names start \
+                 with `{app}`"
             ));
         }
-        Ok(())
+        let tenant = format!("{app}:");
+        if !pattern.could_match_from(&tenant) {
+            return Err(format!(
+                "the resource {source:?} names a tenant, and no resource belongs to one yet: \
+                 leave the tenant empty, as in `{tenant}<module>:<type>/<id>`"
+            ));
+        }
+        let shape = format!("names here are `{tenant}<module>:<type>/<id>`");
+        let modules: Vec<&ModuleAccess> = self
+            .modules
+            .iter()
+            .filter(|module| pattern.could_match_from(&format!("{tenant}{}:", module.module)))
+            .collect();
+        if modules.is_empty() {
+            let prefixes: Vec<&str> = self.modules.iter().map(|module| module.module).collect();
+            return Err(match written(source, &tenant, ':') {
+                Some(name) => format!(
+                    "the resource {source:?} names the module {name:?}, which does not exist. \
+                     The modules are {}",
+                    list(&prefixes)
+                ),
+                None => format!(
+                    "the resource {source:?} matches no resource: {shape}, and the modules are {}",
+                    list(&prefixes)
+                ),
+            });
+        }
+        let named = modules.iter().any(|module| {
+            module
+                .resource_types
+                .iter()
+                .any(|kind| pattern.could_match_past(&kernel::urn(module.module, kind, "")))
+        });
+        if named {
+            return Ok(());
+        }
+        for module in &modules {
+            if let Some(kind) = written(source, &format!("{tenant}{}:", module.module), '/')
+                && !module.resource_types.contains(&kind)
+            {
+                return Err(format!(
+                    "the resource {source:?} has no type {kind:?}. {} has {}",
+                    module.module,
+                    list(module.resource_types)
+                ));
+            }
+        }
+        let types: Vec<String> = modules
+            .iter()
+            .map(|module| format!("{} has {}", module.module, list(module.resource_types)))
+            .collect();
+        Err(format!(
+            "the resource {source:?} matches no resource: {shape}, with an id after the type, \
+             and {}",
+            types.join("; ")
+        ))
     }
 
     fn check_key(&self, key: &str) -> Result<(), String> {
@@ -163,6 +219,13 @@ impl Catalog {
                 )
             })
     }
+}
+
+/// What `source` holds between `prefix` and the next `end`, if it is
+/// written out, without wildcards or variables.
+fn written<'a>(source: &'a str, prefix: &str, end: char) -> Option<&'a str> {
+    let (name, _) = source.strip_prefix(prefix)?.split_once(end)?;
+    (!name.contains(['*', '?', '$'])).then_some(name)
 }
 
 fn list(names: &[&str]) -> String {
@@ -208,7 +271,7 @@ mod tests {
         check(json!({
             "Effect": "Allow",
             "Action": ["orders:GetOrder", "orders:*", "orders:*Order", "*"],
-            "Resource": ["orders:order/*", "orders:*", "*"],
+            "Resource": ["urn:bento::orders:order/*", "urn:bento::orders:*", "*"],
             "Condition": {
                 "StringEquals": { "orders:customerid": "${principal:Id}" },
                 "IpAddress": { "request:SourceIp": "10.0.0.0/8" }
@@ -233,11 +296,11 @@ mod tests {
                 "module \"order\", which does not exist",
             ),
             (
-                json!({ "Effect": "Deny", "Action": "*", "Resource": "orders:ordr/*" }),
+                json!({ "Effect": "Deny", "Action": "*", "Resource": "urn:bento::orders:ordr/*" }),
                 "has no type \"ordr\"",
             ),
             (
-                json!({ "Effect": "Deny", "Action": "*", "Resource": "billing:invoice/*" }),
+                json!({ "Effect": "Deny", "Action": "*", "Resource": "urn:bento::billing:invoice/*" }),
                 "module \"billing\"",
             ),
             (
@@ -245,13 +308,57 @@ mod tests {
                 "unknown condition key \"orders:Customer\"",
             ),
             (
-                json!({ "Effect": "Deny", "Action": "*", "Resource": "orders:order/${principal:Name}" }),
+                json!({ "Effect": "Deny", "Action": "*", "Resource": "urn:bento::orders:order/${principal:Name}" }),
                 "unknown condition key \"principal:Name\"",
             ),
         ] {
             let reason_given = check(statement.clone()).unwrap_err();
             assert!(reason_given.contains(reason), "{statement}: {reason_given}");
             assert!(reason_given.starts_with("Statement[0]: "), "{reason_given}");
+        }
+    }
+
+    #[test]
+    fn resources_are_urns_of_this_application_and_a_known_type() {
+        for resource in [
+            "urn:bento::orders:order/0193",
+            "urn:bento::orders:*",
+            "urn:bento::*",
+            "urn:*",
+            "urn:*:*:orders:order/*",
+            "urn:bento::ord*:order/*",
+            "urn:bento::orders:?rder/*",
+            "urn:bento::*/${principal:Id}",
+        ] {
+            let statement = json!({ "Effect": "Allow", "Action": "*", "Resource": resource });
+            assert_eq!(check(statement), Ok(()), "{resource}");
+        }
+
+        for (resource, reason) in [
+            (
+                "urn:other::orders:order/*",
+                "is not one of this application's, whose names start with `urn:bento:`",
+            ),
+            (
+                "urn:bento:acme:orders:order/*",
+                "no resource belongs to one yet",
+            ),
+            (
+                "urn:bento::bill*:invoice/*",
+                "names here are `urn:bento::<module>:<type>/<id>`, and the modules are orders",
+            ),
+            ("urn:bento::orders", "the modules are orders"),
+            (
+                "urn:bento::orders:?rdr/*",
+                "matches no resource: names here are `urn:bento::<module>:<type>/<id>`, with an \
+                 id after the type, and orders has order",
+            ),
+            ("urn:bento::orders:order/", "with an id after the type"),
+            ("urn:bento::orders:order", "with an id after the type"),
+        ] {
+            let statement = json!({ "Effect": "Deny", "Action": "*", "Resource": resource });
+            let reason_given = check(statement).unwrap_err();
+            assert!(reason_given.contains(reason), "{resource}: {reason_given}");
         }
     }
 

@@ -33,7 +33,7 @@ impl AccessQuery {
     }
 
     /// One policy, with its document; null if there is none by that name.
-    /// Needs `access:GetPolicy` on `access:policy/<name>`.
+    /// Needs `access:GetPolicy` on `urn:bento::access:policy/<name>`.
     async fn policy(&self, ctx: &Context<'_>, name: String) -> Result<Option<PolicyDto>> {
         match self
             .use_cases
@@ -59,27 +59,27 @@ impl AccessQuery {
     }
 
     /// The roles a user was given. Everyone may list their own; anyone
-    /// else's needs `access:ListUserRoles` on `users:user/<id>`.
+    /// else's needs `access:ListUserRoles` on `urn:bento::users:user/<id>`.
     async fn user_roles(&self, ctx: &Context<'_>, user_id: Uuid) -> Result<Vec<RoleDto>> {
         self.roles_of(ctx, Principal::User(user_id)).await
     }
 
     /// The groups a user is a member of. Everyone may list their own;
-    /// anyone else's needs `access:ListUserGroups` on `users:user/<id>`.
+    /// anyone else's needs `access:ListUserGroups` on `urn:bento::users:user/<id>`.
     async fn user_groups(&self, ctx: &Context<'_>, user_id: Uuid) -> Result<Vec<GroupDto>> {
         self.groups_of(ctx, Principal::User(user_id)).await
     }
 
     /// The policies attached to a user directly, not through a role or a
     /// group. Everyone may list their own; anyone else's needs
-    /// `access:ListUserPolicies` on `users:user/<id>`.
+    /// `access:ListUserPolicies` on `urn:bento::users:user/<id>`.
     async fn user_policies(&self, ctx: &Context<'_>, user_id: Uuid) -> Result<Vec<PolicyDto>> {
         self.policies_of(ctx, Principal::User(user_id)).await
     }
 
     /// The roles a service account was given, without `service`, which
     /// every service account holds. Needs `access:ListUserRoles` on
-    /// `identity:service-account/<id>`.
+    /// `urn:bento::identity:service-account/<id>`.
     async fn service_account_roles(
         &self,
         ctx: &Context<'_>,
@@ -90,7 +90,7 @@ impl AccessQuery {
     }
 
     /// The groups a service account is a member of. Needs
-    /// `access:ListUserGroups` on `identity:service-account/<id>`.
+    /// `access:ListUserGroups` on `urn:bento::identity:service-account/<id>`.
     async fn service_account_groups(
         &self,
         ctx: &Context<'_>,
@@ -101,7 +101,7 @@ impl AccessQuery {
     }
 
     /// The policies attached to a service account directly. Needs
-    /// `access:ListUserPolicies` on `identity:service-account/<id>`.
+    /// `access:ListUserPolicies` on `urn:bento::identity:service-account/<id>`.
     async fn service_account_policies(
         &self,
         ctx: &Context<'_>,
@@ -126,7 +126,7 @@ impl AccessQuery {
     /// A group's members, the most recently added first, a page at a time:
     /// the `first` members (20, at most 100), added before the member
     /// `after` names, or the `last` ones, added after the member `before`
-    /// names. Needs `access:ListGroupMembers` on `access:group/<group>`.
+    /// names. Needs `access:ListGroupMembers` on `urn:bento::access:group/<group>`.
     async fn group_members(
         &self,
         ctx: &Context<'_>,
@@ -193,7 +193,7 @@ impl AccessMutation {
 #[Object]
 impl AccessMutation {
     /// Creates a policy, or replaces an existing one's description and
-    /// document. Needs `access:PutPolicy` on `access:policy/<name>`.
+    /// document. Needs `access:PutPolicy` on `urn:bento::access:policy/<name>`.
     async fn put_policy(
         &self,
         ctx: &Context<'_>,
@@ -221,7 +221,7 @@ impl AccessMutation {
     }
 
     /// Creates a role, or changes an existing one's description. Needs
-    /// `access:PutRole` on `access:role/<name>`.
+    /// `access:PutRole` on `urn:bento::access:role/<name>`.
     async fn put_role(
         &self,
         ctx: &Context<'_>,
@@ -249,7 +249,7 @@ impl AccessMutation {
     }
 
     /// Attaches a policy to a role. Needs `access:AttachRolePolicy` on
-    /// `access:role/<role>`. Always true.
+    /// `urn:bento::access:role/<role>`. Always true.
     async fn attach_role_policy(
         &self,
         ctx: &Context<'_>,
@@ -265,7 +265,7 @@ impl AccessMutation {
     }
 
     /// Detaches a policy from a role. Needs `access:DetachRolePolicy` on
-    /// `access:role/<role>`. Always true.
+    /// `urn:bento::access:role/<role>`. Always true.
     async fn detach_role_policy(
         &self,
         ctx: &Context<'_>,
@@ -281,19 +281,19 @@ impl AccessMutation {
     }
 
     /// Gives a user a role. Needs `access:AssignRole` on
-    /// `access:role/<role>`. Always true.
+    /// `urn:bento::access:role/<role>`. Always true.
     async fn assign_role(&self, ctx: &Context<'_>, user_id: Uuid, role: String) -> Result<bool> {
         self.assign(ctx, Principal::User(user_id), &role).await
     }
 
     /// Takes a role away from a user. Needs `access:RevokeRole` on
-    /// `access:role/<role>`. Always true.
+    /// `urn:bento::access:role/<role>`. Always true.
     async fn revoke_role(&self, ctx: &Context<'_>, user_id: Uuid, role: String) -> Result<bool> {
         self.revoke(ctx, Principal::User(user_id), &role).await
     }
 
     /// Attaches a policy to a user. Needs `access:AttachUserPolicy` on
-    /// `users:user/<id>`. Always true.
+    /// `urn:bento::users:user/<id>`. Always true.
     async fn attach_user_policy(
         &self,
         ctx: &Context<'_>,
@@ -304,7 +304,7 @@ impl AccessMutation {
     }
 
     /// Detaches a policy from a user. Needs `access:DetachUserPolicy` on
-    /// `users:user/<id>`. Always true.
+    /// `urn:bento::users:user/<id>`. Always true.
     async fn detach_user_policy(
         &self,
         ctx: &Context<'_>,
@@ -315,7 +315,7 @@ impl AccessMutation {
     }
 
     /// Gives a service account a role. Needs `access:AssignRole` on
-    /// `access:role/<role>`. Always true.
+    /// `urn:bento::access:role/<role>`. Always true.
     async fn assign_service_account_role(
         &self,
         ctx: &Context<'_>,
@@ -327,7 +327,7 @@ impl AccessMutation {
     }
 
     /// Takes a role away from a service account. Needs `access:RevokeRole`
-    /// on `access:role/<role>`. Always true.
+    /// on `urn:bento::access:role/<role>`. Always true.
     async fn revoke_service_account_role(
         &self,
         ctx: &Context<'_>,
@@ -339,7 +339,7 @@ impl AccessMutation {
     }
 
     /// Attaches a policy to a service account. Needs
-    /// `access:AttachUserPolicy` on `identity:service-account/<id>`. Always
+    /// `access:AttachUserPolicy` on `urn:bento::identity:service-account/<id>`. Always
     /// true.
     async fn attach_service_account_policy(
         &self,
@@ -352,7 +352,7 @@ impl AccessMutation {
     }
 
     /// Detaches a policy from a service account. Needs
-    /// `access:DetachUserPolicy` on `identity:service-account/<id>`. Always
+    /// `access:DetachUserPolicy` on `urn:bento::identity:service-account/<id>`. Always
     /// true.
     async fn detach_service_account_policy(
         &self,
@@ -365,7 +365,7 @@ impl AccessMutation {
     }
 
     /// Creates a group, or changes an existing one's description. Needs
-    /// `access:PutGroup` on `access:group/<name>`.
+    /// `access:PutGroup` on `urn:bento::access:group/<name>`.
     async fn put_group(
         &self,
         ctx: &Context<'_>,
@@ -393,7 +393,7 @@ impl AccessMutation {
     }
 
     /// Adds a user or a service account, by its id, to a group. Needs
-    /// `access:AddGroupMember` on `access:group/<group>`. Always true.
+    /// `access:AddGroupMember` on `urn:bento::access:group/<group>`. Always true.
     async fn add_group_member(
         &self,
         ctx: &Context<'_>,
@@ -409,7 +409,7 @@ impl AccessMutation {
     }
 
     /// Takes a user or a service account out of a group. Needs
-    /// `access:RemoveGroupMember` on `access:group/<group>`. Always true.
+    /// `access:RemoveGroupMember` on `urn:bento::access:group/<group>`. Always true.
     async fn remove_group_member(
         &self,
         ctx: &Context<'_>,
@@ -425,7 +425,7 @@ impl AccessMutation {
     }
 
     /// Gives a group a role. Needs `access:AssignRole` on
-    /// `access:role/<role>`. Always true.
+    /// `urn:bento::access:role/<role>`. Always true.
     async fn assign_group_role(
         &self,
         ctx: &Context<'_>,
@@ -441,7 +441,7 @@ impl AccessMutation {
     }
 
     /// Takes a role away from a group. Needs `access:RevokeRole` on
-    /// `access:role/<role>`. Always true.
+    /// `urn:bento::access:role/<role>`. Always true.
     async fn revoke_group_role(
         &self,
         ctx: &Context<'_>,
@@ -457,7 +457,7 @@ impl AccessMutation {
     }
 
     /// Attaches a policy to a group. Needs `access:AttachGroupPolicy` on
-    /// `access:group/<group>`. Always true.
+    /// `urn:bento::access:group/<group>`. Always true.
     async fn attach_group_policy(
         &self,
         ctx: &Context<'_>,
@@ -473,7 +473,7 @@ impl AccessMutation {
     }
 
     /// Detaches a policy from a group. Needs `access:DetachGroupPolicy` on
-    /// `access:group/<group>`. Always true.
+    /// `urn:bento::access:group/<group>`. Always true.
     async fn detach_group_policy(
         &self,
         ctx: &Context<'_>,

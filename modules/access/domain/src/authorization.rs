@@ -40,39 +40,39 @@ pub const POLICY_NAME: ConditionKey = ConditionKey::new("access:PolicyName");
 pub const GROUP_NAME: ConditionKey = ConditionKey::new("access:GroupName");
 
 /// Every policy, for listing.
-pub const ALL_POLICIES: &str = "access:policy/*";
+pub const ALL_POLICIES: &str = kernel::urn!("access", "policy", "*");
 /// Every role, for listing.
-pub const ALL_ROLES: &str = "access:role/*";
+pub const ALL_ROLES: &str = kernel::urn!("access", "role", "*");
 /// Every group, for listing.
-pub const ALL_GROUPS: &str = "access:group/*";
+pub const ALL_GROUPS: &str = kernel::urn!("access", "group", "*");
 
-/// `access:policy/<name>`.
+/// `urn:bento::access:policy/<name>`.
 pub fn policy(name: &str) -> String {
-    format!("access:policy/{name}")
+    kernel::urn("access", "policy", name)
 }
 
-/// `access:role/<name>`: what assigning, revoking, attaching and detaching act on.
+/// `urn:bento::access:role/<name>`: what assigning, revoking, attaching and detaching act on.
 pub fn role(name: &str) -> String {
-    format!("access:role/{name}")
+    kernel::urn("access", "role", name)
 }
 
-/// `access:group/<name>`: what changing a group, its members and its
+/// `urn:bento::access:group/<name>`: what changing a group, its members and its
 /// policies act on.
 pub fn group(name: &str) -> String {
-    format!("access:group/{name}")
+    kernel::urn("access", "group", name)
 }
 
-/// `users:user/<id>`, the user as the users module names it: what listing
+/// `urn:bento::users:user/<id>`, the user as the users module names it: what listing
 /// a user's roles, groups and policies, and attaching policies to the user,
 /// act on.
 pub fn user(id: Uuid) -> String {
-    format!("users:user/{id}")
+    kernel::urn("users", "user", id)
 }
 
-/// `identity:service-account/<id>`, the service account as the identity
+/// `urn:bento::identity:service-account/<id>`, the service account as the identity
 /// module names it: what the same actions act on for a service account.
 pub fn service_account(id: Uuid) -> String {
-    format!("identity:service-account/{id}")
+    kernel::urn("identity", "service-account", id)
 }
 
 /// A role that ships with the code.

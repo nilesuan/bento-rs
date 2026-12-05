@@ -11,7 +11,7 @@ use crate::lookup::{existing_group, existing_role};
 /// Gives a group a role: its members hold it from their next request.
 /// Giving it twice changes nothing.
 ///
-/// Needs `access:AssignRole` on `access:role/<role>`, as giving the role to
+/// Needs `access:AssignRole` on `urn:bento::access:role/<role>`, as giving the role to
 /// one user does. The request carries `access:GroupName`, so a policy can
 /// tell the two apart.
 #[derive(Clone)]
@@ -101,7 +101,7 @@ mod tests {
                 json!({ "Statement": {
                     "Effect": "Allow",
                     "Action": "access:AssignRole",
-                    "Resource": "access:role/support",
+                    "Resource": "urn:bento::access:role/support",
                     "Condition": { "Null": { "access:GroupName": "true" } }
                 } }),
             )

@@ -10,7 +10,7 @@ use crate::{IdentityError, SecretToken, TokenHash};
 /// policies of its roles and groups and its own, as for a user.
 ///
 /// Its id is its OAuth client id, and names it in policies:
-/// `identity:service-account/<id>`.
+/// `urn:bento::identity:service-account/<id>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceAccount {
     id: Uuid,

@@ -9,7 +9,7 @@ use kernel::{Actor, AppError, Authorizer, Page, PageRequest};
 use crate::{MemberView, lookup::existing_group};
 
 /// A group's members, the most recently added first, a page at a time.
-/// Needs `access:ListGroupMembers` on `access:group/<name>`.
+/// Needs `access:ListGroupMembers` on `urn:bento::access:group/<name>`.
 #[derive(Clone)]
 pub struct ListGroupMembers {
     authorizer: Arc<dyn Authorizer>,

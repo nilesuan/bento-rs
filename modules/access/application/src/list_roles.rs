@@ -9,7 +9,7 @@ use kernel::{Actor, AppError, Authorizer};
 use crate::RoleView;
 
 /// Lists every role, by name, with its policies. Needs `access:ListRoles`
-/// on `access:role/*`.
+/// on `urn:bento::access:role/*`.
 #[derive(Clone)]
 pub struct ListRoles {
     authorizer: Arc<dyn Authorizer>,

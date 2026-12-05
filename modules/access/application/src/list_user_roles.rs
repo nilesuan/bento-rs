@@ -7,7 +7,7 @@ use crate::RoleView;
 
 /// The roles a user or a service account was given, by name, without the
 /// implicit ones. Needs `access:ListUserRoles` on the principal,
-/// `users:user/<id>` or `identity:service-account/<id>`: the built-in
+/// `urn:bento::users:user/<id>` or `urn:bento::identity:service-account/<id>`: the built-in
 /// `AccessSelfService` policy lets every user list their own.
 #[derive(Clone)]
 pub struct ListUserRoles {

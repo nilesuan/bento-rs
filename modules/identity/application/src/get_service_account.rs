@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::{IdentityPorts, ServiceAccountView};
 
 /// One service account. Needs `identity:GetServiceAccount` on
-/// `identity:service-account/<id>`: the built-in `IdentitySelfService`
+/// `urn:bento::identity:service-account/<id>`: the built-in `IdentitySelfService`
 /// policy lets every service account read its own.
 #[derive(Clone)]
 pub struct GetServiceAccount {
@@ -63,7 +63,7 @@ mod tests {
         assert_eq!(get(id).await.unwrap().name, "etl");
         assert_eq!(
             harness.authorizer.asked().last().unwrap().resource(),
-            format!("identity:service-account/{id}")
+            format!("urn:bento::identity:service-account/{id}")
         );
         assert_eq!(
             get(Uuid::now_v7()).await.unwrap_err().code(),

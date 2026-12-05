@@ -27,7 +27,7 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0006](0006-one-error-model.md) | One error model with stable codes | accepted |
 | [0007](0007-ai-first-repository.md) | An AI-first repository | accepted |
 | [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0026 |
-| [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025 |
+| [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029 |
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted |
 | [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted |
 | [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted |
@@ -47,3 +47,4 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0026](0026-revoke-access-tokens.md) | Refuse revoked access tokens through a list in Redis that keeps each entry until the tokens it stops expire | accepted |
 | [0027](0027-merged-means-on-the-default-branch.md) | A migration is merged once it is on the default branch: until then, a pull request may rewrite it | accepted |
 | [0028](0028-uuid-primary-keys.md) | Every table's primary key is made of UUIDs | accepted |
+| [0029](0029-urn-resource-names.md) | Name resources with URNs | accepted |

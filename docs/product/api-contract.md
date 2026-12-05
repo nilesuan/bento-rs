@@ -94,7 +94,7 @@ The third column is the action that the use case asks for ([what they may do](..
 
 ### Access
 
-[rest.rs](../../modules/access/api/src/rest.rs). The routes under `/service-accounts/{id}` act as those under `/users/{id}` do, with the same actions, on `identity:service-account/<id>`.
+[rest.rs](../../modules/access/api/src/rest.rs). The routes under `/service-accounts/{id}` act as those under `/users/{id}` do, with the same actions, on `urn:bento::identity:service-account/<id>`.
 
 | Route | GraphQL | Who may call | Success | Notable errors |
 |---|---|---|---|---|

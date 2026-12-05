@@ -24,11 +24,11 @@ pub const STATUS: ConditionKey = ConditionKey::new("orders:Status");
 pub const TOTAL_CENTS: ConditionKey = ConditionKey::new("orders:TotalCents");
 
 /// Every order: what placing and listing orders act on.
-pub const ALL_ORDERS: &str = "orders:order/*";
+pub const ALL_ORDERS: &str = kernel::urn!("orders", "order", "*");
 
-/// `orders:order/<id>`.
+/// `urn:bento::orders:order/<id>`.
 pub fn order(id: OrderId) -> String {
-    format!("orders:order/{id}")
+    kernel::urn("orders", "order", id)
 }
 
 /// A request to perform `action` on `order`, with its facts: customer,
@@ -95,7 +95,10 @@ mod tests {
 
         let request = on_order(CANCEL_ORDER, &order);
 
-        assert_eq!(request.resource(), format!("orders:order/{}", order.id()));
+        assert_eq!(
+            request.resource(),
+            format!("urn:bento::orders:order/{}", order.id())
+        );
         assert_eq!(
             request.values(CUSTOMER_ID),
             Some(&[customer.to_string()][..])

@@ -7,7 +7,7 @@ use crate::PolicyView;
 
 /// The policies attached to a user or a service account directly, by
 /// name: not those of its roles or groups. Needs `access:ListUserPolicies`
-/// on the principal, `users:user/<id>` or `identity:service-account/<id>`:
+/// on the principal, `urn:bento::users:user/<id>` or `urn:bento::identity:service-account/<id>`:
 /// the built-in `AccessSelfService` policy lets every user list their own.
 #[derive(Clone)]
 pub struct ListUserPolicies {

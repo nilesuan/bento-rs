@@ -28,7 +28,7 @@ pub struct InstallBuiltIns {
 }
 
 /// What [`InstallBuiltIns`] changed, by resource name
-/// (`access:role/support`, `access:policy/AdministratorAccess`).
+/// (`urn:bento::access:role/support`, `urn:bento::access:policy/AdministratorAccess`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InstalledBuiltIns {
     pub created: Vec<String>,
@@ -277,7 +277,10 @@ mod tests {
         let first = install(V1).execute().await.unwrap();
         assert_eq!(
             first.created,
-            ["access:policy/ReportsRead", "access:policy/ReportsWrite"]
+            [
+                "urn:bento::access:policy/ReportsRead",
+                "urn:bento::access:policy/ReportsWrite"
+            ]
         );
         let second = install(ModuleAccess {
             policies: V2_POLICIES,
@@ -287,8 +290,8 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(second.updated, ["access:policy/ReportsRead"]);
-        assert_eq!(second.removed, ["access:policy/ReportsWrite"]);
+        assert_eq!(second.updated, ["urn:bento::access:policy/ReportsRead"]);
+        assert_eq!(second.removed, ["urn:bento::access:policy/ReportsWrite"]);
         assert_eq!(harness.policies_of("admin").await, ["AdministratorAccess"]);
         assert_eq!(harness.policies_of("support").await, ["ReportsRead"]);
         let read = harness.get_policy("ReportsRead").await;

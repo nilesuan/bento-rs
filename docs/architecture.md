@@ -188,7 +188,7 @@ sequenceDiagram
     I-->>M: the user's Actor
     M->>H: request, with the Actor and the caller's address
     H->>U: execute(&actor, id)
-    U->>Z: authorize_or_hide(actor, orders:GetOrder on orders:order/{id}, orders:CustomerId = ...)
+    U->>Z: authorize_or_hide(actor, orders:GetOrder on urn:bento::orders:order/{id}, orders:CustomerId = ...)
     Z-->>U: allowed, or 401, 403 or the order's 404
     U-->>H: OrderView, or the error
 ```
@@ -221,7 +221,7 @@ sequenceDiagram
     "Sid": "YourOwnOrders",
     "Effect": "Allow",
     "Action": ["orders:PlaceOrder", "orders:GetOrder", "orders:ListOrders", "orders:CancelOrder"],
-    "Resource": "orders:order/*",
+    "Resource": "urn:bento::orders:order/*",
     "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
   }]
 }
@@ -234,7 +234,7 @@ sequenceDiagram
 | `Sid` | optional: 1 to 128 letters and digits |
 | `Effect` | `Allow` or `Deny` |
 | `Action` / `NotAction` | `*` or `<module>:<Action>`, one or an array; `*` and `?` are wildcards; case-insensitive |
-| `Resource` / `NotResource` | `*` or `<module>:<type>/<id>`, one or an array; wildcards, and variables such as `${principal:Id}`; case-sensitive |
+| `Resource` / `NotResource` | `*` or a URN, `urn:<app>:<tenant>:<module>:<type>/<id>`, one or an array; `*` and `?` are wildcards in any part, and variables such as `${principal:Id}`; case-sensitive |
 | `Condition` | `{ "<operator>": { "<key>": value or values } }`, optional; every operator and key must hold |
 
 Operators: `StringEquals`, `StringNotEquals`, `StringEqualsIgnoreCase`, `StringNotEqualsIgnoreCase`, `StringLike`, `StringNotLike`; `NumericEquals`, `NumericNotEquals`, `NumericLessThan`, `NumericLessThanEquals`, `NumericGreaterThan`, `NumericGreaterThanEquals`; the same six for `Date`; `Bool`; `IpAddress` and `NotIpAddress` (addresses or CIDR ranges); `Null`. A `ForAnyValue:` or `ForAllValues:` prefix tests keys with several values, and an `IfExists` suffix makes the condition hold when the request lacks the key. `Principal` is refused, and so are `${…}` variables in actions.
@@ -260,15 +260,16 @@ The first five are global: the authorizer sets them, and a use case cannot forge
 
 | Module | Actions | Resources |
 | --- | --- | --- |
-| `users` | `GetUser`, `ListUsers` | `users:user/<id>` |
-| `orders` | `PlaceOrder`, `GetOrder`, `ListOrders`, `CancelOrder` | `orders:order/<id>` |
-| `files` | `UploadFile`, `GetFile` (the record and the content), `ListFiles`, `DeleteFile` | `files:file/<id>` |
-| `features` | `ListFeatures`, `UpdateFeature`, `ListEnabledFeatures` | `features:feature/<name>` |
-| `jobs` | `ListDeadJobs`, `GetDeadJob`, `RetryDeadJob`, `DeleteDeadJob` | `jobs:dead-job/<id>` |
-| `identity` | `ListServiceAccounts`, `CreateServiceAccount`, `GetServiceAccount`, `DeleteServiceAccount`, `ListClientSecrets`, `CreateClientSecret`, `RevokeClientSecret` | `identity:service-account/<id>` |
-| `access` | `ListPolicies`, `GetPolicy`, `PutPolicy`, `DeletePolicy`, `ListRoles`, `PutRole`, `DeleteRole`, `AttachRolePolicy`, `DetachRolePolicy`, `AssignRole`, `RevokeRole`, `ListUserRoles`, `ListGroups`, `PutGroup`, `DeleteGroup`, `ListGroupMembers`, `AddGroupMember`, `RemoveGroupMember`, `AttachGroupPolicy`, `DetachGroupPolicy`, `ListUserGroups`, `ListUserPolicies`, `AttachUserPolicy`, `DetachUserPolicy` | `access:policy/<name>`, `access:role/<name>`, `access:group/<name>`; the `User` actions act on `users:user/<id>`, or on `identity:service-account/<id>` for a service account |
+| `users` | `GetUser`, `ListUsers` | `urn:bento::users:user/<id>` |
+| `orders` | `PlaceOrder`, `GetOrder`, `ListOrders`, `CancelOrder` | `urn:bento::orders:order/<id>` |
+| `files` | `UploadFile`, `GetFile` (the record and the content), `ListFiles`, `DeleteFile` | `urn:bento::files:file/<id>` |
+| `features` | `ListFeatures`, `UpdateFeature`, `ListEnabledFeatures` | `urn:bento::features:feature/<name>` |
+| `jobs` | `ListDeadJobs`, `GetDeadJob`, `RetryDeadJob`, `DeleteDeadJob` | `urn:bento::jobs:dead-job/<id>` |
+| `identity` | `ListServiceAccounts`, `CreateServiceAccount`, `GetServiceAccount`, `DeleteServiceAccount`, `ListClientSecrets`, `CreateClientSecret`, `RevokeClientSecret` | `urn:bento::identity:service-account/<id>` |
+| `access` | `ListPolicies`, `GetPolicy`, `PutPolicy`, `DeletePolicy`, `ListRoles`, `PutRole`, `DeleteRole`, `AttachRolePolicy`, `DetachRolePolicy`, `AssignRole`, `RevokeRole`, `ListUserRoles`, `ListGroups`, `PutGroup`, `DeleteGroup`, `ListGroupMembers`, `AddGroupMember`, `RemoveGroupMember`, `AttachGroupPolicy`, `DetachGroupPolicy`, `ListUserGroups`, `ListUserPolicies`, `AttachUserPolicy`, `DetachUserPolicy` | `urn:bento::access:policy/<name>`, `urn:bento::access:role/<name>`, `urn:bento::access:group/<name>`; the `User` actions act on `urn:bento::users:user/<id>`, or on `urn:bento::identity:service-account/<id>` for a service account |
 
-- **Modules declare what they can be asked.** Each module lists its actions, resource types and condition keys, and the policies it ships, in `domain/src/authorization.rs` (`MODULE_ACCESS`), with the policy documents in `domain/policies/`. A policy is checked against these lists when it is written: an unknown action, resource type or condition key is a 422 (`access.invalid_policy`) that names the statement.
+- **Resources are named by URNs**: `urn:<app>:<tenant>:<module>:<type>/<id>`, such as `urn:bento::orders:order/0193…` ([ADR 0029](adr/0029-urn-resource-names.md)). `<app>` is the project's name (`kernel::APP`, which `cargo xtask rename` sets), and `<tenant>` is empty: no resource belongs to a tenant yet. Each module's `authorization.rs` builds its names with `kernel::urn` (`order(id)`, `ALL_ORDERS`). In a policy, `*` and `?` may stand in any part, and a `*` may run across parts: `urn:bento::orders:*` is every resource of orders, and `urn:bento::*` everything. A pattern is checked part by part when it is written, wildcards included, up to its first `*`.
+- **Modules declare what they can be asked.** Each module lists its actions, resource types and condition keys, and the policies it ships, in `domain/src/authorization.rs` (`MODULE_ACCESS`), with the policy documents in `domain/policies/`. A policy is checked against these lists when it is written: an unknown action, module, resource type or condition key, or a resource of another application or of a tenant, is a 422 (`access.invalid_policy`) that names the statement.
 - **Roles** are held by users, service accounts and groups. Every signed-in user also holds `authenticated`, every service account `service`, and every caller without a token `anonymous`; nobody, and no group, can be given or lose these three.
 - **Groups** hold users and service accounts. A member holds the group's roles, and the group's policies apply to it. Groups do not nest, and none ships with the code. Giving a role to a group takes `access:AssignRole` on the role, as giving it to a user does. Adding a member gives them everything the group holds.
 - **A policy attached to a user or a service account** applies to it alone. Roles and groups name what people and programs do, and suit most grants; a policy on one of them suits an exception.

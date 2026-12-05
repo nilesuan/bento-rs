@@ -10,7 +10,7 @@ use crate::lookup::{existing_group, existing_role};
 
 /// Takes a role away from a group: its members no longer hold it through
 /// the group from their next request. Taking away a role the group lacks
-/// changes nothing. Needs `access:RevokeRole` on `access:role/<role>`, with
+/// changes nothing. Needs `access:RevokeRole` on `urn:bento::access:role/<role>`, with
 /// `access:GroupName`.
 #[derive(Clone)]
 pub struct RevokeGroupRole {

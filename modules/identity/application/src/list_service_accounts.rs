@@ -71,7 +71,7 @@ mod tests {
         assert_eq!(ids, [newer, older]);
         assert_eq!(
             harness.authorizer.asked().last().unwrap().resource(),
-            "identity:service-account/*"
+            "urn:bento::identity:service-account/*"
         );
         let denied = harness
             .denying()

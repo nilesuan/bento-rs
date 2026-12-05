@@ -13,8 +13,8 @@ use crate::lookup::existing_policy;
 /// allow. Attaching it twice changes nothing. Roles and groups name what
 /// principals do, and suit most grants; a policy on one suits an exception.
 ///
-/// Needs `access:AttachUserPolicy` on the principal, `users:user/<id>` or
-/// `identity:service-account/<id>`. The request
+/// Needs `access:AttachUserPolicy` on the principal, `urn:bento::users:user/<id>` or
+/// `urn:bento::identity:service-account/<id>`. The request
 /// carries `access:PolicyName`, so a policy can let someone attach some
 /// policies but not others.
 #[derive(Clone)]
@@ -86,7 +86,7 @@ mod tests {
                 .attach_user_policy
                 .execute(&admin, Principal::User(user), policy)
         };
-        let request = GET_ORDER.on("orders:order/1");
+        let request = GET_ORDER.on("urn:bento::orders:order/1");
 
         attach(ada.user_id().unwrap(), "ReadOrders").await.unwrap();
         attach(ada.user_id().unwrap(), "ReadOrders").await.unwrap();

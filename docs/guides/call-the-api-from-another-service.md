@@ -54,7 +54,7 @@ Give the service account as little as it needs, as you would a person. The route
 | Add it to a group | `PUT /api/v1/groups/{group}/members/{id}` |
 | See what it holds | `GET /api/v1/service-accounts/{id}/roles`, `/groups` and `/policies` |
 
-A policy written for it can name it in a resource, as `identity:service-account/<id>`, or in a condition, as `principal:Id`. Changes apply from its next request, as they do for users. Over GraphQL the fields are `assignServiceAccountRole`, `attachServiceAccountPolicy`, `addGroupMember`, `serviceAccountRoles`, `serviceAccountGroups` and `serviceAccountPolicies`.
+A policy written for it can name it in a resource, as `urn:bento::identity:service-account/<id>`, or in a condition, as `principal:Id`. Changes apply from its next request, as they do for users. Over GraphQL the fields are `assignServiceAccountRole`, `attachServiceAccountPolicy`, `addGroupMember`, `serviceAccountRoles`, `serviceAccountGroups` and `serviceAccountPolicies`.
 
 ## 3. Create its first client secret
 

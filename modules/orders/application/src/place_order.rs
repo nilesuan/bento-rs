@@ -15,7 +15,7 @@ pub struct PlaceOrderInput {
 
 /// Places an order for the signed-in user, who becomes its customer.
 ///
-/// Needs `orders:PlaceOrder` on `orders:order/*`. The request carries the
+/// Needs `orders:PlaceOrder` on `urn:bento::orders:order/*`. The request carries the
 /// customer (`orders:CustomerId`) and the total (`orders:TotalCents`), so a
 /// policy can, for example, deny orders over some amount.
 #[derive(Clone)]

@@ -85,7 +85,7 @@ fn policy(name: &str, action: &str) -> Policy {
             "Sid": "Only",
             "Effect": "Allow",
             "Action": action,
-            "Resource": ["orders:order/*", "users:user/${principal:Id}"],
+            "Resource": ["urn:bento::orders:order/*", "urn:bento::users:user/${principal:Id}"],
             "Condition": {
                 "StringEquals": { "orders:Status": "placed", "orders:CustomerId": ["a", "b"] },
                 "ForAnyValue:StringLike": { "principal:Role": "sup*" }

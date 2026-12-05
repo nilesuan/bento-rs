@@ -11,7 +11,7 @@ use crate::lookup::existing_role;
 /// Takes a role away from a user or a service account; its next request no
 /// longer has what the role's policies allow. Taking away a role the
 /// principal lacks changes nothing.
-/// Needs `access:RevokeRole` on `access:role/<role>`.
+/// Needs `access:RevokeRole` on `urn:bento::access:role/<role>`.
 #[derive(Clone)]
 pub struct RevokeRole {
     authorizer: Arc<dyn Authorizer>,
