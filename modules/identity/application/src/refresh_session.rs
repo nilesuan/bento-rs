@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use identity_domain::{
-    CredentialRepository, IdentityError, RefreshTokenRepository, RefreshTokenState, TokenHash,
+    CredentialRepository, IdentityError, RefreshTokenRepository, RefreshTokenState, RevokedTokens,
+    SessionId, TokenHash,
 };
 use kernel::{AppError, Clock};
 
@@ -12,12 +14,15 @@ use crate::{IdentityPorts, Session, SessionSettings, sessions::SessionIssuer};
 ///
 /// Each refresh token works once. If a used one comes back, someone has a
 /// copy of it: the whole session is revoked, the thief's tokens and the
-/// user's alike, and the user has to sign in again.
+/// user's alike, access tokens included, and the user has to sign in
+/// again.
 #[derive(Clone)]
 pub struct RefreshSession {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
     credentials: Arc<dyn CredentialRepository>,
+    revoked: Arc<dyn RevokedTokens>,
     clock: Arc<dyn Clock>,
+    settings: SessionSettings,
     sessions: SessionIssuer,
 }
 
@@ -26,9 +31,21 @@ impl RefreshSession {
         Self {
             refresh_tokens: ports.refresh_tokens.clone(),
             credentials: ports.credentials.clone(),
+            revoked: ports.revoked_tokens.clone(),
             clock: ports.clock.clone(),
+            settings,
             sessions: SessionIssuer::new(ports, settings),
         }
+    }
+
+    /// Ends a session whose refresh token came back. Its access tokens
+    /// first: if that fails, nothing has changed, and the token is still
+    /// seen as used the next time it comes back.
+    async fn end(&self, session: SessionId, now: DateTime<Utc>) -> Result<(), AppError> {
+        self.revoked
+            .revoke_sessions(&[session], self.settings.revocation_ttl())
+            .await?;
+        self.refresh_tokens.revoke_session(session, now).await
     }
 
     pub async fn execute(&self, refresh_token: &str) -> Result<Session, AppError> {
@@ -41,9 +58,7 @@ impl RefreshSession {
         match token.state(now) {
             RefreshTokenState::Active => {}
             RefreshTokenState::Used => {
-                self.refresh_tokens
-                    .revoke_session(token.session_id(), now)
-                    .await?;
+                self.end(token.session_id(), now).await?;
                 return Err(IdentityError::InvalidRefreshToken.into());
             }
             RefreshTokenState::Expired | RefreshTokenState::Revoked => {
@@ -53,9 +68,7 @@ impl RefreshSession {
         // Two requests with the same token: only one may win. The loser is
         // treated as a reuse.
         if !self.refresh_tokens.mark_used(&hash, now).await? {
-            self.refresh_tokens
-                .revoke_session(token.session_id(), now)
-                .await?;
+            self.end(token.session_id(), now).await?;
             return Err(IdentityError::InvalidRefreshToken.into());
         }
 
@@ -114,6 +127,10 @@ mod tests {
 
         assert_eq!(reuse.code(), "identity.invalid_refresh_token");
         assert_eq!(after.code(), "identity.invalid_refresh_token");
+        assert!(
+            !harness.works(&legitimate.access_token).await,
+            "its access tokens stop too"
+        );
     }
 
     #[tokio::test]

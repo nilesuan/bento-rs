@@ -5,6 +5,8 @@
 //! - Stores: `Pg*Repository` (Postgres) and `InMemory*Repository`; service
 //!   accounts and their client secrets in one store,
 //!   [`PgServiceAccountStore`] or [`InMemoryServiceAccountStore`].
+//! - Revoked access tokens: [`RedisRevokedTokens`], shared by every
+//!   instance, or [`InMemoryRevokedTokens`].
 //! - Emails: [`EmailIdentityMailer`] writes them and posts them to the
 //!   `EmailOutbox` port.
 //!
@@ -18,6 +20,7 @@ mod memory;
 mod oidc;
 mod passwords;
 mod postgres;
+mod revoked_tokens;
 mod service_accounts;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -34,6 +37,7 @@ pub use postgres::{
     PgCredentialRepository, PgExternalIdentityRepository, PgOneTimeTokenRepository,
     PgRefreshTokenRepository,
 };
+pub use revoked_tokens::{InMemoryRevokedTokens, RedisRevokedTokens};
 pub use service_accounts::{InMemoryServiceAccountStore, PgServiceAccountStore};
 
 use sqlx::migrate::Migrator;

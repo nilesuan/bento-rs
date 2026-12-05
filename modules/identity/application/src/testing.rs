@@ -9,13 +9,13 @@ use std::{
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use identity_domain::{
-    Account, ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer, PrincipalGrants,
-    SecretToken, UserAccounts,
+    AccessClaims, Account, ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer,
+    PrincipalGrants, RevokedTokens, SecretToken, SessionId, UserAccounts,
 };
 use identity_infrastructure::{
     Argon2PasswordHasher, InMemoryCredentialRepository, InMemoryExternalIdentityRepository,
-    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, InMemoryServiceAccountStore,
-    JwtAccessTokens,
+    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, InMemoryRevokedTokens,
+    InMemoryServiceAccountStore, JwtAccessTokens,
 };
 use kernel::{Actor, AppError, Clock, FixedClock, SystemClock, testing::FakeAuthorizer};
 use uuid::Uuid;
@@ -171,6 +171,28 @@ impl PrincipalGrants for Grants {
     }
 }
 
+/// A list of revoked tokens that cannot be reached, as Redis in an outage.
+pub struct UnreachableRevokedTokens;
+
+fn unreachable() -> AppError {
+    AppError::internal("the list of revoked tokens cannot be reached")
+}
+
+#[async_trait]
+impl RevokedTokens for UnreachableRevokedTokens {
+    async fn revoke_sessions(&self, _: &[SessionId], _: TimeDelta) -> Result<(), AppError> {
+        Err(unreachable())
+    }
+
+    async fn revoke_principal(&self, _: Uuid, _: TimeDelta) -> Result<(), AppError> {
+        Err(unreachable())
+    }
+
+    async fn is_revoked(&self, _: Uuid, _: Option<SessionId>) -> Result<bool, AppError> {
+        Err(unreachable())
+    }
+}
+
 /// The use cases on in-memory adapters and a fixed clock, with this server
 /// keeping the accounts. The authorizer allows everything, and records what
 /// it was asked.
@@ -212,6 +234,7 @@ impl Harness {
             service_accounts: Arc::new(store.clone()),
             client_secrets: Arc::new(store.clone()),
             grants: grants.clone(),
+            revoked_tokens: Arc::new(InMemoryRevokedTokens::default()),
             clock: Arc::new(FixedClock(now)),
         };
         Self {
@@ -280,6 +303,30 @@ impl Harness {
             .execute(&self.admin(), service_account_id, Some(days))
             .await
             .unwrap()
+    }
+
+    /// The same use cases and stores, with a list of revoked tokens that
+    /// cannot be reached.
+    pub fn with_revocations_unreachable(&self) -> IdentityUseCases {
+        let ports = IdentityPorts {
+            revoked_tokens: Arc::new(UnreachableRevokedTokens),
+            ..self.ports.clone()
+        };
+        IdentityUseCases::new(&ports, SessionSettings::default())
+    }
+
+    /// An access token with these claims, signed as the use cases sign.
+    pub fn sign(&self, claims: &AccessClaims) -> String {
+        self.ports.access_tokens.sign(claims).unwrap()
+    }
+
+    /// Whether the access token gets an actor.
+    pub async fn works(&self, access_token: &str) -> bool {
+        self.use_cases
+            .authenticate
+            .execute(access_token)
+            .await
+            .is_ok()
     }
 
     /// The same use cases and stores, `later` than the harness's clock.

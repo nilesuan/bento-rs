@@ -97,13 +97,42 @@ async fn refresh_tokens_rotate_and_revoke(store: &dyn RefreshTokenRepository) {
         .expect("stored");
     assert_eq!(untouched.state(now), RefreshTokenState::Active);
 
-    store.revoke_all(user_id, now).await.expect("revoke all");
+    // Both sessions issued tokens at `now`, so the access tokens of both
+    // may still work: the one revoked before is named again.
+    let by_id = |mut sessions: Vec<SessionId>| {
+        sessions.sort_by_key(|session| session.as_uuid());
+        sessions
+    };
+    let sessions = store
+        .revoke_all(user_id, now, now)
+        .await
+        .expect("revoke all");
+    assert_eq!(
+        by_id(sessions),
+        by_id(vec![session, other_session.session_id()])
+    );
     let everywhere = store
         .find(other_session.hash())
         .await
         .expect("find")
         .expect("stored");
     assert_eq!(everywhere.state(now), RefreshTokenState::Revoked);
+    let later = now + TimeDelta::seconds(1);
+    assert_eq!(
+        store
+            .revoke_all(user_id, later, later)
+            .await
+            .expect("revoke all again"),
+        [],
+        "no session issued a token since"
+    );
+    assert_eq!(
+        store
+            .revoke_all(Uuid::now_v7(), now, now)
+            .await
+            .expect("revoke a stranger's"),
+        []
+    );
 }
 
 async fn one_time_tokens_work_once(store: &dyn OneTimeTokenRepository) {
@@ -396,5 +425,108 @@ mod service_accounts {
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
         postgres(pool: PgPool) => PgServiceAccountStore::new(with_read_only_reader(pool));
+    }
+}
+
+mod revoked_tokens {
+    use std::time::Duration;
+
+    use chrono::TimeDelta;
+    use identity_domain::{RevokedTokens, SessionId};
+    use identity_infrastructure::{InMemoryRevokedTokens, RedisRevokedTokens};
+    use platform::cache::{RedisCache, redis_connection};
+    use uuid::Uuid;
+
+    kernel::contract_tests! {
+        checks: [
+            a_revoked_session_is_refused_and_no_other,
+            a_revoked_principal_is_refused_in_every_session_and_in_none,
+            entries_last_their_time_to_live_and_no_longer,
+            several_sessions_or_none_can_be_revoked_at_once,
+        ];
+
+        #[tokio::test]
+        in_memory() => InMemoryRevokedTokens::default();
+
+        #[tokio::test]
+        #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+        redis() => redis();
+    }
+
+    /// The Valkey of `docker-compose.yml`, on the writer alone, as
+    /// `server` gives it.
+    fn redis() -> RedisRevokedTokens {
+        let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
+        RedisRevokedTokens::new(RedisCache::new(
+            "the Valkey of docker-compose.yml",
+            connection.clone(),
+            connection,
+        ))
+    }
+
+    /// Entries are kept a minute at most, so a shared server forgets them.
+    const MINUTE: TimeDelta = TimeDelta::minutes(1);
+
+    async fn revoked(
+        list: &dyn RevokedTokens,
+        principal: Uuid,
+        session: Option<SessionId>,
+    ) -> bool {
+        list.is_revoked(principal, session).await.expect("ask")
+    }
+
+    async fn a_revoked_session_is_refused_and_no_other(list: &dyn RevokedTokens) {
+        let (user, session, other) = (Uuid::now_v7(), SessionId::new(), SessionId::new());
+        assert!(!revoked(list, user, Some(session)).await);
+
+        list.revoke_sessions(&[session], MINUTE)
+            .await
+            .expect("revoke");
+
+        assert!(revoked(list, user, Some(session)).await);
+        assert!(!revoked(list, user, Some(other)).await);
+        assert!(!revoked(list, user, None).await);
+    }
+
+    async fn a_revoked_principal_is_refused_in_every_session_and_in_none(list: &dyn RevokedTokens) {
+        let (principal, other) = (Uuid::now_v7(), Uuid::now_v7());
+
+        list.revoke_principal(principal, MINUTE)
+            .await
+            .expect("revoke");
+
+        assert!(revoked(list, principal, Some(SessionId::new())).await);
+        assert!(revoked(list, principal, None).await);
+        assert!(!revoked(list, other, Some(SessionId::new())).await);
+        assert!(!revoked(list, other, None).await);
+    }
+
+    async fn entries_last_their_time_to_live_and_no_longer(list: &dyn RevokedTokens) {
+        let (principal, session) = (Uuid::now_v7(), SessionId::new());
+        let ttl = TimeDelta::milliseconds(300);
+        list.revoke_sessions(&[session], ttl).await.expect("revoke");
+        list.revoke_principal(principal, ttl).await.expect("revoke");
+        assert!(revoked(list, Uuid::now_v7(), Some(session)).await);
+        assert!(revoked(list, principal, None).await);
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        assert!(!revoked(list, Uuid::now_v7(), Some(session)).await);
+        assert!(!revoked(list, principal, None).await);
+    }
+
+    async fn several_sessions_or_none_can_be_revoked_at_once(list: &dyn RevokedTokens) {
+        list.revoke_sessions(&[], MINUTE)
+            .await
+            .expect("revoke none");
+        let sessions = [SessionId::new(), SessionId::new()];
+
+        list.revoke_sessions(&sessions, MINUTE)
+            .await
+            .expect("revoke two");
+
+        for session in sessions {
+            assert!(revoked(list, Uuid::now_v7(), Some(session)).await);
+        }
     }
 }

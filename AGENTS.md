@@ -177,7 +177,7 @@ Set `OTEL_EXPORTER_OTLP_ENDPOINT`, with the backend's key in `OTEL_EXPORTER_OTLP
 
 ### Cache something
 
-Caching is an adapter's concern: wrap the port in an adapter that takes the module's `Arc<dyn platform::cache::Cache>`, as `orders_infrastructure::CachedCustomerDirectory` does. Cache only what can go stale safely or not at all, and treat a cache error as a miss. Add the wrapper to the port's contract, and give it `resources.module("<module>")?.cache` in `Modules::postgres` and a `MemoryCache` in `Modules::in_memory`.
+Caching is an adapter's concern: wrap the port in an adapter that takes the module's `Arc<dyn platform::cache::Cache>`, as `orders_infrastructure::CachedCustomerDirectory` does. Cache only what can go stale safely or not at all, and treat a cache error as a miss. Add the wrapper to the port's contract, and give it `resources.module("<module>")?.cache` in `Modules::postgres` and a `MemoryCache` in `Modules::in_memory`. What must not be lost before it expires, such as the identity module's revoked tokens, is not a cache: an adapter runs commands on the module's `cache_server` and treats an error as an error ([ADR 0026](docs/adr/0026-revoke-access-tokens.md)).
 
 ### Add a module
 

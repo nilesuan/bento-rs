@@ -1,9 +1,9 @@
 //! Signing up, signing in, sessions, email links and access tokens.
 
-use axum::http::{Method, StatusCode};
+use axum::http::{Method, StatusCode, header};
 use serde_json::json;
 
-use crate::support::{PASSWORD, TestApp};
+use crate::support::{PASSWORD, TestApp, TestUser};
 
 #[tokio::test]
 async fn signing_up_returns_a_session_that_is_never_cached() {
@@ -93,13 +93,22 @@ async fn refresh_tokens_rotate_and_a_reused_one_ends_the_session() {
         StatusCode::UNAUTHORIZED,
         "the session was revoked"
     );
+    let me = app.get_as(&refreshed, "/api/v1/users/me").await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED, "its access tokens too");
 }
 
 #[tokio::test]
-async fn signing_out_ends_the_session() {
+async fn signing_out_ends_the_session_and_its_access_tokens_at_once() {
     let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
+    let elsewhere = app.sign_in("ada@example.com", PASSWORD).await;
+    assert_eq!(elsewhere.status, StatusCode::OK);
+    let elsewhere = elsewhere.body["accessToken"].as_str().expect("a token");
     let body = json!({ "refreshToken": ada.refresh_token });
+    assert_eq!(
+        app.get_as(&ada, "/api/v1/users/me").await.status,
+        StatusCode::OK
+    );
 
     let signed_out = app.post("/api/v1/auth/sign-out", body.clone()).await;
     assert_eq!(signed_out.status, StatusCode::NO_CONTENT);
@@ -108,6 +117,18 @@ async fn signing_out_ends_the_session() {
 
     let refreshed = app.post("/api/v1/auth/refresh", body).await;
     assert_eq!(refreshed.status, StatusCode::UNAUTHORIZED);
+    let me = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED, "{me:?}");
+    assert_eq!(
+        me.headers[header::WWW_AUTHENTICATE],
+        r#"Bearer error="invalid_token""#
+    );
+    let other_session = TestUser::with_token("ada@example.com", elsewhere.to_owned());
+    assert_eq!(
+        app.get_as(&other_session, "/api/v1/users/me").await.status,
+        StatusCode::OK,
+        "another session goes on"
+    );
 }
 
 #[tokio::test]
@@ -210,6 +231,11 @@ async fn passwords_are_reset_through_the_emailed_link() {
         old_session.status,
         StatusCode::UNAUTHORIZED,
         "signed out everywhere"
+    );
+    assert_eq!(
+        app.get_as(&ada, "/api/v1/users/me").await.status,
+        StatusCode::UNAUTHORIZED,
+        "access tokens included"
     );
 }
 

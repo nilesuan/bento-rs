@@ -46,6 +46,13 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - service accounts hold roles, join groups and have policies attached, as users do. Each holds the implicit role `service`, whose `IdentitySelfService` lets it see itself and rotate its own secrets;
   - `/api/v1/service-accounts`, with their secrets, roles, groups and policies, and the same over GraphQL. Deleting a service account takes its secrets, roles, groups and policies with it;
   - a group's member can be a service account, so `addGroupMember` and `removeGroupMember` take `memberId` in place of #23's `userId`, and an unknown member is `access.unknown_principal`.
+- **Signing out stops access tokens at once** (#25, [ADR 0026](docs/adr/0026-revoke-access-tokens.md)):
+  - access tokens carry their session in `sid`: a user's session, or the client secret that bought a service account's token;
+  - signing out, a password reset and a reused refresh token stop the session's access tokens at once, revoking a client secret stops the tokens it bought, and deleting a service account stops all of its own;
+  - every request with a token asks a list of revoked tokens, kept in Redis on the identity module's cache server (`IDENTITY_CACHE_URL` or `CACHE_URL`), each entry until the tokens it stops have expired. Without a cache server, the list is in memory, which suits one instance;
+  - while the list cannot answer, requests with a token fail with 500 rather than let a revoked token in.
+
+  With more than one instance, a deployment needs `CACHE_URL` or `IDENTITY_CACHE_URL`, on a server set to `maxmemory-policy noeviction` ([KI-18](docs/product/known-issues.md)).
 
 ### Changed
 

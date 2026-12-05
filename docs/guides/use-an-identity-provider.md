@@ -168,7 +168,7 @@ Going back to `builtin` works the other way round: the users are still here, and
 
 ## Tokens are not revoked
 
-The API checks a token by itself, so a token keeps working until it expires, even after its user has signed out or been blocked at the provider. Keep tokens short-lived, an hour or less, as Firebase's and Cognito's are by default. Roles and policies, by contrast, apply from the next request.
+The API checks a provider's token by itself, so the token keeps working until it expires, even after its user has signed out or been blocked at the provider. The tokens this server signs are different: their sessions can be ended, which stops them at once ([ADR 0026](../adr/0026-revoke-access-tokens.md)). Keep tokens short-lived, an hour or less, as Firebase's and Cognito's are by default. Roles and policies, by contrast, apply from the next request.
 
 ## Keys and outages
 

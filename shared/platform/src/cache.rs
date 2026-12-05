@@ -188,6 +188,34 @@ impl RedisCache {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
+    /// Runs any command on the writer, as the cache's own commands run:
+    /// within [`TIMEOUT`](Self::TIMEOUT), and failing at once during a
+    /// [`PAUSE`](Self::PAUSE). For what an adapter keeps in the cache
+    /// server that is not a cache, such as the identity module's revoked
+    /// tokens: such an adapter treats an error as an error, never as a
+    /// miss, and builds this cache on the writer alone, so that it never
+    /// reads a replica that has not caught up.
+    pub async fn command<T: FromRedisValue>(&self, command: Cmd) -> Result<T, AppError> {
+        self.run(&self.writer, command).await
+    }
+
+    /// The server's `maxmemory-policy`, such as `noeviction` or
+    /// `allkeys-lru`, if it says. Managed services may refuse `CONFIG`,
+    /// so this is asked outside the pause after failures: a refusal is no
+    /// outage. `None` when the server does not say.
+    pub async fn eviction_policy(&self) -> Option<String> {
+        let mut command = redis::cmd("CONFIG");
+        command.arg("GET").arg("maxmemory-policy");
+        let reply = tokio::time::timeout(
+            Self::TIMEOUT,
+            command.query_async::<Vec<String>>(&mut self.writer.clone()),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        reply.into_iter().nth(1)
+    }
+
     /// Runs `command` on `connection`, unless the cache is paused.
     async fn run<T: FromRedisValue>(
         &self,

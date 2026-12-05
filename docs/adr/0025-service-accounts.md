@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-05
+- Amended by [0026](0026-revoke-access-tokens.md): revoking a client secret, or deleting a service account, stops the access tokens it bought at once
 
 ## Context
 

@@ -2,7 +2,7 @@
 //! terms. `identity-infrastructure` implements each one.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use kernel::{AppError, Page, PageRequest};
 use uuid::Uuid;
 
@@ -40,8 +40,16 @@ pub trait RefreshTokenRepository: Send + Sync {
     ) -> Result<(), AppError>;
 
     /// Revokes every token of every session of the user: signs them out
-    /// everywhere.
-    async fn revoke_all(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError>;
+    /// everywhere. Returns the sessions that issued a token at or after
+    /// `issued_since`, whether this call revoked them or an earlier one
+    /// did: those whose access tokens may still work. Pass the time
+    /// before which every access token has expired.
+    async fn revoke_all(
+        &self,
+        user_id: Uuid,
+        at: DateTime<Utc>,
+        issued_since: DateTime<Utc>,
+    ) -> Result<Vec<SessionId>, AppError>;
 }
 
 /// Where the tokens in email links are kept (Postgres and in-memory).
@@ -90,10 +98,24 @@ pub enum Subject {
     ServiceAccount(Uuid),
 }
 
+impl Subject {
+    /// The user's or the service account's id.
+    pub fn id(self) -> Uuid {
+        match self {
+            Self::User(id) | Self::ServiceAccount(id) => id,
+        }
+    }
+}
+
 /// What an access token says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessClaims {
     pub subject: Subject,
+    /// What revoking stops the token by (`sid`): a user's session, or the
+    /// client secret a service account bought the token with. `None` only
+    /// in a token signed before tokens carried it, which a session's end
+    /// cannot stop; it expires within the access tokens' lifetime.
+    pub session: Option<SessionId>,
     pub issued_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
@@ -105,6 +127,34 @@ pub trait AccessTokens: Send + Sync {
     /// The claims of a token this server signed, or `None` for any other
     /// string. Does not check expiry: use cases do, with their clock.
     fn read(&self, token: &str) -> Option<AccessClaims>;
+}
+
+/// The access tokens refused before they expire: those of a session that
+/// ended, of a client secret that was revoked, and of a service account
+/// that was deleted (ADR 0026). Each entry is kept for the time to live it
+/// is given: until every token it stops has expired.
+///
+/// Unlike a cache, it must never forget an entry early, and must fail
+/// rather than answer when it cannot tell: a forgotten entry lets a
+/// revoked token back in. Every instance of the server must share it:
+/// `RedisRevokedTokens` does; `InMemoryRevokedTokens` is for one instance.
+#[async_trait]
+pub trait RevokedTokens: Send + Sync {
+    /// Refuses the access tokens of each of `sessions` for `ttl`.
+    async fn revoke_sessions(&self, sessions: &[SessionId], ttl: TimeDelta)
+    -> Result<(), AppError>;
+
+    /// Refuses every access token that names `principal` for `ttl`.
+    async fn revoke_principal(&self, principal: Uuid, ttl: TimeDelta) -> Result<(), AppError>;
+
+    /// Whether a token that names `principal`, of `session`, is refused.
+    /// Fails when the answer cannot be had, and the token must then be
+    /// refused too.
+    async fn is_revoked(
+        &self,
+        principal: Uuid,
+        session: Option<SessionId>,
+    ) -> Result<bool, AppError>;
 }
 
 /// Checks the tokens of an identity provider (`OidcTokens`, over OpenID

@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use identity_domain::{
-    AccessClaims, AccessTokens, ClientSecretRepository, IdentityError, Subject, TokenHash,
+    AccessClaims, AccessTokens, ClientSecretRepository, IdentityError, SessionId, Subject,
+    TokenHash,
 };
 use kernel::{AppError, Clock};
 use uuid::Uuid;
@@ -57,6 +58,8 @@ impl IssueServiceToken {
         let ttl = self.settings.access_token_ttl;
         let access_token = self.access_tokens.sign(&AccessClaims {
             subject: Subject::ServiceAccount(id),
+            // Revoking the secret stops the tokens it bought.
+            session: Some(SessionId::from_uuid(secret.id())),
             issued_at: now,
             expires_at: now + ttl,
         })?;

@@ -36,7 +36,7 @@ pub use password::{Password, PasswordHash};
 pub use ports::{
     AccessClaims, AccessTokens, Account, ClientSecretRepository, CredentialRepository, EmailOutbox,
     ExternalIdentityRepository, ExternalTokens, IdentityMailer, OneTimeTokenRepository,
-    OutgoingEmail, PasswordHasher, PrincipalGrants, RefreshTokenRepository,
+    OutgoingEmail, PasswordHasher, PrincipalGrants, RefreshTokenRepository, RevokedTokens,
     ServiceAccountRepository, Subject, UserAccounts,
 };
 pub use service_account::{ClientSecret, ServiceAccount};

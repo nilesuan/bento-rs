@@ -13,13 +13,22 @@ use crate::IdentityPorts;
 /// How long tokens live. `server` reads them from the configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionSettings {
-    /// Also the longest a sign-out takes to reach a client that already
-    /// holds an access token: tokens are not checked against storage. Role
-    /// and policy changes apply at once, since the authorizer reads them on
-    /// every request.
+    /// How long an access token works, unless its session ends, its client
+    /// secret is revoked or its service account is deleted first: each
+    /// stops it at once (ADR 0026). Role and policy changes apply at once
+    /// too, since the authorizer reads them on every request.
     pub access_token_ttl: TimeDelta,
     /// How long a session lasts without being used.
     pub refresh_token_ttl: TimeDelta,
+}
+
+impl SessionSettings {
+    /// How long a revocation is kept: until every access token it refuses
+    /// has expired. A minute more covers a token issued by a request that
+    /// raced the revocation, and clocks that differ a little.
+    pub fn revocation_ttl(&self) -> TimeDelta {
+        self.access_token_ttl + TimeDelta::minutes(1)
+    }
 }
 
 impl Default for SessionSettings {
@@ -86,6 +95,7 @@ impl SessionIssuer {
         let now = self.clock.now();
         let access_token = self.access_tokens.sign(&AccessClaims {
             subject: Subject::User(user_id),
+            session: Some(session_id),
             issued_at: now,
             expires_at: now + self.settings.access_token_ttl,
         })?;

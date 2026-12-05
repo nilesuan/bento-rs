@@ -148,7 +148,8 @@ impl IdentityMutation {
         Ok(session.into())
     }
 
-    /// Ends the session the refresh token belongs to. Always true.
+    /// Ends the session the refresh token belongs to, and stops its access
+    /// tokens at once. Always true.
     async fn sign_out(&self, refresh_token: String) -> Result<bool> {
         self.accounts()?
             .sign_out

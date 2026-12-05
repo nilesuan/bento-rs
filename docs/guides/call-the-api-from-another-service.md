@@ -130,7 +130,7 @@ The service rotates its own secrets on a schedule, with its own access token: `I
 4. **Create the next secret:** `POST /api/v1/service-accounts/{id}/secrets`. A third answers 409 `identity.too_many_client_secrets`.
 5. **Store it** in the secret store, as the current secret.
 6. **Switch to it.** Get access tokens with the new secret. Wait until every copy of the service has read it from the store.
-7. **Revoke the old secret.** It stops working at once. Access tokens already bought with it work until they expire.
+7. **Revoke the old secret.** It stops working at once, and so do the access tokens bought with it: switch every copy before this step.
 
 If the service stops at any step, the old secret still works, so the next run starts over safely. Over GraphQL the fields are `clientSecrets`, `createClientSecret` and `revokeClientSecret`.
 
@@ -140,7 +140,7 @@ An admin can do the same for any service account: rotate a leaked secret, or rev
 
 - **Revoke a secret** with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`. The secret stops working at once.
 - **Delete the service account** with `DELETE /api/v1/service-accounts/{id}`. That deletes its secrets, and takes away its roles, groups and policies.
-- **Tokens outlive both for a while.** Access tokens already issued work until they expire, 15 minutes by default. After a deletion they carry only what `service` allows.
+- **Their access tokens stop at once too**, on every instance that shares the list of revoked tokens ([ADR 0026](../adr/0026-revoke-access-tokens.md)): those a revoked secret bought, and all of a deleted service account's.
 
 When a secret may have leaked:
 1. Revoke it.

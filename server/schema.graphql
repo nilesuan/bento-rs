@@ -260,7 +260,8 @@ type Mutation {
 	"""
 	refreshSession(refreshToken: String!): Session!
 	"""
-	Ends the session the refresh token belongs to. Always true.
+	Ends the session the refresh token belongs to, and stops its access
+	tokens at once. Always true.
 	"""
 	signOut(refreshToken: String!): Boolean!
 	"""

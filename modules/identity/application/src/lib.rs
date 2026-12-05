@@ -39,7 +39,7 @@ use std::sync::Arc;
 use identity_domain::{
     AccessTokens, ClientSecretRepository, CredentialRepository, ExternalIdentityRepository,
     ExternalTokens, IdentityError, IdentityMailer, OneTimeTokenRepository, PasswordHasher,
-    PrincipalGrants, RefreshTokenRepository, ServiceAccountRepository, UserAccounts,
+    PrincipalGrants, RefreshTokenRepository, RevokedTokens, ServiceAccountRepository, UserAccounts,
 };
 use kernel::{AppError, Authorizer, Clock};
 
@@ -81,6 +81,9 @@ pub struct IdentityPorts {
     pub client_secrets: Arc<dyn ClientSecretRepository>,
     /// What deleted service accounts were given to do, to take away.
     pub grants: Arc<dyn PrincipalGrants>,
+    /// The access tokens refused before they expire. Every instance of the
+    /// server must share it (ADR 0026).
+    pub revoked_tokens: Arc<dyn RevokedTokens>,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -168,10 +171,10 @@ impl ServiceAccountUseCases {
             list_service_accounts: ListServiceAccounts::new(ports),
             create_service_account: CreateServiceAccount::new(ports),
             get_service_account: GetServiceAccount::new(ports),
-            delete_service_account: DeleteServiceAccount::new(ports),
+            delete_service_account: DeleteServiceAccount::new(ports, settings),
             list_client_secrets: ListClientSecrets::new(ports),
             create_client_secret: CreateClientSecret::new(ports),
-            revoke_client_secret: RevokeClientSecret::new(ports),
+            revoke_client_secret: RevokeClientSecret::new(ports, settings),
             issue_service_token: IssueServiceToken::new(ports, settings),
         }
     }
@@ -197,11 +200,11 @@ impl AccountUseCases {
             sign_up: SignUp::new(ports, settings),
             sign_in: SignIn::new(ports, settings),
             refresh_session: RefreshSession::new(ports, settings),
-            sign_out: SignOut::new(ports),
+            sign_out: SignOut::new(ports, settings),
             verify_email: VerifyEmail::new(ports),
             resend_email_verification: ResendEmailVerification::new(ports),
             request_password_reset: RequestPasswordReset::new(ports),
-            reset_password: ResetPassword::new(ports),
+            reset_password: ResetPassword::new(ports, settings),
         }
     }
 }

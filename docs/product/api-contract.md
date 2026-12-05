@@ -49,7 +49,7 @@ The third column is the action that the use case asks for ([what they may do](..
 | `POST /auth/sign-up` | `signUp` | Public | 201 session | 409 `users.email_taken`; 422 `identity.weak_password`, `users.invalid_email`, `users.invalid_name` |
 | `POST /auth/sign-in` | `signIn` | Public | 200 session | 401 `identity.invalid_credentials` |
 | `POST /auth/refresh` | `refreshSession` | Public | 200 session | 401 `identity.invalid_refresh_token` |
-| `POST /auth/sign-out` | `signOut` | Public | 204, even for an unknown token | — |
+| `POST /auth/sign-out` | `signOut` | Public | 204, even for an unknown token. The session's access tokens stop at once | — |
 | `POST /auth/verify-email` | `verifyEmail` | Public | 204 | 422 `identity.invalid_link` |
 | `POST /auth/resend-verification` | `resendEmailVerification` | Signed in | 204 | — |
 | `POST /auth/request-password-reset` | `requestPasswordReset` | Public | 202, account or not | — |
@@ -233,7 +233,8 @@ No route reads an `Idempotency-Key` header.
 ### Consistency
 
 - Lists may lag behind writes when they read from a replica ([databases](../architecture.md#databases-and-caches-per-module)).
-- Access tokens, a provider's too, work until they expire, even after signing out ([tokens are not revoked](../guides/use-an-identity-provider.md#tokens-are-not-revoked)).
+- Access tokens this server signs stop at once when their session ends, at sign-out, a password reset or a reused refresh token, when the client secret that bought them is revoked, and when their service account is deleted. A revoked token gets the 401 of an expired one ([ADR 0026](../adr/0026-revoke-access-tokens.md)). A provider's work until they expire ([tokens are not revoked](../guides/use-an-identity-provider.md#tokens-are-not-revoked)).
+- A request with an access token fails with 500 while the list of revoked tokens cannot be read, rather than let a revoked token in. Requests without one, signing in and refreshing among them, are not affected.
 - Sign-up is not one transaction: if it fails after creating the user, a repeat gets 409, and a password reset repairs the account ([sign_up.rs](../../modules/identity/application/src/sign_up.rs)).
 - Role, policy and rollout changes apply from the next request. Emails may arrive twice ([notifications](../architecture.md#notifications)).
 

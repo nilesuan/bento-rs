@@ -120,7 +120,7 @@ A job that died because "no module declares the job kind … any more" ran on an
 | Down | What the service does | What to do |
 |---|---|---|
 | Postgres, also the queue with `JOBS_QUEUE=postgres` | No command starts. Requests that need it fail with 500, or 503 at the timeout. `/health/ready` answers 503 everywhere, even if only a reader is down. Features read as off, and the workers log errors. The pools reconnect by themselves | If only a reader is down, unset `DATABASE_READ_URL`, or the module's own, and restart. Set it again later |
-| The cache, for the orders example only | Requests are slower: "the cache failed; it is skipped for 5s at a time until it answers" | Nothing |
+| The cache server, `CACHE_URL` or `IDENTITY_CACHE_URL` | Every request with an access token fails with 500, since the list of revoked tokens cannot be read; signing in and refreshing work, but their tokens fail too. Orders are slower: "the cache failed; it is skipped for 5s at a time until it answers" | Bring the server back. Last resort, if it stays down: unset the identity module's URL and restart. Each instance then keeps its own list, empty: tokens revoked before work again for up to 15 minutes, and a sign-out reaches only one instance ([KI-18](known-issues.md)). Set it again once it answers |
 | The blob store | Uploads and downloads fail with 500. `files:DeleteContent` jobs are retried, then die | Afterwards, RB-05 |
 | The mail provider | Emails are queued, and retried after 1, 2, 4 and 8 minutes, so an outage over about 15 minutes fails them. A refusal fails one at once | Optionally, switch `MAIL_TRANSPORT` to a second provider, and restart the workers. Afterwards, RB-06 |
 | SQS or RabbitMQ | With RabbitMQ, no command but `migrate` starts. Queuing fails, leaving deleted files' contents behind: "could not queue the removal of a deleted file's content; it is left behind" | Afterwards, delete the keys that those warnings name ([KI-07](known-issues.md)) |
@@ -137,7 +137,7 @@ Do not restart or add instances while Postgres, RabbitMQ or the identity provide
 | Secret | Used by | Old and new together? |
 |---|---|---|
 | Database URLs | Every process | With a second role, if the database allows it |
-| Cache URL passwords | `serve`, for the orders example | Depends on the server |
+| Cache URL passwords | `serve`: the list of revoked tokens, and the orders example | Depends on the server; while instances disagree, a sign-out may not reach them all |
 | `AUTH_JWT_SECRET` | `serve`, and any command with built-in accounts | No: new instances refuse old tokens |
 | `MAIL_API_KEY`, `MAIL_SMTP_URL` passwords | The workers | Depends on the provider |
 | `AWS_*` keys | Every process, with `s3` or `sqs` | Depends on the account |

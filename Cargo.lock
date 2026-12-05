@@ -2666,6 +2666,7 @@ dependencies = [
  "jsonwebtoken",
  "kernel",
  "platform",
+ "redis",
  "reqwest",
  "serde",
  "serde_json",

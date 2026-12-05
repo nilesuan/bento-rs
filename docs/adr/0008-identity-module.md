@@ -5,6 +5,7 @@
 - Amended by [0014](0014-independent-modules.md): identity reaches users and notifications through bridges in the server, and writes its emails itself (`EmailIdentityMailer`)
 - Amended by [0015](0015-identity-providers.md): an identity provider can keep the accounts instead (`AUTH_PROVIDER=oidc`)
 - Amended by [0025](0025-service-accounts.md): programs sign in as service accounts, trading a client secret for an access token at an OAuth token endpoint
+- Amended by [0026](0026-revoke-access-tokens.md): signing out, a password reset and a reused refresh token stop the session's access tokens at once, through a list of revoked tokens in Redis that every token is checked against
 
 ## Context
 

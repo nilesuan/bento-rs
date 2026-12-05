@@ -18,14 +18,16 @@ use identity_application::{
 };
 use identity_domain::{
     ClientSecretRepository, CredentialRepository, ExternalIdentityRepository,
-    OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository, ServiceAccountRepository,
+    OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository, RevokedTokens,
+    ServiceAccountRepository,
 };
 use identity_infrastructure::{
     Argon2PasswordHasher, EmailIdentityMailer, InMemoryCredentialRepository,
     InMemoryExternalIdentityRepository, InMemoryOneTimeTokenRepository,
-    InMemoryRefreshTokenRepository, InMemoryServiceAccountStore, JwtAccessTokens, OidcSettings,
-    OidcTokens, PgCredentialRepository, PgExternalIdentityRepository, PgOneTimeTokenRepository,
-    PgRefreshTokenRepository, PgServiceAccountStore,
+    InMemoryRefreshTokenRepository, InMemoryRevokedTokens, InMemoryServiceAccountStore,
+    JwtAccessTokens, OidcSettings, OidcTokens, PgCredentialRepository,
+    PgExternalIdentityRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository,
+    PgServiceAccountStore, RedisRevokedTokens,
 };
 use jobs_application::JobsUseCases;
 use jobs_domain::{DeadJobRepository, JobCatalog, JobQueue};
@@ -39,7 +41,7 @@ use orders_application::OrdersUseCases;
 use orders_domain::{CustomerDirectory, OrderRepository};
 use orders_infrastructure::{CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository};
 use platform::{
-    cache::{Cache, MemoryCache},
+    cache::{Cache, MemoryCache, RedisCache},
     config::{AuthConfig, Config},
     database::Database,
     resources::Resources,
@@ -218,17 +220,19 @@ struct Adapters {
     external_identities: Arc<dyn ExternalIdentityRepository>,
     service_accounts: Arc<dyn ServiceAccountRepository>,
     client_secrets: Arc<dyn ClientSecretRepository>,
+    revoked_tokens: Arc<dyn RevokedTokens>,
     job_queue: Arc<dyn JobQueue>,
     dead_jobs: Arc<dyn DeadJobRepository>,
 }
 
 impl Modules {
     /// Production wiring: each module's Postgres stores on its database,
-    /// and its cache, from `resources`; Argon2 with the recommended
-    /// settings, `email` to send email, `blobs` to keep file contents and
-    /// `job_queue` for jobs to wait in (dead jobs stay in the jobs module's
-    /// database). Installs the built-in roles and policies, so the
-    /// migrations must have run.
+    /// and its cache, from `resources`; revoked access tokens on the
+    /// identity module's cache server, or in memory without one; Argon2
+    /// with the recommended settings, `email` to send email, `blobs` to
+    /// keep file contents and `job_queue` for jobs to wait in (dead jobs
+    /// stay in the jobs module's database). Installs the built-in roles and
+    /// policies, so the migrations must have run.
     pub async fn postgres(
         resources: &Resources,
         email: Arc<dyn EmailSender>,
@@ -263,6 +267,7 @@ impl Modules {
             external_identities: Arc::new(PgExternalIdentityRepository::new(identity)),
             service_accounts: Arc::new(service_accounts.clone()),
             client_secrets: Arc::new(service_accounts),
+            revoked_tokens: revoked_tokens(resources.module("identity")?.cache_server).await,
             job_queue,
             dead_jobs: Arc::new(PgDeadJobRepository::new(database("jobs")?)),
         };
@@ -310,6 +315,7 @@ impl Modules {
             external_identities: Arc::new(InMemoryExternalIdentityRepository::default()),
             service_accounts: Arc::new(service_accounts.clone()),
             client_secrets: Arc::new(service_accounts),
+            revoked_tokens: Arc::new(InMemoryRevokedTokens::default()),
             job_queue: Arc::new(InMemoryJobQueue::default()),
             dead_jobs: Arc::new(InMemoryDeadJobRepository::default()),
         };
@@ -455,6 +461,7 @@ impl Modules {
                         service_accounts: adapters.service_accounts,
                         client_secrets: adapters.client_secrets,
                         grants,
+                        revoked_tokens: adapters.revoked_tokens,
                         clock,
                     },
                     *sessions,
@@ -495,6 +502,31 @@ impl Modules {
             user_directory,
         })
     }
+}
+
+/// The list of revoked access tokens (ADR 0026): on the identity module's
+/// cache server, which every instance shares, or in this process's memory
+/// when there is none. Warns when the server may evict entries, which
+/// would let revoked tokens back in.
+async fn revoked_tokens(cache_server: Option<RedisCache>) -> Arc<dyn RevokedTokens> {
+    let Some(server) = cache_server else {
+        tracing::info!(
+            "revoked access tokens are kept in this process: with more than one instance, \
+             set CACHE_URL or IDENTITY_CACHE_URL so that every instance refuses them"
+        );
+        return Arc::new(InMemoryRevokedTokens::default());
+    };
+    match server.eviction_policy().await.as_deref() {
+        None | Some("noeviction") => {}
+        Some(policy) => tracing::warn!(
+            policy,
+            "the identity module's cache server may evict keys when it runs out of memory, \
+             and a revoked access token whose entry is evicted works again until it expires: \
+             set maxmemory-policy to noeviction, or give the module a server of its own \
+             (IDENTITY_CACHE_URL)"
+        ),
+    }
+    Arc::new(RedisRevokedTokens::new(server))
 }
 
 /// Every module, by name, with its migrations, in the order they run.

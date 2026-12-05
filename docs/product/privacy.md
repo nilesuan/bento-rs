@@ -25,6 +25,7 @@ Database readers see every table; "No API" means only they do.
 | Account: address, name, id, sign-up time | Sign-up, or a provider's first token | Sign-in, lookup, email; name only in emails and responses | `users.users` | The user, `support`, `admin` | Email relay or API | Indefinite | None |
 | Credential: Argon2id hash; confirmed, created, updated times | The person | Sign-in; confirmation | `identity.credentials` | No API | None | Indefinite | None; resets replace it |
 | Sessions: refresh-token hashes, ids, times | Sign-in, refresh | Staying signed in; catching reuse | `identity.refresh_tokens` | No API | None | Rows kept; a session ends at sign-out, reuse, a reset, or its last token's expiry (30 days by default) | None |
+| Revoked sessions, client secrets and service accounts: ids only | Sign-out, reset, reuse, revocation, deletion | Refusing their access tokens at once ([ADR 0026](../adr/0026-revoke-access-tokens.md)) | Redis, on the identity module's cache server; memory without one | No API | None | Gone after the access tokens' lifetime and a minute | None |
 | Email-link tokens: hash, user id, purpose, times | Sign-up; link and reset requests | Proving the address is theirs | `identity.one_time_tokens` | No API | None | Never deleted; one use within 48 hours (verification) or 1 hour (reset) | None |
 | Provider identity: issuer, subject, user id, time | The provider's first token | Finding users by token, not address | `identity.external_identities` | No API | None | Indefinite, even after removal at the provider | None |
 | Access token: user id, issuer, times | Signed at sign-in, refresh | Lookup-free authentication | The client only | The client | None | 15 minutes by default | Expiry |
@@ -51,7 +52,7 @@ Database readers see every table; "No API" means only they do.
 | What | Can it be deleted? |
 |---|---|
 | A user | No. Nothing in the API, commands or repositories deletes a user, so their credential, sessions, link tokens, provider link, orders and emails stay too. Only SQL removes them, schema by schema (no foreign key crosses modules; [KI-16](known-issues.md)) |
-| A session | It can be ended, not deleted: by sign-out, by a used token coming back, or, for all of them, by a password reset. The rows stay, and an access token already issued works until it expires |
+| A session | It can be ended, not deleted: by sign-out, by a used token coming back, or, for all of them, by a password reset. The rows stay; its access tokens stop at once |
 | An email-link token | It is used or it expires; it is never deleted. A successful reset voids the user's other reset links |
 | A file | Yes, by its owner or an admin, over REST (`DELETE /api/v1/files/{id}`) or GraphQL: the record at once, the content by a `files:DeleteContent` job (up to 10 tries, growing waits). Content stays if the job cannot be queued (logged, with the key) or dies (it waits as a dead job), or if an upload fails after storing it and its clean-up fails too. Nothing sweeps it ([KI-07](known-issues.md)) |
 | A notification | No. Pending, sent and failed emails stay, bodies and links included ([KI-04](known-issues.md)) |

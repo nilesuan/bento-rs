@@ -181,17 +181,29 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         Ok(())
     }
 
-    async fn revoke_all(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
-        sqlx::query(
-            "UPDATE identity.refresh_tokens SET revoked_at = $2 \
-             WHERE user_id = $1 AND revoked_at IS NULL",
+    async fn revoke_all(
+        &self,
+        user_id: Uuid,
+        at: DateTime<Utc>,
+        issued_since: DateTime<Utc>,
+    ) -> Result<Vec<SessionId>, AppError> {
+        // The update runs whether or not the query reads it, and the query
+        // sees the rows as they were: issued_at does not change.
+        let sessions: Vec<Uuid> = sqlx::query_scalar(
+            "WITH revoked AS ( \
+                 UPDATE identity.refresh_tokens SET revoked_at = $2 \
+                 WHERE user_id = $1 AND revoked_at IS NULL \
+             ) \
+             SELECT DISTINCT session_id FROM identity.refresh_tokens \
+             WHERE user_id = $1 AND issued_at >= $3",
         )
         .bind(user_id)
         .bind(at)
-        .execute(self.db.writer())
+        .bind(issued_since)
+        .fetch_all(self.db.writer())
         .await
         .map_err(AppError::internal)?;
-        Ok(())
+        Ok(sessions.into_iter().map(SessionId::from_uuid).collect())
     }
 }
 
