@@ -11,4 +11,5 @@ mod jobs;
 mod provider;
 mod rest;
 mod schema;
+mod service_accounts;
 mod support;

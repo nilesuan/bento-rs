@@ -12,8 +12,9 @@
 | Bridge | `server/src/bridges/*.rs` | one module's port, answered by another module: run against that module, in memory | nothing |
 | API | `server/tests/api/` | routes, status codes, wire format, error format, GraphQL | nothing |
 | Schema snapshot | `server/tests/api/schema.rs` | GraphQL contract changes are deliberate | nothing |
-| Binary | `server/tests/telemetry.rs` | the binary exports traces, metrics and logs over OTLP, as its environment says | `DATABASE_URL` |
+| Binary | `server/tests/telemetry.rs`, `server/tests/commands.rs` | the binary exports traces, metrics and logs over OTLP, as its environment says; `serve` and `work` stop at start where they cannot store files, and the one-off commands still run there | `DATABASE_URL` |
 | Architecture | `xtask/tests/architecture.rs` | the dependency rule and the migration layout | nothing |
+| Migrations | `xtask/tests/migrations.rs`, and `cargo xtask migrations` for a branch | each migration follows the [rules](guides/change-the-database-schema.md#the-check); a branch changes no merged migration. A rules check, not a proof: it accepts any `-- safe:` reason as written, so review still decides whether the running release keeps working | nothing |
 
 Test each behaviour at the lowest level that can show it. A validation rule, or what a policy allows, is a domain test. "A caller who may not read an order gets its 404" is a use-case test, with actors built by hand (`Actor::user(id)`) and a fake authorizer. "Sign-up with a taken email is a 409 with code `users.email_taken`" is an API test.
 
@@ -46,9 +47,12 @@ CI runs the tests with Postgres, S3, SQS, RabbitMQ and Redis, the ignored tests 
 | A shared crate, such as `shared/platform/` | Every crate that uses it, `server` and `xtask` | Built |
 | The root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `clippy.toml` or a workflow | Everything | Built |
 | The `Dockerfile` or `.dockerignore` | Nothing else | Built |
+| An `AGENTS.md` or `CLAUDE.md`, in any folder | `xtask`, whose architecture test checks them | Skipped |
 | The docs, or any other file outside every crate | Nothing | Skipped |
 
 `server` links every module, so it is checked whenever any module changes, and so is `xtask`, whose architecture test reads every crate's manifest. A push to `main` checks everything, and so does Run workflow (Actions, then CI) on any branch.
+
+CI's Migrations job runs `cargo xtask migrations` against the base of the pull request, whatever the change affects ([guide](guides/change-the-database-schema.md#the-check)).
 
 To see what CI will choose for your branch, run `cargo xtask affected --base <the branch it merges into>`. The default base is `origin/main`. It counts what you have not committed yet, and explains each file on stderr.
 
@@ -75,9 +79,11 @@ To see what CI will choose for your branch, run `cargo xtask affected --base <th
 - SQS tests run against the ElasticMQ of `docker-compose.yml`, each check in a queue that it creates. A broker keeps its own clock, so the job queue's contract gives each check a queue and its time: memory and Postgres are told the time, which moves on at once, and the SQS checks wait for real seconds (`Queue::told` and `Queue::live` in `modules/jobs/infrastructure/tests/contract.rs`). A contract that a broker must pass checks what every adapter keeps, and nothing more: no order, and a job may come more than once. They are `#[ignore]`d like the Postgres tests.
 - An adapter that calls a service over HTTP is tested against a fake of that service on 127.0.0.1, so it needs no network. The email providers' APIs run against `FakeApi` (`notifications-infrastructure`, `src/api/fake.rs`). It records every request and gives the answer it is told to: `answer(status, body)`, `answer_cut_short(status)` or `redirect_to(url)`. Check the exact request that each provider expects. Then check what each answer means: sent, tried again or failed at once.
 - RabbitMQ tests run against the RabbitMQ of `docker-compose.yml`, each check in a quorum queue of its own. A quorum queue is kept on disk, so each is deleted when its check ends, even one that failed (`Scratch`, in `modules/jobs/infrastructure/tests/support/mod.rs`). They wait for real seconds, as the SQS checks do, and are `#[ignore]`d like the Postgres tests.
-- The cache contract, `shared/platform/tests/cache.rs`, runs against `MemoryCache` and against the Valkey of `docker-compose.yml` on localhost:6379 (ignored by default), with keys of its own that expire within a minute.
+- The cache contract, `shared/platform/tests/cache.rs`, runs against `MemoryCache` and against the Valkey of `docker-compose.yml` on localhost:6379 (ignored by default), with keys of its own that expire within a minute. So does the contract of the list of revoked tokens, in `modules/identity/infrastructure/tests/contract.rs`.
 - A Postgres adapter in a contract gets a reader that refuses to write: `PgOrderRepository::new(with_read_only_reader(pool))`, from `platform::testing`. A write sent to the reader fails the check, and a list read from it shows that it only reads.
-- An adapter that needs a directory can make it in its constructor: `local() => LocalBlobStore::new(tempfile::tempdir().expect("…").path())…`. The macro keeps the temporaries of a constructor until the check returns, and the directory is then removed.
+- An adapter that needs a directory can make it in its constructor: `local() => LocalBlobStore::new(tempfile::tempdir().expect("…").path())`. The macro keeps the temporaries of a constructor until the check returns, and the directory is then removed.
+- A test that needs a directory it cannot write makes a new one of its own with `tempfile`, never at a path that something else could hold, and gives it mode 555, as `server/tests/commands.rs` does. Root writes whatever the mode says, so such a test returns without checking when it runs as root. CI runs as an ordinary user.
+- A test that runs the binary against Postgres gives it a database of its own, made from `DATABASE_URL`'s server and dropped when the test ends (`server/tests/support/database.rs`), so that the migrations and built-in policies it installs never reach a database that someone uses.
 - Postgres tests use `#[sqlx::test(migrator = "<crate>::MIGRATOR")]`, which gives each test a fresh database with the module's migrations, and `#[ignore = "needs DATABASE_URL; run with --include-ignored"]` so the default run needs no database.
 - Telemetry is tested against in-memory exporters: `opentelemetry_sdk`'s `testing` feature for spans, log records and metrics, and Sentry's `test` feature, whose `sentry::test::with_captured_events` keeps the events. Install the subscriber for one test only, with `set_default`, as `shared/platform/src/telemetry.rs` and `server/src/observability.rs` do. The binary's export is tested against a fake collector on 127.0.0.1.
 - `unwrap()` is fine in tests (see `clippy.toml`). Prefer `expect("what was expected")` in helpers, where the message helps.

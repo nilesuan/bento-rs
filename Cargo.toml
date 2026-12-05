@@ -17,10 +17,12 @@ members = [
     "modules/orders/application",
     "modules/orders/infrastructure",
     "modules/orders/api",
+    "modules/access/contracts",
     "modules/access/domain",
     "modules/access/application",
     "modules/access/infrastructure",
     "modules/access/api",
+    "modules/identity/contracts",
     "modules/identity/domain",
     "modules/identity/application",
     "modules/identity/infrastructure",
@@ -47,8 +49,9 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-# The floor set by sqlx 0.9. CI checks the workspace still builds with it.
-rust-version = "1.94"
+# The floor set by the AWS SDK crates; sqlx 0.9 needs 1.94. CI checks the
+# workspace still builds with it, reading the version from here (ADR 0023).
+rust-version = "1.94.1"
 license = "MIT"
 repository = "https://github.com/nilesuan/bento-rs"
 publish = false
@@ -67,10 +70,12 @@ orders-domain = { path = "modules/orders/domain" }
 orders-application = { path = "modules/orders/application" }
 orders-infrastructure = { path = "modules/orders/infrastructure" }
 orders-api = { path = "modules/orders/api" }
+access-contracts = { path = "modules/access/contracts" }
 access-domain = { path = "modules/access/domain" }
 access-application = { path = "modules/access/application" }
 access-infrastructure = { path = "modules/access/infrastructure" }
 access-api = { path = "modules/access/api" }
+identity-contracts = { path = "modules/identity/contracts" }
 identity-domain = { path = "modules/identity/domain" }
 identity-application = { path = "modules/identity/application" }
 identity-infrastructure = { path = "modules/identity/infrastructure" }
@@ -104,12 +109,12 @@ async-trait = "0.1.92"
 # aws-lc-rs, the TLS of the rest; the SDK's `rustls` feature would add the
 # older hyper 0.14 client. Profiles that sign in with SSO need aws-config's
 # `sso` feature.
-aws-config = { version = "1.8.18", default-features = false, features = [
+aws-config = { version = "1.13.4", default-features = false, features = [
     "behavior-version-latest",
     "default-https-client",
     "rt-tokio",
 ] }
-aws-sdk-sqs = { version = "1.102.0", default-features = false, features = [
+aws-sdk-sqs = { version = "1.123.0", default-features = false, features = [
     "behavior-version-latest",
     "default-https-client",
     "rt-tokio",
@@ -129,10 +134,12 @@ lapin = { version = "4.13.0", default-features = false, features = [
     "rustls-webpki-roots-certs",
     "tokio",
 ] }
+# No `pool`: a send that the worker gives up on at its deadline leaves its
+# connection mid-transaction, and a pool would hand that connection, and the
+# reply still on its way, to the next email. Each send opens its own.
 lettre = { version = "0.11.25", default-features = false, features = [
     "builder",
     "hostname",
-    "pool",
     "smtp-transport",
     "tokio1-rustls-tls",
 ] }
@@ -183,6 +190,7 @@ sentry = { version = "0.49.6", default-features = false, features = [
 ] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_urlencoded = "0.7.1"
 sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = [
     "chrono",

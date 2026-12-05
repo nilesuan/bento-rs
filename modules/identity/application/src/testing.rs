@@ -9,23 +9,85 @@ use std::{
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use identity_domain::{
-    Account, ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer, SecretToken,
-    UserAccounts,
+    AccessClaims, Account, ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer,
+    PrincipalGrants, RefreshToken, RefreshTokenRepository, RevokedTokens, SecretToken, SessionId,
+    TokenHash, UserAccounts,
 };
 use identity_infrastructure::{
     Argon2PasswordHasher, InMemoryCredentialRepository, InMemoryExternalIdentityRepository,
-    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, JwtAccessTokens,
+    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, InMemoryRevokedTokens,
+    InMemoryServiceAccountStore, JwtAccessTokens,
 };
-use kernel::{Actor, AppError, Clock, FixedClock, SystemClock};
+use kernel::{Actor, AppError, Clock, FixedClock, SystemClock, testing::FakeAuthorizer};
 use uuid::Uuid;
 
 use crate::{
-    AccountUseCases, IdentityPorts, IdentityUseCases, ProviderPorts, Session, SessionSettings,
-    SignInInput, SignUpInput,
+    AccountUseCases, IdentityPorts, IdentityUseCases, NewClientSecret, ProviderPorts,
+    ServiceAccountUseCases, Session, SessionSettings, SignInInput, SignUpInput,
 };
 
 /// The password every test user signs up with.
 pub const PASSWORD: &str = "correct horse battery staple";
+
+/// A [`RefreshTokenRepository`] that remembers the tokens it is given, so a
+/// test can check what became of a session that a use case did not return.
+pub struct IssuedRefreshTokens {
+    inner: Arc<dyn RefreshTokenRepository>,
+    issued: Mutex<Vec<TokenHash>>,
+}
+
+impl IssuedRefreshTokens {
+    pub fn new(inner: Arc<dyn RefreshTokenRepository>) -> Self {
+        Self {
+            inner,
+            issued: Mutex::default(),
+        }
+    }
+
+    /// Whether at least one token was issued, and every one is revoked.
+    pub async fn all_revoked(&self) -> bool {
+        let issued = self.issued.lock().unwrap().clone();
+        let mut revoked = !issued.is_empty();
+        for hash in issued {
+            let token = self.inner.find(&hash).await.unwrap();
+            revoked &= token.is_some_and(|token| token.revoked_at().is_some());
+        }
+        revoked
+    }
+}
+
+#[async_trait]
+impl RefreshTokenRepository for IssuedRefreshTokens {
+    async fn insert(&self, token: &RefreshToken) -> Result<(), AppError> {
+        self.issued.lock().unwrap().push(*token.hash());
+        self.inner.insert(token).await
+    }
+
+    async fn find(&self, hash: &TokenHash) -> Result<Option<RefreshToken>, AppError> {
+        self.inner.find(hash).await
+    }
+
+    async fn mark_used(&self, hash: &TokenHash, at: DateTime<Utc>) -> Result<bool, AppError> {
+        self.inner.mark_used(hash, at).await
+    }
+
+    async fn revoke_session(
+        &self,
+        session_id: SessionId,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        self.inner.revoke_session(session_id, at).await
+    }
+
+    async fn revoke_all(
+        &self,
+        user_id: Uuid,
+        at: DateTime<Utc>,
+        issued_since: DateTime<Utc>,
+    ) -> Result<Vec<SessionId>, AppError> {
+        self.inner.revoke_all(user_id, at, issued_since).await
+    }
+}
 
 /// Stands in for the users module.
 #[derive(Default)]
@@ -151,14 +213,67 @@ impl IdentityMailer for Mailer {
     }
 }
 
+/// Stands in for the access module: keeps the ids of the service accounts
+/// whose grants it was told to forget.
+#[derive(Default)]
+pub struct Grants(Mutex<Vec<Uuid>>);
+
+impl Grants {
+    pub fn forgotten(&self) -> Vec<Uuid> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl PrincipalGrants for Grants {
+    async fn forget(&self, id: Uuid) -> Result<(), AppError> {
+        self.0.lock().unwrap().push(id);
+        Ok(())
+    }
+}
+
+/// A list of revoked tokens that cannot be reached, as Redis in an outage.
+pub struct UnreachableRevokedTokens;
+
+fn unreachable() -> AppError {
+    AppError::internal("the list of revoked tokens cannot be reached")
+}
+
+#[async_trait]
+impl RevokedTokens for UnreachableRevokedTokens {
+    async fn revoke_sessions(&self, _: &[SessionId], _: TimeDelta) -> Result<(), AppError> {
+        Err(unreachable())
+    }
+
+    async fn revoke_principal(&self, _: Uuid, _: TimeDelta) -> Result<(), AppError> {
+        Err(unreachable())
+    }
+
+    async fn is_revoked(
+        &self,
+        _: Uuid,
+        _: Option<SessionId>,
+        _: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        Err(unreachable())
+    }
+}
+
 /// The use cases on in-memory adapters and a fixed clock, with this server
-/// keeping the accounts.
+/// keeping the accounts. The authorizer allows everything, and records what
+/// it was asked.
 pub struct Harness {
     pub use_cases: IdentityUseCases,
     /// The account flows of `use_cases`.
     pub accounts: AccountUseCases,
+    /// The service-account use cases of `use_cases`.
+    pub service_accounts: ServiceAccountUseCases,
     pub users: Arc<Accounts>,
     pub mailer: Arc<Mailer>,
+    pub authorizer: Arc<FakeAuthorizer>,
+    /// The service accounts and their secrets.
+    pub store: InMemoryServiceAccountStore,
+    pub grants: Arc<Grants>,
     ports: IdentityPorts,
     now: DateTime<Utc>,
 }
@@ -168,6 +283,9 @@ impl Harness {
         let now = SystemClock.now();
         let users = Arc::new(Accounts::default());
         let mailer = Arc::new(Mailer::default());
+        let authorizer = Arc::new(FakeAuthorizer::allow_all());
+        let store = InMemoryServiceAccountStore::default();
+        let grants = Arc::new(Grants::default());
         let credentials = InMemoryCredentialRepository::default();
         let refresh = InMemoryRefreshTokenRepository::default();
         let ports = IdentityPorts {
@@ -180,16 +298,103 @@ impl Harness {
             ),
             accounts: users.clone(),
             mailer: mailer.clone(),
+            authorizer: authorizer.clone(),
+            service_accounts: Arc::new(store.clone()),
+            client_secrets: Arc::new(store.clone()),
+            grants: grants.clone(),
+            revoked_tokens: Arc::new(InMemoryRevokedTokens::default()),
             clock: Arc::new(FixedClock(now)),
         };
         Self {
             use_cases: IdentityUseCases::new(&ports, SessionSettings::default()),
             accounts: AccountUseCases::new(&ports, SessionSettings::default()),
+            service_accounts: ServiceAccountUseCases::new(&ports, SessionSettings::default()),
             users,
             mailer,
+            authorizer,
+            store,
+            grants,
             ports,
             now,
         }
+    }
+
+    /// The harness's clock.
+    pub fn now(&self) -> DateTime<Utc> {
+        self.now
+    }
+
+    /// A user, whom the authorizer lets do anything.
+    pub fn admin(&self) -> Actor {
+        Actor::user(Uuid::now_v7())
+    }
+
+    /// The same service-account use cases and stores, with an authorizer
+    /// that allows nothing.
+    pub fn denying(&self) -> ServiceAccountUseCases {
+        let ports = IdentityPorts {
+            authorizer: Arc::new(FakeAuthorizer::deny_all()),
+            ..self.ports.clone()
+        };
+        ServiceAccountUseCases::new(&ports, SessionSettings::default())
+    }
+
+    /// The same service-account use cases and stores, `later` than the
+    /// harness's clock.
+    pub fn service_accounts_at(&self, later: TimeDelta) -> ServiceAccountUseCases {
+        ServiceAccountUseCases::new(&self.ports_at(later), SessionSettings::default())
+    }
+
+    /// Creates a service account, and returns its id.
+    pub async fn service_account(&self, name: &str) -> Uuid {
+        self.service_accounts
+            .create_service_account
+            .execute(&self.admin(), name, "")
+            .await
+            .unwrap()
+            .id
+    }
+
+    /// Creates a client secret for the service account, working for 90 days.
+    pub async fn secret(&self, service_account_id: Uuid) -> NewClientSecret {
+        self.service_accounts
+            .create_client_secret
+            .execute(&self.admin(), service_account_id, None)
+            .await
+            .unwrap()
+    }
+
+    /// Creates a client secret for the service account, working for `days`.
+    pub async fn secret_for_days(&self, service_account_id: Uuid, days: u32) -> NewClientSecret {
+        self.service_accounts
+            .create_client_secret
+            .execute(&self.admin(), service_account_id, Some(days))
+            .await
+            .unwrap()
+    }
+
+    /// The same use cases and stores, with a list of revoked tokens that
+    /// cannot be reached.
+    pub fn with_revocations_unreachable(&self) -> IdentityUseCases {
+        let ports = IdentityPorts {
+            revoked_tokens: Arc::new(UnreachableRevokedTokens),
+            ..self.ports.clone()
+        };
+        IdentityUseCases::new(&ports, SessionSettings::default())
+    }
+
+    /// An access token with these claims, signed as the use cases sign.
+    pub fn sign(&self, claims: &AccessClaims) -> String {
+        self.ports.access_tokens.sign(claims).unwrap()
+    }
+
+    /// Whether the access token gets an actor.
+    pub async fn works(&self, access_token: &str) -> bool {
+        self.use_cases
+            .authenticate
+            .execute(access_token)
+            .await
+            .is_ok()
     }
 
     /// The ports the use cases run on.

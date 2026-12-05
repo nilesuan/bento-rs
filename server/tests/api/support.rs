@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+use access_application::Principal;
 use axum::{
     Router,
     body::Body,
@@ -247,11 +248,24 @@ impl TestApp {
     /// Runs a GraphQL operation anonymously and returns the whole response
     /// (`{ "data": ..., "errors": [...] }`).
     pub async fn graphql(&self, query: &str, variables: Value) -> Value {
-        self.run_graphql(query, variables, None).await
+        self.run_graphql(query, variables, None).await.body
     }
 
     /// Runs a GraphQL operation as `user`.
     pub async fn graphql_as(&self, user: &TestUser, query: &str, variables: Value) -> Value {
+        self.run_graphql(query, variables, Some(&bearer(user)))
+            .await
+            .body
+    }
+
+    /// Runs a GraphQL operation as `user`, and returns the whole HTTP
+    /// response, headers included.
+    pub async fn graphql_response_as(
+        &self,
+        user: &TestUser,
+        query: &str,
+        variables: Value,
+    ) -> TestResponse {
         self.run_graphql(query, variables, Some(&bearer(user)))
             .await
     }
@@ -261,13 +275,13 @@ impl TestApp {
         query: &str,
         variables: Value,
         authorization: Option<&str>,
-    ) -> Value {
+    ) -> TestResponse {
         let body = json!({ "query": query, "variables": variables }).to_string();
         let response = self
             .send(Method::POST, "/graphql", Some(body), authorization)
             .await;
         assert_eq!(response.status, StatusCode::OK, "{response:?}");
-        response.body
+        response
     }
 
     /// Signs a user up over REST.
@@ -316,7 +330,7 @@ impl TestApp {
         self.modules
             .access
             .assign_role
-            .execute(&Actor::system(), id, role)
+            .execute(&Actor::system(), Principal::User(id), role)
             .await
             .expect("granting the role");
     }
