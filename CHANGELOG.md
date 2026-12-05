@@ -52,7 +52,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - every request with a token asks a list of revoked tokens, kept in Redis on the identity module's cache server (`IDENTITY_CACHE_URL` or `CACHE_URL`), each entry until the tokens it stops have expired. Without a cache server, the list is in memory, which suits one instance;
   - while the list cannot answer, requests with a token fail with 500 rather than let a revoked token in.
 
-  With more than one instance, a deployment needs `CACHE_URL` or `IDENTITY_CACHE_URL`, on a server set to `maxmemory-policy noeviction` ([KI-18](docs/product/known-issues.md)).
+  With more than one instance, a deployment needs `CACHE_URL` or `IDENTITY_CACHE_URL`, on a server set to `maxmemory-policy noeviction` ([KI-20](docs/product/known-issues.md)).
 - **Every primary key is made of UUIDs** (#26, [ADR 0028](docs/adr/0028-uuid-primary-keys.md)):
   - roles, policies and groups have ids, which their responses carry as `id`, and the tables that link them hold ids, not names. Routes and policies still name them;
   - refresh and one-time tokens, links to a provider's users, and rollouts have an `id` key, beside the hash, issuer and subject, or feature they are found by;
