@@ -1,16 +1,13 @@
 use std::sync::Arc;
 
-use access_domain::{
-    PolicyRepository,
-    authorization::{self, LIST_USER_POLICIES},
-};
+use access_domain::{PolicyRepository, Principal, authorization::LIST_USER_POLICIES};
 use kernel::{Actor, AppError, Authorizer};
-use uuid::Uuid;
 
 use crate::PolicyView;
 
-/// The policies attached to a user directly, by name: not those of their
-/// roles or groups. Needs `access:ListUserPolicies` on `users:user/<id>`:
+/// The policies attached to a user or a service account directly, by
+/// name: not those of its roles or groups. Needs `access:ListUserPolicies`
+/// on the principal, `users:user/<id>` or `identity:service-account/<id>`:
 /// the built-in `AccessSelfService` policy lets every user list their own.
 #[derive(Clone)]
 pub struct ListUserPolicies {
@@ -26,17 +23,23 @@ impl ListUserPolicies {
         }
     }
 
-    pub async fn execute(&self, actor: &Actor, user_id: Uuid) -> Result<Vec<PolicyView>, AppError> {
+    pub async fn execute(
+        &self,
+        actor: &Actor,
+        principal: Principal,
+    ) -> Result<Vec<PolicyView>, AppError> {
         self.authorizer
-            .authorize(actor, &LIST_USER_POLICIES.on(authorization::user(user_id)))
+            .authorize(actor, &LIST_USER_POLICIES.on(principal.resource()))
             .await?;
-        let policies = self.policies.policies_of(user_id).await?;
+        let policies = self.policies.policies_of(principal.id()).await?;
         Ok(policies.iter().map(PolicyView::from).collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use access_domain::Principal;
+
     use crate::testing::Harness;
 
     #[tokio::test]
@@ -50,7 +53,7 @@ mod tests {
             harness
                 .use_cases
                 .list_user_policies
-                .execute(actor, ada.user_id().unwrap())
+                .execute(actor, Principal::User(ada.user_id().unwrap()))
         };
 
         let own: Vec<String> = list(&ada)

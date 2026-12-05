@@ -1,0 +1,15 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SeeServiceAccounts",
+      "Effect": "Allow",
+      "Action": [
+        "identity:ListServiceAccounts",
+        "identity:GetServiceAccount",
+        "identity:ListClientSecrets"
+      ],
+      "Resource": "identity:service-account/*"
+    }
+  ]
+}

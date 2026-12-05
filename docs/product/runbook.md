@@ -143,8 +143,9 @@ Do not restart or add instances while Postgres, RabbitMQ or the identity provide
 | `AWS_*` keys | Every process, with `s3` or `sqs` | Depends on the account |
 | `JOBS_RABBITMQ_URL` | All but `migrate` | Yes, with a second user |
 | OTLP headers, `SENTRY_DSN` | Every process | Depends on the backend |
+| A service account's client secrets | The program that signs in as it, not `bento` | Yes: two work at once, and the program rotates them itself ([guide](../guides/call-the-api-from-another-service.md#6-rotate-its-secrets)) |
 
-The `AUTH_OIDC_*` settings are not secret. Passwords, refresh tokens and email-link tokens are stored only as hashes.
+The `AUTH_OIDC_*` settings are not secret. Passwords, refresh tokens, email-link tokens and client secrets are stored only as hashes.
 
 1. List every consumer: C-SERVE, C-WORK, the one-off commands, and anything outside that shares the credential.
 2. Issue the new credential, with the same scope: `openssl rand -base64 48` for `AUTH_JWT_SECRET`.
@@ -227,7 +228,24 @@ N/A: the service uses no AI quality scores or prompt delivery.
 Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat model](threat-model.md) holds the scenarios.
 
 - **A leaked secret:** RB-08. Refresh tokens survive a new `AUTH_JWT_SECRET`.
-- **An unknown admin:** save `GET /api/v1/roles` and `GET /api/v1/policies`. List the admins with `psql "$DATABASE_URL" -c "SELECT user_id, assigned_at FROM access.role_assignments WHERE role = 'admin';"`, revoke, and repair as in RB-02.
+- **A leaked client secret:** revoke it with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`. Check the `lastUsedAt` of its service account's other secrets, and look for one that nobody created ([guide](../guides/call-the-api-from-another-service.md#7-revoke-or-delete)). If in doubt, delete the service account and make a new one. Access tokens already issued work for up to 15 minutes more.
+- **An unknown admin:** save `GET /api/v1/roles` and `GET /api/v1/policies`. List who holds `AdministratorAccess`, through a role, through a group, or attached to them:
+
+  ```sh
+  psql "$DATABASE_URL" <<'SQL'
+  WITH admin_roles AS (SELECT role FROM access.role_policies WHERE policy = 'AdministratorAccess')
+  SELECT user_id AS principal, 'role ' || role AS through FROM access.role_assignments
+    WHERE role IN (SELECT role FROM admin_roles)
+  UNION ALL
+  SELECT principal_id, 'group ' || group_name FROM access.group_members
+    WHERE group_name IN (SELECT group_name FROM access.group_roles WHERE role IN (SELECT role FROM admin_roles)
+                         UNION SELECT group_name FROM access.group_policies WHERE policy = 'AdministratorAccess')
+  UNION ALL
+  SELECT principal_id, 'its own policy' FROM access.principal_policies WHERE policy = 'AdministratorAccess';
+  SQL
+  ```
+
+  An id is a user's or a service account's: `GET /api/v1/users/{id}` or `GET /api/v1/service-accounts/{id}` finds it. If `authenticated`, `service` or `anonymous` holds the policy, every such caller is an admin, and the list does not show them. Revoke, and repair as in RB-02.
 - **Exposed links:** they expire, and a completed reset signs the user out everywhere.
 - **Password guessing, or email in bulk:** limit requests in front ([KI-02](known-issues.md)).
 

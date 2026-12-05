@@ -17,10 +17,12 @@ members = [
     "modules/orders/application",
     "modules/orders/infrastructure",
     "modules/orders/api",
+    "modules/access/contracts",
     "modules/access/domain",
     "modules/access/application",
     "modules/access/infrastructure",
     "modules/access/api",
+    "modules/identity/contracts",
     "modules/identity/domain",
     "modules/identity/application",
     "modules/identity/infrastructure",
@@ -68,10 +70,12 @@ orders-domain = { path = "modules/orders/domain" }
 orders-application = { path = "modules/orders/application" }
 orders-infrastructure = { path = "modules/orders/infrastructure" }
 orders-api = { path = "modules/orders/api" }
+access-contracts = { path = "modules/access/contracts" }
 access-domain = { path = "modules/access/domain" }
 access-application = { path = "modules/access/application" }
 access-infrastructure = { path = "modules/access/infrastructure" }
 access-api = { path = "modules/access/api" }
+identity-contracts = { path = "modules/identity/contracts" }
 identity-domain = { path = "modules/identity/domain" }
 identity-application = { path = "modules/identity/application" }
 identity-infrastructure = { path = "modules/identity/infrastructure" }
@@ -184,6 +188,7 @@ sentry = { version = "0.49.6", default-features = false, features = [
 ] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_urlencoded = "0.7.1"
 sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = [
     "chrono",

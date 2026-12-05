@@ -194,5 +194,5 @@ End-to-end tests start the app against `identity_infrastructure::testing::FakePr
 ## Not included
 
 - More than one provider at a time, or a provider and passwords together. One provider can bring many: Firebase, Auth0, Cognito and Okta sign people in with Google, Apple, GitHub or SAML themselves.
-- Tokens that name no user, such as machine-to-machine (client credentials) tokens: they carry no email address and are refused.
+- Tokens that name no user, such as machine-to-machine (client credentials) tokens: they carry no email address and are refused. This server's own service accounts are unavailable behind a provider too, so programs cannot call the API yet ([call the API from another service](call-the-api-from-another-service.md#behind-an-identity-provider)).
 - Copying profile changes from the provider, and removing users whom the provider deleted.

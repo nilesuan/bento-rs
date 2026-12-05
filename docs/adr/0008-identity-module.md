@@ -4,6 +4,7 @@
 - Date: 2026-12-04
 - Amended by [0014](0014-independent-modules.md): identity reaches users and notifications through bridges in the server, and writes its emails itself (`EmailIdentityMailer`)
 - Amended by [0015](0015-identity-providers.md): an identity provider can keep the accounts instead (`AUTH_PROVIDER=oidc`)
+- Amended by [0025](0025-service-accounts.md): programs sign in as service accounts, trading a client secret for an access token at an OAuth token endpoint
 
 ## Context
 

@@ -1,0 +1,16 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "RotateYourOwnSecrets",
+      "Effect": "Allow",
+      "Action": [
+        "identity:GetServiceAccount",
+        "identity:ListClientSecrets",
+        "identity:CreateClientSecret",
+        "identity:RevokeClientSecret"
+      ],
+      "Resource": "identity:service-account/${principal:Id}"
+    }
+  ]
+}

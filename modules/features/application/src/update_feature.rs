@@ -64,7 +64,7 @@ impl UpdateFeature {
             name: feature.name().to_owned(),
             rollout: Rollout::new(input.everyone, input.percent, input.users)?,
             updated_at: self.clock.now(),
-            updated_by: actor.user_id(),
+            updated_by: actor.principal_id(),
         };
         self.store.save(&state).await?;
         tracing::info!(

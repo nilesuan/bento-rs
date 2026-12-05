@@ -27,6 +27,30 @@ pub enum IdentityError {
     EmailRequired,
     #[error("confirm your email address with the identity provider first")]
     EmailUnverified,
+    #[error(
+        "a service account's name is 1 to 63 characters: a lowercase letter, then lowercase \
+         letters, digits, `-` and `_`"
+    )]
+    InvalidServiceAccountName,
+    #[error("descriptions are at most 1000 characters")]
+    DescriptionTooLong,
+    #[error("another service account has this name")]
+    ServiceAccountNameTaken,
+    #[error("there is no service account with this id")]
+    UnknownServiceAccount,
+    #[error("the service account has no client secret with this id")]
+    UnknownClientSecret,
+    #[error(
+        "a service account has at most 2 client secrets that work: revoke one before you \
+         create another"
+    )]
+    TooManyClientSecrets,
+    #[error("a client secret works for 1 to 365 days")]
+    InvalidSecretLifetime,
+    #[error(
+        "the client id or the client secret is wrong, or the secret has expired or was revoked"
+    )]
+    InvalidClient,
 }
 
 /// Where the module's error codes are defined. Codes are part of the API:
@@ -54,6 +78,30 @@ impl From<IdentityError> for AppError {
             IdentityError::EmailRequired => AppError::forbidden("identity.email_required", message),
             IdentityError::EmailUnverified => {
                 AppError::forbidden("identity.email_unverified", message)
+            }
+            IdentityError::InvalidServiceAccountName => {
+                AppError::validation("identity.invalid_service_account_name", message)
+            }
+            IdentityError::DescriptionTooLong => {
+                AppError::validation("identity.invalid_description", message)
+            }
+            IdentityError::ServiceAccountNameTaken => {
+                AppError::conflict("identity.service_account_name_taken", message)
+            }
+            IdentityError::UnknownServiceAccount => {
+                AppError::not_found("identity.unknown_service_account", message)
+            }
+            IdentityError::UnknownClientSecret => {
+                AppError::not_found("identity.unknown_client_secret", message)
+            }
+            IdentityError::TooManyClientSecrets => {
+                AppError::conflict("identity.too_many_client_secrets", message)
+            }
+            IdentityError::InvalidSecretLifetime => {
+                AppError::validation("identity.invalid_secret_lifetime", message)
+            }
+            IdentityError::InvalidClient => {
+                AppError::unauthorized("identity.invalid_client", message)
             }
         }
     }

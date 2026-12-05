@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use access_domain::{
-    AccessError, CallerPolicies, Group, GroupName, GroupRepository, Member, Policy, PolicyDocument,
-    PolicyName, PolicyRepository, PolicySource, Role, RoleName, RoleRepository,
+    AccessError, CallerPolicies, GrantRepository, Group, GroupName, GroupRepository, Member,
+    Policy, PolicyDocument, PolicyName, PolicyRepository, PolicySource, Role, RoleName,
+    RoleRepository,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -427,7 +428,7 @@ impl RoleRepository for PgAccessStore {
         Ok(())
     }
 
-    async fn roles_of(&self, user_id: Uuid) -> Result<Vec<Role>, AppError> {
+    async fn roles_of(&self, principal_id: Uuid) -> Result<Vec<Role>, AppError> {
         sqlx::query_as::<_, RoleRow>(
             "SELECT r.name, r.description, r.built_in, \
                  COALESCE(array_agg(rp.policy ORDER BY rp.policy COLLATE \"C\") \
@@ -439,7 +440,7 @@ impl RoleRepository for PgAccessStore {
              GROUP BY r.name \
              ORDER BY r.name COLLATE \"C\"",
         )
-        .bind(user_id)
+        .bind(principal_id)
         .fetch_all(self.db.writer())
         .await
         .map_err(AppError::internal)?
@@ -450,7 +451,7 @@ impl RoleRepository for PgAccessStore {
 
     async fn assign(
         &self,
-        user_id: Uuid,
+        principal_id: Uuid,
         role: &RoleName,
         at: DateTime<Utc>,
     ) -> Result<(), AppError> {
@@ -458,7 +459,7 @@ impl RoleRepository for PgAccessStore {
             "INSERT INTO access.role_assignments (user_id, role, assigned_at) \
              VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
         )
-        .bind(user_id)
+        .bind(principal_id)
         .bind(role.as_str())
         .bind(at)
         .execute(self.db.writer())
@@ -467,9 +468,9 @@ impl RoleRepository for PgAccessStore {
         Ok(())
     }
 
-    async fn revoke(&self, user_id: Uuid, role: &RoleName) -> Result<(), AppError> {
+    async fn revoke(&self, principal_id: Uuid, role: &RoleName) -> Result<(), AppError> {
         sqlx::query("DELETE FROM access.role_assignments WHERE user_id = $1 AND role = $2")
-            .bind(user_id)
+            .bind(principal_id)
             .bind(role.as_str())
             .execute(self.db.writer())
             .await
@@ -659,6 +660,25 @@ impl GroupRepository for PgAccessStore {
         .into_iter()
         .map(GroupRow::into_group)
         .collect()
+    }
+}
+
+#[async_trait]
+impl GrantRepository for PgAccessStore {
+    async fn forget(&self, principal_id: Uuid) -> Result<(), AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        for statement in [
+            "DELETE FROM access.role_assignments WHERE user_id = $1",
+            "DELETE FROM access.group_members WHERE principal_id = $1",
+            "DELETE FROM access.principal_policies WHERE principal_id = $1",
+        ] {
+            sqlx::query(statement)
+                .bind(principal_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(AppError::internal)?;
+        }
+        tx.commit().await.map_err(AppError::internal)
     }
 }
 

@@ -71,7 +71,8 @@ impl From<&Group> for GroupView {
     }
 }
 
-/// A member of a group: a user's id, and when they were added.
+/// A member of a group: the id of a user or a service account, and when it
+/// was added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemberView {
     pub id: Uuid,

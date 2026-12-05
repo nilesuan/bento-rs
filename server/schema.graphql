@@ -1,4 +1,48 @@
 """
+A client secret, as it is known once handed over: when it expires and
+was last used. Never the secret, which is not kept.
+"""
+type ClientSecret {
+	id: UUID!
+	createdAt: DateTime!
+	"""
+	It stops working then: create the next one before.
+	"""
+	expiresAt: DateTime!
+	"""
+	When it was last exchanged for an access token.
+	"""
+	lastUsedAt: DateTime
+}
+
+"""
+Body of `POST /api/v1/service-accounts/{id}/secrets` (`{}` for the
+defaults), input of the `createClientSecret` mutation.
+"""
+input CreateClientSecretInput {
+	"""
+	How many days the secret works: 1 to 365, or 90 when left out.
+	"""
+	expiresInDays: Int
+}
+
+"""
+Body of `POST /api/v1/service-accounts`, input of the
+`createServiceAccount` mutation.
+"""
+input CreateServiceAccountInput {
+	"""
+	1 to 63 characters: a lowercase letter, then lowercase letters,
+	digits, `-` and `_`. Unique.
+	"""
+	name: String!
+	"""
+	What the service account is for.
+	"""
+	description: String! = ""
+}
+
+"""
 Implement the DateTime<Utc> scalar
 
 The input/output is a string in RFC3339 format.
@@ -78,7 +122,8 @@ type Feature {
 	"""
 	updatedAt: DateTime
 	"""
-	Who set it. Null if no one has, or if the system did.
+	Who set it: a user's or a service account's id. Null if no one has,
+	or if the system did.
 	"""
 	updatedBy: UUID
 }
@@ -155,11 +200,11 @@ A member of a group.
 """
 type GroupMember {
 	"""
-	The user's id.
+	The id of the user or service account.
 	"""
 	id: UUID!
 	"""
-	When they were added to the group.
+	When it was added to the group.
 	"""
 	addedAt: DateTime!
 }
@@ -239,6 +284,31 @@ type Mutation {
 	"""
 	resetPassword(input: ResetPasswordInput!): Boolean!
 	"""
+	Creates a service account, which may do nothing yet but what the
+	`service` role allows: give it roles, groups or policies, and a
+	client secret. Needs `identity:CreateServiceAccount`.
+	"""
+	createServiceAccount(input: CreateServiceAccountInput!): ServiceAccount!
+	"""
+	Deletes a service account, its client secrets, and what it was
+	given. Needs `identity:DeleteServiceAccount` on
+	`identity:service-account/<id>`. Always true.
+	"""
+	deleteServiceAccount(id: UUID!): Boolean!
+	"""
+	Creates a client secret for a service account, and returns it this
+	once. A service account has at most two that work. Needs
+	`identity:CreateClientSecret` on `identity:service-account/<id>`,
+	which every service account has on itself.
+	"""
+	createClientSecret(serviceAccountId: UUID!, input: CreateClientSecretInput): NewClientSecret!
+	"""
+	Revokes a client secret: it stops working at once. Needs
+	`identity:RevokeClientSecret` on `identity:service-account/<id>`,
+	which every service account has on itself. Always true.
+	"""
+	revokeClientSecret(serviceAccountId: UUID!, secretId: UUID!): Boolean!
+	"""
 	Places an order for the signed-in user.
 	"""
 	placeOrder(input: PlaceOrderInput!): Order!
@@ -317,6 +387,28 @@ type Mutation {
 	"""
 	detachUserPolicy(userId: UUID!, policy: String!): Boolean!
 	"""
+	Gives a service account a role. Needs `access:AssignRole` on
+	`access:role/<role>`. Always true.
+	"""
+	assignServiceAccountRole(serviceAccountId: UUID!, role: String!): Boolean!
+	"""
+	Takes a role away from a service account. Needs `access:RevokeRole`
+	on `access:role/<role>`. Always true.
+	"""
+	revokeServiceAccountRole(serviceAccountId: UUID!, role: String!): Boolean!
+	"""
+	Attaches a policy to a service account. Needs
+	`access:AttachUserPolicy` on `identity:service-account/<id>`. Always
+	true.
+	"""
+	attachServiceAccountPolicy(serviceAccountId: UUID!, policy: String!): Boolean!
+	"""
+	Detaches a policy from a service account. Needs
+	`access:DetachUserPolicy` on `identity:service-account/<id>`. Always
+	true.
+	"""
+	detachServiceAccountPolicy(serviceAccountId: UUID!, policy: String!): Boolean!
+	"""
 	Creates a group, or changes an existing one's description. Needs
 	`access:PutGroup` on `access:group/<name>`.
 	"""
@@ -327,15 +419,15 @@ type Mutation {
 	"""
 	deleteGroup(name: String!): Boolean!
 	"""
-	Adds a user to a group. Needs `access:AddGroupMember` on
-	`access:group/<group>`. Always true.
+	Adds a user or a service account, by its id, to a group. Needs
+	`access:AddGroupMember` on `access:group/<group>`. Always true.
 	"""
-	addGroupMember(group: String!, userId: UUID!): Boolean!
+	addGroupMember(group: String!, memberId: UUID!): Boolean!
 	"""
-	Takes a user out of a group. Needs `access:RemoveGroupMember` on
-	`access:group/<group>`. Always true.
+	Takes a user or a service account out of a group. Needs
+	`access:RemoveGroupMember` on `access:group/<group>`. Always true.
 	"""
-	removeGroupMember(group: String!, userId: UUID!): Boolean!
+	removeGroupMember(group: String!, memberId: UUID!): Boolean!
 	"""
 	Gives a group a role. Needs `access:AssignRole` on
 	`access:role/<role>`. Always true.
@@ -366,6 +458,27 @@ type Mutation {
 	true.
 	"""
 	deleteDeadJob(id: UUID!): Boolean!
+}
+
+"""
+A new client secret, with the secret itself: returned this once, since
+only its hash is kept.
+"""
+type NewClientSecret {
+	"""
+	The secret's id, to revoke it later.
+	"""
+	id: UUID!
+	"""
+	The OAuth client id: the service account's id.
+	"""
+	clientId: UUID!
+	"""
+	The OAuth client secret. Keep it in a secret store.
+	"""
+	clientSecret: String!
+	createdAt: DateTime!
+	expiresAt: DateTime!
 }
 
 """
@@ -597,6 +710,22 @@ type Query {
 	"""
 	userPolicies(userId: UUID!): [Policy!]!
 	"""
+	The roles a service account was given, without `service`, which
+	every service account holds. Needs `access:ListUserRoles` on
+	`identity:service-account/<id>`.
+	"""
+	serviceAccountRoles(serviceAccountId: UUID!): [Role!]!
+	"""
+	The groups a service account is a member of. Needs
+	`access:ListUserGroups` on `identity:service-account/<id>`.
+	"""
+	serviceAccountGroups(serviceAccountId: UUID!): [Group!]!
+	"""
+	The policies attached to a service account directly. Needs
+	`access:ListUserPolicies` on `identity:service-account/<id>`.
+	"""
+	serviceAccountPolicies(serviceAccountId: UUID!): [Policy!]!
+	"""
 	Every group, by name, with its roles and policies. Needs
 	`access:ListGroups`.
 	"""
@@ -608,6 +737,24 @@ type Query {
 	names. Needs `access:ListGroupMembers` on `access:group/<group>`.
 	"""
 	groupMembers(group: String!, first: Int, after: String, last: Int, before: String): GroupMemberConnection!
+	"""
+	The service accounts, the newest first, a page at a time: the
+	`first` ones (20, at most 100), created before the one `after`
+	names, or the `last` ones, created after the one `before` names.
+	Needs `identity:ListServiceAccounts`.
+	"""
+	serviceAccounts(first: Int, after: String, last: Int, before: String): ServiceAccountConnection!
+	"""
+	One service account; null if there is none with this id. Needs
+	`identity:GetServiceAccount` on `identity:service-account/<id>`.
+	"""
+	serviceAccount(id: UUID!): ServiceAccount
+	"""
+	The client secrets of a service account that work, the newest
+	first: never the secrets themselves. Needs
+	`identity:ListClientSecrets` on `identity:service-account/<id>`.
+	"""
+	clientSecrets(serviceAccountId: UUID!): [ClientSecret!]!
 	"""
 	Jobs that died, newest first, a page at a time: all of them, or those
 	of one `kind`, such as `files:DeleteContent` (`jobs:ListDeadJobs`).
@@ -697,6 +844,48 @@ input RolloutInput {
 	These signed-in users, at most 1000.
 	"""
 	users: [UUID!]! = []
+}
+
+"""
+A service account: a program that calls the API on its own behalf.
+"""
+type ServiceAccount {
+	"""
+	Also its OAuth client id.
+	"""
+	id: UUID!
+	name: String!
+	description: String!
+	createdAt: DateTime!
+}
+
+type ServiceAccountConnection {
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [ServiceAccountEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [ServiceAccount!]!
+}
+
+"""
+An edge in a connection.
+"""
+type ServiceAccountEdge {
+	"""
+	The item at the end of the edge
+	"""
+	node: ServiceAccount!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
 }
 
 """

@@ -10,7 +10,7 @@
 | Version | 0.1 |
 | Last reviewed | 2026-12-05 |
 | Review trigger | A new module, adapter, route, mutation, role or built-in policy; a change to authentication, authorization, an input-parsing dependency, or what a module stores or logs; a security report, or an incident that reaches the template. A project reviews its own copy before it faces the internet, and on the same triggers |
-| Related work | [FR-04 to FR-08, FR-11](prd.md); [NFR-06 to NFR-08](nonfunctional-requirements.md); ADRs [0008](../adr/0008-identity-module.md), [0009](../adr/0009-access-module.md), [0015](../adr/0015-identity-providers.md); [architecture: security](../architecture.md#security); [risks](risks.md); [known issues](known-issues.md); [SECURITY.md](../../SECURITY.md) |
+| Related work | [FR-04 to FR-08, FR-11](prd.md); [NFR-06 to NFR-08](nonfunctional-requirements.md); ADRs [0008](../adr/0008-identity-module.md), [0009](../adr/0009-access-module.md), [0015](../adr/0015-identity-providers.md), [0025](../adr/0025-service-accounts.md); [architecture: security](../architecture.md#security); [risks](risks.md); [known issues](known-issues.md); [SECURITY.md](../../SECURITY.md) |
 
 ## Scope and decision
 
@@ -28,14 +28,14 @@
 
 | Asset or business guarantee | Owner and sensitivity | Legitimate actor/action | Adversary capability or misuse | Consequence |
 |---|---|---|---|---|
-| Credentials: passwords, `AUTH_JWT_SECRET`, tokens, email links | Identity, notifications; secret | Users sign in and open links; the server signs | Guesses passwords; steals the secret, a token, or a link from outbox, log or mailbox | Takeover; impersonation |
+| Credentials: passwords, `AUTH_JWT_SECRET`, tokens, client secrets, email links | Identity, notifications; secret | Users sign in and open links; programs trade client secrets for tokens; the server signs | Guesses passwords; steals the secret, a token, a client secret, or a link from outbox, log, CI variable or mailbox | Takeover; impersonation |
 | Roles and policies | Access; integrity | Admins write, requests read | Takes over an admin; writes a broad policy | Privilege escalation |
 | Personal data, file contents | Each module; personal | Owners, support, admins | Reads others' data; enumerates; uploads hostile content | Disclosure; script on the API's origin |
 | Outbox and jobs | Notifications, jobs; personal, secret bodies | Workers; admins | Reads tables or broker; writes the queue; bulk email | Links exposed; content deleted; spam |
 | Availability | The project | Every caller | Floods Argon2 sign-ins, GraphQL, uploads, email | Outage, cost |
 | Telemetry, secrets, the build | The project; Maintainer for the build | Operators; CI | Reads backends or environment; taints a dependency | Disclosure; store access; code in every project |
 
-**Actors:** anonymous callers; users and their victims; support; admins; operators, as the system; readers of copies, backups or replicas; providers; the network; dependencies; a developer leaving a development setting on in production.
+**Actors:** anonymous callers; users and their victims; programs, as service accounts; support; admins; operators, as the system; readers of copies, backups or replicas; providers; the network; dependencies; a developer leaving a development setting on in production.
 
 ## Security decomposition and trust
 
@@ -69,6 +69,7 @@ Assumed everywhere: a correct clock, which every expiry relies on, and each envi
 | F-11 | Operator to `bento` commands | Addresses, roles, policies; personal | The system actor | Environment and database credentials | TB-08 |
 | F-12 | Server to cache | `customer-exists:<user id>`, 10 minutes; internal | Cache credentials | Redis; TLS with `rediss://` | TB-09 |
 | F-13 | Mailbox to web app to `verify-email` or `reset-password` | Link token in a query string; secret | Holding the link | Once, one purpose, before expiry | TB-10 |
+| F-14 | Program to `POST /api/v1/auth/token`, then to other routes as F-02 | Client id and secret; access token; secret | Service account to a `kernel::Actor` ([ADR 0025](../adr/0025-service-accounts.md)) | Form body; HTTP Basic or the form, not both; the secret's hash looked up, unexpired and unrevoked ([oauth.rs](../../modules/identity/api/src/oauth.rs)) | TB-01 |
 
 ```mermaid
 flowchart LR
@@ -92,7 +93,7 @@ flowchart LR
   idp["Identity provider (TB-06)"]
   telemetry["stdout, OTLP backend, Sentry (TB-07)"]
 
-  client -- "F-01 to F-04" --> proxy --> edge --> usecases
+  client -- "F-01 to F-04, F-14" --> proxy --> edge --> usecases
   edge -- "F-09" --> idp
   usecases -- "F-05" --> db
   usecases -- "F-06" --> blobs
@@ -112,7 +113,7 @@ The elements map to the [C4 model](c4.md). Errors follow [architecture: errors](
 
 **Method.** STRIDE prompts on each flow and store; abuse cases for the account flows, roles, policies, uploads, deletion and dead jobs. Sources: the code, tests and docs, and the crates where a behaviour depends on them. Nothing was probed live; exclusions are under [Scope](#scope-and-decision). Rows give STRIDE categories and flows; flows give boundaries.
 
-**Reviewed, low, no row:** CSRF (bearer tokens only; cookies would need protection); public health probes (process and database status only); caller-chosen request ids and trace context (misleading, granting nothing); a 403 naming the action and resource asked for; a written cache entry, faking a user's existence for 10 minutes (a failing cache is skipped); a silent provider, which stops startup; connection floods, left to the proxy (not verified).
+**Reviewed, low, no row:** CSRF (bearer tokens only; cookies would need protection); public health probes (process and database status only); caller-chosen request ids and trace context (misleading, granting nothing); a 403 naming the action and resource asked for; a written cache entry, faking a user's existence for 10 minutes (a failing cache is skipped); a silent provider, which stops startup; connection floods, left to the proxy (not verified); guessing client secrets at the token endpoint (256 random bits; one answer for every failure; a hash and an indexed read each, no Argon2).
 
 ## Threat and treatment ledger
 
@@ -132,7 +133,7 @@ Unmarked controls exist; "Proposed" ones lower no risk until built and tested. P
 | THR-10 (S). A stolen access or refresh token keeps working | F-01, F-02 | Access tokens last 15 minutes by default, past sign-out and reset; each refresh renews 30 days, with no absolute limit | Rotation with atomic use; reuse revokes the session, as do sign-out and reset; hashes only ([refresh_session.rs](../../modules/identity/application/src/refresh_session.rs)). Proposed: an absolute lifetime | The project sets lifetimes | PASS: `refresh_tokens_rotate_and_a_reused_one_ends_the_session`. Outliving sign-out accepted (ADR 0008) |
 | THR-11 (S). Sign-up with someone else's address, used unconfirmed | F-01 | The owner gets `users.email_taken`; the squatter acts until the owner resets the password | A reset confirms the address and ends every session. Sign-in needs no confirmed address; policies cannot test it | The project | PASS: `passwords_are_reset_through_the_emailed_link`. Open |
 | THR-12 (E). Another user's data reached by editing an id | F-02 to F-04 | Disclosure or loss | Use cases authorize ([what they may do](../architecture.md#what-they-may-do)); global keys cannot be forged ([authorizer.rs](../../modules/access/application/src/authorizer.rs)); only review checks that new ones do | Maintainer; the project | PASS: `orders_are_private_to_their_customer`, `files_are_private_to_their_owner`. Residual: new code |
-| THR-13 (E). Role, group or policy writers take `admin`, or a broad policy reaches everyone | F-02, F-04 | Full control | `access:AssignRole` checked per role, for a user or a group ([assign_role.rs](../../modules/access/application/src/assign_role.rs), [assign_group_role.rs](../../modules/access/application/src/assign_group_role.rs)); implicit roles not assignable; attaching a policy to a user or a group checked with `access:PolicyName`; documents checked, 16 KiB at most; built-ins kept. Adding a member gives everything the group holds, so `access:AddGroupMember` is as strong as the group. Admins are trusted | The project | PASS: `policies_are_checked_when_they_are_written`, `a_policy_attached_to_a_user_applies_to_them_alone`. Acceptance pending (Maintainer) |
+| THR-13 (E). Role, group or policy writers take `admin`, or a broad policy reaches everyone | F-02, F-04 | Full control | `access:AssignRole` checked per role, for a user, a service account or a group ([assign_role.rs](../../modules/access/application/src/assign_role.rs), [assign_group_role.rs](../../modules/access/application/src/assign_group_role.rs)); implicit roles not assignable; attaching a policy to a user, a service account or a group checked with `access:PolicyName`; documents checked, 16 KiB at most; built-ins kept. Adding a member gives everything the group holds, so `access:AddGroupMember` is as strong as the group. Admins are trusted | The project | PASS: `policies_are_checked_when_they_are_written`, `a_policy_attached_to_a_user_applies_to_them_alone`. Acceptance pending (Maintainer) |
 | THR-14 (R). Access changes nobody can attribute | F-02, F-11 | Abuse unseen | Rollouts keep `updated_by`; role assignments, members and attachments only a time ([migration](../../modules/access/infrastructure/migrations/20261204000004_create_policies_and_roles.sql)); the access module logs nothing; request logs name no user. Proposed: an audit record | Maintainer ([KI-15](known-issues.md)); the project | No test. Open |
 | THR-15 (S). A forged IP address passes a `request:SourceIp` policy | F-02: `APP_CLIENT_IP_HEADER` set; the proxy bypassed or passing the header on | Network-limited actions open to all | Only the rightmost address of the last such header is read ([auth.rs](../../server/src/auth.rs)); otherwise the TCP peer | The project | PASS: `reads_the_rightmost_address_of_the_proxy_header`. Depends on TB-01 |
 | THR-16 (T, I, D). Hostile uploads: path names, content that runs when opened, a full store | F-03, F-06 | Writes outside the store; script on the API's origin; cost | Names without separators, control characters or direction marks; server-made keys ([file.rs](../../modules/files/domain/src/file.rs)); authorized before storing; downloads are attachments with `nosniff`, CSP `sandbox`, `private, no-store`. No malware scan, check of content against its type, or quota | The project, if files are shared | PASS: `uploads_are_checked`, `names_that_are_paths_or_could_mislead_are_refused`. Memory: [KI-06](known-issues.md) |
@@ -145,6 +146,8 @@ Unmarked controls exist; "Proposed" ones lower no risk until built and tested. P
 | THR-23 (I). A shared cache keeps tokens or personal data | F-01, F-04 | Low: POST responses lack explicit freshness (RFC 9110); shared caches reuse responses to `Authorization` requests only if allowed (RFC 9111) | REST token responses ([rest.rs](../../modules/identity/api/src/rest.rs)) and downloads are `no-store`; GraphQL's are not. Proposed: `no-store` on `/graphql` | Maintainer ([KI-17](known-issues.md)) | PASS: `signing_up_returns_a_session_that_is_never_cached` (REST). Open |
 | THR-24 (T). A compromised crate, image or CI action copied into every project | The build | Code in every project | `--locked` builds; distroless, non-root image. No advisory, licence, secret or image scan; tags, not digests; image unpublished, unsigned ([ci.yml](../../.github/workflows/ci.yml)) | Maintainer ([RISK-05](risks.md), [RISK-10](risks.md), [KI-01](known-issues.md)); the project | No test. Open |
 | THR-25 (S, T, I, E). A shell or the server's environment acts as the system | F-11 | Everything | The system actor never comes from a request ([actor.rs](../../shared/kernel/src/actor.rs)); commands need database credentials; `grant-role` finds users by address (THR-08) | The project | No test. Residual by design |
+| THR-26 (S, I). A leaked client secret is used | F-14: a copy in a log, a CI variable, a repository or a backup | Everything the service account may do, until the secret expires (90 days by default, at most 365) or is revoked | 256 random bits, returned once, stored as a SHA-256 hash, never in `Debug` output ([service_account.rs](../../modules/identity/domain/src/service_account.rs)); sent only to the token endpoint; at most two work; `lastUsedAt` shows use. Revoking applies at the next exchange; tokens already issued expire within 15 minutes, with only `service` once the account is deleted. Proposed: `private_key_jwt` or workload identity, with no shared secret | The project stores and rotates secrets ([guide](../guides/call-the-api-from-another-service.md)) | PASS in #24: `client_secrets_work_until_revoked_two_at_a_time`, `a_service_account_rotates_its_own_secrets_and_no_one_elses`, `a_deleted_service_account_loses_its_secrets_and_grants`. Open: a shared secret |
+| THR-27 (S, E). A thief keeps a service account by rotating its secrets | F-14: a leaked secret, or an access token bought with one | The thief creates a secret and revokes the owner's: the owner is locked out, and the thief stays until an admin acts | `IdentitySelfService` reaches only the service account's own secrets ([IdentitySelfService.json](../../modules/identity/domain/policies/IdentitySelfService.json)); at most two work; admins revoke secrets or delete the account. A project can detach `IdentitySelfService` from `service`, or deny `identity:CreateClientSecret` to one service account. No alert, and no record of who rotated ([KI-15](known-issues.md)) | The project: alert a person when its rotation meets `invalid_client` | PASS in #24: `a_service_account_rotates_its_own_secrets_and_no_one_elses`. Open |
 
 ## Verification and security review
 
@@ -152,7 +155,7 @@ Unmarked controls exist; "Proposed" ones lower no risk until built and tested. P
 
 **Not done.** No penetration test, fuzzing or load test; no dependency, secret or image scan; no security review record. This model reads the code; it is not evidence. THR-03, THR-07, THR-14, THR-22, THR-24 and THR-25 have no test.
 
-**Detection.** No security events are logged and no alerts raised. Failed REST sign-ins show as 401s in `http.server.request.duration`; GraphQL answers 200 even when an operation fails, so guessing through it shows in no metric ([observability plan](observability-plan.md)).
+**Detection.** No security events are logged and no alerts raised. A refused exchange at the token endpoint shows as a 401 on its route. Failed REST sign-ins show as 401s in `http.server.request.duration`; GraphQL answers 200 even when an operation fails, so guessing through it shows in no metric ([observability plan](observability-plan.md)).
 
 ## Conditional specialist paths
 
@@ -162,7 +165,7 @@ AI: N/A, no AI input or model call at run time. Privacy: [DOC-14](privacy.md). A
 
 **Review.** 2026-12-05, against `c615b15`. Nothing is accepted and no exception exists; decisions are pending with the Maintainer, and with each project for its deployment. A review trigger reopens the threats it touches.
 
-**Open residual risks**, most serious first: THR-01 and THR-04 (no rate limits; [ASM-07](assumptions.md)); THR-03, THR-06, THR-05, THR-07, THR-08, THR-14; no CORS, so browsers refuse other origins until a project adds it with exact origins ([KI-03](known-issues.md)); THR-22 to THR-24; no scheduled deletion ([KI-05](known-issues.md)); no second factor or lockout without a provider, nor security headers such as HSTS, which belong at the proxy ([not included](../architecture.md#not-included-yet)).
+**Open residual risks**, most serious first: THR-01 and THR-04 (no rate limits; [ASM-07](assumptions.md)); THR-03, THR-06, THR-05, THR-07, THR-08, THR-14, THR-27, THR-26; no CORS, so browsers refuse other origins until a project adds it with exact origins ([KI-03](known-issues.md)); THR-22 to THR-24; no scheduled deletion ([KI-05](known-issues.md)); no second factor or lockout without a provider, nor security headers such as HSTS, which belong at the proxy ([not included](../architecture.md#not-included-yet)).
 
 **Each project adds**, before it faces the internet:
 - rate limits on the auth routes and `/graphql`, which runs one costly field per request;
@@ -171,7 +174,8 @@ AI: N/A, no AI input or model call at run time. Privacy: [DOC-14](privacy.md). A
 - TLS at the proxy and in URLs (`sslmode=verify-full`, `rediss://`, `amqps://`, `smtps://`);
 - a real `MAIL_TRANSPORT` and `APP_WEB_URL`; the provider's link tracking checked, as it routes tokens through redirects;
 - `APP_CLIENT_IP_HEADER` only behind its proxy;
-- its holders of `admin` and `support`, and what implicit roles get;
+- its holders of `admin` and `support`, and what implicit roles get, `service` included;
+- for each service account, only the roles it needs, its secrets in a secret store, and rotation on a schedule that alerts a person when it fails;
 - stores and backups only the server can read; the outbox cleared on a schedule (THR-06);
 - confirmed addresses and short token lifetimes at its identity provider;
 - link pages that keep tokens out of analytics and `Referer`;

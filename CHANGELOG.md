@@ -40,6 +40,12 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - policies can test the caller's groups, with `principal:Group`, and tell a role given to a group from one given to a user, with `access:GroupName`;
   - `/api/v1/groups`, `/api/v1/users/{id}/groups` and `/api/v1/users/{id}/policies`, and the same over GraphQL. A group's members come a page at a time;
   - every user may list their own groups and policies (`AccessSelfService`).
+- **Service accounts, for programs that call the API** (#24, [ADR 0025](docs/adr/0025-service-accounts.md)):
+  - a program trades its client secret for a 15-minute access token at `POST /api/v1/auth/token`, by OAuth 2.0's client credentials grant, so any OAuth library can sign it in;
+  - client secrets expire, after 90 days by default, and at most two work at once, so that a program can rotate its own ([guide](docs/guides/call-the-api-from-another-service.md)). An admin can revoke one at once;
+  - service accounts hold roles, join groups and have policies attached, as users do. Each holds the implicit role `service`, whose `IdentitySelfService` lets it see itself and rotate its own secrets;
+  - `/api/v1/service-accounts`, with their secrets, roles, groups and policies, and the same over GraphQL. Deleting a service account takes its secrets, roles, groups and policies with it;
+  - a group's member can be a service account, so `addGroupMember` and `removeGroupMember` take `memberId` in place of #23's `userId`, and an unknown member is `access.unknown_principal`.
 
 ### Changed
 

@@ -4,8 +4,8 @@
 //! both shows that the adapters can replace each other.
 
 use access_domain::{
-    CallerPolicies, Group, GroupName, GroupRepository, Member, Policy, PolicyDocument, PolicyName,
-    PolicyRepository, PolicySource, Role, RoleName, RoleRepository,
+    CallerPolicies, GrantRepository, Group, GroupName, GroupRepository, Member, Policy,
+    PolicyDocument, PolicyName, PolicyRepository, PolicySource, Role, RoleName, RoleRepository,
 };
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
 use chrono::TimeDelta;
@@ -26,6 +26,7 @@ kernel::contract_tests! {
         policies_attached_to_a_principal,
         a_retired_policy_leaves_every_attachment,
         what_groups_and_principal_policies_give_a_caller,
+        forgetting_a_principal_takes_away_what_it_was_given,
     ];
 
     #[tokio::test]
@@ -36,9 +37,15 @@ kernel::contract_tests! {
     postgres(pool: PgPool) => PgAccessStore::new(with_read_only_reader(pool));
 }
 
-/// The four ports, which both adapters implement on one store.
-trait AccessStore: PolicyRepository + RoleRepository + GroupRepository + PolicySource {}
-impl<T: PolicyRepository + RoleRepository + GroupRepository + PolicySource> AccessStore for T {}
+/// The five ports, which both adapters implement on one store.
+trait AccessStore:
+    PolicyRepository + RoleRepository + GroupRepository + GrantRepository + PolicySource
+{
+}
+impl<T> AccessStore for T where
+    T: PolicyRepository + RoleRepository + GroupRepository + GrantRepository + PolicySource
+{
+}
 
 fn policy_name(name: &str) -> PolicyName {
     PolicyName::parse(name).expect("a valid policy name")
@@ -740,4 +747,45 @@ async fn what_groups_and_principal_policies_give_a_caller(store: &dyn AccessStor
             policies: Vec::new(),
         }
     );
+}
+
+async fn forgetting_a_principal_takes_away_what_it_was_given(store: &dyn AccessStore) {
+    save_roles(store, &["support"]).await;
+    save_groups(store, &["ops"]).await;
+    save_policies(store, &["Read"]).await;
+    let (gone, kept, now) = (Uuid::now_v7(), Uuid::now_v7(), SystemClock.now());
+    for principal in [gone, kept] {
+        store
+            .assign(principal, &role_name("support"), now)
+            .await
+            .expect("assign");
+        GroupRepository::add_member(store, &group_name("ops"), principal, now)
+            .await
+            .expect("add");
+        store
+            .attach_to(principal, &policy_name("Read"), now)
+            .await
+            .expect("attach");
+    }
+
+    store.forget(gone).await.expect("forget");
+    store
+        .forget(gone)
+        .await
+        .expect("forgetting twice changes nothing");
+
+    let held = |principal| async move {
+        store
+            .policies_for(Some(principal), &RoleName::authenticated())
+            .await
+            .expect("policies for")
+    };
+    let after = held(gone).await;
+    assert!(after.groups.is_empty(), "{after:?}");
+    assert_eq!(after.roles, [RoleName::authenticated()]);
+    assert!(after.policies.is_empty());
+    let other = held(kept).await;
+    assert_eq!(other.groups, [group_name("ops")], "the others keep theirs");
+    assert_eq!(other.roles.len(), 2);
+    assert_eq!(other.policies.len(), 1);
 }

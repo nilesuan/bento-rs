@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use identity_domain::{AccessTokens, IdentityError};
+use identity_domain::{AccessTokens, IdentityError, Subject};
 use kernel::{Actor, AppError, Clock};
 
 use crate::{IdentityPorts, ProviderPorts, provider::ProviderSignIn};
@@ -15,15 +15,16 @@ use crate::{IdentityPorts, ProviderPorts, provider::ProviderSignIn};
 /// of the provider's users makes that account (see
 /// [`IdentityUseCases::with_provider`](crate::IdentityUseCases::with_provider)).
 ///
-/// The token names the user only: what they may do is decided on each
-/// request by the `kernel::Authorizer`, from their roles' current policies.
+/// The token names the user or the service account only: what it may do
+/// is decided on each request by the `kernel::Authorizer`, from the current
+/// policies of its roles, groups and its own.
 #[derive(Clone)]
 pub struct Authenticate(Tokens);
 
 /// Who signs the tokens that callers send.
 #[derive(Clone)]
 enum Tokens {
-    /// This server: a token names one of its users.
+    /// This server: a token names one of its users or service accounts.
     Own {
         access_tokens: Arc<dyn AccessTokens>,
         clock: Arc<dyn Clock>,
@@ -56,7 +57,10 @@ impl Authenticate {
                 if claims.expires_at <= clock.now() {
                     return Err(IdentityError::InvalidToken.into());
                 }
-                Ok(Actor::user(claims.user_id))
+                Ok(match claims.subject {
+                    Subject::User(id) => Actor::user(id),
+                    Subject::ServiceAccount(id) => Actor::service_account(id),
+                })
             }
             Tokens::Provider(provider) => Ok(Actor::user(provider.user_id(access_token).await?)),
         }

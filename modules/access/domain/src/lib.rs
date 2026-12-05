@@ -25,6 +25,7 @@ mod group;
 mod pattern;
 mod policy;
 mod ports;
+mod principal;
 mod role;
 
 pub use catalog::Catalog;
@@ -37,6 +38,8 @@ pub use evaluation::{
 pub use group::{Group, GroupName, Member};
 pub use policy::{MAX_DESCRIPTION_CHARS, Policy, PolicyName};
 pub use ports::{
-    CallerPolicies, GroupRepository, KnownUsers, PolicyRepository, PolicySource, RoleRepository,
+    CallerPolicies, GrantRepository, GroupRepository, KnownPrincipals, PolicyRepository,
+    PolicySource, RoleRepository,
 };
+pub use principal::Principal;
 pub use role::{Role, RoleName};

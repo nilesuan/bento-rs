@@ -12,6 +12,8 @@ impl RoleName {
     pub const AUTHENTICATED: &'static str = "authenticated";
     /// Held by every caller without an access token, without being given.
     pub const ANONYMOUS: &'static str = "anonymous";
+    /// Held by every service account, without being given.
+    pub const SERVICE: &'static str = "service";
 
     pub fn parse(raw: &str) -> Result<Self, AccessError> {
         let valid = raw.len() <= 63
@@ -34,10 +36,15 @@ impl RoleName {
         Self(Self::ANONYMOUS.to_owned())
     }
 
-    /// Whether callers hold the role by what they are (signed in or not)
-    /// rather than by being given it. Nobody can be given or lose it.
+    pub fn service() -> Self {
+        Self(Self::SERVICE.to_owned())
+    }
+
+    /// Whether callers hold the role by what they are (a signed-in user, a
+    /// service account, or neither) rather than by being given it. Nobody
+    /// can be given or lose it.
     pub fn is_implicit(&self) -> bool {
-        self.0 == Self::AUTHENTICATED || self.0 == Self::ANONYMOUS
+        [Self::AUTHENTICATED, Self::ANONYMOUS, Self::SERVICE].contains(&self.0.as_str())
     }
 
     pub fn as_str(&self) -> &str {
@@ -177,9 +184,10 @@ mod tests {
     }
 
     #[test]
-    fn authenticated_and_anonymous_are_implicit() {
+    fn authenticated_anonymous_and_service_are_implicit() {
         assert!(RoleName::authenticated().is_implicit());
         assert!(RoleName::anonymous().is_implicit());
+        assert!(RoleName::service().is_implicit());
         assert!(!RoleName::parse("admin").unwrap().is_implicit());
     }
 

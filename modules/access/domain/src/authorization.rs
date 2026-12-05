@@ -69,6 +69,12 @@ pub fn user(id: Uuid) -> String {
     format!("users:user/{id}")
 }
 
+/// `identity:service-account/<id>`, the service account as the identity
+/// module names it: what the same actions act on for a service account.
+pub fn service_account(id: Uuid) -> String {
+    format!("identity:service-account/{id}")
+}
+
 /// A role that ships with the code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltInRole {
@@ -95,6 +101,12 @@ pub const BUILT_IN_ROLES: &[BuiltInRole] = &[
         name: "anonymous",
         description: "Every caller without an access token holds it. Out of the box, it may \
                       only ask which features are on.",
+    },
+    BuiltInRole {
+        name: "service",
+        description: "Every service account holds it, without being given it. Out of the box, \
+                      it may only see itself, rotate its own client secrets, and ask which \
+                      features are on.",
     },
 ];
 

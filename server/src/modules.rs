@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
-use access_application::{AccessPorts, AccessUseCases};
-use access_domain::{Catalog, GroupRepository, PolicyRepository, PolicySource, RoleRepository};
+use access_application::{AccessGrantsService, AccessPorts, AccessUseCases};
+use access_domain::{
+    Catalog, GrantRepository, GroupRepository, PolicyRepository, PolicySource, RoleRepository,
+};
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
 use anyhow::Context;
 use chrono::TimeDelta;
@@ -11,17 +13,19 @@ use features_infrastructure::{InMemoryFeatureStore, PgFeatureStore};
 use files_application::FilesUseCases;
 use files_domain::{BlobStore, FileRepository};
 use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepository};
-use identity_application::{IdentityPorts, IdentityUseCases, ProviderPorts, SessionSettings};
+use identity_application::{
+    IdentityPorts, IdentityUseCases, ProviderPorts, ServiceAccountDirectoryService, SessionSettings,
+};
 use identity_domain::{
-    CredentialRepository, ExternalIdentityRepository, OneTimeTokenRepository, PasswordHasher,
-    RefreshTokenRepository,
+    ClientSecretRepository, CredentialRepository, ExternalIdentityRepository,
+    OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository, ServiceAccountRepository,
 };
 use identity_infrastructure::{
     Argon2PasswordHasher, EmailIdentityMailer, InMemoryCredentialRepository,
     InMemoryExternalIdentityRepository, InMemoryOneTimeTokenRepository,
-    InMemoryRefreshTokenRepository, JwtAccessTokens, OidcSettings, OidcTokens,
-    PgCredentialRepository, PgExternalIdentityRepository, PgOneTimeTokenRepository,
-    PgRefreshTokenRepository,
+    InMemoryRefreshTokenRepository, InMemoryServiceAccountStore, JwtAccessTokens, OidcSettings,
+    OidcTokens, PgCredentialRepository, PgExternalIdentityRepository, PgOneTimeTokenRepository,
+    PgRefreshTokenRepository, PgServiceAccountStore,
 };
 use jobs_application::JobsUseCases;
 use jobs_domain::{DeadJobRepository, JobCatalog, JobQueue};
@@ -48,8 +52,8 @@ use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
 
 use crate::{
     bridges::{
-        access::UsersKnownUsers,
-        identity::{NotificationsEmailOutbox, UsersAccounts},
+        access::UsersAndServiceAccounts,
+        identity::{AccessPrincipalGrants, NotificationsEmailOutbox, UsersAccounts},
         orders::UsersCustomerDirectory,
     },
     jobs::{Handlers, TracedJobs},
@@ -82,6 +86,7 @@ pub struct Modules {
 pub fn catalog() -> anyhow::Result<Catalog> {
     Catalog::new([
         access_domain::authorization::MODULE_ACCESS,
+        identity_domain::authorization::MODULE_ACCESS,
         users_domain::authorization::MODULE_ACCESS,
         orders_domain::authorization::MODULE_ACCESS,
         files_domain::authorization::MODULE_ACCESS,
@@ -204,12 +209,15 @@ struct Adapters {
     policies: Arc<dyn PolicyRepository>,
     roles: Arc<dyn RoleRepository>,
     groups: Arc<dyn GroupRepository>,
+    grants: Arc<dyn GrantRepository>,
     policy_source: Arc<dyn PolicySource>,
     credentials: Arc<dyn CredentialRepository>,
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
     passwords: Arc<dyn PasswordHasher>,
     external_identities: Arc<dyn ExternalIdentityRepository>,
+    service_accounts: Arc<dyn ServiceAccountRepository>,
+    client_secrets: Arc<dyn ClientSecretRepository>,
     job_queue: Arc<dyn JobQueue>,
     dead_jobs: Arc<dyn DeadJobRepository>,
 }
@@ -233,6 +241,7 @@ impl Modules {
             |module: &str| -> anyhow::Result<Database> { Ok(resources.module(module)?.database) };
         let access = PgAccessStore::new(database("access")?);
         let identity = database("identity")?;
+        let service_accounts = PgServiceAccountStore::new(identity.clone());
         let adapters = Adapters {
             users: Arc::new(PgUserRepository::new(database("users")?)),
             orders: Arc::new(PgOrderRepository::new(database("orders")?)),
@@ -245,12 +254,15 @@ impl Modules {
             policies: Arc::new(access.clone()),
             roles: Arc::new(access.clone()),
             groups: Arc::new(access.clone()),
+            grants: Arc::new(access.clone()),
             policy_source: Arc::new(access),
             credentials: Arc::new(PgCredentialRepository::new(identity.clone())),
             refresh_tokens: Arc::new(PgRefreshTokenRepository::new(identity.clone())),
             one_time_tokens: Arc::new(PgOneTimeTokenRepository::new(identity.clone())),
             passwords: Arc::new(Argon2PasswordHasher::recommended()),
             external_identities: Arc::new(PgExternalIdentityRepository::new(identity)),
+            service_accounts: Arc::new(service_accounts.clone()),
+            client_secrets: Arc::new(service_accounts),
             job_queue,
             dead_jobs: Arc::new(PgDeadJobRepository::new(database("jobs")?)),
         };
@@ -276,6 +288,7 @@ impl Modules {
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
         let access = InMemoryAccessStore::default();
+        let service_accounts = InMemoryServiceAccountStore::default();
         let adapters = Adapters {
             users: Arc::new(InMemoryUserRepository::default()),
             orders: Arc::new(InMemoryOrderRepository::default()),
@@ -288,12 +301,15 @@ impl Modules {
             policies: Arc::new(access.clone()),
             roles: Arc::new(access.clone()),
             groups: Arc::new(access.clone()),
+            grants: Arc::new(access.clone()),
             policy_source: Arc::new(access),
             credentials: Arc::new(InMemoryCredentialRepository::default()),
             refresh_tokens: Arc::new(InMemoryRefreshTokenRepository::default()),
             one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::default()),
             passwords: Arc::new(Argon2PasswordHasher::insecure_fast()),
             external_identities: Arc::new(InMemoryExternalIdentityRepository::default()),
+            service_accounts: Arc::new(service_accounts.clone()),
+            client_secrets: Arc::new(service_accounts),
             job_queue: Arc::new(InMemoryJobQueue::default()),
             dead_jobs: Arc::new(InMemoryDeadJobRepository::default()),
         };
@@ -319,14 +335,21 @@ impl Modules {
             Arc::new(UserDirectoryService::new(adapters.users.clone()));
 
         // access: its authorizer decides what callers may do, in every
-        // module. Roles go to the users module's users, through a bridge.
+        // module. Roles, groups and policies go to the users module's users
+        // and the identity module's service accounts, through a bridge.
+        let service_account_directory = Arc::new(ServiceAccountDirectoryService::new(
+            adapters.service_accounts.clone(),
+        ));
         let access = AccessUseCases::new(
             AccessPorts {
                 policies: adapters.policies,
                 roles: adapters.roles,
                 groups: adapters.groups,
                 source: adapters.policy_source,
-                users: Arc::new(UsersKnownUsers::new(user_directory.clone())),
+                principals: Arc::new(UsersAndServiceAccounts::new(
+                    user_directory.clone(),
+                    service_account_directory,
+                )),
                 clock: clock.clone(),
             },
             catalog()?,
@@ -390,7 +413,7 @@ impl Modules {
         // files: records and contents, each behind its own port; contents
         // are removed by a job.
         let files = FilesUseCases::new(
-            authorizer,
+            authorizer.clone(),
             adapters.files,
             adapters.blobs,
             queue,
@@ -400,9 +423,13 @@ impl Modules {
         job_handlers.add(files.job_handlers())?;
         job_handlers.check(&jobs.catalog)?;
 
-        // identity: its accounts are the users module's users, and its
-        // emails go to the notifications module's outbox, through bridges.
-        // It keeps the accounts, or an identity provider does.
+        // identity: its accounts are the users module's users, its emails
+        // go to the notifications module's outbox, and a deleted service
+        // account's grants are taken away by the access module, through
+        // bridges. It keeps the accounts, or an identity provider does.
+        let grants = Arc::new(AccessPrincipalGrants::new(Arc::new(
+            AccessGrantsService::new(adapters.grants),
+        )));
         let accounts = Arc::new(UsersAccounts::new(user_directory.clone(), user_registry));
         let identity = match &settings.authentication {
             Authentication::Builtin {
@@ -424,6 +451,10 @@ impl Modules {
                             Arc::new(NotificationsEmailOutbox::new(notifier)),
                             &settings.web_url,
                         )),
+                        authorizer,
+                        service_accounts: adapters.service_accounts,
+                        client_secrets: adapters.client_secrets,
+                        grants,
                         clock,
                     },
                     *sessions,

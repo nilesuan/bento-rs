@@ -48,7 +48,10 @@ mod tests {
             .unwrap_err();
 
         let names: Vec<&str> = roles.iter().map(|role| role.name.as_str()).collect();
-        assert_eq!(names, ["admin", "anonymous", "authenticated", "support"]);
+        assert_eq!(
+            names,
+            ["admin", "anonymous", "authenticated", "service", "support"]
+        );
         assert_eq!(
             roles[0],
             RoleView {

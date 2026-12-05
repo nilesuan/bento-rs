@@ -1,27 +1,27 @@
 use std::sync::Arc;
 
 use access_domain::{
-    AccessError, KnownUsers, PolicyName, PolicyRepository,
-    authorization::{self, ATTACH_USER_POLICY, POLICY_NAME},
+    KnownPrincipals, PolicyName, PolicyRepository, Principal,
+    authorization::{ATTACH_USER_POLICY, POLICY_NAME},
 };
 use kernel::{Actor, AppError, Authorizer, Clock};
-use uuid::Uuid;
 
 use crate::lookup::existing_policy;
 
-/// Attaches a policy to one user: it applies to them from their next
-/// request, besides what their roles and groups allow. Attaching it twice
-/// changes nothing. Roles and groups name what people do, and suit most
-/// grants; a policy on one user suits an exception.
+/// Attaches a policy to one user or service account: it applies to that
+/// principal from its next request, besides what its roles and groups
+/// allow. Attaching it twice changes nothing. Roles and groups name what
+/// principals do, and suit most grants; a policy on one suits an exception.
 ///
-/// Needs `access:AttachUserPolicy` on `users:user/<id>`. The request
+/// Needs `access:AttachUserPolicy` on the principal, `users:user/<id>` or
+/// `identity:service-account/<id>`. The request
 /// carries `access:PolicyName`, so a policy can let someone attach some
 /// policies but not others.
 #[derive(Clone)]
 pub struct AttachUserPolicy {
     authorizer: Arc<dyn Authorizer>,
     policies: Arc<dyn PolicyRepository>,
-    users: Arc<dyn KnownUsers>,
+    principals: Arc<dyn KnownPrincipals>,
     clock: Arc<dyn Clock>,
 }
 
@@ -29,13 +29,13 @@ impl AttachUserPolicy {
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
         policies: Arc<dyn PolicyRepository>,
-        users: Arc<dyn KnownUsers>,
+        principals: Arc<dyn KnownPrincipals>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             authorizer,
             policies,
-            users,
+            principals,
             clock,
         }
     }
@@ -43,26 +43,27 @@ impl AttachUserPolicy {
     pub async fn execute(
         &self,
         actor: &Actor,
-        user_id: Uuid,
+        principal: Principal,
         policy: &str,
     ) -> Result<(), AppError> {
         let request = ATTACH_USER_POLICY
-            .on(authorization::user(user_id))
+            .on(principal.resource())
             .with(POLICY_NAME, policy);
         self.authorizer.authorize(actor, &request).await?;
         let policy = PolicyName::parse(policy)?;
         existing_policy(self.policies.as_ref(), &policy).await?;
-        if !self.users.exists(user_id).await? {
-            return Err(AccessError::UnknownUser.into());
+        if self.principals.find(principal.id()).await? != Some(principal) {
+            return Err(principal.unknown().into());
         }
         self.policies
-            .attach_to(user_id, &policy, self.clock.now())
+            .attach_to(principal.id(), &policy, self.clock.now())
             .await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use access_domain::Principal;
     use uuid::Uuid;
 
     use crate::testing::{GET_ORDER, Harness};
@@ -83,7 +84,7 @@ mod tests {
             harness
                 .use_cases
                 .attach_user_policy
-                .execute(&admin, user, policy)
+                .execute(&admin, Principal::User(user), policy)
         };
         let request = GET_ORDER.on("orders:order/1");
 
@@ -101,7 +102,11 @@ mod tests {
         let denied = harness
             .use_cases
             .attach_user_policy
-            .execute(&ada, ada.user_id().unwrap(), "AdministratorAccess")
+            .execute(
+                &ada,
+                Principal::User(ada.user_id().unwrap()),
+                "AdministratorAccess",
+            )
             .await;
         assert_eq!(denied.unwrap_err().code(), "authorization.denied");
     }

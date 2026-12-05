@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+use access_application::Principal;
 use axum::{
     Router,
     body::Body,
@@ -316,7 +317,7 @@ impl TestApp {
         self.modules
             .access
             .assign_role
-            .execute(&Actor::system(), id, role)
+            .execute(&Actor::system(), Principal::User(id), role)
             .await
             .expect("granting the role");
     }

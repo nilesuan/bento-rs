@@ -20,6 +20,10 @@ pub enum AccessError {
     UnknownPolicy,
     #[error("user not found")]
     UnknownUser,
+    #[error("service account not found")]
+    UnknownServiceAccount,
+    #[error("no user or service account has this id")]
+    UnknownPrincipal,
     #[error("group not found")]
     UnknownGroup,
     #[error("built-in roles cannot be changed or deleted; create your own role instead")]
@@ -27,7 +31,7 @@ pub enum AccessError {
     #[error("built-in policies change with the code; create your own policy instead")]
     BuiltInPolicy,
     #[error(
-        "every signed-in user holds authenticated, and every anonymous caller anonymous; nobody can be given or lose them"
+        "every signed-in user holds authenticated, every service account service, and every anonymous caller anonymous; nobody can be given or lose them"
     )]
     ImplicitRole,
     #[error("the policy is attached to a role, a group or a user; detach it first")]
@@ -56,6 +60,12 @@ impl From<AccessError> for AppError {
             AccessError::UnknownRole => AppError::not_found("access.unknown_role", message),
             AccessError::UnknownPolicy => AppError::not_found("access.unknown_policy", message),
             AccessError::UnknownUser => AppError::not_found("access.unknown_user", message),
+            AccessError::UnknownServiceAccount => {
+                AppError::not_found("access.unknown_service_account", message)
+            }
+            AccessError::UnknownPrincipal => {
+                AppError::not_found("access.unknown_principal", message)
+            }
             AccessError::UnknownGroup => AppError::not_found("access.unknown_group", message),
             AccessError::BuiltInRole => AppError::conflict("access.built_in_role", message),
             AccessError::BuiltInPolicy => AppError::conflict("access.built_in_policy", message),

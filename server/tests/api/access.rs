@@ -17,7 +17,7 @@ async fn admins_see_every_role_and_policy_and_nobody_else_does() {
     assert_eq!(roles.status, StatusCode::OK);
     assert_eq!(
         names(&roles.body),
-        ["admin", "anonymous", "authenticated", "support"]
+        ["admin", "anonymous", "authenticated", "service", "support"]
     );
     assert_eq!(
         roles.body[2],
@@ -46,6 +46,8 @@ async fn admins_see_every_role_and_policy_and_nobody_else_does() {
             "FeaturesSelfService",
             "FilesReadOnlyAccess",
             "FilesSelfService",
+            "IdentityReadOnlyAccess",
+            "IdentitySelfService",
             "JobsFullAccess",
             "JobsReadOnlyAccess",
             "OrdersFullAccess",
@@ -630,7 +632,7 @@ async fn unknown_groups_and_implicit_roles_are_refused() {
         (
             format!("/api/v1/groups/ops/members/{}", Uuid::now_v7()),
             StatusCode::NOT_FOUND,
-            "access.unknown_user",
+            "access.unknown_principal",
         ),
         (
             "/api/v1/groups/ops/roles/wizard".to_owned(),
@@ -678,7 +680,7 @@ async fn groups_and_user_policies_are_managed_over_graphql_too() {
                 putGroup(name: "auditors", input: { description: "Audits." }) { name roles }
                 assignGroupRole(group: "auditors", role: "support")
                 attachGroupPolicy(group: "auditors", policy: "ListEveryone")
-                addGroupMember(group: "auditors", userId: $id)
+                addGroupMember(group: "auditors", memberId: $id)
                 attachUserPolicy(userId: $id, policy: "ListEveryone")
             }"#,
             json!({
@@ -726,7 +728,7 @@ async fn groups_and_user_policies_are_managed_over_graphql_too() {
             &admin,
             r#"mutation($id: UUID!) {
                 detachUserPolicy(userId: $id, policy: "ListEveryone")
-                removeGroupMember(group: "auditors", userId: $id)
+                removeGroupMember(group: "auditors", memberId: $id)
                 revokeGroupRole(group: "auditors", role: "support")
                 detachGroupPolicy(group: "auditors", policy: "ListEveryone")
                 deleteGroup(name: "auditors")

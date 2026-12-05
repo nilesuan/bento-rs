@@ -1,6 +1,6 @@
 # 0024. Let groups hold users, and attach policies to groups and to users
 
-- Status: accepted
+- Status: accepted; who is a principal is widened by [0025](0025-service-accounts.md): service accounts too, which `KnownPrincipals` finds in place of `KnownUsers`
 - Date: 2026-12-05
 
 ## Context

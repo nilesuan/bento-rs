@@ -75,7 +75,7 @@ Every table goes in the module's schema (`CREATE TABLE billing.invoices (...)`).
 
 ## 5. Decide who may use it
 
-Admins may do everything already, through `AdministratorAccess`. Everyone else may do only what a policy allows. The built-in policies in `domain/policies/` are what users get by default: in `MODULE_ACCESS`, attach a self-service policy to `authenticated` (every signed-in user) and a read-only one to `support`, as orders does, or to no role. For example, `domain/policies/BillingSelfService.json`:
+Admins may do everything already, through `AdministratorAccess`. Everyone else may do only what a policy allows. The built-in policies in `domain/policies/` are what users get by default: in `MODULE_ACCESS`, attach a self-service policy to `authenticated` (every signed-in user) and a read-only one to `support`, as orders does, or to no role. Service accounts hold `service`, not `authenticated`, so they get none of it until an admin gives them a role, a group or a policy. For example, `domain/policies/BillingSelfService.json`:
 
 ```json
 {

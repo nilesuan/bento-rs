@@ -17,8 +17,9 @@ One box, separate compartments: every module owns its code and its data, and no 
 - **PostgreSQL, partitioned by module.** sqlx 0.9; each module has its own schema and its own migration history; migrations are embedded in the binary.
 - **Central by default, separate when needed.** Every module uses the central database and cache, and any one of them can have its own database, read replica or Redis with one variable (`FILES_DATABASE_URL`). Lists read from a replica when there is one (`DATABASE_READ_URL`).
 - **Accounts and sign-in.** Sign-up, sign-in, email verification and password reset. Passwords are hashed with Argon2id; sessions are 15-minute JWT access tokens and refresh tokens that rotate on every use, and a stolen refresh token that gets used twice ends the session.
+- **Service accounts for other programs.** A program trades a client secret for a 15-minute access token, with OAuth's client credentials grant, so any OAuth library can sign it in. Secrets expire, and the program rotates its own. Like users, service accounts hold roles, join groups and have policies attached, and an admin can take a secret back at once.
 - **Or your identity provider.** Let Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak keep the accounts instead, with a few environment variables (`AUTH_PROVIDER=oidc`) and no code. The API checks their tokens against the provider's published keys, and creates each user on their first call.
-- **IAM-style policies.** Who may do what to which resources, under which conditions, in the JSON grammar of AWS IAM, and everything else denied. Every use case asks before it acts, so REST and GraphQL enforce the same rules. Admins write policies and attach them to roles at run time, changes apply from the next request, and other people's data looks like it does not exist (404).
+- **IAM-style policies.** Who may do what to which resources, under which conditions, in the JSON grammar of AWS IAM, and everything else denied. Every use case asks before it acts, so REST and GraphQL enforce the same rules. Admins write policies and attach them to roles, groups, users and service accounts at run time, changes apply from the next request, and other people's data looks like it does not exist (404).
 - **Feature flags, off by default.** Merge a feature before it is ready, then release it from the API, to named users, a share of users or everyone, and turn it off again without a deploy. A feature that is off does not exist for the caller, and one whose state cannot be read is off.
 - **Email that gets delivered.** Messages go into an outbox in Postgres, and a background worker sends them and retries failures. They go over SMTP, or through the API of Mailgun, Mailchimp Transactional, SendGrid, Postmark or Resend, chosen by one environment variable. Mailpit catches them in development. SMS and push have a place to plug in.
 - **Background jobs that survive failures.** Modules queue work as jobs, and a worker runs them with a timeout, tries them again after longer and longer waits, with jitter, and keeps the jobs that die for an admin to retry or delete. Jobs wait in Postgres, SQS or RabbitMQ, chosen by one environment variable, and `bento work` runs the workers apart from the API.
@@ -122,8 +123,8 @@ Eight modules, each with its own code and data. None of them depends on another:
 ```mermaid
 flowchart LR
     clients(["REST and GraphQL clients"]) --> server["server<br/>the bento binary"]
-    server --> identity["identity<br/>sign-up, sign-in, sessions,<br/>or a provider's tokens"]
-    server --> access["access<br/>policies, roles"]
+    server --> identity["identity<br/>sign-up, sign-in, sessions,<br/>service accounts,<br/>or a provider's tokens"]
+    server --> access["access<br/>policies, roles, groups"]
     server --> features["features<br/>feature flags"]
     server --> users["users"]
     server --> orders["orders<br/>example"]
@@ -133,6 +134,8 @@ flowchart LR
     identity -.->|bridged| users
     identity -.->|bridged| notifications
     access -.->|bridged| users
+    access -.->|bridged| identity
+    identity -.->|bridged| access
     orders -.->|bridged| users
 ```
 
@@ -170,8 +173,8 @@ server/                  the bento binary: composition root, bridges between mod
 shared/kernel/           AppError, Actor, the Authorizer, FeatureFlags and Jobs ports, Clock, pages of lists (no I/O)
 shared/platform/         configuration, telemetry, each module's database and cache, migrations
 shared/web/              error mapping for REST and GraphQL, request extractors, the caller
-modules/identity/        authentication: credentials, sessions, email verification, password reset, or an identity provider's tokens
-modules/access/          authorization: IAM-style policies, roles, who holds them
+modules/identity/        authentication: credentials, sessions, email verification, password reset, service accounts, or an identity provider's tokens
+modules/access/          authorization: IAM-style policies, roles, groups, who holds them
 modules/features/        feature flags: who each feature is on for
 modules/notifications/   email outbox and delivery
 modules/files/           uploads: records in Postgres, contents in a directory or S3
@@ -234,7 +237,7 @@ To hand work to an agent, open an issue with the **Task** template (goal, accept
 | [docs/architecture.md](docs/architecture.md) | Modules, layers, the dependency rule, swapping adapters, security, notifications, files, data, databases and caches per module, errors, HTTP surface, configuration |
 | [docs/conventions.md](docs/conventions.md) | Naming, modelling, authorization, errors, logging, dependencies, git |
 | [docs/testing.md](docs/testing.md) | What to test where, and how to run it |
-| [docs/guides/](docs/guides/) | Add a use case, add a module, run work in the background, start a new project, use an identity provider, send email, send telemetry to a backend |
+| [docs/guides/](docs/guides/) | Add a use case, add a module, run work in the background, change the database schema, start a new project, use an identity provider, call the API from another service, send email, send telemetry to a backend |
 | [docs/adr/](docs/adr/) | Architecture decision records |
 | [docs/product/](docs/product/status.md) | The product's documents: status, requirements, plans, risks, designs, the test report and operations, listed in the [register](docs/product/register.md) |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Workflow, review checklist, commits |

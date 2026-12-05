@@ -14,8 +14,8 @@ The [decision records](adr/) explain why each of these choices was made.
 
 | Module | Purpose | Keep it? |
 | --- | --- | --- |
-| `identity` | **Authentication**: sign-up, sign-in, sessions (access and refresh tokens), email verification, password reset. Or an identity provider keeps the accounts (Firebase, Auth0, Cognito, Entra ID, Okta, Keycloak), and identity checks its tokens. Passwords, tokens and links to providers live here; users live in `users`. | Yes: it is the authentication most APIs need. |
-| `access` | **Authorization**: IAM-style policies; the roles, groups and users they are attached to; who holds each role, and who is in each group. Decides what each caller may do. | Yes. |
+| `identity` | **Authentication**: sign-up, sign-in, sessions (access and refresh tokens), email verification, password reset; and service accounts, which programs sign in as, with a client secret. Or an identity provider keeps the accounts (Firebase, Auth0, Cognito, Entra ID, Okta, Keycloak), and identity checks its tokens. Passwords, tokens, service accounts and links to providers live here; users live in `users`. | Yes: it is the authentication most APIs need. |
+| `access` | **Authorization**: IAM-style policies; the roles, groups, users and service accounts they are attached to; who holds each role, and who is in each group. Decides what each caller may do. | Yes. |
 | `features` | **Feature flags**: which features are released, and to whom: everyone, a share of users or named users. Every feature is off until an admin turns it on. | Yes. |
 | `notifications` | Sends messages for other modules: email today, over SMTP or through a provider's API (Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend), with room for SMS and push. An outbox makes delivery reliable. | Yes. |
 | `files` | Files that users upload and download. Records live in Postgres; contents live in a directory or in S3 (`FILES_STORAGE`), behind a port. | Yes, if you store files; delete it otherwise. |
@@ -160,9 +160,10 @@ Every link between modules is a bridge:
 | Module | Needs (its port) | From (the contract) | Bridge, in `server/src/bridges/` |
 | --- | --- | --- | --- |
 | orders | `CustomerDirectory` | `users_contracts::UserDirectory` | `orders::UsersCustomerDirectory` |
-| access | `KnownUsers` | `users_contracts::UserDirectory` | `access::UsersKnownUsers` |
+| access | `KnownPrincipals` | `users_contracts::UserDirectory`, `identity_contracts::ServiceAccountDirectory` | `access::UsersAndServiceAccounts` |
 | identity | `UserAccounts` | `users_contracts::{UserDirectory, UserRegistry}` | `identity::UsersAccounts` |
 | identity | `EmailOutbox` | `notifications_contracts::Notifier` | `identity::NotificationsEmailOutbox` |
+| identity | `PrincipalGrants` | `access_contracts::AccessGrants` | `identity::AccessPrincipalGrants` |
 
 Identity writes its own emails: `EmailIdentityMailer`, in its infrastructure, puts the words and links together and posts the result to identity's `EmailOutbox`, which the bridge hands to the notifications module. A new email changes identity only.
 
@@ -196,7 +197,12 @@ sequenceDiagram
 
 - **Signing in** returns an access token and a refresh token. The access token is a JWT (HS256) that lives 15 minutes and carries the user's id, so checking it needs no database query. The refresh token is a random secret, stored only as a SHA-256 hash, that buys a new pair once: using it again revokes the whole session ([ADR 0008](adr/0008-identity-module.md)).
 - **Or an identity provider keeps the accounts** (`AUTH_PROVIDER=oidc`): clients sign in with Firebase, Auth0, Cognito, Entra ID, Okta, Keycloak or another OpenID Connect provider, and send its token. Identity checks the token against the provider's published keys, which it caches, and finds the user linked to the token's issuer and subject, creating the user on their first call. Users are never linked by email address. The account flows answer 404 `identity.provider_managed` ([ADR 0015](adr/0015-identity-providers.md), [guide](guides/use-an-identity-provider.md)).
-- **The caller** is a `kernel::Actor`: anonymous, a user, or the system, which is for the command line and background jobs and is never built from a request. It also carries the caller's address, from the TCP connection or, behind a proxy, from `APP_CLIENT_IP_HEADER`. `server/src/auth.rs` resolves it and stores it in the request. Handlers take it with `web::CurrentActor`, resolvers with `web::graphql_actor(ctx)`, and pass it to the use case. A missing, invalid or expired token makes the caller anonymous instead of failing the request, so that signing in and refreshing keep working when a client sends a stale token; a 401 then carries `WWW-Authenticate: Bearer error="invalid_token"`. A good token that cannot be given a user, such as a provider's without an email address, ends the request with the reason (`identity.email_required`, 403).
+- **Programs sign in as service accounts**, with OAuth 2.0's client credentials grant ([ADR 0025](adr/0025-service-accounts.md), [guide](guides/call-the-api-from-another-service.md)).
+  - At `POST /api/v1/auth/token`, a service account trades its id and a client secret for an access token of the usual kind, whose `sub` and `client_id` name it. There is no refresh token.
+  - Secrets are 256 random bits, stored as SHA-256 hashes, and expire, after 90 days by default.
+  - At most two secrets work at once, so a program can rotate its own: make the next one, switch to it, revoke the old one.
+  - Behind an identity provider there are no service accounts.
+- **The caller** is a `kernel::Actor`: anonymous, a user, a service account, or the system, which is for the command line and background jobs and is never built from a request. It also carries the caller's address, from the TCP connection or, behind a proxy, from `APP_CLIENT_IP_HEADER`. `server/src/auth.rs` resolves it and stores it in the request. Handlers take it with `web::CurrentActor`, resolvers with `web::graphql_actor(ctx)`, and pass it to the use case. What belongs to a person, such as placing an order for yourself, takes `actor.require_user()`, which refuses a service account with 403 `authorization.denied`. A missing, invalid or expired token makes the caller anonymous instead of failing the request, so that signing in and refreshing keep working when a client sends a stale token; a 401 then carries `WWW-Authenticate: Bearer error="invalid_token"`, unless the route asks for other credentials, as the token endpoint asks for HTTP Basic. A good token that cannot be given a user, such as a provider's without an email address, ends the request with the reason (`identity.email_required`, 403).
 
 ### What they may do
 
@@ -205,7 +211,7 @@ sequenceDiagram
   - `authorizer.authorize_or_hide(actor, &request, UserError::NotFound.into())` for data that belongs to someone: a caller who may not see it gets the resource's own 404, so that nobody can tell another person's data from missing data;
   - `authorizer.authorize_or_hide_unless_readable(actor, &request, read, hidden)` for changing someone's data: a caller who may read it but not change it gets a 403, and anyone else its 404;
   - a request carries the facts that policies test: `on_order(GET_ORDER, &order)` adds the order's customer, status and total.
-- **Policies** are JSON documents in the grammar of AWS IAM: who may do what to which resources, under which conditions. A policy applies to the roles, groups and users it is attached to. Everything is denied unless a statement allows it, and a statement that denies it wins over any that allows it. Every signed-in user holds this one, through `authenticated`:
+- **Policies** are JSON documents in the grammar of AWS IAM: who may do what to which resources, under which conditions. A policy applies to the roles, groups, users and service accounts it is attached to. Everything is denied unless a statement allows it, and a statement that denies it wins over any that allows it. Every signed-in user holds this one, through `authenticated`:
 
 ```json
 {
@@ -234,7 +240,7 @@ Operators: `StringEquals`, `StringNotEquals`, `StringEqualsIgnoreCase`, `StringN
 
 | Condition key | Value |
 | --- | --- |
-| `principal:Id` | the caller's user id; absent for anonymous callers |
+| `principal:Id` | the caller's id: a user's or a service account's; absent for anonymous callers |
 | `principal:Role` | every role the caller holds, implicit ones and its groups' included |
 | `principal:Group` | every group the caller is in; absent when it is in none |
 | `request:CurrentTime` | the time of the request |
@@ -242,8 +248,8 @@ Operators: `StringEquals`, `StringNotEquals`, `StringEqualsIgnoreCase`, `StringN
 | `orders:CustomerId` | the customer whose order it is, whose orders are listed, or who places one |
 | `orders:Status` | `PLACED` or `CANCELLED` |
 | `orders:TotalCents` | the order's total, in cents |
-| `access:PolicyName` | the policy being attached to or detached from a role, a group or a user |
-| `access:GroupName` | the group being given a role or losing one; absent when the role is a user's |
+| `access:PolicyName` | the policy being attached to or detached from a role, a group, a user or a service account |
+| `access:GroupName` | the group being given a role or losing one; absent when the role is a user's or a service account's |
 | `files:OwnerId` | the owner of the file, whose files are listed, or who uploads one |
 | `files:ContentType` | the file's media type without parameters, lowercased: `image/png` |
 | `files:Size` | the size of the file's content, in bytes |
@@ -258,18 +264,20 @@ The first five are global: the authorizer sets them, and a use case cannot forge
 | `files` | `UploadFile`, `GetFile` (the record and the content), `ListFiles`, `DeleteFile` | `files:file/<id>` |
 | `features` | `ListFeatures`, `UpdateFeature`, `ListEnabledFeatures` | `features:feature/<name>` |
 | `jobs` | `ListDeadJobs`, `GetDeadJob`, `RetryDeadJob`, `DeleteDeadJob` | `jobs:dead-job/<id>` |
-| `access` | `ListPolicies`, `GetPolicy`, `PutPolicy`, `DeletePolicy`, `ListRoles`, `PutRole`, `DeleteRole`, `AttachRolePolicy`, `DetachRolePolicy`, `AssignRole`, `RevokeRole`, `ListUserRoles`, `ListGroups`, `PutGroup`, `DeleteGroup`, `ListGroupMembers`, `AddGroupMember`, `RemoveGroupMember`, `AttachGroupPolicy`, `DetachGroupPolicy`, `ListUserGroups`, `ListUserPolicies`, `AttachUserPolicy`, `DetachUserPolicy` | `access:policy/<name>`, `access:role/<name>`, `access:group/<name>`; the `User` actions act on `users:user/<id>` |
+| `identity` | `ListServiceAccounts`, `CreateServiceAccount`, `GetServiceAccount`, `DeleteServiceAccount`, `ListClientSecrets`, `CreateClientSecret`, `RevokeClientSecret` | `identity:service-account/<id>` |
+| `access` | `ListPolicies`, `GetPolicy`, `PutPolicy`, `DeletePolicy`, `ListRoles`, `PutRole`, `DeleteRole`, `AttachRolePolicy`, `DetachRolePolicy`, `AssignRole`, `RevokeRole`, `ListUserRoles`, `ListGroups`, `PutGroup`, `DeleteGroup`, `ListGroupMembers`, `AddGroupMember`, `RemoveGroupMember`, `AttachGroupPolicy`, `DetachGroupPolicy`, `ListUserGroups`, `ListUserPolicies`, `AttachUserPolicy`, `DetachUserPolicy` | `access:policy/<name>`, `access:role/<name>`, `access:group/<name>`; the `User` actions act on `users:user/<id>`, or on `identity:service-account/<id>` for a service account |
 
 - **Modules declare what they can be asked.** Each module lists its actions, resource types and condition keys, and the policies it ships, in `domain/src/authorization.rs` (`MODULE_ACCESS`), with the policy documents in `domain/policies/`. A policy is checked against these lists when it is written: an unknown action, resource type or condition key is a 422 (`access.invalid_policy`) that names the statement.
-- **Roles** are held by users and by groups. Every signed-in user also holds `authenticated`, and every caller without a token `anonymous`; nobody, and no group, can be given or lose these two.
-- **Groups** hold users. A member holds the group's roles, and the group's policies apply to it. Groups do not nest, and none ships with the code. Giving a role to a group takes `access:AssignRole` on the role, as giving it to a user does. Adding a member gives them everything the group holds.
-- **A policy attached to a user** applies to that user alone. Roles and groups name what people do, and suit most grants; a policy on one user suits an exception.
+- **Roles** are held by users, service accounts and groups. Every signed-in user also holds `authenticated`, every service account `service`, and every caller without a token `anonymous`; nobody, and no group, can be given or lose these three.
+- **Groups** hold users and service accounts. A member holds the group's roles, and the group's policies apply to it. Groups do not nest, and none ships with the code. Giving a role to a group takes `access:AssignRole` on the role, as giving it to a user does. Adding a member gives them everything the group holds.
+- **A policy attached to a user or a service account** applies to it alone. Roles and groups name what people and programs do, and suit most grants; a policy on one of them suits an exception.
 
 | Role | Held by | Policies |
 | --- | --- | --- |
 | `admin` | users given it | `AdministratorAccess` (everything) |
 | `support` | users given it | `UsersReadOnlyAccess`, `OrdersReadOnlyAccess`, `FeaturesReadOnlyAccess` |
 | `authenticated` | every signed-in user | `AccessSelfService`, `UsersSelfService`, `OrdersSelfService`, `FilesSelfService`, `FeaturesSelfService` |
+| `service` | every service account | `IdentitySelfService`, `FeaturesSelfService` |
 | `anonymous` | every caller without a token | `FeaturesSelfService` |
 
 | Built-in policy | Allows |
@@ -277,6 +285,8 @@ The first five are global: the authorizer sets them, and a use case cannot forge
 | `AdministratorAccess` | everything |
 | `AccessReadOnlyAccess` | reading policies, roles and groups, and who holds them (attached to no role) |
 | `AccessSelfService` | reading your own roles, groups and policies |
+| `IdentitySelfService` | for a service account: reading itself, and listing, creating and revoking its own client secrets |
+| `IdentityReadOnlyAccess` | seeing every service account, and when its secrets expire and were last used, never the secrets (attached to no role) |
 | `UsersSelfService` | reading yourself |
 | `UsersReadOnlyAccess` | reading and listing any user |
 | `OrdersSelfService` | placing, reading, listing and cancelling your own orders |
@@ -290,8 +300,8 @@ The first five are global: the authorizer sets them, and a use case cannot forge
 | `JobsReadOnlyAccess` | seeing the jobs that died, their payloads and why (attached to no role: payloads can name people) |
 | `JobsFullAccess` | seeing, retrying and deleting the jobs that died (attached to no role) |
 
-- **Built-ins come from the code.** At startup, `InstallBuiltIns` creates the built-in roles and policies that are new, and updates those the code changed. It detaches a policy that the code dropped from every role, group and user, and deletes it. The API cannot change or delete them. Admins create their own roles, groups and policies, and attach any policy to any role, group or user, through `/api/v1/policies`, `/api/v1/roles`, `/api/v1/groups` and `/api/v1/users/{id}/policies`, or GraphQL.
-- **Changes apply at once.** The authorizer reads the caller's groups, roles and policies on each request. So giving or taking a role, adding or removing a member, or changing a policy applies from the caller's next request.
+- **Built-ins come from the code.** At startup, `InstallBuiltIns` creates the built-in roles and policies that are new, and updates those the code changed. It detaches a policy that the code dropped from every role, group, user and service account, and deletes it. The API cannot change or delete them. Admins create their own roles, groups and policies, and attach any policy to any role, group, user or service account, through `/api/v1/policies`, `/api/v1/roles`, `/api/v1/groups`, `/api/v1/users/{id}/policies` and `/api/v1/service-accounts/{id}/policies`, or GraphQL.
+- **Changes apply at once.** The authorizer reads the caller's groups, roles and policies on each request. So giving or taking a role, adding or removing a member, or changing a policy applies from the caller's next request, a service account's too.
 - **The first admin** is made from the command line: `bento grant-role <email> admin` (`cargo run -p server -- grant-role …` in development). If admins lock themselves out, `bento attach-policy admin AdministratorAccess` or `bento detach-policy admin <policy>` is the way back.
 
 ## Feature flags
@@ -315,9 +325,9 @@ A rollout says who a feature is on for: any caller that one of its parts include
 | `percent` | that share of signed-in users, from 0 to 100 |
 | `users` | these signed-in users, at most 1000 |
 
-- **A user's place in the percentage is fixed:** the first 8 bytes of the SHA-256 of `<feature>/<user id>`, as a number, modulo 100. Raising the share only adds users, and each feature picks its own share of them. Callers who are not signed in, and the system, are in only through `everyone`.
+- **A user's place in the percentage is fixed:** the first 8 bytes of the SHA-256 of `<feature>/<user id>`, as a number, modulo 100. Raising the share only adds users, and each feature picks its own share of them. Callers who are not signed in, service accounts and the system are in only through `everyone`.
 - **Admins set rollouts at run time**, with `PUT /api/v1/features/{name}` or the `updateFeature` mutation (`features:UpdateFeature`). A rollout replaces the one before, and `{}` turns the feature off. Checks read `features.rollouts` from the writer, so a change applies from the next request. Each rollout records when it was set and by whom, and each change is logged.
-- **Clients ask what is on for them**, with `GET /api/v1/features/enabled` or `enabledFeatures`, to show or hide what the server would refuse anyway. Every caller may ask (`FeaturesSelfService`, attached to `authenticated` and `anonymous`). When the rollouts cannot be read, this answers an error rather than an empty list, so that a client can keep what it had.
+- **Clients ask what is on for them**, with `GET /api/v1/features/enabled` or `enabledFeatures`, to show or hide what the server would refuse anyway. Every caller may ask (`FeaturesSelfService`, attached to `authenticated`, `service` and `anonymous`). When the rollouts cannot be read, this answers an error rather than an empty list, so that a client can keep what it had.
 
 The port follows the model of [OpenFeature](https://openfeature.dev), the open standard for feature flags: a flag is evaluated for a caller, and any failure gives the default, which here is always off. A provider such as LaunchDarkly, Unleash or flagd can implement `kernel::FeatureFlags` in place of the features module, with no change to the use cases.
 
@@ -456,13 +466,14 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 | `POST` | `/api/v1/auth/resend-verification` | signed in | Email a new verification link (204) |
 | `POST` | `/api/v1/auth/request-password-reset` | anyone | Email a reset link, if the address has an account (always 202) |
 | `POST` | `/api/v1/auth/reset-password` | anyone | Set a new password with the emailed token (204) |
+| `POST` | `/api/v1/auth/token` | a service account's id and client secret | An access token, by OAuth's client credentials grant: form-encoded, answered in OAuth's format, not this API's |
 | `GET` | `/api/v1/users/me` | signed in | The caller |
 | `GET` | `/api/v1/users/{id}` | `users:GetUser`: yourself | Get a user |
 | `GET` | `/api/v1/users?limit&after&before` | `users:ListUsers` | A page of users ([Lists](#lists)) |
 | `GET` | `/api/v1/policies` | `access:ListPolicies` | List policies |
 | `GET` | `/api/v1/policies/{name}` | `access:GetPolicy` | Get a policy |
 | `PUT` | `/api/v1/policies/{name}` | `access:PutPolicy` | Create a policy, or replace its description and document |
-| `DELETE` | `/api/v1/policies/{name}` | `access:DeletePolicy` | Delete a policy that is attached to no role, group or user (204) |
+| `DELETE` | `/api/v1/policies/{name}` | `access:DeletePolicy` | Delete a policy that is attached to no role, group, user or service account (204) |
 | `GET` | `/api/v1/roles` | `access:ListRoles` | List roles and their policies |
 | `PUT` | `/api/v1/roles/{role}` | `access:PutRole` | Create a role, or change its description |
 | `DELETE` | `/api/v1/roles/{role}` | `access:DeleteRole` | Delete a role; its holders lose it (204) |
@@ -475,11 +486,25 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 | `GET` | `/api/v1/users/{id}/policies` | `access:ListUserPolicies`: yours | The policies attached to a user |
 | `PUT` | `/api/v1/users/{id}/policies/{policy}` | `access:AttachUserPolicy` | Attach a policy to a user (204) |
 | `DELETE` | `/api/v1/users/{id}/policies/{policy}` | `access:DetachUserPolicy` | Detach it (204) |
+| `GET` | `/api/v1/service-accounts?limit&after&before` | `identity:ListServiceAccounts` | A page of service accounts, the newest first ([Lists](#lists)) |
+| `POST` | `/api/v1/service-accounts` | `identity:CreateServiceAccount` | Create a service account (201) |
+| `GET` | `/api/v1/service-accounts/{id}` | `identity:GetServiceAccount`: itself | Get a service account |
+| `DELETE` | `/api/v1/service-accounts/{id}` | `identity:DeleteServiceAccount` | Delete it, its secrets and what it was given (204) |
+| `GET` | `/api/v1/service-accounts/{id}/secrets` | `identity:ListClientSecrets`: its own | Its client secrets that work, the newest first: when each expires and was last used, never the secret |
+| `POST` | `/api/v1/service-accounts/{id}/secrets` | `identity:CreateClientSecret`: its own | Create a client secret, returned this once (201); at most two work |
+| `DELETE` | `/api/v1/service-accounts/{id}/secrets/{secret}` | `identity:RevokeClientSecret`: its own | Revoke it, at once (204) |
+| `GET` | `/api/v1/service-accounts/{id}/roles` | `access:ListUserRoles` | A service account's roles |
+| `PUT` | `/api/v1/service-accounts/{id}/roles/{role}` | `access:AssignRole` | Give a service account a role (204) |
+| `DELETE` | `/api/v1/service-accounts/{id}/roles/{role}` | `access:RevokeRole` | Take it away (204) |
+| `GET` | `/api/v1/service-accounts/{id}/groups` | `access:ListUserGroups` | A service account's groups |
+| `GET` | `/api/v1/service-accounts/{id}/policies` | `access:ListUserPolicies` | The policies attached to a service account |
+| `PUT` | `/api/v1/service-accounts/{id}/policies/{policy}` | `access:AttachUserPolicy` | Attach a policy to a service account (204) |
+| `DELETE` | `/api/v1/service-accounts/{id}/policies/{policy}` | `access:DetachUserPolicy` | Detach it (204) |
 | `GET` | `/api/v1/groups` | `access:ListGroups` | List groups, with their roles and policies |
 | `PUT` | `/api/v1/groups/{group}` | `access:PutGroup` | Create a group, or change its description |
 | `DELETE` | `/api/v1/groups/{group}` | `access:DeleteGroup` | Delete a group; its members lose what it gave them (204) |
 | `GET` | `/api/v1/groups/{group}/members?limit&after&before` | `access:ListGroupMembers` | A page of a group's members, the most recently added first ([Lists](#lists)) |
-| `PUT` | `/api/v1/groups/{group}/members/{id}` | `access:AddGroupMember` | Add a user to a group (204) |
+| `PUT` | `/api/v1/groups/{group}/members/{id}` | `access:AddGroupMember` | Add a user or a service account to a group (204) |
 | `DELETE` | `/api/v1/groups/{group}/members/{id}` | `access:RemoveGroupMember` | Take them out (204) |
 | `PUT` | `/api/v1/groups/{group}/roles/{role}` | `access:AssignRole` | Give a group a role (204) |
 | `DELETE` | `/api/v1/groups/{group}/roles/{role}` | `access:RevokeRole` | Take it away (204) |
@@ -507,7 +532,7 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 | `GET` | `/health/live` | anyone | Liveness: the process is up |
 | `GET` | `/health/ready` | anyone | Readiness: every database answers, writers and readers |
 
-Token responses (sign-up, sign-in, refresh) carry `Cache-Control: no-store` over REST. The GraphQL mutations that return tokens do not set it yet ([known issues](product/known-issues.md)).
+Token responses (sign-up, sign-in, refresh, the token endpoint) and new client secrets carry `Cache-Control: no-store` over REST. The GraphQL mutations that return them do not set it yet ([known issues](product/known-issues.md)).
 
 ### Lists
 
@@ -527,7 +552,7 @@ A list that grows with use comes a page at a time, newest first, paged by keyset
 
 - **Errors.** A cursor that no page gave fails with `page.invalid_cursor`, as do `after` and `before` sent together. A limit out of range fails with `page.invalid_limit`. Both are 422 over REST and `BAD_USER_INPUT` in GraphQL.
 - **Cursors are opaque.** Clients send back what they were given. A cursor is not a secret: it holds where its item is in the list, which the page shows anyway.
-- **What is not paged.** There are no page numbers and no total counts. Policies, roles, groups and feature flags come whole, as admins write them and they stay small. A group's members come a page at a time.
+- **What is not paged.** There are no page numbers and no total counts. Policies, roles, groups and feature flags come whole, as admins write them and they stay small. A group's members and service accounts come a page at a time, and a service account's client secrets whole, since at most two work.
 
 Middleware, outermost first: a request ID (`x-request-id`, generated when absent and echoed in the response), a span per request, named after its route, that continues the caller's trace, carries the request ID and is measured ([Telemetry](#telemetry)), a timeout (`APP_REQUEST_TIMEOUT_SECS`, answered with 503), and the resolution of the caller from the access token (`server/src/auth.rs`).
 
@@ -596,6 +621,7 @@ These are deliberate gaps, each a good first decision record and pull request:
 
 - Rate limiting, which the sign-in, sign-up and password-reset endpoints need before they face the internet, and CORS.
 - Passwords and an identity provider together, or more than one provider (one or the other today), copying profile changes from a provider, multi-factor authentication without one, account lockout, and changing an email address.
+- Service accounts that sign in without a shared secret, with `private_key_jwt`, mutual TLS or workload identity federation; and behind an identity provider, its machine-to-machine tokens as principals.
 - SMS and push notifications (the channel and sender ports are ready for them), email templates in HTML, and bounces that providers report after sending, through their webhooks.
 - Deleting old rows: expired tokens and delivered notifications are kept for now, and dead jobs until an admin deletes them.
 - Asynchronous integration events between modules.

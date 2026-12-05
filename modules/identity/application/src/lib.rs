@@ -3,19 +3,31 @@
 //! [`Authenticate`] turns a request's access token into the
 //! [`kernel::Actor`] every other use case checks; `server` calls it for each
 //! request. The rest are the account flows behind `/api/v1/auth/...`
-//! ([`AccountUseCases`]).
+//! ([`AccountUseCases`]), and service accounts: programs that exchange a
+//! client secret for an access token ([`ServiceAccountUseCases`]).
 //!
 //! Who keeps the accounts is chosen once, by `server`: this server, with
 //! passwords and its own access tokens ([`IdentityUseCases::new`]), or an
 //! identity provider such as Auth0 or Firebase, whose tokens it checks
 //! ([`IdentityUseCases::with_provider`]). Then the account flows are the
-//! provider's, and here they answer `identity.provider_managed`.
+//! provider's, and here they answer `identity.provider_managed`, as service
+//! accounts do: the provider's own machine-to-machine clients replace them.
 
 mod authenticate;
+mod create_client_secret;
+mod create_service_account;
+mod delete_service_account;
+mod directory;
+mod get_service_account;
+mod issue_service_token;
 mod links;
+mod list_client_secrets;
+mod list_service_accounts;
 mod password_reset;
 mod provider;
 mod refresh_session;
+mod revoke_client_secret;
+mod service_account_view;
 mod sessions;
 mod sign_in;
 mod sign_out;
@@ -25,14 +37,27 @@ mod verify_email;
 use std::sync::Arc;
 
 use identity_domain::{
-    AccessTokens, CredentialRepository, ExternalIdentityRepository, ExternalTokens, IdentityError,
-    IdentityMailer, OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository, UserAccounts,
+    AccessTokens, ClientSecretRepository, CredentialRepository, ExternalIdentityRepository,
+    ExternalTokens, IdentityError, IdentityMailer, OneTimeTokenRepository, PasswordHasher,
+    PrincipalGrants, RefreshTokenRepository, ServiceAccountRepository, UserAccounts,
 };
-use kernel::{AppError, Clock};
+use kernel::{AppError, Authorizer, Clock};
 
 pub use authenticate::Authenticate;
+pub use create_client_secret::CreateClientSecret;
+pub use create_service_account::CreateServiceAccount;
+pub use delete_service_account::DeleteServiceAccount;
+pub use directory::ServiceAccountDirectoryService;
+pub use get_service_account::GetServiceAccount;
+pub use issue_service_token::IssueServiceToken;
+pub use list_client_secrets::ListClientSecrets;
+pub use list_service_accounts::ListServiceAccounts;
 pub use password_reset::{RequestPasswordReset, ResetPassword, ResetPasswordInput};
 pub use refresh_session::RefreshSession;
+pub use revoke_client_secret::RevokeClientSecret;
+pub use service_account_view::{
+    ClientSecretView, NewClientSecret, ServiceAccountView, ServiceToken,
+};
 pub use sessions::{Session, SessionSettings};
 pub use sign_in::{SignIn, SignInInput};
 pub use sign_out::SignOut;
@@ -50,6 +75,12 @@ pub struct IdentityPorts {
     pub access_tokens: Arc<dyn AccessTokens>,
     pub accounts: Arc<dyn UserAccounts>,
     pub mailer: Arc<dyn IdentityMailer>,
+    /// Decides who may manage service accounts.
+    pub authorizer: Arc<dyn Authorizer>,
+    pub service_accounts: Arc<dyn ServiceAccountRepository>,
+    pub client_secrets: Arc<dyn ClientSecretRepository>,
+    /// What deleted service accounts were given to do, to take away.
+    pub grants: Arc<dyn PrincipalGrants>,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -72,6 +103,8 @@ pub struct IdentityUseCases {
     pub authenticate: Authenticate,
     /// `None` when an identity provider keeps the accounts.
     accounts: Option<AccountUseCases>,
+    /// `None` when an identity provider keeps the accounts.
+    service_accounts: Option<ServiceAccountUseCases>,
 }
 
 impl IdentityUseCases {
@@ -81,6 +114,7 @@ impl IdentityUseCases {
         Self {
             authenticate: Authenticate::new(ports),
             accounts: Some(AccountUseCases::new(ports, settings)),
+            service_accounts: Some(ServiceAccountUseCases::new(ports, settings)),
         }
     }
 
@@ -92,6 +126,7 @@ impl IdentityUseCases {
         Self {
             authenticate: Authenticate::with_provider(ports),
             accounts: None,
+            service_accounts: None,
         }
     }
 
@@ -101,6 +136,44 @@ impl IdentityUseCases {
         self.accounts
             .as_ref()
             .ok_or_else(|| IdentityError::ProviderManaged.into())
+    }
+
+    /// Service accounts and their secrets, or `identity.provider_managed`
+    /// (404) when an identity provider keeps the accounts: this server
+    /// signs no tokens then.
+    pub fn service_accounts(&self) -> Result<&ServiceAccountUseCases, AppError> {
+        self.service_accounts
+            .as_ref()
+            .ok_or_else(|| IdentityError::ProviderManaged.into())
+    }
+}
+
+/// Service accounts, their client secrets, and the exchange of a secret for
+/// an access token: what this server does for programs that call it.
+#[derive(Clone)]
+pub struct ServiceAccountUseCases {
+    pub list_service_accounts: ListServiceAccounts,
+    pub create_service_account: CreateServiceAccount,
+    pub get_service_account: GetServiceAccount,
+    pub delete_service_account: DeleteServiceAccount,
+    pub list_client_secrets: ListClientSecrets,
+    pub create_client_secret: CreateClientSecret,
+    pub revoke_client_secret: RevokeClientSecret,
+    pub issue_service_token: IssueServiceToken,
+}
+
+impl ServiceAccountUseCases {
+    pub fn new(ports: &IdentityPorts, settings: SessionSettings) -> Self {
+        Self {
+            list_service_accounts: ListServiceAccounts::new(ports),
+            create_service_account: CreateServiceAccount::new(ports),
+            get_service_account: GetServiceAccount::new(ports),
+            delete_service_account: DeleteServiceAccount::new(ports),
+            list_client_secrets: ListClientSecrets::new(ports),
+            create_client_secret: CreateClientSecret::new(ports),
+            revoke_client_secret: RevokeClientSecret::new(ports),
+            issue_service_token: IssueServiceToken::new(ports, settings),
+        }
     }
 }
 

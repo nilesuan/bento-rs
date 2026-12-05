@@ -36,7 +36,7 @@ pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
             name: "FeaturesSelfService",
             description: "Ask which features are on for you.",
             document: include_str!("../policies/FeaturesSelfService.json"),
-            attach_to: &["authenticated", "anonymous"],
+            attach_to: &["authenticated", "service", "anonymous"],
         },
         BuiltInPolicy {
             name: "FeaturesReadOnlyAccess",

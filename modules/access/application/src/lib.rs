@@ -15,6 +15,7 @@ mod detach_group_policy;
 mod detach_role_policy;
 mod detach_user_policy;
 mod get_policy;
+mod grants;
 mod install_built_ins;
 mod list_group_members;
 mod list_groups;
@@ -35,7 +36,7 @@ mod view;
 use std::sync::Arc;
 
 use access_domain::{
-    Catalog, GroupRepository, KnownUsers, PolicyRepository, PolicySource, RoleRepository,
+    Catalog, GroupRepository, KnownPrincipals, PolicyRepository, PolicySource, RoleRepository,
 };
 use kernel::{Authorizer, Clock};
 
@@ -53,6 +54,7 @@ pub use detach_group_policy::DetachGroupPolicy;
 pub use detach_role_policy::DetachRolePolicy;
 pub use detach_user_policy::DetachUserPolicy;
 pub use get_policy::GetPolicy;
+pub use grants::AccessGrantsService;
 pub use install_built_ins::{InstallBuiltIns, InstalledBuiltIns};
 pub use list_group_members::ListGroupMembers;
 pub use list_groups::ListGroups;
@@ -69,6 +71,10 @@ pub use revoke_group_role::RevokeGroupRole;
 pub use revoke_role::RevokeRole;
 pub use view::{GroupView, MemberView, PolicyView, RoleView};
 
+/// Who the roles, groups and policies of a request are for: a user or a
+/// service account.
+pub use access_domain::Principal;
+
 /// The ports the access use cases need; `server` picks the adapters.
 #[derive(Clone)]
 pub struct AccessPorts {
@@ -77,7 +83,8 @@ pub struct AccessPorts {
     pub groups: Arc<dyn GroupRepository>,
     /// What the authorizer reads on every request.
     pub source: Arc<dyn PolicySource>,
-    pub users: Arc<dyn KnownUsers>,
+    /// Which users and service accounts exist.
+    pub principals: Arc<dyn KnownPrincipals>,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -125,7 +132,7 @@ impl AccessUseCases {
             roles,
             groups,
             source,
-            users,
+            principals,
             clock,
         } = ports;
         let catalog = Arc::new(catalog);
@@ -164,7 +171,7 @@ impl AccessUseCases {
             assign_role: AssignRole::new(
                 authorizer.clone(),
                 roles.clone(),
-                users.clone(),
+                principals.clone(),
                 clock.clone(),
             ),
             revoke_role: RevokeRole::new(authorizer.clone(), roles.clone()),
@@ -176,7 +183,7 @@ impl AccessUseCases {
             add_group_member: AddGroupMember::new(
                 authorizer.clone(),
                 groups.clone(),
-                users.clone(),
+                principals.clone(),
                 clock.clone(),
             ),
             remove_group_member: RemoveGroupMember::new(authorizer.clone(), groups.clone()),
@@ -202,7 +209,7 @@ impl AccessUseCases {
             attach_user_policy: AttachUserPolicy::new(
                 authorizer.clone(),
                 policies.clone(),
-                users,
+                principals,
                 clock,
             ),
             detach_user_policy: DetachUserPolicy::new(authorizer.clone(), policies.clone()),
@@ -219,7 +226,8 @@ mod testing {
     use std::sync::{Arc, Mutex, PoisonError};
 
     use access_domain::{
-        Catalog, KnownUsers, PolicySource, RoleName, RoleRepository, authorization::MODULE_ACCESS,
+        Catalog, KnownPrincipals, PolicySource, Principal, RoleName, RoleRepository,
+        authorization::MODULE_ACCESS,
     };
     use access_infrastructure::InMemoryAccessStore;
     use async_trait::async_trait;
@@ -258,18 +266,29 @@ mod testing {
         Catalog::new([MODULE_ACCESS, USERS, ORDERS, extra]).expect("a valid catalog")
     }
 
-    /// Knows the users it was told about.
+    /// Knows the users and service accounts it was told about.
     #[derive(Default)]
-    pub struct Users(Mutex<Vec<Uuid>>);
+    pub struct Principals(Mutex<Vec<Principal>>);
+
+    impl Principals {
+        fn add(&self, principal: Principal) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(principal);
+        }
+    }
 
     #[async_trait]
-    impl KnownUsers for Users {
-        async fn exists(&self, user_id: Uuid) -> Result<bool, AppError> {
+    impl KnownPrincipals for Principals {
+        async fn find(&self, id: Uuid) -> Result<Option<Principal>, AppError> {
             Ok(self
                 .0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .contains(&user_id))
+                .iter()
+                .copied()
+                .find(|principal| principal.id() == id))
         }
     }
 
@@ -278,13 +297,13 @@ mod testing {
     pub struct Harness {
         pub store: InMemoryAccessStore,
         pub use_cases: AccessUseCases,
-        users: Arc<Users>,
+        principals: Arc<Principals>,
     }
 
     impl Harness {
         pub async fn new() -> Self {
             let store = InMemoryAccessStore::default();
-            let users = Arc::new(Users::default());
+            let principals = Arc::new(Principals::default());
             let now = DateTime::parse_from_rfc3339("2026-12-04T09:00:00Z")
                 .expect("a valid time")
                 .to_utc();
@@ -293,7 +312,7 @@ mod testing {
                 roles: Arc::new(store.clone()),
                 groups: Arc::new(store.clone()),
                 source: Arc::new(store.clone()),
-                users: users.clone(),
+                principals: principals.clone(),
                 clock: Arc::new(FixedClock(now)),
             };
             let catalog = Catalog::new([MODULE_ACCESS, USERS, ORDERS]).expect("a valid catalog");
@@ -306,26 +325,33 @@ mod testing {
             Self {
                 store,
                 use_cases,
-                users,
+                principals,
             }
         }
 
         /// A signed-in user who exists and was given `roles`.
         pub async fn user_with(&self, roles: &[&str]) -> Actor {
             let id = Uuid::now_v7();
-            self.users
-                .0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(id);
+            self.given(Principal::User(id), roles).await;
+            Actor::user(id)
+        }
+
+        /// A service account that exists and was given `roles`.
+        pub async fn service_account_with(&self, roles: &[&str]) -> Actor {
+            let id = Uuid::now_v7();
+            self.given(Principal::ServiceAccount(id), roles).await;
+            Actor::service_account(id)
+        }
+
+        async fn given(&self, principal: Principal, roles: &[&str]) {
+            self.principals.add(principal);
             for role in roles {
                 self.use_cases
                     .assign_role
-                    .execute(&Actor::system(), id, role)
+                    .execute(&Actor::system(), principal, role)
                     .await
                     .expect("assign the role");
             }
-            Actor::user(id)
         }
 
         /// A signed-in user who exists and is a member of `groups`.
@@ -366,22 +392,25 @@ mod testing {
             }
         }
 
-        /// Attaches a policy to the user, as the system.
-        pub async fn attach_to_user(&self, user: &Actor, policy: &str) {
+        /// Attaches a policy to the user or service account, as the system.
+        pub async fn attach_to_user(&self, actor: &Actor, policy: &str) {
+            let principal = Principal::of(actor).expect("a principal");
             self.use_cases
                 .attach_user_policy
-                .execute(&Actor::system(), user.user_id().expect("a user"), policy)
+                .execute(&Actor::system(), principal, policy)
                 .await
-                .expect("attach the policy to the user");
+                .expect("attach the policy");
         }
 
-        /// Every role the authorizer finds the user holds, implicit ones
-        /// and those of their groups included, by name.
-        pub async fn roles_of(&self, user: &Actor) -> Vec<String> {
+        /// Every role the authorizer finds the actor holds, implicit ones
+        /// and those of its groups included, by name.
+        pub async fn roles_of(&self, actor: &Actor) -> Vec<String> {
+            let principal = Principal::of(actor);
+            let implicit = principal.map_or_else(RoleName::anonymous, Principal::implicit_role);
             self.store
-                .policies_for(user.user_id(), &RoleName::authenticated())
+                .policies_for(principal.map(Principal::id), &implicit)
                 .await
-                .expect("the user's policies")
+                .expect("the caller's policies")
                 .roles
                 .iter()
                 .map(ToString::to_string)

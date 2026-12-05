@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use kernel::{AppError, Page, PageRequest};
 use uuid::Uuid;
 
-use crate::{Group, GroupName, Member, Policy, PolicyName, Role, RoleName};
+use crate::{Group, GroupName, Member, Policy, PolicyName, Principal, Role, RoleName};
 
 /// Where policies are kept. Implemented in `access-infrastructure`
 /// (Postgres and in-memory); every implementation must behave the same.
@@ -73,19 +73,21 @@ pub trait RoleRepository: Send + Sync {
     /// Detaching a policy that is not attached changes nothing.
     async fn detach(&self, role: &RoleName, policy: &PolicyName) -> Result<(), AppError>;
 
-    /// The roles the user was given, by name. Implicit roles are not included.
-    async fn roles_of(&self, user_id: Uuid) -> Result<Vec<Role>, AppError>;
+    /// The roles the principal (a user or a service account) was given,
+    /// by name. Implicit roles are not included.
+    async fn roles_of(&self, principal_id: Uuid) -> Result<Vec<Role>, AppError>;
 
-    /// Gives the user an existing role. Giving it twice changes nothing.
+    /// Gives the principal an existing role. Giving it twice changes
+    /// nothing.
     async fn assign(
         &self,
-        user_id: Uuid,
+        principal_id: Uuid,
         role: &RoleName,
         at: DateTime<Utc>,
     ) -> Result<(), AppError>;
 
-    /// Taking away a role the user lacks changes nothing.
-    async fn revoke(&self, user_id: Uuid, role: &RoleName) -> Result<(), AppError>;
+    /// Taking away a role the principal lacks changes nothing.
+    async fn revoke(&self, principal_id: Uuid, role: &RoleName) -> Result<(), AppError>;
 }
 
 /// Where groups, their members, and the roles and policies given to them
@@ -178,10 +180,20 @@ pub struct CallerPolicies {
     pub policies: Vec<Policy>,
 }
 
-/// Tells the access module whether a user exists, so that roles, groups and
-/// policies are only given to real users. In the server, the users module answers, through a
-/// bridge (`server/src/bridges/access.rs`).
+/// Tells the access module which principals exist, so that roles, groups
+/// and policies are only given to real ones. In the server, the users module
+/// answers for users and the identity module for service accounts, through
+/// a bridge (`server/src/bridges/access.rs`).
 #[async_trait]
-pub trait KnownUsers: Send + Sync {
-    async fn exists(&self, user_id: Uuid) -> Result<bool, AppError>;
+pub trait KnownPrincipals: Send + Sync {
+    /// The principal with this id, if a user or a service account has it.
+    async fn find(&self, id: Uuid) -> Result<Option<Principal>, AppError>;
+}
+
+/// What principals were given: roles, memberships and policies.
+#[async_trait]
+pub trait GrantRepository: Send + Sync {
+    /// Takes away every role, group membership and policy given to the
+    /// principal, whose module deleted it. Doing it twice changes nothing.
+    async fn forget(&self, principal_id: Uuid) -> Result<(), AppError>;
 }

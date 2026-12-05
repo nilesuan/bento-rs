@@ -3,6 +3,7 @@ use std::{fmt, sync::Arc};
 use chrono::TimeDelta;
 use identity_domain::{
     AccessClaims, AccessTokens, RefreshToken, RefreshTokenRepository, SecretToken, SessionId,
+    Subject,
 };
 use kernel::{AppError, Clock};
 use uuid::Uuid;
@@ -84,7 +85,7 @@ impl SessionIssuer {
     ) -> Result<Session, AppError> {
         let now = self.clock.now();
         let access_token = self.access_tokens.sign(&AccessClaims {
-            user_id,
+            subject: Subject::User(user_id),
             issued_at: now,
             expires_at: now + self.settings.access_token_ttl,
         })?;

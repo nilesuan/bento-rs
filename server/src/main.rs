@@ -17,6 +17,7 @@
 
 use std::{net::SocketAddr, sync::Arc};
 
+use access_application::Principal;
 use anyhow::{Context, bail};
 use axum::http::HeaderName;
 use files_domain::BlobStore;
@@ -366,7 +367,7 @@ async fn grant_role(modules: &Modules, email: &str, role: &str) -> anyhow::Resul
     modules
         .access
         .assign_role
-        .execute(&Actor::system(), user.id, role)
+        .execute(&Actor::system(), Principal::User(user.id), role)
         .await
         .with_context(|| format!("giving {email} the {role:?} role"))?;
     println!("{email} has the {role} role, from their next request.");

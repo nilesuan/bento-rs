@@ -1,5 +1,5 @@
 use chrono::DateTime;
-use identity_domain::{AccessClaims, AccessTokens};
+use identity_domain::{AccessClaims, AccessTokens, Subject};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use kernel::AppError;
 use serde::{Deserialize, Serialize};
@@ -19,11 +19,16 @@ pub enum AccessTokenSetupError {
     Key(#[source] jsonwebtoken::errors::Error),
 }
 
-/// What the JWT carries: registered claims (RFC 7519) only. What the user
-/// may do is not in the token; the authorizer decides on every request.
+/// What the JWT carries: registered claims (RFC 7519), and `client_id` in
+/// a service account's token. What the caller may do is not in the token;
+/// the authorizer decides on every request.
 #[derive(Serialize, Deserialize)]
 struct Claims {
     sub: Uuid,
+    /// Only in a token issued to a service account, which is the OAuth
+    /// client itself: the same id as `sub` (RFC 9068, section 2.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_id: Option<Uuid>,
     iss: String,
     iat: i64,
     exp: i64,
@@ -78,8 +83,13 @@ impl JwtAccessTokens {
 
 impl AccessTokens for JwtAccessTokens {
     fn sign(&self, claims: &AccessClaims) -> Result<String, AppError> {
+        let (sub, client_id) = match claims.subject {
+            Subject::User(id) => (id, None),
+            Subject::ServiceAccount(id) => (id, Some(id)),
+        };
         let claims = Claims {
-            sub: claims.user_id,
+            sub,
+            client_id,
             iss: self.issuer.clone(),
             iat: claims.issued_at.timestamp(),
             exp: claims.expires_at.timestamp(),
@@ -92,8 +102,14 @@ impl AccessTokens for JwtAccessTokens {
         let claims = jsonwebtoken::decode::<Claims>(token, &self.decoding, &self.validation)
             .ok()?
             .claims;
+        let subject = match claims.client_id {
+            None => Subject::User(claims.sub),
+            Some(client) if client == claims.sub => Subject::ServiceAccount(client),
+            // Never issued here: a token for a user, through a client.
+            Some(_) => return None,
+        };
         Some(AccessClaims {
-            user_id: claims.sub,
+            subject,
             issued_at: DateTime::from_timestamp(claims.iat, 0)?,
             expires_at: DateTime::from_timestamp(claims.exp, 0)?,
         })
@@ -109,9 +125,13 @@ mod tests {
     const SECRET: &[u8] = b"a test secret, at least 32 bytes long";
 
     fn claims() -> AccessClaims {
+        claims_of(Subject::User(Uuid::now_v7()))
+    }
+
+    fn claims_of(subject: Subject) -> AccessClaims {
         let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
         AccessClaims {
-            user_id: Uuid::now_v7(),
+            subject,
             issued_at: now,
             expires_at: now + TimeDelta::minutes(15),
         }
@@ -120,11 +140,52 @@ mod tests {
     #[test]
     fn reads_back_what_it_signed() {
         let tokens = JwtAccessTokens::new(SECRET, "bento").unwrap();
-        let claims = claims();
+        for claims in [claims(), claims_of(Subject::ServiceAccount(Uuid::now_v7()))] {
+            let token = tokens.sign(&claims).unwrap();
 
-        let token = tokens.sign(&claims).unwrap();
+            assert_eq!(tokens.read(&token), Some(claims));
+        }
+    }
 
-        assert_eq!(tokens.read(&token), Some(claims));
+    #[test]
+    fn a_service_accounts_token_names_it_as_the_client() {
+        let tokens = JwtAccessTokens::new(SECRET, "bento").unwrap();
+        let id = Uuid::now_v7();
+        let payload = |token: &str| -> serde_json::Value {
+            use base64::Engine as _;
+            let part = token.split('.').nth(1).unwrap();
+            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(part)
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        };
+
+        let service = payload(
+            &tokens
+                .sign(&claims_of(Subject::ServiceAccount(id)))
+                .unwrap(),
+        );
+        let user = payload(&tokens.sign(&claims_of(Subject::User(id))).unwrap());
+
+        assert_eq!(service["sub"], id.to_string());
+        assert_eq!(service["client_id"], id.to_string());
+        assert_eq!(user.get("client_id"), None);
+
+        // A token naming a user through another client was never issued
+        // here, and is refused.
+        let mut other = Claims {
+            sub: id,
+            client_id: Some(Uuid::now_v7()),
+            iss: "bento".to_owned(),
+            iat: Utc::now().timestamp(),
+            exp: Utc::now().timestamp() + 60,
+        };
+        let key = EncodingKey::from_secret(SECRET).unwrap();
+        let forged = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &other, &key).unwrap();
+        assert_eq!(tokens.read(&forged), None);
+        other.client_id = Some(id);
+        let issued = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &other, &key).unwrap();
+        assert!(tokens.read(&issued).is_some());
     }
 
     #[test]

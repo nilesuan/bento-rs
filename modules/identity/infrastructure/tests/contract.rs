@@ -5,16 +5,18 @@
 
 use chrono::TimeDelta;
 use identity_domain::{
-    Credential, CredentialRepository, ExternalIdentity, ExternalIdentityRepository, OneTimeToken,
-    OneTimeTokenRepository, PasswordHash, RefreshToken, RefreshTokenRepository, RefreshTokenState,
-    SecretToken, SessionId, TokenPurpose,
+    ClientSecret, ClientSecretRepository, Credential, CredentialRepository, ExternalIdentity,
+    ExternalIdentityRepository, OneTimeToken, OneTimeTokenRepository, PasswordHash, RefreshToken,
+    RefreshTokenRepository, RefreshTokenState, SecretToken, ServiceAccount,
+    ServiceAccountRepository, SessionId, TokenPurpose,
 };
 use identity_infrastructure::{
     InMemoryCredentialRepository, InMemoryExternalIdentityRepository,
-    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, PgCredentialRepository,
-    PgExternalIdentityRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository,
+    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, InMemoryServiceAccountStore,
+    PgCredentialRepository, PgExternalIdentityRepository, PgOneTimeTokenRepository,
+    PgRefreshTokenRepository, PgServiceAccountStore,
 };
-use kernel::{Clock, SystemClock};
+use kernel::{Clock, PageRequest, SystemClock};
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -173,6 +175,152 @@ async fn identities_are_linked_once(store: &dyn ExternalIdentityRepository) {
     }
 }
 
+/// The two ports of the service-account store, which both adapters
+/// implement on one store.
+trait ServiceAccountStore: ServiceAccountRepository + ClientSecretRepository {}
+impl<T: ServiceAccountRepository + ClientSecretRepository> ServiceAccountStore for T {}
+
+async fn service_accounts_are_kept_listed_and_deleted(store: &dyn ServiceAccountStore) {
+    let now = SystemClock.now();
+    let account = |name: &str, seconds| {
+        ServiceAccount::create(
+            name,
+            "Runs the nightly export.",
+            now + TimeDelta::seconds(seconds),
+        )
+        .expect("a valid account")
+    };
+    let (oldest, middle, newest) = (
+        account("etl", 0),
+        account("billing-worker", 1),
+        account("crm_sync", 2),
+    );
+    for created in [&oldest, &middle, &newest] {
+        ServiceAccountRepository::insert(store, created)
+            .await
+            .expect("insert");
+    }
+    let taken = ServiceAccountRepository::insert(store, &account("etl", 3)).await;
+    assert_eq!(
+        taken.expect_err("the name is taken").code(),
+        "identity.service_account_name_taken"
+    );
+
+    assert_eq!(
+        store.find(middle.id()).await.expect("find"),
+        Some(middle.clone())
+    );
+    assert_eq!(store.find(Uuid::now_v7()).await.expect("find"), None);
+
+    let first = store
+        .list(PageRequest::first(2).expect("a valid page"))
+        .await
+        .expect("list");
+    assert_eq!(
+        first.items(),
+        [newest.clone(), middle.clone()],
+        "newest first"
+    );
+    let next = PageRequest::after(first.next_cursor().expect("more").clone(), 2);
+    let rest = store.list(next.expect("a valid page")).await.expect("list");
+    assert_eq!(rest.items(), [oldest]);
+    assert!(!rest.has_next());
+
+    assert!(store.delete(middle.id()).await.expect("delete"));
+    assert!(!store.delete(middle.id()).await.expect("delete again"));
+    assert_eq!(store.find(middle.id()).await.expect("find"), None);
+}
+
+async fn client_secrets_work_until_revoked_two_at_a_time(store: &dyn ServiceAccountStore) {
+    let now = SystemClock.now();
+    let account = ServiceAccount::create("billing-worker", "", now).expect("a valid account");
+    let other = ServiceAccount::create("crm-sync", "", now).expect("a valid account");
+    for created in [&account, &other] {
+        ServiceAccountRepository::insert(store, created)
+            .await
+            .expect("insert the account");
+    }
+    let issue = |days, at| {
+        ClientSecret::issue(account.id(), days, at)
+            .expect("a valid secret")
+            .0
+    };
+    let add = |secret| async move { ClientSecretRepository::insert(store, &secret, now).await };
+
+    // An expired secret neither works nor counts.
+    let expired = issue(Some(1), now - TimeDelta::days(2));
+    add(expired.clone()).await.expect("insert the expired one");
+    let first = issue(None, now);
+    let second = issue(None, now + TimeDelta::seconds(1));
+    let third = issue(None, now + TimeDelta::seconds(2));
+    add(first.clone()).await.expect("insert the first");
+    add(second.clone()).await.expect("insert the second");
+    let refused = add(third.clone()).await.expect_err("two work already");
+    assert_eq!(refused.code(), "identity.too_many_client_secrets");
+
+    let working = store.list_working(account.id(), now).await.expect("list");
+    assert_eq!(working, [second.clone(), first.clone()], "newest first");
+    assert_eq!(
+        store.find_by_hash(first.hash()).await.expect("find"),
+        Some(first.clone())
+    );
+    let unknown = SecretToken::generate().hash();
+    assert_eq!(store.find_by_hash(&unknown).await.expect("find"), None);
+
+    // Only the account's own secrets are revoked, and the first revocation
+    // stands.
+    let revoke = |owner, secret, at| store.revoke(owner, secret, at);
+    assert!(
+        !revoke(other.id(), first.id(), now)
+            .await
+            .expect("revoke another's")
+    );
+    assert!(
+        !revoke(account.id(), Uuid::now_v7(), now)
+            .await
+            .expect("revoke none")
+    );
+    assert!(revoke(account.id(), first.id(), now).await.expect("revoke"));
+    let later = now + TimeDelta::hours(1);
+    assert!(
+        revoke(account.id(), first.id(), later)
+            .await
+            .expect("revoke again")
+    );
+    let revoked = store.find_by_hash(first.hash()).await.expect("find");
+    assert_eq!(revoked.expect("kept").revoked_at(), Some(now));
+    let working = store.list_working(account.id(), now).await.expect("list");
+    assert_eq!(working, std::slice::from_ref(&second));
+    add(third.clone()).await.expect("room for one more");
+
+    let used_at = now + TimeDelta::minutes(5);
+    store
+        .record_use(second.id(), used_at)
+        .await
+        .expect("record use");
+    let used = store.find_by_hash(second.hash()).await.expect("find");
+    assert_eq!(used.expect("kept").last_used_at(), Some(used_at));
+
+    let orphan = ClientSecret::issue(Uuid::now_v7(), None, now)
+        .expect("a valid secret")
+        .0;
+    let refused = ClientSecretRepository::insert(store, &orphan, now).await;
+    assert_eq!(
+        refused.expect_err("no such account").code(),
+        "identity.unknown_service_account"
+    );
+
+    store
+        .delete(account.id())
+        .await
+        .expect("delete the account");
+    assert_eq!(
+        store.find_by_hash(second.hash()).await.expect("find"),
+        None,
+        "its secrets go with it"
+    );
+}
+
 mod credentials {
     use super::*;
 
@@ -230,5 +378,23 @@ mod external_identities {
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
         postgres(pool: PgPool) => PgExternalIdentityRepository::new(with_read_only_reader(pool));
+    }
+}
+
+mod service_accounts {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [
+            service_accounts_are_kept_listed_and_deleted,
+            client_secrets_work_until_revoked_two_at_a_time,
+        ];
+
+        #[tokio::test]
+        in_memory() => InMemoryServiceAccountStore::default();
+
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PgServiceAccountStore::new(with_read_only_reader(pool));
     }
 }

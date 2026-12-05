@@ -130,9 +130,9 @@ impl From<GroupView> for GroupDto {
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "GroupMember")]
 pub struct MemberDto {
-    /// The user's id.
+    /// The id of the user or service account.
     pub id: Uuid,
-    /// When they were added to the group.
+    /// When it was added to the group.
     pub added_at: DateTime<Utc>,
 }
 

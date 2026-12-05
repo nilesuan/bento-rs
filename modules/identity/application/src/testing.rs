@@ -9,19 +9,20 @@ use std::{
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use identity_domain::{
-    Account, ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer, SecretToken,
-    UserAccounts,
+    Account, ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer, PrincipalGrants,
+    SecretToken, UserAccounts,
 };
 use identity_infrastructure::{
     Argon2PasswordHasher, InMemoryCredentialRepository, InMemoryExternalIdentityRepository,
-    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, JwtAccessTokens,
+    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, InMemoryServiceAccountStore,
+    JwtAccessTokens,
 };
-use kernel::{Actor, AppError, Clock, FixedClock, SystemClock};
+use kernel::{Actor, AppError, Clock, FixedClock, SystemClock, testing::FakeAuthorizer};
 use uuid::Uuid;
 
 use crate::{
-    AccountUseCases, IdentityPorts, IdentityUseCases, ProviderPorts, Session, SessionSettings,
-    SignInInput, SignUpInput,
+    AccountUseCases, IdentityPorts, IdentityUseCases, NewClientSecret, ProviderPorts,
+    ServiceAccountUseCases, Session, SessionSettings, SignInInput, SignUpInput,
 };
 
 /// The password every test user signs up with.
@@ -151,14 +152,40 @@ impl IdentityMailer for Mailer {
     }
 }
 
+/// Stands in for the access module: keeps the ids of the service accounts
+/// whose grants it was told to forget.
+#[derive(Default)]
+pub struct Grants(Mutex<Vec<Uuid>>);
+
+impl Grants {
+    pub fn forgotten(&self) -> Vec<Uuid> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl PrincipalGrants for Grants {
+    async fn forget(&self, id: Uuid) -> Result<(), AppError> {
+        self.0.lock().unwrap().push(id);
+        Ok(())
+    }
+}
+
 /// The use cases on in-memory adapters and a fixed clock, with this server
-/// keeping the accounts.
+/// keeping the accounts. The authorizer allows everything, and records what
+/// it was asked.
 pub struct Harness {
     pub use_cases: IdentityUseCases,
     /// The account flows of `use_cases`.
     pub accounts: AccountUseCases,
+    /// The service-account use cases of `use_cases`.
+    pub service_accounts: ServiceAccountUseCases,
     pub users: Arc<Accounts>,
     pub mailer: Arc<Mailer>,
+    pub authorizer: Arc<FakeAuthorizer>,
+    /// The service accounts and their secrets.
+    pub store: InMemoryServiceAccountStore,
+    pub grants: Arc<Grants>,
     ports: IdentityPorts,
     now: DateTime<Utc>,
 }
@@ -168,6 +195,9 @@ impl Harness {
         let now = SystemClock.now();
         let users = Arc::new(Accounts::default());
         let mailer = Arc::new(Mailer::default());
+        let authorizer = Arc::new(FakeAuthorizer::allow_all());
+        let store = InMemoryServiceAccountStore::default();
+        let grants = Arc::new(Grants::default());
         let ports = IdentityPorts {
             credentials: Arc::new(InMemoryCredentialRepository::default()),
             refresh_tokens: Arc::new(InMemoryRefreshTokenRepository::default()),
@@ -178,16 +208,78 @@ impl Harness {
             ),
             accounts: users.clone(),
             mailer: mailer.clone(),
+            authorizer: authorizer.clone(),
+            service_accounts: Arc::new(store.clone()),
+            client_secrets: Arc::new(store.clone()),
+            grants: grants.clone(),
             clock: Arc::new(FixedClock(now)),
         };
         Self {
             use_cases: IdentityUseCases::new(&ports, SessionSettings::default()),
             accounts: AccountUseCases::new(&ports, SessionSettings::default()),
+            service_accounts: ServiceAccountUseCases::new(&ports, SessionSettings::default()),
             users,
             mailer,
+            authorizer,
+            store,
+            grants,
             ports,
             now,
         }
+    }
+
+    /// The harness's clock.
+    pub fn now(&self) -> DateTime<Utc> {
+        self.now
+    }
+
+    /// A user, whom the authorizer lets do anything.
+    pub fn admin(&self) -> Actor {
+        Actor::user(Uuid::now_v7())
+    }
+
+    /// The same service-account use cases and stores, with an authorizer
+    /// that allows nothing.
+    pub fn denying(&self) -> ServiceAccountUseCases {
+        let ports = IdentityPorts {
+            authorizer: Arc::new(FakeAuthorizer::deny_all()),
+            ..self.ports.clone()
+        };
+        ServiceAccountUseCases::new(&ports, SessionSettings::default())
+    }
+
+    /// The same service-account use cases and stores, `later` than the
+    /// harness's clock.
+    pub fn service_accounts_at(&self, later: TimeDelta) -> ServiceAccountUseCases {
+        ServiceAccountUseCases::new(&self.ports_at(later), SessionSettings::default())
+    }
+
+    /// Creates a service account, and returns its id.
+    pub async fn service_account(&self, name: &str) -> Uuid {
+        self.service_accounts
+            .create_service_account
+            .execute(&self.admin(), name, "")
+            .await
+            .unwrap()
+            .id
+    }
+
+    /// Creates a client secret for the service account, working for 90 days.
+    pub async fn secret(&self, service_account_id: Uuid) -> NewClientSecret {
+        self.service_accounts
+            .create_client_secret
+            .execute(&self.admin(), service_account_id, None)
+            .await
+            .unwrap()
+    }
+
+    /// Creates a client secret for the service account, working for `days`.
+    pub async fn secret_for_days(&self, service_account_id: Uuid, days: u32) -> NewClientSecret {
+        self.service_accounts
+            .create_client_secret
+            .execute(&self.admin(), service_account_id, Some(days))
+            .await
+            .unwrap()
     }
 
     /// The same use cases and stores, `later` than the harness's clock.

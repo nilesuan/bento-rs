@@ -27,7 +27,7 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0006](0006-one-error-model.md) | One error model with stable codes | accepted |
 | [0007](0007-ai-first-repository.md) | An AI-first repository | accepted |
 | [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted |
-| [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 |
+| [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025 |
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted |
 | [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted |
 | [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted |
@@ -42,4 +42,5 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0021](0021-jobs-on-rabbitmq.md) | Let jobs wait in RabbitMQ 4.4 or later, in a quorum queue | accepted |
 | [0022](0022-check-what-a-change-affects.md) | Check only what a change can affect | accepted |
 | [0023](0023-minimum-rust-1-94-1.md) | Raise the minimum Rust version to 1.94.1, and check exactly that | accepted |
-| [0024](0024-groups-and-policies-on-users.md) | Let groups hold users, and attach policies to groups and to users | accepted |
+| [0024](0024-groups-and-policies-on-users.md) | Let groups hold users, and attach policies to groups and to users | accepted; widened by 0025 |
+| [0025](0025-service-accounts.md) | Let programs sign in as service accounts, with client secrets that expire, over OAuth's client credentials grant | accepted |

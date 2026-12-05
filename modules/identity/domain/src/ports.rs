@@ -3,12 +3,12 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use kernel::AppError;
+use kernel::{AppError, Page, PageRequest};
 use uuid::Uuid;
 
 use crate::{
-    Credential, ExternalClaims, ExternalIdentity, OneTimeToken, Password, PasswordHash,
-    RefreshToken, SecretToken, SessionId, TokenHash, TokenPurpose,
+    ClientSecret, Credential, ExternalClaims, ExternalIdentity, OneTimeToken, Password,
+    PasswordHash, RefreshToken, SecretToken, ServiceAccount, SessionId, TokenHash, TokenPurpose,
 };
 
 /// Where credentials are kept (Postgres and in-memory).
@@ -81,10 +81,19 @@ pub trait PasswordHasher: Send + Sync {
     async fn verify_decoy(&self, password: &str) -> Result<(), AppError>;
 }
 
+/// Who an access token names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Subject {
+    /// A user, who signed in.
+    User(Uuid),
+    /// A service account, which exchanged a client secret for the token.
+    ServiceAccount(Uuid),
+}
+
 /// What an access token says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessClaims {
-    pub user_id: Uuid,
+    pub subject: Subject,
     pub issued_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
@@ -123,6 +132,67 @@ pub trait ExternalIdentityRepository: Send + Sync {
         user_id: Uuid,
         at: DateTime<Utc>,
     ) -> Result<Uuid, AppError>;
+}
+
+/// Where service accounts are kept (Postgres and in-memory).
+#[async_trait]
+pub trait ServiceAccountRepository: Send + Sync {
+    /// Saves a new service account. Fails with
+    /// `identity.service_account_name_taken` if another one has its name.
+    async fn insert(&self, account: &ServiceAccount) -> Result<(), AppError>;
+
+    async fn find(&self, id: Uuid) -> Result<Option<ServiceAccount>, AppError>;
+
+    /// The service accounts, a page at a time, the most recently created
+    /// first. May lag a moment behind the writes.
+    async fn list(&self, page: PageRequest) -> Result<Page<ServiceAccount>, AppError>;
+
+    /// Deletes the service account and its client secrets. Returns whether
+    /// it existed.
+    async fn delete(&self, id: Uuid) -> Result<bool, AppError>;
+}
+
+/// Where client secrets are kept, by their hash (Postgres and in-memory).
+#[async_trait]
+pub trait ClientSecretRepository: Send + Sync {
+    /// Saves a new secret, unless its service account already has
+    /// [`ClientSecret::MAX_WORKING`] secrets that work at `now`
+    /// (`identity.too_many_client_secrets`), or does not exist
+    /// (`identity.unknown_service_account`). Atomic: two calls that race
+    /// never leave more secrets working than that.
+    async fn insert(&self, secret: &ClientSecret, now: DateTime<Utc>) -> Result<(), AppError>;
+
+    async fn find_by_hash(&self, hash: &TokenHash) -> Result<Option<ClientSecret>, AppError>;
+
+    /// The secrets of the service account that work at `now`, the newest
+    /// first: at most [`ClientSecret::MAX_WORKING`].
+    async fn list_working(
+        &self,
+        service_account_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ClientSecret>, AppError>;
+
+    /// Revokes the service account's secret `secret_id` from `at`, unless
+    /// it is revoked already. Returns whether the service account has such
+    /// a secret.
+    async fn revoke(
+        &self,
+        service_account_id: Uuid,
+        secret_id: Uuid,
+        at: DateTime<Utc>,
+    ) -> Result<bool, AppError>;
+
+    /// Records that the secret was exchanged for an access token at `at`.
+    async fn record_use(&self, secret_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError>;
+}
+
+/// What callers were given to do: roles, groups and policies. In the
+/// server, they are the access module's, through a bridge.
+#[async_trait]
+pub trait PrincipalGrants: Send + Sync {
+    /// Takes away everything the service account `id`, which is being
+    /// deleted, was given. Doing it twice changes nothing.
+    async fn forget(&self, id: Uuid) -> Result<(), AppError>;
 }
 
 /// A user, as the identity module sees one.

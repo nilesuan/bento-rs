@@ -1,6 +1,6 @@
 # 0009. Authorize in use cases, with IAM-style policies
 
-- Status: accepted; who holds roles and policies is widened by [0024](0024-groups-and-policies-on-users.md)
+- Status: accepted; who holds roles and policies is widened by [0024](0024-groups-and-policies-on-users.md) and [0025](0025-service-accounts.md)
 - Date: 2026-12-04
 
 ## Context

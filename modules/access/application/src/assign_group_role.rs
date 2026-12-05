@@ -57,6 +57,7 @@ impl AssignGroupRole {
 
 #[cfg(test)]
 mod tests {
+    use access_domain::Principal;
     use serde_json::json;
 
     use crate::testing::Harness;
@@ -113,7 +114,7 @@ mod tests {
         harness
             .use_cases
             .assign_role
-            .execute(&lead, ada, "support")
+            .execute(&lead, Principal::User(ada), "support")
             .await
             .unwrap();
         let to_group = harness

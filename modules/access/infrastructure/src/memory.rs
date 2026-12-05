@@ -4,8 +4,8 @@ use std::{
 };
 
 use access_domain::{
-    AccessError, CallerPolicies, Group, GroupName, GroupRepository, Member, Policy, PolicyName,
-    PolicyRepository, PolicySource, Role, RoleName, RoleRepository,
+    AccessError, CallerPolicies, GrantRepository, Group, GroupName, GroupRepository, Member,
+    Policy, PolicyName, PolicyRepository, PolicySource, Role, RoleName, RoleRepository,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -264,19 +264,19 @@ impl RoleRepository for InMemoryAccessStore {
         Ok(())
     }
 
-    async fn roles_of(&self, user_id: Uuid) -> Result<Vec<Role>, AppError> {
+    async fn roles_of(&self, principal_id: Uuid) -> Result<Vec<Role>, AppError> {
         let state = self.read();
         Ok(state
             .assignments
             .iter()
-            .filter(|(holder, _)| *holder == user_id)
+            .filter(|(holder, _)| *holder == principal_id)
             .filter_map(|(_, role)| state.role(role))
             .collect())
     }
 
     async fn assign(
         &self,
-        user_id: Uuid,
+        principal_id: Uuid,
         role: &RoleName,
         _at: DateTime<Utc>,
     ) -> Result<(), AppError> {
@@ -284,12 +284,14 @@ impl RoleRepository for InMemoryAccessStore {
         if !state.roles.contains_key(role) {
             return Err(AccessError::UnknownRole.into());
         }
-        state.assignments.insert((user_id, role.clone()));
+        state.assignments.insert((principal_id, role.clone()));
         Ok(())
     }
 
-    async fn revoke(&self, user_id: Uuid, role: &RoleName) -> Result<(), AppError> {
-        self.write().assignments.remove(&(user_id, role.clone()));
+    async fn revoke(&self, principal_id: Uuid, role: &RoleName) -> Result<(), AppError> {
+        self.write()
+            .assignments
+            .remove(&(principal_id, role.clone()));
         Ok(())
     }
 }
@@ -414,6 +416,23 @@ impl GroupRepository for InMemoryAccessStore {
             .iter()
             .filter_map(|name| state.group(name))
             .collect())
+    }
+}
+
+#[async_trait]
+impl GrantRepository for InMemoryAccessStore {
+    async fn forget(&self, principal_id: Uuid) -> Result<(), AppError> {
+        let mut state = self.write();
+        state
+            .assignments
+            .retain(|(holder, _)| *holder != principal_id);
+        state
+            .members
+            .retain(|(_, member), _| *member != principal_id);
+        state
+            .principal_policies
+            .retain(|(holder, _)| *holder != principal_id);
+        Ok(())
     }
 }
 

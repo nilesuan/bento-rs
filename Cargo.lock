@@ -27,6 +27,7 @@ dependencies = [
 name = "access-application"
 version = "0.1.0"
 dependencies = [
+ "access-contracts",
  "access-domain",
  "access-infrastructure",
  "async-trait",
@@ -34,6 +35,15 @@ dependencies = [
  "kernel",
  "serde_json",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "access-contracts"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "kernel",
  "uuid",
 ]
 
@@ -2595,8 +2605,12 @@ version = "0.1.0"
 dependencies = [
  "async-graphql",
  "axum",
+ "base64 0.22.1",
+ "chrono",
  "identity-application",
+ "kernel",
  "serde",
+ "serde_urlencoded",
  "uuid",
  "web",
 ]
@@ -2607,11 +2621,21 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "identity-contracts",
  "identity-domain",
  "identity-infrastructure",
  "kernel",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "identity-contracts"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "kernel",
  "uuid",
 ]
 
@@ -4852,6 +4876,7 @@ version = "0.1.0"
 dependencies = [
  "access-api",
  "access-application",
+ "access-contracts",
  "access-domain",
  "access-infrastructure",
  "anyhow",
@@ -4859,6 +4884,7 @@ dependencies = [
  "async-graphql-axum",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "dotenvy",
  "features-api",
@@ -4872,6 +4898,7 @@ dependencies = [
  "http-body-util",
  "identity-api",
  "identity-application",
+ "identity-contracts",
  "identity-domain",
  "identity-infrastructure",
  "jobs-api",

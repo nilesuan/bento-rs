@@ -20,6 +20,7 @@ platform.workspace = true
 web.workspace = true
 access-api.workspace = true
 access-application.workspace = true
+access-contracts.workspace = true
 access-domain.workspace = true
 access-infrastructure.workspace = true
 features-api.workspace = true
@@ -32,6 +33,7 @@ files-domain.workspace = true
 files-infrastructure.workspace = true
 identity-api.workspace = true
 identity-application.workspace = true
+identity-contracts.workspace = true
 identity-domain.workspace = true
 identity-infrastructure.workspace = true
 jobs-api.workspace = true
@@ -69,6 +71,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 http-body-util.workspace = true
 identity-infrastructure = { workspace = true, features = ["testing"] }
 kernel = { workspace = true, features = ["testing"] }

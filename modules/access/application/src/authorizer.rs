@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use access_domain::{
     CURRENT_TIME, CallerPolicies, Context, GLOBAL_KEYS, PRINCIPAL_GROUP, PRINCIPAL_ID,
-    PRINCIPAL_ROLE, PolicySource, RoleName, SOURCE_IP, Verdict, evaluate,
+    PRINCIPAL_ROLE, PolicySource, Principal, RoleName, SOURCE_IP, Verdict, evaluate,
 };
 use async_trait::async_trait;
 use chrono::SecondsFormat;
@@ -14,8 +14,9 @@ use kernel::{AccessRequest, Actor, AppError, Authorizer, Clock, Decision};
 /// everything is denied unless a statement allows it, and a statement that
 /// denies it wins over any that allows it. The system is allowed everything.
 /// The policies that apply are those attached to the caller, to its groups,
-/// and to its roles: those it was given, those of its groups, and
-/// `authenticated` or `anonymous`.
+/// and to its roles: those it was given, those of its groups, and the
+/// implicit one: `authenticated` for a user, `service` for a service
+/// account, `anonymous` for a caller without a token.
 ///
 /// The facts a policy can test come from the use case's request, plus the
 /// global keys, which come from here so that no request can forge them:
@@ -41,7 +42,7 @@ impl PolicyAuthorizer {
                 context.set(key.name(), values.clone());
             }
         }
-        if let Some(id) = actor.user_id() {
+        if let Some(id) = actor.principal_id() {
             context.set(PRINCIPAL_ID, vec![id.to_string()]);
         }
         context.set(
@@ -83,12 +84,12 @@ impl Authorizer for PolicyAuthorizer {
         if actor.is_system() {
             return Ok(Decision::Allow);
         }
-        let implicit = if actor.user_id().is_some() {
-            RoleName::authenticated()
-        } else {
-            RoleName::anonymous()
-        };
-        let caller = self.source.policies_for(actor.user_id(), &implicit).await?;
+        let principal = Principal::of(actor);
+        let implicit = principal.map_or_else(RoleName::anonymous, Principal::implicit_role);
+        let caller = self
+            .source
+            .policies_for(principal.map(Principal::id), &implicit)
+            .await?;
         let context = self.context(actor, request, &caller);
         let verdict = evaluate(
             &caller.policies,
@@ -295,6 +296,43 @@ mod tests {
             decide(&harness, &other, &forged).await,
             Decision::ImplicitDeny,
             "a request cannot name the caller's groups"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_service_account_holds_service_and_is_named_by_principal_id() {
+        let harness = Harness::new().await;
+        let own_orders = json!({ "Statement": {
+            "Effect": "Allow",
+            "Action": "orders:GetOrder",
+            "Resource": "orders:order/*",
+            "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
+        } });
+        grant(&harness, "service", "OwnOrders", own_orders).await;
+        let everyone = json!({ "Statement": { "Effect": "Allow", "Action": "orders:CancelOrder", "Resource": "*" } });
+        grant(&harness, "authenticated", "UsersCancel", everyone).await;
+        let robot = harness.service_account_with(&[]).await;
+        let robot_id = robot.service_account_id().unwrap();
+        let order = |customer: Uuid| GET_ORDER.on("orders:order/1").with(CUSTOMER_ID, customer);
+
+        assert_eq!(
+            decide(&harness, &robot, &order(robot_id)).await,
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(&harness, &robot, &order(Uuid::now_v7())).await,
+            Decision::ImplicitDeny
+        );
+        assert_eq!(
+            decide(&harness, &robot, &CANCEL_ORDER.on("orders:order/1")).await,
+            Decision::ImplicitDeny,
+            "a service account does not hold authenticated"
+        );
+        let user = harness.user_with(&[]).await;
+        assert_eq!(
+            decide(&harness, &user, &order(user.user_id().unwrap())).await,
+            Decision::ImplicitDeny,
+            "nor does a user hold service"
         );
     }
 
