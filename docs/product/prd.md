@@ -100,7 +100,7 @@ Shared terms are defined in [architecture.md](../architecture.md) and [conventio
 
 ## Dependencies and rollout
 
-The release depends on the stack's pull requests being merged in order onto `main`. Each is based on the one before it. There are no existing consumers, so 0.1.0 has no compatibility or migration concerns of its own. Projects are created from `main` once it is released. The sequence, release gates and communication are in the [delivery plan](delivery-plan.md).
+The release depends on the stack's pull requests being merged onto `main`, from the top down, so that their migrations arrive together in their final form ([ADR 0027](../adr/0027-merged-means-on-the-default-branch.md)). Each is based on the one before it. There are no existing consumers, so 0.1.0 has no compatibility or migration concerns of its own. Projects are created from `main` once it is released. The sequence, release gates and communication are in the [delivery plan](delivery-plan.md).
 
 ## Open questions and decision
 

@@ -70,7 +70,7 @@ The boundary is the release decision for 0.1.0. The [register](register.md) hold
 
 The next actions, in order:
 1. Review the stack from #1 up. Turn on branch protection before the first merge. The fixes that did not wait for review are in it: KI-01 (#18), KI-11 (#19) and KI-10 (#20).
-2. Merge in order ([delivery plan](delivery-plan.md#ordered-work)), and check that the release commit holds the three fixes before tagging.
+2. Merge from the top down, each pull request into the one below it and #1 into `main`, so that #26's rewritten migrations reach `main` with the ones they replace ([delivery plan](delivery-plan.md#ordered-work)). Check that the release commit holds the three fixes before tagging.
 3. Record the decisions.
 4. Tag 0.1.0 and publish its release notes.
 

@@ -16,7 +16,7 @@ This guide describes the code at `c615b15`. A project made from the template tak
 
 ## Delivery model
 
-- **Source.** One Cargo workspace of 38 crates, with `Cargo.lock` committed. Release 0.1.0 is pull requests #1 to #14, then this documentation, #16, then #17, which checks only what a change can affect, merged in order onto `main` ([delivery plan](delivery-plan.md)).
+- **Source.** One Cargo workspace of 38 crates, with `Cargo.lock` committed. Release 0.1.0 is pull requests #1 to #14, then this documentation, #16, then #17, which checks only what a change can affect, merged onto `main` with the rest of the stack, from the top down ([delivery plan](delivery-plan.md)).
 - **Toolchain.** The latest stable Rust ([`rust-toolchain.toml`](../../rust-toolchain.toml)), edition 2024, and a floor of 1.94.1, which the AWS SDK crates set ([`Cargo.toml`](../../Cargo.toml), [ADR 0023](../adr/0023-minimum-rust-1-94-1.md)). CI checks both, the floor exactly.
 - **Artifacts.** The binary `bento`, from the `server` package, and the image from the [`Dockerfile`](../../Dockerfile). Nothing is published: there is no registry, release workflow, deployment manifest or infrastructure code.
 - **Environments.** None: [`docker-compose.yml`](../../docker-compose.yml) is for development. Each project decides, and records here, its hosting and TLS (the image serves plain HTTP on port 8080), registry, environments, probes, backups ([NFR-15](nonfunctional-requirements.md)) and secret store.
