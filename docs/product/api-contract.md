@@ -32,7 +32,7 @@ See [who is calling](../architecture.md#who-is-calling) and [what callers see](.
 
 - `Authorization: Bearer <access token>`, the scheme in any case, for REST and GraphQL. No cookies or API keys ([auth.rs](../../server/src/auth.rs)).
 - Programs get their access token from `POST /api/v1/auth/token`, by OAuth 2.0's client credentials grant, and send it the same way. Its `sub` and `client_id` are the service account's id ([service accounts](#service-accounts)).
-- A refused token makes the caller anonymous. What needs a caller then fails: over REST with a 401 and `WWW-Authenticate: Bearer error="invalid_token"`, over GraphQL with an `UNAUTHENTICATED` error in a 200 response, without the header. `me` is null.
+- A refused token makes the caller anonymous. What needs a caller then fails: over REST with a 401 and `WWW-Authenticate: Bearer error="invalid_token"`, over GraphQL with an `UNAUTHENTICATED` error in a 200 response. Every response to a request with a refused token carries that header, GraphQL's included, so a client can tell it from no token. `me` is null.
 - With built-in accounts, the default, access tokens last 900 seconds (`expiresIn`) and sessions end after 30 days unused, unless configured otherwise. Two refreshes at once count as a reuse, which revokes the session. Verification links last 48 hours, reset links 1 hour.
 - With `AUTH_PROVIDER=oidc`, the eight account operations, the token endpoint and the service-account operations answer 404 `identity.provider_managed` once the body is read. A valid token that cannot be given a user ends any request with 403 `identity.email_required` or `identity.email_unverified`, 409 `users.email_taken`, or 500.
 
@@ -333,7 +333,7 @@ Content-Type: application/graphql-response+json
 Checked against `c615b15`:
 
 - `POST /graphql` had no body or batch limit ([KI-10](known-issues.md)). #20 fixes it.
-- GraphQL sessions lack the `no-store` that REST's `tokens` sets ([rest.rs](../../modules/identity/api/src/rest.rs#L51)): see `sign_up`, `sign_in` and `refresh_session` ([graphql.rs](../../modules/identity/api/src/graphql.rs), lines 27, 38 and 49; [KI-17](known-issues.md)).
+- GraphQL sessions lack the `no-store` that REST's `tokens` sets ([rest.rs](../../modules/identity/api/src/rest.rs#L51)): see `sign_up`, `sign_in` and `refresh_session` ([graphql.rs](../../modules/identity/api/src/graphql.rs), lines 27, 38 and 49; [KI-17](known-issues.md)). #24 fixes it: every `/graphql` answer is `no-store`.
 - [actor.rs](../../shared/web/src/actor.rs#L13-L14) says that an invalid token gets a 401; [auth.rs](../../server/src/auth.rs) makes the caller anonymous ([DEBT-09](tech-debt.md)).
 - [architecture.md](../architecture.md) line 348 left the download's `Cache-Control` out. Lines 430 and 492 promised problem details for malformed requests and `no-store` on token responses, both true over REST only. #16 corrects all three.
 - The invalid role name message ([error.rs](../../modules/access/domain/src/error.rs#L6)) omits the limit of 63 that [role.rs](../../modules/access/domain/src/role.rs#L17) enforces ([DEBT-09](tech-debt.md)).

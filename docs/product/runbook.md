@@ -142,7 +142,7 @@ Do not restart or add instances while Postgres, RabbitMQ or the identity provide
 |---|---|---|
 | Database URLs | Every process | With a second role, if the database allows it |
 | Cache URL passwords | `serve`: the list of revoked tokens, and the orders example | Depends on the server; while instances disagree, a sign-out may not reach them all |
-| `AUTH_JWT_SECRET` | `serve`, and any command with built-in accounts | No: new instances refuse old tokens |
+| `AUTH_JWT_SECRET` | With built-in accounts, every command but `migrate` | No: new instances refuse old tokens |
 | `MAIL_API_KEY`, `MAIL_SMTP_URL` passwords | The workers | Depends on the provider |
 | `AWS_*` keys | Every process, with `s3` or `sqs` | Depends on the account |
 | `JOBS_RABBITMQ_URL` | All but `migrate` | Yes, with a second user |
@@ -153,7 +153,7 @@ The `AUTH_OIDC_*` settings are not secret. Passwords, refresh tokens, email-link
 
 1. List every consumer: C-SERVE, C-WORK, the one-off commands, and anything outside that shares the credential.
 2. Issue the new credential, with the same scope: `openssl rand -base64 48` for `AUTH_JWT_SECRET`.
-3. Store it, and restart the consumers one by one. If one fails to start, give it the old value back, and stop. The exception is an `AUTH_JWT_SECRET` that is the example `.env.example` once held: the server refuses it for every command, `grant-role`, `attach-policy` and `work` included, so recover forward with the new secret, and never give an older binary the example to bring it back.
+3. Store it, and restart the consumers one by one. If one fails to start, give it the old value back, and stop. The exception is an `AUTH_JWT_SECRET` that is the example `.env.example` once held: the server refuses it for every command that reads it, `grant-role`, `attach-policy` and `work` included, so recover forward with the new secret, and never give an older binary the example to bring it back.
 4. Check through the service: readiness, an email sent, a download, a job done, telemetry arriving, or RB-03 step 8.
 5. Revoke the old credential.
 6. Check that it is refused, and that RB-03 passes. A failure now means step 1 missed a consumer.

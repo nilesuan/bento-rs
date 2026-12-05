@@ -536,7 +536,7 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 | `GET` | `/health/live` | anyone | Liveness: the process is up |
 | `GET` | `/health/ready` | anyone | Readiness: every database answers, writers and readers |
 
-Token responses (sign-up, sign-in, refresh, the token endpoint) and new client secrets carry `Cache-Control: no-store` over REST. The GraphQL mutations that return them do not set it yet ([known issues](product/known-issues.md)).
+Token responses (sign-up, sign-in, refresh, the token endpoint) and new client secrets carry `Cache-Control: no-store` over REST, and every `/graphql` answer does too.
 
 ### Lists
 
@@ -578,10 +578,10 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `APP_WEB_URL` | `http://localhost:3000` | The web app that links in emails point to (`/verify-email?token=…`, `/reset-password?token=…`) |
 | `APP_CLIENT_IP_HEADER` | unset | Behind a reverse proxy, the header it puts the client's address in (`X-Forwarded-For`); the rightmost address is used, with or without a port (`203.0.113.7:51234`, `[2001:db8::1]:51234`). When it holds no address, `request:SourceIp` is unset and a WARN says so. Unset, the caller is the TCP peer. Policies test it as `request:SourceIp`. Set it only when the server can be reached through that proxy alone, and the proxy always sets or appends the header: the server does not check who sent it. One proxy only: behind a chain of two that each append, the rightmost address is the first proxy's, and every client would share it. Have the outer proxy set the header and the inner one pass it on, or the inner one replace it |
 | `AUTH_PROVIDER` | `builtin` | Who keeps the accounts: `builtin`, this server, with passwords and its own tokens; or `oidc`, an identity provider, whose tokens clients send ([guide](guides/use-an-identity-provider.md)) |
-| `AUTH_JWT_SECRET` | required for `builtin` | Signs access tokens: at least 32 bytes, secret, the same on every instance (`openssl rand -base64 48`). The example once published in `.env.example` is refused |
+| `AUTH_JWT_SECRET` | required for `builtin`, by every command but `migrate` | Signs access tokens: at least 32 bytes, secret, the same on every instance (`openssl rand -base64 48`). The example once published in `.env.example` is refused |
 | `AUTH_JWT_ISSUER` | `bento` | The `iss` claim of access tokens |
 | `AUTH_ACCESS_TOKEN_TTL_SECS` | `900` | Access-token lifetime, at most `3600`, which is how long a revocation is kept ([ADR 0026](adr/0026-revoke-access-tokens.md)) |
-| `AUTH_REFRESH_TOKEN_TTL_SECS` | `2592000` | How long a session lasts unused (30 days) |
+| `AUTH_REFRESH_TOKEN_TTL_SECS` | `2592000` | How long a session lasts unused (30 days); at most 315360000, ten years, or the server does not start |
 | `AUTH_OIDC_ISSUER` | required for `oidc` | The identity provider, exactly as its tokens' `iss` says. Its discovery document is `<issuer>/.well-known/openid-configuration` |
 | `AUTH_OIDC_AUDIENCE` | required for `oidc` | This API, as the provider knows it: what a token's audience must hold |
 | `AUTH_OIDC_AUDIENCE_CLAIM`, `AUTH_OIDC_SUBJECT_CLAIM`, `AUTH_OIDC_EMAIL_CLAIM`, `AUTH_OIDC_EMAIL_VERIFIED_CLAIM`, `AUTH_OIDC_NAME_CLAIM` | `aud`, `sub`, `email`, `email_verified`, `name` | The claims of the provider's tokens that hold the audience, the user, their email address, whether it is verified, and their name: `client_id` for Cognito's access tokens, `oid` for Entra ID, `uid` for Okta |

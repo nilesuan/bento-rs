@@ -20,20 +20,35 @@ use database::Database;
 /// choose a backend are given, so that a `.env` above `dir`, which the
 /// binary would read for what is not set, changes nothing that matters.
 fn bento(args: &[&str], database: &str, dir: &Path, files: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_bento"))
-        .env_clear()
-        .current_dir(dir)
-        .envs([
-            ("DATABASE_URL", database),
-            ("AUTH_JWT_SECRET", "commands-test-only-0123456789abcdef"),
-            ("MAIL_TRANSPORT", "log"),
-            ("FILES_STORAGE", "local"),
-            ("FILES_LOCAL_DIR", files.to_str().expect("a UTF-8 path")),
-            ("JOBS_QUEUE", "postgres"),
-        ])
-        .args(args)
-        .output()
-        .expect("the binary runs")
+    bento_with(
+        args,
+        database,
+        dir,
+        files,
+        Some("commands-test-only-0123456789abcdef"),
+    )
+}
+
+/// As [`bento`], with this `AUTH_JWT_SECRET`, or none.
+fn bento_with(
+    args: &[&str],
+    database: &str,
+    dir: &Path,
+    files: &Path,
+    jwt_secret: Option<&str>,
+) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bento"));
+    command.env_clear().current_dir(dir).envs([
+        ("DATABASE_URL", database),
+        ("MAIL_TRANSPORT", "log"),
+        ("FILES_STORAGE", "local"),
+        ("FILES_LOCAL_DIR", files.to_str().expect("a UTF-8 path")),
+        ("JOBS_QUEUE", "postgres"),
+    ]);
+    if let Some(secret) = jwt_secret {
+        command.env("AUTH_JWT_SECRET", secret);
+    }
+    command.args(args).output().expect("the binary runs")
 }
 
 /// A new directory of the test's own, that this process cannot write, and
@@ -130,4 +145,30 @@ fn one_off_commands_run_where_files_cannot_be_written() {
     );
     assert!(!stderr.contains("FILES_LOCAL_DIR"), "{stderr}");
     assert!(!files.exists(), "the commands made FILES_LOCAL_DIR");
+}
+
+#[test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+fn migrate_needs_no_jwt_secret_and_the_other_commands_do() {
+    let database = Database::create(
+        "secret",
+        &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+    );
+    let dir = tempfile::tempdir().expect("a directory");
+    let files = dir.path().join("files");
+
+    let migrate = bento_with(&["migrate"], &database.url, dir.path(), &files, None);
+    let stderr = String::from_utf8_lossy(&migrate.stderr);
+    assert!(migrate.status.success(), "{stderr}");
+
+    let grant = bento_with(
+        &["grant-role", "nobody@example.com", "admin"],
+        &database.url,
+        dir.path(),
+        &files,
+        None,
+    );
+    let stderr = String::from_utf8_lossy(&grant.stderr);
+    assert!(!grant.status.success(), "{stderr}");
+    assert!(stderr.contains("AUTH_JWT_SECRET"), "{stderr}");
 }

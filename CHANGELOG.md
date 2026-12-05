@@ -127,6 +127,14 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 - **A proxy's address with a port is read** (#32): with `APP_CLIENT_IP_HEADER` set, an entry such as `203.0.113.7:51234` or `[2001:db8::1]:51234` gives `request:SourceIp`, where it left it unset and policies that test it refused the caller. A header with no address logs a WARN, without its value. A project made from an earlier commit copies `source_ip` and `parse_address` in `server/src/auth.rs`.
 
+- **A sign-in that a password reset overtakes is ended** (#32): sign-in reads the credential again once it has begun the session, and revokes the session and answers `identity.invalid_credentials` when a reset changed the password meanwhile, as sign-up already did. A project made from an earlier commit copies the end of `SignIn::execute` in `modules/identity/application/src/sign_in.rs`.
+
+- **A session's lifetime is at most ten years** (#32): `AUTH_REFRESH_TOKEN_TTL_SECS` above 315360000 stops the server at start, where a value meant as "never" passed startup and made every sign-in panic. A project made from an earlier commit copies `MAX_REFRESH_TOKEN_TTL` in `modules/identity/application/src/sessions.rs` and `refresh_token_ttl` in `server/src/modules.rs`.
+
+- **`bento migrate` needs no `AUTH_JWT_SECRET`** (#32): a migration job needs only the database. The other commands still stop without the secret, now when they wire the modules. A project made from an earlier commit makes `BuiltinAuthConfig::jwt_secret` an `Option` in `shared/platform/src/config.rs`, and requires it in `Settings::from_config` in `server/src/modules.rs`.
+
+- **A refused access token is reported over GraphQL too** (#32): every response to a request whose token was refused carries `WWW-Authenticate: Bearer error="invalid_token"`, GraphQL's 200 included, so a client can tell a refused token from none. A project made from an earlier commit drops the 401 condition in `resolve_actor` in `server/src/auth.rs`.
+
 ### Required action
 
 None: this is the first release. To start a project, create a repository from the template and follow the [new project guide](docs/guides/new-project.md).

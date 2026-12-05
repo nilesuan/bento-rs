@@ -10,7 +10,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use identity_domain::{
     AccessClaims, Account, ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer,
-    PrincipalGrants, RevokedTokens, SecretToken, SessionId, UserAccounts,
+    PrincipalGrants, RefreshToken, RefreshTokenRepository, RevokedTokens, SecretToken, SessionId,
+    TokenHash, UserAccounts,
 };
 use identity_infrastructure::{
     Argon2PasswordHasher, InMemoryCredentialRepository, InMemoryExternalIdentityRepository,
@@ -27,6 +28,66 @@ use crate::{
 
 /// The password every test user signs up with.
 pub const PASSWORD: &str = "correct horse battery staple";
+
+/// A [`RefreshTokenRepository`] that remembers the tokens it is given, so a
+/// test can check what became of a session that a use case did not return.
+pub struct IssuedRefreshTokens {
+    inner: Arc<dyn RefreshTokenRepository>,
+    issued: Mutex<Vec<TokenHash>>,
+}
+
+impl IssuedRefreshTokens {
+    pub fn new(inner: Arc<dyn RefreshTokenRepository>) -> Self {
+        Self {
+            inner,
+            issued: Mutex::default(),
+        }
+    }
+
+    /// Whether at least one token was issued, and every one is revoked.
+    pub async fn all_revoked(&self) -> bool {
+        let issued = self.issued.lock().unwrap().clone();
+        let mut revoked = !issued.is_empty();
+        for hash in issued {
+            let token = self.inner.find(&hash).await.unwrap();
+            revoked &= token.is_some_and(|token| token.revoked_at().is_some());
+        }
+        revoked
+    }
+}
+
+#[async_trait]
+impl RefreshTokenRepository for IssuedRefreshTokens {
+    async fn insert(&self, token: &RefreshToken) -> Result<(), AppError> {
+        self.issued.lock().unwrap().push(*token.hash());
+        self.inner.insert(token).await
+    }
+
+    async fn find(&self, hash: &TokenHash) -> Result<Option<RefreshToken>, AppError> {
+        self.inner.find(hash).await
+    }
+
+    async fn mark_used(&self, hash: &TokenHash, at: DateTime<Utc>) -> Result<bool, AppError> {
+        self.inner.mark_used(hash, at).await
+    }
+
+    async fn revoke_session(
+        &self,
+        session_id: SessionId,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        self.inner.revoke_session(session_id, at).await
+    }
+
+    async fn revoke_all(
+        &self,
+        user_id: Uuid,
+        at: DateTime<Utc>,
+        issued_since: DateTime<Utc>,
+    ) -> Result<Vec<SessionId>, AppError> {
+        self.inner.revoke_all(user_id, at, issued_since).await
+    }
+}
 
 /// Stands in for the users module.
 #[derive(Default)]

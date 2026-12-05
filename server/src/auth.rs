@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::{HeaderName, HeaderValue, StatusCode, header},
+    http::{HeaderName, HeaderValue, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -37,10 +37,12 @@ pub struct Auth {
 /// A request without the header is anonymous. So is one whose token is
 /// invalid or expired, instead of failing outright: public operations such
 /// as signing in or refreshing must keep working when a client sends a
-/// stale token. Such a request that ends in a 401 asking for a bearer token
-/// says why, in the `WWW-Authenticate` header (RFC 6750). One that asks for
-/// other credentials keeps its challenge: the OAuth token endpoint asks for
-/// HTTP Basic.
+/// stale token. The response to such a request says why, in the
+/// `WWW-Authenticate` header (RFC 6750): a 401, and any other answer too,
+/// as RFC 9110 allows, since GraphQL answers 200 with an `UNAUTHENTICATED`
+/// error and a client must still tell a refused token from none. One that
+/// asks for other credentials keeps its challenge: the OAuth token endpoint
+/// asks for HTTP Basic.
 ///
 /// A good token that cannot be given an account, such as an identity
 /// provider's without an email address (`identity.email_required`, 403),
@@ -87,7 +89,7 @@ pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next:
         .headers()
         .get(header::WWW_AUTHENTICATE)
         .is_none_or(|challenge| challenge.as_bytes().starts_with(b"Bearer"));
-    if token_refused && response.status() == StatusCode::UNAUTHORIZED && asks_for_bearer {
+    if token_refused && asks_for_bearer {
         response.headers_mut().insert(
             header::WWW_AUTHENTICATE,
             HeaderValue::from_static(r#"Bearer error="invalid_token""#),
