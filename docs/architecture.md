@@ -579,7 +579,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `AUTH_PROVIDER` | `builtin` | Who keeps the accounts: `builtin`, this server, with passwords and its own tokens; or `oidc`, an identity provider, whose tokens clients send ([guide](guides/use-an-identity-provider.md)) |
 | `AUTH_JWT_SECRET` | required for `builtin` | Signs access tokens: at least 32 bytes, secret, the same on every instance (`openssl rand -base64 48`). The example once published in `.env.example` is refused |
 | `AUTH_JWT_ISSUER` | `bento` | The `iss` claim of access tokens |
-| `AUTH_ACCESS_TOKEN_TTL_SECS` | `900` | Access-token lifetime, and so how long a token keeps working after its session is signed out |
+| `AUTH_ACCESS_TOKEN_TTL_SECS` | `900` | Access-token lifetime, at most `3600`, which is how long a revocation is kept ([ADR 0026](adr/0026-revoke-access-tokens.md)) |
 | `AUTH_REFRESH_TOKEN_TTL_SECS` | `2592000` | How long a session lasts unused (30 days) |
 | `AUTH_OIDC_ISSUER` | required for `oidc` | The identity provider, exactly as its tokens' `iss` says. Its discovery document is `<issuer>/.well-known/openid-configuration` |
 | `AUTH_OIDC_AUDIENCE` | required for `oidc` | This API, as the provider knows it: what a token's audience must hold |

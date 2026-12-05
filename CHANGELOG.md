@@ -55,7 +55,10 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - access tokens carry their session in `sid`: a user's session, or the client secret that bought a service account's token;
   - signing out, a password reset and a reused refresh token stop the session's access tokens at once, revoking a client secret stops the tokens it bought, and deleting a service account stops all of its own;
   - every request with a token asks a list of revoked tokens, kept in Redis on the identity module's cache server (`IDENTITY_CACHE_URL` or `CACHE_URL`), each entry until the tokens it stops have expired. Without a cache server, the list is in memory, which suits one instance;
-  - while the list cannot answer, requests with a token fail with 500 rather than let a revoked token in.
+  - while the list cannot answer, requests with a token fail with 500 rather than let a revoked token in;
+  - a list knows when it began, and refuses every token issued before: after a restart, or once Redis has lost its data, clients refresh once, and no revoked token works again;
+  - an entry is kept for an hour and a minute, the longest an access token may live, whatever its setting: `AUTH_ACCESS_TOKEN_TTL_SECS` above 3600 stops the start, and a token that claims a longer life is refused;
+  - sign-out and a reused refresh token revoke the session's refresh tokens before they list its access tokens, so that an outage of the list leaves no session refreshing.
 
   With more than one instance, a deployment needs `CACHE_URL` or `IDENTITY_CACHE_URL`, on a server set to `maxmemory-policy noeviction` ([KI-20](docs/product/known-issues.md)).
 
