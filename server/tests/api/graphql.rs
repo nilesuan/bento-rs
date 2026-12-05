@@ -56,6 +56,30 @@ async fn signs_up_places_an_order_and_reads_it_back() {
 }
 
 #[tokio::test]
+async fn an_order_total_graphqls_int_cannot_hold_is_refused() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let place =
+        "mutation($total: Int!) { placeOrder(input: { totalCents: $total }) { totalCents } }";
+
+    let largest = app
+        .graphql_as(&ada, place, json!({ "total": 2_147_483_647_i64 }))
+        .await;
+    let over = app
+        .graphql_as(&ada, place, json!({ "total": 2_147_483_648_i64 }))
+        .await;
+
+    assert!(largest.get("errors").is_none(), "{largest}");
+    assert_eq!(
+        largest["data"]["placeOrder"]["totalCents"],
+        2_147_483_647_i64
+    );
+    let error = &over["errors"][0];
+    assert_eq!(error["extensions"]["code"], "BAD_USER_INPUT", "{over}");
+    assert_eq!(error["extensions"]["reason"], "orders.total_too_large");
+}
+
+#[tokio::test]
 async fn lists_are_relay_connections() {
     let app = TestApp::in_memory().await;
     let admin = app.admin("admin@example.com").await;

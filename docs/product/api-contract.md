@@ -138,7 +138,7 @@ The third column is the action that the use case asks for ([what they may do](..
 
 | Route | GraphQL | Who may call | Success | Notable errors |
 |---|---|---|---|---|
-| `POST /orders` | `placeOrder` | Signed in; `orders:PlaceOrder` (own) | 201 | 422 `orders.invalid_total`, `orders.unknown_customer` |
+| `POST /orders` | `placeOrder` | Signed in; `orders:PlaceOrder` (own) | 201 | 422 `orders.invalid_total`, `orders.total_too_large`, `orders.unknown_customer` |
 | `GET /orders?customerId` | `orders` | `orders:ListOrders` (own, support) | 200 page | — |
 | `GET /orders/{id}` | `order` | `orders:GetOrder` (own, support); hidden | 200 | 404 `orders.not_found` |
 | `POST /orders/{id}/cancel` | `cancelOrder` | `orders:CancelOrder` (own); readers 403 | 200 | 404 `orders.not_found`; 409 `orders.already_cancelled` |
@@ -200,7 +200,7 @@ N/A: no events, webhooks or GraphQL subscriptions (`EmptySubscription` in [graph
 
 - **A route that takes JSON needs a body**, `{}` at least, with `Content-Type: application/json`, or it answers 422 `request.invalid_body`. Unknown fields are ignored, except by a rollout and the orders routes, whose body and query refuse them with 422 so that a stale `customerId` or a misspelt filter fails rather than act for the caller ([extract.rs](../../shared/web/src/extract.rs)).
 - **REST reads the input before authorizing**: a malformed request gets 422 even from a caller who would be refused, and a path id that is not a UUID gets 422 `request.invalid_path`, not 404.
-- **Units and names:** times are RFC 3339, in UTC. `totalCents` is a positive whole number of cents, in a currency that each project defines; `sizeBytes` is in bytes, `expiresIn` in seconds, `percent` 0 to 100. Names are camelCase, and enum values upper case (`PLACED`), except at the token endpoint, which speaks OAuth: snake_case (`expires_in`).
+- **Units and names:** times are RFC 3339, in UTC. `totalCents` is a whole number of cents from 1 to 2,147,483,647, in a currency that each project defines; `sizeBytes` is in bytes, `expiresIn` in seconds, `percent` 0 to 100. Names are camelCase, and enum values upper case (`PLACED`), except at the token endpoint, which speaks OAuth: snake_case (`expires_in`).
 - **Email addresses are trimmed and lowercased**, so two that differ only in case are one account.
 - **Defaults and nulls:** a left-out `description` is `""`, and a left-out rollout field empty. A feature's `updatedAt` is null if its rollout was never set.
 
@@ -212,7 +212,8 @@ N/A: no events, webhooks or GraphQL subscriptions (`EmptySubscription` in [graph
 
 | Limit | Value | Over it |
 |---|---|---|
-| REST body | JSON: 2,097,152 bytes, axum's default. Uploads: `FILES_MAX_BYTES`, 10 MiB by default, held in memory ([KI-06](known-issues.md)) | 413 `request.too_large` |
+| REST body | JSON: 2,097,152 bytes, axum's default. Uploads: `FILES_MAX_BYTES`, 10 MiB by default and at most 2,147,483,647, held in memory ([KI-06](known-issues.md)) | 413 `request.too_large` |
+| Order total | 1 to 2,147,483,647 cents, so that GraphQL's 32-bit `Int` holds it ([order.rs](../../modules/orders/domain/src/order.rs)) | 422 `orders.invalid_total` or `orders.total_too_large` |
 | GraphQL body and batch | JSON, up to 2,097,152 bytes, axum's default; a batch of up to 10 operations ([graphql.rs](../../server/src/graphql.rs)) | 413 `request.too_large` or `graphql.batch_too_long` |
 | GraphQL costly fields | One per HTTP request, across aliases and a batch's operations: `signUp`, `signIn`, `resendEmailVerification`, `requestPasswordReset` and `resetPassword` | A field error, `BAD_USER_INPUT`, reason `graphql.too_many_costly_fields` |
 | GraphQL depth and complexity | 10 and 1,000 per operation, introspection included ([graphql.rs](../../server/src/graphql.rs)) | An error without extensions |
@@ -338,7 +339,7 @@ Checked against `c615b15`:
 - [architecture.md](../architecture.md) line 348 left the download's `Cache-Control` out. Lines 430 and 492 promised problem details for malformed requests and `no-store` on token responses, both true over REST only. #16 corrects all three.
 - The invalid role name message ([error.rs](../../modules/access/domain/src/error.rs#L6)) omits the limit of 63 that [role.rs](../../modules/access/domain/src/role.rs#L17) enforces ([DEBT-09](tech-debt.md)).
 - [ADR 0006](../adr/0006-one-error-model.md) lists six error kinds (line 13); the [kernel's error.rs](../../shared/kernel/src/error.rs) has seven, with `TooLarge` ([DEBT-09](tech-debt.md)).
-- `totalCents`, `expiresIn` (`i64`) and `sizeBytes` (`u64`) are GraphQL `Int`, 32 bits by the specification ([orders](../../modules/orders/api/src/dto.rs#L35), [files](../../modules/files/api/src/dto.rs#L21), [identity](../../modules/identity/api/src/dto.rs#L104) `dto.rs`). Open question for the maintainer, in the [PRD](prd.md#open-questions-and-decision): keep `Int`, or use a 64-bit scalar.
+- `totalCents`, `expiresIn` (`i64`) and `sizeBytes` (`u64`) are GraphQL `Int`, 32 bits by the specification ([orders](../../modules/orders/api/src/dto.rs#L35), [files](../../modules/files/api/src/dto.rs#L21), [identity](../../modules/identity/api/src/dto.rs#L104) `dto.rs`). Open question for the maintainer, in the [PRD](prd.md#open-questions-and-decision): keep `Int`, or use a 64-bit scalar. #PR keeps `Int`, and makes the server send nothing it cannot hold: it refuses an order total over 2,147,483,647 cents with `orders.total_too_large`, as placing or reordering, and does not start with a `FILES_MAX_BYTES` over 2,147,483,647. `expiresIn` is at most 3,600, the longest access token. Orders and files stored before #PR can still hold more.
 
 ## Completion check
 

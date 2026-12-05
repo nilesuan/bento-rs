@@ -143,6 +143,13 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 - **The image has no OpenSSL** (#33, [ADR 0035](docs/adr/0035-image-without-openssl.md)): it runs on `gcr.io/distroless/base-nossl-debian13:nonroot`, with libgcc copied from the build stage, in place of `cc-debian13`. bento speaks TLS with rustls and never used OpenSSL. `cc-debian13` carried `libssl3t64` 3.5.9, whose high vulnerabilities Debian fixed in 3.5.10, so every image build failed its scan until distroless published a new image. A project made from an earlier commit copies the `Dockerfile`, and the step "Start the binary" of `.github/workflows/ci.yml` and `release.yml`, which fails an image whose binary cannot find a library; if it added a crate that links OpenSSL or libstdc++, it copies that library into the image the same way, or stays on `cc`.
 
+- **GraphQL's `Int` holds every number the server sends** (#PR): the specification limits `Int` to 32 bits, and `totalCents` and `sizeBytes` could hold more. The schema keeps `Int`, and the server no longer makes a value that does not fit:
+  - an order's total is at most 2,147,483,647 cents: placing or reordering one over it answers 422 `orders.total_too_large`, a new code, over REST and GraphQL;
+  - `FILES_MAX_BYTES` over 2,147,483,647 (2 GiB less one byte) stops the server at start, and says why;
+  - `expiresIn` is at most 3,600 already, the longest an access token may live. No other field sends a 64-bit value as `Int`.
+
+  Orders and files stored before still hold what they held: a project checks `SELECT count(*) FROM orders.orders WHERE total_cents > 2147483647` and `SELECT count(*) FROM files.files WHERE size_bytes > 2147483647`. A project made from an earlier commit copies `MAX_TOTAL_CENTS` and its check in `Order::place` (`modules/orders/domain/src/order.rs`) with `OrderError::TotalTooLarge` and its code (`error.rs`), and `MAX_FILES_MAX_BYTES` with `files_max_bytes` in `shared/platform/src/config.rs`; and it lowers `FILES_MAX_BYTES` wherever it is set above the limit, or the server does not start.
+
 ### Required action
 
 None: this is the first release. To start a project, create a repository from the template and follow the [new project guide](docs/guides/new-project.md).

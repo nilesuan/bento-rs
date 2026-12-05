@@ -56,7 +56,7 @@ mod tests {
         testing::{FakeAuthorizer, FakeFeatures},
     };
     use orders_domain::{
-        CustomerId, OrderRepository,
+        CustomerId, MAX_TOTAL_CENTS, Order, OrderId, OrderRepository, OrderStatus,
         authorization::{ALL_ORDERS, CUSTOMER_ID, GET_ORDER, PLACE_ORDER, TOTAL_CENTS, on_order},
     };
     use orders_infrastructure::InMemoryOrderRepository;
@@ -163,5 +163,34 @@ mod tests {
 
         assert_eq!(err.code(), "orders.not_found");
         assert_eq!(orders_of(&orders, ada).await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_order_stored_with_a_total_graphql_cannot_send_is_not_placed_again() {
+        let orders = Arc::new(InMemoryOrderRepository::default());
+        let ada = Uuid::now_v7();
+        // Placed before totals were limited.
+        let order = Order::restore(
+            OrderId::generate(),
+            CustomerId::from_uuid(ada),
+            MAX_TOTAL_CENTS + 1,
+            OrderStatus::Placed,
+            clock().0,
+            None,
+        );
+        orders.insert(&order).await.unwrap();
+
+        let err = reorder(
+            FakeFeatures::on(&[REORDER]),
+            &Arc::new(FakeAuthorizer::allow_all()),
+            &orders,
+            vec![ada],
+        )
+        .execute(&customer(ada), order.id().as_uuid())
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.code(), "orders.total_too_large");
+        assert_eq!(orders_of(&orders, ada).await, 1);
     }
 }

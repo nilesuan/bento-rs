@@ -59,7 +59,7 @@ impl From<OrderView> for OrderDto {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[graphql(name = "PlaceOrderInput")]
 pub struct PlaceOrderRequest {
-    /// The total, in cents. Must be positive.
+    /// The total, in cents: from 1 to 2147483647, the largest `Int`.
     pub total_cents: i64,
 }
 

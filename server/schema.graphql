@@ -568,7 +568,7 @@ not used, rather than have the order placed for the caller.
 """
 input PlaceOrderInput {
 	"""
-	The total, in cents. Must be positive.
+	The total, in cents: from 1 to 2147483647, the largest `Int`.
 	"""
 	totalCents: Int!
 }

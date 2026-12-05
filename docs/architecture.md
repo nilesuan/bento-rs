@@ -599,7 +599,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `FILES_S3_PREFIX` | empty | Put in front of every key, such as `uploads/` |
 | `FILES_S3_ENDPOINT` | unset (AWS) | A service other than AWS that speaks the S3 API: `http://localhost:9090` for the S3Mock of `docker-compose.yml`, or MinIO, Garage, R2 |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | unset | Credentials and region for `s3` and `sqs`, read as the AWS SDKs read them. Unset on AWS, the instance, task or pod role is used |
-| `FILES_MAX_BYTES` | `10485760` | The largest upload, in bytes (10 MiB). Uploads are held in memory while they are stored |
+| `FILES_MAX_BYTES` | `10485760` | The largest upload, in bytes (10 MiB). Uploads are held in memory while they are stored. At most 2147483647, 2 GiB less one byte, or the server does not start: GraphQL sends a file's `sizeBytes` as an `Int`, which holds 32 bits |
 | `APP_RUN_WORKERS` | `true` | Whether `bento serve` also runs the background workers: the jobs and the email outbox. `false` where `bento work` runs them apart |
 | `JOBS_CONCURRENCY` | `8` | How many jobs each instance runs at once |
 | `JOBS_QUEUE` | `postgres` | Where jobs wait for a worker: `postgres`, the jobs module's database, `sqs` or `rabbitmq` ([guide](guides/run-work-in-the-background.md#choosing-the-queue)). Dead jobs stay in Postgres |
