@@ -3,7 +3,12 @@ use std::{sync::Arc, time::Duration};
 use async_graphql::http::GraphiQLSource;
 use async_graphql_axum::GraphQLResponse;
 use axum::{
-    Json, Router, extract::State, http::StatusCode, middleware, response::Html, routing::get,
+    Json, Router,
+    extract::State,
+    http::{HeaderValue, StatusCode, header},
+    middleware,
+    response::{Html, IntoResponse},
+    routing::get,
 };
 use kernel::SystemClock;
 use notifications_infrastructure::LogEmailSender;
@@ -120,12 +125,18 @@ async fn graphql(
     State(schema): State<AppSchema>,
     CurrentActor(actor): CurrentActor,
     web::Bytes(body): web::Bytes,
-) -> Result<GraphQLResponse, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     let operations = read_operations(&body).await?;
-    Ok(schema
+    let response: GraphQLResponse = schema
         .execute_batch(operations.data(actor).data(CostlyCalls::default()))
         .await
-        .into())
+        .into();
+    // Each answer is the caller's own, and some carry tokens or a new
+    // client secret: no cache may keep one, as over REST.
+    Ok((
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        response,
+    ))
 }
 
 async fn graphiql() -> Html<String> {

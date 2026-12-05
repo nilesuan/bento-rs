@@ -14,7 +14,8 @@ use files_application::FilesUseCases;
 use files_domain::{BlobStore, FileRepository};
 use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepository};
 use identity_application::{
-    IdentityPorts, IdentityUseCases, ProviderPorts, ServiceAccountDirectoryService, SessionSettings,
+    IdentityPorts, IdentityUseCases, MAX_ACCESS_TOKEN_TTL, ProviderPorts,
+    ServiceAccountDirectoryService, SessionSettings,
 };
 use identity_domain::{
     ClientSecretRepository, CredentialRepository, ExternalIdentityRepository,
@@ -143,6 +144,21 @@ pub enum Authentication {
     Provider(OidcSettings),
 }
 
+/// `AUTH_ACCESS_TOKEN_TTL_SECS`, at most [`MAX_ACCESS_TOKEN_TTL`]: a token
+/// that lived longer would outlast its revocation (ADR 0026).
+fn access_token_ttl(duration: std::time::Duration) -> anyhow::Result<TimeDelta> {
+    let ttl = TimeDelta::from_std(duration)
+        .ok()
+        .filter(|ttl| *ttl <= MAX_ACCESS_TOKEN_TTL);
+    ttl.with_context(|| {
+        format!(
+            "AUTH_ACCESS_TOKEN_TTL_SECS may be at most {}: a revoked access token is refused \
+             for that long, and no longer",
+            MAX_ACCESS_TOKEN_TTL.num_seconds()
+        )
+    })
+}
+
 impl Settings {
     pub fn from_config(config: &Config) -> anyhow::Result<Self> {
         let ttl = |duration, name| {
@@ -151,7 +167,7 @@ impl Settings {
         let authentication = match &config.auth {
             AuthConfig::Builtin(auth) => Authentication::Builtin {
                 sessions: SessionSettings {
-                    access_token_ttl: ttl(auth.access_token_ttl, "AUTH_ACCESS_TOKEN_TTL_SECS")?,
+                    access_token_ttl: access_token_ttl(auth.access_token_ttl)?,
                     refresh_token_ttl: ttl(auth.refresh_token_ttl, "AUTH_REFRESH_TOKEN_TTL_SECS")?,
                 },
                 jwt_secret: auth.jwt_secret.clone(),
@@ -267,7 +283,8 @@ impl Modules {
             external_identities: Arc::new(PgExternalIdentityRepository::new(identity)),
             service_accounts: Arc::new(service_accounts.clone()),
             client_secrets: Arc::new(service_accounts),
-            revoked_tokens: revoked_tokens(resources.module("identity")?.cache_server).await,
+            revoked_tokens: revoked_tokens(resources.module("identity")?.cache_server, &*clock)
+                .await,
             job_queue,
             dead_jobs: Arc::new(PgDeadJobRepository::new(database("jobs")?)),
         };
@@ -294,6 +311,8 @@ impl Modules {
     ) -> anyhow::Result<Self> {
         let access = InMemoryAccessStore::default();
         let service_accounts = InMemoryServiceAccountStore::default();
+        let credentials = InMemoryCredentialRepository::default();
+        let refresh = InMemoryRefreshTokenRepository::default();
         let adapters = Adapters {
             users: Arc::new(InMemoryUserRepository::default()),
             orders: Arc::new(InMemoryOrderRepository::default()),
@@ -308,9 +327,9 @@ impl Modules {
             groups: Arc::new(access.clone()),
             grants: Arc::new(access.clone()),
             policy_source: Arc::new(access),
-            credentials: Arc::new(InMemoryCredentialRepository::default()),
-            refresh_tokens: Arc::new(InMemoryRefreshTokenRepository::default()),
-            one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::default()),
+            credentials: Arc::new(credentials.clone()),
+            refresh_tokens: Arc::new(refresh.clone()),
+            one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::new(credentials, refresh)),
             passwords: Arc::new(Argon2PasswordHasher::insecure_fast()),
             external_identities: Arc::new(InMemoryExternalIdentityRepository::default()),
             service_accounts: Arc::new(service_accounts.clone()),
@@ -506,15 +525,18 @@ impl Modules {
 
 /// The list of revoked access tokens (ADR 0026): on the identity module's
 /// cache server, which every instance shares, or in this process's memory
-/// when there is none. Warns when the server may evict entries, which
-/// would let revoked tokens back in.
-async fn revoked_tokens(cache_server: Option<RedisCache>) -> Arc<dyn RevokedTokens> {
+/// when there is none, which begins as the process starts. Warns when the
+/// server may evict entries, which would let revoked tokens back in.
+async fn revoked_tokens(
+    cache_server: Option<RedisCache>,
+    clock: &dyn Clock,
+) -> Arc<dyn RevokedTokens> {
     let Some(server) = cache_server else {
         tracing::info!(
             "revoked access tokens are kept in this process: with more than one instance, \
              set CACHE_URL or IDENTITY_CACHE_URL so that every instance refuses them"
         );
-        return Arc::new(InMemoryRevokedTokens::default());
+        return Arc::new(InMemoryRevokedTokens::starting_at(clock.now()));
     };
     match server.eviction_policy().await.as_deref() {
         None | Some("noeviction") => {}
@@ -548,7 +570,29 @@ pub fn migrations() -> [(&'static str, &'static Migrator); 8] {
 }
 
 /// The name of every module, for the configuration to find each one's
-/// database and cache.
-pub fn module_names() -> [&'static str; 8] {
-    migrations().map(|(name, _)| name)
+/// database and cache. A `Vec`, so that only `migrations()` says how many
+/// modules there are.
+pub fn module_names() -> Vec<&'static str> {
+    migrations().iter().map(|(name, _)| *name).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn an_access_token_may_live_an_hour_at_most() {
+        assert_eq!(
+            access_token_ttl(Duration::from_secs(900)).unwrap(),
+            TimeDelta::minutes(15)
+        );
+        assert_eq!(
+            access_token_ttl(Duration::from_secs(3600)).unwrap(),
+            MAX_ACCESS_TOKEN_TTL
+        );
+        let err = access_token_ttl(Duration::from_secs(3601)).unwrap_err();
+        assert!(err.to_string().contains("at most 3600"), "{err}");
+    }
 }

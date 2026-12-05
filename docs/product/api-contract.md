@@ -94,7 +94,7 @@ The third column is the action that the use case asks for ([what they may do](..
 
 ### Access
 
-[rest.rs](../../modules/access/api/src/rest.rs). The routes under `/service-accounts/{id}` act as those under `/users/{id}` do, with the same actions, on `urn:bento::identity:service-account/<id>`.
+[rest.rs](../../modules/access/api/src/rest.rs). The routes under `/service-accounts/{id}` act as those under `/users/{id}` do, with the same actions. Listing a service account's roles, groups and policies, and attaching or detaching a policy, act on `urn:bento::identity:service-account/<id>`. Giving and taking a role act on the role, `urn:bento::access:role/<role>`, with `access:AssignRole` and `access:RevokeRole`, for a user and a service account alike. A `/users/{id}` route given a service account's id, or the other way round, answers 404 `access.unknown_user` or `access.unknown_service_account`.
 
 | Route | GraphQL | Who may call | Success | Notable errors |
 |---|---|---|---|---|
@@ -127,8 +127,8 @@ The third column is the action that the use case asks for ([what they may do](..
 | `GET /groups/{group}/members` | `groupMembers` | `access:ListGroupMembers` | 200, a page | 404 `access.unknown_group` |
 | `PUT /groups/{group}/members/{id}` | `addGroupMember` | `access:AddGroupMember`; the id is a user's or a service account's | 204 | 404 `access.unknown_group`, `access.unknown_principal` |
 | `DELETE /groups/{group}/members/{id}` | `removeGroupMember` | `access:RemoveGroupMember` | 204 | 404 `access.unknown_group` |
-| `PUT /groups/{group}/roles/{role}` | `assignGroupRole` | `access:AssignRole`, with `access:GroupName` | 204 | 404 `access.unknown_group`, `access.unknown_role`; 422 `access.implicit_role` |
-| `DELETE /groups/{group}/roles/{role}` | `revokeGroupRole` | `access:RevokeRole`, with `access:GroupName` | 204 | 404 `access.unknown_group`, `access.unknown_role`; 422 `access.implicit_role` |
+| `PUT /groups/{group}/roles/{role}` | `assignGroupRole` | `access:AssignGroupRole`, with `access:GroupName` | 204 | 404 `access.unknown_group`, `access.unknown_role`; 422 `access.implicit_role` |
+| `DELETE /groups/{group}/roles/{role}` | `revokeGroupRole` | `access:RevokeGroupRole`, with `access:GroupName` | 204 | 404 `access.unknown_group`, `access.unknown_role`; 422 `access.implicit_role` |
 | `PUT /groups/{group}/policies/{policy}` | `attachGroupPolicy` | `access:AttachGroupPolicy` | 204 | 404 `access.unknown_group`, `access.unknown_policy` |
 | `DELETE /groups/{group}/policies/{policy}` | `detachGroupPolicy` | `access:DetachGroupPolicy` | 204 | 404 `access.unknown_group`, `access.unknown_policy` |
 
@@ -227,14 +227,15 @@ No route reads an `Idempotency-Key` header.
 
 - **Safe to repeat:** every `GET` and GraphQL query; `PUT` of a policy, role or rollout; attach, detach, assign, revoke, revoking a client secret, and sign-out (204 again); sign-in (another session), and the token endpoint (another access token); resending verification and requesting a password reset (maybe another email).
 - **Safe, with another answer:** a second delete of a policy, role, file, service account or dead job, or retry of a dead job, gets 404, a second creation of a service account 409 `identity.service_account_name_taken`, and a second cancel 409 `orders.already_cancelled`. Either means it was done.
-- **Not safe:** verifying an email or resetting a password (422 `identity.invalid_link`: sign in to find out); refreshing (a reuse revokes the session: refresh once at a time); sign-up (409: sign in instead); placing an order, reordering and uploading (list first); creating a client secret (another secret: list first, and revoke the one that was not stored).
+- **Not safe:** verifying an email or resetting a password (422 `identity.invalid_link`: sign in to find out; a reset saves the password and ends every session in one transaction, so if the new password signs in, the reset is complete); refreshing (a reuse revokes the session: refresh once at a time); sign-up (409: sign in instead); placing an order, reordering and uploading; creating a client secret (another secret: list first, and revoke the one that was not stored). Lists may lag behind writes, so an item missing from one does not prove that the write failed: list again once longer than the replicas lag has passed, and only then send the write again.
 - After a 500 or the timeout's 503, a write may have taken effect: the timeout does not undo what was committed.
 
 ### Consistency
 
 - Lists may lag behind writes when they read from a replica ([databases](../architecture.md#databases-and-caches-per-module)).
-- Access tokens this server signs stop at once when their session ends, at sign-out, a password reset or a reused refresh token, when the client secret that bought them is revoked, and when their service account is deleted. A revoked token gets the 401 of an expired one ([ADR 0026](../adr/0026-revoke-access-tokens.md)). A provider's work until they expire ([tokens are not revoked](../guides/use-an-identity-provider.md#tokens-are-not-revoked)).
-- A request with an access token fails with 500 while the list of revoked tokens cannot be read, rather than let a revoked token in. Requests without one, signing in and refreshing among them, are not affected.
+- Access tokens this server signs stop at once when their session ends, at sign-out, a password reset or a reused refresh token, when the client secret that bought them is revoked, and when their service account is deleted. A revoked token gets the 401 of an expired one ([ADR 0026](../adr/0026-revoke-access-tokens.md)). There are two exceptions. A token without `sid`, signed by an instance of an earlier release during the rollout, stops only when it expires or its principal is deleted. And with more than one instance, a token stops at once everywhere only when they share a cache server; without one, only on the instance that revoked it ([KI-20](known-issues.md)). A provider's tokens work until they expire ([tokens are not revoked](../guides/use-an-identity-provider.md#tokens-are-not-revoked)).
+- A request with an access token that this server signed, unexpired, fails with 500 while the list of revoked tokens cannot be read, rather than let a revoked token in. A token that is forged, expired, or claims a life over an hour gets its 401 without asking the list, and a provider's token never asks it. Requests without a token, signing in and refreshing among them, are not affected, except a refresh with a token revoked in the last hour, which lists its session again and fails with 500 too.
+- After a restart of an instance that keeps the list in memory, or once its Redis has lost its data, every access token issued before gets one 401, and the client refreshes.
 - Sign-up is not one transaction: if it fails after creating the user, a repeat gets 409, and a password reset repairs the account ([sign_up.rs](../../modules/identity/application/src/sign_up.rs)).
 - Role, policy and rollout changes apply from the next request. Emails may arrive twice ([notifications](../architecture.md#notifications)).
 

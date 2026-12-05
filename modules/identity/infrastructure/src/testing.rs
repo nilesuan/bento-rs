@@ -75,6 +75,8 @@ struct State {
     jwks_requests: usize,
     discovery: bool,
     up: bool,
+    /// Publishes an empty key set.
+    withdrawn: bool,
 }
 
 impl State {
@@ -96,6 +98,9 @@ impl State {
                 self.jwks_requests += 1;
                 let mut keys: Vec<Value> = self.keys.iter().map(TestKey::jwk).collect();
                 keys.extend(self.extra.iter().cloned());
+                if self.withdrawn {
+                    keys.clear();
+                }
                 ("200 OK", json!({ "keys": keys }).to_string())
             }
             _ => ("404 Not Found", "{}".to_owned()),
@@ -124,6 +129,7 @@ impl FakeProvider {
             jwks_requests: 0,
             discovery: true,
             up: true,
+            withdrawn: false,
         }));
         let server = tokio::spawn(serve(listener, state.clone()));
         Self {
@@ -205,6 +211,11 @@ impl FakeProvider {
         let current = state.keys.pop().expect("the provider has a key");
         state.keys = vec![current];
         state.extra.clear();
+    }
+
+    /// Publishes no key at all from now on. It still signs with its key.
+    pub fn withdraw_every_key(&self) {
+        self.state().withdrawn = true;
     }
 
     /// Publishes another key, given as a JWK.

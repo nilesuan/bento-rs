@@ -1,6 +1,6 @@
 use access_domain::{
-    AccessError, Group, GroupName, GroupRepository, Policy, PolicyName, PolicyRepository, Role,
-    RoleName, RoleRepository,
+    AccessError, Group, GroupName, GroupRepository, KnownPrincipals, Policy, PolicyName,
+    PolicyRepository, Principal, Role, RoleName, RoleRepository,
 };
 use kernel::AppError;
 
@@ -35,4 +35,19 @@ pub(crate) async fn existing_group(
         .find(name)
         .await?
         .ok_or_else(|| AccessError::UnknownGroup.into())
+}
+
+/// Nothing, if `principal` is a principal of its kind; otherwise its
+/// `access.unknown_user` or `access.unknown_service_account`. A user's and a
+/// service account's grants are kept by id alone, so a use case that was
+/// allowed on one kind's resource checks the kind before it touches them.
+pub(crate) async fn known_principal(
+    principals: &dyn KnownPrincipals,
+    principal: Principal,
+) -> Result<(), AppError> {
+    if principals.find(principal.id()).await? == Some(principal) {
+        Ok(())
+    } else {
+        Err(principal.unknown().into())
+    }
 }

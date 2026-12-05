@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use jobs_domain::{
-    DeadJobRepository, JobId, JobQueue, JobsError, QueuedJob,
+    DeadJobRepository, JobCatalog, JobId, JobQueue, JobsError, QueuedJob,
     authorization::{self, GET_DEAD_JOB, RETRY_DEAD_JOB, on_dead_job},
 };
 use kernel::{Actor, AppError, Authorizer, Clock};
@@ -13,12 +13,15 @@ use uuid::Uuid;
 /// `jobs:Kind`.
 ///
 /// Retry a job once what killed it is fixed: a deploy, or the data it
-/// needed. A job that dies again is a dead job again.
+/// needed. A job that dies again is a dead job again. A job of a kind that
+/// no module declares any more fails with `jobs.kind_not_declared` (409),
+/// and stays dead.
 #[derive(Clone)]
 pub struct RetryDeadJob {
     authorizer: Arc<dyn Authorizer>,
     queue: Arc<dyn JobQueue>,
     dead: Arc<dyn DeadJobRepository>,
+    catalog: Arc<JobCatalog>,
     clock: Arc<dyn Clock>,
 }
 
@@ -27,12 +30,14 @@ impl RetryDeadJob {
         authorizer: Arc<dyn Authorizer>,
         queue: Arc<dyn JobQueue>,
         dead: Arc<dyn DeadJobRepository>,
+        catalog: Arc<JobCatalog>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             authorizer,
             queue,
             dead,
+            catalog,
             clock,
         }
     }
@@ -56,12 +61,18 @@ impl RetryDeadJob {
             )
             .await?;
         let job = job.ok_or(JobsError::NotFound)?;
+        if self.catalog.find(job.kind()).is_none() {
+            return Err(JobsError::KindNotDeclared(job.kind().to_owned()).into());
+        }
         // Queued before it stops being dead: if forgetting it fails, it is
         // shown as dead while it runs, but it is never lost.
         self.queue
             .push(&QueuedJob::retry_dead(&job, self.clock.now()))
             .await?;
-        self.dead.delete(id).await
+        // Only this death is forgotten: a worker may already have run the
+        // job again, and kept it as dead again, which must stay.
+        self.dead.forget(&job).await?;
+        Ok(())
     }
 }
 
@@ -119,5 +130,37 @@ mod tests {
         assert_eq!(refused.code(), "authorization.denied");
         assert_eq!(hidden.code(), "jobs.not_found");
         assert_eq!(readers.dead_jobs().await.len(), 1, "still dead");
+    }
+
+    #[tokio::test]
+    async fn a_job_of_a_kind_no_module_declares_any_more_stays_dead() {
+        let jobs = Jobs::new();
+        let id = kill(&jobs, at(0)).await;
+        // A deploy that no longer declares `files:DeleteContent`.
+        let retry = crate::JobsUseCases::new(
+            jobs.authorizer.clone(),
+            jobs.queue.clone(),
+            jobs.dead.clone(),
+            JobCatalog::new([crate::testing::SEND_RECEIPT]).unwrap(),
+            Arc::new(kernel::FixedClock(at(60))),
+        )
+        .retry_dead_job;
+
+        let err = retry
+            .execute(&Actor::user(Uuid::now_v7()), id)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), "jobs.kind_not_declared");
+        assert_eq!(err.kind(), kernel::ErrorKind::Conflict);
+        assert_eq!(jobs.dead_jobs().await.len(), 1, "still dead");
+        assert!(
+            jobs.at(at(60))
+                .claim_jobs
+                .execute(10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

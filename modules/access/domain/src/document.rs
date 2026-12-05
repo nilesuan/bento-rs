@@ -78,7 +78,14 @@ impl PolicyDocument {
                 Self::MAX_BYTES
             )));
         }
-        parse_document(value).map_err(AccessError::InvalidPolicy)
+        let document = parse_document(value).map_err(AccessError::InvalidPolicy)?;
+        if document.to_value().to_string().len() > Self::MAX_BYTES {
+            return Err(AccessError::InvalidPolicy(format!(
+                "the canonical document is larger than {} bytes",
+                Self::MAX_BYTES
+            )));
+        }
+        Ok(document)
     }
 
     /// The document as JSON, in canonical form: `Version` first, then
