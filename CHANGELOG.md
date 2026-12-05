@@ -31,7 +31,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 ### Changed
 
-- **The minimum Rust version is 1.94.1** (#21), so the AWS SDK crates move to their newest releases, `aws-config` 1.13.4 and `aws-sdk-sqs` 1.123.0 ([ADR 0023](docs/adr/0023-minimum-rust-1-94-1.md)). CI's minimum-version job reads the version from `Cargo.toml`, and is named "Minimum Rust version", without the number. Someone on Rust 1.94.0 runs `rustup update`.
+- **The minimum Rust version is 1.94.1** (#21), so the AWS SDK crates move to their newest releases, `aws-config` 1.13.4 and `aws-sdk-sqs` 1.123.0 ([ADR 0023](docs/adr/0023-minimum-rust-1-94-1.md)). CI's minimum-version job reads the version from `Cargo.toml`, and is named "Minimum Rust version", without the number. A project on a tracking toolchain, such as `stable`, gets a new enough compiler with `rustup update`. One pinned to 1.94.0, in `rust-toolchain.toml`, CI or a Dockerfile, changes the pin to 1.94.1 or later: `rustup update` leaves a pinned version as it is.
 
 ### Fixed
 
