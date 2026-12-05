@@ -125,7 +125,6 @@ Once a migration has run, recovery is forward by default. The project's release 
 - **Findings, open for the Maintainer** (the stop and rollout questions are also in the [PRD](prd.md#open-questions-and-decision)):
   - CI checks no licences, and no crate outside the binary, and `main` does not require its jobs ([`ci.yml`](../../.github/workflows/ci.yml));
   - the release workflow has never run, since nothing is tagged ([`release.yml`](../../.github/workflows/release.yml));
-  - a read-only `FILES_LOCAL_DIR` passes the check at start, and uploads then fail ([KI-21](known-issues.md));
   - readiness does not fail before the listener closes ([`main.rs`](../../server/src/main.rs#L347));
   - `bento work` has no health signal ([`main.rs`](../../server/src/main.rs#L292));
   - telemetry carries the version, not the commit ([`main.rs`](../../server/src/main.rs#L101-L102));

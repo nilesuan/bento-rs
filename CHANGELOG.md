@@ -98,6 +98,8 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - one HTTP request runs one field that checks a password or sends an email, whatever its aliases and batch, so a rate limit per request holds for GraphQL as it does for REST;
   - a client that batched more than 10 operations, or ran two such fields in one request, splits them. Multipart GraphQL requests are no longer read: no field takes a file.
 
+- **The server stops at start when it cannot store files** (#30) ([KI-21](docs/product/known-issues.md)): with `FILES_STORAGE=local`, `serve` and `work` write a file in `FILES_LOCAL_DIR` and remove it before they connect to anything, and stop with an error that says to mount a writable volume or keep files in S3. Before, a read-only container without a volume started, served, and failed each upload. `migrate`, `grant-role` and the policy commands store no files, and still run there. A project made from an earlier commit copies `LocalBlobStore::check_writable` from `modules/files/infrastructure/src/local.rs`, and `check_file_storage` and its call at the start of `run` from `server/src/main.rs`.
+
 ### Required action
 
 None: this is the first release. To start a project, create a repository from the template and follow the [new project guide](docs/guides/new-project.md).

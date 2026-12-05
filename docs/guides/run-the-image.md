@@ -44,13 +44,14 @@ docker run --read-only --cap-drop ALL --security-opt no-new-privileges:true \
 | `--memory`, `--pids-limit` | Bound what one container can take. 512 MB and 256 are starting points, Not measured: set them from your own load. |
 | seccomp, AppArmor, SELinux | Keep the runtime's defaults: Docker's default seccomp profile, the `docker-default` AppArmor profile, and the `container_t` SELinux type. The binary needs nothing they deny. Never run it `unconfined`. |
 
-Without a volume, `/data/files` is part of the read-only root. The server does not notice at start: it checks that the directory exists, not that it can write there. It serves, and each upload fails ([KI-21](../product/known-issues.md)).
+Without a volume, `/data/files` is part of the read-only root, so `serve` and `work` stop when they start: each writes a file there first, and names `FILES_LOCAL_DIR` when it cannot ([KI-21](../product/known-issues.md)).
 
 One-off commands run with the same settings, and need no volume: `docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true --env-file prod.env "$IMAGE@sha256:<digest>" migrate`.
 
 Checked on 2026-12-05 with Docker's defaults:
 
-- **The server:** it ran with the settings above and a volume, and answered 200 on `/health/live` and `/health/ready`.
+- **The server:** it ran with the settings above and a volume, answered 200 on `/health/live` and `/health/ready`, and left nothing in the volume.
+- **`serve` and `work`, without a volume:** each stopped at once, with `FILES_LOCAL_DIR /data/files cannot be written` and "Read-only file system (os error 30)".
 - **One-off commands, without a volume:** `migrate` applied the migrations, and `grant-role` got through startup to its own error.
 - **Not checked:** AppArmor and SELinux hosts.
 

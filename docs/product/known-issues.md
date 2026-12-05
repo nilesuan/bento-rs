@@ -47,7 +47,7 @@ The issues below were found in the candidate for 0.1.0, `c615b15` with #16 and #
 | KI-18 | Internal errors are logged in full, with their `Debug` details, and so is a database error, whose detail can quote row values such as an email address | `log_if_internal` in [error.rs](../../shared/web/src/error.rs) | Low | Later | Treat logs as personal data ([privacy](privacy.md)) | Maintainer | Later |
 | KI-19 | Verifying an email address writes back the whole credential that it read. A password reset finished at the same moment can be lost, and the old password works again | `VerifyEmail` in [verify_email.rs](../../modules/identity/application/src/verify_email.rs) | Low | Later | Reset the password again | Maintainer | Next release |
 | KI-20 | With more than one instance and no `CACHE_URL` or `IDENTITY_CACHE_URL`, each instance keeps its own list of revoked tokens: a signed-out token works on the other instances until it expires, 15 minutes by default. A cache server that evicts keys can drop an entry with the same effect | `revoked_tokens` in [modules.rs](../../server/src/modules.rs) logs where the list is kept, and warns about eviction ([ADR 0026](../adr/0026-revoke-access-tokens.md)) | Medium, with more than one instance | Before running more than one instance | Set `CACHE_URL`, or `IDENTITY_CACHE_URL`, to a server with `maxmemory-policy noeviction` | The project | Configuration, not code |
-| KI-21 | A read-only `FILES_LOCAL_DIR` passes the check at start, which only creates the directory when it is missing. With `--read-only` and no volume on `/data/files`, the server starts and serves, and each upload fails | `LocalBlobStore::new` in [local.rs](../../modules/files/infrastructure/src/local.rs), whose comment promises more; seen on 2026-12-05 by running the image read-only ([run the image](../guides/run-the-image.md)) | Low: the guide says to mount a volume, and S3 needs none | Before a project runs the image read-only with local files | Mount a volume on `/data/files`, or set `FILES_STORAGE=s3` | Maintainer | `serve` and `work` check at start that they can write there. `migrate` never opens the directory, and `grant-role` and the policy commands, which open it and write nothing, must not check |
+| KI-21 | **Fixed by #30**: `serve` and `work` stop when they start if they cannot write in `FILES_LOCAL_DIR`, and say how to fix it. A read-only `FILES_LOCAL_DIR` passed the check at start, which only created the directory when it was missing. With `--read-only` and no volume on `/data/files`, the server started and served, and each upload failed | `LocalBlobStore::new` in [local.rs](../../modules/files/infrastructure/src/local.rs), whose comment promised more; seen on 2026-12-05 by running the image read-only ([run the image](../guides/run-the-image.md)) | Low: the guide says to mount a volume, and S3 needs none | Before a project runs the image read-only with local files | Mount a volume on `/data/files`, or set `FILES_STORAGE=s3` | Maintainer | `serve` and `work` check at start that they can write there. `migrate` never opens the directory, and `grant-role` and the policy commands, which open it and write nothing, must not check |
 
 ## Risk decision
 
@@ -121,9 +121,10 @@ There are no customers. A project made from the template inherits each issue abo
 - handle KI-04, KI-05, KI-15 and KI-16 before it holds real users' data;
 - roll forward rather than back (KI-14).
 
-Two behaviours to plan for in operations ([runbook](runbook.md)):
+Three behaviours to plan for in operations ([runbook](runbook.md)):
 - with `AUTH_PROVIDER=oidc`, the service does not start while the provider's keys cannot be fetched, so a provider outage also blocks new instances;
-- with RabbitMQ, a job held longer than the broker's consumer timeout returns to the queue ([guide](../guides/run-work-in-the-background.md#rabbitmq)).
+- with RabbitMQ, a job held longer than the broker's consumer timeout returns to the queue ([guide](../guides/run-work-in-the-background.md#rabbitmq));
+- with `FILES_STORAGE=local`, `serve` and `work` do not start while they cannot write in `FILES_LOCAL_DIR`, such as in a read-only container without a volume ([guide](../guides/run-the-image.md#2-run-it-with-docker)).
 
 ## Closure evidence
 
@@ -132,6 +133,7 @@ Two behaviours to plan for in operations ([runbook](runbook.md)):
 | KI-01 | #18: `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot` | Built and run locally on 2026-12-05: `bento migrate` applied the migrations, and `bento serve` answered both probes with 200, signed a user up, and stopped on SIGTERM. CI's Docker image job passed on #18 |
 | KI-10 | #20: `web::Bytes` limits the body, `read_operations` the batch, and the `web::Costly` guard the fields that check a password or send an email | `a_request_runs_one_costly_field_whatever_its_aliases`, `a_batch_tries_one_password`, `a_batch_holds_up_to_ten_operations`, `a_body_over_two_megabytes_is_refused_unread`, `a_body_that_is_not_graphql_gets_a_problem_response` |
 | KI-11 | #19: `JwtAccessTokens::new` refuses the published example, and `.env.example` holds no secret | `the_published_example_secret_is_refused`. Run locally on 2026-12-05: with the old example, `bento` stops before serving and says how to make a secret; with none, it names `AUTH_JWT_SECRET`; the quick start's generated secret serves |
+| KI-21 | #30: `LocalBlobStore::check_writable` writes a file in the directory and removes it, and `serve` and `work` call it before they connect to anything | `serve_and_work_stop_at_once_when_files_cannot_be_written`, `one_off_commands_run_where_files_cannot_be_written` and `a_directory_that_cannot_be_written_fails`. The image built from #30, run read-only on 2026-12-05: without a volume, `serve` and `work` stopped at once, naming `FILES_LOCAL_DIR` and "Read-only file system", while `migrate` applied the migrations and `grant-role` got through startup to its own error; with a volume, `serve` answered both probes with 200 and left the volume empty |
 
 The defects fixed within the stack are in the [test report](test-report.md#defects-and-gaps).
 
@@ -143,4 +145,4 @@ No security exception has been granted. KI-02, KI-04, KI-12 and KI-13 stay open 
 
 - [x] Known issues have reproducible evidence, impact, owners, and workarounds where available.
 - [ ] Risk acceptance is explicit, scoped, authorized, and time-bounded. No decision has been made yet.
-- [ ] Fixes and closure have verification evidence. None is fixed yet.
+- [x] Fixes and closure have verification evidence: KI-01, KI-10, KI-11 and KI-21, the issues fixed so far, have theirs in [Closure evidence](#closure-evidence).

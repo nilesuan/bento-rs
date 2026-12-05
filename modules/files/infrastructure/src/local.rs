@@ -22,12 +22,28 @@ pub struct LocalBlobStore {
 }
 
 impl LocalBlobStore {
-    /// Creates `dir` if it does not exist, so that a directory the server
-    /// cannot use stops it at startup rather than at the first upload.
+    /// Creates `dir` if it does not exist, and checks nothing more. Only
+    /// the commands that store files call [`Self::check_writable`]: the
+    /// others must run even where `dir` cannot be written, as in a
+    /// read-only container.
     pub fn new(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
         Ok(Self { dir })
+    }
+
+    /// Writes a small file in the directory, as an upload does, then
+    /// removes it. It fails where an upload would, such as on a read-only
+    /// filesystem, so that a command that stores files can stop when it
+    /// starts, rather than fail at each upload. The file's name starts with
+    /// `.`, as no key's does.
+    pub fn check_writable(&self) -> io::Result<()> {
+        let probe = self.dir.join(format!(".writable.{}.tmp", Uuid::now_v7()));
+        let written = write_synced(&probe, b"bento");
+        let removed = std::fs::remove_file(&probe);
+        // When the write failed, its error is the one that matters.
+        written?;
+        removed
     }
 
     fn path(&self, key: &BlobKey) -> PathBuf {
@@ -87,4 +103,45 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_directory_that_can_be_written_passes_and_keeps_nothing() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let store = LocalBlobStore::new(dir.path()).expect("a usable directory");
+
+        store
+            .check_writable()
+            .expect("the directory can be written");
+        let left = std::fs::read_dir(dir.path())
+            .expect("list the directory")
+            .count();
+        assert_eq!(left, 0, "the check removes its file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_be_written_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let store = LocalBlobStore::new(dir.path()).expect("the directory exists");
+        let mode =
+            |mode| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode));
+        mode(0o555).expect("make the directory read-only");
+        // Root writes whatever the mode says: there, nothing can be shown.
+        let privileged = std::fs::File::create(dir.path().join("root")).is_ok();
+        let checked = store.check_writable();
+        mode(0o755).expect("let the directory be removed");
+        if privileged {
+            return;
+        }
+
+        let err = checked.expect_err("a read-only directory fails the check");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    }
 }

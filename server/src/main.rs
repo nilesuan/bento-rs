@@ -115,6 +115,9 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
+    if matches!(command, Command::Serve | Command::Work) {
+        check_file_storage(config)?;
+    }
     let resources = Resources::connect(config)
         .await
         .context("connecting to the databases")?;
@@ -168,6 +171,25 @@ async fn modules(config: &Config, resources: &Resources) -> anyhow::Result<Modul
         clock,
     )
     .await
+}
+
+/// Stops `serve` and `work` before they start when they could not store
+/// files, rather than let each upload fail. The one-off commands store no
+/// files, and must also run where nothing can be written, such as a
+/// read-only container without a volume, so they do not check.
+fn check_file_storage(config: &Config) -> anyhow::Result<()> {
+    if let FileStorage::Local { dir } = &config.files.storage {
+        LocalBlobStore::new(dir)
+            .and_then(|store| store.check_writable())
+            .with_context(|| {
+                format!(
+                    "FILES_LOCAL_DIR {} cannot be written. Mount a writable volume there, or \
+                     keep files in S3 (FILES_STORAGE=s3)",
+                    dir.display()
+                )
+            })?;
+    }
+    Ok(())
 }
 
 /// Where jobs wait for a worker: `JOBS_QUEUE`. Every queue passes the same

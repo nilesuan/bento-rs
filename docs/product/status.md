@@ -69,7 +69,7 @@ The boundary is the release decision for 0.1.0. The [register](register.md) hold
 | 4 | Branch protection on `main` ([RISK-09](risks.md)) | Everything | The five checks required, What changed included | Maintainer | Before the first merge |
 
 The next actions, in order:
-1. Review the stack from #1 up. Turn on branch protection before the first merge. The fixes that did not wait for review are in it: KI-01 (#18), KI-11 (#19) and KI-10 (#20).
+1. Review the stack from #1 up. Turn on branch protection before the first merge. The fixes that did not wait for review are in it: KI-01 (#18), KI-11 (#19), KI-10 (#20) and KI-21 (#30).
 2. Merge in order ([delivery plan](delivery-plan.md#ordered-work)).
 3. Record the decisions.
 4. Tag 0.1.0 and publish its release notes.
