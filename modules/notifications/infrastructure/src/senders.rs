@@ -98,7 +98,10 @@ impl EmailSender for LogEmailSender {
         if std::time::Instant::now() >= deadline {
             return Err(DeliveryError::temporary("delivery lease expired"));
         }
+        // Its own target keeps it out of exported telemetry (see
+        // `platform::telemetry::LOCAL_ONLY`): the body may hold a live link.
         tracing::info!(
+            target: concat!(module_path!(), "::local_only"),
             to = %email.to(),
             subject = email.subject().as_str(),
             body = email.body(),

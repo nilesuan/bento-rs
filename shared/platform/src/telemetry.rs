@@ -25,7 +25,9 @@ use opentelemetry::{
     trace::{TraceContextExt, TracerProvider as _},
 };
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
-use opentelemetry_otlp::{LogExporter, MetricExporter, Protocol, SpanExporter, WithExportConfig};
+use opentelemetry_otlp::{
+    LogExporter, MetricExporter, Protocol, SpanExporter, WithExportConfig, WithHttpConfig,
+};
 use opentelemetry_sdk::{
     Resource,
     logs::SdkLoggerProvider,
@@ -61,7 +63,19 @@ pub enum TelemetryError {
     /// The DSN is not repeated: it lets anyone send events to the project.
     #[error("SENTRY_DSN is not a DSN")]
     SentryDsn,
+    #[error("could not build the HTTP client for {signal}: {reason}")]
+    HttpClient {
+        signal: &'static str,
+        reason: String,
+    },
 }
+
+/// The last segment of a target whose events stay on stdout: they are
+/// never exported, to OpenTelemetry or to Sentry. An event that holds a
+/// secret, such as an email logged with its link, uses
+/// `target: concat!(module_path!(), "::local_only")`, which `RUST_LOG`
+/// directives for its crate or module still match.
+pub const LOCAL_ONLY: &str = "local_only";
 
 /// The program that telemetry comes from.
 #[derive(Debug, Clone, Copy)]
@@ -230,6 +244,7 @@ impl Providers {
         if otel.traces {
             let exporter = SpanExporter::builder()
                 .with_http()
+                .with_http_client(otlp_client("traces")?)
                 .with_protocol(Protocol::HttpBinary)
                 .build()
                 .map_err(failed("traces"))?;
@@ -243,6 +258,7 @@ impl Providers {
         if otel.metrics {
             let exporter = MetricExporter::builder()
                 .with_http()
+                .with_http_client(otlp_client("metrics")?)
                 .with_protocol(Protocol::HttpBinary)
                 .build()
                 .map_err(failed("metrics"))?;
@@ -256,6 +272,7 @@ impl Providers {
         if otel.logs {
             let exporter = LogExporter::builder()
                 .with_http()
+                .with_http_client(otlp_client("logs")?)
                 .with_protocol(Protocol::HttpBinary)
                 .build()
                 .map_err(failed("logs"))?;
@@ -267,6 +284,59 @@ impl Providers {
             );
         }
         Ok(providers)
+    }
+}
+
+/// The HTTP client of one signal's exporter: the SDK's own, with its
+/// timeout, but following no redirect. A redirect would carry the ingest
+/// key's headers, such as `x-honeycomb-team` or `dd-api-key`, to another
+/// origin: reqwest keeps every header but `Authorization` across one.
+fn otlp_client(signal: &'static str) -> Result<reqwest::blocking::Client, TelemetryError> {
+    let timeout = otlp_timeout(signal);
+    let failed = |reason: String| TelemetryError::HttpClient { signal, reason };
+    // A blocking client may not be built on an async runtime's thread,
+    // which this may be called from: the SDK builds its own on a thread.
+    std::thread::spawn(move || {
+        reqwest::blocking::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+    })
+    .join()
+    .map_err(|_| failed("the thread building it panicked".to_owned()))?
+    .map_err(|err| failed(err.to_string()))
+}
+
+/// How long one export may take, as the SDK reads it when it builds the
+/// client itself: `OTEL_EXPORTER_OTLP_<SIGNAL>_TIMEOUT`, else
+/// `OTEL_EXPORTER_OTLP_TIMEOUT`, in milliseconds; 10 seconds otherwise.
+/// Configuration has checked both.
+fn otlp_timeout(signal: &str) -> Duration {
+    let own = format!("OTEL_EXPORTER_OTLP_{}_TIMEOUT", signal.to_ascii_uppercase());
+    [own.as_str(), "OTEL_EXPORTER_OTLP_TIMEOUT"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok()?.parse().ok())
+        .map_or(Duration::from_secs(10), Duration::from_millis)
+}
+
+/// Sentry's reqwest transport, on a client that follows no redirect: one
+/// would carry `X-Sentry-Auth`, the DSN's key, to another origin.
+struct NoRedirects;
+
+impl sentry::TransportFactory for NoRedirects {
+    fn create_transport_with_options(
+        &self,
+        options: sentry::TransportOptions,
+    ) -> Arc<dyn sentry::Transport> {
+        let transport = sentry::transports::ReqwestHttpTransportOptions::from(options);
+        match reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        {
+            Ok(client) => Arc::new(transport.with_client(client).build()),
+            // Only without a TLS backend, which the build always has.
+            Err(_) => Arc::new(transport.build()),
+        }
     }
 }
 
@@ -321,6 +391,7 @@ fn start_sentry(
     // Reports leave out who made a request and from where. Code that wants
     // more in them adds it, and so decides what Sentry may hold.
     options.send_default_pii = false;
+    options.transport = Some(Arc::new(NoRedirects));
     Ok(sentry::init(options))
 }
 
@@ -380,9 +451,12 @@ fn export_layers(providers: &Providers, sentry: bool, service: Service) -> Vec<B
 const EXPORTERS_CRATES: &[&str] = &["h2", "hyper", "hyper_util", "reqwest", "rustls"];
 
 /// Whether what `metadata` describes may leave the process: everything but
-/// what the exporters and their crates log.
+/// what the exporters and their crates log, and [`LOCAL_ONLY`] events.
 fn exportable(metadata: &Metadata<'_>) -> bool {
     let target = metadata.target();
+    if target.rsplit("::").next() == Some(LOCAL_ONLY) {
+        return false;
+    }
     let of_crate = |name: &str| {
         target
             .strip_prefix(name)
@@ -591,6 +665,61 @@ mod tests {
             tracing::warn!(target: "hyperdrive", "a crate of its own");
         });
         assert_eq!(logs.get_emitted_logs().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn local_only_events_stay_on_stdout() {
+        let (providers, _, logs) = in_memory();
+
+        let events = sentry::test::with_captured_events(|| {
+            with_layers(&providers, true, || {
+                tracing::info!(target: "mail::senders::local_only", body = "a link", "email");
+                tracing::error!("an error after it");
+            });
+        });
+
+        assert_eq!(logs.get_emitted_logs().unwrap().len(), 1, "only the error");
+        let [event] = events.as_slice() else {
+            panic!("expected one event, got {events:?}");
+        };
+        assert!(breadcrumbs(event).is_empty(), "{:?}", breadcrumbs(event));
+    }
+
+    #[test]
+    fn exporters_follow_no_redirect() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = 0;
+            listener.set_nonblocking(false).unwrap();
+            for stream in listener.incoming().take(1) {
+                use std::io::{Read, Write};
+                let mut stream = stream.unwrap();
+                let mut request = [0; 1024];
+                let _ = stream.read(&mut request).unwrap();
+                requests += 1;
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{address}/elsewhere\r\n\
+                             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+            }
+            requests
+        });
+
+        let answer = otlp_client("traces")
+            .unwrap()
+            .post(format!("http://{address}/v1/traces"))
+            .header("x-honeycomb-team", "key")
+            .send()
+            .unwrap();
+
+        assert_eq!(answer.status(), 307);
+        assert_eq!(server.join().unwrap(), 1, "the redirect was not followed");
     }
 
     fn breadcrumbs(event: &Event<'_>) -> Vec<String> {
