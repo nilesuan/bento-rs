@@ -2,7 +2,13 @@ use std::fmt;
 
 use crate::UserError;
 
-/// A syntactically valid, lower-cased email address.
+/// Characters that an address in a header could use to carry a display
+/// name, a comment, a second address or a route: refused, so that each
+/// sender reads the address as the one mailbox it looks like.
+const SPECIALS: [char; 11] = ['<', '>', '"', '(', ')', ',', ';', ':', '[', ']', '\\'];
+
+/// A syntactically valid, lower-cased email address: `local@domain.tld`,
+/// with no whitespace, control character or [`SPECIALS`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Email(String);
 
@@ -14,7 +20,9 @@ impl Email {
     pub fn parse(raw: &str) -> Result<Self, UserError> {
         let email = raw.trim().to_lowercase();
         let looks_valid = email.len() <= Self::MAX_LEN
-            && !email.chars().any(char::is_whitespace)
+            && !email
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || SPECIALS.contains(&c))
             && email.split_once('@').is_some_and(|(local, domain)| {
                 !local.is_empty()
                     && !domain.contains('@')
@@ -60,6 +68,16 @@ mod tests {
             "ada@@example.com",
             "ada@example..com",
             "a da@example.com",
+            "a\u{0}@example.com",
+            "ada\u{7}@example.com",
+            "Eve <eve@example.com>",
+            "\"ada\"@example.com",
+            "ada(comment)@example.com",
+            "ada@example.com,eve@example.com",
+            "ada;eve@example.com",
+            "ada@[127.0.0.1]",
+            "@relay.example:ada@example.com",
+            "ada\\@example.com",
         ] {
             assert_eq!(Email::parse(raw), Err(UserError::InvalidEmail), "{raw:?}");
         }

@@ -8,7 +8,7 @@
 //!       "Sid": "ReadOwnOrders",
 //!       "Effect": "Allow",
 //!       "Action": ["orders:GetOrder", "orders:ListOrders"],
-//!       "Resource": "orders:order/*",
+//!       "Resource": "urn:bento::orders:order/*",
 //!       "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
 //!     }
 //!   ]
@@ -330,20 +330,19 @@ fn check_action(action: &str) -> Result<Syntax, String> {
     }
 }
 
-/// `*`, or `<module>:<type>/<id>` with wildcards and variables after the module.
+/// `*`, or a resource's name, a URN (`kernel::urn`), with wildcards and
+/// variables. The catalog checks its parts.
 fn check_resource(resource: &str) -> Result<Syntax, String> {
     let full = Syntax {
         wildcards: true,
         variables: true,
     };
-    if resource == "*" {
-        return Ok(full);
-    }
-    match resource.split_once(':') {
-        Some((module, rest)) if is_module(module) && !rest.is_empty() => Ok(full),
+    match resource.strip_prefix("urn:") {
+        _ if resource == "*" => Ok(full),
+        Some(rest) if !rest.is_empty() => Ok(full),
         _ => Err(format!(
-            "{resource:?} is not a resource; write `*` or `<module>:<type>/<id>`, such as \
-             `orders:order/*`"
+            "{resource:?} is not a resource; write `*` or a URN, \
+             `urn:<app>:<tenant>:<module>:<type>/<id>`, such as `urn:bento::orders:order/*`"
         )),
     }
 }
@@ -381,7 +380,7 @@ mod tests {
                 "Sid": "ReadOwnOrders",
                 "Effect": "Allow",
                 "Action": ["orders:GetOrder", "orders:ListOrders"],
-                "Resource": "orders:order/*",
+                "Resource": "urn:bento::orders:order/*",
                 "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
             }
         }))
@@ -395,7 +394,7 @@ mod tests {
                     "Sid": "ReadOwnOrders",
                     "Effect": "Allow",
                     "Action": ["orders:GetOrder", "orders:ListOrders"],
-                    "Resource": "orders:order/*",
+                    "Resource": "urn:bento::orders:order/*",
                     "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
                 }]
             })
@@ -412,7 +411,7 @@ mod tests {
             r#"{ "Statement": [{
                 "Effect": "Allow",
                 "Action": "orders:Get*",
-                "Resource": "orders:order/*",
+                "Resource": "urn:bento::orders:order/*",
                 "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
             }] }"#,
         )
@@ -422,19 +421,19 @@ mod tests {
         context.set("principal:Id", vec!["ada".to_owned()]);
         context.set("orders:CustomerId", vec!["ada".to_owned()]);
 
-        assert!(statement.applies("orders:GetOrder", "orders:order/1", &context));
+        assert!(statement.applies("orders:GetOrder", "urn:bento::orders:order/1", &context));
         assert!(
-            statement.applies("ORDERS:getorder", "orders:order/1", &context),
+            statement.applies("ORDERS:getorder", "urn:bento::orders:order/1", &context),
             "actions ignore case"
         );
-        assert!(!statement.applies("orders:CancelOrder", "orders:order/1", &context));
+        assert!(!statement.applies("orders:CancelOrder", "urn:bento::orders:order/1", &context));
         assert!(
             !statement.applies("orders:GetOrder", "ORDERS:order/1", &context),
             "resources do not"
         );
 
         context.set("orders:CustomerId", vec!["bob".to_owned()]);
-        assert!(!statement.applies("orders:GetOrder", "orders:order/1", &context));
+        assert!(!statement.applies("orders:GetOrder", "urn:bento::orders:order/1", &context));
     }
 
     #[test]
@@ -442,18 +441,22 @@ mod tests {
         let document = PolicyDocument::from_value(&json!({ "Statement": [{
             "Effect": "Deny",
             "NotAction": "users:GetUser",
-            "NotResource": "users:user/${principal:Id}"
+            "NotResource": "urn:bento::users:user/${principal:Id}"
         }] }))
         .unwrap();
         let statement = &document.statements()[0];
         let mut context = Context::new();
         context.set("principal:Id", vec!["ada".to_owned()]);
 
-        assert!(statement.applies("orders:GetOrder", "orders:order/1", &context));
-        assert!(!statement.applies("users:GetUser", "orders:order/1", &context));
-        assert!(!statement.applies("orders:GetOrder", "users:user/ada", &context));
+        assert!(statement.applies("orders:GetOrder", "urn:bento::orders:order/1", &context));
+        assert!(!statement.applies("users:GetUser", "urn:bento::orders:order/1", &context));
+        assert!(!statement.applies("orders:GetOrder", "urn:bento::users:user/ada", &context));
         assert!(
-            !statement.applies("orders:GetOrder", "orders:order/1", &Context::new()),
+            !statement.applies(
+                "orders:GetOrder",
+                "urn:bento::orders:order/1",
+                &Context::new()
+            ),
             "an unresolved variable switches the statement off"
         );
     }
@@ -509,6 +512,14 @@ mod tests {
             ),
             (
                 json!({ "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "order/1" }] }),
+                "is not a resource",
+            ),
+            (
+                json!({ "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "orders:order/1" }] }),
+                "write `*` or a URN",
+            ),
+            (
+                json!({ "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "urn:" }] }),
                 "is not a resource",
             ),
             (

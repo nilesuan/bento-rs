@@ -29,7 +29,9 @@ use crate::{
 /// - `POST /api/v1/auth/sign-up` creates an account and signs in (201)
 /// - `POST /api/v1/auth/sign-in` starts a session
 /// - `POST /api/v1/auth/refresh` exchanges a refresh token for new tokens
-/// - `POST /api/v1/auth/sign-out` ends the session (204)
+/// - `POST /api/v1/auth/sign-out` ends the session, access tokens
+///   included, on every instance that shares the list of revoked tokens;
+///   ADR 0026 gives the exceptions (204)
 /// - `POST /api/v1/auth/verify-email` confirms the email address (204)
 /// - `POST /api/v1/auth/resend-verification` emails a new link (204)
 /// - `POST /api/v1/auth/request-password-reset` emails a reset link (202)

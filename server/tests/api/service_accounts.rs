@@ -107,6 +107,11 @@ async fn a_service_account_does_what_its_roles_allow() {
     .await;
     assert_eq!(response.status, StatusCode::OK, "{response:?}");
     assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+    // The Basic credentials were accepted: no challenge reports them.
+    assert!(
+        !response.headers.contains_key(header::WWW_AUTHENTICATE),
+        "{response:?}"
+    );
     assert_eq!(response.body["token_type"], "Bearer");
     assert_eq!(response.body["expires_in"], 900);
     let worker = signed_in(&app, &account.id, &account.client_secret).await;
@@ -184,11 +189,19 @@ async fn a_service_account_rotates_its_own_secrets_and_no_one_elses() {
     assert_eq!(third.body["code"], "identity.too_many_client_secrets");
 
     let next_secret = next.body["clientSecret"].as_str().expect("the secret");
+    let bought_with_the_first = worker;
     let worker = signed_in(&app, &account.id, next_secret).await;
     let revoked = app
         .delete_as(&worker, &format!("{secrets}/{}", account.secret_id))
         .await;
     assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{revoked:?}");
+    let stopped = app.get_as(&bought_with_the_first, &secrets).await;
+    assert_eq!(
+        stopped.status,
+        StatusCode::UNAUTHORIZED,
+        "what the revoked secret bought stops at once"
+    );
+    assert_eq!(app.get_as(&worker, &secrets).await.status, StatusCode::OK);
     let refused = token(
         &app,
         "grant_type=client_credentials",
@@ -321,10 +334,15 @@ async fn a_deleted_service_account_loses_its_secrets_and_grants() {
     assert_eq!(gone.body["code"], "identity.unknown_service_account");
     let members = app.get_as(&admin, "/api/v1/groups/robots/members").await;
     assert_eq!(members.body["items"], json!([]));
-    // Its token works until it expires, with `service` only.
+    let stopped = app.get_as(&worker, &uri).await;
     assert_eq!(
-        app.get_as(&worker, "/api/v1/users").await.status,
-        StatusCode::FORBIDDEN
+        stopped.status,
+        StatusCode::UNAUTHORIZED,
+        "its access token stops at once"
+    );
+    assert_eq!(
+        stopped.headers[header::WWW_AUTHENTICATE],
+        r#"Bearer error="invalid_token""#
     );
 }
 

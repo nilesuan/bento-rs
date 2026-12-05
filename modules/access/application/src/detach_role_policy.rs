@@ -12,7 +12,7 @@ use crate::lookup::{existing_policy, existing_role};
 /// policy that is not attached changes nothing. A built-in policy detached
 /// from a built-in role stays detached across restarts.
 ///
-/// Needs `access:DetachRolePolicy` on `access:role/<role>`, with
+/// Needs `access:DetachRolePolicy` on `urn:bento::access:role/<role>`, with
 /// `access:PolicyName` in the request.
 #[derive(Clone)]
 pub struct DetachRolePolicy {

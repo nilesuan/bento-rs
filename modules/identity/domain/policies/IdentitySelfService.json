@@ -10,7 +10,7 @@
         "identity:CreateClientSecret",
         "identity:RevokeClientSecret"
       ],
-      "Resource": "identity:service-account/${principal:Id}"
+      "Resource": "urn:bento::identity:service-account/${principal:Id}"
     }
   ]
 }

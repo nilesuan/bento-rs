@@ -54,7 +54,7 @@ Give the service account as little as it needs, as you would a person. The route
 | Add it to a group | `PUT /api/v1/groups/{group}/members/{id}` |
 | See what it holds | `GET /api/v1/service-accounts/{id}/roles`, `/groups` and `/policies` |
 
-A policy written for it can name it in a resource, as `identity:service-account/<id>`, or in a condition, as `principal:Id`. Changes apply from its next request, as they do for users. Over GraphQL the fields are `assignServiceAccountRole`, `attachServiceAccountPolicy`, `addGroupMember`, `serviceAccountRoles`, `serviceAccountGroups` and `serviceAccountPolicies`.
+A policy written for it can name it in a resource, as `urn:bento::identity:service-account/<id>`, or in a condition, as `principal:Id`. Changes apply from its next request, as they do for users. Over GraphQL the fields are `assignServiceAccountRole`, `attachServiceAccountPolicy`, `addGroupMember`, `serviceAccountRoles`, `serviceAccountGroups` and `serviceAccountPolicies`.
 
 ## 3. Create its first client secret
 
@@ -133,7 +133,7 @@ The secret store holds two entries: `current`, which every copy of the service u
 5. **Create the next secret:** `POST /api/v1/service-accounts/{id}/secrets`. A third answers 409 `identity.too_many_client_secrets`.
 6. **Store it** as `current`, and the old secret as `previous`, in one write.
 7. **Switch to it.** Get access tokens with the new secret. Wait until every copy of the service has read it from the store.
-8. **Revoke `previous`, then clear it.** It stops working at once. Access tokens already bought with it work until they expire.
+8. **Revoke `previous`, then clear it.** It stops working at once, and so do the access tokens bought with it: switch every copy before this step.
 
 If the service stops at any step, the secret that every copy uses still works: before step 6, `current` is the old secret, and from step 6 on, the old one stays until step 3 or 8 of a run finds every copy switched. Over GraphQL the fields are `clientSecrets`, `createClientSecret` and `revokeClientSecret`.
 
@@ -143,7 +143,7 @@ An admin can do the same for any service account: rotate a leaked secret, or rev
 
 - **Revoke a secret** with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`. The secret stops working at once.
 - **Delete the service account** with `DELETE /api/v1/service-accounts/{id}`. That deletes its secrets, and takes away its roles, groups and policies.
-- **Tokens outlive both for a while.** Access tokens already issued work until they expire, 15 minutes by default. After a deletion they carry only what `service` allows.
+- **Their access tokens stop at once too**, on every instance that shares the list of revoked tokens ([ADR 0026](../adr/0026-revoke-access-tokens.md)): those a revoked secret bought, and all of a deleted service account's.
 
 When a secret may have leaked:
 1. Revoke it.

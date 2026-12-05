@@ -1,5 +1,5 @@
 use chrono::DateTime;
-use identity_domain::{AccessClaims, AccessTokens, Subject};
+use identity_domain::{AccessClaims, AccessTokens, SessionId, Subject};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use kernel::AppError;
 use serde::{Deserialize, Serialize};
@@ -19,9 +19,9 @@ pub enum AccessTokenSetupError {
     Key(#[source] jsonwebtoken::errors::Error),
 }
 
-/// What the JWT carries: registered claims (RFC 7519), and `client_id` in
-/// a service account's token. What the caller may do is not in the token;
-/// the authorizer decides on every request.
+/// What the JWT carries: registered claims (RFC 7519), `sid`, and
+/// `client_id` in a service account's token. What the caller may do is not
+/// in the token; the authorizer decides on every request.
 #[derive(Serialize, Deserialize)]
 struct Claims {
     /// A user's id, or `service-account:<id>` for a service account, the
@@ -32,6 +32,12 @@ struct Claims {
     /// Only in a service account's token: its id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_id: Option<Uuid>,
+    /// What revoking stops the token by: the user's session, as in OpenID
+    /// Connect, or the client secret it was bought with. Optional when
+    /// read, so that tokens signed before it existed keep working, during
+    /// a rollout, until they expire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sid: Option<Uuid>,
     iss: String,
     iat: i64,
     exp: i64,
@@ -93,6 +99,7 @@ impl AccessTokens for JwtAccessTokens {
         let claims = Claims {
             sub,
             client_id,
+            sid: claims.session.map(SessionId::as_uuid),
             iss: self.issuer.clone(),
             iat: claims.issued_at.timestamp(),
             exp: claims.expires_at.timestamp(),
@@ -115,6 +122,7 @@ impl AccessTokens for JwtAccessTokens {
         };
         Some(AccessClaims {
             subject,
+            session: claims.sid.map(SessionId::from_uuid),
             issued_at: DateTime::from_timestamp(claims.iat, 0)?,
             expires_at: DateTime::from_timestamp(claims.exp, 0)?,
         })
@@ -142,6 +150,7 @@ mod tests {
         let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
         AccessClaims {
             subject,
+            session: Some(SessionId::new()),
             issued_at: now,
             expires_at: now + TimeDelta::minutes(15),
         }
@@ -161,14 +170,6 @@ mod tests {
     fn a_service_accounts_token_names_it_as_the_client() {
         let tokens = JwtAccessTokens::new(SECRET, "bento").unwrap();
         let id = Uuid::now_v7();
-        let payload = |token: &str| -> serde_json::Value {
-            use base64::Engine as _;
-            let part = token.split('.').nth(1).unwrap();
-            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(part)
-                .unwrap();
-            serde_json::from_slice(&bytes).unwrap()
-        };
 
         let service = payload(
             &tokens
@@ -187,6 +188,7 @@ mod tests {
         let mut other = Claims {
             sub: id.to_string(),
             client_id: Some(Uuid::now_v7()),
+            sid: None,
             iss: "bento".to_owned(),
             iat: Utc::now().timestamp(),
             exp: Utc::now().timestamp() + 60,
@@ -232,6 +234,44 @@ mod tests {
 
         assert!(read_earlier(&user));
         assert!(!read_earlier(&service));
+    }
+
+    #[test]
+    fn the_session_is_the_sid_claim_and_a_token_without_one_still_reads() {
+        let tokens = JwtAccessTokens::new(SECRET, "bento").unwrap();
+        let claims = claims();
+        let token = tokens.sign(&claims).unwrap();
+        let session = claims.session.unwrap().as_uuid().to_string();
+        assert!(
+            payload(&token)["sid"] == session.as_str(),
+            "the session goes in sid"
+        );
+
+        // Signed before tokens carried a session: read, without one.
+        let older = tokens
+            .sign(&AccessClaims {
+                session: None,
+                ..claims.clone()
+            })
+            .unwrap();
+        assert_eq!(payload(&older).get("sid"), None);
+        assert_eq!(
+            tokens.read(&older),
+            Some(AccessClaims {
+                session: None,
+                ..claims
+            })
+        );
+    }
+
+    /// The claims in a token, unchecked.
+    fn payload(token: &str) -> serde_json::Value {
+        use base64::Engine as _;
+        let part = token.split('.').nth(1).unwrap();
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(part)
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
     }
 
     #[test]

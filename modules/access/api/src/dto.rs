@@ -14,6 +14,8 @@ use uuid::Uuid;
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Policy")]
 pub struct PolicyDto {
+    /// Never changes. Routes and policies name the policy, not its id.
+    pub id: Uuid,
     pub name: String,
     pub description: String,
     /// The policy document, in canonical form: `Version` first, then
@@ -29,6 +31,7 @@ pub struct PolicyDto {
 impl From<PolicyView> for PolicyDto {
     fn from(policy: PolicyView) -> Self {
         Self {
+            id: policy.id,
             name: policy.name,
             description: policy.description,
             document: JsonScalar(policy.document),
@@ -45,6 +48,8 @@ impl From<PolicyView> for PolicyDto {
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Role")]
 pub struct RoleDto {
+    /// Never changes. Routes and policies name the role, not its id.
+    pub id: Uuid,
     pub name: String,
     pub description: String,
     /// Ships with the code, and cannot be changed or deleted; its policies
@@ -57,6 +62,7 @@ pub struct RoleDto {
 impl From<RoleView> for RoleDto {
     fn from(role: RoleView) -> Self {
         Self {
+            id: role.id,
             name: role.name,
             description: role.description,
             built_in: role.built_in,
@@ -76,7 +82,7 @@ pub struct PutPolicyRequest {
     #[graphql(default)]
     pub description: String,
     /// The policy document, in the IAM grammar: `{ "Statement": [{ "Effect":
-    /// "Allow", "Action": "orders:GetOrder", "Resource": "orders:order/*" }] }`.
+    /// "Allow", "Action": "orders:GetOrder", "Resource": "urn:bento::orders:order/*" }] }`.
     pub document: JsonScalar<Value>,
 }
 
@@ -106,6 +112,8 @@ pub struct PutRoleRequest {
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Group")]
 pub struct GroupDto {
+    /// Never changes. Routes and policies name the group, not its id.
+    pub id: Uuid,
     pub name: String,
     pub description: String,
     /// The names of the roles given to it.
@@ -117,6 +125,7 @@ pub struct GroupDto {
 impl From<GroupView> for GroupDto {
     fn from(group: GroupView) -> Self {
         Self {
+            id: group.id,
             name: group.name,
             description: group.description,
             roles: group.roles,

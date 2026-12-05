@@ -16,13 +16,13 @@ pub const CREATE_CLIENT_SECRET: Action = Action::new("identity:CreateClientSecre
 pub const REVOKE_CLIENT_SECRET: Action = Action::new("identity:RevokeClientSecret");
 
 /// Every service account: what listing and creating them act on.
-pub const ALL_SERVICE_ACCOUNTS: &str = "identity:service-account/*";
+pub const ALL_SERVICE_ACCOUNTS: &str = kernel::urn!("identity", "service-account", "*");
 
-/// `identity:service-account/<id>`: what getting and deleting a service
+/// `urn:bento::identity:service-account/<id>`: what getting and deleting a service
 /// account, and managing its secrets, act on. The access module names it
 /// the same way, for its roles, groups and policies.
 pub fn service_account(id: Uuid) -> String {
-    format!("identity:service-account/{id}")
+    kernel::urn("identity", "service-account", id)
 }
 
 pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {

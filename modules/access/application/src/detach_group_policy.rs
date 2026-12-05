@@ -11,7 +11,7 @@ use crate::lookup::{existing_group, existing_policy};
 /// Detaches a policy from a group: it no longer applies to the group's
 /// members through the group. Detaching a policy that is not attached
 /// changes nothing. Needs `access:DetachGroupPolicy` on
-/// `access:group/<group>`, with `access:PolicyName`.
+/// `urn:bento::access:group/<group>`, with `access:PolicyName`.
 #[derive(Clone)]
 pub struct DetachGroupPolicy {
     authorizer: Arc<dyn Authorizer>,

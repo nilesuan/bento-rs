@@ -65,7 +65,7 @@ Delete the copied migrations and write the first one with a fresh timestamp:
 touch "modules/billing/infrastructure/migrations/$(date -u +%Y%m%d%H%M%S)_create_invoices.sql"
 ```
 
-Every table goes in the module's schema (`CREATE TABLE billing.invoices (...)`). Point the SQL in `postgres.rs` at those tables.
+Every table goes in the module's schema, and its primary key is made of UUIDs (`CREATE TABLE billing.invoices (id UUID PRIMARY KEY, ...)`; [ADR 0028](../adr/0028-uuid-primary-keys.md)). `cargo xtask migrations` checks both. Point the SQL in `postgres.rs` at those tables.
 
 ## 4. Wire it into the server
 
@@ -93,7 +93,7 @@ Admins may do everything already, through `AdministratorAccess`. Everyone else m
       "Sid": "YourOwnInvoices",
       "Effect": "Allow",
       "Action": ["billing:GetInvoice", "billing:ListInvoices"],
-      "Resource": "billing:invoice/*",
+      "Resource": "urn:bento::billing:invoice/*",
       "Condition": {
         "StringEquals": { "billing:CustomerId": "${principal:Id}" }
       }

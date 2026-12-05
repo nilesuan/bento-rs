@@ -88,8 +88,9 @@ mod tests {
         );
     }
 
-    /// Grants are kept by id: a right over `users:user/*` must not reach a
-    /// service account's, whose resource is `identity:service-account/<id>`.
+    /// Grants are kept by id: a right over `urn:bento::users:user/*` must not
+    /// reach a service account's, whose resource is
+    /// `urn:bento::identity:service-account/<id>`.
     #[tokio::test]
     async fn a_right_over_users_does_not_reach_a_service_accounts_grants() {
         let harness = Harness::new().await;
@@ -104,7 +105,7 @@ mod tests {
                         "access:ListUserRoles",
                         "access:ListUserGroups"
                     ],
-                    "Resource": "users:user/*"
+                    "Resource": "urn:bento::users:user/*"
                 } }),
             )
             .await;

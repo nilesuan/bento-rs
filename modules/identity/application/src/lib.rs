@@ -41,7 +41,7 @@ use std::sync::Arc;
 use identity_domain::{
     AccessTokens, ClientSecretRepository, CredentialRepository, ExternalIdentityRepository,
     ExternalTokens, IdentityError, IdentityMailer, OneTimeTokenRepository, PasswordHasher,
-    PrincipalGrants, RefreshTokenRepository, ServiceAccountRepository, UserAccounts,
+    PrincipalGrants, RefreshTokenRepository, RevokedTokens, ServiceAccountRepository, UserAccounts,
 };
 use kernel::{AppError, Authorizer, Clock};
 
@@ -60,7 +60,7 @@ pub use revoke_client_secret::RevokeClientSecret;
 pub use service_account_view::{
     ClientSecretView, NewClientSecret, ServiceAccountView, ServiceToken,
 };
-pub use sessions::{Session, SessionSettings};
+pub use sessions::{MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, Session, SessionSettings};
 pub use sign_in::{SignIn, SignInInput};
 pub use sign_out::SignOut;
 pub use sign_up::{SignUp, SignUpInput};
@@ -83,6 +83,9 @@ pub struct IdentityPorts {
     pub client_secrets: Arc<dyn ClientSecretRepository>,
     /// What deleted service accounts were given to do, to take away.
     pub grants: Arc<dyn PrincipalGrants>,
+    /// The access tokens refused before they expire. Every instance of the
+    /// server must share it (ADR 0026).
+    pub revoked_tokens: Arc<dyn RevokedTokens>,
     pub clock: Arc<dyn Clock>,
 }
 

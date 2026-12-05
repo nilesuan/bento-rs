@@ -14,7 +14,7 @@ use crate::{ClientSecretView, IdentityPorts, NewClientSecret};
 /// A service account has at most two secrets that work, so that it can
 /// rotate: create a second, move to it, revoke the first.
 ///
-/// Needs `identity:CreateClientSecret` on `identity:service-account/<id>`:
+/// Needs `identity:CreateClientSecret` on `urn:bento::identity:service-account/<id>`:
 /// the built-in `IdentitySelfService` policy lets every service account
 /// create its own.
 #[derive(Clone)]

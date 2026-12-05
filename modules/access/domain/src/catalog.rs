@@ -1,9 +1,9 @@
-use kernel::{BuiltInPolicy, ModuleAccess};
+use kernel::{APP, BuiltInPolicy, ModuleAccess};
 
 use crate::{
     AccessError, PolicyDocument,
     document::{Statement, is_module},
-    evaluation::GLOBAL_KEYS,
+    evaluation::{GLOBAL_KEYS, PRINCIPAL_GROUP, PRINCIPAL_ROLE},
     pattern::Pattern,
 };
 
@@ -16,11 +16,12 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct Catalog {
     modules: Vec<ModuleAccess>,
+    retired_policies: Vec<&'static str>,
 }
 
 impl Catalog {
-    /// Fails when two modules share a prefix, or a module names an action or
-    /// a key outside its own prefix.
+    /// Fails when two modules share a prefix, a module names an action or a
+    /// key outside its own prefix, or two built-in policies share a name.
     pub fn new(modules: impl IntoIterator<Item = ModuleAccess>) -> Result<Self, String> {
         let modules: Vec<ModuleAccess> = modules.into_iter().collect();
         for (index, module) in modules.iter().enumerate() {
@@ -49,7 +50,41 @@ impl Catalog {
                 }
             }
         }
-        Ok(Self { modules })
+        let mut names: Vec<&str> = modules
+            .iter()
+            .flat_map(|module| module.policies)
+            .map(|policy| policy.name)
+            .collect();
+        names.sort_unstable();
+        if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(format!("two built-in policies are named {:?}", pair[0]));
+        }
+        Ok(Self {
+            modules,
+            retired_policies: Vec::new(),
+        })
+    }
+
+    /// The built-in policies that the code no longer ships, by name:
+    /// `InstallBuiltIns` detaches and deletes them. A built-in policy that is
+    /// neither shipped nor retired, such as one a newer release installed, is
+    /// left as it is. Fails when a retired name is still shipped.
+    pub fn retiring(mut self, names: &[&'static str]) -> Result<Self, String> {
+        if let Some(name) = names
+            .iter()
+            .find(|name| self.built_in_policies().any(|policy| policy.name == **name))
+        {
+            return Err(format!(
+                "the built-in policy {name:?} is both shipped and retired"
+            ));
+        }
+        self.retired_policies = names.to_vec();
+        Ok(self)
+    }
+
+    /// The names that [`Catalog::retiring`] was given.
+    pub fn retired_policies(&self) -> &[&'static str] {
+        &self.retired_policies
     }
 
     /// The policies that ship with the modules.
@@ -80,6 +115,18 @@ impl Catalog {
         }
         for key in statement.variables() {
             self.check_key(key)?;
+            // A variable stands for one value; these keys hold a list, so
+            // the statement could never match as written. Keys ignore case,
+            // here as where they are checked and looked up.
+            if [PRINCIPAL_ROLE, PRINCIPAL_GROUP]
+                .iter()
+                .any(|list| list.eq_ignore_ascii_case(key))
+            {
+                return Err(format!(
+                    "${{{key}}} holds a list, so it cannot be a variable: test it in a \
+                     Condition with ForAnyValue: instead"
+                ));
+            }
         }
         Ok(())
     }
@@ -106,25 +153,79 @@ impl Catalog {
         }
     }
 
+    /// A resource is `*`, or a pattern that matches the names of resources
+    /// of a type that a module declares: `urn:<app>::<module>:<type>/<id>`
+    /// ([`kernel::urn`]). The app, tenant, module and type are checked in
+    /// turn, wildcards and all. A `*` may stand for any run of characters,
+    /// `:` and `/` included, so what comes after one is not checked.
     fn check_resource(&self, pattern: &Pattern) -> Result<(), String> {
         let source = pattern.source();
         if source == "*" {
             return Ok(());
         }
-        let module = self.module_of(source)?;
-        let rest = source.split_once(':').map_or("", |(_, rest)| rest);
-        let resource_type = rest.split('/').next().unwrap_or_default();
-        if !module.resource_types.iter().any(|ty| {
-            let name = format!("{}:{ty}", module.module);
-            pattern.could_match(&name, false) || pattern.could_match(&format!("{name}/"), true)
-        }) {
+        let app = format!("urn:{APP}:");
+        if !pattern.could_match_from(&app) {
             return Err(format!(
-                "the resource {source:?} has no type {resource_type:?}. {} has {}",
-                module.module,
-                list(module.resource_types)
+                "the resource {source:?} is not one of this application's, whose names start \
+                 with `{app}`"
             ));
         }
-        Ok(())
+        let tenant = format!("{app}:");
+        if !pattern.could_match_from(&tenant) {
+            return Err(format!(
+                "the resource {source:?} names a tenant, and no resource belongs to one yet: \
+                 leave the tenant empty, as in `{tenant}<module>:<type>/<id>`"
+            ));
+        }
+        let shape = format!("names here are `{tenant}<module>:<type>/<id>`");
+        let modules: Vec<&ModuleAccess> = self
+            .modules
+            .iter()
+            .filter(|module| pattern.could_match_from(&format!("{tenant}{}:", module.module)))
+            .collect();
+        if modules.is_empty() {
+            let prefixes: Vec<&str> = self.modules.iter().map(|module| module.module).collect();
+            return Err(match written(source, &tenant, ':') {
+                Some(name) => format!(
+                    "the resource {source:?} names the module {name:?}, which does not exist. \
+                     The modules are {}",
+                    list(&prefixes)
+                ),
+                None => format!(
+                    "the resource {source:?} matches no resource: {shape}, and the modules are {}",
+                    list(&prefixes)
+                ),
+            });
+        }
+        let named = modules.iter().any(|module| {
+            module
+                .resource_types
+                .iter()
+                .any(|kind| pattern.could_match_past(&kernel::urn(module.module, kind, "")))
+        });
+        if named {
+            return Ok(());
+        }
+        for module in &modules {
+            if let Some(kind) = written(source, &format!("{tenant}{}:", module.module), '/')
+                && !module.resource_types.contains(&kind)
+            {
+                return Err(format!(
+                    "the resource {source:?} has no type {kind:?}. {} has {}",
+                    module.module,
+                    list(module.resource_types)
+                ));
+            }
+        }
+        let types: Vec<String> = modules
+            .iter()
+            .map(|module| format!("{} has {}", module.module, list(module.resource_types)))
+            .collect();
+        Err(format!(
+            "the resource {source:?} matches no resource: {shape}, with an id after the type, \
+             and {}",
+            types.join("; ")
+        ))
     }
 
     fn check_key(&self, key: &str) -> Result<(), String> {
@@ -165,6 +266,13 @@ impl Catalog {
                 )
             })
     }
+}
+
+/// What `source` holds between `prefix` and the next `end`, if it is
+/// written out, without wildcards or variables.
+fn written<'a>(source: &'a str, prefix: &str, end: char) -> Option<&'a str> {
+    let (name, _) = source.strip_prefix(prefix)?.split_once(end)?;
+    (!name.contains(['*', '?', '$'])).then_some(name)
 }
 
 fn list(names: &[&str]) -> String {
@@ -210,7 +318,7 @@ mod tests {
         check(json!({
             "Effect": "Allow",
             "Action": ["orders:GetOrder", "orders:*", "orders:*Order", "*"],
-            "Resource": ["orders:order/*", "orders:order?*", "orders:order/exact-id", "orders:*", "*"],
+            "Resource": ["urn:bento::orders:order/*", "urn:bento::orders:order?*", "urn:bento::orders:order/exact-id", "urn:bento::orders:*", "*"],
             "Condition": {
                 "StringEquals": { "orders:customerid": "${principal:Id}" },
                 "IpAddress": { "request:SourceIp": "10.0.0.0/8" }
@@ -235,15 +343,15 @@ mod tests {
                 "module \"order\", which does not exist",
             ),
             (
-                json!({ "Effect": "Deny", "Action": "*", "Resource": "orders:item*/*" }),
-                "has no type",
+                json!({ "Effect": "Deny", "Action": "*", "Resource": "urn:bento::orders:item*/*" }),
+                "matches no resource",
             ),
             (
-                json!({ "Effect": "Deny", "Action": "*", "Resource": "orders:ordr/*" }),
+                json!({ "Effect": "Deny", "Action": "*", "Resource": "urn:bento::orders:ordr/*" }),
                 "has no type \"ordr\"",
             ),
             (
-                json!({ "Effect": "Deny", "Action": "*", "Resource": "billing:invoice/*" }),
+                json!({ "Effect": "Deny", "Action": "*", "Resource": "urn:bento::billing:invoice/*" }),
                 "module \"billing\"",
             ),
             (
@@ -251,13 +359,57 @@ mod tests {
                 "unknown condition key \"orders:Customer\"",
             ),
             (
-                json!({ "Effect": "Deny", "Action": "*", "Resource": "orders:order/${principal:Name}" }),
+                json!({ "Effect": "Deny", "Action": "*", "Resource": "urn:bento::orders:order/${principal:Name}" }),
                 "unknown condition key \"principal:Name\"",
             ),
         ] {
             let reason_given = check(statement.clone()).unwrap_err();
             assert!(reason_given.contains(reason), "{statement}: {reason_given}");
             assert!(reason_given.starts_with("Statement[0]: "), "{reason_given}");
+        }
+    }
+
+    #[test]
+    fn resources_are_urns_of_this_application_and_a_known_type() {
+        for resource in [
+            "urn:bento::orders:order/0193",
+            "urn:bento::orders:*",
+            "urn:bento::*",
+            "urn:*",
+            "urn:*:*:orders:order/*",
+            "urn:bento::ord*:order/*",
+            "urn:bento::orders:?rder/*",
+            "urn:bento::*/${principal:Id}",
+        ] {
+            let statement = json!({ "Effect": "Allow", "Action": "*", "Resource": resource });
+            assert_eq!(check(statement), Ok(()), "{resource}");
+        }
+
+        for (resource, reason) in [
+            (
+                "urn:other::orders:order/*",
+                "is not one of this application's, whose names start with `urn:bento:`",
+            ),
+            (
+                "urn:bento:acme:orders:order/*",
+                "no resource belongs to one yet",
+            ),
+            (
+                "urn:bento::bill*:invoice/*",
+                "names here are `urn:bento::<module>:<type>/<id>`, and the modules are orders",
+            ),
+            ("urn:bento::orders", "the modules are orders"),
+            (
+                "urn:bento::orders:?rdr/*",
+                "matches no resource: names here are `urn:bento::<module>:<type>/<id>`, with an \
+                 id after the type, and orders has order",
+            ),
+            ("urn:bento::orders:order/", "with an id after the type"),
+            ("urn:bento::orders:order", "with an id after the type"),
+        ] {
+            let statement = json!({ "Effect": "Deny", "Action": "*", "Resource": resource });
+            let reason_given = check(statement).unwrap_err();
+            assert!(reason_given.contains(reason), "{resource}: {reason_given}");
         }
     }
 
@@ -273,5 +425,69 @@ mod tests {
         }])
         .unwrap_err();
         assert!(stray.contains("outside its prefix"), "{stray}");
+    }
+
+    #[test]
+    fn a_key_that_holds_a_list_is_no_variable() {
+        for key in [
+            "principal:Role",
+            "principal:Group",
+            "PRINCIPAL:ROLE",
+            "principal:group",
+        ] {
+            let in_resource = check(json!({
+                "Effect": "Deny",
+                "Action": "orders:GetOrder",
+                "Resource": format!("urn:bento::orders:order/${{{key}}}")
+            }))
+            .unwrap_err();
+            assert!(in_resource.contains("holds a list"), "{in_resource}");
+            let in_condition = check(json!({
+                "Effect": "Deny",
+                "Action": "orders:GetOrder",
+                "Resource": "*",
+                "Condition": { "StringEquals": { "orders:CustomerId": format!("${{{key}}}") } }
+            }))
+            .unwrap_err();
+            assert!(in_condition.contains("holds a list"), "{in_condition}");
+        }
+    }
+
+    #[test]
+    fn a_built_in_policy_name_belongs_to_one_module_and_is_shipped_or_retired() {
+        const SELF_SERVICE: &[BuiltInPolicy] = &[BuiltInPolicy {
+            name: "SelfService",
+            description: "",
+            document: "{}",
+            attach_to: &[],
+        }];
+        let users = ModuleAccess {
+            module: "users",
+            actions: &[],
+            resource_types: &[],
+            condition_keys: &[],
+            policies: SELF_SERVICE,
+        };
+        let orders = ModuleAccess {
+            policies: SELF_SERVICE,
+            ..ORDERS
+        };
+
+        let twice = Catalog::new([users, orders]).unwrap_err();
+        assert!(
+            twice.contains("two built-in policies are named \"SelfService\""),
+            "{twice}"
+        );
+
+        let both = Catalog::new([orders])
+            .unwrap()
+            .retiring(&["SelfService"])
+            .unwrap_err();
+        assert!(both.contains("both shipped and retired"), "{both}");
+        let retired = Catalog::new([ORDERS])
+            .unwrap()
+            .retiring(&["SelfService"])
+            .unwrap();
+        assert_eq!(retired.retired_policies(), ["SelfService"]);
     }
 }

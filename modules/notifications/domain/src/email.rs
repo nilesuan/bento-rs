@@ -2,8 +2,13 @@ use std::fmt;
 
 use crate::NotificationError;
 
+/// Characters that an address in a header could use to carry a display
+/// name, a comment, a second address or a route: refused, so that each
+/// sender reads the address as the one mailbox it looks like.
+const SPECIALS: [char; 11] = ['<', '>', '"', '(', ')', ',', ';', ':', '[', ']', '\\'];
+
 /// An address that looks deliverable: `local@domain.tld`, without
-/// whitespace, at most 254 characters.
+/// whitespace, control characters or [`SPECIALS`], at most 254 bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmailAddress(String);
 
@@ -13,7 +18,9 @@ impl EmailAddress {
     pub fn parse(raw: &str) -> Result<Self, NotificationError> {
         let address = raw.trim();
         let looks_valid = address.len() <= Self::MAX_LEN
-            && !address.chars().any(char::is_whitespace)
+            && !address
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || SPECIALS.contains(&c))
             && address.split_once('@').is_some_and(|(local, domain)| {
                 !local.is_empty()
                     && !domain.contains('@')
@@ -49,7 +56,7 @@ impl Subject {
     pub fn parse(raw: &str) -> Result<Self, NotificationError> {
         let subject = raw.trim();
         let valid = (1..=Self::MAX_CHARS).contains(&subject.chars().count())
-            && !subject.contains(['\r', '\n']);
+            && !subject.chars().any(char::is_control);
         if valid {
             Ok(Self(subject.to_owned()))
         } else {
@@ -103,6 +110,12 @@ impl Email {
     pub fn body(&self) -> &str {
         &self.body
     }
+
+    /// Drops the body, which may hold a working link, once nothing will
+    /// send it again.
+    pub(crate) fn forget_body(&mut self) {
+        self.body = String::new();
+    }
 }
 
 #[cfg(test)]
@@ -137,6 +150,16 @@ mod tests {
             "@example.com",
             "ada@example",
             "a da@example.com",
+            "a\u{0}@example.com",
+            "ada\u{7}@example.com",
+            "Eve <eve@example.com>",
+            "\"ada\"@example.com",
+            "ada(comment)@example.com",
+            "ada@example.com,eve@example.com",
+            "ada;eve@example.com",
+            "ada@[127.0.0.1]",
+            "@relay.example:ada@example.com",
+            "ada\\@example.com",
         ] {
             assert_eq!(
                 EmailAddress::parse(raw),
@@ -149,7 +172,7 @@ mod tests {
     #[test]
     fn a_subject_is_one_non_empty_line() {
         assert_eq!(Subject::parse(" Welcome ").unwrap().as_str(), "Welcome");
-        for raw in ["", "   ", "Hi\r\nBcc: someone@example.com"] {
+        for raw in ["", "   ", "Hi\r\nBcc: someone@example.com", "Hi\u{0}"] {
             assert_eq!(
                 Subject::parse(raw),
                 Err(NotificationError::InvalidSubject),

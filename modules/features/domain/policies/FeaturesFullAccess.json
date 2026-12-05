@@ -5,7 +5,7 @@
       "Sid": "EveryFeature",
       "Effect": "Allow",
       "Action": "features:*",
-      "Resource": "features:feature/*"
+      "Resource": "urn:bento::features:feature/*"
     }
   ]
 }

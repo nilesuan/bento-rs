@@ -13,7 +13,7 @@ use crate::lookup::existing_group;
 /// request, it holds the group's roles, and the group's policies apply to
 /// it. Adding it twice changes nothing.
 ///
-/// Needs `access:AddGroupMember` on `access:group/<name>`. Whoever may add
+/// Needs `access:AddGroupMember` on `urn:bento::access:group/<name>`. Whoever may add
 /// members to a group hands out everything the group holds: keep that to
 /// those who may give its roles and policies themselves.
 #[derive(Clone)]

@@ -2,6 +2,8 @@
 
 - Status: accepted
 - Date: 2026-12-05
+- Amended by [0026](0026-revoke-access-tokens.md): revoking a client secret, or deleting a service account, stops the access tokens it bought at once
+- Amended by [0028](0028-uuid-primary-keys.md): `access.role_assignments.user_id` is renamed `principal_id`, since the table was rewritten
 
 ## Context
 

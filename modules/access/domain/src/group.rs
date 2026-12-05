@@ -3,7 +3,7 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::{AccessError, PolicyName, RoleName, policy::check_description};
+use crate::{AccessError, GroupId, PolicyName, RoleName, policy::check_description};
 
 /// A group's name: lower-case letters, digits and underscores, starting with
 /// a letter, at most 63 characters, as a role's. Matches the check in the
@@ -42,6 +42,7 @@ impl fmt::Display for GroupName {
 /// Admins make groups; none ships with the code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
+    id: GroupId,
     name: GroupName,
     description: String,
     roles: Vec<RoleName>,
@@ -53,6 +54,7 @@ impl Group {
     pub fn create(name: GroupName, description: &str) -> Result<Self, AccessError> {
         check_description(description)?;
         Ok(Self {
+            id: GroupId::generate(),
             name,
             description: description.to_owned(),
             roles: Vec::new(),
@@ -62,6 +64,7 @@ impl Group {
 
     /// Rebuilds a group from storage. For repository adapters only.
     pub fn restore(
+        id: GroupId,
         name: GroupName,
         description: String,
         mut roles: Vec<RoleName>,
@@ -72,6 +75,7 @@ impl Group {
         policies.sort();
         policies.dedup();
         Self {
+            id,
             name,
             description,
             roles,
@@ -83,6 +87,10 @@ impl Group {
         check_description(description)?;
         self.description = description.to_owned();
         Ok(())
+    }
+
+    pub fn id(&self) -> GroupId {
+        self.id
     }
 
     pub fn name(&self) -> &GroupName {
@@ -143,6 +151,7 @@ mod tests {
         let policy = |name| PolicyName::parse(name).unwrap();
 
         let group = Group::restore(
+            GroupId::generate(),
             GroupName::parse("engineering").unwrap(),
             String::new(),
             vec![role("support"), role("admin"), role("support")],
@@ -160,7 +169,11 @@ mod tests {
 
         assert_eq!(
             group.describe(&"x".repeat(1001)),
-            Err(AccessError::DescriptionTooLong)
+            Err(AccessError::InvalidDescription)
+        );
+        assert_eq!(
+            group.describe("Builds\u{0}things."),
+            Err(AccessError::InvalidDescription)
         );
         assert_eq!(group.description(), "Builds things.");
     }

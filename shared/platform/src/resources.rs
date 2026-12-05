@@ -23,6 +23,10 @@ pub struct ModuleResources {
     /// with its name. Without a cache server, it is in this process's
     /// memory.
     pub cache: Arc<dyn Cache>,
+    /// The module's cache server itself, on its writer alone, for what the
+    /// module keeps there that is not a cache and every instance must
+    /// share: [`RedisCache::command`]. `None` without a cache server.
+    pub cache_server: Option<RedisCache>,
 }
 
 /// Every module's database and cache, as [`Config::modules`] says. There
@@ -84,21 +88,31 @@ impl Resources {
                 connections.pool(&module.database.writer)?,
                 connections.pool(&module.database.reader)?,
             );
-            let cache: Arc<dyn Cache> = match &module.cache {
-                None => Arc::new(MemoryCache::default()),
+            let (cache, cache_server): (Arc<dyn Cache>, _) = match &module.cache {
+                None => (Arc::new(MemoryCache::default()), None),
                 Some(endpoints) => {
+                    let writer = connections.cache(&endpoints.writer)?;
                     let redis = RedisCache::new(
                         &endpoints.writer.variable,
-                        connections.cache(&endpoints.writer)?,
+                        writer.clone(),
                         connections.cache(&endpoints.reader)?,
                     );
-                    Arc::new(Namespaced::new(Arc::new(redis), name))
+                    let server =
+                        RedisCache::new(&endpoints.writer.variable, writer.clone(), writer);
+                    (
+                        Arc::new(Namespaced::new(Arc::new(redis), name)),
+                        Some(server),
+                    )
                 }
             };
-            connections
-                .resources
-                .modules
-                .insert(name.clone(), ModuleResources { database, cache });
+            connections.resources.modules.insert(
+                name.clone(),
+                ModuleResources {
+                    database,
+                    cache,
+                    cache_server,
+                },
+            );
         }
         Ok(connections.resources)
     }
@@ -212,7 +226,11 @@ mod tests {
 
         assert_eq!(variables(&resources.pools), ["DATABASE_URL"]);
         assert!(resources.caches.is_empty());
-        assert!(resources.module("orders").is_ok());
+        assert!(
+            resources
+                .module("orders")
+                .is_ok_and(|orders| orders.cache_server.is_none())
+        );
         assert!(matches!(
             resources.module("billing"),
             Err(ResourceError::UnknownModule(_))
@@ -242,6 +260,8 @@ mod tests {
             variables(&resources.caches),
             ["CACHE_URL", "FILES_CACHE_URL"]
         );
+        let cache_server = |module| resources.module(module).unwrap().cache_server;
+        assert!(cache_server("orders").is_some() && cache_server("files").is_some());
     }
 
     #[tokio::test]

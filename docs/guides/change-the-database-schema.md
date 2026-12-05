@@ -15,6 +15,8 @@ This guide gives the rules, the steps for common changes, and how to release the
 - Each migration runs in a transaction, together with its history row, so it applies whole or not at all.
 - A migration whose first line is `-- no-transaction` runs without one. sqlx sends a migration to Postgres as one message, and Postgres runs the statements of one message in a transaction all the same. So such a migration holds exactly one statement. Otherwise `CREATE INDEX CONCURRENTLY` fails with "cannot run inside a transaction block".
 - A merged migration never changes, and is never renamed or deleted. A server whose database ran the old version refuses to start, and one whose database did not runs the new version. There are no down migrations.
+- A migration is merged once it is on `main`, which releases are built from ([ADR 0027](../adr/0027-merged-means-on-the-default-branch.md)). Until then, its pull request, or one stacked on it, may still change it. A database that ran the earlier version refuses the new one: drop that module's schema, and migrate again.
+- Every table's primary key is made of UUIDs ([ADR 0028](../adr/0028-uuid-primary-keys.md)): `id UUID PRIMARY KEY`, a version 7 UUID, or, for a table that links two others, the pair of their ids. What callers look a row up by, a name or a hash, is a `NOT NULL UNIQUE` column beside the key.
 
 ## The rules
 
@@ -115,7 +117,7 @@ To roll back, run the previous release: the schema only grew, so it still works.
 
 ## The check
 
-`cargo xtask migrations` finds the migrations that your branch adds or changes, compared with where it left `origin/main` (`--base <branch>` for another). It counts uncommitted files. It fails on any change to a merged migration, and on any new migration that breaks the rules above:
+`cargo xtask migrations` finds the migrations that your branch adds or changes, compared with where it left `origin/main` (`--base <branch>` if releases are built from another). It counts uncommitted files. CI compares a pull request with where it left the default branch too, even when the pull request is stacked on another, so the migrations of the pull requests below it count as new, unless one has reached the default branch since: then it is merged, and a copy that differs is an edit. It fails on any change to a merged migration, and on any new migration that breaks the rules above:
 - a lock on an existing table with no finite `SET LOCAL lock_timeout` in effect, the lock that a foreign key takes on the table it references included: `0`, `DEFAULT` and `RESET` turn the timeout off;
 - a plain `SET lock_timeout`, which outlasts the migration, with or without `-- no-transaction`;
 - an index built or dropped without `CONCURRENTLY`, `CONCURRENTLY` in a transaction, or `IF NOT EXISTS` with it;
@@ -125,7 +127,8 @@ To roll back, run the previous release: the schema only grew, so it still works.
 - an `UPDATE` or `DELETE` of an existing table, inside a `WITH` statement too;
 - a `NOT NULL` column added without a default, or with `DEFAULT NULL`;
 - a column that rewrites the table, or is checked against every row;
-- a table outside the module's schema.
+- a table outside the module's schema;
+- a new table whose primary key is not made of UUIDs, or that has none.
 
 `cargo xtask migrations --all` checks every migration against the rules, without git. CI runs the check in its Migrations job, and a test in `xtask/tests/migrations.rs` runs it on every migration.
 

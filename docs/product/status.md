@@ -32,7 +32,7 @@
 | S1 Discovery | Complete for 0.1.0 | [Product brief](product-brief.md) and [assumptions](assumptions.md). The evidence is the maintainer's own need | Test ASM-07 and ASM-08 with the first project |
 | S2 Requirements | Complete for 0.1.0 | [PRD](prd.md) and [nonfunctional requirements](nonfunctional-requirements.md) | Decide the PRD's open questions |
 | S3 Planning | Complete for 0.1.0 | [Roadmap](roadmap.md), [delivery plan](delivery-plan.md) and [risks](risks.md) | Agree the release gates and the maintenance schedule |
-| S4 Design and build readiness | Complete for 0.1.0 | Each step's design was recorded before or with its build, in [ADRs](../adr/README.md) 0001 to 0025 and [architecture](../architecture.md). The [C4 views](c4.md), [data model](data-model.md), [API contract](api-contract.md) and [threat model](threat-model.md) were written afterwards, in #16 | Review the threat model against the code |
+| S4 Design and build readiness | Complete for 0.1.0 | Each step's design was recorded before or with its build, in [ADRs](../adr/README.md) 0001 to 0031 and [architecture](../architecture.md). The [C4 views](c4.md), [data model](data-model.md), [API contract](api-contract.md) and [threat model](threat-model.md) were written afterwards, in #16 | Review the threat model against the code |
 | S5 Build | Active | The stack, each pull request with its own CI run ([delivery plan](delivery-plan.md#ordered-work)) | The maintainer's review of each pull request |
 | S6 Verification and operational readiness | Active | [Test report](test-report.md): passing on `c615b15`, with gaps; [known issues](known-issues.md) | Decide KI-02, KI-04, KI-05 and KI-12 to KI-16; review the security of the stack |
 | S7 Launch | Not started | The release is a merge, a tag and a GitHub release ([delivery plan](delivery-plan.md#milestones-and-decisions)) | After S6 |
@@ -69,8 +69,8 @@ The boundary is the release decision for 0.1.0. The [register](register.md) hold
 | 4 | Branch protection on `main` ([RISK-09](risks.md)) | Everything | The four existing checks required before the first merge. What changed, which #17 adds, required from #17's merge on: until then no pull request below it reports it | Maintainer | Before the first merge, and again at #17's |
 
 The next actions, in order:
-1. Review the stack from #1 up. Turn on branch protection before the first merge. The fixes that did not wait for review are in it: KI-01 (#18), KI-11 (#19) and KI-10 (#20).
-2. Merge in order ([delivery plan](delivery-plan.md#ordered-work)), and check that the release commit holds the three fixes before tagging.
+1. Review the stack from #1 up. Turn on branch protection before the first merge. The fixes that did not wait for review are in it: KI-01 (#18), KI-11 (#19), KI-10 (#20) and KI-21 (#30); #32 holds the fixes from the review of #1, among them KI-04 and KI-12.
+2. Merge from the top down, each pull request into the one below it and #1 into `main`, so that #26's rewritten migrations reach `main` with the ones they replace ([delivery plan](delivery-plan.md#ordered-work)). Check that the release commit holds the four fixes before tagging.
 3. Record the decisions.
 4. Tag 0.1.0 and publish its release notes.
 
@@ -105,7 +105,7 @@ The telemetry is defined and was exercised by hand in #10 ([observability plan](
 
 - **Assets and controls:** the [threat model](threat-model.md).
 - **Vulnerabilities:** no report has come in. Dependabot shows no alert on `main` ([maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop)).
-- **Exposure:** KI-02, KI-04, KI-12 and KI-13 are open, with no exception granted.
+- **Exposure:** KI-02 and KI-13 are open, with no exception granted. KI-04 and KI-12 are fixed by #32.
 - **Assessment:** no security assessment has been run.
 - **Intake:** private vulnerability reporting is on. [SECURITY.md](../../SECURITY.md) is published once #16 merges.
 - **Incidents:** none, and no incident is active.

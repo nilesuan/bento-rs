@@ -51,7 +51,7 @@ impl IdentityQuery {
     }
 
     /// One service account; null if there is none with this id. Needs
-    /// `identity:GetServiceAccount` on `identity:service-account/<id>`.
+    /// `identity:GetServiceAccount` on `urn:bento::identity:service-account/<id>`.
     async fn service_account(
         &self,
         ctx: &Context<'_>,
@@ -71,7 +71,7 @@ impl IdentityQuery {
 
     /// The client secrets of a service account that work, the newest
     /// first: never the secrets themselves. Needs
-    /// `identity:ListClientSecrets` on `identity:service-account/<id>`.
+    /// `identity:ListClientSecrets` on `urn:bento::identity:service-account/<id>`.
     async fn client_secrets(
         &self,
         ctx: &Context<'_>,
@@ -148,7 +148,8 @@ impl IdentityMutation {
         Ok(session.into())
     }
 
-    /// Ends the session the refresh token belongs to. Always true.
+    /// Ends the session the refresh token belongs to, and stops its access
+    /// tokens at once. Always true.
     async fn sign_out(&self, refresh_token: String) -> Result<bool> {
         self.accounts()?
             .sign_out
@@ -224,7 +225,7 @@ impl IdentityMutation {
 
     /// Deletes a service account, its client secrets, and what it was
     /// given. Needs `identity:DeleteServiceAccount` on
-    /// `identity:service-account/<id>`. Always true.
+    /// `urn:bento::identity:service-account/<id>`. Always true.
     async fn delete_service_account(&self, ctx: &Context<'_>, id: Uuid) -> Result<bool> {
         self.service_account_use_cases()?
             .delete_service_account
@@ -236,7 +237,7 @@ impl IdentityMutation {
 
     /// Creates a client secret for a service account, and returns it this
     /// once. A service account has at most two that work. Needs
-    /// `identity:CreateClientSecret` on `identity:service-account/<id>`,
+    /// `identity:CreateClientSecret` on `urn:bento::identity:service-account/<id>`,
     /// which every service account has on itself.
     async fn create_client_secret(
         &self,
@@ -259,7 +260,7 @@ impl IdentityMutation {
     }
 
     /// Revokes a client secret: it stops working at once. Needs
-    /// `identity:RevokeClientSecret` on `identity:service-account/<id>`,
+    /// `identity:RevokeClientSecret` on `urn:bento::identity:service-account/<id>`,
     /// which every service account has on itself. Always true.
     async fn revoke_client_secret(
         &self,

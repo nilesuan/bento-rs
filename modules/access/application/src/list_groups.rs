@@ -10,7 +10,7 @@ use crate::GroupView;
 
 /// Lists every group, by name, with its roles and policies. Its members are
 /// paged through by [`ListGroupMembers`](crate::ListGroupMembers). Needs
-/// `access:ListGroups` on `access:group/*`.
+/// `access:ListGroups` on `urn:bento::access:group/*`.
 #[derive(Clone)]
 pub struct ListGroups {
     authorizer: Arc<dyn Authorizer>,
