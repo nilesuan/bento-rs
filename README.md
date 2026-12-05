@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/nilesuan/bento-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/nilesuan/bento-rs/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Rust 1.94+](https://img.shields.io/badge/rust-1.94%2B-orange.svg)
+![Rust 1.94.1+](https://img.shields.io/badge/rust-1.94.1%2B-orange.svg)
 
 A Rust API boilerplate: a **modular monolith** built with **clean architecture**, serving **REST and GraphQL** from one binary, with accounts, IAM-style access policies, feature flags, email and file storage ready to use. It is designed to be extended by AI coding agents, with people reviewing.
 
@@ -16,17 +16,19 @@ One box, separate compartments: every module owns its code and its data, and no 
 - **REST and GraphQL over the same use cases.** axum 0.8 and async-graphql 7 share one set of wire types. GraphiQL is included, and the GraphQL schema is committed as a snapshot that the tests compare against.
 - **PostgreSQL, partitioned by module.** sqlx 0.9; each module has its own schema and its own migration history; migrations are embedded in the binary.
 - **Central by default, separate when needed.** Every module uses the central database and cache, and any one of them can have its own database, read replica or Redis with one variable (`FILES_DATABASE_URL`). Lists read from a replica when there is one (`DATABASE_READ_URL`).
-- **Accounts and sign-in.** Sign-up, sign-in, email verification and password reset. Passwords are hashed with Argon2id; sessions are 15-minute JWT access tokens and refresh tokens that rotate on every use, and a stolen refresh token that gets used twice ends the session.
+- **Accounts and sign-in.** Sign-up, sign-in, email verification and password reset. Passwords are hashed with Argon2id; sessions are 15-minute JWT access tokens and refresh tokens that rotate on every use, and a stolen refresh token that gets used twice ends the session. Signing out stops the session's access tokens at once: on every instance when they share a Redis (`CACHE_URL`), and only on the one that took it when they do not.
+- **Service accounts for other programs.** A program trades a client secret for a 15-minute access token, with OAuth's client credentials grant, so any OAuth library can sign it in. Secrets expire, and the program rotates its own. Like users, service accounts hold roles, join groups and have policies attached, and an admin can take a secret back at once, with the access tokens it bought.
 - **Or your identity provider.** Let Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak keep the accounts instead, with a few environment variables (`AUTH_PROVIDER=oidc`) and no code. The API checks their tokens against the provider's published keys, and creates each user on their first call.
-- **IAM-style policies.** Who may do what to which resources, under which conditions, in the JSON grammar of AWS IAM, and everything else denied. Every use case asks before it acts, so REST and GraphQL enforce the same rules. Admins write policies and attach them to roles at run time, changes apply from the next request, and other people's data looks like it does not exist (404).
+- **IAM-style policies.** Who may do what to which resources, under which conditions, in the JSON grammar of AWS IAM, and everything else denied. Resources are named by URNs, such as `urn:bento::orders:order/<id>`, and a policy may put wildcards in any part. Every use case asks before it acts, except the sign-in and account flows that prove who is calling, so REST and GraphQL enforce the same rules. Admins write policies and attach them to roles, groups, users and service accounts at run time, changes apply from the next request, and other people's data looks like it does not exist (404).
 - **Feature flags, off by default.** Merge a feature before it is ready, then release it from the API, to named users, a share of users or everyone, and turn it off again without a deploy. A feature that is off does not exist for the caller, and one whose state cannot be read is off.
 - **Email that gets delivered.** Messages go into an outbox in Postgres, and a background worker sends them and retries failures. They go over SMTP, or through the API of Mailgun, Mailchimp Transactional, SendGrid, Postmark or Resend, chosen by one environment variable. Mailpit catches them in development. SMS and push have a place to plug in.
+- **Background jobs that survive failures.** Modules queue work as jobs, and a worker runs them with a timeout, tries them again after longer and longer waits, with jitter, and keeps the jobs that die for an admin to retry or delete. Jobs wait in Postgres, SQS or RabbitMQ, chosen by one environment variable, and `bento work` runs the workers apart from the API.
 - **File storage, local or S3.** Users upload and download files; records live in Postgres and contents in a directory or an S3 bucket (AWS, or MinIO, R2 and others), chosen by one environment variable. Policies can test what is uploaded, and downloads cannot run as pages.
 - **Pagination by cursor.** Lists come a page at a time, read by keyset: pages hold still while rows are added and removed, and the thousandth page costs what the first does. REST returns the items with the cursors of the pages on either side; GraphQL returns Relay connections.
 - **One error model.** Stable error codes, [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details over REST, and the same codes in GraphQL `extensions`.
 - **Observability, wherever you send it.** Traces, metrics and logs over OpenTelemetry, to a collector or straight to Grafana, Honeycomb, New Relic, Dynatrace, Datadog or any backend that takes OTLP, and errors and panics to Sentry, chosen by environment variables. Each request is a trace named after its route, which continues its caller's, and its duration is measured. Nothing is exported until it is configured.
-- **Production basics.** Configuration from the environment, structured logs (pretty or JSON), request IDs, timeouts, health probes, graceful shutdown, and a distroless Docker image of about 100 MB.
-- **Fast tests.** In-memory adapters, an in-memory mailbox and cheap password hashing in tests mean `cargo test` needs no database or mail server and finishes in seconds. CI also runs the Postgres, S3 and Redis tests.
+- **Production basics.** Configuration from the environment, structured logs (pretty or JSON), request IDs, timeouts, health probes, graceful shutdown, and a distroless Docker image of about 100 MB, built from pinned images, scanned in CI, and published signed, with an SBOM, from a version tag ([run the image](docs/guides/run-the-image.md)).
+- **Fast tests.** In-memory adapters, an in-memory mailbox and cheap password hashing in tests mean `cargo test` needs no database or mail server and finishes in seconds. CI also runs the Postgres, S3, SQS, RabbitMQ and Redis tests.
 - **AI-first.** [AGENTS.md](AGENTS.md), decision records, step-by-step guides, issue templates that double as prompts, and checks that say how to fix what they catch.
 
 ## Quick start
@@ -34,8 +36,9 @@ One box, separate compartments: every module owns its code and its data, and no 
 You need [Rust](https://rustup.rs) (`rust-toolchain.toml` selects the stable toolchain) and Docker.
 
 ```sh
-docker compose up -d     # PostgreSQL 18 on :5432, Mailpit (a test mail server) on :8025, S3Mock on :9090, Valkey on :6379
+docker compose up -d     # PostgreSQL 18 on :5432, Mailpit (a test mail server) on :8025, S3Mock on :9090, ElasticMQ (SQS) on :9324, RabbitMQ on :5672, Valkey on :6379
 cp .env.example .env
+echo "AUTH_JWT_SECRET=$(openssl rand -base64 48)" >> .env   # signs access tokens; each environment has its own
 cargo run -p server      # applies migrations, then listens on 127.0.0.1:8080
 ```
 
@@ -74,7 +77,7 @@ Errors carry a stable code. Listing every user needs a policy that allows `users
 ```sh
 curl -s localhost:8080/api/v1/users -H "authorization: Bearer $TOKEN"
 # HTTP 403, application/problem+json
-# {"type":"about:blank","title":"Forbidden","status":403,"detail":"you may not perform users:ListUsers on users:user/*: no policy allows it","code":"authorization.denied"}
+# {"type":"about:blank","title":"Forbidden","status":403,"detail":"you may not perform users:ListUsers on urn:bento::users:user/*: no policy allows it","code":"authorization.denied"}
 ```
 
 Give Ada the `admin` role from the command line. It applies from Ada's next request, with the same access token:
@@ -90,7 +93,7 @@ Now `GET /api/v1/users` answers, and Ada can manage access. This policy lets sup
 curl -s -X PUT localhost:8080/api/v1/policies/CancelSmallOrders -H "authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' -d '{
     "description": "Cancel orders under $50.",
-    "document": {"Statement": {"Effect": "Allow", "Action": "orders:CancelOrder", "Resource": "orders:order/*",
+    "document": {"Statement": {"Effect": "Allow", "Action": "orders:CancelOrder", "Resource": "urn:bento::orders:order/*",
                                "Condition": {"NumericLessThan": {"orders:TotalCents": 5000}}}}}'
 curl -s -X PUT localhost:8080/api/v1/roles/support/policies/CancelSmallOrders -H "authorization: Bearer $TOKEN"
 ```
@@ -116,21 +119,24 @@ mutation {
 
 ## Architecture
 
-Seven modules, each with its own code and data. None of them depends on another: where one needs another, the server answers its port with a bridge (dotted arrows):
+Eight modules, each with its own code and data. None of them depends on another: where one needs another, the server answers its port with a bridge (dotted arrows):
 
 ```mermaid
 flowchart LR
     clients(["REST and GraphQL clients"]) --> server["server<br/>the bento binary"]
-    server --> identity["identity<br/>sign-up, sign-in, sessions,<br/>or a provider's tokens"]
-    server --> access["access<br/>policies, roles"]
+    server --> identity["identity<br/>sign-up, sign-in, sessions,<br/>service accounts,<br/>or a provider's tokens"]
+    server --> access["access<br/>policies, roles, groups"]
     server --> features["features<br/>feature flags"]
     server --> users["users"]
     server --> orders["orders<br/>example"]
     server --> notifications["notifications<br/>email outbox"]
     server --> files["files<br/>uploads, local or S3"]
+    server --> jobs["jobs<br/>background jobs, dead jobs"]
     identity -.->|bridged| users
     identity -.->|bridged| notifications
     access -.->|bridged| users
+    access -.->|bridged| identity
+    identity -.->|bridged| access
     orders -.->|bridged| users
 ```
 
@@ -157,22 +163,23 @@ flowchart TB
     oinf --> pgo[("Postgres schema orders")]
 ```
 
-Every module also asks `access` what a caller may do, and `features` what is released, through ports in the shared kernel, so none of them depends on those either.
+Every module also asks `access` what a caller may do, and `features` what is released, and queues its background work with `jobs`, through ports in the shared kernel, so none of them depends on those either.
 
 Arrows are compile-time dependencies, and they point inward: the domain depends on nothing, and everything else depends on it. `orders` checks that a customer exists through a port of its own, `CustomerDirectory`, which the server answers with `users`' contract: neither module knows the other, or the other's tables. `identity`, `access`, `notifications` and `files` are modules you keep; `orders` is an example to replace with your own.
 
 The design is described in [docs/architecture.md](docs/architecture.md), and the reasoning behind each choice in the [decision records](docs/adr/).
 
 ```text
-server/                  the bento binary: composition root, bridges between modules, router, auth middleware, email worker, end-to-end tests
-shared/kernel/           AppError, Actor, the Authorizer and FeatureFlags ports, Clock, pages of lists (no I/O)
+server/                  the bento binary: composition root, bridges between modules, router, auth middleware, background workers, end-to-end tests
+shared/kernel/           AppError, Actor, the Authorizer, FeatureFlags and Jobs ports, Clock, pages of lists (no I/O)
 shared/platform/         configuration, telemetry, each module's database and cache, migrations
 shared/web/              error mapping for REST and GraphQL, request extractors, the caller
-modules/identity/        authentication: credentials, sessions, email verification, password reset, or an identity provider's tokens
-modules/access/          authorization: IAM-style policies, roles, who holds them
+modules/identity/        authentication: credentials, sessions, email verification, password reset, service accounts, or an identity provider's tokens
+modules/access/          authorization: IAM-style policies, roles, groups, who holds them
 modules/features/        feature flags: who each feature is on for
 modules/notifications/   email outbox and delivery
 modules/files/           uploads: records in Postgres, contents in a directory or S3
+modules/jobs/            background jobs: the queue, retries, dead jobs
 modules/users/           users and their profiles (keep and extend)
 modules/orders/          example module: ownership, policies with conditions, a port another module answers (replace it)
 xtask/                   cargo xtask architecture | rename
@@ -183,16 +190,20 @@ docs/                    architecture, conventions, testing, guides, decision re
 
 | Command | |
 | --- | --- |
-| `docker compose up -d` | Start Postgres, Mailpit (sent email at <http://localhost:8025>), S3Mock (an S3 API on localhost:9090) and Valkey (a Redis-compatible cache on localhost:6379) |
+| `docker compose up -d` | Start Postgres, Mailpit (sent email at <http://localhost:8025>), S3Mock (an S3 API on localhost:9090), ElasticMQ (an SQS API on localhost:9324), RabbitMQ (on localhost:5672, with its UI at <http://localhost:15672>) and Valkey (a Redis-compatible cache on localhost:6379) |
 | `docker compose --profile observability up -d` | Also start Grafana, with OTLP on localhost:4318 and its UI at <http://localhost:3001> ([guide](docs/guides/observability.md)) |
-| `cargo run -p server` | Run the API and the email worker |
+| `cargo run -p server` | Run the API and the background workers: jobs and email |
+| `cargo run -p server -- work` | Run only the background workers, to scale them apart from the API (`APP_RUN_WORKERS=false` there) |
 | `cargo run -p server -- migrate` | Apply migrations and exit |
 | `cargo run -p server -- grant-role <email> <role>` | Give a user a role, such as the first `admin` |
 | `cargo run -p server -- attach-policy <role> <policy>` | Attach a policy to a role; `detach-policy` takes it off. The way back after a lockout |
 | `cargo test --workspace` | Every test except Postgres; no database needed |
-| `cargo test --workspace -- --include-ignored` | Every test, with `DATABASE_URL` set to a running Postgres, and S3Mock and Valkey running |
+| `cargo test -p 'users-*'` | One module's tests: every crate whose name starts with `users-` |
+| `cargo xtask affected` | The packages your change can affect, which CI checks on a pull request: `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi`, which tests nothing when nothing is affected |
+| `cargo test --workspace -- --include-ignored` | Every test, with `DATABASE_URL` set to a running Postgres, and S3Mock, ElasticMQ, RabbitMQ and Valkey running |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lint, as CI does |
 | `cargo xtask architecture` | Check the dependency rule and migration layout |
+| `cargo xtask migrations` | Check that your new migrations keep the running release working, and that merged ones are unchanged |
 | `cargo xtask rename <name>` | Turn the template into your project |
 | `docker build -t bento .` | Build the production image |
 
@@ -202,7 +213,7 @@ Configuration is read from environment variables; see [the table](docs/architect
 
 1. Create your repository from this one: **Use this template** on GitHub, or `gh repo create --template`.
 2. Run `cargo xtask rename my-api` to rename the binary, database, docs and links.
-3. Keep `identity`, `access`, `features`, `notifications` and `users`, and `files` if you store files; remove `orders` and add your own modules.
+3. Keep `identity`, `access`, `features`, `notifications`, `jobs` and `users`, and `files` if you store files; remove `orders` and add your own modules.
 4. Give each environment its own `AUTH_JWT_SECRET`, or an identity provider ([guide](docs/guides/use-an-identity-provider.md)), an email provider ([guide](docs/guides/send-email.md)), the URL of your web app, somewhere to keep files, and a backend for its telemetry ([guide](docs/guides/observability.md)).
 
 The full steps are in [docs/guides/new-project.md](docs/guides/new-project.md).
@@ -211,10 +222,10 @@ The full steps are in [docs/guides/new-project.md](docs/guides/new-project.md).
 
 This repository is built to be changed by coding agents and reviewed by people:
 
-- **[AGENTS.md](AGENTS.md)** holds the commands, rules, recipes and definition of done. Codex, Cursor, Copilot, Gemini and others read it directly; Claude Code reads it through [CLAUDE.md](CLAUDE.md).
-- **Rules are executable.** Layer dependencies, framework-free inner layers, migration names, `unwrap` outside tests and changes to the GraphQL schema are all checked by `cargo test`, clippy and CI, with messages that explain the fix.
+- **[AGENTS.md](AGENTS.md)** holds the commands, rules and definition of done. Each folder with rules of its own has an AGENTS.md too, such as [modules/AGENTS.md](modules/AGENTS.md), with the recipes for work in a module. Codex, Cursor, Copilot, Gemini and others read them directly; Claude Code reads each through the CLAUDE.md beside it.
+- **Rules are executable.** Layer dependencies, framework-free inner layers, migration names, migrations that would break or block the running release, `unwrap` outside tests and changes to the GraphQL schema are all checked by `cargo test`, `cargo xtask`, clippy and CI, with messages that explain the fix.
 - **Feedback is fast.** The test suite runs in seconds without a database, so agents can run it after every change.
-- **There are patterns to copy.** Seven complete modules, and guides for [adding a use case](docs/guides/add-a-use-case.md) and [adding a module](docs/guides/add-a-module.md) whose code has been compiled and tested.
+- **There are patterns to copy.** Eight complete modules, and guides for [adding a use case](docs/guides/add-a-use-case.md), [adding a module](docs/guides/add-a-module.md) and [running work in the background](docs/guides/run-work-in-the-background.md) whose code has been compiled and tested.
 - **Decisions are written down** in [docs/adr/](docs/adr/), so they are not undone by accident.
 
 To hand work to an agent, open an issue with the **Task** template (goal, acceptance criteria, what is out of scope), then tell the agent: *"Implement issue #12, following AGENTS.md."*
@@ -223,13 +234,16 @@ To hand work to an agent, open an issue with the **Task** template (goal, accept
 
 | | |
 | --- | --- |
-| [AGENTS.md](AGENTS.md) | Commands, rules, recipes and definition of done |
+| [AGENTS.md](AGENTS.md) | Commands, rules and definition of done, and the folders that have instructions of their own |
 | [docs/architecture.md](docs/architecture.md) | Modules, layers, the dependency rule, swapping adapters, security, notifications, files, data, databases and caches per module, errors, HTTP surface, configuration |
 | [docs/conventions.md](docs/conventions.md) | Naming, modelling, authorization, errors, logging, dependencies, git |
 | [docs/testing.md](docs/testing.md) | What to test where, and how to run it |
-| [docs/guides/](docs/guides/) | Add a use case, add a module, start a new project, use an identity provider, send email, send telemetry to a backend |
+| [docs/guides/](docs/guides/) | Add a use case, add a module, run work in the background, change the database schema, start a new project, use an identity provider, call the API from another service, send email, send telemetry to a backend |
 | [docs/adr/](docs/adr/) | Architecture decision records |
+| [docs/product/](docs/product/status.md) | The product's documents: status, requirements, plans, risks, designs, the test report and operations, listed in the [register](docs/product/register.md) |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Workflow, review checklist, commits |
+| [SECURITY.md](SECURITY.md) | How to report a vulnerability |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each release |
 
 ## Not included yet
 

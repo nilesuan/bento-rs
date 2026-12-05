@@ -11,12 +11,13 @@ Each can be on without the others, and switching between backends is a matter of
 
 - **Every request is a span** named after its route, such as `GET /api/v1/orders/{id}`, with the attributes of the [OpenTelemetry HTTP conventions](https://opentelemetry.io/docs/specs/semconv/http/http-spans/): the method, the route, the status code, the path (never the query string) and the request ID. A 5xx marks the span as an error. A request whose caller sends a `traceparent` header continues the caller's trace.
 - **Every request is measured**: `http.server.request.duration`, a histogram in seconds, by method, route and status code (`http_server_request_duration_seconds` in Prometheus). Never by path, so that ids in URLs do not make a series each.
-- **Each log event** goes to stdout, and to OpenTelemetry as a log record. Inside a request, it carries the request's trace and span IDs, so a backend can show the logs of a trace. On stdout, they carry `trace_id` and `request_id`.
+- **Each log event** goes to stdout, and to OpenTelemetry as a log record. Inside a request, it carries the request's trace and span IDs, so a backend can show the logs of a trace. On stdout, they carry `request_id`, and `trace_id` while traces are exported.
 - **Errors**: an internal error is logged once, at `ERROR`, with the error as its value, so that trackers get its type and the errors that caused it.
 - **The notification worker** counts deliveries: `notifications.deliveries`, by `outcome` (`sent`, `retrying`, `failed`).
+- **Every try of a background job is a span**, `job <kind>` (`job files:DeleteContent`), of kind consumer, with `job.id`, `job.kind`, `job.attempt` and `job.outcome`. It starts a trace of its own, linked to the trace of the request that queued the job, so that hours of retries do not stretch that request's trace. Its duration goes into `jobs.try.duration`, a histogram in seconds, by `job.kind` and `outcome` (`done`, `retried`, `dead`). A job that dies is logged at `ERROR`, and reaches Sentry: as `job <kind>` when a try killed it.
 - **The service** is named in every export: `service.name` (`bento`, or `OTEL_SERVICE_NAME`) and `service.version` (the binary's version), with anything in `OTEL_RESOURCE_ATTRIBUTES`.
 
-Exporting adds no work to requests: batches leave from background threads. A backend that does not answer gets the export again, up to 3 times. Then the batch is dropped, and a warning goes to stdout. On shutdown, the server sends what is still pending, giving each signal up to 5 seconds.
+Exporting adds no work to requests: batches leave from background threads. A backend that does not answer gets the export again, up to 3 times. Then the batch is dropped, and a warning and an error go to stdout. On shutdown, the server sends what is still pending, giving each signal up to 5 seconds.
 
 ## Settings
 
@@ -227,6 +228,6 @@ Give a metric attributes of few values, such as an outcome, a route or a status,
 - **No metrics in Dynatrace or Datadog**: set `delta`.
 - **Each request is a trace of its own**, although the caller sends one: check `OTEL_PROPAGATORS`, and that every proxy in between forwards `traceparent`.
 - **No Sentry issue**: only `ERROR` events and panics become issues, and `RUST_LOG` must let them through.
-- **`MAIL_TRANSPORT=log`** writes whole emails to stdout, links included. Use it in development only. Those events are never exported: their target ends in `::local_only` (`platform::telemetry::LOCAL_ONLY`), which keeps any event from OpenTelemetry and Sentry. Use it for any event of your own that holds a secret.
+- **`MAIL_TRANSPORT=log`** sends no email, and writes each one's recipient and subject to stdout, never its body. Use it in development only. To follow the links, keep `MAIL_TRANSPORT=smtp`, as `.env.example` sets it, and read them in Mailpit, which `docker compose up -d` starts ([send email](send-email.md)). Those events are never exported, since they hold an address: their target ends in `::local_only` (`platform::telemetry::LOCAL_ONLY`), which keeps any event from OpenTelemetry and Sentry. Use it for any event of your own that holds a secret.
 - **Keys never cross the network in clear.** The server refuses to start when a signal whose requests carry headers, or a user name in the URL, goes to an `http://` endpoint other than this machine, and when `SENTRY_DSN` is `http://` other than to this machine. A collector that takes no key, such as a sidecar, may use plain HTTP.
 - **Redirects are not followed.** A collector or Sentry that answers with a redirect gets an error, not the request again: the ingest key would go with it.

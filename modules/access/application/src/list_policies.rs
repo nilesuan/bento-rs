@@ -9,7 +9,7 @@ use kernel::{Actor, AppError, Authorizer};
 use crate::PolicyView;
 
 /// Lists every policy, by name. Needs `access:ListPolicies` on
-/// `access:policy/*`.
+/// `urn:bento::access:policy/*`.
 #[derive(Clone)]
 pub struct ListPolicies {
     authorizer: Arc<dyn Authorizer>,

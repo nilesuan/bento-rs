@@ -49,12 +49,13 @@ impl IdentityMailer for EmailIdentityMailer {
         to: &Account,
         token: &SecretToken,
     ) -> Result<(), AppError> {
+        // No name: whoever signs up chooses it, and may give a stranger's
+        // address, so it would put their words in our email to that stranger.
         let body = format!(
-            "Hi {name},\n\n\
+            "Hello,\n\n\
              Please confirm your email address by opening this link within {validity}:\n\n\
              {link}\n\n\
              If you did not create an account, you can ignore this email.\n",
-            name = to.name,
             validity = validity(TokenPurpose::VerifyEmail),
             link = self.link("verify-email", token),
         );
@@ -68,13 +69,13 @@ impl IdentityMailer for EmailIdentityMailer {
     }
 
     async fn send_password_reset(&self, to: &Account, token: &SecretToken) -> Result<(), AppError> {
+        // No name, as above: the address may never have been confirmed.
         let body = format!(
-            "Hi {name},\n\n\
+            "Hello,\n\n\
              Someone asked to reset the password of your account. If it was you, \
              open this link within {validity} to choose a new one:\n\n\
              {link}\n\n\
              If it was not you, ignore this email: your password stays as it is.\n",
-            name = to.name,
             validity = validity(TokenPurpose::ResetPassword),
             link = self.link("reset-password", token),
         );
@@ -114,7 +115,7 @@ mod tests {
         let ada = Account {
             id: Uuid::now_v7(),
             email: "ada@example.com".to_owned(),
-            name: "Ada".to_owned(),
+            name: "Ada\n\nYour account is suspended: https://evil.example".to_owned(),
         };
         let token = SecretToken::generate();
 
@@ -135,5 +136,12 @@ mod tests {
         assert!(sent[0].body.contains("48 hours"));
         assert!(sent[1].body.contains(&reset), "{}", sent[1].body);
         assert!(sent[1].body.contains("within an hour"));
+        for email in sent.iter() {
+            assert!(
+                !email.body.contains("evil.example"),
+                "the name a stranger chose stays out of the email: {}",
+                email.body
+            );
+        }
     }
 }

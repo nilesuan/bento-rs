@@ -16,7 +16,7 @@ Moving from one to another means changing settings, not code ([ADR 0016](../adr/
 | `sendgrid` | [SendGrid's Mail Send API](https://www.twilio.com/docs/sendgrid/api-reference/mail-send/mail-send) | `MAIL_API_KEY` |
 | `postmark` | [Postmark's email API](https://postmarkapp.com/developer/api/email-api) | `MAIL_API_KEY`: the server's API token |
 | `resend` | [Resend's emails API](https://resend.com/docs/api-reference/emails/send-email) | `MAIL_API_KEY` |
-| `log` | Nowhere. The log gets each email, links included, so use it in development only | |
+| `log` | Nowhere. The log gets each email's recipient and subject, never its body. For development only: to follow a link, use `smtp` and Mailpit | |
 
 Every transport needs `MAIL_FROM`, such as `Shop <no-reply@shop.example>`. Its domain must be one the provider has verified, with the SPF and DKIM records it asks for. Otherwise the provider refuses the emails, or they land in spam.
 

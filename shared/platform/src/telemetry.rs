@@ -21,7 +21,7 @@ use std::{future::Future, marker::PhantomData, sync::Arc, time::Duration};
 
 use opentelemetry::{
     KeyValue, global,
-    propagation::{Extractor, TextMapCompositePropagator, TextMapPropagator},
+    propagation::{Extractor, Injector, TextMapCompositePropagator, TextMapPropagator},
     trace::{TraceContextExt, TracerProvider as _},
 };
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
@@ -178,6 +178,34 @@ pub fn continue_trace<'h>(span: &Span, header: impl Fn(&str) -> Option<&'h str>)
     let _ = span.set_parent(parent);
 }
 
+/// What it takes to link to `span` later: the headers that
+/// `OTEL_PROPAGATORS` names, as a request to another service would carry
+/// them. Empty while traces are not exported. A queued job keeps them, so
+/// that each of its tries can link to the trace that queued it.
+pub fn trace_headers(span: &Span) -> Vec<(String, String)> {
+    let context = span.context();
+    let mut headers = Injected::default();
+    global::get_text_map_propagator(|propagator| {
+        propagator.inject_context(&context, &mut headers);
+    });
+    headers.0
+}
+
+/// Links `span` to the trace that `header` names, as [`trace_headers`]
+/// wrote them. Unlike [`continue_trace`], the span starts a trace of its
+/// own, which points to the other: for work done later on another trace's
+/// behalf, such as a job's try, which would otherwise stretch that trace
+/// over the hours of its retries. Call it before the span is first
+/// entered.
+pub fn link_trace<'h>(span: &Span, header: impl Fn(&str) -> Option<&'h str>) {
+    let headers = Headers(header, PhantomData);
+    let context = global::get_text_map_propagator(|propagator| propagator.extract(&headers));
+    let linked = context.span().span_context().clone();
+    if linked.is_valid() {
+        span.add_link(linked);
+    }
+}
+
 /// The trace that `span` belongs to, as 32 hexadecimal digits, for the log
 /// to name. `None` while traces are not exported.
 pub fn trace_id(span: &Span) -> Option<String> {
@@ -186,6 +214,13 @@ pub fn trace_id(span: &Span) -> Option<String> {
     span_context
         .is_valid()
         .then(|| span_context.trace_id().to_string())
+}
+
+/// `future`, reporting errors where the code that calls this does: for a
+/// task that it spawns, which would otherwise report to the thread's hub,
+/// without the breadcrumbs and tags of [`report_errors`].
+pub fn in_current_reports<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    future.bind_hub(Hub::current())
 }
 
 /// Runs `future`, the handling of one request, with error reports of its
@@ -469,6 +504,19 @@ fn exportable(metadata: &Metadata<'_>) -> bool {
 /// borrows it for `'h`.
 struct Headers<'h, F>(F, PhantomData<&'h str>);
 
+/// The headers that a propagator writes, in the order it writes them,
+/// without those it leaves empty, such as a `tracestate` with no entries.
+#[derive(Default)]
+struct Injected(Vec<(String, String)>);
+
+impl Injector for Injected {
+    fn set(&mut self, key: &str, value: String) {
+        if !value.is_empty() {
+            self.0.push((key.to_owned(), value));
+        }
+    }
+}
+
 impl<'h, F> Extractor for Headers<'h, F>
 where
     F: Fn(&str) -> Option<&'h str>,
@@ -598,6 +646,65 @@ mod tests {
             "0af7651916cd43dd8448eb211c80319c"
         );
         assert_eq!(span.parent_span_id.to_string(), "b7ad6b7169203331");
+    }
+
+    #[test]
+    fn a_trace_written_down_can_be_linked_to_later() {
+        let (providers, spans, _) = in_memory();
+        global::set_text_map_propagator(TraceContextPropagator::new());
+
+        let mut written = Vec::new();
+        with_layers(&providers, false, || {
+            let request = tracing::info_span!("request");
+            continue_trace(&request, |name| {
+                (name == "traceparent").then_some(TRACEPARENT)
+            });
+            written = trace_headers(&request);
+        });
+        with_layers(&providers, false, || {
+            let job = tracing::info_span!("job");
+            link_trace(&job, |name| {
+                written
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.as_str())
+            });
+        });
+
+        let spans = spans.get_finished_spans().unwrap();
+        let named = |name: &str| spans.iter().find(|span| span.name == name).unwrap();
+        let (request, job) = (named("request"), named("job"));
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert_eq!(written[0].0, "traceparent");
+        assert!(
+            written[0]
+                .1
+                .starts_with("00-0af7651916cd43dd8448eb211c80319c-"),
+            "{written:?}"
+        );
+        assert_ne!(
+            job.span_context.trace_id(),
+            request.span_context.trace_id(),
+            "a trace of its own"
+        );
+        let [link] = job.links.links.as_slice() else {
+            panic!("expected one link, got {:?}", job.links);
+        };
+        assert_eq!(
+            link.span_context.trace_id(),
+            request.span_context.trace_id()
+        );
+        assert_eq!(link.span_context.span_id(), request.span_context.span_id());
+    }
+
+    #[test]
+    fn without_traces_there_is_nothing_to_write_down_or_link_to() {
+        with_layers(&Providers::default(), false, || {
+            let span = tracing::info_span!("request");
+            continue_trace(&span, |name| (name == "traceparent").then_some(TRACEPARENT));
+            assert!(trace_headers(&span).is_empty());
+            link_trace(&span, |_| None);
+        });
     }
 
     #[test]
@@ -766,6 +873,40 @@ mod tests {
         };
         let exception = event.exception.last().expect("an exception");
         assert_eq!(exception.value.as_deref(), Some("disk full"));
+    }
+
+    #[test]
+    fn a_task_spawned_with_the_current_reports_reports_with_its_spawner() {
+        // One thread, which the log's subscriber is on. The spawned task
+        // is polled apart from the future that spawned it, so without
+        // `in_current_reports` it reports to the thread's hub.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        let events = sentry::test::with_captured_events(|| {
+            with_layers(&Providers::default(), true, || {
+                runtime.block_on(report_errors(
+                    "files:DeleteContent",
+                    &[("job.id", "j-1")],
+                    &Span::none(),
+                    async {
+                        tracing::info!("claimed");
+                        let task = tokio::spawn(in_current_reports(async {
+                            tracing::warn!("the store is slow");
+                            tracing::error!("the handler failed");
+                        }));
+                        task.await.unwrap();
+                    },
+                ));
+            });
+        });
+
+        let [event] = events.as_slice() else {
+            panic!("expected one event, got {events:?}");
+        };
+        assert_eq!(event.tags.get("job.id").map(String::as_str), Some("j-1"));
+        assert_eq!(breadcrumbs(event), ["claimed", "the store is slow"]);
     }
 
     #[test]

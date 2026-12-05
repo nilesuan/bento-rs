@@ -221,7 +221,7 @@ mod contents {
         // The directory is a temporary of the constructor, so it lives
         // until the check returns and is then removed.
         #[tokio::test]
-        local() => LocalBlobStore::new(tempfile::tempdir().expect("a temporary directory").path()).expect("a usable directory");
+        local() => LocalBlobStore::new(tempfile::tempdir().expect("a temporary directory").path());
 
         #[tokio::test]
         #[ignore = "needs S3Mock on localhost:9090 (docker compose up -d); run with --include-ignored"]

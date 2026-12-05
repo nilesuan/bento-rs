@@ -1,6 +1,10 @@
 //! The bento binary.
 //!
-//! - `bento` (or `bento serve`) serves the API and delivers queued emails.
+//! - `bento` (or `bento serve`) serves the API, and runs the background
+//!   workers (jobs, and the email outbox) unless `APP_RUN_WORKERS` is
+//!   `false`.
+//! - `bento work` runs only the background workers, for deployments that
+//!   scale them apart from the API.
 //! - `bento migrate` applies pending migrations and exits.
 //! - `bento grant-role <email> <role>` gives a user a role, such as the
 //!   first `admin`.
@@ -8,31 +12,38 @@
 //!   <policy>`: the way back when admins have locked themselves out, by
 //!   detaching `AdministratorAccess` from `admin` or attaching a `Deny`.
 //!
-//! All wiring lives in the `server` library so that tests build the same
-//! app; this file only reads configuration and runs the process.
+//! The wiring lives in the `server` library, so that tests build the same
+//! app. This file reads configuration, builds the adapters that it chooses
+//! (`blob_store`, `email_sender`, `job_queue`: rule 5), and runs the process.
 
 use std::{net::SocketAddr, sync::Arc};
 
+use access_application::Principal;
 use anyhow::{Context, bail};
 use axum::http::HeaderName;
 use files_domain::BlobStore;
 use files_infrastructure::{LocalBlobStore, S3BlobStore, S3Settings};
-use kernel::{Actor, SystemClock};
+use jobs_domain::JobQueue;
+use jobs_infrastructure::{PgJobQueue, RabbitJobQueue, SqsJobQueue};
+use kernel::{Actor, Clock, SystemClock};
 use notifications_domain::EmailSender;
 use notifications_infrastructure::{
     ApiEmailSender, EmailApi, EmailApiSettings, LogEmailSender, SmtpEmailSender,
 };
 use platform::{
-    config::{Config, FileStorage, MailProvider, MailTransport},
+    config::{Config, FileStorage, JobQueueConfig, MailProvider, MailTransport},
     database,
     resources::Resources,
     telemetry::{self, Service},
 };
-use server::{App, ClientIp, Modules, Settings, deliver_notifications, migrations, module_names};
-use tokio::sync::watch;
+use server::{
+    App, ClientIp, Modules, Settings, Worker, deliver_notifications, migrations, module_names,
+};
+use tokio::{sync::watch, task::JoinHandle};
 
 enum Command {
     Serve,
+    Work,
     Migrate,
     GrantRole { email: String, role: String },
     AttachPolicy { role: String, policy: String },
@@ -44,6 +55,7 @@ impl Command {
         let mut args = std::env::args().skip(1);
         Ok(match args.next().as_deref() {
             None | Some("serve") => Self::Serve,
+            Some("work") => Self::Work,
             Some("migrate") => Self::Migrate,
             Some("grant-role") => match (args.next(), args.next()) {
                 (Some(email), Some(role)) => Self::GrantRole { email, role },
@@ -58,7 +70,7 @@ impl Command {
                 _ => bail!("usage: bento detach-policy <role> <policy>"),
             },
             Some(other) => bail!(
-                "unknown command {other:?}; expected `serve` (default), `migrate`, \
+                "unknown command {other:?}; expected `serve` (default), `work`, `migrate`, \
                  `grant-role <email> <role>`, `attach-policy <role> <policy>` or \
                  `detach-policy <role> <policy>`"
             ),
@@ -104,6 +116,9 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
+    if matches!(command, Command::Serve | Command::Work) {
+        check_file_storage(config)?;
+    }
     let resources = Resources::connect(config)
         .await
         .context("connecting to the databases")?;
@@ -135,22 +150,71 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
             let modules = modules(config, &resources).await?;
             serve(modules, resources, config).await
         }
+        Command::Work => {
+            let modules = modules(config, &resources).await?;
+            work(&modules, config).await
+        }
     }
 }
 
 /// The modules, wired to their databases and caches, and to the configured
-/// mail transport and file storage. Installs the built-in roles and
-/// policies.
+/// mail transport, file storage and job queue. Installs the built-in roles
+/// and policies.
 async fn modules(config: &Config, resources: &Resources) -> anyhow::Result<Modules> {
     let settings = Settings::from_config(config)?;
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     Modules::postgres(
         resources,
         email_sender(config)?,
         blob_store(config)?,
+        job_queue(config, resources, clock.clone()).await?,
         &settings,
-        Arc::new(SystemClock),
+        clock,
     )
     .await
+}
+
+/// Stops `serve` and `work` before they start when they could not store
+/// files, rather than let each upload fail. The one-off commands store no
+/// files, and must also run where nothing can be written, such as a
+/// read-only container without a volume, so they do not check.
+fn check_file_storage(config: &Config) -> anyhow::Result<()> {
+    if let FileStorage::Local { dir } = &config.files.storage {
+        LocalBlobStore::new(dir).check_writable().with_context(|| {
+            format!(
+                "FILES_LOCAL_DIR {} cannot be written. Mount a writable volume there, or \
+                     keep files in S3 (FILES_STORAGE=s3)",
+                dir.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Where jobs wait for a worker: `JOBS_QUEUE`. Every queue passes the same
+/// contract, so choosing another changes nothing else. Dead jobs stay in
+/// the jobs module's database whatever the queue.
+async fn job_queue(
+    config: &Config,
+    resources: &Resources,
+    clock: Arc<dyn Clock>,
+) -> anyhow::Result<Arc<dyn JobQueue>> {
+    Ok(match &config.jobs.queue {
+        JobQueueConfig::Postgres => Arc::new(PgJobQueue::new(resources.module("jobs")?.database)),
+        JobQueueConfig::Sqs { queue_url } => {
+            Arc::new(SqsJobQueue::from_env(queue_url.clone(), clock).await)
+        }
+        JobQueueConfig::RabbitMq { broker, queue } => Arc::new(
+            RabbitJobQueue::connect(&broker.url, queue.clone(), clock)
+                .await
+                .with_context(|| {
+                    format!(
+                        "opening the job queue {queue} on RabbitMQ ({})",
+                        broker.variable
+                    )
+                })?,
+        ),
+    })
 }
 
 /// How email leaves: `MAIL_TRANSPORT`. The notifications module sees only
@@ -193,10 +257,7 @@ fn email_sender(config: &Config) -> anyhow::Result<Arc<dyn EmailSender>> {
 /// changes nothing else; every store passes the same contract.
 fn blob_store(config: &Config) -> anyhow::Result<Arc<dyn BlobStore>> {
     Ok(match &config.files.storage {
-        FileStorage::Local { dir } => Arc::new(
-            LocalBlobStore::new(dir)
-                .with_context(|| format!("creating FILES_LOCAL_DIR {}", dir.display()))?,
-        ),
+        FileStorage::Local { dir } => Arc::new(LocalBlobStore::new(dir)),
         FileStorage::S3(s3) => Arc::new(
             S3BlobStore::from_env(&S3Settings {
                 bucket: s3.bucket.clone(),
@@ -208,7 +269,57 @@ fn blob_store(config: &Config) -> anyhow::Result<Arc<dyn BlobStore>> {
     })
 }
 
-/// Serves HTTP and delivers notifications until Ctrl-C or SIGTERM.
+/// The background workers, running until `stopped` turns true: the one
+/// that runs the modules' jobs, and the one that delivers the email
+/// outbox. Each instance may run them; leases keep two instances from
+/// doing the same work.
+fn start_workers(
+    modules: &Modules,
+    config: &Config,
+    stopped: &watch::Receiver<bool>,
+) -> Vec<(&'static str, JoinHandle<()>)> {
+    let jobs = Worker::new(
+        &modules.jobs,
+        modules.job_handlers.clone(),
+        config.workers.job_concurrency,
+    );
+    tracing::info!(
+        concurrency = config.workers.job_concurrency.get(),
+        "running background jobs"
+    );
+    vec![
+        ("the job worker", tokio::spawn(jobs.run(stopped.clone()))),
+        (
+            "the notification worker",
+            tokio::spawn(deliver_notifications(
+                modules.notifications.deliver_due.clone(),
+                stopped.clone(),
+            )),
+        ),
+    ]
+}
+
+/// Waits for each of `workers` to end what it has in hand.
+async fn stop_workers(workers: Vec<(&'static str, JoinHandle<()>)>) -> anyhow::Result<()> {
+    for (name, worker) in workers {
+        worker.await.with_context(|| format!("{name} crashed"))?;
+    }
+    Ok(())
+}
+
+/// Runs the background workers, and nothing else, until Ctrl-C or SIGTERM.
+async fn work(modules: &Modules, config: &Config) -> anyhow::Result<()> {
+    let (stop, stopped) = watch::channel(false);
+    let workers = start_workers(modules, config, &stopped);
+    shutdown_signal().await;
+    stop.send_replace(true);
+    stop_workers(workers).await?;
+    tracing::info!("stopped");
+    Ok(())
+}
+
+/// Serves HTTP, and runs the background workers unless `APP_RUN_WORKERS`
+/// is false, until Ctrl-C or SIGTERM.
 async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyhow::Result<()> {
     // A cache only saves work: without one, the server is slower, not
     // broken, so it serves anyway.
@@ -220,10 +331,12 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
     }
 
     let (stop, stopped) = watch::channel(false);
-    let worker = tokio::spawn(deliver_notifications(
-        modules.notifications.deliver_due.clone(),
-        stopped,
-    ));
+    let workers = if config.workers.with_server {
+        start_workers(&modules, config, &stopped)
+    } else {
+        tracing::info!("background workers off (APP_RUN_WORKERS=false): run `bento work`");
+        Vec::new()
+    };
 
     let client_ip = match &config.http.client_ip_header {
         None => ClientIp::Peer,
@@ -256,7 +369,7 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
     })
     .await
     .context("serving HTTP")?;
-    worker.await.context("the notification worker crashed")?;
+    stop_workers(workers).await?;
     tracing::info!("stopped");
     Ok(())
 }
@@ -272,7 +385,7 @@ async fn grant_role(modules: &Modules, email: &str, role: &str) -> anyhow::Resul
     modules
         .access
         .assign_role
-        .execute(&Actor::system(), user.id, role)
+        .execute(&Actor::system(), Principal::User(user.id), role)
         .await
         .with_context(|| format!("giving {email} the {role:?} role"))?;
     println!("{email} has the {role} role, from their next request.");

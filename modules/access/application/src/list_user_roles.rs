@@ -1,40 +1,52 @@
 use std::sync::Arc;
 
-use access_domain::{
-    RoleRepository,
-    authorization::{self, LIST_USER_ROLES},
-};
+use access_domain::{KnownPrincipals, Principal, RoleRepository, authorization::LIST_USER_ROLES};
 use kernel::{Actor, AppError, Authorizer};
-use uuid::Uuid;
 
 use crate::RoleView;
+use crate::lookup::known_principal;
 
-/// The roles a user was given, by name; `authenticated`, which every
-/// signed-in user holds, is not listed. Needs `access:ListUserRoles` on
-/// `users:user/<id>`: the built-in `AccessSelfService` policy lets every
-/// user list their own.
+/// The roles a user or a service account was given, by name, without the
+/// implicit ones. Needs `access:ListUserRoles` on the principal,
+/// `urn:bento::users:user/<id>` or `urn:bento::identity:service-account/<id>`: the built-in
+/// `AccessSelfService` policy lets every user list their own.
 #[derive(Clone)]
 pub struct ListUserRoles {
     authorizer: Arc<dyn Authorizer>,
     roles: Arc<dyn RoleRepository>,
+    principals: Arc<dyn KnownPrincipals>,
 }
 
 impl ListUserRoles {
-    pub fn new(authorizer: Arc<dyn Authorizer>, roles: Arc<dyn RoleRepository>) -> Self {
-        Self { authorizer, roles }
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        roles: Arc<dyn RoleRepository>,
+        principals: Arc<dyn KnownPrincipals>,
+    ) -> Self {
+        Self {
+            authorizer,
+            roles,
+            principals,
+        }
     }
 
-    pub async fn execute(&self, actor: &Actor, user_id: Uuid) -> Result<Vec<RoleView>, AppError> {
+    pub async fn execute(
+        &self,
+        actor: &Actor,
+        principal: Principal,
+    ) -> Result<Vec<RoleView>, AppError> {
         self.authorizer
-            .authorize(actor, &LIST_USER_ROLES.on(authorization::user(user_id)))
+            .authorize(actor, &LIST_USER_ROLES.on(principal.resource()))
             .await?;
-        let roles = self.roles.roles_of(user_id).await?;
+        known_principal(self.principals.as_ref(), principal).await?;
+        let roles = self.roles.roles_of(principal.id()).await?;
         Ok(roles.iter().map(RoleView::from).collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use access_domain::Principal;
     use kernel::Actor;
 
     use crate::testing::Harness;
@@ -46,7 +58,12 @@ mod tests {
         let ada_id = ada.user_id().unwrap();
         let bob = harness.user_with(&[]).await;
         let admin = harness.user_with(&["admin"]).await;
-        let list = |actor| harness.use_cases.list_user_roles.execute(actor, ada_id);
+        let list = |actor| {
+            harness
+                .use_cases
+                .list_user_roles
+                .execute(actor, Principal::User(ada_id))
+        };
 
         let own: Vec<String> = list(&ada)
             .await

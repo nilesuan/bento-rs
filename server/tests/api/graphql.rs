@@ -1,6 +1,7 @@
 //! The same use cases over GraphQL.
 
-use serde_json::json;
+use axum::http::StatusCode;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::support::{PASSWORD, TestApp, TestUser};
@@ -161,6 +162,41 @@ async fn a_missing_user_is_null_not_an_error() {
 }
 
 #[tokio::test]
+async fn support_reads_another_users_profile_and_orders_and_a_customer_cannot() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    let support = app.user_with_role("support@example.com", "support").await;
+    app.graphql_as(
+        &ada,
+        "mutation { placeOrder(input: { totalCents: 1500 }) { id } }",
+        json!({}),
+    )
+    .await;
+    let profile = "query($id: UUID!) { user(id: $id) { email } }";
+    let orders = "query($id: UUID!) { orders(customerId: $id) { nodes { totalCents } } }";
+    let ada_id = json!({ "id": ada.id });
+
+    let read = app.graphql_as(&support, profile, ada_id.clone()).await;
+    let listed = app.graphql_as(&support, orders, ada_id.clone()).await;
+    assert!(read.get("errors").is_none(), "{read}");
+    assert_eq!(read["data"]["user"]["email"], "ada@example.com");
+    assert!(listed.get("errors").is_none(), "{listed}");
+    assert_eq!(listed["data"]["orders"]["nodes"][0]["totalCents"], 1500);
+
+    let hidden = app.graphql_as(&bob, profile, ada_id.clone()).await;
+    let refused = app.graphql_as(&bob, orders, ada_id).await;
+    assert!(
+        hidden["data"]["user"].is_null(),
+        "another customer's profile is hidden: {hidden}"
+    );
+    assert_eq!(
+        refused["errors"][0]["extensions"]["reason"], "authorization.denied",
+        "{refused}"
+    );
+}
+
+#[tokio::test]
 async fn the_session_flows_work_over_graphql() {
     let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
@@ -202,4 +238,103 @@ async fn the_session_flows_work_over_graphql() {
         after["errors"][0]["extensions"]["reason"],
         "identity.invalid_refresh_token"
     );
+}
+
+#[tokio::test]
+async fn a_request_runs_one_costly_field_whatever_its_aliases() {
+    let app = TestApp::in_memory().await;
+    app.sign_up("ada@example.com").await;
+    let sent = app.emails().await.len();
+
+    let response = app
+        .graphql(
+            r#"mutation {
+                first: requestPasswordReset(email: "ada@example.com")
+                second: requestPasswordReset(email: "ada@example.com")
+                third: requestPasswordReset(email: "ada@example.com")
+            }"#,
+            json!({}),
+        )
+        .await;
+
+    let error = &response["errors"][0];
+    assert_eq!(error["path"], json!(["second"]), "{response}");
+    assert_eq!(error["extensions"]["code"], "BAD_USER_INPUT");
+    assert_eq!(
+        error["extensions"]["reason"],
+        "graphql.too_many_costly_fields"
+    );
+    assert_eq!(app.emails().await.len(), sent + 1, "one link, not three");
+}
+
+#[tokio::test]
+async fn a_batch_tries_one_password() {
+    let app = TestApp::in_memory().await;
+    app.sign_up("ada@example.com").await;
+    let sign_in = |password: &str| {
+        json!({
+            "query": "mutation($input: SignInInput!) { signIn(input: $input) { userId } }",
+            "variables": { "input": { "email": "ada@example.com", "password": password } },
+        })
+    };
+    let guesses: Vec<Value> = ["guess number one", "guess number two", PASSWORD]
+        .into_iter()
+        .map(sign_in)
+        .collect();
+
+    let response = app.post_raw("/graphql", &json!(guesses).to_string()).await;
+
+    assert_eq!(response.status, StatusCode::OK);
+    let refused = response
+        .body
+        .as_array()
+        .expect("a response for each operation")
+        .iter()
+        .filter(|one| one["errors"][0]["extensions"]["reason"] == "graphql.too_many_costly_fields")
+        .count();
+    assert_eq!(refused, 2, "{}", response.body);
+}
+
+#[tokio::test]
+async fn a_batch_holds_up_to_ten_operations() {
+    let app = TestApp::in_memory().await;
+    let batch = |len: usize| json!(vec![json!({ "query": "{ __typename }" }); len]).to_string();
+
+    let ten = app.post_raw("/graphql", &batch(10)).await;
+    let eleven = app.post_raw("/graphql", &batch(11)).await;
+
+    assert_eq!(ten.status, StatusCode::OK);
+    assert_eq!(ten.body.as_array().map(Vec::len), Some(10));
+    assert_eq!(eleven.status, StatusCode::PAYLOAD_TOO_LARGE, "{eleven:?}");
+    assert_eq!(eleven.body["code"], "graphql.batch_too_long");
+}
+
+#[tokio::test]
+async fn a_body_over_two_megabytes_is_refused_unread() {
+    let app = TestApp::in_memory().await;
+    let padding = " ".repeat(2 * 1024 * 1024);
+    let body = json!({ "query": format!("{{ __typename }}{padding}") }).to_string();
+
+    let response = app.post_raw("/graphql", &body).await;
+
+    assert_eq!(
+        response.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{response:?}"
+    );
+    assert_eq!(response.body["code"], "request.too_large");
+}
+
+#[tokio::test]
+async fn a_body_that_is_not_graphql_gets_a_problem_response() {
+    let app = TestApp::in_memory().await;
+
+    let response = app.post_raw("/graphql", "{ \"query\": ").await;
+
+    assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        response.content_type.as_deref(),
+        Some("application/problem+json")
+    );
+    assert_eq!(response.body["code"], "request.invalid_body");
 }

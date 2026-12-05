@@ -9,7 +9,7 @@ use users_domain::{
 use crate::UserView;
 
 /// Lists users, a page at a time, newest first. Needs `users:ListUsers` on
-/// `users:user/*`.
+/// `urn:bento::users:user/*`.
 #[derive(Clone)]
 pub struct ListUsers {
     authorizer: Arc<dyn Authorizer>,

@@ -2,13 +2,17 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "ReadPoliciesAndRoles",
+      "Sid": "ReadPoliciesRolesAndGroups",
       "Effect": "Allow",
       "Action": [
         "access:ListPolicies",
         "access:GetPolicy",
         "access:ListRoles",
-        "access:ListUserRoles"
+        "access:ListUserRoles",
+        "access:ListGroups",
+        "access:ListGroupMembers",
+        "access:ListUserGroups",
+        "access:ListUserPolicies"
       ],
       "Resource": "*"
     }
