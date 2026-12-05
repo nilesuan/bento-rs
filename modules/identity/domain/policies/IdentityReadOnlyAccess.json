@@ -9,7 +9,7 @@
         "identity:GetServiceAccount",
         "identity:ListClientSecrets"
       ],
-      "Resource": "identity:service-account/*"
+      "Resource": "urn:bento::identity:service-account/*"
     }
   ]
 }

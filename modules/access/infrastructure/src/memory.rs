@@ -4,8 +4,9 @@ use std::{
 };
 
 use access_domain::{
-    AccessError, CallerPolicies, GrantRepository, Group, GroupName, GroupRepository, Member,
-    Policy, PolicyName, PolicyRepository, PolicySource, Role, RoleName, RoleRepository,
+    AccessError, CallerPolicies, GrantRepository, Group, GroupId, GroupName, GroupRepository,
+    Member, Policy, PolicyName, PolicyRepository, PolicySource, Role, RoleId, RoleName,
+    RoleRepository,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -32,8 +33,7 @@ struct State {
     roles: BTreeMap<RoleName, StoredRole>,
     attachments: BTreeSet<(RoleName, PolicyName)>,
     assignments: BTreeSet<(Uuid, RoleName)>,
-    /// Each group's description.
-    groups: BTreeMap<GroupName, String>,
+    groups: BTreeMap<GroupName, StoredGroup>,
     group_roles: BTreeSet<(GroupName, RoleName)>,
     group_policies: BTreeSet<(GroupName, PolicyName)>,
     /// When each member was added to each group.
@@ -43,8 +43,24 @@ struct State {
 
 #[derive(Debug, Clone)]
 struct StoredRole {
+    id: RoleId,
     description: String,
     built_in: bool,
+}
+
+#[derive(Debug, Clone)]
+struct StoredGroup {
+    id: GroupId,
+    description: String,
+}
+
+/// A name is unique, as in Postgres: saving another id under a name that
+/// is taken fails, as a request that lost a race to create it does.
+fn same_id<Id: PartialEq>(stored: Option<Id>, saved: Id) -> Result<(), AppError> {
+    match stored {
+        Some(stored) if stored != saved => Err(AccessError::ChangedConcurrently.into()),
+        _ => Ok(()),
+    }
 }
 
 impl InMemoryAccessStore {
@@ -59,7 +75,7 @@ impl InMemoryAccessStore {
 
 impl State {
     fn group(&self, name: &GroupName) -> Option<Group> {
-        let description = self.groups.get(name)?;
+        let stored = self.groups.get(name)?;
         let roles = self
             .group_roles
             .iter()
@@ -73,8 +89,9 @@ impl State {
             .map(|(_, policy)| policy.clone())
             .collect();
         Some(Group::restore(
+            stored.id,
             name.clone(),
-            description.clone(),
+            stored.description.clone(),
             roles,
             policies,
         ))
@@ -106,6 +123,7 @@ impl State {
             .map(|(_, policy)| policy.clone())
             .collect();
         Some(Role::restore(
+            stored.id,
             name.clone(),
             stored.description.clone(),
             stored.built_in,
@@ -126,9 +144,12 @@ impl PolicyRepository for InMemoryAccessStore {
 
     async fn save(&self, policy: &Policy) -> Result<(), AppError> {
         let mut state = self.write();
-        let policy = match state.policies.get(policy.name()) {
+        let stored = state.policies.get(policy.name());
+        same_id(stored.map(Policy::id), policy.id())?;
+        let policy = match stored {
             // An upsert keeps the first creation time, as in Postgres.
             Some(stored) => Policy::restore(
+                policy.id(),
                 policy.name().clone(),
                 policy.description().to_owned(),
                 policy.document().clone(),
@@ -238,12 +259,51 @@ impl RoleRepository for InMemoryAccessStore {
     }
 
     async fn save(&self, role: &Role) -> Result<(), AppError> {
-        self.write().roles.insert(
+        let mut state = self.write();
+        same_id(
+            state.roles.get(role.name()).map(|stored| stored.id),
+            role.id(),
+        )?;
+        state.roles.insert(
             role.name().clone(),
             StoredRole {
+                id: role.id(),
                 description: role.description().to_owned(),
                 built_in: role.is_built_in(),
             },
+        );
+        Ok(())
+    }
+
+    async fn install(
+        &self,
+        role: &Role,
+        policies: &[PolicyName],
+        _at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let mut state = self.write();
+        same_id(
+            state.roles.get(role.name()).map(|stored| stored.id),
+            role.id(),
+        )?;
+        if policies
+            .iter()
+            .any(|policy| !state.policies.contains_key(policy))
+        {
+            return Err(AccessError::UnknownPolicy.into());
+        }
+        state.roles.insert(
+            role.name().clone(),
+            StoredRole {
+                id: role.id(),
+                description: role.description().to_owned(),
+                built_in: role.is_built_in(),
+            },
+        );
+        state.attachments.extend(
+            policies
+                .iter()
+                .map(|policy| (role.name().clone(), policy.clone())),
         );
         Ok(())
     }
@@ -329,9 +389,18 @@ impl GroupRepository for InMemoryAccessStore {
     }
 
     async fn save(&self, group: &Group) -> Result<(), AppError> {
-        self.write()
-            .groups
-            .insert(group.name().clone(), group.description().to_owned());
+        let mut state = self.write();
+        same_id(
+            state.groups.get(group.name()).map(|stored| stored.id),
+            group.id(),
+        )?;
+        state.groups.insert(
+            group.name().clone(),
+            StoredGroup {
+                id: group.id(),
+                description: group.description().to_owned(),
+            },
+        );
         Ok(())
     }
 

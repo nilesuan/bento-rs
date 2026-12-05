@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::{AccessError, PolicyName, policy::check_description};
+use crate::{AccessError, PolicyName, RoleId, id::built_in_id, policy::check_description};
 
 /// A role's name: lower-case letters, digits and underscores, starting with
 /// a letter, at most 63 characters. Matches the check in the migration.
@@ -66,6 +66,7 @@ impl fmt::Display for RoleName {
 /// admins may attach and detach their policies and give them to users.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Role {
+    id: RoleId,
     name: RoleName,
     description: String,
     built_in: bool,
@@ -81,6 +82,7 @@ impl Role {
         }
         check_description(description)?;
         Ok(Self {
+            id: RoleId::generate(),
             name,
             description: description.to_owned(),
             built_in: false,
@@ -88,9 +90,11 @@ impl Role {
         })
     }
 
-    /// A role that ships with the code.
+    /// A role that ships with the code. Its id comes from its name, so
+    /// that it is the same wherever it is installed.
     pub fn built_in(name: RoleName, description: &str) -> Self {
         Self {
+            id: RoleId::from_uuid(built_in_id("role", name.as_str())),
             name,
             description: description.to_owned(),
             built_in: true,
@@ -100,6 +104,7 @@ impl Role {
 
     /// Rebuilds a role from storage. For repository adapters only.
     pub fn restore(
+        id: RoleId,
         name: RoleName,
         description: String,
         built_in: bool,
@@ -108,6 +113,7 @@ impl Role {
         policies.sort();
         policies.dedup();
         Self {
+            id,
             name,
             description,
             built_in,
@@ -137,6 +143,10 @@ impl Role {
             None => self.built_in = false,
         }
         before != (self.built_in, self.description.clone())
+    }
+
+    pub fn id(&self) -> RoleId {
+        self.id
     }
 
     pub fn name(&self) -> &RoleName {
@@ -198,6 +208,18 @@ mod tests {
             Err(AccessError::BuiltInRole)
         );
         assert!(Role::create(RoleName::parse("auditor").unwrap(), "Reads logs.").is_ok());
+    }
+
+    #[test]
+    fn a_built_in_role_has_the_same_id_wherever_it_is_installed() {
+        let name = || RoleName::parse("support").unwrap();
+        let built_in = Role::built_in(name(), "Support staff.");
+
+        assert_eq!(built_in.id(), Role::built_in(name(), "Anything").id());
+        assert_ne!(
+            Role::create(name(), "").unwrap().id(),
+            Role::create(name(), "").unwrap().id()
+        );
     }
 
     #[test]

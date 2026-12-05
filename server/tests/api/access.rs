@@ -22,6 +22,9 @@ async fn admins_see_every_role_and_policy_and_nobody_else_does() {
     assert_eq!(
         roles.body[2],
         json!({
+            // A built-in role's id comes from its name: it is the same
+            // wherever the role is installed.
+            "id": "719c65b9-28af-80f0-9d8b-a34b807095a1",
             "name": "authenticated",
             "description": "Every signed-in user holds it, without being given it.",
             "builtIn": true,
@@ -180,7 +183,7 @@ async fn policies_admins_write_apply_at_once_and_a_deny_wins() {
         &admin,
         "auditor",
         "ListEveryone",
-        json!({ "Statement": { "Effect": "Allow", "Action": "users:ListUsers", "Resource": "users:user/*" } }),
+        json!({ "Statement": { "Effect": "Allow", "Action": "users:ListUsers", "Resource": "urn:bento::users:user/*" } }),
     )
     .await;
     let assigned = app
@@ -204,7 +207,7 @@ async fn policies_admins_write_apply_at_once_and_a_deny_wins() {
     assert_eq!(denied.status, StatusCode::FORBIDDEN);
     assert_eq!(
         denied.body["detail"],
-        "you may not perform users:ListUsers on users:user/*: a policy denies it"
+        "you may not perform users:ListUsers on urn:bento::users:user/*: a policy denies it"
     );
 }
 
@@ -439,9 +442,17 @@ async fn a_group_gives_its_members_its_roles_and_policies_from_the_next_request(
         )
         .await;
     assert_eq!(created.status, StatusCode::OK, "{created:?}");
+    let id = created.body["id"].as_str().unwrap_or_default();
+    assert!(Uuid::parse_str(id).is_ok(), "{created:?}");
     assert_eq!(
         created.body,
-        json!({ "name": "auditors", "description": "Audits.", "roles": [], "policies": [] })
+        json!({
+            "id": id,
+            "name": "auditors",
+            "description": "Audits.",
+            "roles": [],
+            "policies": []
+        })
     );
     let given = app
         .put_as(&admin, "/api/v1/groups/auditors/roles/support")
@@ -480,7 +491,14 @@ async fn a_group_gives_its_members_its_roles_and_policies_from_the_next_request(
     let groups = app.get_as(&admin, "/api/v1/groups").await;
     assert_eq!(
         groups.body,
-        json!([{ "name": "auditors", "description": "Audits.", "roles": [], "policies": ["ListEveryone"] }])
+        json!([{
+            "id": id,
+            "name": "auditors",
+            "description": "Audits.",
+            "roles": [],
+            "policies": ["ListEveryone"]
+        }]),
+        "the group keeps its id"
     );
     let in_use = app.delete_as(&admin, "/api/v1/policies/ListEveryone").await;
     assert_eq!(in_use.status, StatusCode::CONFLICT);

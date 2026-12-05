@@ -50,7 +50,7 @@ async fn deliver_batch(
                     sent = report.sent,
                     retrying = report.retrying,
                     failed = report.failed,
-                    "delivered notifications"
+                    "notification delivery run"
                 );
             }
             Some(report)

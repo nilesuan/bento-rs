@@ -13,7 +13,7 @@ use crate::lookup::existing_group;
 /// next request, it no longer holds the group's roles, and the group's
 /// policies no longer apply to it. Removing a principal that is not a
 /// member changes nothing. Needs `access:RemoveGroupMember` on
-/// `access:group/<name>`.
+/// `urn:bento::access:group/<name>`.
 #[derive(Clone)]
 pub struct RemoveGroupMember {
     authorizer: Arc<dyn Authorizer>,

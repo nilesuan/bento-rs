@@ -8,9 +8,12 @@
 //! release. A person who has judged one of them safe says why in a
 //! `-- safe: <reason>` comment above it, and the check accepts it. Some
 //! rules take no such comment, because following them always costs little.
+//!
+//! It also holds new tables to the schema's own rule: every primary key is
+//! made of UUIDs (ADR 0028).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -39,8 +42,10 @@ pub struct Migration {
 pub struct Changes {
     /// New migrations, which the rules apply to.
     pub added: Vec<Migration>,
-    /// Migrations that the base already had, and that the change edits,
-    /// deletes or renames: never allowed.
+    /// Migrations that the base already had where the change left it, and
+    /// that the change edits, deletes or renames: never allowed. The base is
+    /// the branch releases are built from, so a migration that only another
+    /// pull request adds can still change (ADR 0027).
     pub edited: Vec<PathBuf>,
 }
 
@@ -92,6 +97,11 @@ pub fn all(root: &Path) -> Result<Vec<Migration>, String> {
 
 /// The migrations a change adds, and those it edits, compared with where
 /// it left `base`. Uncommitted and new files count.
+///
+/// A migration that `base` has now, though it did not when the change left
+/// it, is merged too: a pull request below this one, squashed or rebased
+/// onto `base` since. A copy of it that differs is an edit, and the same
+/// copy is no change.
 pub fn changes(root: &Path, base: &str) -> Result<Changes, String> {
     let fork = git(root, &["merge-base", base, "HEAD"])?;
     let fork = fork.trim();
@@ -102,19 +112,23 @@ pub fn changes(root: &Path, base: &str) -> Result<Changes, String> {
         let Some(module) = module_of(&path) else {
             continue;
         };
-        let in_base = git(
-            root,
-            &[
-                "cat-file",
-                "-e",
-                &format!("{fork}:{prefix}{}", path.display()),
-            ],
-        )
-        .is_ok();
-        if in_base {
+        let at = |commit: &str| format!("{commit}:{prefix}{}", path.display());
+        if git(root, &["cat-file", "-e", &at(fork)]).is_ok() {
             changes.edited.push(path);
-        } else if root.join(&path).exists() {
-            changes.added.push(Migration { path, module });
+            continue;
+        }
+        if !root.join(&path).exists() {
+            continue;
+        }
+        match git(root, &["rev-parse", "--verify", "--quiet", &at(base)]) {
+            Ok(merged) => {
+                let file = path.to_string_lossy();
+                let here = git(root, &["hash-object", "--", &file])?;
+                if merged.trim() != here.trim() {
+                    changes.edited.push(path);
+                }
+            }
+            Err(_) => changes.added.push(Migration { path, module }),
         }
     }
     Ok(changes)
@@ -297,6 +311,7 @@ impl File<'_> {
                 if !conditional {
                     self.created.insert(table.to_owned());
                 }
+                self.primary_key(statement, words, table, at + 1);
             }
         } else if words.is(at, "INDEX") {
             self.create_index(statement, words, at);
@@ -308,6 +323,74 @@ impl File<'_> {
             self.qualified(statement.line, table);
             if self.exists(table) {
                 self.needs_lock_timeout(statement.line, table);
+            }
+        }
+    }
+
+    /// Every table's primary key is made of UUIDs (ADR 0028): its own `id`,
+    /// or, for a table that links two others, the pair of their ids. `open`
+    /// is where the table's columns start.
+    fn primary_key(&mut self, statement: &Statement, words: &Words, table: &str, open: usize) {
+        // `AS SELECT`, `OF <type>` and `PARTITION OF` list no columns.
+        if !words.is(open, "(") {
+            return;
+        }
+        let mut types = BTreeMap::new();
+        let mut key = None;
+        for item in words.items(open) {
+            let at = if item.is(0, "CONSTRAINT") { 2 } else { 0 };
+            if item.is(at, "PRIMARY") && item.is(at + 1, "KEY") {
+                key = Some(item.names(at + 2));
+            } else if item.is(at, "LIKE") {
+                // The columns are another table's. So is its key, checked
+                // where that table was made, with `INCLUDING INDEXES` or
+                // `INCLUDING ALL`; a plain `LIKE` copies none.
+                let mut option = at + 2;
+                let mut copies_key = false;
+                while item.is(option, "INCLUDING") || item.is(option, "EXCLUDING") {
+                    if item.is(option + 1, "INDEXES") || item.is(option + 1, "ALL") {
+                        copies_key = item.is(option, "INCLUDING");
+                    }
+                    option += 2;
+                }
+                if copies_key {
+                    return;
+                }
+            } else if at == 0
+                && !["UNIQUE", "CHECK", "FOREIGN", "EXCLUDE"]
+                    .iter()
+                    .any(|word| item.is(0, word))
+                && let (Some(column), Some(kind)) = (item.get(0), item.get(1))
+            {
+                let column = column.to_lowercase();
+                if item.has_sequence(&["PRIMARY", "KEY"]) {
+                    key = Some(vec![column.clone()]);
+                }
+                types.insert(column, kind.to_lowercase());
+            }
+        }
+        let advice = "Give it `id UUID PRIMARY KEY`, a version 7 UUID from `Uuid::now_v7()`, \
+                      and make what callers look a row up by, such as a name or a hash, \
+                      `NOT NULL UNIQUE` beside it. A table that links two others is keyed by \
+                      the pair of their ids (ADR 0028).";
+        let Some(key) = key else {
+            self.report(
+                statement.line,
+                &format!("`{table}` has no primary key. {advice}"),
+            );
+            return;
+        };
+        for column in key {
+            if let Some(kind) = types.get(&column)
+                && kind != "uuid"
+            {
+                self.report(
+                    statement.line,
+                    &format!(
+                        "the primary key of `{table}` holds `{column}`, a `{kind}`, and every \
+                         primary key is made of UUIDs. {advice}"
+                    ),
+                );
             }
         }
     }
@@ -1223,6 +1306,42 @@ impl<'a> Words<'a> {
         !self.is(at, "NULL")
     }
 
+    /// The comma-separated items between the `(` at `open` and the `)`
+    /// that closes it, such as the columns and constraints of a table.
+    fn items(&self, open: usize) -> Vec<Words<'a>> {
+        let mut items = Vec::new();
+        let mut depth = 0usize;
+        let mut start = open + 1;
+        for at in open + 1..self.tokens.len() {
+            match self.tokens[at].as_str() {
+                "(" => depth += 1,
+                ")" if depth == 0 => {
+                    if start < at {
+                        items.push(Words::new(&self.tokens[start..at]));
+                    }
+                    return items;
+                }
+                ")" => depth -= 1,
+                "," if depth == 0 => {
+                    items.push(Words::new(&self.tokens[start..at]));
+                    start = at + 1;
+                }
+                _ => {}
+            }
+        }
+        items
+    }
+
+    /// The names listed in the parentheses at `open`, in lower case, as in
+    /// `PRIMARY KEY (role_id, policy_id)`.
+    fn names(&self, open: usize) -> Vec<String> {
+        self.items(open)
+            .iter()
+            .filter_map(|item| item.get(0))
+            .map(str::to_lowercase)
+            .collect()
+    }
+
     /// The comma-separated actions of an `ALTER TABLE`, from `from` on.
     fn actions(&self, from: usize) -> Vec<Words<'a>> {
         let mut actions = Vec::new();
@@ -1360,7 +1479,8 @@ mod tests {
         }
         passes(
             "SET LOCAL lock_timeout = '5s';\n\
-             CREATE TABLE users.sessions (user_id UUID NOT NULL REFERENCES users.users (id));",
+             CREATE TABLE users.sessions (\n  id UUID PRIMARY KEY,\n  \
+             user_id UUID NOT NULL REFERENCES users.users (id)\n);",
         );
         passes(
             "CREATE TABLE users.teams (id UUID PRIMARY KEY);\n\
@@ -1378,7 +1498,7 @@ mod tests {
             "SET LOCAL lock_timeout",
         );
         passes(
-            "CREATE TABLE users.notes (id INT);\n\
+            "CREATE TABLE users.notes (id UUID PRIMARY KEY);\n\
              CREATE OR REPLACE TRIGGER notes_touch BEFORE UPDATE ON users.notes \
              FOR EACH ROW EXECUTE FUNCTION users.touch();",
         );
@@ -1537,7 +1657,10 @@ mod tests {
             "-- safe: the table holds one row per role, a handful.\n\
              UPDATE users.roles SET description = '' WHERE description IS NULL;",
         );
-        passes("CREATE TABLE users.settings (id INT);\nUPDATE users.settings SET id = 1;");
+        passes(
+            "CREATE TABLE users.settings (id UUID PRIMARY KEY, value INT);\n\
+             UPDATE users.settings SET value = 1;",
+        );
     }
 
     #[test]
@@ -1561,10 +1684,60 @@ mod tests {
         passes(
             "/* DROP TABLE users.users; */\n\
              -- ALTER TABLE users.users DROP COLUMN name;\n\
-             CREATE TABLE users.notes (body TEXT DEFAULT 'DROP TABLE users.users; it''s fine');\n\
+             CREATE TABLE users.notes (\n  id UUID PRIMARY KEY,\n  \
+             body TEXT DEFAULT 'DROP TABLE users.users; it''s fine'\n);\n\
              CREATE FUNCTION users.touch() RETURNS trigger AS $body$\n\
              BEGIN UPDATE users.users SET name = 'x'; RETURN NEW; END;\n\
              $body$ LANGUAGE plpgsql;",
+        );
+    }
+
+    #[test]
+    fn every_primary_key_is_made_of_uuids() {
+        passes("CREATE TABLE users.teams (id UUID PRIMARY KEY, name TEXT NOT NULL UNIQUE);");
+        passes("CREATE TABLE IF NOT EXISTS users.teams (id uuid NOT NULL PRIMARY KEY);");
+        passes(
+            "CREATE TABLE users.teams (id UUID PRIMARY KEY);\n\
+             CREATE TABLE users.team_members (\n  \
+             team_id UUID NOT NULL REFERENCES users.teams (id),\n  \
+             user_id UUID NOT NULL,\n  \
+             CONSTRAINT team_members_pkey PRIMARY KEY (team_id, user_id)\n);",
+        );
+        // Their columns are another table's, or a query's, and so is the
+        // key when `LIKE` copies the indexes.
+        passes("CREATE TABLE users.teams_copy (LIKE users.users INCLUDING ALL);");
+        passes("CREATE TABLE users.teams_copy (LIKE users.users INCLUDING INDEXES);");
+        passes("CREATE TABLE users.archive (LIKE users.users, PRIMARY KEY (id));");
+        for like in [
+            "LIKE users.users",
+            "LIKE users.users INCLUDING DEFAULTS INCLUDING CONSTRAINTS",
+            "LIKE users.users INCLUDING ALL EXCLUDING INDEXES",
+        ] {
+            fails(
+                &format!("CREATE TABLE users.teams_copy ({like});"),
+                "`users.teams_copy` has no primary key",
+            );
+        }
+        fails(
+            "CREATE TABLE users.teams (name TEXT PRIMARY KEY);",
+            "the primary key of `users.teams` holds `name`, a `text`",
+        );
+        fails(
+            "CREATE TABLE users.teams (id BIGSERIAL PRIMARY KEY);",
+            "holds `id`, a `bigserial`",
+        );
+        fails(
+            "CREATE TABLE users.team_members (\n  team_id UUID NOT NULL,\n  \
+             role TEXT NOT NULL,\n  PRIMARY KEY (team_id, role)\n);",
+            "holds `role`, a `text`",
+        );
+        fails(
+            "CREATE TABLE users.teams (id UUID, name TEXT UNIQUE);",
+            "`users.teams` has no primary key",
+        );
+        fails(
+            "CREATE TABLE users.teams (name TEXT PRIMARY KEY);",
+            "`id UUID PRIMARY KEY`",
         );
     }
 
@@ -1641,14 +1814,14 @@ mod tests {
         ] {
             fails(
                 &format!(
-                    "CREATE TABLE users.scratch (id INT);\nSET LOCAL lock_timeout = '5s';\n\
+                    "CREATE TABLE users.scratch (id UUID PRIMARY KEY);\nSET LOCAL lock_timeout = '5s';\n\
                      {statement};"
                 ),
                 "of `users.users` removes data",
             );
         }
         passes(
-            "CREATE TABLE users.a (id INT);\nCREATE TABLE users.b (id INT);\n\
+            "CREATE TABLE users.a (id UUID PRIMARY KEY);\nCREATE TABLE users.b (id UUID PRIMARY KEY);\n\
              TRUNCATE users.a, users.b;",
         );
     }
@@ -1739,18 +1912,87 @@ mod tests {
         );
         // A quoted name keeps its case, so this table is not users.users.
         fails(
-            "CREATE TABLE users.\"Users\" (id INT);\n\
+            "CREATE TABLE users.\"Users\" (id UUID PRIMARY KEY);\n\
              ALTER TABLE users.users ADD COLUMN phone TEXT;",
             "SET LOCAL lock_timeout",
         );
         passes(
-            "CREATE TABLE users.\"Notes\" (id INT);\n\
+            "CREATE TABLE users.\"Notes\" (id UUID PRIMARY KEY);\n\
              ALTER TABLE users.\"Notes\" ADD COLUMN body TEXT NOT NULL;",
         );
         passes(
-            "CREATE TABLE Users.Notes (id INT);\n\
+            "CREATE TABLE Users.Notes (id UUID PRIMARY KEY);\n\
              ALTER TABLE USERS.notes ADD COLUMN body TEXT NOT NULL;",
         );
+    }
+
+    /// The pull request below this one was squashed onto `main` after this
+    /// one left it, so the fork predates its migration.
+    #[test]
+    fn a_migration_squashed_onto_the_base_since_is_merged() {
+        let root = std::env::temp_dir().join(format!("bento-squash-{}", std::process::id()));
+        let migrations = "modules/users/infrastructure/migrations";
+        fs::create_dir_all(root.join(migrations)).unwrap();
+        let run = |args: &[&str]| {
+            let mut all = vec![
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ];
+            all.extend_from_slice(args);
+            git(&root, &all).unwrap();
+        };
+        let write = |name: &str, sql: &str| {
+            fs::write(root.join(migrations).join(name), sql).unwrap();
+        };
+        let first = "20270101000000_first.sql";
+        let second = "20270102000000_second.sql";
+        run(&["init", "-q", "-b", "main"]);
+        fs::write(root.join("README"), "").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "start"]);
+        run(&["checkout", "-q", "-b", "lower"]);
+        write(first, "CREATE TABLE users.a (id UUID PRIMARY KEY);\n");
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "lower"]);
+        run(&["checkout", "-q", "-b", "upper"]);
+        write(
+            first,
+            "CREATE TABLE users.a (id UUID PRIMARY KEY, b TEXT);\n",
+        );
+        write(second, "CREATE TABLE users.c (id UUID PRIMARY KEY);\n");
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "upper"]);
+        // Squash the lower one onto main, as it was then.
+        run(&["checkout", "-q", "main"]);
+        run(&["checkout", "-q", "lower", "--", "."]);
+        run(&["commit", "-q", "-m", "lower, squashed"]);
+        run(&["checkout", "-q", "upper"]);
+
+        let rewritten = changes(&root, "main").unwrap();
+        // The upper one no longer rewrites it.
+        run(&[
+            "checkout",
+            "-q",
+            "main",
+            "--",
+            &format!("{migrations}/{first}"),
+        ]);
+        let kept = changes(&root, "main").unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        let in_dir = |name: &str| Path::new(migrations).join(name);
+        assert_eq!(rewritten.edited, vec![in_dir(first)]);
+        let added = |changes: &Changes| -> Vec<PathBuf> {
+            changes.added.iter().map(|m| m.path.clone()).collect()
+        };
+        assert_eq!(added(&rewritten), vec![in_dir(second)]);
+        // The same copy as main's is no change.
+        assert!(kept.edited.is_empty(), "{:?}", kept.edited);
+        assert_eq!(added(&kept), vec![in_dir(second)]);
     }
 
     #[test]

@@ -75,6 +75,7 @@ base64.workspace = true
 http-body-util.workspace = true
 identity-infrastructure = { workspace = true, features = ["testing"] }
 kernel = { workspace = true, features = ["testing"] }
+tempfile.workspace = true
 # A tracer and a meter that keep what they record.
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tracing-opentelemetry.workspace = true

@@ -158,11 +158,11 @@ Every `bento` command but `migrate` starts the modules, so it reads the provider
 Users who already exist, from `AUTH_PROVIDER=builtin` or from another provider, have no link to their new identity: their first call would be refused with `users.email_taken`. First run the new release's `bento migrate`, still with the old `AUTH_PROVIDER`, so that `identity.external_identities` exists. Import the users into the provider, then link each identity to its user before switching:
 
 ```sql
-INSERT INTO identity.external_identities (issuer, subject, user_id, linked_at)
-VALUES ('https://securetoken.google.com/my-project', '<their subject at the provider>', '<their id in users.users>', now());
+INSERT INTO identity.external_identities (id, issuer, subject, user_id, linked_at)
+VALUES (uuidv7(), 'https://securetoken.google.com/my-project', '<their subject at the provider>', '<their id in users.users>', now());
 ```
 
-Most providers can import users in bulk and report the subject that each one gets. Some let you choose it: in Firebase, the UID can be the user's ID here. Passwords are stored as Argon2id hashes in `identity.credentials`. Whether a provider can import them varies; if it cannot, users set a new password at the provider.
+`uuidv7()` is Postgres 18's: the link's own key ([ADR 0028](../adr/0028-uuid-primary-keys.md)). Most providers can import users in bulk and report the subject that each one gets. Some let you choose it: in Firebase, the UID can be the user's ID here. Passwords are stored as Argon2id hashes in `identity.credentials`. Whether a provider can import them varies; if it cannot, users set a new password at the provider.
 
 Going back to `builtin` works the other way round: the users are still here, and those without a password set one with a password reset (`POST /api/v1/auth/request-password-reset`). Correct their addresses before you switch. An address is copied from the provider once, when the user is created, so one that changed at the provider is stale here, and whoever holds the old address could set the account's password with a reset. Compare `users.users` with the provider's export, and update each address that differs.
 

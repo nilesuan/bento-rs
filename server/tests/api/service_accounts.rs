@@ -107,6 +107,11 @@ async fn a_service_account_does_what_its_roles_allow() {
     .await;
     assert_eq!(response.status, StatusCode::OK, "{response:?}");
     assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+    // The Basic credentials were accepted: no challenge reports them.
+    assert!(
+        !response.headers.contains_key(header::WWW_AUTHENTICATE),
+        "{response:?}"
+    );
     assert_eq!(response.body["token_type"], "Bearer");
     assert_eq!(response.body["expires_in"], 900);
     let worker = signed_in(&app, &account.id, &account.client_secret).await;

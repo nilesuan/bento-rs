@@ -139,7 +139,7 @@ mod tests {
     #[tokio::test]
     async fn denies_what_no_policy_allows_except_to_the_system() {
         let harness = Harness::new().await;
-        let request = GET_ORDER.on("orders:order/1");
+        let request = GET_ORDER.on("urn:bento::orders:order/1");
 
         assert_eq!(
             decide(&harness, &Actor::system(), &request).await,
@@ -162,8 +162,8 @@ mod tests {
         let admin = harness.user_with(&["admin"]).await;
 
         for request in [
-            GET_ORDER.on("orders:order/1"),
-            Action::new("access:PutPolicy").on("access:policy/Anything"),
+            GET_ORDER.on("urn:bento::orders:order/1"),
+            Action::new("access:PutPolicy").on("urn:bento::access:policy/Anything"),
         ] {
             assert_eq!(decide(&harness, &admin, &request).await, Decision::Allow);
         }
@@ -174,7 +174,7 @@ mod tests {
         let harness = Harness::new().await;
         let reads = json!({ "Statement": { "Effect": "Allow", "Action": "orders:GetOrder", "Resource": "*" } });
         grant(&harness, "anonymous", "PublicOrders", reads).await;
-        let request = GET_ORDER.on("orders:order/1");
+        let request = GET_ORDER.on("urn:bento::orders:order/1");
 
         assert_eq!(
             decide(&harness, &Actor::anonymous(), &request).await,
@@ -202,11 +202,21 @@ mod tests {
         let careful_admin = harness.user_with(&["admin", "careful"]).await;
 
         assert_eq!(
-            decide(&harness, &careful_admin, &CANCEL_ORDER.on("orders:order/1")).await,
+            decide(
+                &harness,
+                &careful_admin,
+                &CANCEL_ORDER.on("urn:bento::orders:order/1")
+            )
+            .await,
             Decision::ExplicitDeny
         );
         assert_eq!(
-            decide(&harness, &careful_admin, &GET_ORDER.on("orders:order/1")).await,
+            decide(
+                &harness,
+                &careful_admin,
+                &GET_ORDER.on("urn:bento::orders:order/1")
+            )
+            .await,
             Decision::Allow
         );
     }
@@ -217,13 +227,17 @@ mod tests {
         let own_orders = json!({ "Statement": {
             "Effect": "Allow",
             "Action": "orders:GetOrder",
-            "Resource": "orders:order/*",
+            "Resource": "urn:bento::orders:order/*",
             "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
         } });
         grant(&harness, "authenticated", "OwnOrders", own_orders).await;
         let ada = harness.user_with(&[]).await;
         let ada_id = ada.user_id().unwrap();
-        let order = |customer: Uuid| GET_ORDER.on("orders:order/1").with(CUSTOMER_ID, customer);
+        let order = |customer: Uuid| {
+            GET_ORDER
+                .on("urn:bento::orders:order/1")
+                .with(CUSTOMER_ID, customer)
+        };
 
         assert_eq!(
             decide(&harness, &ada, &order(ada_id)).await,
@@ -234,7 +248,7 @@ mod tests {
             Decision::ImplicitDeny
         );
         assert_eq!(
-            decide(&harness, &ada, &GET_ORDER.on("orders:order/1")).await,
+            decide(&harness, &ada, &GET_ORDER.on("urn:bento::orders:order/1")).await,
             Decision::ImplicitDeny,
             "a fact the request lacks fails the condition"
         );
@@ -255,8 +269,8 @@ mod tests {
         let outsider = harness.user_with(&[]).await;
 
         for request in [
-            GET_ORDER.on("orders:order/1"),
-            CANCEL_ORDER.on("orders:order/1"),
+            GET_ORDER.on("urn:bento::orders:order/1"),
+            CANCEL_ORDER.on("urn:bento::orders:order/1"),
         ] {
             assert_eq!(
                 decide(&harness, &member, &request).await,
@@ -284,7 +298,7 @@ mod tests {
         harness.group("ops", &[], &[]).await;
         let paged = harness.member_of(&["ops", "on_call"]).await;
         let other = harness.member_of(&["ops"]).await;
-        let request = CANCEL_ORDER.on("orders:order/1");
+        let request = CANCEL_ORDER.on("urn:bento::orders:order/1");
 
         assert_eq!(decide(&harness, &paged, &request).await, Decision::Allow);
         assert_eq!(
@@ -305,7 +319,7 @@ mod tests {
         let own_orders = json!({ "Statement": {
             "Effect": "Allow",
             "Action": "orders:GetOrder",
-            "Resource": "orders:order/*",
+            "Resource": "urn:bento::orders:order/*",
             "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
         } });
         grant(&harness, "service", "OwnOrders", own_orders).await;
@@ -313,7 +327,11 @@ mod tests {
         grant(&harness, "authenticated", "UsersCancel", everyone).await;
         let robot = harness.service_account_with(&[]).await;
         let robot_id = robot.service_account_id().unwrap();
-        let order = |customer: Uuid| GET_ORDER.on("orders:order/1").with(CUSTOMER_ID, customer);
+        let order = |customer: Uuid| {
+            GET_ORDER
+                .on("urn:bento::orders:order/1")
+                .with(CUSTOMER_ID, customer)
+        };
 
         assert_eq!(
             decide(&harness, &robot, &order(robot_id)).await,
@@ -324,7 +342,12 @@ mod tests {
             Decision::ImplicitDeny
         );
         assert_eq!(
-            decide(&harness, &robot, &CANCEL_ORDER.on("orders:order/1")).await,
+            decide(
+                &harness,
+                &robot,
+                &CANCEL_ORDER.on("urn:bento::orders:order/1")
+            )
+            .await,
             Decision::ImplicitDeny,
             "a service account does not hold authenticated"
         );
@@ -349,12 +372,14 @@ mod tests {
                 "DateLessThan": { "request:CurrentTime": "2030-01-01T00:00:00Z" }
             }
         } });
-        grant(&harness, "support", "OfficeOnly", office_hours).await;
+        // On `authenticated`, so that every user below holds the policy, and
+        // only the facts about the caller decide.
+        grant(&harness, "authenticated", "OfficeOnly", office_hours).await;
         let support = harness.user_with(&["support"]).await;
         let office = support
             .clone()
             .with_source_ip(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)));
-        let request = GET_ORDER.on("orders:order/1");
+        let request = GET_ORDER.on("urn:bento::orders:order/1");
 
         assert_eq!(decide(&harness, &office, &request).await, Decision::Allow);
         assert_eq!(
@@ -376,6 +401,27 @@ mod tests {
         );
         assert_eq!(
             decide(&harness, &stranger, &forged).await,
+            Decision::ImplicitDeny,
+            "the stranger holds the policy, but not the role it tests"
+        );
+        assert_eq!(
+            decide(&harness, &stranger, &request).await,
+            Decision::ImplicitDeny
+        );
+
+        // An anonymous caller has no id, so a statement on its own resources
+        // never applies to it, whatever id the request claims.
+        let own_orders = json!({ "Statement": {
+            "Effect": "Allow",
+            "Action": "orders:GetOrder",
+            "Resource": "urn:bento::orders:order/${principal:Id}"
+        } });
+        grant(&harness, "anonymous", "OwnOrders", own_orders).await;
+        let claims_an_id = GET_ORDER
+            .on("urn:bento::orders:order/1")
+            .with(ConditionKey::new("principal:Id"), "1");
+        assert_eq!(
+            decide(&harness, &Actor::anonymous(), &claims_an_id).await,
             Decision::ImplicitDeny
         );
     }

@@ -46,7 +46,7 @@ use crate::dto::{
 ///
 /// A service account's roles, groups and policies have the same routes as a
 /// user's, under `/api/v1/service-accounts/{id}`, and need the same actions
-/// on `identity:service-account/<id>`.
+/// on `urn:bento::identity:service-account/<id>`.
 pub fn router(use_cases: AccessUseCases) -> Router {
     Router::new()
         .route("/api/v1/policies", get(list_policies))

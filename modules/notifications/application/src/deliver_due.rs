@@ -91,10 +91,29 @@ impl DeliverDueNotifications {
             {
                 continue;
             }
+            // The reason stays in `last_error`, out of the log: a mail
+            // server's reply often repeats the recipient's address.
+            let id = notification.id();
+            let attempts = notification.attempts();
             match notification.status() {
                 NotificationStatus::Sent => report.sent += 1,
-                NotificationStatus::Pending => report.retrying += 1,
-                NotificationStatus::Failed => report.failed += 1,
+                NotificationStatus::Pending => {
+                    report.retrying += 1;
+                    tracing::warn!(
+                        notification = %id,
+                        attempts,
+                        next_attempt_at = %notification.next_attempt_at(),
+                        "a delivery failed and will be tried again; its reason is in last_error"
+                    );
+                }
+                NotificationStatus::Failed => {
+                    report.failed += 1;
+                    tracing::error!(
+                        notification = %id,
+                        attempts,
+                        "a notification was given up on; its reason is in last_error"
+                    );
+                }
             }
         }
         Ok(report)

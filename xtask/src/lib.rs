@@ -1,6 +1,7 @@
 //! Repository automation, run as `cargo xtask <command>` (see `main.rs`).
 
 pub mod affected;
+pub mod agents;
 pub mod architecture;
 mod metadata;
 pub mod migrations;

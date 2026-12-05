@@ -108,7 +108,7 @@ A job that died because "no module declares the job kind … any more" ran on an
 
 ### RB-06 Email that is not delivered
 
-**Use** when a user gets no verification or reset email. Never select `body` ([KI-04](known-issues.md)). NOT RUN.
+**Use** when a user gets no verification or reset email. Never select `body`: a pending email's holds a working link ([KI-04](known-issues.md)). NOT RUN.
 
 1. A worker runs: "running background jobs" is in the log. If not, start `bento work`, or set `APP_RUN_WORKERS=true`.
 2. `psql "$DATABASE_URL" -c "SELECT status, attempts, last_error, next_attempt_at, sent_at FROM notifications.notifications WHERE recipient = 'user@example.com' ORDER BY created_at DESC LIMIT 5;"`, with the address in lower case. No row: nothing was queued, and a reset for an unknown address sends nothing. `sent`: the provider took it, or, with `MAIL_TRANSPORT=log`, it was only logged; bounces are not recorded. `pending` with attempts: retried after 1, 2, 4 and 8 minutes (RB-07). `pending` with none, and a past `next_attempt_at`: no worker claims it (step 1). `failed`: refused, or five attempts failed, as `last_error` says; it is never sent again.
@@ -125,12 +125,12 @@ A job that died because "no module declares the job kind … any more" ran on an
 |---|---|---|
 | Postgres, also the queue with `JOBS_QUEUE=postgres` | No command starts. Requests that need it fail with 500, or 503 at the timeout. `/health/ready` answers 503 everywhere, even if only a reader is down. Features read as off, and the workers log errors. The pools reconnect by themselves | If only a reader is down, unset `DATABASE_READ_URL`, or the module's own, and restart. Set it again later |
 | The cache server, `CACHE_URL` or `IDENTITY_CACHE_URL` | Every request with an access token fails with 500, since the list of revoked tokens cannot be read; signing in and refreshing work, but their tokens fail too. Orders are slower: "the cache failed; it is skipped for 5s at a time until it answers" | Bring the server back. If it lost its data, the list begins again by itself, and clients refresh once. If it was restored from a backup, or failed over to a replica that may have lagged, delete `identity:revoked:began` on it (`redis-cli -u "$URL" DEL identity:revoked:began`), so that every token issued before is refused once. Last resort, if it stays down: give the identity module a list in memory. Unset `IDENTITY_CACHE_URL` and `IDENTITY_CACHE_READ_URL`, and also `CACHE_URL` and `CACHE_READ_URL` when they name the failed server, since the module inherits them and a replica alone stops the start; every module then caches in memory. Restart every instance. Each keeps its own list, which refuses every token issued before it started, and a sign-out reaches only the instance that took it ([KI-20](known-issues.md)). To go back, set the URLs again on every instance, then delete `identity:revoked:began` on the server, or a token signed out in memory meanwhile works again until it expires |
-| The blob store | Uploads and downloads fail with 500. `files:DeleteContent` jobs are retried, then die | Afterwards, RB-05 |
+| The blob store | Uploads and downloads fail with 500. `files:DeleteContent` jobs are retried, then die. With `FILES_STORAGE=local`, `serve` and `work` do not start while they cannot write in `FILES_LOCAL_DIR`, a full volume included | On a full volume, free space or grow it first: no worker starts to delete contents until then. Afterwards, RB-05 |
 | The mail provider | Emails are queued, and retried after 1, 2, 4 and 8 minutes, so an outage over about 15 minutes fails them. A refusal fails one at once | Optionally, switch `MAIL_TRANSPORT` to a second provider, and restart the workers. Afterwards, RB-06 |
 | SQS or RabbitMQ | With RabbitMQ, no command but `migrate` starts. Queuing fails, leaving deleted files' contents behind: "could not queue the removal of a deleted file's content; it is left behind" | Afterwards, delete the keys that those warnings name ([KI-07](known-issues.md)) |
 | The identity provider | No command but `migrate` starts. Running instances keep the keys they have, and refuse a token signed with another key (401) | Wait |
 
-Do not restart or add instances while Postgres, RabbitMQ or the identity provider is down: new ones cannot start, and running ones recover by themselves. So liveness must use `/health/live`.
+Do not restart or add instances while Postgres, RabbitMQ or the identity provider is down, or, with `FILES_STORAGE=local`, while `FILES_LOCAL_DIR` cannot be written: new ones cannot start, and running ones recover by themselves. So liveness must use `/health/live`.
 
 **Verify:** RB-03 on every instance, then RB-05 and RB-06.
 
@@ -142,7 +142,7 @@ Do not restart or add instances while Postgres, RabbitMQ or the identity provide
 |---|---|---|
 | Database URLs | Every process | With a second role, if the database allows it |
 | Cache URL passwords | `serve`: the list of revoked tokens, and the orders example | Depends on the server; while instances disagree, a sign-out may not reach them all |
-| `AUTH_JWT_SECRET` | `serve`, and any command with built-in accounts | No: new instances refuse old tokens |
+| `AUTH_JWT_SECRET` | With built-in accounts, every command but `migrate` | No: new instances refuse old tokens |
 | `MAIL_API_KEY`, `MAIL_SMTP_URL` passwords | The workers | Depends on the provider |
 | `AWS_*` keys | Every process, with `s3` or `sqs` | Depends on the account |
 | `JOBS_RABBITMQ_URL` | All but `migrate` | Yes, with a second user |
@@ -153,7 +153,7 @@ The `AUTH_OIDC_*` settings are not secret. Passwords, refresh tokens, email-link
 
 1. List every consumer: C-SERVE, C-WORK, the one-off commands, and anything outside that shares the credential.
 2. Issue the new credential, with the same scope: `openssl rand -base64 48` for `AUTH_JWT_SECRET`.
-3. Store it, and restart the consumers one by one. If one fails to start, give it the old value back, and stop. The exception is an `AUTH_JWT_SECRET` that is the example `.env.example` once held: the server refuses it for every command, `grant-role`, `attach-policy` and `work` included, so recover forward with the new secret, and never give an older binary the example to bring it back.
+3. Store it, and restart the consumers one by one. If one fails to start, give it the old value back, and stop. The exception is an `AUTH_JWT_SECRET` that is the example `.env.example` once held: the server refuses it for every command that reads it, `grant-role`, `attach-policy` and `work` included, so recover forward with the new secret, and never give an older binary the example to bring it back.
 4. Check through the service: readiness, an email sent, a download, a job done, telemetry arriving, or RB-03 step 8.
 5. Revoke the old credential.
 6. Check that it is refused, and that RB-03 passes. A failure now means step 1 missed a consumer.
@@ -225,7 +225,7 @@ N/A: the service uses no AI quality scores or prompt delivery.
 ## Telemetry and AI security recovery
 
 - **Telemetry:** an export failure never fails a request. A batch is sent again up to 3 times, then dropped with a warning and an error on stdout, which stay the record ([when nothing arrives](../guides/observability.md#when-nothing-arrives)).
-- **Emails in the log:** `MAIL_TRANSPORT=log` logs whole emails, links included. Outside development, that is a disclosure ([threat model](threat-model.md)): change the transport, restart, and purge the log stores. Reset links last 1 hour, and verification links 48.
+- **Emails in the log:** `MAIL_TRANSPORT=log` sends nothing, and logs each email's recipient and subject. Outside development, change the transport and restart. A release before #32 logged whole emails, links included: with one, also purge the log stores. Reset links last 1 hour, and verification links 48.
 - **AI boundary:** N/A: the service has no AI component.
 
 ## Cybersecurity procedure selection
@@ -234,7 +234,7 @@ Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat mod
 
 - **A leaked secret:** RB-08. Refresh tokens survive a new `AUTH_JWT_SECRET`.
 - **A leaked client secret:** an access token bought with it works until it expires, after the configured `AUTH_ACCESS_TOKEN_TTL_SECS` (900 seconds by default), and may create another secret. So contain before you clean up:
-  1. Deny `identity:CreateClientSecret` on `identity:service-account/<id>` to the service account: put a policy with that `Deny` (`PUT /api/v1/policies/{name}`) and attach it (`PUT /api/v1/service-accounts/{id}/policies/{name}`). Or delete the service account, which ends its secrets for good, and make a new one.
+  1. Deny `identity:CreateClientSecret` on `urn:bento::identity:service-account/<id>` to the service account: put a policy with that `Deny` (`PUT /api/v1/policies/{name}`) and attach it (`PUT /api/v1/service-accounts/{id}/policies/{name}`). Or delete the service account, which ends its secrets for good, and make a new one.
   2. Revoke the leaked secret with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`.
   3. Once `AUTH_ACCESS_TOKEN_TTL_SECS` has passed since step 1, list the secrets again. Check the `lastUsedAt` of the others, and revoke any that nobody created ([guide](../guides/call-the-api-from-another-service.md#7-revoke-or-delete)). One list before then proves nothing, since a token issued earlier may still create a secret.
   4. Create the owner's next secret, then detach the deny.
@@ -242,15 +242,19 @@ Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat mod
 
   ```sh
   psql "$DATABASE_URL" <<'SQL'
-  WITH admin_roles AS (SELECT role FROM access.role_policies WHERE policy = 'AdministratorAccess')
-  SELECT user_id AS principal, 'role ' || role AS through FROM access.role_assignments
-    WHERE role IN (SELECT role FROM admin_roles)
+  WITH admin AS (SELECT id FROM access.policies WHERE name = 'AdministratorAccess'),
+  admin_roles AS (SELECT rp.role_id FROM access.role_policies rp JOIN admin ON admin.id = rp.policy_id),
+  admin_groups AS (
+    SELECT gr.group_id FROM access.group_roles gr JOIN admin_roles USING (role_id)
+    UNION SELECT gp.group_id FROM access.group_policies gp JOIN admin ON admin.id = gp.policy_id
+  )
+  SELECT a.principal_id AS principal, 'role ' || r.name AS through FROM access.role_assignments a
+    JOIN admin_roles USING (role_id) JOIN access.roles r ON r.id = a.role_id
   UNION ALL
-  SELECT principal_id, 'group ' || group_name FROM access.group_members
-    WHERE group_name IN (SELECT group_name FROM access.group_roles WHERE role IN (SELECT role FROM admin_roles)
-                         UNION SELECT group_name FROM access.group_policies WHERE policy = 'AdministratorAccess')
+  SELECT m.principal_id, 'group ' || g.name FROM access.group_members m
+    JOIN admin_groups USING (group_id) JOIN access.groups g ON g.id = m.group_id
   UNION ALL
-  SELECT principal_id, 'its own policy' FROM access.principal_policies WHERE policy = 'AdministratorAccess';
+  SELECT pp.principal_id, 'its own policy' FROM access.principal_policies pp JOIN admin ON admin.id = pp.policy_id;
   SQL
   ```
 

@@ -8,7 +8,7 @@ use kernel::{Actor, AppError, Authorizer};
 use uuid::Uuid;
 
 /// Forgets a dead job without running it. Needs `jobs:DeleteDeadJob` on
-/// `jobs:dead-job/<id>`, with its `jobs:Kind`.
+/// `urn:bento::jobs:dead-job/<id>`, with its `jobs:Kind`.
 #[derive(Clone)]
 pub struct DeleteDeadJob {
     authorizer: Arc<dyn Authorizer>,

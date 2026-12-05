@@ -12,8 +12,9 @@
 //!   <policy>`: the way back when admins have locked themselves out, by
 //!   detaching `AdministratorAccess` from `admin` or attaching a `Deny`.
 //!
-//! All wiring lives in the `server` library so that tests build the same
-//! app; this file only reads configuration and runs the process.
+//! The wiring lives in the `server` library, so that tests build the same
+//! app. This file reads configuration, builds the adapters that it chooses
+//! (`blob_store`, `email_sender`, `job_queue`: rule 5), and runs the process.
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -115,6 +116,9 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
+    if matches!(command, Command::Serve | Command::Work) {
+        check_file_storage(config)?;
+    }
     let resources = Resources::connect(config)
         .await
         .context("connecting to the databases")?;
@@ -168,6 +172,23 @@ async fn modules(config: &Config, resources: &Resources) -> anyhow::Result<Modul
         clock,
     )
     .await
+}
+
+/// Stops `serve` and `work` before they start when they could not store
+/// files, rather than let each upload fail. The one-off commands store no
+/// files, and must also run where nothing can be written, such as a
+/// read-only container without a volume, so they do not check.
+fn check_file_storage(config: &Config) -> anyhow::Result<()> {
+    if let FileStorage::Local { dir } = &config.files.storage {
+        LocalBlobStore::new(dir).check_writable().with_context(|| {
+            format!(
+                "FILES_LOCAL_DIR {} cannot be written. Mount a writable volume there, or \
+                     keep files in S3 (FILES_STORAGE=s3)",
+                dir.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Where jobs wait for a worker: `JOBS_QUEUE`. Every queue passes the same
@@ -236,10 +257,7 @@ fn email_sender(config: &Config) -> anyhow::Result<Arc<dyn EmailSender>> {
 /// changes nothing else; every store passes the same contract.
 fn blob_store(config: &Config) -> anyhow::Result<Arc<dyn BlobStore>> {
     Ok(match &config.files.storage {
-        FileStorage::Local { dir } => Arc::new(
-            LocalBlobStore::new(dir)
-                .with_context(|| format!("creating FILES_LOCAL_DIR {}", dir.display()))?,
-        ),
+        FileStorage::Local { dir } => Arc::new(LocalBlobStore::new(dir)),
         FileStorage::S3(s3) => Arc::new(
             S3BlobStore::from_env(&S3Settings {
                 bucket: s3.bucket.clone(),

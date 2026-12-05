@@ -10,7 +10,7 @@ use crate::{IdentityError, SecretToken, TokenHash};
 /// policies of its roles and groups and its own, as for a user.
 ///
 /// Its id is its OAuth client id, and names it in policies:
-/// `identity:service-account/<id>`.
+/// `urn:bento::identity:service-account/<id>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceAccount {
     id: Uuid,
@@ -38,8 +38,13 @@ impl ServiceAccount {
         if !valid {
             return Err(IdentityError::InvalidServiceAccountName);
         }
-        if description.chars().count() > Self::MAX_DESCRIPTION_CHARS {
-            return Err(IdentityError::DescriptionTooLong);
+        // No control character but line breaks and tabs: Postgres cannot
+        // store a NUL, and the rest are never text.
+        let allowed = |c: char| !c.is_control() || matches!(c, '\n' | '\r' | '\t');
+        if description.chars().count() > Self::MAX_DESCRIPTION_CHARS
+            || !description.chars().all(allowed)
+        {
+            return Err(IdentityError::InvalidDescription);
         }
         Ok(Self {
             id: Uuid::now_v7(),
@@ -230,8 +235,13 @@ mod tests {
         }
         assert_eq!(
             ServiceAccount::create("worker", &"x".repeat(1001), now()),
-            Err(IdentityError::DescriptionTooLong)
+            Err(IdentityError::InvalidDescription)
         );
+        assert_eq!(
+            ServiceAccount::create("worker", "nightly\u{0}export", now()),
+            Err(IdentityError::InvalidDescription)
+        );
+        assert!(ServiceAccount::create("worker", "Runs the\n\texport.", now()).is_ok());
     }
 
     #[test]

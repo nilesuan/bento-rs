@@ -12,7 +12,7 @@ use crate::{IdentityPorts, sessions::REVOCATION_TTL};
 /// Revokes a client secret of a service account: it stops working at
 /// once, and so do the access tokens it was exchanged for (ADR 0026).
 /// Revoking it again changes nothing. Needs `identity:RevokeClientSecret`
-/// on `identity:service-account/<id>`: the built-in `IdentitySelfService`
+/// on `urn:bento::identity:service-account/<id>`: the built-in `IdentitySelfService`
 /// policy lets every service account revoke its own.
 #[derive(Clone)]
 pub struct RevokeClientSecret {

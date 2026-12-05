@@ -218,6 +218,22 @@ async fn customers_place_list_and_cancel_their_orders() {
     assert_eq!(listed.status, StatusCode::OK);
     assert_eq!(listed.body["items"].as_array().map(Vec::len), Some(1));
 
+    // A field or filter the routes do not know is refused, never ignored.
+    let stale = app
+        .post_as(
+            &ada,
+            "/api/v1/orders",
+            json!({ "customerId": ada.id.as_str(), "totalCents": 4200 }),
+        )
+        .await;
+    assert_eq!(stale.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(stale.body["code"], "request.invalid_body");
+    let misspelt = app
+        .get_as(&ada, &format!("/api/v1/orders?customer_id={}", ada.id))
+        .await;
+    assert_eq!(misspelt.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(misspelt.body["code"], "request.invalid_query");
+
     let cancel = format!("/api/v1/orders/{id}/cancel");
     let cancelled = app.post_empty_as(&ada, &cancel).await;
     assert_eq!(cancelled.status, StatusCode::OK);
@@ -308,4 +324,55 @@ async fn every_response_carries_a_request_id() {
             .unwrap_or_else(|| panic!("no x-request-id on {response:?}"));
         assert!(Uuid::parse_str(request_id).is_ok(), "{request_id}");
     }
+}
+
+#[tokio::test]
+async fn a_nul_in_text_is_refused_before_it_reaches_the_database() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+
+    let sign_up = app
+        .post(
+            "/api/v1/auth/sign-up",
+            json!({ "email": "a\u{0}@b.co", "name": "Ada", "password": PASSWORD }),
+        )
+        .await;
+    let named = app
+        .post(
+            "/api/v1/auth/sign-up",
+            json!({ "email": "ada@example.com", "name": "Ada\u{0}", "password": PASSWORD }),
+        )
+        .await;
+    let sign_in = app.sign_in("a\u{0}@b.co", PASSWORD).await;
+    let reset = app
+        .post(
+            "/api/v1/auth/request-password-reset",
+            json!({ "email": "a\u{0}@b.co" }),
+        )
+        .await;
+    let role = app
+        .put_json_as(
+            &admin,
+            "/api/v1/roles/triage",
+            json!({ "description": "Answers\u{0}tickets" }),
+        )
+        .await;
+
+    assert_eq!(sign_up.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(sign_up.body["code"], "users.invalid_email");
+    assert_eq!(named.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(named.body["code"], "users.invalid_name");
+    assert!(
+        sign_in.status.is_client_error(),
+        "{}: {}",
+        sign_in.status,
+        sign_in.body
+    );
+    assert!(
+        reset.status.is_client_error() || reset.status.is_success(),
+        "{}",
+        reset.status
+    );
+    assert_eq!(role.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(role.body["code"], "access.invalid_description");
 }

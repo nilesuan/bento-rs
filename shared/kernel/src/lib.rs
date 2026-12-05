@@ -15,7 +15,8 @@ pub mod testing;
 
 pub use actor::Actor;
 pub use authorization::{
-    AccessRequest, Action, Authorizer, BuiltInPolicy, ConditionKey, Decision, ModuleAccess, denied,
+    APP, AccessRequest, Action, Authorizer, BuiltInPolicy, ConditionKey, Decision, ModuleAccess,
+    denied, urn,
 };
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use error::{AppError, ErrorKind};

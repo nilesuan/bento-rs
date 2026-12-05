@@ -10,7 +10,7 @@ use crate::lookup::existing_group;
 
 /// Deletes a group: its members no longer hold its roles, and its policies
 /// no longer apply to them. The roles and policies themselves stay. Needs
-/// `access:DeleteGroup` on `access:group/<name>`.
+/// `access:DeleteGroup` on `urn:bento::access:group/<name>`.
 #[derive(Clone)]
 pub struct DeleteGroup {
     authorizer: Arc<dyn Authorizer>,
