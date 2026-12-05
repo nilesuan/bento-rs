@@ -77,7 +77,8 @@ async fn upload_file(
 #[serde(rename_all = "camelCase")]
 struct ListFilesParams {
     owner_id: Option<Uuid>,
-    limit: Option<u32>,
+    /// As sent, so that any value out of range is `page.invalid_limit`.
+    limit: Option<String>,
     after: Option<String>,
     before: Option<String>,
 }
@@ -88,7 +89,7 @@ async fn list_files(
     Query(params): Query<ListFilesParams>,
 ) -> ApiResult<Json<PageDto<FileDto>>> {
     let page = PageRequest::new(
-        params.limit,
+        params.limit.as_deref(),
         params.after.as_deref(),
         params.before.as_deref(),
     )?;

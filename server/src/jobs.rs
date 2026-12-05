@@ -141,10 +141,14 @@ impl Worker {
         let mut poll = tokio::time::interval(JOB_POLL_INTERVAL);
         poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
+            // Asked to stop, before this started or while it claimed.
+            if *shutdown.borrow_and_update() {
+                break;
+            }
             while tries.try_join_next().is_some() {}
             let busy = u32::try_from(tries.len()).unwrap_or(u32::MAX);
             let free = self.concurrency.saturating_sub(busy);
-            if free > 0 && !*shutdown.borrow() {
+            if free > 0 {
                 match self.claim.execute(free).await {
                     Ok(claims) => {
                         // As many as there was room for: there may be more.
@@ -162,7 +166,8 @@ impl Worker {
             tokio::select! {
                 _ = poll.tick() => {}
                 Some(_) = tries.join_next(), if !tries.is_empty() => {}
-                _ = shutdown.changed() => break,
+                // Checked at the top; a sender gone stops the worker too.
+                changed = shutdown.changed() => if changed.is_err() { break },
             }
         }
         while tries.join_next().await.is_some() {}
@@ -253,7 +258,11 @@ impl Worker {
                 format!("no handler runs {kind} jobs"),
             ));
         };
-        let task = tokio::spawn(async move { handler.handle(&job).await }.in_current_span());
+        // The handler's events are the job's: its span, and its reports.
+        let task = tokio::spawn(
+            telemetry::in_current_reports(async move { handler.handle(&job).await })
+                .in_current_span(),
+        );
         let abort = task.abort_handle();
         match tokio::time::timeout(kind.timeout(), task).await {
             Ok(Ok(result)) => result,
@@ -536,6 +545,21 @@ mod tests {
         let most = setup.counted.most.load(Ordering::SeqCst);
         assert!((1..=2).contains(&most), "{most} at once");
         assert!(setup.dead().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_worker_told_to_stop_before_it_starts_claims_nothing_and_returns() {
+        let _traced = traced();
+        let setup = setup();
+        setup.enqueue(WORKS).await;
+        // The sender stays, and never sends again.
+        let (_stop, stopped) = watch::channel(true);
+
+        tokio::time::timeout(Duration::from_secs(10), setup.worker(2).run(stopped))
+            .await
+            .expect("the worker returned");
+
+        assert_eq!(setup.counted.done.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use jobs_domain::{
-    DeadJobRepository,
+    DeadJob, DeadJobRepository,
     authorization::{ALL_DEAD_JOBS, KIND, LIST_DEAD_JOBS},
 };
 use kernel::{Actor, AppError, Authorizer, Page, PageRequest};
@@ -11,6 +11,9 @@ use crate::DeadJobView;
 /// Lists dead jobs, newest first: all of them, or those of one kind. Needs
 /// `jobs:ListDeadJobs` on `jobs:dead-job/*`, with `jobs:Kind` when only
 /// one kind is asked for, so that a policy can cover one module's jobs.
+/// A page of every kind is asked about again with each kind it holds: a
+/// policy that denies one kind denies the page, and the caller asks for
+/// the kinds it may see one at a time.
 #[derive(Clone)]
 pub struct ListDeadJobs {
     authorizer: Arc<dyn Authorizer>,
@@ -34,6 +37,16 @@ impl ListDeadJobs {
         }
         self.authorizer.authorize(actor, &request).await?;
         let page = self.dead.list(kind, page).await?;
+        if kind.is_none() {
+            let mut kinds: Vec<&str> = page.items().iter().map(DeadJob::kind).collect();
+            kinds.sort_unstable();
+            kinds.dedup();
+            for kind in kinds {
+                self.authorizer
+                    .authorize(actor, &LIST_DEAD_JOBS.on(ALL_DEAD_JOBS).with(KIND, kind))
+                    .await?;
+            }
+        }
         Ok(page.map(|job| DeadJobView::from(&job)))
     }
 }
@@ -69,8 +82,36 @@ mod tests {
         assert_eq!(asked[0].values(KIND), None);
         assert_eq!(
             asked[1].values(KIND),
+            Some(&["files:DeleteContent".to_owned()][..]),
+            "the kind on the page"
+        );
+        assert_eq!(
+            asked[2].values(KIND),
             Some(&["orders:SendReceipt".to_owned()][..])
         );
+        assert_eq!(asked.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_kind_the_caller_may_not_see_denies_a_page_of_every_kind() {
+        let jobs = Jobs::with(FakeAuthorizer::allowing(|_, request| {
+            request.values(KIND) != Some(&["files:DeleteContent".to_owned()][..])
+        }));
+        kill(&jobs, at(0)).await;
+        let support = Actor::user(Uuid::now_v7());
+        let list = jobs.at(at(1)).list_dead_jobs;
+
+        let err = list
+            .execute(&support, None, PageRequest::default())
+            .await
+            .unwrap_err();
+        let theirs = list
+            .execute(&support, Some("orders:SendReceipt"), PageRequest::default())
+            .await
+            .unwrap();
+
+        assert_eq!(err.code(), "authorization.denied");
+        assert!(theirs.items().is_empty());
     }
 
     #[tokio::test]

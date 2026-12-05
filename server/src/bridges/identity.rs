@@ -88,7 +88,10 @@ impl EmailOutbox for NotificationsEmailOutbox {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use kernel::SystemClock;
+    use notifications_application::{NotifierService, QueueEmail};
+    use notifications_domain::{Message, NotificationStatus};
+    use notifications_infrastructure::InMemoryNotificationRepository;
 
     use super::*;
     use crate::bridges::testing::Users;
@@ -158,21 +161,11 @@ mod tests {
         assert_eq!(taken.code(), "users.email_taken");
     }
 
-    #[derive(Default)]
-    struct Recorded(Mutex<Vec<EmailMessage>>);
-
-    #[async_trait]
-    impl Notifier for Recorded {
-        async fn send_email(&self, message: EmailMessage) -> Result<(), AppError> {
-            self.0.lock().unwrap().push(message);
-            Ok(())
-        }
-    }
-
     #[tokio::test]
     async fn an_email_is_queued_as_identity_wrote_it() {
-        let notifier = Arc::new(Recorded::default());
-        let outbox = NotificationsEmailOutbox::new(notifier.clone());
+        let notifications = Arc::new(InMemoryNotificationRepository::default());
+        let queue_email = QueueEmail::new(notifications.clone(), Arc::new(SystemClock));
+        let outbox = NotificationsEmailOutbox::new(Arc::new(NotifierService::new(queue_email)));
 
         outbox
             .send(OutgoingEmail {
@@ -183,13 +176,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            *notifier.0.lock().unwrap(),
-            [EmailMessage {
-                to: "ada@example.com".to_owned(),
-                subject: "Confirm your email address".to_owned(),
-                body: "Hi Ada".to_owned(),
-            }]
-        );
+        let queued = notifications.all();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].status(), NotificationStatus::Pending);
+        let Message::Email(email) = queued[0].message();
+        assert_eq!(email.to().as_str(), "ada@example.com");
+        assert_eq!(email.subject().as_str(), "Confirm your email address");
+        assert_eq!(email.body(), "Hi Ada");
     }
 }

@@ -90,13 +90,13 @@ pub struct EmailApiSettings {
     pub url: Option<String>,
 }
 
-/// Written by hand so the API key never reaches the logs.
+/// Written by hand so neither the API key nor the URL reaches the logs.
 impl fmt::Debug for EmailApiSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EmailApiSettings")
             .field("api", &self.api)
             .field("api_key", &"<redacted>")
-            .field("url", &self.url)
+            .field("url", &"<redacted>")
             .finish()
     }
 }
@@ -123,6 +123,10 @@ pub struct ApiEmailSender {
 }
 
 impl ApiEmailSender {
+    /// The longest one request may take, unless the worker's deadline is
+    /// sooner.
+    const TIMEOUT: Duration = Duration::from_secs(15);
+
     /// `from` is an address such as `Bento <no-reply@example.com>`, on a
     /// domain that the provider has verified.
     pub fn new(settings: EmailApiSettings, from: &str) -> Result<Self, MailSetupError> {
@@ -146,8 +150,7 @@ impl ApiEmailSender {
         endpoint
             .path_segments_mut()
             .map_err(|()| MailSetupError::ApiUrl {
-                url: url.to_owned(),
-                reason: "it cannot have a path",
+                reason: "it cannot have a path".to_owned(),
             })?
             .pop_if_empty()
             .extend(api.path());
@@ -163,7 +166,7 @@ impl ApiEmailSender {
                 env!("CARGO_PKG_VERSION")
             ))
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15))
+            .timeout(Self::TIMEOUT)
             // A redirect could take the key, which Mailchimp wants in the
             // body, somewhere else.
             .redirect(redirect::Policy::none())
@@ -201,11 +204,24 @@ impl ApiEmailSender {
 
 #[async_trait]
 impl EmailSender for ApiEmailSender {
-    async fn send(&self, email: &Email) -> Result<(), DeliveryError> {
+    async fn send(&self, email: &Email, deadline: std::time::Instant) -> Result<(), DeliveryError> {
         let provider = self.api.name();
-        let response = self.request(email).send().await.map_err(|err| {
-            DeliveryError::temporary(format!("{provider} could not be reached: {}", chain(&err)))
-        })?;
+        // The worker's deadline leaves time to record the outcome.
+        let left = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| DeliveryError::temporary("delivery lease expired"))?;
+        let response = self
+            .request(email)
+            .timeout(left.min(Self::TIMEOUT))
+            .send()
+            .await
+            .map_err(|err| {
+                DeliveryError::temporary(format!(
+                    "{provider} could not be reached: {}",
+                    chain(&err)
+                ))
+            })?;
         let status = response.status();
         // What the status says stands even if the rest of the answer is
         // lost: an email the provider took must not be sent twice.
@@ -276,6 +292,12 @@ fn message(answer: &[u8]) -> String {
     if words.is_empty() {
         return "no details".to_owned();
     }
+    bounded(words)
+}
+
+/// `words`, cut to [`MAX_REASON_CHARS`]: what a provider says about a
+/// failure is kept in the outbox, so it is kept short.
+fn bounded(words: String) -> String {
     if words.chars().count() > MAX_REASON_CHARS {
         let start: String = words.chars().take(MAX_REASON_CHARS).collect();
         return format!("{start}…");
@@ -312,18 +334,16 @@ fn chain(err: &dyn Error) -> String {
 
 /// `url`, if it is `https`, or `http` on this machine for tests.
 fn trusted_url(url: &str) -> Result<Url, MailSetupError> {
-    let refused = |reason| MailSetupError::ApiUrl {
-        url: url.to_owned(),
-        reason,
+    let refused = |reason: &str| MailSetupError::ApiUrl {
+        reason: reason.to_owned(),
     };
-    let mut parsed = Url::parse(url).map_err(|_| refused("it is not a URL"))?;
+    let parsed = Url::parse(url).map_err(|err| MailSetupError::ApiUrl {
+        reason: err.to_string(),
+    })?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        // Not repeated in the error: the password may be the key.
-        parsed.set_username("").and(parsed.set_password(None)).ok();
-        return Err(MailSetupError::ApiUrl {
-            url: parsed.to_string(),
-            reason: "it cannot hold a user name or password; the key is set on its own",
-        });
+        return Err(refused(
+            "it cannot hold a user name or password; the key is set on its own",
+        ));
     }
     match parsed.scheme() {
         "https" => Ok(parsed),
@@ -353,6 +373,11 @@ mod tests {
     use super::{fake::FakeApi, *};
 
     pub(super) const FROM: &str = "Shop <no-reply@shop.example>";
+
+    /// A deadline that a test never reaches.
+    pub(super) fn later() -> std::time::Instant {
+        std::time::Instant::now() + Duration::from_secs(60)
+    }
 
     pub(super) fn email() -> Email {
         Email::new(
@@ -404,7 +429,7 @@ mod tests {
                 api.answer(status, r#"{"message": "'to' is not a valid address"}"#);
 
                 let err = sender(provider.clone(), api.url(), FROM)
-                    .send(&email())
+                    .send(&email(), later())
                     .await
                     .unwrap_err();
 
@@ -427,7 +452,7 @@ mod tests {
                 api.answer(status, "");
 
                 let err = sender(provider.clone(), api.url(), FROM)
-                    .send(&email())
+                    .send(&email(), later())
                     .await
                     .unwrap_err();
 
@@ -444,7 +469,7 @@ mod tests {
         drop(listener);
 
         let err = sender(EmailApi::Resend, &url, FROM)
-            .send(&email())
+            .send(&email(), later())
             .await
             .unwrap_err();
 
@@ -462,24 +487,37 @@ mod tests {
         for provider in every_api() {
             api.answer_cut_short(200);
             sender(provider.clone(), api.url(), FROM)
-                .send(&email())
+                .send(&email(), later())
                 .await
                 .unwrap_or_else(|err| panic!("{provider:?} took it, so it is sent: {err:?}"));
 
             api.answer_cut_short(422);
             let err = sender(provider.clone(), api.url(), FROM)
-                .send(&email())
+                .send(&email(), later())
                 .await
                 .unwrap_err();
             assert!(err.permanent, "{provider:?}: {err:?}");
 
             api.answer_cut_short(503);
             let err = sender(provider.clone(), api.url(), FROM)
-                .send(&email())
+                .send(&email(), later())
                 .await
                 .unwrap_err();
             assert!(!err.permanent, "{provider:?}: {err:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_once_the_deadline_has_passed() {
+        let api = FakeApi::start().await;
+
+        let err = sender(EmailApi::Resend, api.url(), FROM)
+            .send(&email(), std::time::Instant::now())
+            .await
+            .unwrap_err();
+
+        assert!(!err.permanent, "{err:?}");
+        assert!(api.requests().is_empty());
     }
 
     #[tokio::test]
@@ -489,7 +527,7 @@ mod tests {
         api.redirect_to(elsewhere.url());
 
         let err = sender(EmailApi::Mailchimp, api.url(), FROM)
-            .send(&email())
+            .send(&email(), later())
             .await
             .unwrap_err();
 
@@ -613,6 +651,27 @@ mod tests {
     }
 
     #[test]
+    fn invalid_api_url_errors_name_the_setting_without_showing_the_value() {
+        for (url, reason) in [
+            ("https://user:url-secret@[invalid]", "invalid IPv6 address"),
+            ("http://example.com/?token=url-secret", "it must use https"),
+            (
+                "https://user:url-secret@example.com/?token=url-secret",
+                "it cannot hold a user name or password",
+            ),
+        ] {
+            let err = ApiEmailSender::new(settings(EmailApi::Resend, "key", Some(url)), FROM)
+                .err()
+                .expect("refused");
+            let message = err.to_string();
+            assert!(message.contains("MAIL_API_URL"), "{message}");
+            assert!(message.contains(reason), "{message}");
+            assert!(!message.contains("url-secret"), "{message}");
+            assert!(!format!("{err:?}").contains("url-secret"), "{err:?}");
+        }
+    }
+
+    #[test]
     fn a_key_a_domain_and_a_sender_are_needed() {
         let refused = |settings, from| ApiEmailSender::new(settings, from).err().expect("refused");
 
@@ -647,10 +706,17 @@ mod tests {
     }
 
     #[test]
-    fn debug_output_leaves_out_the_key() {
-        let debug = format!("{:?}", settings(EmailApi::Resend, "re_s3cr3t", None));
+    fn debug_output_leaves_out_the_key_and_url() {
+        let settings = settings(
+            EmailApi::Resend,
+            "re_s3cr3t",
+            Some("https://url-user:url-secret@example.com"),
+        );
+        let debug = format!("{settings:?}");
 
         assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(!debug.contains("url-user"), "{debug}");
+        assert!(!debug.contains("url-secret"), "{debug}");
         assert!(debug.contains("Resend"), "{debug}");
     }
 }
