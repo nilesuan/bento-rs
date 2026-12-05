@@ -4,9 +4,9 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use identity_domain::{
-    Credential, CredentialRepository, ExternalIdentity, ExternalIdentityRepository, OneTimeToken,
-    OneTimeTokenRepository, PasswordHash, RefreshToken, RefreshTokenRepository, SessionId,
-    TokenHash, TokenPurpose,
+    Credential, CredentialRepository, ExternalIdentity, ExternalIdentityRepository, IdentityError,
+    OneTimeToken, OneTimeTokenRepository, PasswordHash, RefreshToken, RefreshTokenRepository,
+    SessionId, TokenHash, TokenPurpose,
 };
 use kernel::AppError;
 use platform::database::Database;
@@ -17,6 +17,17 @@ use uuid::Uuid;
 fn token_hash(bytes: &[u8], table: &str) -> Result<TokenHash, AppError> {
     TokenHash::from_slice(bytes)
         .ok_or_else(|| AppError::internal(format!("identity.{table} has a malformed token hash")))
+}
+
+// Serialize changes to the same user's token family, including inserts that
+// would be invisible to an UPDATE already in flight. Hash collisions only serialize extra users.
+async fn lock_user(tx: &mut sqlx::PgTransaction<'_>, user_id: Uuid) -> Result<(), AppError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(AppError::internal)?;
+    Ok(())
 }
 
 /// [`CredentialRepository`] over `identity.credentials`.
@@ -62,15 +73,24 @@ impl CredentialRepository for PgCredentialRepository {
         }))
     }
 
-    async fn save(&self, credential: &Credential) -> Result<(), AppError> {
-        sqlx::query(
+    async fn verify_email(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
+        let result = sqlx::query(
+            "UPDATE identity.credentials SET updated_at = CASE WHEN email_verified_at IS NULL THEN $2 \
+             ELSE updated_at END, email_verified_at = COALESCE(email_verified_at, $2) WHERE user_id=$1",
+        )
+            .bind(user_id).bind(at).execute(self.db.writer()).await.map_err(AppError::internal)?;
+        if result.rows_affected() == 0 {
+            return Err(IdentityError::InvalidLink.into());
+        }
+        Ok(())
+    }
+
+    async fn insert(&self, credential: &Credential) -> Result<bool, AppError> {
+        let result = sqlx::query(
             "INSERT INTO identity.credentials \
                  (user_id, password_hash, email_verified_at, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT (user_id) DO UPDATE SET \
-                 password_hash = EXCLUDED.password_hash, \
-                 email_verified_at = EXCLUDED.email_verified_at, \
-                 updated_at = EXCLUDED.updated_at",
+             ON CONFLICT (user_id) DO NOTHING",
         )
         .bind(credential.user_id())
         .bind(credential.password_hash().as_str())
@@ -80,7 +100,7 @@ impl CredentialRepository for PgCredentialRepository {
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 }
 
@@ -110,6 +130,16 @@ struct RefreshTokenRow {
 #[async_trait]
 impl RefreshTokenRepository for PgRefreshTokenRepository {
     async fn insert(&self, token: &RefreshToken) -> Result<(), AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        lock_user(&mut tx, token.user_id()).await?;
+        let revoked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM identity.refresh_tokens WHERE session_id=$1 AND revoked_at IS \
+             NOT NULL)",
+        )
+        .bind(token.session_id().as_uuid()).fetch_one(&mut *tx).await.map_err(AppError::internal)?;
+        if revoked {
+            return Err(IdentityError::InvalidRefreshToken.into());
+        }
         sqlx::query(
             "INSERT INTO identity.refresh_tokens \
                  (token_hash, session_id, user_id, issued_at, expires_at, used_at, revoked_at) \
@@ -122,10 +152,10 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         .bind(token.expires_at())
         .bind(token.used_at())
         .bind(token.revoked_at())
-        .execute(self.db.writer())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        Ok(())
+        tx.commit().await.map_err(AppError::internal)
     }
 
     async fn find(&self, hash: &TokenHash) -> Result<Option<RefreshToken>, AppError> {
@@ -169,29 +199,43 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         session_id: SessionId,
         at: DateTime<Utc>,
     ) -> Result<(), AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        let owner: Option<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM identity.refresh_tokens WHERE session_id=$1 LIMIT 1",
+        )
+        .bind(session_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
+        let Some(owner) = owner else {
+            return Ok(());
+        };
+        lock_user(&mut tx, owner).await?;
         sqlx::query(
             "UPDATE identity.refresh_tokens SET revoked_at = $2 \
              WHERE session_id = $1 AND revoked_at IS NULL",
         )
         .bind(session_id.as_uuid())
         .bind(at)
-        .execute(self.db.writer())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        Ok(())
+        tx.commit().await.map_err(AppError::internal)
     }
 
     async fn revoke_all(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        lock_user(&mut tx, user_id).await?;
         sqlx::query(
             "UPDATE identity.refresh_tokens SET revoked_at = $2 \
              WHERE user_id = $1 AND revoked_at IS NULL",
         )
         .bind(user_id)
         .bind(at)
-        .execute(self.db.writer())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        Ok(())
+        tx.commit().await.map_err(AppError::internal)
     }
 }
 
@@ -287,6 +331,48 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
         .await
         .map_err(AppError::internal)?;
         Ok(result.rows_affected() == 1)
+    }
+
+    async fn reset_password(
+        &self,
+        user_id: Uuid,
+        hash: &TokenHash,
+        password: PasswordHash,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        lock_user(&mut tx, user_id).await?;
+        let result = sqlx::query(
+            "UPDATE identity.one_time_tokens SET used_at=$3 WHERE user_id=$1 AND token_hash=$2 AND \
+             purpose='reset_password' AND used_at IS NULL AND expires_at>$3",
+        )
+        .bind(user_id)
+        .bind(hash.as_bytes().as_slice())
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
+        if result.rows_affected() != 1 {
+            return Err(IdentityError::InvalidLink.into());
+        }
+        sqlx::query(
+            "INSERT INTO identity.credentials (user_id, password_hash, email_verified_at, created_at, \
+             updated_at) VALUES ($1, $2, $3, $3, $3) ON CONFLICT (user_id) DO UPDATE SET \
+             password_hash=EXCLUDED.password_hash, updated_at=EXCLUDED.updated_at, \
+             email_verified_at=COALESCE(identity.credentials.email_verified_at, \
+             EXCLUDED.email_verified_at)",
+        )
+            .bind(user_id).bind(password.as_str()).bind(at).execute(&mut *tx).await.map_err(AppError::internal)?;
+        sqlx::query(
+            "UPDATE identity.one_time_tokens SET used_at=$2 WHERE user_id=$1 AND purpose='reset_password' \
+             AND used_at IS NULL",
+        )
+            .bind(user_id).bind(at).execute(&mut *tx).await.map_err(AppError::internal)?;
+        sqlx::query(
+            "UPDATE identity.refresh_tokens SET revoked_at=$2 WHERE user_id=$1 AND revoked_at IS NULL",
+        )
+            .bind(user_id).bind(at).execute(&mut *tx).await.map_err(AppError::internal)?;
+        tx.commit().await.map_err(AppError::internal)
     }
 
     async fn invalidate_all(

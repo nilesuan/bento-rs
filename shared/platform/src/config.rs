@@ -298,13 +298,13 @@ pub struct MailApiConfig {
     pub api_url: Option<String>,
 }
 
-/// Written by hand so the API key never reaches the logs.
+/// Written by hand so neither the API key nor the URL reaches the logs.
 impl fmt::Debug for MailApiConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MailApiConfig")
             .field("provider", &self.provider)
             .field("api_key", &"<redacted>")
-            .field("api_url", &self.api_url)
+            .field("api_url", &"<redacted>")
             .finish()
     }
 }
@@ -422,7 +422,17 @@ pub enum ConfigError {
         value: String,
         reason: String,
     },
+    #[error(
+        "AUTH_JWT_SECRET is the example from .env.example, which anyone can read: \
+         it only serves on a loopback APP_HOST. Generate one with `openssl rand -base64 48`"
+    )]
+    PublicJwtSecret,
 }
+
+/// The `AUTH_JWT_SECRET` of `.env.example`. It is published, so anyone
+/// could sign tokens with it: it is refused unless the server listens on
+/// this machine alone.
+pub const EXAMPLE_JWT_SECRET: &str = "local-development-only-change-me-0123456789";
 
 impl Config {
     /// Reads the configuration from the process environment, with the
@@ -459,7 +469,7 @@ impl Config {
                 Ok(((*module).to_owned(), config))
             })
             .collect::<Result<_, ConfigError>>()?;
-        Ok(Self {
+        let config = Self {
             http: HttpConfig {
                 host: env.parse_or("APP_HOST", "127.0.0.1")?,
                 port: env.parse_or("APP_PORT", "8080")?,
@@ -535,7 +545,14 @@ impl Config {
                 // 10 MiB.
                 max_bytes: env.parse_or("FILES_MAX_BYTES", "10485760")?,
             },
-        })
+        };
+        if let AuthConfig::Builtin(auth) = &config.auth
+            && auth.jwt_secret == EXAMPLE_JWT_SECRET
+            && !config.http.host.is_loopback()
+        {
+            return Err(ConfigError::PublicJwtSecret);
+        }
+        Ok(config)
     }
 }
 
@@ -641,6 +658,26 @@ mod tests {
 
     fn module<'a>(config: &'a Config, name: &str) -> &'a ModuleConfig {
         &config.modules[name]
+    }
+
+    #[test]
+    fn the_published_example_secret_serves_this_machine_alone() {
+        let on = |host| {
+            config(&[
+                ("DATABASE_URL", "postgres://localhost/bento"),
+                ("AUTH_JWT_SECRET", EXAMPLE_JWT_SECRET),
+                ("APP_HOST", host),
+            ])
+        };
+
+        assert!(on("127.0.0.1").is_ok());
+        assert!(on("::1").is_ok());
+        assert!(matches!(on("0.0.0.0"), Err(ConfigError::PublicJwtSecret)));
+        assert!(
+            include_str!("../../../.env.example")
+                .contains(&format!("\nAUTH_JWT_SECRET={EXAMPLE_JWT_SECRET}\n")),
+            "EXAMPLE_JWT_SECRET is the one in .env.example"
+        );
     }
 
     #[test]
@@ -1036,10 +1073,13 @@ mod tests {
             SECRET,
             ("MAIL_TRANSPORT", "resend"),
             ("MAIL_API_KEY", "re_hunter2"),
+            ("MAIL_API_URL", "https://url-user:url-secret@example.com"),
         ])
         .unwrap();
         let debug = format!("{resend:?}");
         assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("url-user"), "{debug}");
+        assert!(!debug.contains("url-secret"), "{debug}");
         assert!(debug.contains("Resend"), "{debug}");
     }
 }

@@ -36,9 +36,9 @@ pub(super) fn outcome(answer: &[u8]) -> Result<(), DeliveryError> {
                 .get("reject_reason")
                 .and_then(Value::as_str)
                 .unwrap_or("no reason given");
-            return Err(DeliveryError::permanent(format!(
+            return Err(DeliveryError::permanent(super::bounded(format!(
                 "Mailchimp Transactional did not send it: {status} ({reason})"
-            )));
+            ))));
         }
     }
     Ok(())
@@ -52,7 +52,7 @@ mod tests {
     use super::super::{
         EmailApi,
         fake::FakeApi,
-        tests::{FROM, email, sender},
+        tests::{FROM, email, later, sender},
     };
 
     #[tokio::test]
@@ -61,7 +61,7 @@ mod tests {
         api.answer(200, r#"[{"email": "ada@example.com", "status": "sent", "_id": "abc123", "reject_reason": null}]"#);
 
         sender(EmailApi::Mailchimp, api.url(), FROM)
-            .send(&email())
+            .send(&email(), later())
             .await
             .unwrap();
 
@@ -91,7 +91,7 @@ mod tests {
         api.answer(200, r#"[{"status": "queued"}]"#);
 
         sender(EmailApi::Mailchimp, api.url(), "no-reply@shop.example")
-            .send(&email())
+            .send(&email(), later())
             .await
             .unwrap();
 
@@ -116,7 +116,7 @@ mod tests {
             api.answer(200, answer);
 
             let err = sender(EmailApi::Mailchimp, api.url(), FROM)
-                .send(&email())
+                .send(&email(), later())
                 .await
                 .unwrap_err();
 
@@ -125,10 +125,22 @@ mod tests {
         }
         api.answer(
             200,
+            &format!(
+                r#"[{{"status": "rejected", "reject_reason": "{}"}}]"#,
+                "x".repeat(10_000)
+            ),
+        );
+        let long = sender(EmailApi::Mailchimp, api.url(), FROM)
+            .send(&email(), later())
+            .await
+            .unwrap_err();
+        assert!(long.reason.chars().count() <= super::super::MAX_REASON_CHARS + 1);
+        api.answer(
+            200,
             r#"[{"status": "queued", "queued_reason": "hourly-quota-exhausted"}]"#,
         );
         sender(EmailApi::Mailchimp, api.url(), FROM)
-            .send(&email())
+            .send(&email(), later())
             .await
             .unwrap();
     }
