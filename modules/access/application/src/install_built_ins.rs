@@ -13,8 +13,10 @@ use kernel::{AppError, BuiltInPolicy, Clock};
 /// - Built-in roles are created when missing. A role that is no longer
 ///   built in is kept as an ordinary role, since users may hold it.
 /// - Built-in policies are created when missing and attached to their
-///   `attach_to` roles then, and only then, so a policy an admin detached
-///   stays detached. A policy whose description or document changed in the
+///   `attach_to` roles then. A policy that exists already is attached only
+///   to those of its roles that this run created, such as a role new in this
+///   release, so a policy an admin detached from an older role stays
+///   detached. A policy whose description or document changed in the
 ///   code is updated. One that is no longer in the code is detached from
 ///   every role, group and principal, and deleted.
 /// - A role or a policy that an admin made under a built-in name stops the
@@ -62,13 +64,18 @@ impl InstallBuiltIns {
 
     pub async fn execute(&self) -> Result<InstalledBuiltIns, AppError> {
         let mut report = InstalledBuiltIns::default();
-        self.install_roles(&mut report).await?;
-        self.install_policies(&mut report).await?;
+        let new_roles = self.install_roles(&mut report).await?;
+        self.install_policies(&mut report, &new_roles).await?;
         Ok(report)
     }
 
-    async fn install_roles(&self, report: &mut InstalledBuiltIns) -> Result<(), AppError> {
+    /// Returns the roles it created.
+    async fn install_roles(
+        &self,
+        report: &mut InstalledBuiltIns,
+    ) -> Result<Vec<RoleName>, AppError> {
         let stored = self.roles.list().await?;
+        let mut created = Vec::new();
         for built_in in BUILT_IN_ROLES {
             let name = RoleName::parse(built_in.name)
                 .map_err(|err| broken(format!("the built-in role {:?}: {err}", built_in.name)))?;
@@ -78,6 +85,7 @@ impl InstallBuiltIns {
                         .save(&Role::built_in(name.clone(), built_in.description))
                         .await?;
                     report.created.push(authorization::role(name.as_str()));
+                    created.push(name);
                 }
                 Some(role) if !role.is_built_in() => return Err(taken("role", name.as_str())),
                 Some(role) => {
@@ -102,10 +110,14 @@ impl InstallBuiltIns {
                 .removed
                 .push(authorization::role(role.name().as_str()));
         }
-        Ok(())
+        Ok(created)
     }
 
-    async fn install_policies(&self, report: &mut InstalledBuiltIns) -> Result<(), AppError> {
+    async fn install_policies(
+        &self,
+        report: &mut InstalledBuiltIns,
+        new_roles: &[RoleName],
+    ) -> Result<(), AppError> {
         let now = self.clock.now();
         let mut shipped = Vec::new();
         for built_in in self.catalog.built_in_policies() {
@@ -130,6 +142,11 @@ impl InstallBuiltIns {
                     if policy.sync_built_in(built_in.description, document, now) {
                         self.policies.save(&policy).await?;
                         report.updated.push(authorization::policy(name.as_str()));
+                    }
+                    // A role new in this release, such as `service`, gets
+                    // the policies that existed before it.
+                    for role in attach_to.iter().filter(|role| new_roles.contains(role)) {
+                        self.roles.attach(role, &name, now).await?;
                     }
                 }
             }
@@ -291,6 +308,53 @@ mod tests {
         let read = harness.get_policy("ReportsRead").await;
         assert_eq!(read.description, "v2");
         assert_eq!(read.document["Statement"][0]["Action"], json!("reports:*"));
+    }
+
+    /// A database that held a built-in policy before the code added one of
+    /// its roles: the new role gets the policy, as on a new database.
+    #[tokio::test]
+    async fn a_new_role_gets_the_policies_that_were_there_before_it() {
+        const REPORTS: ModuleAccess = ModuleAccess {
+            module: "reports",
+            actions: &[Action::new("reports:Read")],
+            resource_types: &["report"],
+            condition_keys: &[],
+            policies: &[BuiltInPolicy {
+                name: "ReportsRead",
+                description: "",
+                document: r#"{ "Statement": { "Effect": "Allow", "Action": "reports:Read", "Resource": "*" } }"#,
+                attach_to: &["support", "admin"],
+            }],
+        };
+        let harness = Harness::new().await;
+        let install = InstallBuiltIns::new(
+            Arc::new(catalog_with(REPORTS)),
+            Arc::new(harness.store.clone()),
+            Arc::new(harness.store.clone()),
+            Arc::new(SystemClock),
+        );
+        install.execute().await.unwrap();
+        let support = RoleName::parse("support").unwrap();
+        // As if `support` were new in this release.
+        RoleRepository::delete(&harness.store, &support)
+            .await
+            .unwrap();
+        harness
+            .use_cases
+            .detach_role_policy
+            .execute(&kernel::Actor::system(), "admin", "ReportsRead")
+            .await
+            .unwrap();
+
+        let report = install.execute().await.unwrap();
+
+        assert_eq!(report.created, ["access:role/support"]);
+        assert_eq!(harness.policies_of("support").await, ["ReportsRead"]);
+        assert_eq!(
+            harness.policies_of("admin").await,
+            ["AdministratorAccess"],
+            "an older role keeps what an admin detached"
+        );
     }
 
     #[tokio::test]
