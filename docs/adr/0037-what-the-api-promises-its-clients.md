@@ -16,7 +16,8 @@ The template serves no client of its own. Its routes are what every project made
   - changing a field's type or meaning, making an output field nullable, or making an input required that was optional, or adding a required input;
   - changing the status or kind that an error code answers with, or the code a situation answers with (rule 6 already forbids changing or reusing a code);
   - tightening a limit, such as a body size, a page size or an attempt limit, or asking for authentication or an action where none was needed before.
-- **A change does not break clients** when it only adds: a route, a field, an optional input, a type, an error code for a new situation, a header. Clients ignore what they do not know. A new value of an output enum counts as an addition, listed in the changelog, since a client that matches every value must handle the unknown. Human-readable messages may change at any time; clients branch on codes.
+- **A change does not break clients** when it only adds: a route, a field, an optional input, a type, an error code for a new situation, a header. Clients ignore what they do not know. Human-readable messages may change at any time; clients branch on codes.
+- **A new value of an output enum breaks clients**, since one that matches every value it knows fails on a new one, unless the enum's description already said that new values may come. An enum that is meant to grow says so from its first release.
 - **A breaking change retires the old shape first**, rather than replacing it in place:
   - in GraphQL, mark the field or argument deprecated (`#[graphql(deprecation = "use … instead")]`), which the schema shows as `@deprecated`, and add its replacement beside it;
   - over REST, answer the old route with the `Deprecation` header ([RFC 9745](https://www.rfc-editor.org/rfc/rfc9745)) and, once its end is set, `Sunset` ([RFC 8594](https://www.rfc-editor.org/rfc/rfc8594)), with a `Link` to the replacement where there is one;

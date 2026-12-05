@@ -75,6 +75,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - [run the image](docs/guides/run-the-image.md) checks a signature, and runs the image read-only, without capabilities or new privileges, in Docker and in Kubernetes.
 
   CI's jobs now get a token that can only read.
+- **What a version number promises** (#35, [ADR 0036](docs/adr/0036-version-numbers-say-what-porting-costs.md)), and **what the API promises its clients across releases** (#35, [ADR 0037](docs/adr/0037-what-the-api-promises-its-clients.md)): which changes break clients, how a field or route is retired, and that this changelog lists every change to the HTTP surface. A project sets its own version when it starts ([new project](docs/guides/new-project.md)).
 
 ### Changed
 
