@@ -264,7 +264,7 @@ Email goes out through SMTP (`MAIL_TRANSPORT=smtp`), which is Mailpit in develop
 - **Migrations** are SQL files in `infrastructure/migrations/`, embedded into the binary at compile time (`sqlx::migrate!`). They are applied at startup (`DATABASE_RUN_MIGRATIONS=true`) or with `bento migrate`, in the order given by `server::migrators()`.
 - **Runtime-checked queries** (`sqlx::query_as` and `FromRow`), so building never needs a database. Postgres tests cover the SQL. See [ADR 0005](adr/0005-postgres-schema-per-module.md).
 - **Time** comes from `Clock`. `SystemClock` truncates to microseconds, Postgres' precision, so values survive a round trip.
-- **Secrets are never stored.** Passwords are Argon2id hashes; refresh tokens and email-link tokens are SHA-256 hashes.
+- **Identity stores hashes.** Passwords use Argon2id; refresh and email-link tokens use SHA-256. The notifications outbox retains complete email bodies, including verification and reset links, even after delivery. Anyone with access to those bodies can use an unexpired, unused link.
 
 ## Errors
 

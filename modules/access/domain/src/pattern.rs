@@ -78,6 +78,21 @@ impl Pattern {
         })
     }
 
+    /// At install time the value of each request variable is unknown. Treat it
+    /// as an arbitrary string when checking which declared types might match.
+    pub(crate) fn could_match(&self, text: &str) -> bool {
+        let pattern: Vec<_> = self
+            .tokens
+            .iter()
+            .map(|token| match token {
+                Token::Char(c) => Glob::Char(*c),
+                Token::AnyChar => Glob::AnyChar,
+                Token::AnyRun | Token::Variable(_) => Glob::AnyRun,
+            })
+            .collect();
+        glob(&pattern, &text.chars().collect::<Vec<_>>(), false)
+    }
+
     /// The pattern as it was written.
     pub(crate) fn source(&self) -> &str {
         &self.source

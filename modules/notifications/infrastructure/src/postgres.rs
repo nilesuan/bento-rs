@@ -151,11 +151,16 @@ impl NotificationRepository for PgNotificationRepository {
         .collect()
     }
 
-    async fn update(&self, notification: &Notification) -> Result<(), AppError> {
-        sqlx::query(
+    async fn update(
+        &self,
+        notification: &Notification,
+        lease_until: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        let result = sqlx::query(
             "UPDATE notifications.notifications \
              SET status = $2, attempts = $3, last_error = $4, next_attempt_at = $5, sent_at = $6 \
-             WHERE id = $1",
+             WHERE id = $1 AND status = 'pending' AND next_attempt_at = $7 AND next_attempt_at > GREATEST($8,clock_timestamp())",
         )
         .bind(notification.id().as_uuid())
         .bind(status_name(notification.status()))
@@ -163,9 +168,10 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(notification.last_error())
         .bind(notification.next_attempt_at())
         .bind(notification.sent_at())
+        .bind(lease_until).bind(now)
         .execute(&self.pool)
         .await
         .map_err(AppError::internal)?;
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 }

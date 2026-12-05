@@ -16,6 +16,9 @@ use crate::{
 pub trait CredentialRepository: Send + Sync {
     async fn find(&self, user_id: Uuid) -> Result<Option<Credential>, AppError>;
 
+    /// Confirms the current credential without replacing its password.
+    async fn verify_email(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError>;
+
     /// Inserts the credential, or replaces the user's existing one.
     async fn save(&self, credential: &Credential) -> Result<(), AppError>;
 }
@@ -54,6 +57,15 @@ pub trait OneTimeTokenRepository: Send + Sync {
     /// Marks the token used if it is not yet, atomically. Returns whether
     /// this call did.
     async fn mark_used(&self, hash: &TokenHash, at: DateTime<Utc>) -> Result<bool, AppError>;
+
+    /// Consumes a valid link, sets the verified credential, invalidates reset links and revokes sessions atomically.
+    async fn reset_password(
+        &self,
+        user_id: Uuid,
+        hash: &TokenHash,
+        password: PasswordHash,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError>;
 
     /// Marks every unused token of the user for `purpose` used, so that
     /// older links stop working.

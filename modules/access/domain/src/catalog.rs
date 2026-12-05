@@ -114,8 +114,18 @@ impl Catalog {
         let module = self.module_of(source)?;
         let rest = source.split_once(':').map_or("", |(_, rest)| rest);
         let resource_type = rest.split('/').next().unwrap_or_default();
-        let literal = !resource_type.contains(['*', '?', '$']);
-        if literal && !module.resource_types.contains(&resource_type) {
+        let selector = Pattern::parse(
+            resource_type,
+            crate::pattern::Syntax {
+                wildcards: true,
+                variables: true,
+            },
+        )?;
+        if !module
+            .resource_types
+            .iter()
+            .any(|ty| selector.could_match(ty))
+        {
             return Err(format!(
                 "the resource {source:?} has no type {resource_type:?}. {} has {}",
                 module.module,
@@ -231,6 +241,10 @@ mod tests {
             (
                 json!({ "Effect": "Deny", "Action": "order:GetOrder", "Resource": "*" }),
                 "module \"order\", which does not exist",
+            ),
+            (
+                json!({ "Effect": "Deny", "Action": "*", "Resource": "orders:item*/*" }),
+                "has no type",
             ),
             (
                 json!({ "Effect": "Deny", "Action": "*", "Resource": "orders:ordr/*" }),

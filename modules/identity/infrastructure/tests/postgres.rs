@@ -24,8 +24,12 @@ async fn credentials_round_trip(store: &dyn CredentialRepository) {
     store.save(&credential).await.expect("insert");
 
     credential.change_password(PasswordHash::from_phc("$argon2id$two"), now);
-    credential.verify_email(now);
     store.save(&credential).await.expect("upsert");
+    store
+        .verify_email(user_id, now)
+        .await
+        .expect("verify current password");
+    credential.verify_email(now);
 
     assert_eq!(store.find(user_id).await.expect("find"), Some(credential));
     assert_eq!(store.find(Uuid::now_v7()).await.expect("find"), None);
@@ -74,6 +78,7 @@ async fn refresh_tokens_rotate_and_revoke(store: &dyn RefreshTokenRepository) {
         .revoke_session(session, now)
         .await
         .expect("revoke session");
+    assert!(store.insert(&issue(session)).await.is_err());
     let revoked = store
         .find(second.hash())
         .await
@@ -167,4 +172,58 @@ async fn postgres_refresh_tokens_rotate_and_revoke(pool: PgPool) {
 #[ignore = "needs DATABASE_URL; run with --include-ignored"]
 async fn postgres_one_time_tokens_work_once(pool: PgPool) {
     one_time_tokens_work_once(&PgOneTimeTokenRepository::new(pool)).await;
+}
+
+#[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn reset_link_survives_a_failed_credential_write(pool: PgPool) {
+    let links = PgOneTimeTokenRepository::new(pool.clone());
+    let credentials = PgCredentialRepository::new(pool.clone());
+    let now = SystemClock.now();
+    let user = Uuid::now_v7();
+    let link = OneTimeToken::issue(
+        SecretToken::generate().hash(),
+        user,
+        TokenPurpose::ResetPassword,
+        now,
+    );
+    links.insert(&link).await.expect("insert reset link");
+    sqlx::query("ALTER TABLE identity.credentials ADD CHECK (password_hash <> 'rejected')")
+        .execute(&pool)
+        .await
+        .expect("install failure fixture");
+    assert!(
+        links
+            .reset_password(user, link.hash(), PasswordHash::from_phc("rejected"), now)
+            .await
+            .is_err()
+    );
+    assert!(
+        links
+            .find(link.hash())
+            .await
+            .expect("read link after rollback")
+            .expect("link still exists")
+            .is_usable_for(TokenPurpose::ResetPassword, now)
+    );
+    links
+        .reset_password(user, link.hash(), PasswordHash::from_phc("accepted"), now)
+        .await
+        .expect("retry reset");
+    assert!(
+        credentials
+            .find(user)
+            .await
+            .expect("read credential")
+            .expect("credential exists")
+            .is_email_verified()
+    );
+    assert!(
+        !links
+            .find(link.hash())
+            .await
+            .expect("read consumed link")
+            .expect("link exists")
+            .is_usable_for(TokenPurpose::ResetPassword, now)
+    );
 }

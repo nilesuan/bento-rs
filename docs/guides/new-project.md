@@ -28,7 +28,7 @@ This rewrites every `bento-rs` and `bento` in tracked files: the binary name, th
 3. In `server/Cargo.toml`, remove its dependencies.
 4. In `server/src/modules.rs`, remove its field, its repository in `Adapters`, `postgres` and `in_memory`, its wiring in `wire`, its `MODULE_ACCESS` in `catalog()`, and its entry in `migrators()`. In `app.rs`, remove its `.merge(...)`. In `graphql.rs`, remove it from `Query`, `Mutation` and `build_schema`.
 5. Remove its tests from `server/tests/api/rest.rs` and `graphql.rs`.
-6. Nothing to do in `access`: the orders policies (`OrdersSelfService`, `OrdersReadOnlyAccess`, `OrdersFullAccess`) ship with the module, and the next startup detaches and deletes them.
+6. In `server/tests/api/access.rs`, remove `OrdersSelfService` from the authenticated role’s expected policies. Remove `OrdersFullAccess`, `OrdersReadOnlyAccess` and `OrdersSelfService` from the expected policy list.
 7. Run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema`, then the checks below.
 
 Then add your own modules: [add-a-module.md](add-a-module.md).
@@ -39,7 +39,7 @@ Then add your own modules: [add-a-module.md](add-a-module.md).
 - **`APP_WEB_URL`** is your web app. Verification and password-reset emails link to its `/verify-email?token=…` and `/reset-password?token=…` pages, which post the token to `POST /api/v1/auth/verify-email` and `POST /api/v1/auth/reset-password`.
 - **`MAIL_SMTP_URL` and `MAIL_FROM`**: your email provider's SMTP relay (`smtps://user:password@smtp.example.com:465`) and a sender address on a domain set up for it (SPF and DKIM).
 - **Rate limiting**: put it in front of `/api/v1/auth/*` (at a proxy or gateway, or as a tower layer) before real users arrive. It is not included.
-- **The first admin**: sign up, then run `my-api grant-role you@example.com admin` against the database (`cargo run -p server -- grant-role …` in development). If admins ever lock themselves out, `my-api attach-policy admin AdministratorAccess` restores their access.
+- **The first admin**: sign up, then run `my-api grant-role you@example.com admin` against the database (`cargo run -p server -- grant-role …` in development). If admins ever lock themselves out, run `my-api attach-policy admin AdministratorAccess`. An explicit deny takes precedence: detach each denying policy from the affected role with `my-api detach-policy <role> <policy>`.
 - **Behind a reverse proxy**, set `APP_CLIENT_IP_HEADER` to the header that carries the client's address (`X-Forwarded-For`), so that policies see it as `request:SourceIp`. Only do so when the proxy always sets that header.
 
 See [Configuration](../architecture.md#configuration) for every variable.

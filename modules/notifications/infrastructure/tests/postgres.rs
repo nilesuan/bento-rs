@@ -41,7 +41,7 @@ async fn claims_due_notifications_once_and_saves_outcomes(pool: PgPool) {
 
     let mut delivered = claimed.remove(0);
     delivered.record_delivery(now);
-    outbox.update(&delivered).await.expect("update");
+    assert!(outbox.update(&delivered, lease, now).await.expect("update"));
     let later = outbox
         .claim_due(lease + TimeDelta::minutes(1), lease, 10)
         .await
@@ -68,7 +68,12 @@ async fn a_failed_attempt_is_retried_after_the_back_off(pool: PgPool) {
 
     let mut attempt = claimed.remove(0);
     attempt.record_failure(&DeliveryError::temporary("timeout"), now);
-    outbox.update(&attempt).await.expect("update");
+    assert!(
+        outbox
+            .update(&attempt, now + TimeDelta::minutes(5), now)
+            .await
+            .expect("update")
+    );
 
     let retry = outbox
         .claim_due(attempt.next_attempt_at(), now + TimeDelta::minutes(10), 10)
@@ -78,4 +83,48 @@ async fn a_failed_attempt_is_retried_after_the_back_off(pool: PgPool) {
     assert_eq!(retry[0].status(), NotificationStatus::Pending);
     assert_eq!(retry[0].attempts(), 1);
     assert_eq!(retry[0].last_error(), Some("timeout"));
+}
+
+async fn rejects_stale_results(outbox: &dyn NotificationRepository) {
+    let notification = email_to("ada@example.com");
+    outbox.insert(&notification).await.expect("queue email");
+    let now = SystemClock.now();
+    let first = now + TimeDelta::seconds(5);
+    let second = first + TimeDelta::seconds(5);
+    let mut stale = outbox
+        .claim_due(now, first, 1)
+        .await
+        .expect("claim first lease")
+        .remove(0);
+    let mut current = outbox
+        .claim_due(first, second, 1)
+        .await
+        .expect("claim second lease")
+        .remove(0);
+    stale.record_delivery(now);
+    assert!(
+        !outbox
+            .update(&stale, first, now)
+            .await
+            .expect("reject stale result")
+    );
+    current.record_failure(&DeliveryError::temporary("timeout"), first);
+    assert!(
+        outbox
+            .update(&current, second, first)
+            .await
+            .expect("save current result")
+    );
+}
+
+#[tokio::test]
+async fn memory_rejects_stale_results() {
+    rejects_stale_results(&notifications_infrastructure::InMemoryNotificationRepository::default())
+        .await;
+}
+
+#[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn postgres_rejects_stale_results(pool: PgPool) {
+    rejects_stale_results(&PgNotificationRepository::new(pool)).await;
 }
