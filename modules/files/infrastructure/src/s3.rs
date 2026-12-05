@@ -25,8 +25,7 @@ pub struct S3Settings {
 #[derive(Debug)]
 pub struct S3BlobStore {
     store: AmazonS3,
-    /// The prefix's segments, without empty ones.
-    prefix: Vec<String>,
+    prefix: Path,
 }
 
 impl S3BlobStore {
@@ -46,19 +45,15 @@ impl S3BlobStore {
                 .with_endpoint(endpoint)
                 .with_allow_http(endpoint.starts_with("http://"));
         }
+        let prefix = Path::parse(&settings.prefix).map_err(AppError::internal)?;
         Ok(Self {
             store: builder.build().map_err(AppError::internal)?,
-            prefix: settings
-                .prefix
-                .split('/')
-                .filter(|segment| !segment.is_empty())
-                .map(str::to_owned)
-                .collect(),
+            prefix,
         })
     }
 
     fn path(&self, key: &BlobKey) -> Path {
-        Path::from_iter(self.prefix.iter().map(String::as_str).chain([key.as_str()]))
+        self.prefix.clone().join(key.as_str())
     }
 }
 
@@ -87,5 +82,26 @@ impl BlobStore for S3BlobStore {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(err) => Err(AppError::internal(err)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_literal_characters_in_the_prefix() {
+        let store = S3BlobStore::with_builder(
+            AmazonS3Builder::new().with_region("us-east-1"),
+            &S3Settings {
+                bucket: "test-bucket".to_owned(),
+                prefix: "uploads/~archive/".to_owned(),
+                endpoint: None,
+            },
+        )
+        .unwrap();
+
+        let key = BlobKey::parse("report.txt").unwrap();
+        assert_eq!(store.path(&key).as_ref(), "uploads/~archive/report.txt");
     }
 }

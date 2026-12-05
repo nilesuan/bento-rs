@@ -21,8 +21,13 @@ pub trait NotificationRepository: Send + Sync {
         limit: u32,
     ) -> Result<Vec<Notification>, AppError>;
 
-    /// Saves the outcome of a delivery attempt.
-    async fn update(&self, notification: &Notification) -> Result<(), AppError>;
+    /// Saves an outcome only while the original lease is still held.
+    async fn update(
+        &self,
+        notification: &Notification,
+        lease_until: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError>;
 }
 
 /// Hands emails to a mail server. Implemented in
@@ -30,5 +35,6 @@ pub trait NotificationRepository: Send + Sync {
 /// in-memory mailbox for tests.
 #[async_trait]
 pub trait EmailSender: Send + Sync {
-    async fn send(&self, email: &Email) -> Result<(), DeliveryError>;
+    /// Stop the send attempt by the absolute batch deadline.
+    async fn send(&self, email: &Email, deadline: std::time::Instant) -> Result<(), DeliveryError>;
 }

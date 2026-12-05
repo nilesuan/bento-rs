@@ -78,6 +78,22 @@ impl Pattern {
         })
     }
 
+    /// At install time the value of each request variable is unknown. Treat it
+    /// as an arbitrary string. In prefix mode, any suffix after the known
+    /// resource prefix can satisfy the remaining tokens.
+    pub(crate) fn could_match(&self, text: &str, prefix: bool) -> bool {
+        let pattern: Vec<_> = self
+            .tokens
+            .iter()
+            .map(|token| match token {
+                Token::Char(c) => Glob::Char(*c),
+                Token::AnyChar => Glob::AnyChar,
+                Token::AnyRun | Token::Variable(_) => Glob::AnyRun,
+            })
+            .collect();
+        glob(&pattern, &text.chars().collect::<Vec<_>>(), false, prefix)
+    }
+
     /// The pattern as it was written.
     pub(crate) fn source(&self) -> &str {
         &self.source
@@ -117,7 +133,7 @@ impl Pattern {
 impl Resolved {
     pub(crate) fn matches(&self, text: &str, ignore_case: bool) -> bool {
         let text: Vec<char> = text.chars().collect();
-        glob(&self.0, &text, ignore_case)
+        glob(&self.0, &text, ignore_case, false)
     }
 
     /// The text, for comparisons without wildcards.
@@ -135,7 +151,7 @@ impl Resolved {
 
 /// Wildcard matching in linear space: on a mismatch, go back to the last
 /// `*` and let it swallow one more character.
-fn glob(pattern: &[Glob], text: &[char], ignore_case: bool) -> bool {
+fn glob(pattern: &[Glob], text: &[char], ignore_case: bool, prefix: bool) -> bool {
     let same = |a: char, b: char| {
         if ignore_case {
             a.eq_ignore_ascii_case(&b)
@@ -170,7 +186,7 @@ fn glob(pattern: &[Glob], text: &[char], ignore_case: bool) -> bool {
             },
         }
     }
-    pattern[p..].iter().all(|glob| *glob == Glob::AnyRun)
+    prefix || pattern[p..].iter().all(|glob| *glob == Glob::AnyRun)
 }
 
 #[cfg(test)]
