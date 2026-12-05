@@ -18,12 +18,13 @@ The options for identity's flows were:
 1. give identity actions (`identity:SignIn`) and a built-in policy on `anonymous` and `authenticated` that allows them, so that admins could restrict them, such as by address;
 2. write the exception into the rule.
 
-The first lets a policy lock everyone out of signing in, admins included, and it limits the wrong thing: guessing passwords is stopped by limiting requests per address, in front of the service ([KI-02](../product/known-issues.md)). A `Deny` with `NotIpAddress` on these actions would still let anyone try passwords from an allowed network.
+The first lets a policy lock everyone out of signing in, admins included, and it limits the wrong thing: guessing passwords is stopped by limiting requests per address, in front of the service, which the template leaves to each project ([KI-02](../product/known-issues.md)). A `Deny` with `NotIpAddress` on these actions would still let anyone try passwords from an allowed network.
 
 ## Decision
 
 - **A use case asks before it returns or changes anything.** Only a feature check ([rule 15](../../AGENTS.md#rules)) may come first, and loading the resource when its policies test its facts; nothing else is done with what was loaded until the authorizer answers. `authorize_or_hide` keeps a missing resource and a hidden one alike.
-- **Identity's flows that prove who the caller is take no actor**: sign-up, sign-in, refresh, sign-out, verifying an address, the password reset, and the token endpoint. Policies do not govern them; a proxy limits how often they are called.
+- **Identity's flows that prove who the caller is take no actor**: sign-up, sign-in, refresh, sign-out, verifying an address, the password reset, and the token endpoint. Policies do not govern them. The template does not limit how often they are called: each project must, at a proxy or gateway in front of the service, before it is exposed ([KI-02](../product/known-issues.md)).
+- **Resending a verification link takes the actor, and needs a person** (`actor.require_user()`), but asks no authorizer: it acts only on the caller's own address.
 - **Use cases that no request reaches take no actor either**: those behind a module's contract, called by a bridge for a use case that authorized, and those the system runs.
 - Everything else follows ADR 0009.
 
