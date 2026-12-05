@@ -60,7 +60,7 @@ pub use revoke_client_secret::RevokeClientSecret;
 pub use service_account_view::{
     ClientSecretView, NewClientSecret, ServiceAccountView, ServiceToken,
 };
-pub use sessions::{Session, SessionSettings};
+pub use sessions::{MAX_ACCESS_TOKEN_TTL, Session, SessionSettings};
 pub use sign_in::{SignIn, SignInInput};
 pub use sign_out::SignOut;
 pub use sign_up::{SignUp, SignUpInput};
@@ -173,10 +173,10 @@ impl ServiceAccountUseCases {
             list_service_accounts: ListServiceAccounts::new(ports),
             create_service_account: CreateServiceAccount::new(ports),
             get_service_account: GetServiceAccount::new(ports),
-            delete_service_account: DeleteServiceAccount::new(ports, settings),
+            delete_service_account: DeleteServiceAccount::new(ports),
             list_client_secrets: ListClientSecrets::new(ports),
             create_client_secret: CreateClientSecret::new(ports),
-            revoke_client_secret: RevokeClientSecret::new(ports, settings),
+            revoke_client_secret: RevokeClientSecret::new(ports),
             issue_service_token: IssueServiceToken::new(ports, settings),
         }
     }
@@ -202,11 +202,11 @@ impl AccountUseCases {
             sign_up: SignUp::new(ports, settings),
             sign_in: SignIn::new(ports, settings),
             refresh_session: RefreshSession::new(ports, settings),
-            sign_out: SignOut::new(ports, settings),
+            sign_out: SignOut::new(ports),
             verify_email: VerifyEmail::new(ports),
             resend_email_verification: ResendEmailVerification::new(ports),
             request_password_reset: RequestPasswordReset::new(ports),
-            reset_password: ResetPassword::new(ports, settings),
+            reset_password: ResetPassword::new(ports),
         }
     }
 }

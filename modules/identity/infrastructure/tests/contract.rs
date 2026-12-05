@@ -447,22 +447,24 @@ mod service_accounts {
 mod revoked_tokens {
     use std::time::Duration;
 
-    use chrono::TimeDelta;
+    use chrono::{TimeDelta, Utc};
     use identity_domain::{RevokedTokens, SessionId};
     use identity_infrastructure::{InMemoryRevokedTokens, RedisRevokedTokens};
     use platform::cache::{RedisCache, redis_connection};
     use uuid::Uuid;
 
+    // Each check gets a list that begins as it starts.
     kernel::contract_tests! {
         checks: [
             a_revoked_session_is_refused_and_no_other,
             a_revoked_principal_is_refused_in_every_session_and_in_none,
             entries_last_their_time_to_live_and_no_longer,
             several_sessions_or_none_can_be_revoked_at_once,
+            a_token_issued_before_the_list_began_is_refused,
         ];
 
         #[tokio::test]
-        in_memory() => InMemoryRevokedTokens::default();
+        in_memory() => InMemoryRevokedTokens::starting_at(Utc::now());
 
         #[tokio::test]
         #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
@@ -470,25 +472,51 @@ mod revoked_tokens {
     }
 
     /// The Valkey of `docker-compose.yml`, on the writer alone, as
-    /// `server` gives it.
+    /// `server` gives it, with keys of the check's own: a server that has
+    /// no list yet, as one that lost its data.
     fn redis() -> RedisRevokedTokens {
         let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
-        RedisRevokedTokens::new(RedisCache::new(
-            "the Valkey of docker-compose.yml",
-            connection.clone(),
-            connection,
-        ))
+        RedisRevokedTokens::with_prefix(
+            RedisCache::new(
+                "the Valkey of docker-compose.yml",
+                connection.clone(),
+                connection,
+            ),
+            format!("test:revoked:{}", Uuid::now_v7()),
+        )
     }
 
     /// Entries are kept a minute at most, so a shared server forgets them.
     const MINUTE: TimeDelta = TimeDelta::minutes(1);
 
+    /// Whether a token issued after the list began is refused.
     async fn revoked(
         list: &dyn RevokedTokens,
         principal: Uuid,
         session: Option<SessionId>,
     ) -> bool {
-        list.is_revoked(principal, session).await.expect("ask")
+        let issued_at = Utc::now() + TimeDelta::hours(1);
+        list.is_revoked(principal, session, issued_at)
+            .await
+            .expect("ask")
+    }
+
+    async fn a_token_issued_before_the_list_began_is_refused(list: &dyn RevokedTokens) {
+        let (user, session) = (Uuid::now_v7(), SessionId::new());
+        let before = Utc::now() - MINUTE;
+
+        for _ in 0..2 {
+            assert!(
+                list.is_revoked(user, Some(session), before)
+                    .await
+                    .expect("ask"),
+                "it may have been revoked before"
+            );
+            assert!(
+                !revoked(list, user, Some(session)).await,
+                "the list began once"
+            );
+        }
     }
 
     async fn a_revoked_session_is_refused_and_no_other(list: &dyn RevokedTokens) {

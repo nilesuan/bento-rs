@@ -7,7 +7,7 @@ use identity_domain::{
 use kernel::{Actor, AppError, Authorizer, Clock};
 use uuid::Uuid;
 
-use crate::{IdentityPorts, SessionSettings};
+use crate::{IdentityPorts, sessions::REVOCATION_TTL};
 
 /// Revokes a client secret of a service account: it stops working at
 /// once, and so do the access tokens it was exchanged for (ADR 0026).
@@ -20,17 +20,15 @@ pub struct RevokeClientSecret {
     secrets: Arc<dyn ClientSecretRepository>,
     revoked: Arc<dyn RevokedTokens>,
     clock: Arc<dyn Clock>,
-    settings: SessionSettings,
 }
 
 impl RevokeClientSecret {
-    pub fn new(ports: &IdentityPorts, settings: SessionSettings) -> Self {
+    pub fn new(ports: &IdentityPorts) -> Self {
         Self {
             authorizer: ports.authorizer.clone(),
             secrets: ports.client_secrets.clone(),
             revoked: ports.revoked_tokens.clone(),
             clock: ports.clock.clone(),
-            settings,
         }
     }
 
@@ -56,10 +54,7 @@ impl RevokeClientSecret {
         // Once the secret is known to be the service account's: revoking
         // it again, if this fails, does this again.
         self.revoked
-            .revoke_sessions(
-                &[SessionId::from_uuid(secret_id)],
-                self.settings.revocation_ttl(),
-            )
+            .revoke_sessions(&[SessionId::from_uuid(secret_id)], REVOCATION_TTL)
             .await?;
         tracing::info!(
             service_account.id = %service_account_id,

@@ -10,7 +10,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::TimeDelta;
+use chrono::{DateTime, TimeDelta, Utc};
 use identity_domain::{RevokedTokens, SessionId};
 use kernel::AppError;
 use platform::cache::RedisCache;
@@ -30,12 +30,19 @@ impl Entry {
     }
 
     /// The entry's key in Redis.
-    fn key(self) -> String {
+    fn key(self, prefix: &str) -> String {
         match self {
-            Self::Session(id) => format!("identity:revoked:session:{id}"),
-            Self::Principal(id) => format!("identity:revoked:principal:{id}"),
+            Self::Session(id) => format!("{prefix}:session:{id}"),
+            Self::Principal(id) => format!("{prefix}:principal:{id}"),
         }
     }
+}
+
+/// Whether a token issued at `issued_at` may be older than a list that
+/// began in the second `began` (since the epoch). `iat` has whole seconds,
+/// so a token of that very second may be older, and is refused too.
+fn predates(issued_at: DateTime<Utc>, began: i64) -> bool {
+    issued_at.timestamp() <= began
 }
 
 /// A time to live in whole milliseconds, at least one.
@@ -44,18 +51,46 @@ fn millis(ttl: TimeDelta) -> u64 {
 }
 
 /// [`RevokedTokens`] in this process's memory, for tests and for a server
-/// that runs as one instance. Each instance has its own list, empty after
-/// a restart: with more than one, a token revoked through one keeps
-/// working on the others until it expires.
+/// that runs as one instance. Each instance has its own list: with more
+/// than one, a token revoked through one keeps working on the others until
+/// it expires.
 ///
-/// An entry is forgotten once its time to live has passed, never before,
-/// however many there are.
-#[derive(Debug, Clone, Default)]
+/// The list begins empty when the process starts, so it refuses every
+/// token issued before ([`InMemoryRevokedTokens::starting_at`]): after a
+/// restart, a token signed out before it does not work again.
+///
+/// An entry is refused until its time to live has passed, never less,
+/// however many there are. It stays in memory until the next revocation,
+/// which forgets every entry whose time has passed.
+#[derive(Debug, Clone)]
 pub struct InMemoryRevokedTokens {
     entries: Arc<Mutex<HashMap<Entry, Instant>>>,
+    /// The second the list began, since the epoch.
+    began: i64,
+}
+
+/// A list that has known every revocation there has been, and refuses no
+/// token for its age: for tests, whose tokens are issued after it.
+impl Default for InMemoryRevokedTokens {
+    fn default() -> Self {
+        Self {
+            entries: Arc::default(),
+            began: i64::MIN,
+        }
+    }
 }
 
 impl InMemoryRevokedTokens {
+    /// A list that begins `now`, as a server's does when it starts: it
+    /// refuses every token issued before, which a process before this one
+    /// may have revoked.
+    pub fn starting_at(now: DateTime<Utc>) -> Self {
+        Self {
+            entries: Arc::default(),
+            began: now.timestamp(),
+        }
+    }
+
     fn add(&self, entries: impl IntoIterator<Item = Entry>, ttl: TimeDelta) {
         let now = Instant::now();
         let until = now + Duration::from_millis(millis(ttl));
@@ -85,11 +120,13 @@ impl RevokedTokens for InMemoryRevokedTokens {
         &self,
         principal: Uuid,
         session: Option<SessionId>,
+        issued_at: DateTime<Utc>,
     ) -> Result<bool, AppError> {
         let now = Instant::now();
         let kept = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let listed = |entry| kept.get(&entry).is_some_and(|until| *until > now);
-        Ok(listed(Entry::Principal(principal))
+        Ok(predates(issued_at, self.began)
+            || listed(Entry::Principal(principal))
             || session.is_some_and(|s| listed(Entry::session(s))))
     }
 }
@@ -98,6 +135,14 @@ impl RevokedTokens for InMemoryRevokedTokens {
 /// every instance of the server shares: one key per entry,
 /// `identity:revoked:session:<id>` or `identity:revoked:principal:<id>`,
 /// which expires with it.
+///
+/// `identity:revoked:began`, which never expires, holds the second the list
+/// began. When it is missing, the server is new or lost its data, and its
+/// entries with it: a restart without persistence, a failover to a replica
+/// that lagged, a restore from a backup, a flush. The next check writes it
+/// again, and every token issued before is refused once, rather than a
+/// revoked one let back in. An operator who fears that entries were lost
+/// deletes the key (runbook, RB-07).
 ///
 /// It runs its commands through a [`RedisCache`] built on the server's
 /// writer, never a replica, which could miss a revocation made a moment
@@ -112,19 +157,57 @@ impl RevokedTokens for InMemoryRevokedTokens {
 #[derive(Debug, Clone)]
 pub struct RedisRevokedTokens {
     server: RedisCache,
+    prefix: String,
 }
 
 impl RedisRevokedTokens {
     /// `server` must be built on the writer alone, as
     /// `platform::resources::ModuleResources::cache_server` is.
     pub fn new(server: RedisCache) -> Self {
-        Self { server }
+        Self::with_prefix(server, "identity:revoked")
+    }
+
+    /// The same, with keys that start with `prefix`: a list of its own on
+    /// a server that another one uses, such as each test's.
+    pub fn with_prefix(server: RedisCache, prefix: impl Into<String>) -> Self {
+        Self {
+            server,
+            prefix: prefix.into(),
+        }
+    }
+
+    fn began_key(&self) -> String {
+        format!("{}:began", self.prefix)
     }
 
     async fn add(&self, entry: Entry, ttl: TimeDelta) -> Result<(), AppError> {
         let mut command = redis::cmd("SET");
-        command.arg(entry.key()).arg(1).arg("PX").arg(millis(ttl));
+        command
+            .arg(entry.key(&self.prefix))
+            .arg(1)
+            .arg("PX")
+            .arg(millis(ttl));
         self.server.command::<()>(command).await
+    }
+
+    /// Begins the list now, unless another instance just did, and returns
+    /// the second it began.
+    async fn begin(&self) -> Result<i64, AppError> {
+        let mut set = redis::cmd("SET");
+        set.arg(self.began_key())
+            .arg(Utc::now().timestamp())
+            .arg("NX");
+        let written: Option<String> = self.server.command(set).await?;
+        if written.is_some() {
+            tracing::warn!(
+                "the list of revoked access tokens is new, or its server lost its data: \
+                 every access token issued before now is refused, and its client must refresh"
+            );
+        }
+        let mut get = redis::cmd("GET");
+        get.arg(self.began_key());
+        let began: Option<i64> = self.server.command(get).await?;
+        began.ok_or_else(|| AppError::internal("the list of revoked tokens lost its start"))
     }
 }
 
@@ -151,13 +234,24 @@ impl RevokedTokens for RedisRevokedTokens {
         &self,
         principal: Uuid,
         session: Option<SessionId>,
+        issued_at: DateTime<Utc>,
     ) -> Result<bool, AppError> {
-        let mut command = redis::cmd("EXISTS");
-        command.arg(Entry::Principal(principal).key());
+        // One command: when the list began, and the token's entries.
+        let mut command = redis::cmd("MGET");
+        command
+            .arg(self.began_key())
+            .arg(Entry::Principal(principal).key(&self.prefix));
         if let Some(session) = session {
-            command.arg(Entry::session(session).key());
+            command.arg(Entry::session(session).key(&self.prefix));
         }
-        let listed: u64 = self.server.command(command).await?;
-        Ok(listed > 0)
+        let values: Vec<Option<i64>> = self.server.command(command).await?;
+        let Some((began, entries)) = values.split_first() else {
+            return Err(AppError::internal("MGET answered no value"));
+        };
+        let began = match began {
+            Some(began) => *began,
+            None => self.begin().await?,
+        };
+        Ok(predates(issued_at, began) || entries.iter().any(Option::is_some))
     }
 }

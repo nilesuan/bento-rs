@@ -7,7 +7,7 @@ use identity_domain::{
 use kernel::{Actor, AppError, Authorizer};
 use uuid::Uuid;
 
-use crate::{IdentityPorts, SessionSettings};
+use crate::{IdentityPorts, sessions::REVOCATION_TTL};
 
 /// Deletes a service account, its client secrets, and the roles, groups
 /// and policies it was given. Its secrets and its access tokens stop
@@ -19,17 +19,15 @@ pub struct DeleteServiceAccount {
     accounts: Arc<dyn ServiceAccountRepository>,
     grants: Arc<dyn PrincipalGrants>,
     revoked: Arc<dyn RevokedTokens>,
-    settings: SessionSettings,
 }
 
 impl DeleteServiceAccount {
-    pub fn new(ports: &IdentityPorts, settings: SessionSettings) -> Self {
+    pub fn new(ports: &IdentityPorts) -> Self {
         Self {
             authorizer: ports.authorizer.clone(),
             accounts: ports.service_accounts.clone(),
             grants: ports.grants.clone(),
             revoked: ports.revoked_tokens.clone(),
-            settings,
         }
     }
 
@@ -45,9 +43,7 @@ impl DeleteServiceAccount {
         }
         // Its tokens, then its grants, then the account: if a step fails,
         // deleting again finishes the job, and what is done stays done.
-        self.revoked
-            .revoke_principal(id, self.settings.revocation_ttl())
-            .await?;
+        self.revoked.revoke_principal(id, REVOCATION_TTL).await?;
         self.grants.forget(id).await?;
         self.accounts.delete(id).await?;
         tracing::info!(service_account.id = %id, "service account deleted");

@@ -6,7 +6,7 @@ use identity_domain::{
 };
 use kernel::{AppError, Clock};
 
-use crate::{IdentityPorts, SessionSettings, links::issue_link_token};
+use crate::{IdentityPorts, links::issue_link_token, sessions::REVOCATION_TTL};
 
 /// Emails a link to reset the password to `email`, if a user has that
 /// address. Succeeds either way, so that nobody can find out which
@@ -76,18 +76,16 @@ pub struct ResetPassword {
     revoked: Arc<dyn RevokedTokens>,
     passwords: Arc<dyn PasswordHasher>,
     clock: Arc<dyn Clock>,
-    settings: SessionSettings,
 }
 
 impl ResetPassword {
-    pub fn new(ports: &IdentityPorts, settings: SessionSettings) -> Self {
+    pub fn new(ports: &IdentityPorts) -> Self {
         Self {
             one_time_tokens: ports.one_time_tokens.clone(),
             refresh_tokens: ports.refresh_tokens.clone(),
             revoked: ports.revoked_tokens.clone(),
             passwords: ports.passwords.clone(),
             clock: ports.clock.clone(),
-            settings,
         }
     }
 
@@ -106,15 +104,16 @@ impl ResetPassword {
             .reset_password(token.user_id(), &hash, password_hash, now)
             .await?;
         // The password, the link and the refresh tokens changed in one
-        // transaction. Then the access tokens of the sessions that issued
-        // one lately, revoked before or not, so that if listing them fails,
-        // the next reset lists them again.
-        let ttl = self.settings.revocation_ttl();
+        // transaction. Then the access tokens of every session that issued
+        // one that may still work, under any setting, revoked before or not,
+        // so that if listing them fails, the next reset lists them again.
         let sessions = self
             .refresh_tokens
-            .revoke_all(token.user_id(), now, now - ttl)
+            .revoke_all(token.user_id(), now, now - REVOCATION_TTL)
             .await?;
-        self.revoked.revoke_sessions(&sessions, ttl).await
+        self.revoked
+            .revoke_sessions(&sessions, REVOCATION_TTL)
+            .await
     }
 }
 

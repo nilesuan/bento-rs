@@ -188,7 +188,12 @@ impl RevokedTokens for UnreachableRevokedTokens {
         Err(unreachable())
     }
 
-    async fn is_revoked(&self, _: Uuid, _: Option<SessionId>) -> Result<bool, AppError> {
+    async fn is_revoked(
+        &self,
+        _: Uuid,
+        _: Option<SessionId>,
+        _: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
         Err(unreachable())
     }
 }

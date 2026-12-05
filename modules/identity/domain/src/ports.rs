@@ -152,6 +152,11 @@ pub trait AccessTokens: Send + Sync {
 /// rather than answer when it cannot tell: a forgotten entry lets a
 /// revoked token back in. Every instance of the server must share it:
 /// `RedisRevokedTokens` does; `InMemoryRevokedTokens` is for one instance.
+///
+/// A list knows when it began, and refuses every token issued before then,
+/// since it cannot tell which of them were revoked: a list in memory begins
+/// when its process starts, and a list in Redis when it finds that the
+/// server lost its data. The client gets a 401, and refreshes.
 #[async_trait]
 pub trait RevokedTokens: Send + Sync {
     /// Refuses the access tokens of each of `sessions` for `ttl`.
@@ -161,13 +166,16 @@ pub trait RevokedTokens: Send + Sync {
     /// Refuses every access token that names `principal` for `ttl`.
     async fn revoke_principal(&self, principal: Uuid, ttl: TimeDelta) -> Result<(), AppError>;
 
-    /// Whether a token that names `principal`, of `session`, is refused.
-    /// Fails when the answer cannot be had, and the token must then be
-    /// refused too.
+    /// Whether a token that names `principal`, of `session`, issued at
+    /// `issued_at`, is refused: it is listed, or it was issued before the
+    /// list began. `issued_at` has whole seconds, as `iat` does, so a token
+    /// of the second the list began is refused too. Fails when the answer
+    /// cannot be had, and the token must then be refused too.
     async fn is_revoked(
         &self,
         principal: Uuid,
         session: Option<SessionId>,
+        issued_at: DateTime<Utc>,
     ) -> Result<bool, AppError>;
 }
 
