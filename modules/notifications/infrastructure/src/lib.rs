@@ -1,15 +1,19 @@
 //! Adapters for the notifications domain's ports.
 //!
 //! - Outboxes: [`PgNotificationRepository`] and [`InMemoryNotificationRepository`].
-//! - Email senders: [`SmtpEmailSender`] for real mail (Mailpit locally),
-//!   [`LogEmailSender`] for development without a mail server, and
-//!   [`InMemoryMailbox`] for tests.
+//! - Email senders: [`SmtpEmailSender`] for real mail through any SMTP
+//!   server (Mailpit locally, or a provider's relay), [`ApiEmailSender`] for
+//!   a provider's HTTP API (Mailgun, Mailchimp Transactional, SendGrid,
+//!   Postmark, Resend), [`LogEmailSender`] for development without a mail
+//!   server, and [`InMemoryMailbox`] for tests.
 
+mod api;
 mod mailbox;
 mod memory;
 mod postgres;
 mod senders;
 
+pub use api::{ApiEmailSender, EmailApi, EmailApiSettings};
 pub use mailbox::InMemoryMailbox;
 pub use memory::InMemoryNotificationRepository;
 pub use postgres::PgNotificationRepository;

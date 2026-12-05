@@ -26,7 +26,7 @@ Names must not clash with other modules:
 - GraphQL: type names (`#[graphql(name = "...")]`) and query and mutation field names must be unique across all modules.
 - Access: the module name in `MODULE_ACCESS` is the prefix of its actions and resources (`billing:`), and policy names must be unique across modules.
 
-Keep `users-contracts` in `billing/infrastructure/Cargo.toml`, with an adapter like `UsersCustomerDirectory`, only if billing needs the users module. Otherwise delete both.
+Orders needs the users module for its customers, and the copy brings its side of that: the `CustomerDirectory` port and `CachedCustomerDirectory`. Keep them, renamed, only if billing needs users too, with a bridge for it in the server (step 4). Otherwise delete them. Never add another module's crate to billing's `Cargo.toml`: the architecture test refuses it, even as a dev-dependency.
 
 ## 2. Register the crates
 
@@ -65,23 +65,25 @@ Delete the copied migrations and write the first one with a fresh timestamp:
 touch "modules/billing/infrastructure/migrations/$(date -u +%Y%m%d%H%M%S)_create_invoices.sql"
 ```
 
-Every table goes in the module's schema (`CREATE TABLE billing.invoices (...)`). Point the SQL in `postgres.rs` at those tables.
+Every table goes in the module's schema, and its primary key is made of UUIDs (`CREATE TABLE billing.invoices (id UUID PRIMARY KEY, ...)`; [ADR 0028](../adr/0028-uuid-primary-keys.md)). `cargo xtask migrations` checks both. Point the SQL in `postgres.rs` at those tables.
 
 ## 4. Wire it into the server
 
 - `server/Cargo.toml`: depend on `billing-domain`, `billing-application`, `billing-infrastructure` and `billing-api`.
 - `server/src/modules.rs`:
+  - if billing needs another module, implement billing's port in a bridge, `server/src/bridges/billing.rs` (with `pub mod billing;` in `server/src/bridges.rs`), using that module's contract, as `bridges/orders.rs` does for orders, and give it to `BillingUseCases::new`;
   - add the module's repository to `Adapters` (`invoices: Arc<dyn InvoiceRepository>`), and create it in `Modules::postgres` on the module's database (`PgInvoiceRepository::new(database("billing")?)`) and in `Modules::in_memory` (`InMemoryInvoiceRepository::default()`);
   - build `BillingUseCases::new(authorizer.clone(), ...)` in `wire`, and return it in a new `pub billing: BillingUseCases` field of `Modules`;
   - add `billing_domain::authorization::MODULE_ACCESS` to `catalog()`, so that policies may name billing's actions and the module's built-in policies are installed;
   - if billing releases features, add `billing_domain::features::FEATURES` to `feature_catalog()`, and pass the flags to `BillingUseCases::new` as orders gets them;
+  - if billing runs background jobs, add `billing_domain::jobs::JOBS` to `job_catalog()`, pass `queue` (the `kernel::Jobs`) to `BillingUseCases::new`, and add `billing.job_handlers()` to `job_handlers`, as files does ([guide](run-work-in-the-background.md));
   - add `("billing", &billing_infrastructure::MIGRATOR)` to `migrations()` and update the array length. The name gives the module its database and cache, and its own settings: `BILLING_DATABASE_URL`, `BILLING_CACHE_URL`.
 - `server/src/app.rs`: `.merge(billing_api::router(self.modules.billing.clone()))`.
 - `server/src/graphql.rs`: add `BillingQuery` to `Query(...)` and `BillingMutation` to `Mutation(...)`, both in the struct definitions and in `build_schema`.
 
 ## 5. Decide who may use it
 
-Admins may do everything already, through `AdministratorAccess`. Everyone else may do only what a policy allows. The built-in policies in `domain/policies/` are what users get by default: in `MODULE_ACCESS`, attach a self-service policy to `authenticated` (every signed-in user) and a read-only one to `support`, as orders does, or to no role. For example, `domain/policies/BillingSelfService.json`:
+Admins may do everything already, through `AdministratorAccess`. Everyone else may do only what a policy allows. The built-in policies in `domain/policies/` are what users get by default: in `MODULE_ACCESS`, attach a self-service policy to `authenticated` (every signed-in user) and a read-only one to `support`, as orders does, or to no role. Service accounts hold `service`, not `authenticated`, so they get none of it until an admin gives them a role, a group or a policy. For example, `domain/policies/BillingSelfService.json`:
 
 ```json
 {
@@ -91,7 +93,7 @@ Admins may do everything already, through `AdministratorAccess`. Everyone else m
       "Sid": "YourOwnInvoices",
       "Effect": "Allow",
       "Action": ["billing:GetInvoice", "billing:ListInvoices"],
-      "Resource": "billing:invoice/*",
+      "Resource": "urn:bento::billing:invoice/*",
       "Condition": {
         "StringEquals": { "billing:CustomerId": "${principal:Id}" }
       }
@@ -104,7 +106,7 @@ The next startup installs them, and the access module refuses any that names an 
 
 ## 6. Expose a contract (optional)
 
-If another module will need billing, add `modules/billing/contracts` (start from `modules/users/contracts`): a trait plus plain data types, never domain types. Contract methods take no actor: the calling module has already checked its caller. Implement the trait in `billing-application`, the way `UserDirectoryService` does, and register the crate as in step 2. `server/src/modules.rs` then passes the implementation to the consuming module's infrastructure adapter. The consumer still defines its own port; see [Talking to another module](../architecture.md#talking-to-another-module).
+If another module will need billing, add `modules/billing/contracts` (start from `modules/users/contracts`): a trait plus plain data types, never domain types. Contract methods take no actor: the calling module has already checked its caller. Implement the trait in `billing-application`, the way `UserDirectoryService` does, and register the crate as in step 2. Only `server` uses it: the consuming module defines its own port, and a bridge in `server/src/bridges/` implements that port with billing's contract. See [Talking to another module](../architecture.md#talking-to-another-module).
 
 ## 7. Test and check
 
@@ -112,6 +114,7 @@ Add end-to-end tests for the new routes, for example `server/tests/api/billing.r
 
 ```sh
 cargo xtask architecture                                  # layer rules, migration names, sqlx.toml
+cargo xtask migrations                                    # the new migrations keep a running release working
 UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema # accept the new GraphQL fields
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings

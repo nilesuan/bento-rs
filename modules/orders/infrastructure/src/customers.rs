@@ -4,28 +4,6 @@ use async_trait::async_trait;
 use kernel::AppError;
 use orders_domain::{CustomerDirectory, CustomerId};
 use platform::cache::Cache;
-use users_contracts::UserDirectory;
-
-/// Answers the orders domain's [`CustomerDirectory`] port with the users
-/// module's public contract. This adapter is the only place where the orders
-/// module touches the users module.
-#[derive(Clone)]
-pub struct UsersCustomerDirectory {
-    users: Arc<dyn UserDirectory>,
-}
-
-impl UsersCustomerDirectory {
-    pub fn new(users: Arc<dyn UserDirectory>) -> Self {
-        Self { users }
-    }
-}
-
-#[async_trait]
-impl CustomerDirectory for UsersCustomerDirectory {
-    async fn exists(&self, id: CustomerId) -> Result<bool, AppError> {
-        Ok(self.users.find_user(id.as_uuid()).await?.is_some())
-    }
-}
 
 /// Remembers in the orders module's cache which customers exist, so that
 /// placing orders asks another directory, such as the users module, once

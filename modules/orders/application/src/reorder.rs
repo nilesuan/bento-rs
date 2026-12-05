@@ -87,6 +87,7 @@ mod tests {
             .list_by_customer(CustomerId::from_uuid(customer), PageRequest::default())
             .await
             .unwrap()
+            .items()
             .len()
     }
 

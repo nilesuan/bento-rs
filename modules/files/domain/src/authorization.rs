@@ -26,11 +26,11 @@ pub const CONTENT_TYPE: ConditionKey = ConditionKey::new("files:ContentType");
 pub const SIZE: ConditionKey = ConditionKey::new("files:Size");
 
 /// Every file: what listing files acts on.
-pub const ALL_FILES: &str = "files:file/*";
+pub const ALL_FILES: &str = kernel::urn!("files", "file", "*");
 
-/// `files:file/<id>`.
+/// `urn:bento::files:file/<id>`.
 pub fn file(id: FileId) -> String {
-    format!("files:file/{id}")
+    kernel::urn("files", "file", id)
 }
 
 /// A request to perform `action` on `file`, with its facts: owner, media
@@ -85,7 +85,10 @@ mod tests {
 
         let request = on_file(DELETE_FILE, &file);
 
-        assert_eq!(request.resource(), format!("files:file/{}", file.id()));
+        assert_eq!(
+            request.resource(),
+            format!("urn:bento::files:file/{}", file.id())
+        );
         assert_eq!(request.values(OWNER_ID), Some(&[owner.to_string()][..]));
         assert_eq!(
             request.values(CONTENT_TYPE),

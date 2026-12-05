@@ -2,13 +2,13 @@
 //! terms. `identity-infrastructure` implements each one.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use kernel::AppError;
+use chrono::{DateTime, TimeDelta, Utc};
+use kernel::{AppError, Page, PageRequest};
 use uuid::Uuid;
 
 use crate::{
-    Credential, OneTimeToken, Password, PasswordHash, RefreshToken, SecretToken, SessionId,
-    TokenHash, TokenPurpose,
+    ClientSecret, Credential, ExternalClaims, ExternalIdentity, OneTimeToken, Password,
+    PasswordHash, RefreshToken, SecretToken, ServiceAccount, SessionId, TokenHash, TokenPurpose,
 };
 
 /// Where credentials are kept (Postgres and in-memory).
@@ -45,8 +45,16 @@ pub trait RefreshTokenRepository: Send + Sync {
     ) -> Result<(), AppError>;
 
     /// Revokes every token of every session of the user: signs them out
-    /// everywhere.
-    async fn revoke_all(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError>;
+    /// everywhere. Returns the sessions that issued a token at or after
+    /// `issued_since`, whether this call revoked them or an earlier one
+    /// did: those whose access tokens may still work. Pass the time
+    /// before which every access token has expired.
+    async fn revoke_all(
+        &self,
+        user_id: Uuid,
+        at: DateTime<Utc>,
+        issued_since: DateTime<Utc>,
+    ) -> Result<Vec<SessionId>, AppError>;
 }
 
 /// Where the tokens in email links are kept (Postgres and in-memory).
@@ -95,10 +103,33 @@ pub trait PasswordHasher: Send + Sync {
     async fn verify_decoy(&self, password: &str) -> Result<(), AppError>;
 }
 
+/// Who an access token names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Subject {
+    /// A user, who signed in.
+    User(Uuid),
+    /// A service account, which exchanged a client secret for the token.
+    ServiceAccount(Uuid),
+}
+
+impl Subject {
+    /// The user's or the service account's id.
+    pub fn id(self) -> Uuid {
+        match self {
+            Self::User(id) | Self::ServiceAccount(id) => id,
+        }
+    }
+}
+
 /// What an access token says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessClaims {
-    pub user_id: Uuid,
+    pub subject: Subject,
+    /// What revoking stops the token by (`sid`): a user's session, or the
+    /// client secret a service account bought the token with. `None` only
+    /// in a token signed before tokens carried it, which a session's end
+    /// cannot stop; it expires within the access tokens' lifetime.
+    pub session: Option<SessionId>,
     pub issued_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
@@ -112,6 +143,134 @@ pub trait AccessTokens: Send + Sync {
     fn read(&self, token: &str) -> Option<AccessClaims>;
 }
 
+/// The access tokens refused before they expire: those of a session that
+/// ended, of a client secret that was revoked, and of a service account
+/// that was deleted (ADR 0026). Each entry is kept for the time to live it
+/// is given: until every token it stops has expired.
+///
+/// Unlike a cache, it must never forget an entry early, and must fail
+/// rather than answer when it cannot tell: a forgotten entry lets a
+/// revoked token back in. Every instance of the server must share it:
+/// `RedisRevokedTokens` does; `InMemoryRevokedTokens` is for one instance.
+///
+/// A list knows when it began, and refuses every token issued before then,
+/// since it cannot tell which of them were revoked: a list in memory begins
+/// when its process starts, and a list in Redis when it finds that the
+/// server lost its data. The client gets a 401, and refreshes.
+#[async_trait]
+pub trait RevokedTokens: Send + Sync {
+    /// Refuses the access tokens of each of `sessions` for `ttl`.
+    async fn revoke_sessions(&self, sessions: &[SessionId], ttl: TimeDelta)
+    -> Result<(), AppError>;
+
+    /// Refuses every access token that names `principal` for `ttl`.
+    async fn revoke_principal(&self, principal: Uuid, ttl: TimeDelta) -> Result<(), AppError>;
+
+    /// Whether a token that names `principal`, of `session`, issued at
+    /// `issued_at`, is refused: it is listed, or it was issued before the
+    /// list began. `issued_at` has whole seconds, as `iat` does, so a token
+    /// of the second the list began is refused too. Fails when the answer
+    /// cannot be had, and the token must then be refused too.
+    async fn is_revoked(
+        &self,
+        principal: Uuid,
+        session: Option<SessionId>,
+        issued_at: DateTime<Utc>,
+    ) -> Result<bool, AppError>;
+}
+
+/// Checks the tokens of an identity provider (`OidcTokens`, over OpenID
+/// Connect).
+#[async_trait]
+pub trait ExternalTokens: Send + Sync {
+    /// The claims of a token that the provider signed for this server, or
+    /// `None` for any other string. Does not check expiry: use cases do,
+    /// with their clock. Fails only when the token names a key that the
+    /// provider's keys could not be fetched to find, as when it has rotated
+    /// to a new key while it cannot be reached: an outage, not a bad token.
+    async fn verify(&self, token: &str) -> Result<Option<ExternalClaims>, AppError>;
+}
+
+/// Which account each user of an identity provider has here (Postgres and
+/// in-memory).
+#[async_trait]
+pub trait ExternalIdentityRepository: Send + Sync {
+    /// The account linked to `identity`, if any.
+    async fn find(&self, identity: &ExternalIdentity) -> Result<Option<Uuid>, AppError>;
+
+    /// Links `identity` to the account `user_id`, unless it is linked
+    /// already, and returns the account it is linked to.
+    async fn link(
+        &self,
+        identity: &ExternalIdentity,
+        user_id: Uuid,
+        at: DateTime<Utc>,
+    ) -> Result<Uuid, AppError>;
+}
+
+/// Where service accounts are kept (Postgres and in-memory).
+#[async_trait]
+pub trait ServiceAccountRepository: Send + Sync {
+    /// Saves a new service account. Fails with
+    /// `identity.service_account_name_taken` if another one has its name.
+    async fn insert(&self, account: &ServiceAccount) -> Result<(), AppError>;
+
+    async fn find(&self, id: Uuid) -> Result<Option<ServiceAccount>, AppError>;
+
+    /// The service accounts, a page at a time, the most recently created
+    /// first. May lag a moment behind the writes.
+    async fn list(&self, page: PageRequest) -> Result<Page<ServiceAccount>, AppError>;
+
+    /// Deletes the service account and its client secrets. Returns whether
+    /// it existed.
+    async fn delete(&self, id: Uuid) -> Result<bool, AppError>;
+}
+
+/// Where client secrets are kept, by their hash (Postgres and in-memory).
+#[async_trait]
+pub trait ClientSecretRepository: Send + Sync {
+    /// Saves a new secret, unless its service account already has
+    /// [`ClientSecret::MAX_WORKING`] secrets that work at `now`
+    /// (`identity.too_many_client_secrets`), or does not exist
+    /// (`identity.unknown_service_account`). Atomic: two calls that race
+    /// never leave more secrets working than that.
+    async fn insert(&self, secret: &ClientSecret, now: DateTime<Utc>) -> Result<(), AppError>;
+
+    async fn find_by_hash(&self, hash: &TokenHash) -> Result<Option<ClientSecret>, AppError>;
+
+    /// The secrets of the service account that work at `now`, the newest
+    /// first: at most [`ClientSecret::MAX_WORKING`].
+    async fn list_working(
+        &self,
+        service_account_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ClientSecret>, AppError>;
+
+    /// Revokes the service account's secret `secret_id` from `at`, unless
+    /// it is revoked already. Returns whether the service account has such
+    /// a secret.
+    async fn revoke(
+        &self,
+        service_account_id: Uuid,
+        secret_id: Uuid,
+        at: DateTime<Utc>,
+    ) -> Result<bool, AppError>;
+
+    /// Records that the secret was exchanged for an access token at `at`,
+    /// unless it records a later use already: overlapping exchanges may
+    /// record out of order.
+    async fn record_use(&self, secret_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError>;
+}
+
+/// What callers were given to do: roles, groups and policies. In the
+/// server, they are the access module's, through a bridge.
+#[async_trait]
+pub trait PrincipalGrants: Send + Sync {
+    /// Takes away everything the service account `id`, which is being
+    /// deleted, was given. Doing it twice changes nothing.
+    async fn forget(&self, id: Uuid) -> Result<(), AppError>;
+}
+
 /// A user, as the identity module sees one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
@@ -120,13 +279,24 @@ pub struct Account {
     pub name: String,
 }
 
-/// The users the identity module signs in. Implemented on top of the users
-/// module's contract.
+/// The users the identity module signs in. In the server, they are the
+/// users module's, through a bridge.
 #[async_trait]
 pub trait UserAccounts: Send + Sync {
-    /// Creates a user. Fails as the users module does: `users.invalid_email`,
-    /// `users.invalid_name` or `users.email_taken`.
+    /// Creates a user. Fails with the errors of whoever keeps the users,
+    /// which callers see as they are: with the users module,
+    /// `users.invalid_email`, `users.invalid_name` or `users.email_taken`.
     async fn register(&self, email: &str, name: &str) -> Result<Account, AppError>;
+
+    /// Creates a user under `id`, or returns the one who has it already,
+    /// unchanged: the call can be repeated, and two calls racing under one
+    /// id get the same user. Otherwise it fails like [`register`](Self::register).
+    async fn register_with_id(
+        &self,
+        id: Uuid,
+        email: &str,
+        name: &str,
+    ) -> Result<Account, AppError>;
 
     async fn find(&self, id: Uuid) -> Result<Option<Account>, AppError>;
 
@@ -134,9 +304,8 @@ pub trait UserAccounts: Send + Sync {
     async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError>;
 }
 
-/// Sends the identity module's emails. Implemented on top of the
-/// notifications module's contract; the adapter writes the text and builds
-/// the links.
+/// Sends the identity module's emails. `EmailIdentityMailer` writes them,
+/// links included, and posts them to an [`EmailOutbox`].
 #[async_trait]
 pub trait IdentityMailer: Send + Sync {
     async fn send_email_verification(
@@ -146,4 +315,32 @@ pub trait IdentityMailer: Send + Sync {
     ) -> Result<(), AppError>;
 
     async fn send_password_reset(&self, to: &Account, token: &SecretToken) -> Result<(), AppError>;
+}
+
+/// An email, written and ready to deliver.
+///
+/// Its `Debug` output leaves out the body, which can hold a link with a
+/// secret token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutgoingEmail {
+    pub to: String,
+    pub subject: String,
+    pub body: String,
+}
+
+impl std::fmt::Debug for OutgoingEmail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutgoingEmail")
+            .field("to", &self.to)
+            .field("subject", &self.subject)
+            .field("body", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Where the identity module's emails go to be delivered. In the server,
+/// that is the notifications module's outbox, through a bridge.
+#[async_trait]
+pub trait EmailOutbox: Send + Sync {
+    async fn send(&self, email: OutgoingEmail) -> Result<(), AppError>;
 }

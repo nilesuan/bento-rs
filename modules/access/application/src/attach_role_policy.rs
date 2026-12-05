@@ -11,7 +11,7 @@ use crate::lookup::{existing_policy, existing_role};
 /// Attaches a policy to a role, built-in ones included: the role's holders
 /// get what it allows at once. Attaching it twice changes nothing.
 ///
-/// Needs `access:AttachRolePolicy` on `access:role/<role>`. The request
+/// Needs `access:AttachRolePolicy` on `urn:bento::access:role/<role>`. The request
 /// carries `access:PolicyName`, so a policy can let someone attach some
 /// policies but not others.
 #[derive(Clone)]
@@ -97,7 +97,7 @@ mod tests {
                 json!({ "Statement": {
                     "Effect": "Allow",
                     "Action": "access:AttachRolePolicy",
-                    "Resource": "access:role/*",
+                    "Resource": "urn:bento::access:role/*",
                     "Condition": { "StringLike": { "access:PolicyName": "Orders*" } }
                 } }),
             )

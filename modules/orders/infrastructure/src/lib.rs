@@ -1,10 +1,12 @@
-//! Adapters for the orders domain's ports.
+//! Adapters for the orders domain's ports. `CustomerDirectory` is answered
+//! by the users module, through a bridge in `server`, and can be cached
+//! here: this crate depends on no other module.
 
 mod customers;
 mod memory;
 mod postgres;
 
-pub use customers::{CachedCustomerDirectory, UsersCustomerDirectory};
+pub use customers::CachedCustomerDirectory;
 pub use memory::InMemoryOrderRepository;
 pub use postgres::PgOrderRepository;
 

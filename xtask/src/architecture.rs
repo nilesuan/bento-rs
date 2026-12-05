@@ -13,17 +13,18 @@
 //!
 //! The role decides which workspace crates it may depend on
 //! ([`may_depend_on`]) and whether it must stay free of frameworks
-//! ([`FRAMEWORK_CRATES`]). Dev-dependencies are not checked: tests may use
-//! any adapter. docs/architecture.md explains the reasons.
+//! ([`FRAMEWORK_CRATES`]). Dev-dependencies are held to one rule only: a
+//! module never depends on another module, not even in its tests. Within its
+//! own module, a test may use any adapter. docs/architecture.md explains the
+//! reasons.
 
 use std::{
     collections::HashMap,
     fmt, fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
-use serde::Deserialize;
+use crate::metadata::cargo_metadata;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Role {
@@ -117,7 +118,9 @@ pub fn role_of(dir: &Path) -> Option<Role> {
 }
 
 /// Whether a crate with role `from` may (normally) depend on a crate with
-/// role `to`. This function is the dependency rule.
+/// role `to`. This function is the dependency rule. Inside a module,
+/// dependencies point inward; a module never depends on another module;
+/// only `server` sees them all, and bridges them.
 pub fn may_depend_on(from: &Role, to: &Role) -> bool {
     match from {
         Role::Server => true,
@@ -125,24 +128,48 @@ pub fn may_depend_on(from: &Role, to: &Role) -> bool {
         Role::Kernel | Role::Tooling => false,
         Role::Module { module, layer } => {
             let own = |wanted: Layer| matches!(to, Role::Module { module: m, layer: l } if m == module && *l == wanted);
-            let others_contracts = matches!(
-                to,
-                Role::Module { module: m, layer: Layer::Contracts } if m != module
-            );
             match layer {
                 Layer::Contracts | Layer::Domain => *to == Role::Kernel,
                 Layer::Application => {
                     *to == Role::Kernel || own(Layer::Domain) || own(Layer::Contracts)
                 }
                 Layer::Infrastructure => {
-                    matches!(to, Role::Kernel | Role::Platform)
-                        || own(Layer::Domain)
-                        || others_contracts
+                    matches!(to, Role::Kernel | Role::Platform) || own(Layer::Domain)
                 }
                 Layer::Api => matches!(to, Role::Kernel | Role::Web) || own(Layer::Application),
             }
         }
     }
+}
+
+/// Whether `from` and `to` are crates of two different modules.
+fn other_module(from: &Role, to: &Role) -> bool {
+    matches!(
+        (from, to),
+        (Role::Module { module: a, .. }, Role::Module { module: b, .. }) if a != b
+    )
+}
+
+/// What is wrong with the crate `from_name` depending on `to_name`, if
+/// anything. `dev` is a dev-dependency, which is only held to the rule that
+/// modules never depend on each other.
+fn violation(from_name: &str, from: &Role, to_name: &str, to: &Role, dev: bool) -> Option<String> {
+    if dev {
+        return other_module(from, to).then(|| {
+            format!(
+                "{from_name} ({from}) depends on {to_name} ({to}) in its tests, but a module \
+                 never depends on another module, not even in tests.{hint}",
+                hint = hint(from, to),
+            )
+        });
+    }
+    (!may_depend_on(from, to)).then(|| {
+        format!(
+            "{from_name} ({from}) depends on {to_name} ({to}), but {rule}.{hint}",
+            rule = rule(from),
+            hint = hint(from, to),
+        )
+    })
 }
 
 /// What a role may depend on, for error messages.
@@ -159,7 +186,7 @@ fn rule(role: &Role) -> &'static str {
                 "application may only depend on shared/kernel and its own module's domain and contracts"
             }
             Layer::Infrastructure => {
-                "infrastructure may only depend on shared/kernel, shared/platform, its own module's domain and other modules' contracts"
+                "infrastructure may only depend on shared/kernel, shared/platform and its own module's domain"
             }
             Layer::Api => {
                 "api may only depend on shared/kernel, shared/web and its own module's application"
@@ -172,22 +199,35 @@ fn rule(role: &Role) -> &'static str {
 /// domain, application) must not depend on them. If one of these turns out
 /// to be needed in an inner layer, that is an architecture decision: write
 /// an ADR (docs/adr/) before changing this list.
+///
+/// Telemetry's crates are among them: inner layers record what happens
+/// with `tracing` alone, and only `platform::telemetry` decides where it
+/// goes (ADR 0017).
 pub const FRAMEWORK_CRATES: &[&str] = &[
     "actix-web",
     "async-graphql",
     "async-graphql-axum",
+    "aws-config",
+    "aws-sdk-sqs",
     "axum",
     "axum-core",
     "diesel",
     "hyper",
+    "lapin",
     "lettre",
+    "opentelemetry",
+    "opentelemetry-appender-tracing",
+    "opentelemetry-otlp",
+    "opentelemetry_sdk",
     "reqwest",
     "sea-orm",
+    "sentry",
     "sqlx",
     "tokio",
     "tonic",
     "tower",
     "tower-http",
+    "tracing-opentelemetry",
 ];
 
 /// Checks the workspace at `root`. Returns one message per broken rule; each
@@ -221,19 +261,19 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
             continue;
         };
         for dependency in &package.dependencies {
-            if dependency.kind.as_deref() == Some("dev") {
-                continue;
-            }
+            let dev = dependency.kind.as_deref() == Some("dev");
             match roles.get(dependency.name.as_str()) {
-                Some(target) if !may_depend_on(role, target) => violations.push(format!(
-                    "{from} ({role}) depends on {to} ({target}), but {rule}.{hint}",
-                    from = package.name,
-                    to = dependency.name,
-                    rule = rule(role),
-                    hint = hint(role, target),
+                Some(target) => violations.extend(violation(
+                    &package.name,
+                    role,
+                    &dependency.name,
+                    target,
+                    dev,
                 )),
-                Some(_) => {}
-                None if role.is_inner() && FRAMEWORK_CRATES.contains(&dependency.name.as_str()) => {
+                None if !dev
+                    && role.is_inner()
+                    && FRAMEWORK_CRATES.contains(&dependency.name.as_str()) =>
+                {
                     violations.push(format!(
                         "{from} ({role}) depends on {dep}, which brings I/O or a framework into an \
                          inner layer. Define a trait (a port) in the domain and implement it in the \
@@ -248,6 +288,7 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
     }
 
     violations.extend(check_migrations(root)?);
+    violations.extend(crate::agents::check(root));
     Ok(violations)
 }
 
@@ -255,10 +296,11 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
 fn hint(from: &Role, to: &Role) -> &'static str {
     match (from, to) {
         (Role::Module { module: a, .. }, Role::Module { module: b, .. }) if a != b => {
-            " Modules only meet through contracts: let the other module expose a trait in its \
-             contracts crate, define the port you need in your own domain, and implement that \
-             port in your infrastructure crate on top of the contract. \
-             orders-infrastructure's UsersCustomerDirectory is the example."
+            " Modules are independent: define the port you need in your own domain, in your own \
+             words, and let the other module offer what it has in its contracts crate. A bridge \
+             in server/src/bridges/ then implements your port with the other module's contract; \
+             server/src/bridges/orders.rs's UsersCustomerDirectory is the example. In tests, \
+             use a fake of your own port."
         }
         (
             Role::Module { .. },
@@ -368,50 +410,6 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-#[derive(Deserialize)]
-struct Metadata {
-    workspace_root: PathBuf,
-    packages: Vec<Package>,
-}
-
-#[derive(Deserialize)]
-struct Package {
-    name: String,
-    manifest_path: PathBuf,
-    dependencies: Vec<Dependency>,
-}
-
-#[derive(Deserialize)]
-struct Dependency {
-    /// The package name, even when the dependency is renamed.
-    name: String,
-    /// `None` for normal dependencies, `"dev"` or `"build"` otherwise.
-    kind: Option<String>,
-}
-
-fn cargo_metadata(root: &Path) -> Result<Metadata, String> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
-    let output = Command::new(&cargo)
-        .args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(root)
-        .output()
-        .map_err(|err| {
-            format!(
-                "could not run `{} metadata` in {}: {err}",
-                Path::new(&cargo).display(),
-                root.display()
-            )
-        })?;
-    if !output.status.success() {
-        return Err(format!(
-            "cargo metadata failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|err| format!("could not parse cargo metadata: {err}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,24 +468,43 @@ mod tests {
     }
 
     #[test]
-    fn modules_meet_only_through_contracts_from_infrastructure() {
+    fn a_module_never_depends_on_another_module() {
         use Layer::*;
-        assert!(may_depend_on(
-            &module("orders", Infrastructure),
-            &module("users", Contracts)
-        ));
-        assert!(!may_depend_on(
+        let layers = [Contracts, Domain, Application, Infrastructure, Api];
+        for from in layers {
+            for to in layers {
+                assert!(
+                    !may_depend_on(&module("orders", from), &module("users", to)),
+                    "orders {from:?} -> users {to:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn not_even_in_tests() {
+        use Layer::*;
+        let orders = module("orders", Infrastructure);
+
+        let other = violation(
+            "orders-infrastructure",
+            &orders,
+            "users-contracts",
+            &module("users", Contracts),
+            true,
+        );
+        let own = violation(
+            "orders-application",
             &module("orders", Application),
-            &module("users", Contracts)
-        ));
-        assert!(!may_depend_on(
-            &module("orders", Infrastructure),
-            &module("users", Domain)
-        ));
-        assert!(!may_depend_on(
-            &module("orders", Api),
-            &module("users", Application)
-        ));
+            "orders-infrastructure",
+            &orders,
+            true,
+        );
+
+        let other = other.expect("a test that uses another module is refused");
+        assert!(other.contains("not even in tests"), "{other}");
+        assert!(other.contains("server/src/bridges/"), "{other}");
+        assert_eq!(own, None, "a test may use any adapter of its own module");
     }
 
     #[test]

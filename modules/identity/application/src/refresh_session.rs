@@ -1,22 +1,35 @@
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use identity_domain::{
-    CredentialRepository, IdentityError, RefreshTokenRepository, RefreshTokenState, TokenHash,
+    CredentialRepository, IdentityError, RefreshTokenRepository, RefreshTokenState, RevokedTokens,
+    SessionId, TokenHash,
 };
 use kernel::{AppError, Clock};
 
-use crate::{IdentityPorts, Session, SessionSettings, sessions::SessionIssuer};
+use crate::{
+    IdentityPorts, Session, SessionSettings,
+    sessions::{REVOCATION_TTL, SessionIssuer},
+};
 
 /// Exchanges a refresh token for a new access token and a new refresh
 /// token.
 ///
 /// Each refresh token works once. If a used one comes back, someone has a
 /// copy of it: the whole session is revoked, the thief's tokens and the
-/// user's alike, and the user has to sign in again.
+/// user's alike, access tokens included, and the user has to sign in
+/// again.
+///
+/// The refresh tokens are revoked first, which needs only the database, so
+/// that the session stops refreshing even while the list of revoked tokens
+/// cannot answer. Should listing its access tokens fail then, any of its
+/// refresh tokens that comes back while they may still work lists them
+/// again.
 #[derive(Clone)]
 pub struct RefreshSession {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
     credentials: Arc<dyn CredentialRepository>,
+    revoked: Arc<dyn RevokedTokens>,
     clock: Arc<dyn Clock>,
     sessions: SessionIssuer,
 }
@@ -26,9 +39,24 @@ impl RefreshSession {
         Self {
             refresh_tokens: ports.refresh_tokens.clone(),
             credentials: ports.credentials.clone(),
+            revoked: ports.revoked_tokens.clone(),
             clock: ports.clock.clone(),
             sessions: SessionIssuer::new(ports, settings),
         }
+    }
+
+    /// Ends a session whose refresh token came back: its refresh tokens,
+    /// then its access tokens.
+    async fn end(&self, session: SessionId, now: DateTime<Utc>) -> Result<(), AppError> {
+        self.refresh_tokens.revoke_session(session, now).await?;
+        self.list(session).await
+    }
+
+    /// Refuses the access tokens of a session that has ended.
+    async fn list(&self, session: SessionId) -> Result<(), AppError> {
+        self.revoked
+            .revoke_sessions(&[session], REVOCATION_TTL)
+            .await
     }
 
     pub async fn execute(&self, refresh_token: &str) -> Result<Session, AppError> {
@@ -41,9 +69,17 @@ impl RefreshSession {
         match token.state(now) {
             RefreshTokenState::Active => {}
             RefreshTokenState::Used => {
-                self.refresh_tokens
-                    .revoke_session(token.session_id(), now)
-                    .await?;
+                self.end(token.session_id(), now).await?;
+                return Err(IdentityError::InvalidRefreshToken.into());
+            }
+            // Revoked lately: its access tokens may still work, and listing
+            // them may have failed. Listing them again costs one command.
+            RefreshTokenState::Revoked
+                if token
+                    .revoked_at()
+                    .is_some_and(|at| now - at < REVOCATION_TTL) =>
+            {
+                self.list(token.session_id()).await?;
                 return Err(IdentityError::InvalidRefreshToken.into());
             }
             RefreshTokenState::Expired | RefreshTokenState::Revoked => {
@@ -53,9 +89,7 @@ impl RefreshSession {
         // Two requests with the same token: only one may win. The loser is
         // treated as a reuse.
         if !self.refresh_tokens.mark_used(&hash, now).await? {
-            self.refresh_tokens
-                .revoke_session(token.session_id(), now)
-                .await?;
+            self.end(token.session_id(), now).await?;
             return Err(IdentityError::InvalidRefreshToken.into());
         }
 
@@ -82,13 +116,13 @@ mod tests {
         let first = harness.sign_up("ada@example.com").await;
 
         let second = harness
-            .use_cases
+            .accounts
             .refresh_session
             .execute(&first.refresh_token)
             .await
             .unwrap();
         let third = harness
-            .use_cases
+            .accounts
             .refresh_session
             .execute(&second.refresh_token)
             .await
@@ -103,7 +137,7 @@ mod tests {
     async fn reusing_a_refresh_token_revokes_the_session() {
         let harness = Harness::new();
         let stolen = harness.sign_up("ada@example.com").await.refresh_token;
-        let refresh = &harness.use_cases.refresh_session;
+        let refresh = &harness.accounts.refresh_session;
         let legitimate = refresh.execute(&stolen).await.unwrap();
 
         let reuse = refresh.execute(&stolen).await.unwrap_err();
@@ -114,6 +148,49 @@ mod tests {
 
         assert_eq!(reuse.code(), "identity.invalid_refresh_token");
         assert_eq!(after.code(), "identity.invalid_refresh_token");
+        assert!(
+            !harness.works(&legitimate.access_token).await,
+            "its access tokens stop too"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reuse_while_the_list_cannot_answer_still_stops_the_session() {
+        let harness = Harness::new();
+        let stolen = harness.sign_up("ada@example.com").await.refresh_token;
+        let legitimate = harness
+            .accounts
+            .refresh_session
+            .execute(&stolen)
+            .await
+            .unwrap();
+        let unreachable = harness.with_revocations_unreachable();
+        let outage = unreachable.accounts().unwrap();
+
+        assert!(outage.refresh_session.execute(&stolen).await.is_err());
+        // The thief's copy, or the user's, can no longer refresh.
+        assert!(
+            outage
+                .refresh_session
+                .execute(&legitimate.refresh_token)
+                .await
+                .is_err()
+        );
+        assert!(
+            harness.works(&legitimate.access_token).await,
+            "not listed yet"
+        );
+
+        // Once the list answers, the next token of the session that comes
+        // back lists its access tokens.
+        let err = harness
+            .accounts
+            .refresh_session
+            .execute(&legitimate.refresh_token)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "identity.invalid_refresh_token");
+        assert!(!harness.works(&legitimate.access_token).await);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -123,7 +200,7 @@ mod tests {
         let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
         let redeem = || {
             let (refresh, token, gate) = (
-                harness.use_cases.refresh_session.clone(),
+                harness.accounts.refresh_session.clone(),
                 token.clone(),
                 gate.clone(),
             );
@@ -138,7 +215,7 @@ mod tests {
         for session in results.into_iter().flatten() {
             assert!(
                 harness
-                    .use_cases
+                    .accounts
                     .refresh_session
                     .execute(&session.refresh_token)
                     .await
@@ -151,7 +228,7 @@ mod tests {
     async fn an_expired_or_unknown_refresh_token_is_refused() {
         let harness = Harness::new();
         let session = harness.sign_up("ada@example.com").await;
-        let later = harness.at(TimeDelta::days(31));
+        let later = harness.accounts_at(TimeDelta::days(31));
 
         let expired = later
             .refresh_session
@@ -159,7 +236,7 @@ mod tests {
             .await
             .unwrap_err();
         let unknown = harness
-            .use_cases
+            .accounts
             .refresh_session
             .execute("made up")
             .await

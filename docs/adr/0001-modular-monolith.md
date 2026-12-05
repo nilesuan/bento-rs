@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-04
+- Amended by [0014](0014-independent-modules.md): modules never depend on each other; the server bridges them
 
 ## Context
 
