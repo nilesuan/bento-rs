@@ -167,15 +167,18 @@ What differs from Postgres:
    ```
    The URL's path is the virtual host: leave it out for `/`. The server declares the queue when it starts, durable and of the quorum type, unless it exists. A queue of that name of another type stops the server from starting, and so does one declared with arguments: RabbitMQ refuses to declare a queue again with arguments other than those it has. Give the queue what else it needs with policies.
 3. **Allow** the server's user to configure and read the queue, and to write to the default exchange, which sends to it: `rabbitmqctl set_permissions -p bento bento '^bento-jobs$' '^amq\.default$' '^bento-jobs$'`.
-4. **Keep the delivery limit higher than the most tries** of any kind of job (10 by default). A quorum queue drops a message once it has had it back more often than the limit, which is 20 unless a policy sets another. A lease that runs out counts, and so does a worker that stops. A dead-letter exchange, set by a policy, keeps what the queue drops instead, and also the messages that hold no job, which a worker logs and rejects.
+4. **Keep the delivery limit higher than the most tries** of any kind of job (10 by default). A quorum queue drops a message once it has had it back more often than the limit, which is 20 unless a policy sets another. A lease that runs out counts, and so does a worker that stops, and so does a job that died while the dead jobs' database was down: it stays in the queue, and comes back when its lease runs out. A dead-letter exchange, set by a policy, keeps what the queue drops instead, and also the messages that hold no job, which a worker logs and rejects. RabbitMQ dead-letters at most once unless told otherwise: a message is lost if the exchange cannot take it then. Ask for `at-least-once`, which needs `reject-publish` as the queue's overflow.
 5. **Keep the consumer timeout longer than the longest lease**, which is the longest timeout of any kind of job plus a minute. RabbitMQ's is 30 minutes, unless `consumer_timeout` in `rabbitmq.conf` or a `consumer-timeout` policy sets another. Past it, RabbitMQ closes the worker's channel, and every job the worker holds goes back in the queue and runs again, perhaps while it still runs.
 
-One policy can set both, and send what the queue drops to `bento-jobs-dead`, an exchange that you declare and bind a queue to:
+One policy can set both, and send what the queue drops to `bento-jobs-dead`, an exchange that you declare and bind a queue to, at least once:
 
 ```sh
 rabbitmqctl set_policy -p bento --apply-to quorum_queues bento-jobs '^bento-jobs$' \
-  '{"delivery-limit": 20, "consumer-timeout": 3600000, "dead-letter-exchange": "bento-jobs-dead"}'
+  '{"delivery-limit": 20, "consumer-timeout": 3600000, "dead-letter-exchange": "bento-jobs-dead",
+    "dead-letter-strategy": "at-least-once", "overflow": "reject-publish"}'
 ```
+
+A job in that queue never reached the dead jobs, so admins do not see it. Move it back to `bento-jobs` (a shovel, or the management UI's "Move messages") once what dropped it is fixed, and it runs again.
 
 Locally, `docker compose up -d` runs RabbitMQ 4.4, with its management UI at <http://localhost:15672> (user `bento`, password `bento`):
 
