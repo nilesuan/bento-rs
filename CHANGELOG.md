@@ -38,7 +38,8 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 - **Limits on `/graphql`** (#20) ([KI-10](docs/product/known-issues.md)):
   - it reads a JSON body of up to 2 MB, and a batch of up to 10 operations; past either it answers 413, and a body that is not a GraphQL request gets a 422, all as problem details, as over REST;
   - one HTTP request runs one field that checks a password or sends an email, whatever its aliases and batch, so a rate limit per request holds for GraphQL as it does for REST;
-  - a client that batched more than 10 operations, or ran two such fields in one request, splits them. Multipart GraphQL requests are no longer read: no field takes a file.
+  - a client that batched more than 10 operations, or ran two such fields in one request, splits them. A refused field does not undo the fields before it in the same request: an email sent or a password changed stays so, even when the error hides their result, so check what happened before sending again, and send the refused field alone. Multipart GraphQL requests are no longer read: no field takes a file;
+  - projects copied from an earlier template port it from four places: `shared/web/src/costly.rs` (the `Costly` guard and `CostlyCalls`, exported from `shared/web/src/lib.rs`); the `graphql` handler in `server/src/app.rs`, which reads the body with `web::Bytes`, refuses a batch over `MAX_BATCH`, and gives each request a fresh `CostlyCalls`; `server/src/graphql.rs`, for the limits; and `#[graphql(guard = "Costly")]` on every field that hashes or checks a password or sends an email, as in `modules/identity/api/src/graphql.rs`.
 
 ### Required action
 

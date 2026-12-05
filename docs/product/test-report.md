@@ -14,7 +14,7 @@
 
 ## Run identity and scope
 
-- **Product, release, revision and build:** bento-rs, the candidate for 0.1.0. The candidate is `c615b15`, the head of `feat/jobs-rabbitmq` (#14), which holds every code change in the stack. #16 changes documentation only, and its CI run passed ([below](#ci-runs-of-the-stack)). #17 changes the CI workflow, `xtask` and documentation, so it is part of the candidate too: its revision is the head of `ci/test-what-changed`. T-01 to T-14 are results for `c615b15`. T-15, and #17's own CI run, are for #17's head.
+- **Product, release, revision and build:** bento-rs, the candidate for 0.1.0. The candidate is `c615b15`, the head of `feat/jobs-rabbitmq` (#14), which holds every code change in the stack. #16 changes documentation only, and its CI run passed ([below](#ci-runs-of-the-stack)). #17 changes the CI workflow, `xtask` and documentation, so it is part of the candidate too: its revision is the head of `ci/test-what-changed`. T-01 to T-14 are results for `c615b15`. T-15, and #17's own CI run, are for #17's head. #18 to #20 change code after `c615b15`: the image's base, the refusal of the example secret and the limits on `/graphql`. The candidate is therefore the head of the stack, and the evidence for those changes is each pull request's own CI run, listed below, pending for #19 and #20. Their new tests were run locally, as their descriptions report.
 - **Environment, tool versions, configuration and data:**
   - CI: GitHub Actions on `ubuntu-latest`, with rustc 1.100.1 (stable) for the lint and test jobs, and rustc 1.94.1 for the minimum-version job.
   - CI's services: Postgres 18 (`postgres:18-alpine`), S3Mock 5 for S3, ElasticMQ 1.7.1 for SQS, RabbitMQ 4.4.1 and Valkey 9 for Redis ([ci.yml](../../.github/workflows/ci.yml)).
@@ -68,6 +68,8 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | #16 documentation | `a05a587` | [47409227449](https://github.com/nilesuan/bento-rs/actions/runs/47409227449), 19:31 | 4 of 4 pass |
 | #17 CI that checks what a change affects | `dacc5a8` | [47415023477](https://github.com/nilesuan/bento-rs/actions/runs/47415023477), 20:05 | 5 of 5 pass, everything checked |
 | #18 the image on Debian 13 | `6ca786f` | [47418463010](https://github.com/nilesuan/bento-rs/actions/runs/47418463010), 20:25 | 2 of 2 pass: What changed, and the image. The others had nothing to check |
+| #19 the example secret refused | The pull request's head | Pending | Pending |
+| #20 limits on `/graphql` | The pull request's head | Pending | Pending |
 
 ## Defects and gaps
 
