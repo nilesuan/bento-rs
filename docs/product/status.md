@@ -105,7 +105,7 @@ The telemetry is defined and was exercised by hand in #10 ([observability plan](
 
 - **Assets and controls:** the [threat model](threat-model.md).
 - **Vulnerabilities:** no report has come in. Dependabot shows no alert on `main` ([maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop)).
-- **Exposure:** KI-02, KI-04, KI-12 and KI-13 are open, with no exception granted.
+- **Exposure:** KI-02 and KI-13 are open, with no exception granted. KI-04 and KI-12 are fixed by #32.
 - **Assessment:** no security assessment has been run.
 - **Intake:** private vulnerability reporting is on. [SECURITY.md](../../SECURITY.md) is published once #16 merges.
 - **Incidents:** none, and no incident is active.

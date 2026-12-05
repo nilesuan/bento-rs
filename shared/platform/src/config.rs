@@ -460,8 +460,8 @@ pub enum MailTransport {
     /// Through an email provider's HTTP API: `mailgun`, `mailchimp`,
     /// `sendgrid`, `postmark` or `resend`.
     Api(MailApiConfig),
-    /// Written to the log instead of sent, links included (`log`).
-    /// Development only.
+    /// Not sent: the log gets each email's recipient and subject, never its
+    /// body (`log`). Development only.
     Log,
 }
 

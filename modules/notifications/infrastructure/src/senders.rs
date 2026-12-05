@@ -87,8 +87,10 @@ impl EmailSender for SmtpEmailSender {
     }
 }
 
-/// Logs each email instead of sending it. For development only: the log
-/// gets whole messages, including any sign-in links in them.
+/// Logs that an email would be sent, to whom and with which subject,
+/// instead of sending it. The body is never logged: it may hold a working
+/// link (rule 14). To read a message's links in development, use the SMTP
+/// transport and Mailpit, `docker compose up -d`'s inbox.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LogEmailSender;
 
@@ -98,13 +100,12 @@ impl EmailSender for LogEmailSender {
         if std::time::Instant::now() >= deadline {
             return Err(DeliveryError::temporary("delivery lease expired"));
         }
-        // Its own target keeps it out of exported telemetry (see
-        // `platform::telemetry::LOCAL_ONLY`): the body may hold a live link.
+        // Its own target keeps the address out of exported telemetry (see
+        // `platform::telemetry::LOCAL_ONLY`).
         tracing::info!(
             target: concat!(module_path!(), "::local_only"),
             to = %email.to(),
             subject = email.subject().as_str(),
-            body = email.body(),
             "email (not sent: MAIL_TRANSPORT=log)"
         );
         Ok(())

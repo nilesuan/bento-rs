@@ -113,6 +113,14 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 - **The server stops at start when it cannot store files** (#30) ([KI-21](docs/product/known-issues.md)): with `FILES_STORAGE=local`, `serve` and `work` write a file in `FILES_LOCAL_DIR` and remove it before they connect to anything, and stop with an error that says to mount a writable volume or keep files in S3. Before, a read-only container without a volume started, served, and failed each upload. `migrate`, `grant-role` and the policy commands store no files, and still run there, even where `FILES_LOCAL_DIR` is missing and cannot be made. A project made from an earlier commit copies `LocalBlobStore::new` and `LocalBlobStore::check_writable` from `modules/files/infrastructure/src/local.rs`: `new` now creates nothing, and returns the store rather than a `Result`, so a `new` that creates the directory or writes a file in it goes. It also copies `blob_store`, `check_file_storage` and its call at the start of `run` from `server/src/main.rs`.
 
+- **Sent emails keep no link** (#32) ([KI-04](docs/product/known-issues.md)): the outbox empties an email's body once it is sent or given up on, so only an email still waiting to go holds its link. A project made from an earlier commit copies `Message::forget_contents`, its calls in `record_delivery` and `record_failure` in `modules/notifications/domain/src/notification.rs`, and `body = $9` in `PgNotificationRepository::update`; it empties the bodies already sent with `UPDATE notifications.notifications SET body = '' WHERE status <> 'pending'`.
+
+- **The `log` mail transport logs no body** (#32) ([KI-12](docs/product/known-issues.md)): it logs each email's recipient and subject, where it logged the whole email, links included. Read links in development through Mailpit. A project made from an earlier commit removes `body = email.body()` from `LogEmailSender` in `modules/notifications/infrastructure/src/senders.rs`.
+
+- **One unreadable outbox row no longer stops email** (#32): the outbox claims only email rows, and marks a row it cannot read failed, with the field in `last_error`, where one such row failed every batch and kept the rest leased until it ended. Each failed delivery is logged, at WARN while it will be retried and at ERROR once given up, naming the notification but not the reason, which can repeat the address. The run's summary is now `notification delivery run`. A project made from an earlier commit copies `claim_due` in `modules/notifications/infrastructure/src/postgres.rs` and the logging in `modules/notifications/application/src/deliver_due.rs`, and renames the event in its alerts.
+
+- **SMTP opens a connection for each email** (#32): lettre's `pool` feature is off, so an email whose send ran out of time can no longer leave its connection, with a reply still due, to the next email. A project made from an earlier commit removes `"pool"` from lettre's features in the root `Cargo.toml`.
+
 ### Required action
 
 None: this is the first release. To start a project, create a repository from the template and follow the [new project guide](docs/guides/new-project.md).
@@ -122,7 +130,7 @@ None: this is the first release. To start a project, create a repository from th
 | Issue | Affected | Workaround | Tracking |
 |---|---|---|---|
 | Nothing limits how often a caller may sign in, sign up or ask for an email | Projects that expose the API | Limit requests per address in a gateway or proxy | [KI-02](docs/product/known-issues.md) |
-| Sent emails, with their working links, and other old rows are kept | Projects that hold real users' data | Restrict access to the tables, and delete old rows on a schedule | [KI-04, KI-05](docs/product/known-issues.md) |
+| Old rows are kept: sent and failed emails with their addresses, used tokens, dead jobs | Projects that hold real users' data | Restrict access to the tables, and delete old rows on a schedule | [KI-05](docs/product/known-issues.md) |
 
 The full list is in [known issues](docs/product/known-issues.md).
 

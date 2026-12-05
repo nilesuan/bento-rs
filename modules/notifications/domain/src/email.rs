@@ -103,6 +103,12 @@ impl Email {
     pub fn body(&self) -> &str {
         &self.body
     }
+
+    /// Drops the body, which may hold a working link, once nothing will
+    /// send it again.
+    pub(crate) fn forget_body(&mut self) {
+        self.body = String::new();
+    }
 }
 
 #[cfg(test)]

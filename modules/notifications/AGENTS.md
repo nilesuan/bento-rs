@@ -10,4 +10,5 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
 
   Keep that rule the same for every sender.
 - **Another provider's API** is a variant of `EmailApi`, and a file in `infrastructure/src/api/`. Test it against `FakeApi` for each answer it can give, as the others are ([send email](../../docs/guides/send-email.md)).
-- **An email's body is a secret** (rule 14), since it may carry a link with a token in it. `Email`'s `Debug` redacts it. Never log it.
+- **An email's body is a secret** (rule 14), since it may carry a link with a token in it. `Email`'s `Debug` redacts it, and the outbox drops it once the email is sent or given up on. Never log it, not even from the `log` transport, which logs the recipient and the subject.
+- **Each outbox row is read on its own.** A row that cannot be read is marked failed, with its reason, and the rest of the batch goes on; the outbox claims only the channels this build sends.
