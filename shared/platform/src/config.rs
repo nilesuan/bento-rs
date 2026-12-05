@@ -739,6 +739,27 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
                 check_otlp(name, check, value)?;
             }
         }
+        for (enabled, endpoint, headers) in [
+            (
+                traces,
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            ),
+            (
+                metrics,
+                "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+            ),
+            (
+                logs,
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+            ),
+        ] {
+            if enabled {
+                self.check_otlp_transport(endpoint, headers)?;
+            }
+        }
         if traces {
             self.check_sampler()?;
         }
@@ -749,6 +770,46 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
             logs,
             propagators: self.propagators()?,
         }))
+    }
+
+    /// Refuses to send credentials in clear: a signal whose requests carry
+    /// headers, or a user name in the URL, to an `http://` endpoint off
+    /// this machine. The endpoint and headers are found as the SDK finds
+    /// them: the signal's own variable, else the shared one (any value of
+    /// the signal's headers, even empty, replaces the shared ones). A
+    /// collector on this machine, or one that takes no key, may use http.
+    fn check_otlp_transport(
+        &self,
+        endpoint: &'static str,
+        headers: &'static str,
+    ) -> Result<(), ConfigError> {
+        let (name, url) = match (self.0)(endpoint).filter(|url| !url.is_empty()) {
+            Some(url) => (endpoint, url),
+            None => match (self.0)("OTEL_EXPORTER_OTLP_ENDPOINT").filter(|url| !url.is_empty()) {
+                Some(url) => ("OTEL_EXPORTER_OTLP_ENDPOINT", url),
+                // The SDK's default, on this machine.
+                None => return Ok(()),
+            },
+        };
+        let headers = (self.0)(headers).or_else(|| (self.0)("OTEL_EXPORTER_OTLP_HEADERS"));
+        let has_headers = headers.is_some_and(|headers| !headers.trim().is_empty());
+        let Ok(url) = reqwest::Url::parse(url.trim()) else {
+            return Err(ConfigError::InvalidSecret {
+                name,
+                reason: "it is not a URL, such as https://otlp.example.com".to_owned(),
+            });
+        };
+        let has_user = !url.username().is_empty() || url.password().is_some();
+        let off_machine = !url.host_str().is_some_and(is_loopback);
+        if url.scheme() == "http" && off_machine && (has_headers || has_user) {
+            return Err(ConfigError::InvalidSecret {
+                name,
+                reason: "it is http, off this machine, and its requests carry credentials, \
+                         which would cross the network in clear: use https"
+                    .to_owned(),
+            });
+        }
+        Ok(())
     }
 
     /// Whether a signal is exported: as its `OTEL_<SIGNAL>_EXPORTER` says,
@@ -910,8 +971,10 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
 }
 
 /// Checks one of [`OTLP_CHECKS`].
+/// Values are checked as the SDK reads them, which is without trimming:
+/// it would not apply `" 5000 "` or `" gzip "`.
 fn check_otlp(name: &'static str, check: OtlpCheck, value: String) -> Result<(), ConfigError> {
-    let normalized = value.trim().to_ascii_lowercase();
+    let normalized = value.to_ascii_lowercase();
     let reason = match check {
         OtlpCheck::Headers => {
             return check_headers(&value)
@@ -1000,9 +1063,31 @@ fn percent_decode(value: &str) -> Option<Vec<u8>> {
     Some(decoded)
 }
 
+/// Whether `host`, as a URL writes it, names this machine.
+fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// `SENTRY_DSN`, if Sentry can use it. The reason given never repeats it.
+/// It must be https, unless Sentry runs on this machine: the DSN's key
+/// goes with every event.
 fn sentry_dsn(dsn: String) -> Result<String, ConfigError> {
     match dsn.trim().parse::<sentry::types::Dsn>() {
+        Ok(parsed)
+            if parsed.scheme() == sentry::types::Scheme::Http && !is_loopback(parsed.host()) =>
+        {
+            Err(ConfigError::InvalidSecret {
+                name: "SENTRY_DSN",
+                reason: "it is http, so its key and every event would cross the network in \
+                         clear: use the https DSN that Sentry gives"
+                    .to_owned(),
+            })
+        }
         Ok(_) => Ok(dsn.trim().to_owned()),
         Err(err) => Err(ConfigError::InvalidSecret {
             name: "SENTRY_DSN",
@@ -1591,6 +1676,9 @@ mod tests {
             ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/json"),
             ("OTEL_EXPORTER_OTLP_COMPRESSION", "zstd"),
             ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "10s"),
+            // The SDK reads them untrimmed, and would ignore these.
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", " 5000 "),
+            ("OTEL_EXPORTER_OTLP_COMPRESSION", " gzip "),
             (
                 "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
                 "deltas",
@@ -1661,6 +1749,81 @@ mod tests {
     }
 
     #[test]
+    fn credentials_go_over_http_only_on_this_machine() {
+        let otlp = |vars: &[(&str, &str)]| {
+            let mut all = vec![DATABASE, SECRET];
+            all.extend_from_slice(vars);
+            config(&all)
+        };
+        let key = ("OTEL_EXPORTER_OTLP_HEADERS", "x-honeycomb-team=s3cr3t");
+
+        let err = otlp(&[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otlp.example.com"),
+            key,
+        ])
+        .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ConfigError::InvalidSecret {
+                    name: "OTEL_EXPORTER_OTLP_ENDPOINT",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("s3cr3t"), "{err}");
+        assert!(
+            otlp(&[(
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+                "http://user:s3cr3t@otlp.example.com/v1/logs"
+            )])
+            .is_err(),
+            "a password in the URL"
+        );
+        assert!(
+            otlp(&[
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otlp.example.com"),
+                (
+                    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+                    "http://otlp.example.com/v1/metrics"
+                ),
+                key,
+            ])
+            .is_err(),
+            "a signal's own endpoint"
+        );
+
+        for vars in [
+            vec![
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otlp.example.com"),
+                key,
+            ],
+            vec![
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318"),
+                key,
+            ],
+            vec![
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318"),
+                key,
+            ],
+            vec![("OTEL_EXPORTER_OTLP_ENDPOINT", "http://[::1]:4318"), key],
+            // A collector that takes no key, such as a sidecar.
+            vec![("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318")],
+            // The signal's own headers, here none, replace the shared ones.
+            vec![
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+                key,
+                ("OTEL_METRICS_EXPORTER", "none"),
+                ("OTEL_LOGS_EXPORTER", "none"),
+                ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", ""),
+            ],
+        ] {
+            assert!(otlp(&vars).is_ok(), "{vars:?}");
+        }
+    }
+
+    #[test]
     fn otlp_headers_are_written_as_opentelemetry_reads_them() {
         for headers in [
             "api-key=abc123",
@@ -1702,6 +1865,18 @@ mod tests {
             "{err}"
         );
         assert!(!err.to_string().contains("abc123"), "{err}");
+
+        let insecure = |dsn| self::config(&[DATABASE, SECRET, ("SENTRY_DSN", dsn)]);
+        let err = insecure("http://abc123@sentry.example.com/42").unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::InvalidSecret { name: "SENTRY_DSN", reason } if reason.contains("https")),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("abc123"), "{err}");
+        assert!(
+            insecure("http://abc123@localhost:9000/42").is_ok(),
+            "on this machine"
+        );
     }
 
     #[test]
