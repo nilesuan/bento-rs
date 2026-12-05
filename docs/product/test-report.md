@@ -74,9 +74,10 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | #22 rules for changing the database schema | `ceb1a6e` | [47460876209](https://github.com/nilesuan/bento-rs/actions/runs/47460876209), 2026-12-05 01:22 | 6 of 6 pass, the new Migrations job among them |
 | #23 groups, and policies on groups and users | `44b0e55` | [47461513774](https://github.com/nilesuan/bento-rs/actions/runs/47461513774), 2026-12-05 01:28 | 6 of 6 pass |
 | #24 service accounts | `4dacc35` | [47467134695](https://github.com/nilesuan/bento-rs/actions/runs/47467134695), 2026-12-05 | 6 of 6 pass |
-| #25 revoked access tokens | `4942142` | [47475499426](https://github.com/nilesuan/bento-rs/actions/runs/47475499426), 2026-12-05 03:59 | 6 of 6 pass |
-| #26 UUID primary keys | `baed0ec` | [47475612874](https://github.com/nilesuan/bento-rs/actions/runs/47475612874), 2026-12-05 03:59 | 6 of 6 pass, the migration check against `main` among them |
-| #27 resources named by URNs | `94b6f95` | [47477053499](https://github.com/nilesuan/bento-rs/actions/runs/47477053499), 2026-12-05 04:16 | 6 of 6 pass |
+| #25 revoked access tokens | `83ddca4` | [47479292183](https://github.com/nilesuan/bento-rs/actions/runs/47479292183), 2026-12-05 04:42 | 6 of 6 pass |
+| #26 UUID primary keys | `6b13f87` | [47479310496](https://github.com/nilesuan/bento-rs/actions/runs/47479310496), 2026-12-05 04:40 | 6 of 6 pass, the migration check against `main` among them |
+| #27 resources named by URNs | `a22e68f` | [47479322274](https://github.com/nilesuan/bento-rs/actions/runs/47479322274), 2026-12-05 04:42 | 6 of 6 pass |
+| #28 the image, pinned, scanned and signed | `7863ef4` | [47479528910](https://github.com/nilesuan/bento-rs/actions/runs/47479528910), 2026-12-05 04:46 | 6 of 6 pass. The scan read 455 packages, Debian's and the crates in the binary: 57 matches, none of them with a fix yet |
 
 ## Defects and gaps
 

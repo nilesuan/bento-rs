@@ -83,7 +83,7 @@ No schedule has been agreed, so nothing is overdue yet. Review this plan before 
 ## Maintaining delivery agents and controls
 
 Agents write most of the changes ([AI-assisted delivery](ai-assisted-delivery.md)).
-- **Context:** [AGENTS.md](../../AGENTS.md) is the agents' context. It changes in the same pull request as any command, rule or layout that it describes. Its commands were last run on `c615b15`, on 2026-12-05 ([test report](test-report.md)).
+- **Context:** the AGENTS.md files are the agents' context: [the root's](../../AGENTS.md), and those of the folders it lists. Each changes in the same pull request as any command, rule or layout that it describes. The root's commands were last run on `c615b15`, on 2026-12-05 ([test report](test-report.md)).
 - **Versions:** the agent's model and tool versions are not pinned. When they are known, the pull request records them. That is a limitation of the evidence.
 - **Access:** the agent acts with the GitHub credentials of the machine it runs on. Review them before each release, and revoke what is unused.
 - **Stopping:** the maintainer stops the session. Revoking the GitHub token stops whatever else is still running.
@@ -94,7 +94,7 @@ N/A: the template has no AI features.
 
 ## Telemetry and AI control maintenance
 
-- **Telemetry:** OpenTelemetry's crates are released together. Upgrade them together, and check the semantic conventions when they change. Keep metric attributes to few values ([AGENTS.md](../../AGENTS.md)). Each project reviews its own telemetry's use, cost and retention ([observability plan](observability-plan.md)).
+- **Telemetry:** OpenTelemetry's crates are released together. Upgrade them together, and check the semantic conventions when they change. Keep metric attributes to few values ([modules/AGENTS.md](../../modules/AGENTS.md#record-what-happens)). Each project reviews its own telemetry's use, cost and retention ([observability plan](observability-plan.md)).
 - **AI controls:** N/A: there are no AI features.
 
 ## Vulnerability and security operations loop

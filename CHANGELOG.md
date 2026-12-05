@@ -70,6 +70,12 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 ### Changed
 
+- **Instructions for agents, by folder** (#29, [ADR 0031](docs/adr/0031-instructions-per-folder.md)):
+  - the root's AGENTS.md keeps what applies everywhere, and went from 32 KB, near the 32 KiB that Codex reads, to 16 KB;
+  - nine folders have an AGENTS.md of their own: `modules/`, which holds the recipes for work in a module, `modules/identity/`, `modules/access/`, `modules/notifications/`, `server/`, `shared/`, `xtask/`, `docs/` and `.github/`. A CLAUDE.md beside each imports it, so that Claude Code loads it;
+  - `cargo xtask architecture` checks that the files are paired, linked both ways, and fit in Codex's 32 KiB from the root down to any folder.
+
+  A project that added to its AGENTS.md moves each addition to the file of the folder it is about.
 - **Resources are named by URNs** (#27, [ADR 0029](docs/adr/0029-urn-resource-names.md)): `urn:<app>:<tenant>:<module>:<type>/<id>`, such as `urn:bento::orders:order/<id>`, where the name was `orders:order/<id>`:
   - the app is the project's name, which `cargo xtask rename` sets. The tenant is empty: it is there so that resources can belong to tenants later without names changing shape;
   - in a policy, `*` and `?` may stand in any part (`urn:bento::orders:*`, `urn:bento::*`), and a resource of another application, of a tenant, or of a module or type that does not exist is refused, wildcards included;

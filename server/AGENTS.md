@@ -1,0 +1,43 @@
+# The server
+
+These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules apply here too. `server` is the composition root: the binary, and the only crate that sees every module (rules 3 and 5).
+
+```text
+src/main.rs            the commands (serve, work, migrate, grant-role, attach-policy, detach-policy),
+                       and the adapters that configuration chooses: blob_store, email_sender, job_queue
+src/modules.rs         which adapter implements each port (Modules::postgres, Modules::in_memory, wire),
+                       and what each module declares: migrations(), catalog(), feature_catalog(), job_catalog()
+src/bridges/           one module's port, answered with another module's contract
+src/app.rs             HTTP router, middleware, health probes
+src/auth.rs            middleware: access token and address -> kernel::Actor for each request
+src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
+src/graphql.rs         the GraphQL schema, merged from every module
+src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
+src/worker.rs          background delivery of queued notifications
+schema.graphql         GraphQL schema snapshot (generated, committed)
+tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
+tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
+```
+
+## Commands
+
+| What | Command |
+| --- | --- |
+| Run only the background workers (jobs, email) | `cargo run -p server -- work` |
+| Give a user a role (the first admin) | `cargo run -p server -- grant-role ada@example.com admin` |
+| Repair access after a lockout | `cargo run -p server -- attach-policy admin AdministratorAccess`, or `detach-policy <role> <policy>` |
+| Read the emails the server sent | <http://localhost:8025> (Mailpit, started by `docker compose up -d`) |
+| See the traces, metrics and logs | `docker compose --profile observability up -d`, run the server with `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`, then open Grafana at <http://localhost:3001> |
+
+## Rules
+
+- **No business rule lives here.** `server` chooses, wires and translates. A rule belongs in a module's domain or use cases.
+- **A bridge translates and delegates, nothing more.** It is tested in its own file, against the module it calls.
+- **A new module, feature, kind of job or migration** is registered here: follow "Add a module" in [modules/AGENTS.md](../modules/AGENTS.md#add-a-module). The server does not start while a kind of job has no handler.
+- **An adapter that configuration chooses** is built in `main.rs`, from a setting in `platform::config` ([shared/AGENTS.md](../shared/AGENTS.md)).
+- **End-to-end tests** run the whole application with in-memory adapters:
+  - start with `TestApp::in_memory()`;
+  - then use `sign_up`, `admin`, `grant`, `get_as`, `post_as`, `graphql_as`, `run_jobs` and `emails`.
+
+  A new route or GraphQL field gets a test there, for REST and for GraphQL.
+- **`schema.graphql`** is rewritten by `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` when the GraphQL schema changes. Never edit it by hand.

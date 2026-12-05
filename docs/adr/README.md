@@ -25,7 +25,7 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0004](0004-rest-and-graphql-share-use-cases.md) | REST and GraphQL are thin adapters over the same use cases | accepted |
 | [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted; amended by 0027 and 0028 |
 | [0006](0006-one-error-model.md) | One error model with stable codes | accepted |
-| [0007](0007-ai-first-repository.md) | An AI-first repository | accepted |
+| [0007](0007-ai-first-repository.md) | An AI-first repository | accepted; amended by 0031 |
 | [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0026 |
 | [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029 |
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted |
@@ -49,3 +49,4 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0028](0028-uuid-primary-keys.md) | Every table's primary key is made of UUIDs | accepted |
 | [0029](0029-urn-resource-names.md) | Name resources with URNs | accepted |
 | [0030](0030-pin-scan-and-sign-the-image.md) | Pin what builds the image, scan it, describe it and sign it | accepted |
+| [0031](0031-instructions-per-folder.md) | Give each folder with rules of its own an AGENTS.md | accepted |

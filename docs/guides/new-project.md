@@ -51,6 +51,7 @@ See [Configuration](../architecture.md#configuration) for every variable.
 - Rewrite `README.md` for your project.
 - Check the copyright holder in `LICENSE`, or replace the license.
 - Update the first section of `AGENTS.md` ("What this is") so agents know what the product does.
+- Give a module of yours that has rules of its own an `AGENTS.md`, a `CLAUDE.md` beside it holding `@AGENTS.md`, and a row in the root's "Where things are". `cargo xtask architecture` checks all three ([ADR 0031](../adr/0031-instructions-per-folder.md)).
 - Keep `docs/adr/`. The records explain the architecture you inherited. Number your own after the last of them.
 - Take over `docs/product/`, or delete it. It describes the template's own release: its status, requirements, risks and test report. Projects that follow the same handbook keep the files whose structure they need, such as `status.md`, `register.md`, `risks.md` and `known-issues.md`, and rewrite them for the product. `threat-model.md`, `privacy.md`, `runbook.md` and `observability-plan.md` describe the code you inherited, so they are a good start for your own.
 - Start `CHANGELOG.md` afresh, or keep the template's history under a heading of its own. Fixes to the template that come later say what to port.
