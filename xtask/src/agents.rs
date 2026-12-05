@@ -47,43 +47,65 @@ pub struct File {
 
 /// Checks the instruction files under `root`. Returns one message per
 /// problem; each says how to fix it.
-pub fn check(root: &Path) -> Result<Vec<String>, String> {
+///
+/// It reads the working tree, untracked files included, since that is what
+/// an agent reads. A folder or a file it cannot read is one more problem,
+/// and the others are still reported.
+pub fn check(root: &Path) -> Vec<String> {
     let mut files = Vec::new();
-    collect(root, Path::new(""), &mut files)?;
-    Ok(problems(&files))
+    let mut unreadable = Vec::new();
+    collect(root, Path::new(""), &mut files, &mut unreadable);
+    unreadable.extend(problems(&files));
+    unreadable
 }
 
 /// Adds the instruction files in `dir`, relative to `root`, and in the
-/// folders below it, to `files`. A folder that has a `.git` of its own is
-/// another checkout, such as a worktree, and is skipped.
-fn collect(root: &Path, dir: &Path, files: &mut Vec<File>) -> Result<(), String> {
+/// folders below it, to `files`, and what it could not read to
+/// `unreadable`. A folder that has a `.git` of its own is another checkout,
+/// such as a worktree, and is skipped.
+fn collect(root: &Path, dir: &Path, files: &mut Vec<File>, unreadable: &mut Vec<String>) {
     let full = root.join(dir);
-    let unreadable = |err: std::io::Error| format!("could not read {}: {err}", full.display());
-    let mut entries = fs::read_dir(&full)
-        .map_err(unreadable)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(unreadable)?;
+    let entries = fs::read_dir(&full).and_then(|entries| entries.collect::<Result<Vec<_>, _>>());
+    let mut entries = match entries {
+        Ok(entries) => entries,
+        Err(err) => return unreadable.push(could_not_read(&full, &err)),
+    };
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
+        // The name as the file system has it, so that the folder walked is
+        // this entry, whatever its name; the lossy one only to compare.
+        let relative = dir.join(entry.file_name());
         let name = entry.file_name().to_string_lossy().into_owned();
-        let relative = dir.join(&name);
         // Does not follow links: a link is neither, and is skipped.
-        let kind = entry.file_type().map_err(unreadable)?;
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(err) => {
+                unreadable.push(could_not_read(&entry.path(), &err));
+                continue;
+            }
+        };
         if kind.is_dir() {
-            let another_checkout = root.join(&relative).join(".git").exists();
+            let another_checkout = entry.path().join(".git").exists();
             if !SKIPPED.contains(&name.as_str()) && !another_checkout {
-                collect(root, &relative, files)?;
+                collect(root, &relative, files, unreadable);
             }
         } else if kind.is_file() && (name == AGENTS || name == CLAUDE) {
-            let text = fs::read_to_string(entry.path())
-                .map_err(|err| format!("could not read {}: {err}", entry.path().display()))?;
-            files.push(File {
-                path: slashed(&relative),
-                text,
-            });
+            match fs::read_to_string(entry.path()) {
+                Ok(text) => files.push(File {
+                    path: slashed(&relative),
+                    text,
+                }),
+                Err(err) => unreadable.push(could_not_read(&entry.path(), &err)),
+            }
         }
     }
-    Ok(())
+}
+
+fn could_not_read(path: &Path, err: &std::io::Error) -> String {
+    format!(
+        "Could not read {}: {err}. Make it readable, or remove it.",
+        path.display()
+    )
 }
 
 /// What is wrong with `files`, every instruction file of a repository.
@@ -116,6 +138,15 @@ pub fn problems(files: &[File]) -> Vec<String> {
     }
     for file in named(CLAUDE) {
         let beside = beside(&file.path, AGENTS);
+        // The root's may say more, to Claude Code alone, as it has since
+        // ADR 0007; a folder's only imports.
+        if file.path != CLAUDE && find(&beside).is_some() && !only_imports(file) {
+            problems.push(format!(
+                "{path} holds more than the line `{IMPORT}`. Instructions go in {beside}, which \
+                 every agent reads and Codex's {BUDGET} bytes count: move the rest there.",
+                path = file.path,
+            ));
+        }
         if find(&beside).is_none() {
             problems.push(format!(
                 "{path} has no {AGENTS} beside it. Instructions go in an {AGENTS}, which every \
@@ -196,19 +227,52 @@ fn links(root: &File, agents: &[&File]) -> Vec<String> {
     problems
 }
 
-/// The targets of the Markdown links in `text`, without a leading `./` or
-/// a `#` anchor.
+/// The targets of the Markdown links in `text`, without a title after
+/// them (`(path "title")`), angle brackets, a leading `./` or a `#` anchor.
 fn link_targets(text: &str) -> Vec<&str> {
     text.split("](")
         .skip(1)
         .filter_map(|rest| rest.split(')').next())
+        .filter_map(|inside| inside.split_whitespace().next())
+        .map(|target| target.trim_start_matches('<').trim_end_matches('>'))
         .map(|target| target.split('#').next().unwrap_or(target))
         .map(|target| target.strip_prefix("./").unwrap_or(target))
         .collect()
 }
 
+/// The lines of `text` that are not code: Claude Code reads no import in a
+/// fenced or an indented code block.
+fn prose(text: &str) -> Vec<&str> {
+    let mut fence: Option<&str> = None;
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let marker = ["```", "~~~"]
+            .into_iter()
+            .find(|marker| trimmed.starts_with(marker));
+        match (fence, marker) {
+            (None, Some(marker)) => fence = Some(marker),
+            (Some(open), Some(marker)) if open == marker => fence = None,
+            (None, None) if !line.starts_with("    ") && !line.starts_with('\t') => {
+                lines.push(line);
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
 fn imports(claude: &File) -> bool {
-    claude.text.lines().any(|line| line.trim() == IMPORT)
+    prose(&claude.text).iter().any(|line| line.trim() == IMPORT)
+}
+
+/// Whether a `CLAUDE.md` holds the import and nothing else.
+fn only_imports(claude: &File) -> bool {
+    imports(claude)
+        && claude
+            .text
+            .lines()
+            .all(|line| line.trim().is_empty() || line.trim() == IMPORT)
 }
 
 /// The file called `name` in the folder of `path`.
@@ -312,11 +376,50 @@ mod tests {
         );
 
         let quoted = replacing(sound(), "modules/CLAUDE.md", "See `@AGENTS.md`.\n");
-        let quoted = one(problems(&quoted));
+        let quoted = problems(&quoted);
         assert!(
-            quoted.starts_with("modules/CLAUDE.md does not import the AGENTS.md beside it"),
-            "{quoted}"
+            quoted[0].starts_with("modules/CLAUDE.md does not import the AGENTS.md beside it"),
+            "{quoted:#?}"
         );
+
+        // Claude Code reads no import in a code block.
+        for code in [
+            "```\n@AGENTS.md\n```\n",
+            "~~~md\n@AGENTS.md\n~~~\n",
+            "    @AGENTS.md\n",
+        ] {
+            let fenced = problems(&replacing(sound(), "modules/CLAUDE.md", code));
+            assert!(
+                fenced
+                    .iter()
+                    .any(|problem| problem.starts_with("modules/CLAUDE.md does not import")),
+                "{fenced:#?}"
+            );
+        }
+        let after = replacing(sound(), "modules/CLAUDE.md", "```\nx\n```\n@AGENTS.md\n");
+        assert!(
+            !problems(&after)
+                .iter()
+                .any(|problem| problem.contains("does not import")),
+            "an import after the block counts"
+        );
+    }
+
+    #[test]
+    fn a_folders_claude_md_only_imports() {
+        let more = replacing(
+            sound(),
+            "modules/CLAUDE.md",
+            "@AGENTS.md\n\nAlways run the tests.\n",
+        );
+        let more = one(problems(&more));
+        assert!(
+            more.starts_with("modules/CLAUDE.md holds more than the line `@AGENTS.md`")
+                && more.contains("move the rest there"),
+            "{more}"
+        );
+        // The root's may say more.
+        assert_eq!(problems(&sound()), Vec::<String>::new());
     }
 
     #[test]
@@ -401,10 +504,33 @@ mod tests {
         );
     }
 
+    /// A folder of the test's own, made afresh so that nothing else's is
+    /// touched, and removed when the test ends, even when it fails.
+    struct Fixture(std::path::PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after 1970")
+                .as_nanos();
+            let root =
+                std::env::temp_dir().join(format!("xtask-agents-{}-{nanos}", std::process::id()));
+            fs::create_dir(&root).expect("a new folder");
+            Self(root)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn collecting_skips_build_output_and_other_checkouts() {
-        let root = std::env::temp_dir().join(format!("xtask-agents-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let fixture = Fixture::new();
+        let root = &fixture.0;
         let write = |path: &str, text: &str| {
             let path = root.join(path);
             fs::create_dir_all(path.parent().expect("a folder")).expect("create the folder");
@@ -417,12 +543,21 @@ mod tests {
         write(".claude/worktrees/other/AGENTS.md", "another checkout");
         write("modules/notes.md", "not an instruction file");
 
-        let mut files = Vec::new();
-        let collected = collect(&root, Path::new(""), &mut files);
-        fs::remove_dir_all(&root).expect("remove the fixture");
-        collected.expect("collect");
+        let (mut files, mut unreadable) = (Vec::new(), Vec::new());
+        collect(root, Path::new(""), &mut files, &mut unreadable);
 
+        assert_eq!(unreadable, Vec::<String>::new());
         let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
         assert_eq!(paths, [".github/AGENTS.md", "AGENTS.md"]);
+    }
+
+    #[test]
+    fn a_link_may_have_a_title() {
+        let titled = replacing(
+            sound(),
+            "AGENTS.md",
+            "# Root\n\n[Modules](modules/AGENTS.md \"Module rules\") and [x](<./modules/AGENTS.md>)\n",
+        );
+        assert_eq!(problems(&titled), Vec::<String>::new());
     }
 }

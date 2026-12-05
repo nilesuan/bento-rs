@@ -101,6 +101,63 @@ impl Drop for Server {
     }
 }
 
+/// A database of the test's own, next to `DATABASE_URL`'s and dropped
+/// when the test ends: the server applies its migrations there, not to a
+/// database that someone may be using.
+struct Database {
+    admin: String,
+    name: String,
+    url: String,
+}
+
+impl Database {
+    fn create(admin: &str) -> Self {
+        let name = format!("bento_telemetry_test_{}", std::process::id());
+        let (base, query) = admin.split_once('?').unwrap_or((admin, ""));
+        let (server, _) = base
+            .rsplit_once('/')
+            .expect("a database URL ends in its name");
+        let url = match query {
+            "" => format!("{server}/{name}"),
+            query => format!("{server}/{name}?{query}"),
+        };
+        let database = Self {
+            admin: admin.to_owned(),
+            name,
+            url,
+        };
+        database.execute(&format!("DROP DATABASE IF EXISTS {}", database.name));
+        database.execute(&format!("CREATE DATABASE {}", database.name));
+        database
+    }
+
+    fn execute(&self, statement: &str) {
+        use sqlx::{Connection, Executor};
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(async {
+                let mut connection = sqlx::PgConnection::connect(&self.admin).await?;
+                // Built from the test's own names, not from input.
+                connection
+                    .execute(sqlx::AssertSqlSafe(statement.to_owned()))
+                    .await?;
+                connection.close().await
+            })
+            .unwrap_or_else(|err| panic!("{statement}: {err}"));
+    }
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        self.execute(&format!(
+            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+            self.name
+        ));
+    }
+}
+
 fn free_port() -> u16 {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .and_then(|listener| listener.local_addr())
@@ -109,17 +166,23 @@ fn free_port() -> u16 {
 }
 
 /// `GET path` on the server: its status code, or `None` while it does not
-/// answer.
-fn get(port: u16, path: &str) -> Option<u16> {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).ok()?;
+/// answer before `deadline`. Reads only the status line, so that a server
+/// that keeps the connection open cannot hold the test.
+fn get(port: u16, path: &str, deadline: Instant) -> Option<u16> {
+    let left = deadline.checked_duration_since(Instant::now())?;
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = TcpStream::connect_timeout(&address, left).ok()?;
+    let left = deadline.checked_duration_since(Instant::now())?;
+    stream.set_read_timeout(Some(left)).ok()?;
+    stream.set_write_timeout(Some(left)).ok()?;
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
     )
     .ok()?;
-    let mut response = String::new();
-    stream.read_to_string(&mut response).ok()?;
-    response.split_whitespace().nth(1)?.parse().ok()
+    let mut status_line = String::new();
+    BufReader::new(stream).read_line(&mut status_line).ok()?;
+    status_line.split_whitespace().nth(1)?.parse().ok()
 }
 
 fn contains(haystack: &[u8], needle: &str) -> bool {
@@ -131,7 +194,7 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
 #[test]
 #[ignore = "needs DATABASE_URL; run with --include-ignored"]
 fn the_binary_exports_traces_metrics_and_logs_over_otlp() {
-    let database = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+    let database = Database::create(&std::env::var("DATABASE_URL").expect("DATABASE_URL is set"));
     let collector = Collector::start();
     let port = free_port();
     let files = std::env::temp_dir().join(format!("bento-telemetry-test-{port}"));
@@ -142,7 +205,7 @@ fn the_binary_exports_traces_metrics_and_logs_over_otlp() {
             .env_clear()
             .current_dir(std::env::temp_dir())
             .envs([
-                ("DATABASE_URL", database.as_str()),
+                ("DATABASE_URL", database.url.as_str()),
                 ("APP_HOST", "127.0.0.1"),
                 ("APP_PORT", &port.to_string()),
                 ("AUTH_JWT_SECRET", "telemetry-test-only-0123456789abcdef"),
@@ -166,11 +229,11 @@ fn the_binary_exports_traces_metrics_and_logs_over_otlp() {
     );
 
     let deadline = Instant::now() + Duration::from_secs(60);
-    while get(port, "/health/live") != Some(200) {
+    while get(port, "/health/live", deadline) != Some(200) {
         assert!(Instant::now() < deadline, "the server never answered");
         thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(get(port, "/health/ready"), Some(200));
+    assert_eq!(get(port, "/health/ready", deadline), Some(200));
 
     let mut missing = vec!["/v1/traces", "/v1/metrics", "/v1/logs"];
     while !missing.is_empty() {

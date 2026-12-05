@@ -3,12 +3,14 @@ use std::sync::Arc;
 use identity_domain::{AccessTokens, IdentityError, RevokedTokens, Subject};
 use kernel::{Actor, AppError, Clock};
 
-use crate::{IdentityPorts, ProviderPorts, provider::ProviderSignIn};
+use crate::{IdentityPorts, MAX_ACCESS_TOKEN_TTL, ProviderPorts, provider::ProviderSignIn};
 
 /// Turns the access token a request carries into the [`Actor`] that use
 /// cases check. Fails with `identity.invalid_token` (401) for a token that
-/// was not signed for this server, has expired, or was revoked: its session
-/// ended, its client secret was revoked or its service account deleted.
+/// was not signed for this server, has expired, claims to live longer than
+/// [`MAX_ACCESS_TOKEN_TTL`], or was revoked: its session ended, its client
+/// secret was revoked or its service account deleted, or it was issued
+/// before the list of revoked tokens began.
 ///
 /// A token this server signed costs no database query: it checks the
 /// signature and the expiry, then asks the list of revoked tokens, one
@@ -61,9 +63,12 @@ impl Authenticate {
                 let claims = access_tokens
                     .read(access_token)
                     .ok_or(IdentityError::InvalidToken)?;
+                // A longer life than any setting allows would outlast its
+                // revocation, which is kept for that long and no longer.
                 if claims.expires_at <= clock.now()
+                    || claims.expires_at - claims.issued_at > MAX_ACCESS_TOKEN_TTL
                     || revoked
-                        .is_revoked(claims.subject.id(), claims.session)
+                        .is_revoked(claims.subject.id(), claims.session, claims.issued_at)
                         .await?
                 {
                     return Err(IdentityError::InvalidToken.into());
@@ -172,5 +177,30 @@ mod tests {
         let actor = harness.use_cases.authenticate.execute(&token).await;
 
         assert_eq!(actor.unwrap().user_id(), Some(user));
+    }
+
+    /// A token from a configuration that let tokens live longer: its
+    /// revocation would be forgotten before it expires.
+    #[tokio::test]
+    async fn a_token_that_claims_a_longer_life_than_the_most_is_refused() {
+        let harness = Harness::new();
+        let claims = |lifetime| AccessClaims {
+            subject: Subject::User(Uuid::now_v7()),
+            session: None,
+            issued_at: harness.now(),
+            expires_at: harness.now() + lifetime,
+        };
+
+        let longest = harness.sign(&claims(crate::MAX_ACCESS_TOKEN_TTL));
+        let longer = harness.sign(&claims(crate::MAX_ACCESS_TOKEN_TTL + TimeDelta::seconds(1)));
+
+        assert!(harness.works(&longest).await);
+        let err = harness
+            .use_cases
+            .authenticate
+            .execute(&longer)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "identity.invalid_token");
     }
 }

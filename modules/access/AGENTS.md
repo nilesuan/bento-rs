@@ -16,7 +16,9 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
   - In a pattern, `*` matches any run of characters, and `?` any one.
   - A variable's value, such as `${principal:Id}`, always matches literally.
 - **Built-in roles and policies come from the code.** `InstallBuiltIns` runs at startup:
-  - it creates what is missing, updates what changed, and removes what the code dropped;
+  - it creates what is missing, and updates what changed;
+  - a built-in policy that the code dropped is detached from every role, group and principal, then deleted;
+  - a built-in role that the code dropped is kept as an ordinary role, with its members and its policies, which an admin then manages or deletes;
   - it attaches a built-in policy to its `attach_to` roles only when it creates it, so a policy that an admin detached stays detached;
   - admins cannot write a policy under a built-in name (`access.built_in_policy`).
 - **Changes apply from the caller's next request**, since nothing caches a decision. A cache would let a removed permission outlive its removal.

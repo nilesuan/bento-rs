@@ -21,17 +21,18 @@ A Rust binary is static. A scanner that reads only the image's package database 
 - **Give each job the token it needs.** CI's jobs get `contents: read`. The release job alone may push packages and ask for an OIDC token. Checkouts in the image jobs do not keep the token.
 - **The binary lists its crates.** It is built with `cargo auditable`, which writes the list of crates compiled into it into the binary: about 8 KB for 509 packages. Scanners and SBOM generators read it.
 - **Scan with Grype**, through anchore/scan-action, wherever the image is built.
-  - CI scans on every change that can change the image, and a release scans before it publishes.
+  - CI scans on every change that can change the image, and a release scans the very image it publishes, before any tag names it.
   - A scan fails on a high or critical vulnerability that has a fix, in Debian's packages or in the binary's crates. A vulnerability without a fix is reported and does not fail: nothing in a pull request could remove it.
   - Trivy reads the same list, and would serve as well, pinned by commit.
 - **A version tag publishes a signed image.** A tag `v*` runs [`release.yml`](../../.github/workflows/release.yml).
-  - The build starts from nothing, without CI's cache, so nothing a CI run left behind reaches the image it signs. The job scans, and pushes to `ghcr.io/<owner>/<repo>`.
+  - The build starts from nothing, without CI's cache, so nothing a CI run left behind reaches the image it signs. It is built once, and pushed to `ghcr.io/<owner>/<repo>` by digest, with no tag.
   - The push carries BuildKit's SBOM (SPDX) and provenance (SLSA, at max mode) as attestations in the image's index.
+  - The job scans that digest in the registry, so the image that passed the scan is the one published.
   - cosign signs the index's digest, so one signature covers the image, its SBOM and its provenance.
-    - A public repository signs without a key: Sigstore certifies the workflow's GitHub identity.
-    - A private repository signs with a key kept in its secrets, since a keyless certificate would put its name and workflow in Sigstore's public logs. A private repository without a key publishes nothing.
+    - A public repository signs without a key: Sigstore certifies the workflow's GitHub identity, the ref included.
+    - A private repository signs with a key kept in its secrets, since a keyless certificate would put its name and workflow in Sigstore's public logs. A private repository without a key publishes nothing. The key signs branch runs too, so its signature records the ref (`ref=refs/tags/v0.1.0`), which a check asks for.
   - The job then verifies the signature as someone who pulls the image would.
-  - The tags are the version, its major and minor, and `sha-<commit>`. There is no `latest`.
+  - Only then is the digest tagged, and the job checks that each tag names it. An image that fails the scan, the signature or its check is left untagged. The tags are the version, its major and minor, and `sha-<commit>`. There is no `latest`. The major and minor tag moves only to the newest patch of its line, read from the repository's tags when the job tags, so a patch to an older line published late does not take it back.
 - **Run it with as few rights as it needs**, as [run the image](../guides/run-the-image.md) says: a read-only root, no capabilities, no new privileges, the non-root user, and the runtime's default seccomp profile. In Kubernetes, that meets the `restricted` Pod Security Standard.
 
 ## Consequences

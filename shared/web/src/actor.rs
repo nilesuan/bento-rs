@@ -9,9 +9,9 @@ use kernel::Actor;
 /// case decide what it may do.
 ///
 /// `server` resolves the `Authorization: Bearer` token and stores the actor
-/// in the request's extensions; requests without a token are
-/// [`Actor::anonymous`]. Requests with an invalid token never reach a
-/// handler: they get a 401.
+/// in the request’s extensions. A missing or invalid token yields
+/// [`Actor::anonymous`]; the handler still runs, and each use case decides
+/// whether the anonymous caller may proceed.
 #[derive(Debug, Clone)]
 pub struct CurrentActor(pub Actor);
 

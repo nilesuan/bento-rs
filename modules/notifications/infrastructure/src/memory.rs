@@ -58,17 +58,28 @@ impl NotificationRepository for InMemoryNotificationRepository {
             .collect())
     }
 
-    async fn update(&self, notification: &Notification) -> Result<(), AppError> {
+    async fn update(
+        &self,
+        notification: &Notification,
+        lease_until: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        // Like Postgres, which also checks its own clock: a worker that read
+        // `now` before the lease ended may save after it did.
+        let now = now.max(Utc::now());
         let mut notifications = self
             .notifications
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(stored) = notifications
-            .iter_mut()
-            .find(|stored| stored.id() == notification.id())
-        {
+        if let Some(stored) = notifications.iter_mut().find(|stored| {
+            stored.id() == notification.id()
+                && stored.status() == notifications_domain::NotificationStatus::Pending
+                && stored.next_attempt_at() == lease_until
+                && now < lease_until
+        }) {
             *stored = notification.clone();
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 }

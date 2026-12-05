@@ -30,7 +30,8 @@ use crate::{
 /// - `POST /api/v1/auth/sign-in` starts a session
 /// - `POST /api/v1/auth/refresh` exchanges a refresh token for new tokens
 /// - `POST /api/v1/auth/sign-out` ends the session, access tokens
-///   included (204)
+///   included, on every instance that shares the list of revoked tokens;
+///   ADR 0026 gives the exceptions (204)
 /// - `POST /api/v1/auth/verify-email` confirms the email address (204)
 /// - `POST /api/v1/auth/resend-verification` emails a new link (204)
 /// - `POST /api/v1/auth/request-password-reset` emails a reset link (202)
@@ -196,7 +197,8 @@ async fn reset_password(
 
 #[derive(Debug, Deserialize)]
 struct ListParams {
-    limit: Option<u32>,
+    /// As sent, so that any value out of range is `page.invalid_limit`.
+    limit: Option<String>,
     after: Option<String>,
     before: Option<String>,
 }
@@ -207,7 +209,7 @@ async fn list_service_accounts(
     Query(params): Query<ListParams>,
 ) -> ApiResult<Json<PageDto<ServiceAccountDto>>> {
     let page = PageRequest::new(
-        params.limit,
+        params.limit.as_deref(),
         params.after.as_deref(),
         params.before.as_deref(),
     )?;

@@ -33,11 +33,12 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - the same rules for agents, in AGENTS.md;
   - `cargo xtask migrations`, which fails on an edited merged migration, and on a new one that would break or block the running release. CI runs it in a new job, Migrations.
 
-  A project made from an earlier commit copies `xtask/src/migrations.rs`, `xtask/tests/migrations.rs`, the `migrations` command in `xtask/src/main.rs`, and the Migrations job of `.github/workflows/ci.yml`. Its branch protection then requires that job too.
+  A project made from an earlier commit copies `xtask/src/migrations.rs`, `xtask/tests/migrations.rs`, the `migrations` command in `xtask/src/main.rs`, and the Migrations job of `.github/workflows/ci.yml`. It adds `pub mod migrations;` to `xtask/src/lib.rs`, and makes `git` in `xtask/src/affected.rs` `pub(crate)`, since the new module calls it. Its branch protection then requires that job too.
 - **Groups, and policies attached to groups and users** (#23, [ADR 0024](docs/adr/0024-groups-and-policies-on-users.md)):
   - groups hold users, and are given roles and policies, which apply to their members from their next request;
   - a policy can be attached to one user, for an exception;
-  - policies can test the caller's groups, with `principal:Group`, and tell a role given to a group from one given to a user, with `access:GroupName`;
+  - giving a role to a group, or taking it away, is `access:AssignGroupRole` or `access:RevokeGroupRole` on the role: a policy that allows `access:AssignRole` gives roles to users only. `access:GroupName` names the group, and `principal:Group` lets policies test the caller's groups;
+  - while the previous release serves, during the rollout or after a rollback, its instances ignore groups and policies attached to users, a deny among them included. Rely on them once no earlier instance serves;
   - `/api/v1/groups`, `/api/v1/users/{id}/groups` and `/api/v1/users/{id}/policies`, and the same over GraphQL. A group's members come a page at a time;
   - every user may list their own groups and policies (`AccessSelfService`).
 - **Service accounts, for programs that call the API** (#24, [ADR 0025](docs/adr/0025-service-accounts.md)):
@@ -45,12 +46,19 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - client secrets expire, after 90 days by default, and at most two work at once, so that a program can rotate its own ([guide](docs/guides/call-the-api-from-another-service.md)). An admin can revoke one at once;
   - service accounts hold roles, join groups and have policies attached, as users do. Each holds the implicit role `service`, whose `IdentitySelfService` lets it see itself and rotate its own secrets;
   - `/api/v1/service-accounts`, with their secrets, roles, groups and policies, and the same over GraphQL. Deleting a service account takes its secrets, roles, groups and policies with it;
-  - a group's member can be a service account, so `addGroupMember` and `removeGroupMember` take `memberId` in place of #23's `userId`, and an unknown member is `access.unknown_principal`.
+  - a group's member can be a service account, so `addGroupMember` and `removeGroupMember` take `memberId` in place of #23's `userId`, and an unknown member is `access.unknown_principal`;
+  - a service account's access token has `sub` `service-account:<id>`, so that a release from before service accounts, still serving during the rollout or after a rollback, refuses it instead of reading it as a user's;
+  - every `/graphql` answer carries `Cache-Control: no-store`, since `createClientSecret`, like the sign-in mutations, returns a secret.
+
+  Before upgrading, rename any role an admin made named `service`: the new built-in role takes that name, and the server refuses to start while an ordinary role holds it.
 - **Signing out stops access tokens at once** (#25, [ADR 0026](docs/adr/0026-revoke-access-tokens.md)):
   - access tokens carry their session in `sid`: a user's session, or the client secret that bought a service account's token;
   - signing out, a password reset and a reused refresh token stop the session's access tokens at once, revoking a client secret stops the tokens it bought, and deleting a service account stops all of its own;
   - every request with a token asks a list of revoked tokens, kept in Redis on the identity module's cache server (`IDENTITY_CACHE_URL` or `CACHE_URL`), each entry until the tokens it stops have expired. Without a cache server, the list is in memory, which suits one instance;
-  - while the list cannot answer, requests with a token fail with 500 rather than let a revoked token in.
+  - while the list cannot answer, requests with a token fail with 500 rather than let a revoked token in;
+  - a list knows when it began, and refuses every token issued before: after a restart, or once Redis has lost its data, clients refresh once, and no revoked token works again;
+  - an entry is kept for an hour and a minute, the longest an access token may live, whatever its setting: `AUTH_ACCESS_TOKEN_TTL_SECS` above 3600 stops the start, and a token that claims a longer life is refused;
+  - sign-out and a reused refresh token revoke the session's refresh tokens before they list its access tokens, so that an outage of the list leaves no session refreshing.
 
   With more than one instance, a deployment needs `CACHE_URL` or `IDENTITY_CACHE_URL`, on a server set to `maxmemory-policy noeviction` ([KI-20](docs/product/known-issues.md)).
 - **Every primary key is made of UUIDs** (#26, [ADR 0028](docs/adr/0028-uuid-primary-keys.md)):
@@ -63,7 +71,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 - **A signed image, from pinned inputs** (#28, [ADR 0030](docs/adr/0030-pin-scan-and-sign-the-image.md)):
   - the base images and the Dockerfile's frontend are pinned by digest, and the actions by commit. Dependabot proposes updates weekly;
   - the binary lists its crates inside it (`cargo auditable`), and CI scans the image with Grype on every change that can change it. A high or critical vulnerability with a fix fails the job;
-  - a version tag publishes the image to the GitHub Container Registry, with an SBOM and provenance, and signs it with cosign: without a key for a public repository, with one for a private repository;
+  - a version tag publishes the image to the GitHub Container Registry, with an SBOM and provenance, and signs it with cosign: without a key for a public repository, with one for a private repository, whose signature records the ref. The image is pushed by digest, scanned there, signed and verified, and only then tagged, so a tag never names an image that failed. The major and minor tag moves only to the newest patch of its line;
   - [run the image](docs/guides/run-the-image.md) checks a signature, and runs the image read-only, without capabilities or new privileges, in Docker and in Kubernetes.
 
   CI's jobs now get a token that can only read.
@@ -78,25 +86,30 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   A project that added to its AGENTS.md moves each addition to the file of the folder it is about.
 - **Resources are named by URNs** (#27, [ADR 0029](docs/adr/0029-urn-resource-names.md)): `urn:<app>:<tenant>:<module>:<type>/<id>`, such as `urn:bento::orders:order/<id>`, where the name was `orders:order/<id>`:
   - the app is the project's name, which `cargo xtask rename` sets. The tenant is empty: it is there so that resources can belong to tenants later without names changing shape;
-  - in a policy, `*` and `?` may stand in any part (`urn:bento::orders:*`, `urn:bento::*`), and a resource of another application, of a tenant, or of a module or type that does not exist is refused, wildcards included;
+  - in a policy, `*` and `?` may stand in any part (`urn:bento::orders:*`, `urn:bento::*`), and a resource of another application, of a tenant, or of a module or type that does not exist is refused, wildcards included. Nothing after the first `*` is checked, since it may stand for anything: `urn:bento::*:ordr/*` is accepted, and matches nothing;
   - modules build the names with `kernel::urn`.
 
-  A database that ran an earlier version of the stack holds built-in policies with the old names, and the server refuses to start on it: drop the `access` schema, and migrate again.
+  A database that ran an earlier version of the stack holds built-in policies with the old names, and the server refuses to start on it: drop the `access` schema, and migrate again. No release has the old names, so only development and test databases are concerned. Dropping the schema deletes every policy, role and group that an admin made, every group's members, and every role and policy given to a user or a service account, `admin` included; migrating restores the built-in roles and policies alone, with their default attachments, even those an admin had detached. So before dropping it, export what was made (`GET /api/v1/policies`, `/roles`, `/groups`, and each group's members). After migrating:
+  - put the policies again, each resource but `*` with `urn:bento::` in front, which keeps its meaning (`orders:order/*` becomes `urn:bento::orders:order/*`);
+  - put the roles and groups again, with their policies and members;
+  - give `admin` again, with `bento grant-role <email> admin`, and the other roles;
+  - detach again any built-in policy that had been detached.
 
-- **A migration is merged once it is on `main`** (#26, [ADR 0027](docs/adr/0027-merged-means-on-the-default-branch.md)): CI compares a pull request's migrations with where it left the default branch, as the check does locally, so a pull request stacked on another may still change the migrations that one adds.
+- **A migration is merged once it is on `main`** (#26, [ADR 0027](docs/adr/0027-merged-means-on-the-default-branch.md)): CI compares a pull request's migrations with where it left the default branch, as the check does locally, so a pull request stacked on another may still change the migrations that one adds. A migration that a lower pull request has brought onto the default branch since, squashed or rebased, counts as merged too: a copy that differs is refused. Such a stack is merged from the top down.
 
-- **The minimum Rust version is 1.94.1** (#21), so the AWS SDK crates move to their newest releases, `aws-config` 1.13.4 and `aws-sdk-sqs` 1.123.0 ([ADR 0023](docs/adr/0023-minimum-rust-1-94-1.md)). CI's minimum-version job reads the version from `Cargo.toml`, and is named "Minimum Rust version", without the number. Someone on Rust 1.94.0 runs `rustup update`.
+- **The minimum Rust version is 1.94.1** (#21), so the AWS SDK crates move to their newest releases, `aws-config` 1.13.4 and `aws-sdk-sqs` 1.123.0 ([ADR 0023](docs/adr/0023-minimum-rust-1-94-1.md)). CI's minimum-version job reads the version from `Cargo.toml`, and is named "Minimum Rust version", without the number. A project on a tracking toolchain, such as `stable`, gets a new enough compiler with `rustup update`. One pinned to 1.94.0, in `rust-toolchain.toml`, CI or a Dockerfile, changes the pin to 1.94.1 or later: `rustup update` leaves a pinned version as it is.
 
 ### Fixed
 
 - **The image's base** (#18): both stages are Debian 13, `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot`, since distroless no longer updates its Debian 12 images ([KI-01](docs/product/known-issues.md)). A project made from an earlier commit changes the two `FROM` lines of its Dockerfile.
 
-- **The example `AUTH_JWT_SECRET` is refused** (#19): the server does not start with the secret `.env.example` used to hold, since anyone could sign tokens with it, and `.env.example` now holds none ([KI-11](docs/product/known-issues.md)). The quick start writes a generated secret to `.env`. A project that still uses the old example sets its own: the server says how.
+- **The example `AUTH_JWT_SECRET` is refused** (#19): the server does not start with the secret `.env.example` used to hold, since anyone could sign tokens with it, and `.env.example` now holds none ([KI-11](docs/product/known-issues.md)). The quick start writes a generated secret to `.env`. Projects copied from an earlier template must port the validation from [`JwtAccessTokens::new`](modules/identity/infrastructure/src/jwt.rs) to their JWT constructor so it rejects the published example at startup even if their configuration changes later. Replace the example with a generated secret wherever it is still configured.
 
 - **Limits on `/graphql`** (#20) ([KI-10](docs/product/known-issues.md)):
   - it reads a JSON body of up to 2 MB, and a batch of up to 10 operations; past either it answers 413, and a body that is not a GraphQL request gets a 422, all as problem details, as over REST;
   - one HTTP request runs one field that checks a password or sends an email, whatever its aliases and batch, so a rate limit per request holds for GraphQL as it does for REST;
-  - a client that batched more than 10 operations, or ran two such fields in one request, splits them. Multipart GraphQL requests are no longer read: no field takes a file.
+  - a client that batched more than 10 operations, or ran two such fields in one request, splits them. A refused field does not undo the fields before it in the same request: an email sent or a password changed stays so, even when the error hides their result, so check what happened before sending again, and send the refused field alone. Multipart GraphQL requests are no longer read: no field takes a file;
+  - projects copied from an earlier template port it from four places: `shared/web/src/costly.rs` (the `Costly` guard and `CostlyCalls`, exported from `shared/web/src/lib.rs`); the `graphql` handler in `server/src/app.rs`, which reads the body with `web::Bytes`, refuses a batch over `MAX_BATCH`, and gives each request a fresh `CostlyCalls`; `server/src/graphql.rs`, for the limits; and `#[graphql(guard = "Costly")]` on every field that hashes or checks a password or sends an email, as in `modules/identity/api/src/graphql.rs`.
 
 - **The server stops at start when it cannot store files** (#30) ([KI-21](docs/product/known-issues.md)): with `FILES_STORAGE=local`, `serve` and `work` write a file in `FILES_LOCAL_DIR` and remove it before they connect to anything, and stop with an error that says to mount a writable volume or keep files in S3. Before, a read-only container without a volume started, served, and failed each upload. `migrate`, `grant-role` and the policy commands store no files, and still run there. A project made from an earlier commit copies `LocalBlobStore::check_writable` from `modules/files/infrastructure/src/local.rs`, and `check_file_storage` and its call at the start of `run` from `server/src/main.rs`.
 

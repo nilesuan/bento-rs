@@ -18,11 +18,12 @@ impl InMemoryMailbox {
 
 #[async_trait]
 impl EmailSender for InMemoryMailbox {
-    async fn send(&self, email: &Email) -> Result<(), DeliveryError> {
-        self.emails
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(email.clone());
+    async fn send(&self, email: &Email, deadline: std::time::Instant) -> Result<(), DeliveryError> {
+        let mut emails = self.emails.lock().unwrap_or_else(PoisonError::into_inner);
+        if std::time::Instant::now() >= deadline {
+            return Err(DeliveryError::temporary("delivery lease expired"));
+        }
+        emails.push(email.clone());
         Ok(())
     }
 }

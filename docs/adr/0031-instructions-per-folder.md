@@ -41,10 +41,12 @@ Three alternatives were weighed:
 - **The root's file links to every other one**, in "Where things are", and tells an agent to read the one for a folder before it changes a file there. That covers a tool that loads only the root's file, or only the nearest one.
 - **The files from the root down to any folder fit in Codex's 32 KiB, together.**
 - **A check keeps all of this true.** `cargo xtask architecture`, which `cargo test` runs, fails when:
-  - an AGENTS.md has no CLAUDE.md beside it that imports it, or a CLAUDE.md has no AGENTS.md beside it;
+  - an AGENTS.md has no CLAUDE.md beside it that imports it, outside a code block, or a CLAUDE.md has no AGENTS.md beside it;
+  - a folder's CLAUDE.md holds more than the import, since what it said would reach Claude Code alone and escape the 32 KiB count. The root's may say more, as it has since ADR 0007;
   - the root's file does not link to a folder's file, or links to one that is gone;
   - a folder's file does not link back to the root's;
-  - the files on the way to a folder hold more than 32 KiB.
+  - the files on the way to a folder hold more than 32 KiB;
+  - a folder or an instruction file cannot be read. That is reported with the rest, and the check reads the working tree, untracked files included, since that is what an agent reads.
 
   `cargo xtask affected` sends a change to one of these files to xtask's tests, which run the check, and to nothing else.
 

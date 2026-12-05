@@ -10,25 +10,31 @@ use uuid::Uuid;
 
 use crate::IdentityPorts;
 
+/// The longest an access token may live. `AUTH_ACCESS_TOKEN_TTL_SECS` may
+/// not be more, and a token that claims a longer life is refused.
+///
+/// Revocations are kept for this long, whatever the current setting, so
+/// that one made under a shorter setting still covers a token issued under
+/// a longer one: by an earlier configuration, or another instance during a
+/// rollout (ADR 0026).
+pub const MAX_ACCESS_TOKEN_TTL: TimeDelta = TimeDelta::seconds(60 * 60);
+
+/// How long a revocation is kept: until every access token it refuses has
+/// expired, under any setting. A minute more covers a token issued by a
+/// request that raced the revocation, and clocks that differ a little.
+pub(crate) const REVOCATION_TTL: TimeDelta = TimeDelta::seconds(60 * 60 + 60);
+
 /// How long tokens live. `server` reads them from the configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionSettings {
     /// How long an access token works, unless its session ends, its client
     /// secret is revoked or its service account is deleted first: each
     /// stops it at once (ADR 0026). Role and policy changes apply at once
-    /// too, since the authorizer reads them on every request.
+    /// too, since the authorizer reads them on every request. At most
+    /// [`MAX_ACCESS_TOKEN_TTL`].
     pub access_token_ttl: TimeDelta,
     /// How long a session lasts without being used.
     pub refresh_token_ttl: TimeDelta,
-}
-
-impl SessionSettings {
-    /// How long a revocation is kept: until every access token it refuses
-    /// has expired. A minute more covers a token issued by a request that
-    /// raced the revocation, and clocks that differ a little.
-    pub fn revocation_ttl(&self) -> TimeDelta {
-        self.access_token_ttl + TimeDelta::minutes(1)
-    }
 }
 
 impl Default for SessionSettings {
@@ -118,5 +124,13 @@ impl SessionIssuer {
             refresh_token: refresh_token.expose().to_owned(),
             email_verified,
         })
+    }
+
+    /// Ends a session that [`issue`](Self::issue) began. Its access token
+    /// still works until it expires.
+    pub(crate) async fn revoke(&self, session_id: SessionId) -> Result<(), AppError> {
+        self.refresh_tokens
+            .revoke_session(session_id, self.clock.now())
+            .await
     }
 }

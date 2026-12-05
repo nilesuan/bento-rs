@@ -29,6 +29,13 @@ impl LocalBlobStore {
     pub fn new(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
+        let probe = dir.join(format!(".writable-{}.tmp", Uuid::now_v7()));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)?;
+        drop(file);
+        std::fs::remove_file(probe)?;
         Ok(Self { dir })
     }
 

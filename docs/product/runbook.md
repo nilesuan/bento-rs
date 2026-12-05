@@ -26,17 +26,19 @@ The commands are for 0.1.0 on Docker. In development, use `cargo run -p server -
 - **Target:** confirm the environment, and use the service's image. One-off commands install their own version's built-ins, and migrate while `DATABASE_RUN_MIGRATIONS=true`.
 - **Stop** when an observation differs from the one expected. Migrations, deletions and revocations cannot be undone.
 - **Evidence** goes in the project's incident record, without email bodies ([KI-04](known-issues.md)), tokens or connection strings.
+- **Logs:** RB-04 reads the JSON log lines that the image writes (`LOG_FORMAT=json`). A service that logs with `LOG_FORMAT=pretty` gives it nothing to match, and no error: set `LOG_FORMAT=json` and restart before using it.
 - **Placeholders:** `<image>`; `<env file>`, the environment's configuration; `$DATABASE_URL`, or a module's own, such as `JOBS_DATABASE_URL`; and `$API` and `$AUTH`, which an admin with a built-in account sets as below. In development, `API=http://localhost:8080`.
 
 ```sh
 API=https://api.example.com
 read -rs PASSWORD
-TOKEN=$(jq -n --arg email admin@example.com --arg password "$PASSWORD" '{$email, $password}' \
+TOKEN=$(printf '%s' "$PASSWORD" | jq -Rs '{email: "admin@example.com", password: .}' \
   | curl -s "$API/api/v1/auth/sign-in" -H 'content-type: application/json' -d @- | jq -r .accessToken)
-AUTH="authorization: Bearer $TOKEN"
+unset PASSWORD
+AUTH=$(mktemp) && printf 'authorization: Bearer %s\n' "$TOKEN" > "$AUTH" && unset TOKEN
 ```
 
-The token lasts 15 minutes by default. With `AUTH_PROVIDER=oidc`, it comes from the provider.
+`$AUTH` is a file that only you can read, which `curl -H @"$AUTH"` sends as a header: the password and the token never appear in a command's arguments, which other users of the machine can read. `read` and `printf` are built into the shell. Delete the file when done: `rm "$AUTH"`. The token lasts 15 minutes by default. With `AUTH_PROVIDER=oidc`, it comes from the provider.
 
 ## Diagnose
 
@@ -50,8 +52,8 @@ The token lasts 15 minutes by default. With `AUTH_PROVIDER=oidc`, it comes from 
 4. The log has no new "the request failed", "internal error", "claiming jobs failed", "delivering notifications failed" or "the job died; …". These lead to RB-04 to RB-07.
 5. With the Postgres queue, `psql "$DATABASE_URL" -c "SELECT kind, count(*) FROM jobs.jobs WHERE run_at < now() - interval '5 minutes' GROUP BY kind;"` returns no rows. Rows: the workers are not running, claiming or keeping up.
 6. `psql "$DATABASE_URL" -c "SELECT count(*) FROM notifications.notifications WHERE status = 'pending' AND next_attempt_at < now() - interval '5 minutes';"` returns 0. Otherwise: RB-06.
-7. `curl -s "$API/api/v1/jobs/dead?limit=20" -H "$AUTH" | jq '.items | length'` has not grown. Otherwise: RB-05.
-8. `curl -s "$API/api/v1/users/me" -H "$AUTH"` answers 200. A 401: the token is refused (RB-08, if `AUTH_JWT_SECRET` changed). A 500: RB-04.
+7. `curl -s "$API/api/v1/jobs/dead?limit=1" -H @"$AUTH" | jq -r '.items[0].diedAt // "none"'` prints `none`, or a time before the change. The list is newest first, so a later time is a new dead job, however many there were: RB-05.
+8. `curl -s "$API/api/v1/users/me" -H @"$AUTH"` answers 200. A 401: the token is refused (RB-08, if `AUTH_JWT_SECRET` changed). A 500: RB-04.
 
 **Verify:** each step as expected, on every instance.
 
@@ -69,13 +71,13 @@ The token lasts 15 minutes by default. With `AUTH_PROVIDER=oidc`, it comes from 
 
 ### RB-01 Deploy a new version and apply migrations
 
-**Use** for a release, once CI has passed, the image is pushed, and a restore point exists. It adds checks to the [deployment procedure](build-and-deployment.md#deployment-procedure). NOT RUN.
+**Use** for a release, once CI has passed, the image is pushed, and a restore point exists for every database that a migration changes, modules' own included. It adds checks to the [deployment procedure](build-and-deployment.md#deployment-procedure). NOT RUN.
 
 1. `git diff --name-status <deployed>..<new> -- 'modules/*/infrastructure/migrations/*'` shows only `A` lines. On `M` or `D`, do not deploy. A first deployment leaves out steps 1 and 2.
 2. For each module that gains a migration, such as `files`, `psql "$DATABASE_URL" -c "SELECT version, success FROM files._sqlx_migrations ORDER BY version DESC LIMIT 3;"` shows `success` true, and no version that the release lacks.
-3. `docker run --rm --env-file <env file> <image> migrate` logs "migrations applied", and exits 0. On exit status 1, the error names the module and the migration that rolled back. After "canceling statement due to lock timeout", run it again once the long transactions end. After a failed `CREATE INDEX CONCURRENTLY`, drop the invalid index first ([guide](../guides/change-the-database-schema.md#when-a-migration-fails)). Otherwise escalate, and fix forward. Where processes migrate at start, leave out this step.
+3. `docker run --rm --env-file <env file> <image> migrate` logs "migrations applied", and exits 0. On exit status 1, the error names the module and the migration that rolled back. After "canceling statement due to lock timeout", run it again once the long transactions end. After a failed `CREATE INDEX CONCURRENTLY`, or "already exists" from a `-- no-transaction` migration, drop the index that the failed migration names, and only that one, on its module's writer, once its history and its state match the [guide](../guides/change-the-database-schema.md#when-a-migration-fails)'s checks. Otherwise escalate, and fix forward. Where processes migrate at start, leave out this step.
 4. Step 2's query shows the new versions.
-5. Roll out C-SERVE, then C-WORK, with `DATABASE_RUN_MIGRATIONS=false`. If a new instance exits or stays unready, stop, and keep the old ones.
+5. Roll out C-SERVE, then C-WORK, with `DATABASE_RUN_MIGRATIONS=false`; where step 3 was left out, with `DATABASE_RUN_MIGRATIONS=true`, then check step 4. If a new instance exits or stays unready, stop, and keep the old ones running. From the first new instance on, start no old one, and let the platform restart none ([KI-14](known-issues.md)).
 
 **Verify:** RB-03, and no job dead because "no module declares the job kind … any more". The rollback limits are in [Failure and recovery](build-and-deployment.md#failure-and-recovery).
 
@@ -83,20 +85,22 @@ The token lasts 15 minutes by default. With `AUTH_PROVIDER=oidc`, it comes from 
 
 **Use** when no admin can act. NOT RUN.
 
-1. The person signs up: `jq -n --arg email admin@example.com --arg name Admin --arg password "$PASSWORD" '{$email, $name, $password}' | curl -s -i "$API/api/v1/auth/sign-up" -H 'content-type: application/json' -d @-` answers 201, or 409 with `users.email_taken` if the account exists. With an identity provider, they call `GET /api/v1/users/me` once instead.
-2. `docker run --rm --env-file <env file> <image> grant-role admin@example.com admin` prints "admin@example.com has the admin role, from their next request." Stop on "no user has the email …".
+1. The person signs up: `printf '%s' "$PASSWORD" | jq -Rs '{email: "admin@example.com", name: "Admin", password: .}' | curl -s -i "$API/api/v1/auth/sign-up" -H 'content-type: application/json' -d @-` answers 201. With an identity provider, they call `GET /api/v1/users/me` once instead.
+2. A 409 with `users.email_taken` says only that an account has the address, not whose it is: someone else may have signed up with it. The person signs in to it with their own password, or, if they cannot, resets the password through the email sent to the address. Stop if they can do neither.
+3. Before any role is given, the person shows that they hold the account: with their own token, `GET /api/v1/users/me` answers 200 with the address.
+4. `docker run --rm --env-file <env file> <image> grant-role admin@example.com admin` prints "admin@example.com has the admin role, from their next request." Stop on "no user has the email …".
 
-**Verify:** with their token, `GET /api/v1/jobs/dead?limit=1` answers 200, not 403. Undo with `DELETE /api/v1/users/<id>/roles/admin`. After a lockout, `attach-policy admin AdministratorAccess` or `detach-policy admin <policy>`, run as in step 2, repairs access.
+**Verify:** with their token, `GET /api/v1/jobs/dead?limit=1` answers 200, not 403. Undo with `DELETE /api/v1/users/<id>/roles/admin`. After a lockout, `attach-policy admin AdministratorAccess` or `detach-policy admin <policy>`, run as in step 4, repairs access.
 
 ### RB-05 Handle dead jobs
 
 **Use** on "the job died; an admin can retry it", or RB-03 step 7, with an admin's token or `JobsFullAccess`. In 0.1.0 the only kind is `files:DeleteContent`, whose payload is `{"key": "<key>"}`. NOT RUN: the API is tested in memory ([`jobs.rs`](../../server/tests/api/jobs.rs)).
 
-1. List them, newest first: `curl -s "$API/api/v1/jobs/dead?limit=20" -H "$AUTH" | jq`, with `&kind=<kind>` or `&after=<nextCursor>`.
-2. Inspect one: `curl -s "$API/api/v1/jobs/dead/<id>" -H "$AUTH" | jq` shows its payload, attempts and `error`. A 404 with `jobs.not_found`: it was retried or deleted already.
+1. List them, newest first: `curl -s "$API/api/v1/jobs/dead?limit=20" -H @"$AUTH" | jq`, with `&kind=<kind>` or `&after=<nextCursor>`.
+2. Inspect one: `curl -s "$API/api/v1/jobs/dead/<id>" -H @"$AUTH" | jq` shows its payload, attempts and `error`. A 404 with `jobs.not_found`: it was retried or deleted already.
 3. Fix the cause first: RB-07, a setting, or a defect.
-4. Retry: `curl -s -X POST "$API/api/v1/jobs/dead/<id>/retry" -H "$AUTH"` answers 202, and the job has all its tries again. A 500: the queue did not take it (RB-07).
-5. Or delete a job that must never run: `curl -s -X DELETE "$API/api/v1/jobs/dead/<id>" -H "$AUTH"` answers 204, for good. For `files:DeleteContent`, remove the key from the store first ([KI-07](known-issues.md)).
+4. Retry: `curl -s -o /dev/null -w '%{http_code}\n' -X POST "$API/api/v1/jobs/dead/<id>/retry" -H @"$AUTH"` prints 202, and the job has all its tries again. A 500: the queue did not take it (RB-07).
+5. Or delete a job that must never run: `curl -s -o /dev/null -w '%{http_code}\n' -X DELETE "$API/api/v1/jobs/dead/<id>" -H @"$AUTH"` prints 204, for good. For `files:DeleteContent`, remove the key from the store first ([KI-07](known-issues.md)).
 
 A job that died because "no module declares the job kind … any more" ran on an older worker: retry it once every worker declares the kind.
 
@@ -120,7 +124,7 @@ A job that died because "no module declares the job kind … any more" ran on an
 | Down | What the service does | What to do |
 |---|---|---|
 | Postgres, also the queue with `JOBS_QUEUE=postgres` | No command starts. Requests that need it fail with 500, or 503 at the timeout. `/health/ready` answers 503 everywhere, even if only a reader is down. Features read as off, and the workers log errors. The pools reconnect by themselves | If only a reader is down, unset `DATABASE_READ_URL`, or the module's own, and restart. Set it again later |
-| The cache server, `CACHE_URL` or `IDENTITY_CACHE_URL` | Every request with an access token fails with 500, since the list of revoked tokens cannot be read; signing in and refreshing work, but their tokens fail too. Orders are slower: "the cache failed; it is skipped for 5s at a time until it answers" | Bring the server back. Last resort, if it stays down: unset the identity module's URL and restart. Each instance then keeps its own list, empty: tokens revoked before work again for up to 15 minutes, and a sign-out reaches only one instance ([KI-20](known-issues.md)). Set it again once it answers |
+| The cache server, `CACHE_URL` or `IDENTITY_CACHE_URL` | Every request with an access token fails with 500, since the list of revoked tokens cannot be read; signing in and refreshing work, but their tokens fail too. Orders are slower: "the cache failed; it is skipped for 5s at a time until it answers" | Bring the server back. If it lost its data, the list begins again by itself, and clients refresh once. If it was restored from a backup, or failed over to a replica that may have lagged, delete `identity:revoked:began` on it (`redis-cli -u "$URL" DEL identity:revoked:began`), so that every token issued before is refused once. Last resort, if it stays down: give the identity module a list in memory. Unset `IDENTITY_CACHE_URL` and `IDENTITY_CACHE_READ_URL`, and also `CACHE_URL` and `CACHE_READ_URL` when they name the failed server, since the module inherits them and a replica alone stops the start; every module then caches in memory. Restart every instance. Each keeps its own list, which refuses every token issued before it started, and a sign-out reaches only the instance that took it ([KI-20](known-issues.md)). To go back, set the URLs again on every instance, then delete `identity:revoked:began` on the server, or a token signed out in memory meanwhile works again until it expires |
 | The blob store | Uploads and downloads fail with 500. `files:DeleteContent` jobs are retried, then die. With `FILES_STORAGE=local`, `serve` and `work` do not start while they cannot write in `FILES_LOCAL_DIR` | Afterwards, RB-05 |
 | The mail provider | Emails are queued, and retried after 1, 2, 4 and 8 minutes, so an outage over about 15 minutes fails them. A refusal fails one at once | Optionally, switch `MAIL_TRANSPORT` to a second provider, and restart the workers. Afterwards, RB-06 |
 | SQS or RabbitMQ | With RabbitMQ, no command but `migrate` starts. Queuing fails, leaving deleted files' contents behind: "could not queue the removal of a deleted file's content; it is left behind" | Afterwards, delete the keys that those warnings name ([KI-07](known-issues.md)) |
@@ -149,7 +153,7 @@ The `AUTH_OIDC_*` settings are not secret. Passwords, refresh tokens, email-link
 
 1. List every consumer: C-SERVE, C-WORK, the one-off commands, and anything outside that shares the credential.
 2. Issue the new credential, with the same scope: `openssl rand -base64 48` for `AUTH_JWT_SECRET`.
-3. Store it, and restart the consumers one by one. If one fails to start, give it the old value back, and stop.
+3. Store it, and restart the consumers one by one. If one fails to start, give it the old value back, and stop. The exception is an `AUTH_JWT_SECRET` that is the example `.env.example` once held: the server refuses it for every command, `grant-role`, `attach-policy` and `work` included, so recover forward with the new secret, and never give an older binary the example to bring it back.
 4. Check through the service: readiness, an email sent, a download, a job done, telemetry arriving, or RB-03 step 8.
 5. Revoke the old credential.
 6. Check that it is refused, and that RB-03 passes. A failure now means step 1 missed a consumer.
@@ -166,18 +170,19 @@ The queue:
 1. Set up the new queue. [SQS](../guides/run-work-in-the-background.md#sqs): a standard queue, and any `maxReceiveCount` above 10. [RabbitMQ](../guides/run-work-in-the-background.md#rabbitmq): 4.4 or later, a delivery limit above 10, and a consumer timeout longer than the longest lease.
 2. Start one drain worker, with the old settings and the command `work`.
 3. Give every C-SERVE and C-WORK the new settings, and restart them.
-4. Wait until the old queue is empty: `SELECT count(*) FROM jobs.jobs;`, `aws sqs get-queue-attributes --queue-url <url> --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible ApproximateNumberOfMessagesDelayed`, or `rabbitmqctl list_queues -p <vhost> name messages`. A failing job can take about two hours of waits.
+4. Wait until the old queue is empty: `SELECT count(*) FROM jobs.jobs;`, `aws sqs get-queue-attributes --queue-url <url> --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible ApproximateNumberOfMessagesDelayed`, or `rabbitmqctl list_queues -p <vhost> name messages`. SQS's counts are approximate, and lag about a minute behind: go on only once all three have read 0 on every check, a minute apart, for five minutes. A failing job can take about two hours of waits.
 5. Stop the drain worker with SIGTERM. It logs "stopped".
 
-The store, from a directory to S3:
+The store, from a directory to S3, in a short maintenance window:
 1. Create the bucket, with credentials or a role that may read, write and delete under the prefix.
-2. `aws s3 sync <directory> s3://<bucket>/<prefix> --exclude '.*'`, where `<directory>` is `FILES_LOCAL_DIR` as mounted. The exclusion leaves out uploads in progress.
-3. Set `FILES_STORAGE=s3`, `FILES_S3_BUCKET` and `FILES_S3_PREFIX`, and `FILES_S3_ENDPOINT` outside AWS, everywhere, and restart.
-4. Copy again, for the uploads made meanwhile.
-5. `GET /api/v1/files/<id>/content` of an older file answers 200. On a 500, with "file <id> has a record but no content under <key>", repeat step 2.
-6. After the observation window, delete the directory.
+2. `aws s3 sync <directory> s3://<bucket>/<prefix> --exclude '.*'`, where `<directory>` is `FILES_LOCAL_DIR` as mounted, while the service runs. The exclusion leaves out uploads in progress. This copies the bulk.
+3. Stop every C-SERVE and C-WORK. Nothing uploads, deletes a file or removes content until step 5, and the deletions queued meanwhile wait in the queue.
+4. `aws s3 sync <directory> s3://<bucket>/<prefix> --exclude '.*' --delete`. The bucket now holds what the directory holds and nothing else: the uploads made since step 2, and none of the contents deleted since.
+5. Set `FILES_STORAGE=s3`, `FILES_S3_BUCKET` and `FILES_S3_PREFIX`, and `FILES_S3_ENDPOINT` outside AWS, everywhere, and start them. A deletion still queued, or a dead `files:DeleteContent` job retried later, removes its content from the bucket, where step 4 put it.
+6. `GET /api/v1/files/<id>/content` of an older file answers 200. On a 500, with "file <id> has a record but no content under <key>", stop the service, and repeat step 4.
+7. After the observation window, delete the directory.
 
-The other direction copies with `aws s3 sync s3://<bucket>/<prefix> <directory>`, before and after.
+The other direction is the same, with `aws s3 sync s3://<bucket>/<prefix> <directory>`, and `--delete` in step 4.
 
 **Verify:** RB-03, an upload and a download, and a test file's deletion, which runs `job files:DeleteContent` from the new queue to `done`.
 
@@ -228,7 +233,11 @@ N/A: the service uses no AI quality scores or prompt delivery.
 Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat model](threat-model.md) holds the scenarios.
 
 - **A leaked secret:** RB-08. Refresh tokens survive a new `AUTH_JWT_SECRET`.
-- **A leaked client secret:** revoke it with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`. Check the `lastUsedAt` of its service account's other secrets, and look for one that nobody created ([guide](../guides/call-the-api-from-another-service.md#7-revoke-or-delete)). If in doubt, delete the service account and make a new one. Revoking the secret stops the access tokens it bought at once, on every instance that shares the list of revoked tokens ([ADR 0026](../adr/0026-revoke-access-tokens.md)).
+- **A leaked client secret:** an access token bought with it works until it expires, after the configured `AUTH_ACCESS_TOKEN_TTL_SECS` (900 seconds by default), and may create another secret. So contain before you clean up:
+  1. Deny `identity:CreateClientSecret` on `urn:bento::identity:service-account/<id>` to the service account: put a policy with that `Deny` (`PUT /api/v1/policies/{name}`) and attach it (`PUT /api/v1/service-accounts/{id}/policies/{name}`). Or delete the service account, which ends its secrets for good, and make a new one.
+  2. Revoke the leaked secret with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`.
+  3. Once `AUTH_ACCESS_TOKEN_TTL_SECS` has passed since step 1, list the secrets again. Check the `lastUsedAt` of the others, and revoke any that nobody created ([guide](../guides/call-the-api-from-another-service.md#7-revoke-or-delete)). One list before then proves nothing, since a token issued earlier may still create a secret.
+  4. Create the owner's next secret, then detach the deny.
 - **An unknown admin:** save `GET /api/v1/roles` and `GET /api/v1/policies`. List who holds `AdministratorAccess`, through a role, through a group, or attached to them:
 
   ```sh
