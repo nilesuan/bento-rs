@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: bento
       POSTGRES_DB: bento
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres-data:/var/lib/postgresql
     healthcheck:
@@ -21,8 +21,8 @@ services:
   mailpit:
     image: axllent/mailpit:v1
     ports:
-      - "1025:1025"
-      - "8025:8025"
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:8025:8025"
 
   # An S3 API on http://localhost:9090, for FILES_STORAGE=s3 (bucket
   # `bento`) and for the S3 contract tests (bucket `bento-test`). Contents
@@ -32,7 +32,7 @@ services:
     environment:
       COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: bento,bento-test
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
 
   # An SQS API on http://localhost:9324, for JOBS_QUEUE=sqs (the queue
   # `bento-jobs`, from docker/elasticmq.conf) and for the SQS contract tests,
@@ -41,7 +41,7 @@ services:
   elasticmq:
     image: softwaremill/elasticmq-native:1.7.1
     ports:
-      - "9324:9324"
+      - "127.0.0.1:9324:9324"
     volumes:
       - ./docker/elasticmq.conf:/opt/elasticmq.conf:ro
 
@@ -70,7 +70,7 @@ services:
   valkey:
     image: valkey/valkey:9-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "valkey-cli", "ping"]
       interval: 5s
@@ -87,8 +87,8 @@ services:
     image: grafana/otel-lgtm:0.42.0
     profiles: [observability]
     ports:
-      - "3001:3000"
-      - "4318:4318"
+      - "127.0.0.1:3001:3000"
+      - "127.0.0.1:4318:4318"
 
 volumes:
   postgres-data:

@@ -8,7 +8,15 @@ A module is one business capability together with its data: `users`, `orders`, `
 cp -R modules/orders modules/billing
 ```
 
-In the copied `Cargo.toml` files, rename each package (`orders-domain` → `billing-domain`, and so on) and each internal dependency (`orders-domain.workspace = true` → `billing-domain.workspace = true`). In the Rust code, rename the crate paths (`orders_domain` → `billing_domain`), the types, routes and GraphQL names, and what `domain/src/authorization.rs` declares: the module name in `MODULE_ACCESS`, the actions (`orders:GetOrder` → `billing:GetInvoice`), the resource type (`order` → `invoice`), the condition keys, and the built-in policies in `domain/policies/` (`OrdersSelfService` → `BillingSelfService`). Then replace the example's behaviour with yours. The copy brings orders' feature, `orders:Reorder`, and the use case behind it: delete `domain/src/features.rs` and `reorder.rs`, or rename the feature (`billing:<Feature>`) if billing has one to release.
+In the copied `Cargo.toml` files, rename each package (`orders-domain` → `billing-domain`, and so on) and each internal dependency (`orders-domain.workspace = true` → `billing-domain.workspace = true`). In the Rust code, rename the crate paths (`orders_domain` → `billing_domain`), the types, routes and GraphQL names, and what `domain/src/authorization.rs` declares: the module name in `MODULE_ACCESS`, the actions (`orders:GetOrder` → `billing:GetInvoice`), the resource type (`order` → `invoice`), the condition keys, and the built-in policies in `domain/policies/` (`OrdersSelfService` → `BillingSelfService`). Then replace the example's behaviour with yours.
+
+The copy brings `orders:Reorder` and the use case behind it. If billing has no feature to release:
+
+- Delete `domain/src/features.rs` and remove `pub mod features;` from `domain/src/lib.rs`.
+- Delete `application/src/reorder.rs`. In `application/src/lib.rs`, remove `mod reorder;`, the `Reorder` re-export, its field and initializer in the use case bundle, and the unused `FeatureFlags` import and constructor parameter.
+- Remove the reorder route and handler in `api/src/rest.rs` and the reorder mutation in `api/src/graphql.rs`, including their documentation.
+
+If billing keeps a feature, rename it to `billing:<Feature>` and keep the corresponding declarations, bundle entry, and API operations, renaming their references consistently.
 
 Keep the example's pattern for callers: every use case takes `actor: &Actor` first and asks its `Authorizer` (`authorize`, or `authorize_or_hide` for someone's data); handlers pass `CurrentActor` and resolvers `graphql_actor(ctx)`. See [Security](../architecture.md#security).
 

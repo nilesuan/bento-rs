@@ -318,17 +318,17 @@ impl JobQueue for RabbitJobQueue {
         Ok(claimed)
     }
 
-    async fn complete(&self, job: &ClaimedJob) -> Result<(), AppError> {
+    async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError> {
         // A lease that ran out: the job is back in the queue, and runs again.
         let Some(acker) = self.settle(job.lease()) else {
-            return Ok(());
+            return Ok(false);
         };
         if acker
             .ack(BasicAckOptions::default())
             .await
             .map_err(AppError::internal)?
         {
-            Ok(())
+            Ok(true)
         } else {
             Err(channel_closed())
         }
