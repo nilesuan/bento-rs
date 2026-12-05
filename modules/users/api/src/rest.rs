@@ -3,7 +3,7 @@ use kernel::PageRequest;
 use serde::Deserialize;
 use users_application::UsersUseCases;
 use uuid::Uuid;
-use web::{ApiResult, CurrentActor, Json, Path, Query};
+use web::{ApiResult, CurrentActor, Json, PageDto, Path, Query};
 
 use crate::dto::UserDto;
 
@@ -12,7 +12,7 @@ use crate::dto::UserDto;
 ///
 /// - `GET /api/v1/users/me` the signed-in user
 /// - `GET /api/v1/users/{id}` one user: yourself, or anyone a policy lets you read (`users:GetUser`)
-/// - `GET /api/v1/users?limit&offset` every user, oldest first (`users:ListUsers`)
+/// - `GET /api/v1/users?limit&after&before` a page of users, newest first (`users:ListUsers`)
 pub fn router(use_cases: UsersUseCases) -> Router {
     Router::new()
         .route("/api/v1/users", get(list_users))
@@ -41,16 +41,22 @@ async fn get_user(
 
 #[derive(Debug, Deserialize)]
 struct ListUsersParams {
-    limit: Option<u32>,
-    offset: Option<u32>,
+    /// As sent, so that any value out of range is `page.invalid_limit`.
+    limit: Option<String>,
+    after: Option<String>,
+    before: Option<String>,
 }
 
 async fn list_users(
     State(use_cases): State<UsersUseCases>,
     CurrentActor(actor): CurrentActor,
     Query(params): Query<ListUsersParams>,
-) -> ApiResult<Json<Vec<UserDto>>> {
-    let page = PageRequest::new(params.limit, params.offset)?;
+) -> ApiResult<Json<PageDto<UserDto>>> {
+    let page = PageRequest::new(
+        params.limit.as_deref(),
+        params.after.as_deref(),
+        params.before.as_deref(),
+    )?;
     let users = use_cases.list_users.execute(&actor, page).await?;
-    Ok(Json(users.into_iter().map(UserDto::from).collect()))
+    Ok(Json(PageDto::new(users)))
 }

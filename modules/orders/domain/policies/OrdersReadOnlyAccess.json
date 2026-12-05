@@ -5,7 +5,7 @@
       "Sid": "ReadAnyOrder",
       "Effect": "Allow",
       "Action": ["orders:GetOrder", "orders:ListOrders"],
-      "Resource": "orders:order/*"
+      "Resource": "urn:bento::orders:order/*"
     }
   ]
 }

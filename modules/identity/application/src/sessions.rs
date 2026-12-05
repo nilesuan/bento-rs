@@ -3,21 +3,43 @@ use std::{fmt, sync::Arc};
 use chrono::TimeDelta;
 use identity_domain::{
     AccessClaims, AccessTokens, RefreshToken, RefreshTokenRepository, SecretToken, SessionId,
+    Subject,
 };
 use kernel::{AppError, Clock};
 use uuid::Uuid;
 
 use crate::IdentityPorts;
 
+/// The longest an access token may live. `AUTH_ACCESS_TOKEN_TTL_SECS` may
+/// not be more, and a token that claims a longer life is refused.
+///
+/// Revocations are kept for this long, whatever the current setting, so
+/// that one made under a shorter setting still covers a token issued under
+/// a longer one: by an earlier configuration, or another instance during a
+/// rollout (ADR 0026).
+pub const MAX_ACCESS_TOKEN_TTL: TimeDelta = TimeDelta::seconds(60 * 60);
+
+/// The longest a session may last unused: ten years. A setting meant as
+/// "never" would otherwise pass startup and overflow the date of each new
+/// token, so that every sign-in failed.
+pub const MAX_REFRESH_TOKEN_TTL: TimeDelta = TimeDelta::days(3650);
+
+/// How long a revocation is kept: until every access token it refuses has
+/// expired, under any setting. A minute more covers a token issued by a
+/// request that raced the revocation, and clocks that differ a little.
+pub(crate) const REVOCATION_TTL: TimeDelta = TimeDelta::seconds(60 * 60 + 60);
+
 /// How long tokens live. `server` reads them from the configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionSettings {
-    /// Also the longest a sign-out takes to reach a client that already
-    /// holds an access token: tokens are not checked against storage. Role
-    /// and policy changes apply at once, since the authorizer reads them on
-    /// every request.
+    /// How long an access token works, unless its session ends, its client
+    /// secret is revoked or its service account is deleted first: each
+    /// stops it at once (ADR 0026). Role and policy changes apply at once
+    /// too, since the authorizer reads them on every request. At most
+    /// [`MAX_ACCESS_TOKEN_TTL`].
     pub access_token_ttl: TimeDelta,
-    /// How long a session lasts without being used.
+    /// How long a session lasts without being used. At most
+    /// [`MAX_REFRESH_TOKEN_TTL`].
     pub refresh_token_ttl: TimeDelta,
 }
 
@@ -84,7 +106,8 @@ impl SessionIssuer {
     ) -> Result<Session, AppError> {
         let now = self.clock.now();
         let access_token = self.access_tokens.sign(&AccessClaims {
-            user_id,
+            subject: Subject::User(user_id),
+            session: Some(session_id),
             issued_at: now,
             expires_at: now + self.settings.access_token_ttl,
         })?;

@@ -19,7 +19,7 @@ pub struct UploadFileInput {
 
 /// Stores a file for the signed-in user, who becomes its owner.
 ///
-/// Needs `files:UploadFile` on `files:file/<id>` of the new file, with its
+/// Needs `files:UploadFile` on `urn:bento::files:file/<id>` of the new file, with its
 /// owner (`files:OwnerId`), media type (`files:ContentType`) and size
 /// (`files:Size`), so that a policy can, for example, accept only images,
 /// or cap the size for a role.
@@ -101,7 +101,7 @@ mod tests {
     use async_trait::async_trait;
     use files_domain::{FileId, authorization::SIZE};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
-    use kernel::{PageRequest, testing::FakeAuthorizer};
+    use kernel::{Page, PageRequest, testing::FakeAuthorizer};
     use uuid::Uuid;
 
     use super::*;
@@ -191,7 +191,7 @@ mod tests {
             .list_by_owner(OwnerId::from_uuid(ada), PageRequest::default())
             .await
             .unwrap();
-        assert!(listed.is_empty());
+        assert!(listed.items().is_empty());
         assert!(blobs.is_empty());
     }
 
@@ -246,8 +246,8 @@ mod tests {
             Ok(None)
         }
 
-        async fn list_by_owner(&self, _: OwnerId, _: PageRequest) -> Result<Vec<File>, AppError> {
-            Ok(Vec::new())
+        async fn list_by_owner(&self, _: OwnerId, _: PageRequest) -> Result<Page<File>, AppError> {
+            Ok(Page::empty())
         }
 
         async fn delete(&self, _: FileId) -> Result<(), AppError> {
@@ -295,7 +295,8 @@ mod tests {
         let records = saved
             .list_by_owner(OwnerId::from_uuid(owner), PageRequest::default())
             .await
-            .unwrap();
+            .unwrap()
+            .into_items();
         assert_eq!(records.len(), 1);
         assert_eq!(
             blobs.get(records[0].blob_key()).await.unwrap(),

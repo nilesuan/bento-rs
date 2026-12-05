@@ -19,11 +19,11 @@ pub const UPDATE_FEATURE: Action = Action::new("features:UpdateFeature");
 pub const LIST_ENABLED_FEATURES: Action = Action::new("features:ListEnabledFeatures");
 
 /// Every feature: what listing acts on.
-pub const ALL_FEATURES: &str = "features:feature/*";
+pub const ALL_FEATURES: &str = kernel::urn!("features", "feature", "*");
 
-/// `features:feature/<name>`, such as `features:feature/orders:Reorder`.
+/// `urn:bento::features:feature/<name>`, such as `urn:bento::features:feature/orders:Reorder`.
 pub fn feature(name: &str) -> String {
-    format!("features:feature/{name}")
+    kernel::urn("features", "feature", name)
 }
 
 pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
@@ -36,7 +36,7 @@ pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
             name: "FeaturesSelfService",
             description: "Ask which features are on for you.",
             document: include_str!("../policies/FeaturesSelfService.json"),
-            attach_to: &["authenticated", "anonymous"],
+            attach_to: &["authenticated", "service", "anonymous"],
         },
         BuiltInPolicy {
             name: "FeaturesReadOnlyAccess",
