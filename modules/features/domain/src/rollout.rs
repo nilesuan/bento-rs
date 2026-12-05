@@ -67,8 +67,8 @@ impl Rollout {
     }
 
     /// Whether the feature named `feature` is on for `actor`. Only
-    /// `everyone` includes callers who are not signed in, and the system:
-    /// they have no user id.
+    /// `everyone` includes callers who are not signed in, service accounts
+    /// and the system: they have no user id.
     pub fn includes(&self, feature: &str, actor: &Actor) -> bool {
         if self.everyone {
             return true;
@@ -102,7 +102,8 @@ pub struct FeatureState {
     pub name: String,
     pub rollout: Rollout,
     pub updated_at: DateTime<Utc>,
-    /// Who set it: `None` for the system.
+    /// Who set it: a user's or a service account's id; `None` for the
+    /// system.
     pub updated_by: Option<Uuid>,
 }
 
@@ -130,6 +131,7 @@ mod tests {
         assert_eq!(off, Rollout::off());
         for caller in [
             Actor::user(Uuid::now_v7()),
+            Actor::service_account(Uuid::now_v7()),
             Actor::anonymous(),
             Actor::system(),
         ] {
@@ -144,6 +146,7 @@ mod tests {
         assert!(!everyone.is_off());
         for caller in [
             Actor::user(Uuid::now_v7()),
+            Actor::service_account(Uuid::now_v7()),
             Actor::anonymous(),
             Actor::system(),
         ] {
@@ -153,8 +156,8 @@ mod tests {
 
     #[test]
     fn named_users_and_percentages_include_signed_in_users_only() {
-        let ada = Uuid::now_v7();
-        let named = Rollout::new(false, 0, [ada]).unwrap();
+        let (ada, robot) = (Uuid::now_v7(), Uuid::now_v7());
+        let named = Rollout::new(false, 0, [ada, robot]).unwrap();
         let all_users = Rollout::new(false, 100, []).unwrap();
 
         assert!(named.includes(FEATURE, &Actor::user(ada)));
@@ -163,6 +166,10 @@ mod tests {
         for rollout in [named, all_users] {
             assert!(!rollout.includes(FEATURE, &Actor::anonymous()));
             assert!(!rollout.includes(FEATURE, &Actor::system()));
+            assert!(
+                !rollout.includes(FEATURE, &Actor::service_account(robot)),
+                "a service account is not a user, even when its id is named"
+            );
         }
     }
 

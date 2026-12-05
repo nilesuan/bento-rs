@@ -5,7 +5,7 @@
       "Sid": "SeeDeadJobs",
       "Effect": "Allow",
       "Action": ["jobs:ListDeadJobs", "jobs:GetDeadJob"],
-      "Resource": "jobs:dead-job/*"
+      "Resource": "urn:bento::jobs:dead-job/*"
     }
   ]
 }

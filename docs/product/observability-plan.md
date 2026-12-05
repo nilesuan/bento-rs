@@ -18,7 +18,7 @@ This plan lists what the template's code records at 0.1.0, where it can send it,
 
 1. **Are API requests answered in time?** The request span and `http.server.request.duration`, by route; `the request failed`; `internal error`.
 2. **Can people sign in?** The same, for the sign-in and refresh routes; with an identity provider, its key warnings.
-3. **Do emails leave?** `notifications.deliveries`; a failed email's reason is only in `last_error`.
+3. **Do emails leave?** `notifications.deliveries`, and a WARN or ERROR for each email that failed, naming it; the reason is in its `last_error`, since a mail server's reply can repeat the address.
 4. **Do background jobs finish?** The `job <kind>` span, `jobs.try.duration` and the job events.
 5. **Do uploads and downloads work?** The request signals for the files routes.
 6. **Do the dependencies answer?** Only indirectly: readiness, cache, flag and broker warnings, slow SQL.
@@ -59,9 +59,12 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | INFO | `an account was made for a new user of …` | `user_id`, `issuer` | [provider.rs] |
 | WARN | `could not fetch the identity provider's keys; …` | `url`, `reason` | [oidc.rs] |
 | WARN | `the identity provider published no keys; …` | `url` | [oidc.rs] |
-| INFO | `delivered notifications` | `sent`, `retrying`, `failed` | [worker.rs] |
+| INFO | `notification delivery run` | `sent`, `retrying`, `failed` | [worker.rs] |
+| WARN | `a delivery failed and will be tried again; its reason is in last_error` | `notification`, `attempts`, `next_attempt_at` | [deliver_due.rs] |
+| ERROR | `a notification was given up on; its reason is in last_error` | `notification`, `attempts` | [deliver_due.rs] |
+| ERROR | `an outbox row cannot be read; it is marked failed` | `notification`, `error` (the field) | [outbox][outbox.rs] |
 | ERROR | `delivering notifications failed` | `error` | [worker.rs] |
-| INFO | `email (not sent: MAIL_TRANSPORT=log)` | `to`, `subject`, `body` | [senders.rs] |
+| INFO | `email (not sent: MAIL_TRANSPORT=log)` | `to`, `subject`; never exported | [senders.rs] |
 | WARN | `the job failed; it will be tried again` | `error`, `retry_at` | [finish_job.rs] |
 | ERROR | `the job died; an admin can retry it` | `error`; at claim time also `job.id`, `job.kind` | [finish_job.rs], [claim_jobs.rs] |
 | ERROR | `could not keep a dead job; …` | `error`, `job.id` | [claim_jobs.rs] |
@@ -116,7 +119,7 @@ The [settings](../guides/observability.md#settings) are checked at startup by [c
 | Data | In telemetry? | Where, or how it is kept out |
 |---|---|---|
 | Passwords and tokens | No | Hashed, and redacted in `Debug`. Only the `x-request-id` header is recorded; `url.path` has no query |
-| Email bodies, with their links | With `MAIL_TRANSPORT=log` | That development transport logs `to`, `subject` and `body` at `INFO`. Email types leave the body out of `Debug` |
+| Email bodies, with their links | No | Email types leave the body out of `Debug`, and since #32 the `log` transport logs `to` and `subject` only |
 | Connection strings and keys | No | `Endpoint`, `BuiltinAuthConfig`, `MailTransport`, `MailApiConfig`, `EmailApiSettings` and `SentryConfig` redact them in `Debug`. A bad OTLP header, `SENTRY_DSN` or `JOBS_RABBITMQ_URL` is reported by name only |
 | User ids | Yes | `url.path` (`/api/v1/users/{id}`); `user_id` and `by` in two `INFO` events; not the query filters (`ownerId`, `customerId`). Sentry gets event fields, not span fields |
 | Email addresses | Rarely | `to` with `MAIL_TRANSPORT=log`; error `details`. `bento grant-role` prints its address to stdout |
@@ -222,6 +225,8 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [provider.rs]: ../../modules/identity/application/src/provider.rs
 [oidc.rs]: ../../modules/identity/infrastructure/src/oidc.rs
 [senders.rs]: ../../modules/notifications/infrastructure/src/senders.rs
+[deliver_due.rs]: ../../modules/notifications/application/src/deliver_due.rs
+[outbox.rs]: ../../modules/notifications/infrastructure/src/postgres.rs
 [finish_job.rs]: ../../modules/jobs/application/src/finish_job.rs
 [claim_jobs.rs]: ../../modules/jobs/application/src/claim_jobs.rs
 [enqueue_job.rs]: ../../modules/jobs/application/src/enqueue_job.rs

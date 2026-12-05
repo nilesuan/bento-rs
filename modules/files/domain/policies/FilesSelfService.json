@@ -10,7 +10,7 @@
         "files:ListFiles",
         "files:DeleteFile"
       ],
-      "Resource": "files:file/*",
+      "Resource": "urn:bento::files:file/*",
       "Condition": {
         "StringEquals": { "files:OwnerId": "${principal:Id}" }
       }

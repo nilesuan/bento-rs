@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::FileView;
 
 /// Lists an owner's files, a page at a time, newest first: the signed-in user's own when no
-/// owner is given. Needs `files:ListFiles` on `files:file/*`, with the
+/// owner is given. Needs `files:ListFiles` on `urn:bento::files:file/*`, with the
 /// owner as `files:OwnerId`.
 #[derive(Clone)]
 pub struct ListFiles {

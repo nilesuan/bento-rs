@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::DeadJobView;
 
 /// Fetches one dead job: what it carried and why it died. Needs
-/// `jobs:GetDeadJob` on `jobs:dead-job/<id>`, with its `jobs:Kind`. A dead
+/// `jobs:GetDeadJob` on `urn:bento::jobs:dead-job/<id>`, with its `jobs:Kind`. A dead
 /// job the caller may not read is `jobs.not_found`, like one that does not
 /// exist.
 #[derive(Clone)]
@@ -63,7 +63,10 @@ mod tests {
 
         assert_eq!(found.id, id);
         let asked = jobs.authorizer.asked();
-        assert_eq!(asked[0].resource(), format!("jobs:dead-job/{id}"));
+        assert_eq!(
+            asked[0].resource(),
+            format!("urn:bento::jobs:dead-job/{id}")
+        );
         assert_eq!(
             asked[0].values(KIND),
             Some(&["files:DeleteContent".to_owned()][..])

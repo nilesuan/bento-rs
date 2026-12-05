@@ -1,0 +1,15 @@
+# The docs
+
+These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules apply here too. People and agents read the same docs: neither has a copy of its own.
+
+- **Decision records** ([adr/](adr/README.md)) hold one decision each, numbered in order.
+  - Never rewrite an accepted one. Write a new one, and mark the old one `superseded by NNNN`, or `amended by NNNN` when the new one changes only part of it.
+  - Add each new one to the index.
+- **Guides** are worked examples, checked against the code. When the code they show changes, change them in the same pull request, and run what they show.
+- **The product's documents** ([product/register.md](product/register.md)) hold the release's scope, risks, known issues and evidence:
+  - An ID (FR, NFR, ASM, RISK, DEP, KI, DEBT) is never reused or renumbered. Read the whole table before you take the next one, and check the open pull requests: two in flight can take the same number.
+  - Evidence names the commit, the CI run and the date. What did not run says NOT RUN, and a number nobody measured says Not measured. Never present a plan as a result.
+  - Name roles, such as Maintainer, never people.
+- **Dates are absolute** (2026-12-05), never "last week".
+- **Links are relative, and must resolve**, anchors included.
+- **CHANGELOG.md** gets an entry under Unreleased for each notable change. A fix says what a project made from the template must change to get it.

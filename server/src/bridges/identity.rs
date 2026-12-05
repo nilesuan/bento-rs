@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
+use access_contracts::AccessGrants;
 use async_trait::async_trait;
-use identity_domain::{Account, EmailOutbox, OutgoingEmail, UserAccounts};
+use identity_domain::{Account, EmailOutbox, OutgoingEmail, PrincipalGrants, UserAccounts};
 use kernel::AppError;
 use notifications_contracts::{EmailMessage, Notifier};
 use users_contracts::{UserDirectory, UserRegistry, UserSummary};
@@ -83,6 +84,26 @@ impl EmailOutbox for NotificationsEmailOutbox {
                 body: email.body,
             })
             .await
+    }
+}
+
+/// Identity's [`PrincipalGrants`], answered by the access module: a
+/// deleted service account loses the roles, groups and policies it was
+/// given there.
+pub struct AccessPrincipalGrants {
+    grants: Arc<dyn AccessGrants>,
+}
+
+impl AccessPrincipalGrants {
+    pub fn new(grants: Arc<dyn AccessGrants>) -> Self {
+        Self { grants }
+    }
+}
+
+#[async_trait]
+impl PrincipalGrants for AccessPrincipalGrants {
+    async fn forget(&self, id: Uuid) -> Result<(), AppError> {
+        self.grants.forget_principal(id).await
     }
 }
 
@@ -183,5 +204,30 @@ mod tests {
         assert_eq!(email.to().as_str(), "ada@example.com");
         assert_eq!(email.subject().as_str(), "Confirm your email address");
         assert_eq!(email.body(), "Hi Ada");
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_service_account_loses_its_roles() {
+        use access_application::AccessGrantsService;
+        use access_domain::{Role, RoleName, RoleRepository};
+        use access_infrastructure::InMemoryAccessStore;
+        use kernel::{Clock, SystemClock};
+
+        let store = InMemoryAccessStore::default();
+        let support = RoleName::parse("support").unwrap();
+        RoleRepository::save(&store, &Role::create(support.clone(), "").unwrap())
+            .await
+            .unwrap();
+        let (gone, kept) = (Uuid::now_v7(), Uuid::now_v7());
+        for id in [gone, kept] {
+            store.assign(id, &support, SystemClock.now()).await.unwrap();
+        }
+        let grants =
+            AccessPrincipalGrants::new(Arc::new(AccessGrantsService::new(Arc::new(store.clone()))));
+
+        grants.forget(gone).await.unwrap();
+
+        assert!(store.roles_of(gone).await.unwrap().is_empty());
+        assert_eq!(store.roles_of(kept).await.unwrap().len(), 1);
     }
 }
