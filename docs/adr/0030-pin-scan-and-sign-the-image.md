@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-05
+- Amended by [0035](0035-image-without-openssl.md): the runtime base is `distroless/base-nossl`, with libgcc from the build stage
 
 ## Context
 

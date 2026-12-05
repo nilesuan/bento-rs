@@ -236,6 +236,17 @@ jobs:
           tags: bento:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # The run stage holds only the libraries the binary is known to need
+      # (ADR 0035). When one is missing, the loader stops the binary before
+      # it runs, with exit code 127; when all are there, the binary answers
+      # an unknown command with its own error.
+      - name: Start the binary
+        run: |
+          if out=$(docker run --rm bento:ci no-such-command 2>&1); then
+            echo "expected an error for an unknown command"; exit 1
+          fi
+          echo "$out"
+          grep -q 'unknown command' <<< "$out"
       # Fails on a known vulnerability, high or critical, that has a fix: in
       # Debian's packages, or in a crate compiled into the binary, which
       # cargo-auditable lists inside it. A vulnerability with no fix yet is
