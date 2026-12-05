@@ -5,6 +5,8 @@ use kernel::AppError;
 pub enum AccessError {
     #[error("role names are lower-case letters, digits and underscores, starting with a letter")]
     InvalidRoleName,
+    #[error("group names are lower-case letters, digits and underscores, starting with a letter")]
+    InvalidGroupName,
     #[error("policy names are 1 to 128 letters, digits and +=,.@_-")]
     InvalidPolicyName,
     /// The reason says where the document is wrong and how.
@@ -18,6 +20,8 @@ pub enum AccessError {
     UnknownPolicy,
     #[error("user not found")]
     UnknownUser,
+    #[error("group not found")]
+    UnknownGroup,
     #[error("built-in roles cannot be changed or deleted; create your own role instead")]
     BuiltInRole,
     #[error("built-in policies change with the code; create your own policy instead")]
@@ -26,7 +30,7 @@ pub enum AccessError {
         "every signed-in user holds authenticated, and every anonymous caller anonymous; nobody can be given or lose them"
     )]
     ImplicitRole,
-    #[error("the policy is attached to a role; detach it first")]
+    #[error("the policy is attached to a role, a group or a user; detach it first")]
     PolicyInUse,
 }
 
@@ -39,6 +43,9 @@ impl From<AccessError> for AppError {
             AccessError::InvalidRoleName => {
                 AppError::validation("access.invalid_role_name", message)
             }
+            AccessError::InvalidGroupName => {
+                AppError::validation("access.invalid_group_name", message)
+            }
             AccessError::InvalidPolicyName => {
                 AppError::validation("access.invalid_policy_name", message)
             }
@@ -49,6 +56,7 @@ impl From<AccessError> for AppError {
             AccessError::UnknownRole => AppError::not_found("access.unknown_role", message),
             AccessError::UnknownPolicy => AppError::not_found("access.unknown_policy", message),
             AccessError::UnknownUser => AppError::not_found("access.unknown_user", message),
+            AccessError::UnknownGroup => AppError::not_found("access.unknown_group", message),
             AccessError::BuiltInRole => AppError::conflict("access.built_in_role", message),
             AccessError::BuiltInPolicy => AppError::conflict("access.built_in_policy", message),
             AccessError::ImplicitRole => AppError::validation("access.implicit_role", message),

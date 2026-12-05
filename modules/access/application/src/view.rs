@@ -1,6 +1,7 @@
-use access_domain::{Policy, Role};
+use access_domain::{Group, Member, Policy, Role};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use uuid::Uuid;
 
 /// A policy as use cases return it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +45,44 @@ impl From<&Role> for RoleView {
             description: role.description().to_owned(),
             built_in: role.is_built_in(),
             policies: role.policies().iter().map(ToString::to_string).collect(),
+        }
+    }
+}
+
+/// A group as use cases return it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupView {
+    pub name: String,
+    pub description: String,
+    /// The names of the roles given to it.
+    pub roles: Vec<String>,
+    /// The names of the policies attached to it.
+    pub policies: Vec<String>,
+}
+
+impl From<&Group> for GroupView {
+    fn from(group: &Group) -> Self {
+        Self {
+            name: group.name().to_string(),
+            description: group.description().to_owned(),
+            roles: group.roles().iter().map(ToString::to_string).collect(),
+            policies: group.policies().iter().map(ToString::to_string).collect(),
+        }
+    }
+}
+
+/// A member of a group: a user's id, and when they were added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberView {
+    pub id: Uuid,
+    pub added_at: DateTime<Utc>,
+}
+
+impl From<Member> for MemberView {
+    fn from(member: Member) -> Self {
+        Self {
+            id: member.principal_id,
+            added_at: member.added_at,
         }
     }
 }

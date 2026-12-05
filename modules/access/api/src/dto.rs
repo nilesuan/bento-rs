@@ -1,13 +1,15 @@
 //! The wire types, shared by REST and GraphQL so the two APIs stay identical.
 
-use access_application::{PolicyView, PutPolicyInput, RoleView};
+use access_application::{GroupView, MemberView, PolicyView, PutPolicyInput, RoleView};
 use async_graphql::{InputObject, Json as JsonScalar, SimpleObject};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 /// A policy: statements that allow or deny actions on resources, in the
-/// grammar of AWS IAM. It applies to the roles it is attached to.
+/// grammar of AWS IAM. It applies to the roles, groups and users it is
+/// attached to.
 #[derive(Debug, Clone, Serialize, SimpleObject)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Policy")]
@@ -93,6 +95,62 @@ impl From<PutPolicyRequest> for PutPolicyInput {
 #[graphql(name = "PutRoleInput")]
 pub struct PutRoleRequest {
     /// What the role is for.
+    #[serde(default)]
+    #[graphql(default)]
+    pub description: String,
+}
+
+/// A group of users. Its members hold the roles given to it, and the
+/// policies attached to it apply to them.
+#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[serde(rename_all = "camelCase")]
+#[graphql(name = "Group")]
+pub struct GroupDto {
+    pub name: String,
+    pub description: String,
+    /// The names of the roles given to it.
+    pub roles: Vec<String>,
+    /// The names of the policies attached to it.
+    pub policies: Vec<String>,
+}
+
+impl From<GroupView> for GroupDto {
+    fn from(group: GroupView) -> Self {
+        Self {
+            name: group.name,
+            description: group.description,
+            roles: group.roles,
+            policies: group.policies,
+        }
+    }
+}
+
+/// A member of a group.
+#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[serde(rename_all = "camelCase")]
+#[graphql(name = "GroupMember")]
+pub struct MemberDto {
+    /// The user's id.
+    pub id: Uuid,
+    /// When they were added to the group.
+    pub added_at: DateTime<Utc>,
+}
+
+impl From<MemberView> for MemberDto {
+    fn from(member: MemberView) -> Self {
+        Self {
+            id: member.id,
+            added_at: member.added_at,
+        }
+    }
+}
+
+/// Body of `PUT /api/v1/groups/{group}`, input of the `putGroup` mutation.
+#[derive(Debug, Clone, Deserialize, InputObject)]
+#[serde(rename_all = "camelCase")]
+#[graphql(name = "PutGroupInput")]
+pub struct PutGroupRequest {
+    /// What the group is for.
     #[serde(default)]
     #[graphql(default)]
     pub description: String,

@@ -10,8 +10,11 @@ use crate::{Effect, Policy};
 /// callers. `users:user/${principal:Id}` is the caller's own user.
 pub const PRINCIPAL_ID: &str = "principal:Id";
 /// Every role the caller holds, the implicit `authenticated` or
-/// `anonymous` included. Multivalued.
+/// `anonymous` included, and those of its groups. Multivalued.
 pub const PRINCIPAL_ROLE: &str = "principal:Role";
+/// Every group the caller is a member of. Multivalued; missing for a
+/// caller in no group.
+pub const PRINCIPAL_GROUP: &str = "principal:Group";
 /// When the request is made (RFC 3339), for the `Date…` operators.
 pub const CURRENT_TIME: &str = "request:CurrentTime";
 /// The address the request comes from, for `IpAddress` and `NotIpAddress`.
@@ -19,7 +22,13 @@ pub const CURRENT_TIME: &str = "request:CurrentTime";
 pub const SOURCE_IP: &str = "request:SourceIp";
 
 /// The condition keys every request has, whatever the module.
-pub const GLOBAL_KEYS: &[&str] = &[PRINCIPAL_ID, PRINCIPAL_ROLE, CURRENT_TIME, SOURCE_IP];
+pub const GLOBAL_KEYS: &[&str] = &[
+    PRINCIPAL_ID,
+    PRINCIPAL_ROLE,
+    PRINCIPAL_GROUP,
+    CURRENT_TIME,
+    SOURCE_IP,
+];
 
 /// The facts about one request that variables and conditions read: the
 /// keys the use case supplied, and the global ones. Keys are

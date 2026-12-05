@@ -1,5 +1,6 @@
 use access_domain::{
-    AccessError, Policy, PolicyName, PolicyRepository, Role, RoleName, RoleRepository,
+    AccessError, Group, GroupName, GroupRepository, Policy, PolicyName, PolicyRepository, Role,
+    RoleName, RoleRepository,
 };
 use kernel::AppError;
 
@@ -23,4 +24,15 @@ pub(crate) async fn existing_policy(
         .find(name)
         .await?
         .ok_or_else(|| AccessError::UnknownPolicy.into())
+}
+
+/// The group, or `access.unknown_group`.
+pub(crate) async fn existing_group(
+    groups: &dyn GroupRepository,
+    name: &GroupName,
+) -> Result<Group, AppError> {
+    groups
+        .find(name)
+        .await?
+        .ok_or_else(|| AccessError::UnknownGroup.into())
 }

@@ -134,6 +134,66 @@ type FileEdge {
 }
 
 """
+A group of users. Its members hold the roles given to it, and the
+policies attached to it apply to them.
+"""
+type Group {
+	name: String!
+	description: String!
+	"""
+	The names of the roles given to it.
+	"""
+	roles: [String!]!
+	"""
+	The names of the policies attached to it.
+	"""
+	policies: [String!]!
+}
+
+"""
+A member of a group.
+"""
+type GroupMember {
+	"""
+	The user's id.
+	"""
+	id: UUID!
+	"""
+	When they were added to the group.
+	"""
+	addedAt: DateTime!
+}
+
+type GroupMemberConnection {
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [GroupMemberEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [GroupMember!]!
+}
+
+"""
+An edge in a connection.
+"""
+type GroupMemberEdge {
+	"""
+	The item at the end of the edge
+	"""
+	node: GroupMember!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
+}
+
+"""
 A scalar that can represent any JSON value.
 """
 scalar JSON
@@ -212,8 +272,8 @@ type Mutation {
 	"""
 	putPolicy(name: String!, input: PutPolicyInput!): Policy!
 	"""
-	Deletes a policy that no role uses. Needs `access:DeletePolicy`.
-	Always true.
+	Deletes a policy that is attached to no role, group or user. Needs
+	`access:DeletePolicy`. Always true.
 	"""
 	deletePolicy(name: String!): Boolean!
 	"""
@@ -246,6 +306,56 @@ type Mutation {
 	`access:role/<role>`. Always true.
 	"""
 	revokeRole(userId: UUID!, role: String!): Boolean!
+	"""
+	Attaches a policy to a user. Needs `access:AttachUserPolicy` on
+	`users:user/<id>`. Always true.
+	"""
+	attachUserPolicy(userId: UUID!, policy: String!): Boolean!
+	"""
+	Detaches a policy from a user. Needs `access:DetachUserPolicy` on
+	`users:user/<id>`. Always true.
+	"""
+	detachUserPolicy(userId: UUID!, policy: String!): Boolean!
+	"""
+	Creates a group, or changes an existing one's description. Needs
+	`access:PutGroup` on `access:group/<name>`.
+	"""
+	putGroup(name: String!, input: PutGroupInput!): Group!
+	"""
+	Deletes a group; its members lose what it gave them. Needs
+	`access:DeleteGroup`. Always true.
+	"""
+	deleteGroup(name: String!): Boolean!
+	"""
+	Adds a user to a group. Needs `access:AddGroupMember` on
+	`access:group/<group>`. Always true.
+	"""
+	addGroupMember(group: String!, userId: UUID!): Boolean!
+	"""
+	Takes a user out of a group. Needs `access:RemoveGroupMember` on
+	`access:group/<group>`. Always true.
+	"""
+	removeGroupMember(group: String!, userId: UUID!): Boolean!
+	"""
+	Gives a group a role. Needs `access:AssignRole` on
+	`access:role/<role>`. Always true.
+	"""
+	assignGroupRole(group: String!, role: String!): Boolean!
+	"""
+	Takes a role away from a group. Needs `access:RevokeRole` on
+	`access:role/<role>`. Always true.
+	"""
+	revokeGroupRole(group: String!, role: String!): Boolean!
+	"""
+	Attaches a policy to a group. Needs `access:AttachGroupPolicy` on
+	`access:group/<group>`. Always true.
+	"""
+	attachGroupPolicy(group: String!, policy: String!): Boolean!
+	"""
+	Detaches a policy from a group. Needs `access:DetachGroupPolicy` on
+	`access:group/<group>`. Always true.
+	"""
+	detachGroupPolicy(group: String!, policy: String!): Boolean!
 	"""
 	Queues a dead job again, to run as soon as a worker is free, with all
 	its tries ahead of it (`jobs:RetryDeadJob`). Always true.
@@ -345,7 +455,8 @@ input PlaceOrderInput {
 
 """
 A policy: statements that allow or deny actions on resources, in the
-grammar of AWS IAM. It applies to the roles it is attached to.
+grammar of AWS IAM. It applies to the roles, groups and users it is
+attached to.
 """
 type Policy {
 	name: String!
@@ -362,6 +473,16 @@ type Policy {
 	builtIn: Boolean!
 	createdAt: DateTime!
 	updatedAt: DateTime!
+}
+
+"""
+Body of `PUT /api/v1/groups/{group}`, input of the `putGroup` mutation.
+"""
+input PutGroupInput {
+	"""
+	What the group is for.
+	"""
+	description: String! = ""
 }
 
 """
@@ -464,6 +585,29 @@ type Query {
 	else's needs `access:ListUserRoles` on `users:user/<id>`.
 	"""
 	userRoles(userId: UUID!): [Role!]!
+	"""
+	The groups a user is a member of. Everyone may list their own;
+	anyone else's needs `access:ListUserGroups` on `users:user/<id>`.
+	"""
+	userGroups(userId: UUID!): [Group!]!
+	"""
+	The policies attached to a user directly, not through a role or a
+	group. Everyone may list their own; anyone else's needs
+	`access:ListUserPolicies` on `users:user/<id>`.
+	"""
+	userPolicies(userId: UUID!): [Policy!]!
+	"""
+	Every group, by name, with its roles and policies. Needs
+	`access:ListGroups`.
+	"""
+	groups: [Group!]!
+	"""
+	A group's members, the most recently added first, a page at a time:
+	the `first` members (20, at most 100), added before the member
+	`after` names, or the `last` ones, added after the member `before`
+	names. Needs `access:ListGroupMembers` on `access:group/<group>`.
+	"""
+	groupMembers(group: String!, first: Int, after: String, last: Int, before: String): GroupMemberConnection!
 	"""
 	Jobs that died, newest first, a page at a time: all of them, or those
 	of one `kind`, such as `files:DeleteContent` (`jobs:ListDeadJobs`).

@@ -34,6 +34,12 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - `cargo xtask migrations`, which fails on an edited merged migration, and on a new one that would break or block the running release. CI runs it in a new job, Migrations.
 
   A project made from an earlier commit copies `xtask/src/migrations.rs`, `xtask/tests/migrations.rs`, the `migrations` command in `xtask/src/main.rs`, and the Migrations job of `.github/workflows/ci.yml`. Its branch protection then requires that job too.
+- **Groups, and policies attached to groups and users** (#23, [ADR 0024](docs/adr/0024-groups-and-policies-on-users.md)):
+  - groups hold users, and are given roles and policies, which apply to their members from their next request;
+  - a policy can be attached to one user, for an exception;
+  - policies can test the caller's groups, with `principal:Group`, and tell a role given to a group from one given to a user, with `access:GroupName`;
+  - `/api/v1/groups`, `/api/v1/users/{id}/groups` and `/api/v1/users/{id}/policies`, and the same over GraphQL. A group's members come a page at a time;
+  - every user may list their own groups and policies (`AccessSelfService`).
 
 ### Changed
 

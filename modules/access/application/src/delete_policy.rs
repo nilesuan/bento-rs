@@ -8,8 +8,9 @@ use kernel::{Actor, AppError, Authorizer};
 
 use crate::lookup::existing_policy;
 
-/// Deletes a policy that no role uses. Needs `access:DeletePolicy` on
-/// `access:policy/<name>`. Built-in policies cannot be deleted.
+/// Deletes a policy that is attached to no role, group or user: detach it
+/// first. Needs `access:DeletePolicy` on `access:policy/<name>`. Built-in
+/// policies cannot be deleted.
 #[derive(Clone)]
 pub struct DeletePolicy {
     authorizer: Arc<dyn Authorizer>,

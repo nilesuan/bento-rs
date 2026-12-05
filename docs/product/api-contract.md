@@ -82,6 +82,20 @@ The third column is the action that the use case asks for ([what they may do](..
 | `GET /users/{id}/roles` | `userRoles` | `access:ListUserRoles` (own) | 200, without `authenticated` | — |
 | `PUT /users/{id}/roles/{role}` | `assignRole` | `access:AssignRole` | 204 | 404 `access.unknown_user`, `access.unknown_role`; 422 `access.implicit_role` |
 | `DELETE /users/{id}/roles/{role}` | `revokeRole` | `access:RevokeRole` | 204 | 422 `access.implicit_role` |
+| `GET /users/{id}/groups` | `userGroups` | `access:ListUserGroups` (own) | 200 | — |
+| `GET /users/{id}/policies` | `userPolicies` | `access:ListUserPolicies` (own) | 200: those attached to the user, not through a role or a group | — |
+| `PUT /users/{id}/policies/{policy}` | `attachUserPolicy` | `access:AttachUserPolicy` | 204 | 404 `access.unknown_user`, `access.unknown_policy` |
+| `DELETE /users/{id}/policies/{policy}` | `detachUserPolicy` | `access:DetachUserPolicy` | 204 | 404 `access.unknown_policy` |
+| `GET /groups` | `groups` | `access:ListGroups` | 200 | — |
+| `PUT /groups/{group}` | `putGroup` | `access:PutGroup` | 200, even on create | 422 `access.invalid_group_name` |
+| `DELETE /groups/{group}` | `deleteGroup` | `access:DeleteGroup` | 204 | 404 `access.unknown_group` |
+| `GET /groups/{group}/members` | `groupMembers` | `access:ListGroupMembers` | 200, a page | 404 `access.unknown_group` |
+| `PUT /groups/{group}/members/{id}` | `addGroupMember` | `access:AddGroupMember` | 204 | 404 `access.unknown_group`, `access.unknown_user` |
+| `DELETE /groups/{group}/members/{id}` | `removeGroupMember` | `access:RemoveGroupMember` | 204 | 404 `access.unknown_group` |
+| `PUT /groups/{group}/roles/{role}` | `assignGroupRole` | `access:AssignRole`, with `access:GroupName` | 204 | 404 `access.unknown_group`, `access.unknown_role`; 422 `access.implicit_role` |
+| `DELETE /groups/{group}/roles/{role}` | `revokeGroupRole` | `access:RevokeRole`, with `access:GroupName` | 204 | 404 `access.unknown_group`, `access.unknown_role`; 422 `access.implicit_role` |
+| `PUT /groups/{group}/policies/{policy}` | `attachGroupPolicy` | `access:AttachGroupPolicy` | 204 | 404 `access.unknown_group`, `access.unknown_policy` |
+| `DELETE /groups/{group}/policies/{policy}` | `detachGroupPolicy` | `access:DetachGroupPolicy` | 204 | 404 `access.unknown_group`, `access.unknown_policy` |
 
 ### Orders
 

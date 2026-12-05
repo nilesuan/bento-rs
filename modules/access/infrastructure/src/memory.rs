@@ -4,16 +4,19 @@ use std::{
 };
 
 use access_domain::{
-    AccessError, CallerPolicies, Policy, PolicyName, PolicyRepository, PolicySource, Role,
-    RoleName, RoleRepository,
+    AccessError, CallerPolicies, Group, GroupName, GroupRepository, Member, Policy, PolicyName,
+    PolicyRepository, PolicySource, Role, RoleName, RoleRepository,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use kernel::AppError;
+use kernel::{AppError, Page, PageRequest};
 use uuid::Uuid;
 
+use crate::postgres::member_sort_key;
+
 /// The access ports kept in memory: [`PolicyRepository`],
-/// [`RoleRepository`] and [`PolicySource`] over one shared state. For tests
+/// [`RoleRepository`], [`GroupRepository`] and [`PolicySource`] over one
+/// shared state. For tests
 /// and for running the server without a database. Starts empty, like a
 /// fresh database; `InstallBuiltIns` adds the built-ins. Behaves like
 /// [`PgAccessStore`](crate::PgAccessStore); the contract tests in
@@ -29,6 +32,13 @@ struct State {
     roles: BTreeMap<RoleName, StoredRole>,
     attachments: BTreeSet<(RoleName, PolicyName)>,
     assignments: BTreeSet<(Uuid, RoleName)>,
+    /// Each group's description.
+    groups: BTreeMap<GroupName, String>,
+    group_roles: BTreeSet<(GroupName, RoleName)>,
+    group_policies: BTreeSet<(GroupName, PolicyName)>,
+    /// When each member was added to each group.
+    members: BTreeMap<(GroupName, Uuid), DateTime<Utc>>,
+    principal_policies: BTreeSet<(Uuid, PolicyName)>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +58,45 @@ impl InMemoryAccessStore {
 }
 
 impl State {
+    fn group(&self, name: &GroupName) -> Option<Group> {
+        let description = self.groups.get(name)?;
+        let roles = self
+            .group_roles
+            .iter()
+            .filter(|(group, _)| group == name)
+            .map(|(_, role)| role.clone())
+            .collect();
+        let policies = self
+            .group_policies
+            .iter()
+            .filter(|(group, _)| group == name)
+            .map(|(_, policy)| policy.clone())
+            .collect();
+        Some(Group::restore(
+            name.clone(),
+            description.clone(),
+            roles,
+            policies,
+        ))
+    }
+
+    /// The groups the principal is a member of.
+    fn groups_of(&self, principal_id: Uuid) -> BTreeSet<GroupName> {
+        self.members
+            .keys()
+            .filter(|(_, member)| *member == principal_id)
+            .map(|(group, _)| group.clone())
+            .collect()
+    }
+
+    fn known_group(&self, name: &GroupName) -> Result<(), AppError> {
+        if self.groups.contains_key(name) {
+            Ok(())
+        } else {
+            Err(AccessError::UnknownGroup.into())
+        }
+    }
+
     fn role(&self, name: &RoleName) -> Option<Role> {
         let stored = self.roles.get(name)?;
         let policies = self
@@ -95,10 +144,63 @@ impl PolicyRepository for InMemoryAccessStore {
 
     async fn delete(&self, name: &PolicyName) -> Result<(), AppError> {
         let mut state = self.write();
-        if state.attachments.iter().any(|(_, policy)| policy == name) {
+        let in_use = state.attachments.iter().any(|(_, policy)| policy == name)
+            || state
+                .group_policies
+                .iter()
+                .any(|(_, policy)| policy == name)
+            || state
+                .principal_policies
+                .iter()
+                .any(|(_, policy)| policy == name);
+        if in_use {
             return Err(AccessError::PolicyInUse.into());
         }
         state.policies.remove(name);
+        Ok(())
+    }
+
+    async fn retire(&self, name: &PolicyName) -> Result<(), AppError> {
+        let mut state = self.write();
+        state.attachments.retain(|(_, policy)| policy != name);
+        state.group_policies.retain(|(_, policy)| policy != name);
+        state
+            .principal_policies
+            .retain(|(_, policy)| policy != name);
+        state.policies.remove(name);
+        Ok(())
+    }
+
+    async fn policies_of(&self, principal_id: Uuid) -> Result<Vec<Policy>, AppError> {
+        let state = self.read();
+        Ok(state
+            .principal_policies
+            .iter()
+            .filter(|(holder, _)| *holder == principal_id)
+            .filter_map(|(_, policy)| state.policies.get(policy).cloned())
+            .collect())
+    }
+
+    async fn attach_to(
+        &self,
+        principal_id: Uuid,
+        policy: &PolicyName,
+        _at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let mut state = self.write();
+        if !state.policies.contains_key(policy) {
+            return Err(AccessError::UnknownPolicy.into());
+        }
+        state
+            .principal_policies
+            .insert((principal_id, policy.clone()));
+        Ok(())
+    }
+
+    async fn detach_from(&self, principal_id: Uuid, policy: &PolicyName) -> Result<(), AppError> {
+        self.write()
+            .principal_policies
+            .remove(&(principal_id, policy.clone()));
         Ok(())
     }
 }
@@ -134,6 +236,7 @@ impl RoleRepository for InMemoryAccessStore {
         state.roles.remove(name);
         state.attachments.retain(|(role, _)| role != name);
         state.assignments.retain(|(_, role)| role != name);
+        state.group_roles.retain(|(_, role)| role != name);
         Ok(())
     }
 
@@ -192,31 +295,179 @@ impl RoleRepository for InMemoryAccessStore {
 }
 
 #[async_trait]
+impl GroupRepository for InMemoryAccessStore {
+    async fn list(&self) -> Result<Vec<Group>, AppError> {
+        let state = self.read();
+        Ok(state
+            .groups
+            .keys()
+            .filter_map(|name| state.group(name))
+            .collect())
+    }
+
+    async fn find(&self, name: &GroupName) -> Result<Option<Group>, AppError> {
+        Ok(self.read().group(name))
+    }
+
+    async fn save(&self, group: &Group) -> Result<(), AppError> {
+        self.write()
+            .groups
+            .insert(group.name().clone(), group.description().to_owned());
+        Ok(())
+    }
+
+    async fn delete(&self, name: &GroupName) -> Result<(), AppError> {
+        let mut state = self.write();
+        state.groups.remove(name);
+        state.group_roles.retain(|(group, _)| group != name);
+        state.group_policies.retain(|(group, _)| group != name);
+        state.members.retain(|(group, _), _| group != name);
+        Ok(())
+    }
+
+    async fn assign_role(
+        &self,
+        group: &GroupName,
+        role: &RoleName,
+        _at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let mut state = self.write();
+        state.known_group(group)?;
+        if !state.roles.contains_key(role) {
+            return Err(AccessError::UnknownRole.into());
+        }
+        state.group_roles.insert((group.clone(), role.clone()));
+        Ok(())
+    }
+
+    async fn revoke_role(&self, group: &GroupName, role: &RoleName) -> Result<(), AppError> {
+        self.write()
+            .group_roles
+            .remove(&(group.clone(), role.clone()));
+        Ok(())
+    }
+
+    async fn attach_policy(
+        &self,
+        group: &GroupName,
+        policy: &PolicyName,
+        _at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let mut state = self.write();
+        state.known_group(group)?;
+        if !state.policies.contains_key(policy) {
+            return Err(AccessError::UnknownPolicy.into());
+        }
+        state.group_policies.insert((group.clone(), policy.clone()));
+        Ok(())
+    }
+
+    async fn detach_policy(&self, group: &GroupName, policy: &PolicyName) -> Result<(), AppError> {
+        self.write()
+            .group_policies
+            .remove(&(group.clone(), policy.clone()));
+        Ok(())
+    }
+
+    async fn add_member(
+        &self,
+        group: &GroupName,
+        principal_id: Uuid,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let mut state = self.write();
+        state.known_group(group)?;
+        state
+            .members
+            .entry((group.clone(), principal_id))
+            .or_insert(at);
+        Ok(())
+    }
+
+    async fn remove_member(&self, group: &GroupName, principal_id: Uuid) -> Result<(), AppError> {
+        self.write().members.remove(&(group.clone(), principal_id));
+        Ok(())
+    }
+
+    async fn members(
+        &self,
+        group: &GroupName,
+        page: PageRequest,
+    ) -> Result<Page<Member>, AppError> {
+        let state = self.read();
+        let members: Vec<Member> = state
+            .members
+            .iter()
+            .filter(|((name, _), _)| name == group)
+            .map(|((_, principal_id), added_at)| Member {
+                principal_id: *principal_id,
+                added_at: *added_at,
+            })
+            .collect();
+        page.read(members, member_sort_key)
+    }
+
+    async fn groups_of(&self, principal_id: Uuid) -> Result<Vec<Group>, AppError> {
+        let state = self.read();
+        Ok(state
+            .groups_of(principal_id)
+            .iter()
+            .filter_map(|name| state.group(name))
+            .collect())
+    }
+}
+
+#[async_trait]
 impl PolicySource for InMemoryAccessStore {
     async fn policies_for(
         &self,
-        user_id: Option<Uuid>,
+        principal_id: Option<Uuid>,
         implicit: &RoleName,
     ) -> Result<CallerPolicies, AppError> {
         let state = self.read();
+        let groups = principal_id
+            .map(|id| state.groups_of(id))
+            .unwrap_or_default();
         let mut roles: BTreeSet<RoleName> = state
             .assignments
             .iter()
-            .filter(|(holder, _)| Some(*holder) == user_id)
+            .filter(|(holder, _)| Some(*holder) == principal_id)
             .map(|(_, role)| role.clone())
             .collect();
+        roles.extend(
+            state
+                .group_roles
+                .iter()
+                .filter(|(group, _)| groups.contains(group))
+                .map(|(_, role)| role.clone()),
+        );
         roles.insert(implicit.clone());
         let names: BTreeSet<&PolicyName> = state
             .attachments
             .iter()
             .filter(|(role, _)| roles.contains(role))
             .map(|(_, policy)| policy)
+            .chain(
+                state
+                    .group_policies
+                    .iter()
+                    .filter(|(group, _)| groups.contains(group))
+                    .map(|(_, policy)| policy),
+            )
+            .chain(
+                state
+                    .principal_policies
+                    .iter()
+                    .filter(|(holder, _)| Some(*holder) == principal_id)
+                    .map(|(_, policy)| policy),
+            )
             .collect();
         let policies = names
             .into_iter()
             .filter_map(|name| state.policies.get(name).cloned())
             .collect();
         Ok(CallerPolicies {
+            groups: groups.into_iter().collect(),
             roles: roles.into_iter().collect(),
             policies,
         })

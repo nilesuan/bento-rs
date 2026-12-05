@@ -2,9 +2,13 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "SeeYourOwnRoles",
+      "Sid": "SeeWhatYouHold",
       "Effect": "Allow",
-      "Action": "access:ListUserRoles",
+      "Action": [
+        "access:ListUserRoles",
+        "access:ListUserGroups",
+        "access:ListUserPolicies"
+      ],
       "Resource": "users:user/${principal:Id}"
     }
   ]

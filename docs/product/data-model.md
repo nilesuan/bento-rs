@@ -33,6 +33,8 @@ No foreign key crosses modules: a module holds another's ids and asks about them
 | `identity.external_identities` | A provider's user and their account (`AUTH_PROVIDER=oidc`) | `issuer`, `subject` | `user_id` | The provider; the link here | Personal |
 | `access.policies`, `access.roles` | Policies and roles | `name` | Joined by `role_policies` | Built-ins: the code, at each start. Others: admins | Internal |
 | `access.role_policies`, `access.role_assignments` | Attachments; who holds a role | `role`, `policy`; `user_id`, `role` | Foreign keys to both tables; `user_id` | Admins, `bento grant-role` | Internal; personal |
+| `access.groups`, `access.group_members` | Groups; who is in them | `name`; `group_name`, `principal_id` | Members: a foreign key to `groups`; `principal_id`, a user's id | Admins | Internal; personal |
+| `access.group_roles`, `access.group_policies`, `access.principal_policies` | A group's roles and policies; policies attached to a user | `group_name`, `role`; `group_name`, `policy`; `principal_id`, `policy` | Foreign keys to `groups`, `roles` and `policies`; `principal_id` | Admins | Internal; personal |
 | `features.rollouts` | Who a feature is on for | `feature` | `users`, `updated_by` hold user ids | Admins | Internal |
 | `notifications.notifications` | Email outbox | `id` | `recipient` is an address, not an id | Here until sent | Personal; secret |
 | `files.files` | File records | `id`; `blob_key` unique | `owner_id`; content under `blob_key` | Record here, content in the store | Personal |
@@ -58,6 +60,8 @@ The migrations hold every type, null rule, check and index: [users](../../module
 | `identity.one_time_tokens.expires_at` | 48 hours to verify an address, 1 hour to reset a password. A reset marks the user's other reset tokens used |
 | `access.policies.document` | Canonical form, in `json` because `jsonb` would reorder it. Names only what modules declare (`MODULE_ACCESS`) |
 | `access.role_assignments` | The user existed when assigned; `authenticated` and `anonymous` are never assigned |
+| `access.group_members`, `access.principal_policies` | The user existed when added, or when the policy was attached. `principal_id` is not checked against the users module afterwards |
+| `access.group_roles` | `authenticated` and `anonymous` are never given to a group |
 | `features.rollouts.feature` | `<module>:<PascalCase>`, declared in code. A removed feature's row stays, so its name is never declared again ([rollouts](../architecture.md#rollouts)) |
 | `features.rollouts.users` | Not checked against the users module |
 | `notifications.notifications.body` | As the sending module wrote it ([finding 1](#findings-from-reading-the-code)) |
@@ -71,9 +75,9 @@ The migrations hold every type, null rule, check and index: [users](../../module
 
 ## Integrity and access
 
-- **In the database:** what the migrations declare. The access adapter turns its foreign-key failures into `access.unknown_role`, `access.unknown_policy` and `access.policy_in_use`.
-- **In the code:** every format, when a value is made; references to users where it matters (an order's customer, a role's holder); changes of state (an order is cancelled once, a notification leaves `pending` once); built-ins, read-only through the API. On reading, users, files, notifications, access and features check each row again, orders and identity only their enumerations and hash lengths, jobs nothing. A row that fails is an internal error whose log names the table.
-- **Transactions:** none spans two statements. Races are settled inside one: claims take due rows `FOR UPDATE SKIP LOCKED` and move their due time; a single-use token is spent by `UPDATE ... WHERE used_at IS NULL`, and a refresh that loses counts as reuse; linking an identity, attaching, assigning and queuing use `ON CONFLICT`. Where a step writes twice, a failure between leaves a user without a credential (sign-up; a password reset repairs it), content without a record (upload, deletion; logged), or no email ([ADR 0010](../adr/0010-notifications-module.md)).
+- **In the database:** what the migrations declare. The access adapter turns its foreign-key failures into `access.unknown_role`, `access.unknown_policy`, `access.unknown_group` and `access.policy_in_use`.
+- **In the code:** every format, when a value is made; references to users where it matters (an order's customer, a role's holder, a group's member, a user's policy); changes of state (an order is cancelled once, a notification leaves `pending` once); built-ins, read-only through the API. On reading, users, files, notifications, access and features check each row again, orders and identity only their enumerations and hash lengths, jobs nothing. A row that fails is an internal error whose log names the table.
+- **Transactions:** one spans several statements: retiring a built-in policy that the code dropped detaches it from every role, group and user, then deletes it. Races are settled inside one statement: claims take due rows `FOR UPDATE SKIP LOCKED` and move their due time; a single-use token is spent by `UPDATE ... WHERE used_at IS NULL`, and a refresh that loses counts as reuse; linking an identity, attaching, assigning, adding a member and queuing use `ON CONFLICT`. Where a step writes twice, a failure between leaves a user without a credential (sign-up; a password reset repairs it), content without a record (upload, deletion; logged), or no email ([ADR 0010](../adr/0010-notifications-module.md)).
 - **Last write wins** for credentials, policies, roles, rollouts and orders, written back whole with no version column ([findings 4 and 5](#findings-from-reading-the-code)).
 - **Replicas:** only the lists of users, orders, files and dead jobs read from the reader (`DATABASE_READ_URL`, if set).
 - **Authorization** is in the use cases ([security](../architecture.md#security)). The database has one login per URL and no row-level security.

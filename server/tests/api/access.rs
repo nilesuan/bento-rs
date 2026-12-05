@@ -1,5 +1,5 @@
-//! Policies, roles and who holds them, end to end: what the built-in
-//! policies allow, and policies that admins write.
+//! Policies, roles, groups and who holds them, end to end: what the
+//! built-in policies allow, and policies that admins write.
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -406,6 +406,341 @@ async fn policies_and_roles_are_managed_over_graphql_too() {
             &ada,
             "mutation($id: UUID!) { revokeRole(userId: $id, role: \"auditor\") }",
             json!({ "id": ada.id }),
+        )
+        .await;
+    assert_eq!(
+        refused["errors"][0]["extensions"]["code"], "FORBIDDEN",
+        "{refused}"
+    );
+}
+
+/// The users the admin may list: `200` or `403` for `user`.
+async fn lists_users(app: &TestApp, user: &crate::support::TestUser) -> StatusCode {
+    app.get_as(user, "/api/v1/users").await.status
+}
+
+#[tokio::test]
+async fn a_group_gives_its_members_its_roles_and_policies_from_the_next_request() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let admin = app.admin("admin@example.com").await;
+    let member = format!("/api/v1/groups/auditors/members/{}", ada.id);
+
+    let created = app
+        .put_json_as(
+            &admin,
+            "/api/v1/groups/auditors",
+            json!({ "description": "Audits." }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{created:?}");
+    assert_eq!(
+        created.body,
+        json!({ "name": "auditors", "description": "Audits.", "roles": [], "policies": [] })
+    );
+    let given = app
+        .put_as(&admin, "/api/v1/groups/auditors/roles/support")
+        .await;
+    assert_eq!(given.status, StatusCode::NO_CONTENT, "{given:?}");
+    assert_eq!(lists_users(&app, &ada).await, StatusCode::FORBIDDEN);
+
+    assert_eq!(
+        app.put_as(&admin, &member).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        lists_users(&app, &ada).await,
+        StatusCode::OK,
+        "with the same access token"
+    );
+
+    let taken = app
+        .delete_as(&admin, "/api/v1/groups/auditors/roles/support")
+        .await;
+    assert_eq!(taken.status, StatusCode::NO_CONTENT);
+    assert_eq!(lists_users(&app, &ada).await, StatusCode::FORBIDDEN);
+    let policy = app
+        .put_json_as(
+            &admin,
+            "/api/v1/policies/ListEveryone",
+            json!({ "document": { "Statement": { "Effect": "Allow", "Action": "users:ListUsers", "Resource": "*" } } }),
+        )
+        .await;
+    assert_eq!(policy.status, StatusCode::OK, "{policy:?}");
+    let attached = app
+        .put_as(&admin, "/api/v1/groups/auditors/policies/ListEveryone")
+        .await;
+    assert_eq!(attached.status, StatusCode::NO_CONTENT);
+    assert_eq!(lists_users(&app, &ada).await, StatusCode::OK);
+    let groups = app.get_as(&admin, "/api/v1/groups").await;
+    assert_eq!(
+        groups.body,
+        json!([{ "name": "auditors", "description": "Audits.", "roles": [], "policies": ["ListEveryone"] }])
+    );
+    let in_use = app.delete_as(&admin, "/api/v1/policies/ListEveryone").await;
+    assert_eq!(in_use.status, StatusCode::CONFLICT);
+    assert_eq!(in_use.body["code"], "access.policy_in_use");
+
+    assert_eq!(
+        app.delete_as(&admin, &member).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(lists_users(&app, &ada).await, StatusCode::FORBIDDEN);
+    app.put_as(&admin, &member).await;
+    let deleted = app.delete_as(&admin, "/api/v1/groups/auditors").await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(lists_users(&app, &ada).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        app.delete_as(&admin, "/api/v1/policies/ListEveryone")
+            .await
+            .status,
+        StatusCode::NO_CONTENT,
+        "its attachments went with the group"
+    );
+}
+
+#[tokio::test]
+async fn a_policy_attached_to_a_user_applies_to_them_alone() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    let admin = app.admin("admin@example.com").await;
+    let own = format!("/api/v1/users/{}/policies/ListEveryone", ada.id);
+    app.put_json_as(
+        &admin,
+        "/api/v1/policies/ListEveryone",
+        json!({ "document": { "Statement": { "Effect": "Allow", "Action": "users:ListUsers", "Resource": "*" } } }),
+    )
+    .await;
+
+    let attached = app.put_as(&admin, &own).await;
+
+    assert_eq!(attached.status, StatusCode::NO_CONTENT, "{attached:?}");
+    assert_eq!(lists_users(&app, &ada).await, StatusCode::OK);
+    assert_eq!(lists_users(&app, &bob).await, StatusCode::FORBIDDEN);
+    let listed = app
+        .get_as(&ada, &format!("/api/v1/users/{}/policies", ada.id))
+        .await;
+    assert_eq!(names(&listed.body), ["ListEveryone"]);
+    let detached = app.delete_as(&admin, &own).await;
+    assert_eq!(detached.status, StatusCode::NO_CONTENT);
+    assert_eq!(lists_users(&app, &ada).await, StatusCode::FORBIDDEN);
+    let to_self = app
+        .put_as(
+            &ada,
+            &format!("/api/v1/users/{}/policies/AdministratorAccess", ada.id),
+        )
+        .await;
+    assert_eq!(
+        to_self.status,
+        StatusCode::FORBIDDEN,
+        "no promoting yourself"
+    );
+}
+
+#[tokio::test]
+async fn users_see_their_own_groups_and_policies_only() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let admin = app.admin("admin@example.com").await;
+    app.put_json_as(&admin, "/api/v1/groups/ops", json!({}))
+        .await;
+    app.put_as(&admin, &format!("/api/v1/groups/ops/members/{}", ada.id))
+        .await;
+
+    let groups = app
+        .get_as(&ada, &format!("/api/v1/users/{}/groups", ada.id))
+        .await;
+    let policies = app
+        .get_as(&ada, &format!("/api/v1/users/{}/policies", ada.id))
+        .await;
+
+    assert_eq!(groups.status, StatusCode::OK);
+    assert_eq!(names(&groups.body), ["ops"]);
+    assert_eq!(policies.body, json!([]));
+    for uri in [
+        format!("/api/v1/users/{}/groups", admin.id),
+        format!("/api/v1/users/{}/policies", admin.id),
+        "/api/v1/groups".to_owned(),
+        "/api/v1/groups/ops/members".to_owned(),
+    ] {
+        let response = app.get_as(&ada, &uri).await;
+        assert_eq!(response.status, StatusCode::FORBIDDEN, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn group_members_are_listed_a_page_at_a_time_newest_first() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    app.put_json_as(&admin, "/api/v1/groups/ops", json!({}))
+        .await;
+    let mut added = Vec::new();
+    for email in ["ada@example.com", "bob@example.com", "cy@example.com"] {
+        let user = app.sign_up(email).await;
+        let response = app
+            .put_as(&admin, &format!("/api/v1/groups/ops/members/{}", user.id))
+            .await;
+        assert_eq!(response.status, StatusCode::NO_CONTENT);
+        added.push(user.id.to_string());
+    }
+
+    let first = app
+        .get_as(&admin, "/api/v1/groups/ops/members?limit=2")
+        .await;
+    let next = first.body["nextCursor"].as_str().expect("a next page");
+    let second = app
+        .get_as(
+            &admin,
+            &format!("/api/v1/groups/ops/members?limit=2&after={next}"),
+        )
+        .await;
+
+    assert_eq!(first.status, StatusCode::OK, "{first:?}");
+    let ids = |page: &Value| -> Vec<String> {
+        page["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|member| member["id"].as_str().expect("an id").to_owned())
+            .collect()
+    };
+    let mut all = ids(&first.body);
+    all.extend(ids(&second.body));
+    added.reverse();
+    assert_eq!(all, added, "the most recently added first");
+    assert!(first.body["items"][0]["addedAt"].is_string());
+    assert_eq!(second.body["nextCursor"], json!(null), "the last page");
+}
+
+#[tokio::test]
+async fn unknown_groups_and_implicit_roles_are_refused() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let admin = app.admin("admin@example.com").await;
+    app.put_json_as(&admin, "/api/v1/groups/ops", json!({}))
+        .await;
+
+    for (uri, status, code) in [
+        (
+            format!("/api/v1/groups/nobody/members/{}", ada.id),
+            StatusCode::NOT_FOUND,
+            "access.unknown_group",
+        ),
+        (
+            format!("/api/v1/groups/ops/members/{}", Uuid::now_v7()),
+            StatusCode::NOT_FOUND,
+            "access.unknown_user",
+        ),
+        (
+            "/api/v1/groups/ops/roles/wizard".to_owned(),
+            StatusCode::NOT_FOUND,
+            "access.unknown_role",
+        ),
+        (
+            "/api/v1/groups/ops/roles/anonymous".to_owned(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "access.implicit_role",
+        ),
+        (
+            "/api/v1/groups/ops/policies/Missing".to_owned(),
+            StatusCode::NOT_FOUND,
+            "access.unknown_policy",
+        ),
+        (
+            format!("/api/v1/users/{}/policies/Missing", ada.id),
+            StatusCode::NOT_FOUND,
+            "access.unknown_policy",
+        ),
+    ] {
+        let response = app.put_as(&admin, &uri).await;
+        assert_eq!(response.status, status, "{uri}: {response:?}");
+        assert_eq!(response.body["code"], code, "{uri}");
+    }
+    let invalid = app
+        .put_json_as(&admin, "/api/v1/groups/On-Call", json!({}))
+        .await;
+    assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(invalid.body["code"], "access.invalid_group_name");
+}
+
+#[tokio::test]
+async fn groups_and_user_policies_are_managed_over_graphql_too() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let admin = app.admin("admin@example.com").await;
+
+    let written = app
+        .graphql_as(
+            &admin,
+            r#"mutation($id: UUID!, $document: JSON!) {
+                putPolicy(name: "ListEveryone", input: { description: "Lists users.", document: $document }) { name }
+                putGroup(name: "auditors", input: { description: "Audits." }) { name roles }
+                assignGroupRole(group: "auditors", role: "support")
+                attachGroupPolicy(group: "auditors", policy: "ListEveryone")
+                addGroupMember(group: "auditors", userId: $id)
+                attachUserPolicy(userId: $id, policy: "ListEveryone")
+            }"#,
+            json!({
+                "id": ada.id,
+                "document": { "Statement": { "Effect": "Allow", "Action": "users:ListUsers", "Resource": "*" } }
+            }),
+        )
+        .await;
+    assert!(written.get("errors").is_none(), "{written}");
+    assert_eq!(
+        written["data"]["putGroup"],
+        json!({ "name": "auditors", "roles": [] })
+    );
+
+    let read = app
+        .graphql_as(
+            &admin,
+            r#"query($id: UUID!) {
+                groups { name roles policies }
+                groupMembers(group: "auditors", first: 1) { nodes { id addedAt } pageInfo { hasNextPage } }
+                userGroups(userId: $id) { name }
+                userPolicies(userId: $id) { name }
+            }"#,
+            json!({ "id": ada.id }),
+        )
+        .await;
+    assert!(read.get("errors").is_none(), "{read}");
+    assert_eq!(
+        read["data"]["groups"],
+        json!([{ "name": "auditors", "roles": ["support"], "policies": ["ListEveryone"] }])
+    );
+    assert_eq!(
+        read["data"]["groupMembers"]["nodes"][0]["id"],
+        json!(ada.id)
+    );
+    assert_eq!(
+        read["data"]["groupMembers"]["pageInfo"]["hasNextPage"],
+        false
+    );
+    assert_eq!(read["data"]["userGroups"][0]["name"], "auditors");
+    assert_eq!(read["data"]["userPolicies"][0]["name"], "ListEveryone");
+
+    let undone = app
+        .graphql_as(
+            &admin,
+            r#"mutation($id: UUID!) {
+                detachUserPolicy(userId: $id, policy: "ListEveryone")
+                removeGroupMember(group: "auditors", userId: $id)
+                revokeGroupRole(group: "auditors", role: "support")
+                detachGroupPolicy(group: "auditors", policy: "ListEveryone")
+                deleteGroup(name: "auditors")
+            }"#,
+            json!({ "id": ada.id }),
+        )
+        .await;
+    assert!(undone.get("errors").is_none(), "{undone}");
+    assert_eq!(lists_users(&app, &ada).await, StatusCode::FORBIDDEN);
+    let refused = app
+        .graphql_as(
+            &ada,
+            "mutation { putGroup(name: \"mine\", input: {}) { name } }",
+            json!({}),
         )
         .await;
     assert_eq!(

@@ -5,10 +5,14 @@ use axum::{
     http::StatusCode,
     routing::{get, put},
 };
+use kernel::PageRequest;
+use serde::Deserialize;
 use uuid::Uuid;
-use web::{ApiResult, CurrentActor, Json, Path};
+use web::{ApiResult, CurrentActor, Json, PageDto, Path, Query};
 
-use crate::dto::{PolicyDto, PutPolicyRequest, PutRoleRequest, RoleDto};
+use crate::dto::{
+    GroupDto, MemberDto, PolicyDto, PutGroupRequest, PutPolicyRequest, PutRoleRequest, RoleDto,
+};
 
 /// The access REST routes, mounted by `server`. Each needs the action in
 /// brackets, which the built-in `AdministratorAccess` policy allows admins.
@@ -16,7 +20,7 @@ use crate::dto::{PolicyDto, PutPolicyRequest, PutRoleRequest, RoleDto};
 /// - `GET    /api/v1/policies` every policy (`access:ListPolicies`)
 /// - `GET    /api/v1/policies/{name}` one policy (`access:GetPolicy`)
 /// - `PUT    /api/v1/policies/{name}` creates or replaces one (`access:PutPolicy`)
-/// - `DELETE /api/v1/policies/{name}` deletes one that no role uses (`access:DeletePolicy`, 204)
+/// - `DELETE /api/v1/policies/{name}` deletes one attached to no role, group or user (`access:DeletePolicy`, 204)
 /// - `GET    /api/v1/roles` every role and its policies (`access:ListRoles`)
 /// - `PUT    /api/v1/roles/{role}` creates a role or changes its description (`access:PutRole`)
 /// - `DELETE /api/v1/roles/{role}` deletes one (`access:DeleteRole`, 204)
@@ -25,6 +29,20 @@ use crate::dto::{PolicyDto, PutPolicyRequest, PutRoleRequest, RoleDto};
 /// - `GET    /api/v1/users/{id}/roles` the roles a user was given (`access:ListUserRoles`; everyone may list their own)
 /// - `PUT    /api/v1/users/{id}/roles/{role}` gives a user a role (`access:AssignRole`, 204)
 /// - `DELETE /api/v1/users/{id}/roles/{role}` takes it away (`access:RevokeRole`, 204)
+/// - `GET    /api/v1/users/{id}/groups` the groups a user is in (`access:ListUserGroups`; everyone may list their own)
+/// - `GET    /api/v1/users/{id}/policies` the policies attached to a user (`access:ListUserPolicies`; everyone may list their own)
+/// - `PUT    /api/v1/users/{id}/policies/{policy}` attaches one (`access:AttachUserPolicy`, 204)
+/// - `DELETE /api/v1/users/{id}/policies/{policy}` detaches it (`access:DetachUserPolicy`, 204)
+/// - `GET    /api/v1/groups` every group, its roles and policies (`access:ListGroups`)
+/// - `PUT    /api/v1/groups/{group}` creates a group or changes its description (`access:PutGroup`)
+/// - `DELETE /api/v1/groups/{group}` deletes one (`access:DeleteGroup`, 204)
+/// - `GET    /api/v1/groups/{group}/members?limit&after&before` its members, the most recently added first (`access:ListGroupMembers`)
+/// - `PUT    /api/v1/groups/{group}/members/{id}` adds a user (`access:AddGroupMember`, 204)
+/// - `DELETE /api/v1/groups/{group}/members/{id}` removes them (`access:RemoveGroupMember`, 204)
+/// - `PUT    /api/v1/groups/{group}/roles/{role}` gives the group a role (`access:AssignRole`, 204)
+/// - `DELETE /api/v1/groups/{group}/roles/{role}` takes it away (`access:RevokeRole`, 204)
+/// - `PUT    /api/v1/groups/{group}/policies/{policy}` attaches a policy (`access:AttachGroupPolicy`, 204)
+/// - `DELETE /api/v1/groups/{group}/policies/{policy}` detaches it (`access:DetachGroupPolicy`, 204)
 pub fn router(use_cases: AccessUseCases) -> Router {
     Router::new()
         .route("/api/v1/policies", get(list_policies))
@@ -42,6 +60,30 @@ pub fn router(use_cases: AccessUseCases) -> Router {
         .route(
             "/api/v1/users/{id}/roles/{role}",
             put(assign_role).delete(revoke_role),
+        )
+        .route("/api/v1/users/{id}/groups", get(list_user_groups))
+        .route("/api/v1/users/{id}/policies", get(list_user_policies))
+        .route(
+            "/api/v1/users/{id}/policies/{policy}",
+            put(attach_user_policy).delete(detach_user_policy),
+        )
+        .route("/api/v1/groups", get(list_groups))
+        .route(
+            "/api/v1/groups/{group}",
+            put(put_group).delete(delete_group),
+        )
+        .route("/api/v1/groups/{group}/members", get(list_group_members))
+        .route(
+            "/api/v1/groups/{group}/members/{id}",
+            put(add_group_member).delete(remove_group_member),
+        )
+        .route(
+            "/api/v1/groups/{group}/roles/{role}",
+            put(assign_group_role).delete(revoke_group_role),
+        )
+        .route(
+            "/api/v1/groups/{group}/policies/{policy}",
+            put(attach_group_policy).delete(detach_group_policy),
         )
         .with_state(use_cases)
 }
@@ -168,6 +210,178 @@ async fn revoke_role(
     use_cases
         .revoke_role
         .execute(&actor, user_id, &role)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_user_groups(
+    State(use_cases): State<AccessUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path(user_id): Path<Uuid>,
+) -> ApiResult<Json<Vec<GroupDto>>> {
+    let groups = use_cases.list_user_groups.execute(&actor, user_id).await?;
+    Ok(Json(groups.into_iter().map(GroupDto::from).collect()))
+}
+
+async fn list_user_policies(
+    State(use_cases): State<AccessUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path(user_id): Path<Uuid>,
+) -> ApiResult<Json<Vec<PolicyDto>>> {
+    let policies = use_cases
+        .list_user_policies
+        .execute(&actor, user_id)
+        .await?;
+    Ok(Json(policies.into_iter().map(PolicyDto::from).collect()))
+}
+
+async fn attach_user_policy(
+    State(use_cases): State<AccessUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path((user_id, policy)): Path<(Uuid, String)>,
+) -> ApiResult<StatusCode> {
+    use_cases
+        .attach_user_policy
+        .execute(&actor, user_id, &policy)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn detach_user_policy(
+    State(use_cases): State<AccessUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path((user_id, policy)): Path<(Uuid, String)>,
+) -> ApiResult<StatusCode> {
+    use_cases
+        .detach_user_policy
+        .execute(&actor, user_id, &policy)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_groups(
+    State(use_cases): State<AccessUseCases>,
+    CurrentActor(actor): CurrentActor,
+) -> ApiResult<Json<Vec<GroupDto>>> {
+    let groups = use_cases.list_groups.execute(&actor).await?;
+    Ok(Json(groups.into_iter().map(GroupDto::from).collect()))
+}
+
+async fn put_group(
+    State(use_cases): State<AccessUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path(group): Path<String>,
+    Json(request): Json<PutGroupRequest>,
+) -> ApiResult<Json<GroupDto>> {
+    let group = use_cases
+        .put_group
+        .execute(&actor, &group, &request.description)
+        .await?;
+    Ok(Json(group.into()))
+}
+
+async fn delete_group(
+    State(use_cases): State<AccessUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path(group): Path<String>,
+) -> ApiResult<StatusCode> {
+    use_cases.delete_group.execute(&actor, &group).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct ListMembersParams {
+    limit: Option<u32>,
+    after: Option<String>,
+    before: Option<String>,
+}
+
+async fn list_group_members(
+    State(use_cases): State<AccessUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path(group): Path<String>,
+    Query(params): Query<ListMembersParams>,
+) -> ApiResult<Json<PageDto<MemberDto>>> {
+    let page = PageRequest::new(
+        params.limit,
+        params.after.as_deref(),
+        params.before.as_deref(),
+    )?;
+    let members = use_cases
+        .list_group_members
+        .execute(&actor, &group, page)
+        .await?;
+    Ok(Json(PageDto::new(members)))
+}
+
+async fn add_group_member(
+    State(use_cases): State<AccessUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path((group, user_id)): Path<(String, Uuid)>,
+) -> ApiResult<StatusCode> {
+    use_cases
+        .add_group_member
+        .execute(&actor, &group, user_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_group_member(
+    State(use_cases): State<AccessUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path((group, user_id)): Path<(String, Uuid)>,
+) -> ApiResult<StatusCode> {
+    use_cases
+        .remove_group_member
+        .execute(&actor, &group, user_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn assign_group_role(
+    State(use_cases): State<AccessUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path((group, role)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    use_cases
+        .assign_group_role
+        .execute(&actor, &group, &role)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn revoke_group_role(
+    State(use_cases): State<AccessUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path((group, role)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    use_cases
+        .revoke_group_role
+        .execute(&actor, &group, &role)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn attach_group_policy(
+    State(use_cases): State<AccessUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path((group, policy)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    use_cases
+        .attach_group_policy
+        .execute(&actor, &group, &policy)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn detach_group_policy(
+    State(use_cases): State<AccessUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path((group, policy)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    use_cases
+        .detach_group_policy
+        .execute(&actor, &group, &policy)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

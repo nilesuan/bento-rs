@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use access_application::{AccessPorts, AccessUseCases};
-use access_domain::{Catalog, PolicyRepository, PolicySource, RoleRepository};
+use access_domain::{Catalog, GroupRepository, PolicyRepository, PolicySource, RoleRepository};
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
 use anyhow::Context;
 use chrono::TimeDelta;
@@ -203,6 +203,7 @@ struct Adapters {
     email: Arc<dyn EmailSender>,
     policies: Arc<dyn PolicyRepository>,
     roles: Arc<dyn RoleRepository>,
+    groups: Arc<dyn GroupRepository>,
     policy_source: Arc<dyn PolicySource>,
     credentials: Arc<dyn CredentialRepository>,
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
@@ -243,6 +244,7 @@ impl Modules {
             email,
             policies: Arc::new(access.clone()),
             roles: Arc::new(access.clone()),
+            groups: Arc::new(access.clone()),
             policy_source: Arc::new(access),
             credentials: Arc::new(PgCredentialRepository::new(identity.clone())),
             refresh_tokens: Arc::new(PgRefreshTokenRepository::new(identity.clone())),
@@ -285,6 +287,7 @@ impl Modules {
             email,
             policies: Arc::new(access.clone()),
             roles: Arc::new(access.clone()),
+            groups: Arc::new(access.clone()),
             policy_source: Arc::new(access),
             credentials: Arc::new(InMemoryCredentialRepository::default()),
             refresh_tokens: Arc::new(InMemoryRefreshTokenRepository::default()),
@@ -321,6 +324,7 @@ impl Modules {
             AccessPorts {
                 policies: adapters.policies,
                 roles: adapters.roles,
+                groups: adapters.groups,
                 source: adapters.policy_source,
                 users: Arc::new(UsersKnownUsers::new(user_directory.clone())),
                 clock: clock.clone(),

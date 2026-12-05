@@ -6,7 +6,7 @@ Instructions for AI coding agents working in this repository. Codex, Cursor, Cop
 
 bento-rs is a boilerplate for Rust APIs: a **modular monolith** shipped as one binary (`bento`), made of **clean-architecture modules**, serving **REST and GraphQL** from the same use cases.
 
-- `identity` (authentication: sign-up, sign-in, sessions, email verification, password reset; or an identity provider's tokens, such as Firebase, Auth0, Cognito, Entra ID or Okta, over OpenID Connect), `access` (authorization: IAM-style policies, attached to roles), `features` (feature flags: every feature is off until an admin turns it on), `notifications` (email through an outbox, over SMTP or a provider's API: Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend), `files` (uploads: records in Postgres, contents in a directory or S3) and `jobs` (background jobs: retries with backoff, and dead jobs for admins) are building blocks that projects keep.
+- `identity` (authentication: sign-up, sign-in, sessions, email verification, password reset; or an identity provider's tokens, such as Firebase, Auth0, Cognito, Entra ID or Okta, over OpenID Connect), `access` (authorization: IAM-style policies, attached to roles, groups and users), `features` (feature flags: every feature is off until an admin turns it on), `notifications` (email through an outbox, over SMTP or a provider's API: Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend), `files` (uploads: records in Postgres, contents in a directory or S3) and `jobs` (background jobs: retries with backoff, and dead jobs for admins) are building blocks that projects keep.
 - `users` and `orders` are examples that show every pattern, including ownership and policies with conditions. New projects keep and extend `users`, and replace `orders` with their own modules.
 
 Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tracing, OpenTelemetry (OTLP) and Sentry.
@@ -57,7 +57,7 @@ shared/platform/         configuration (env vars), telemetry (stdout, OpenTeleme
                          and cache (the Cache port: memory, Redis), migration runner
 shared/web/              problem-details errors, GraphQL error mapping, Json/Path/Query/Bytes extractors, CurrentActor, PageDto, GraphQL connections, the Costly guard
 modules/identity/        authentication: credentials, sessions, email links, or an identity provider's tokens (OIDC)
-modules/access/          authorization: IAM-style policies, roles, who holds them; implements Authorizer
+modules/access/          authorization: IAM-style policies, roles, groups, who holds them; implements Authorizer
 modules/features/        feature flags: who each feature is on for; implements FeatureFlags
 modules/notifications/   email outbox and delivery: SMTP, or providers' APIs (SMS and push later)
 modules/files/           uploads: records, and contents behind the BlobStore port (directory, S3, memory)
@@ -134,7 +134,7 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 
 1. Declare the action in the checking module's `domain/src/authorization.rs` (`pub const EXPORT_ORDERS: Action = Action::new("orders:ExportOrders");`), add it to `MODULE_ACCESS.actions`, and ask for it in the use case. A new kind of resource goes in `resource_types`, a new fact that policies may test in `condition_keys`.
 2. To let users do it by default, allow it in a built-in policy: a JSON file in `domain/policies/`, listed in `MODULE_ACCESS.policies` with the roles it is attached to (`attach_to`). Every signed-in user holds `authenticated`, and callers without a token `anonymous`. The next startup installs the change. Admins hold `AdministratorAccess`, which allows everything.
-3. The rest is run-time data. Admins write policies (`PUT /api/v1/policies/{name}`), create roles (`PUT /api/v1/roles/{role}`), attach policies to roles (`PUT /api/v1/roles/{role}/policies/{policy}`) and give users roles (`PUT /api/v1/users/{id}/roles/{role}`, or `bento grant-role <email> <role>`). Changes apply from the caller's next request.
+3. The rest is run-time data. Admins write policies (`PUT /api/v1/policies/{name}`) and create roles and groups (`PUT /api/v1/roles/{role}`, `PUT /api/v1/groups/{group}`). They attach policies to roles, groups or users (`PUT /api/v1/roles/{role}/policies/{policy}`, `/api/v1/groups/{group}/policies/{policy}`, `/api/v1/users/{id}/policies/{policy}`). They give roles to users or groups (`PUT /api/v1/users/{id}/roles/{role}`, `/api/v1/groups/{group}/roles/{role}`, or `bento grant-role <email> <role>`), and add users to groups (`PUT /api/v1/groups/{group}/members/{id}`). Changes apply from the caller's next request.
 
 ### Put a feature behind a flag
 

@@ -15,7 +15,7 @@ The [decision records](adr/) explain why each of these choices was made.
 | Module | Purpose | Keep it? |
 | --- | --- | --- |
 | `identity` | **Authentication**: sign-up, sign-in, sessions (access and refresh tokens), email verification, password reset. Or an identity provider keeps the accounts (Firebase, Auth0, Cognito, Entra ID, Okta, Keycloak), and identity checks its tokens. Passwords, tokens and links to providers live here; users live in `users`. | Yes: it is the authentication most APIs need. |
-| `access` | **Authorization**: IAM-style policies, the roles they are attached to, and who holds them. Decides what each caller may do. | Yes. |
+| `access` | **Authorization**: IAM-style policies; the roles, groups and users they are attached to; who holds each role, and who is in each group. Decides what each caller may do. | Yes. |
 | `features` | **Feature flags**: which features are released, and to whom: everyone, a share of users or named users. Every feature is off until an admin turns it on. | Yes. |
 | `notifications` | Sends messages for other modules: email today, over SMTP or through a provider's API (Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend), with room for SMS and push. An outbox makes delivery reliable. | Yes. |
 | `files` | Files that users upload and download. Records live in Postgres; contents live in a directory or in S3 (`FILES_STORAGE`), behind a port. | Yes, if you store files; delete it otherwise. |
@@ -172,7 +172,7 @@ Calls between modules carry no actor: the calling module has already decided tha
 
 ## Security
 
-Authentication (who is calling) happens once per request, at the edge. Authorization (what they may do) happens in the use cases, where the data is, by evaluating the policies of the caller's roles ([ADR 0009](adr/0009-access-module.md)).
+Authentication (who is calling) happens once per request, at the edge. Authorization (what they may do) happens in the use cases, where the data is, by evaluating the policies that apply to the caller: those of its roles, of its groups, and its own ([ADR 0009](adr/0009-access-module.md), [ADR 0024](adr/0024-groups-and-policies-on-users.md)).
 
 ```mermaid
 sequenceDiagram
@@ -205,7 +205,7 @@ sequenceDiagram
   - `authorizer.authorize_or_hide(actor, &request, UserError::NotFound.into())` for data that belongs to someone: a caller who may not see it gets the resource's own 404, so that nobody can tell another person's data from missing data;
   - `authorizer.authorize_or_hide_unless_readable(actor, &request, read, hidden)` for changing someone's data: a caller who may read it but not change it gets a 403, and anyone else its 404;
   - a request carries the facts that policies test: `on_order(GET_ORDER, &order)` adds the order's customer, status and total.
-- **Policies** are JSON documents in the grammar of AWS IAM: who may do what to which resources, under which conditions. A policy applies to the roles it is attached to. Everything is denied unless a statement allows it, and a statement that denies it wins over any that allows it. Every signed-in user holds this one, through `authenticated`:
+- **Policies** are JSON documents in the grammar of AWS IAM: who may do what to which resources, under which conditions. A policy applies to the roles, groups and users it is attached to. Everything is denied unless a statement allows it, and a statement that denies it wins over any that allows it. Every signed-in user holds this one, through `authenticated`:
 
 ```json
 {
@@ -235,19 +235,21 @@ Operators: `StringEquals`, `StringNotEquals`, `StringEqualsIgnoreCase`, `StringN
 | Condition key | Value |
 | --- | --- |
 | `principal:Id` | the caller's user id; absent for anonymous callers |
-| `principal:Role` | every role the caller holds, implicit ones included |
+| `principal:Role` | every role the caller holds, implicit ones and its groups' included |
+| `principal:Group` | every group the caller is in; absent when it is in none |
 | `request:CurrentTime` | the time of the request |
 | `request:SourceIp` | the caller's address, when it is known |
 | `orders:CustomerId` | the customer whose order it is, whose orders are listed, or who places one |
 | `orders:Status` | `PLACED` or `CANCELLED` |
 | `orders:TotalCents` | the order's total, in cents |
-| `access:PolicyName` | the policy being attached to or detached from a role |
+| `access:PolicyName` | the policy being attached to or detached from a role, a group or a user |
+| `access:GroupName` | the group being given a role or losing one; absent when the role is a user's |
 | `files:OwnerId` | the owner of the file, whose files are listed, or who uploads one |
 | `files:ContentType` | the file's media type without parameters, lowercased: `image/png` |
 | `files:Size` | the size of the file's content, in bytes |
 | `jobs:Kind` | the kind of a dead job, such as `files:DeleteContent`, or of those listed |
 
-The first four are global: the authorizer sets them, and a use case cannot forge them.
+The first five are global: the authorizer sets them, and a use case cannot forge them.
 
 | Module | Actions | Resources |
 | --- | --- | --- |
@@ -256,10 +258,12 @@ The first four are global: the authorizer sets them, and a use case cannot forge
 | `files` | `UploadFile`, `GetFile` (the record and the content), `ListFiles`, `DeleteFile` | `files:file/<id>` |
 | `features` | `ListFeatures`, `UpdateFeature`, `ListEnabledFeatures` | `features:feature/<name>` |
 | `jobs` | `ListDeadJobs`, `GetDeadJob`, `RetryDeadJob`, `DeleteDeadJob` | `jobs:dead-job/<id>` |
-| `access` | `ListPolicies`, `GetPolicy`, `PutPolicy`, `DeletePolicy`, `ListRoles`, `PutRole`, `DeleteRole`, `AttachRolePolicy`, `DetachRolePolicy`, `AssignRole`, `RevokeRole`, `ListUserRoles` | `access:policy/<name>`, `access:role/<name>`; `ListUserRoles` acts on `users:user/<id>` |
+| `access` | `ListPolicies`, `GetPolicy`, `PutPolicy`, `DeletePolicy`, `ListRoles`, `PutRole`, `DeleteRole`, `AttachRolePolicy`, `DetachRolePolicy`, `AssignRole`, `RevokeRole`, `ListUserRoles`, `ListGroups`, `PutGroup`, `DeleteGroup`, `ListGroupMembers`, `AddGroupMember`, `RemoveGroupMember`, `AttachGroupPolicy`, `DetachGroupPolicy`, `ListUserGroups`, `ListUserPolicies`, `AttachUserPolicy`, `DetachUserPolicy` | `access:policy/<name>`, `access:role/<name>`, `access:group/<name>`; the `User` actions act on `users:user/<id>` |
 
 - **Modules declare what they can be asked.** Each module lists its actions, resource types and condition keys, and the policies it ships, in `domain/src/authorization.rs` (`MODULE_ACCESS`), with the policy documents in `domain/policies/`. A policy is checked against these lists when it is written: an unknown action, resource type or condition key is a 422 (`access.invalid_policy`) that names the statement.
-- **Roles** are held by users. Every signed-in user also holds `authenticated`, and every caller without a token `anonymous`; nobody can be given or lose these two.
+- **Roles** are held by users and by groups. Every signed-in user also holds `authenticated`, and every caller without a token `anonymous`; nobody, and no group, can be given or lose these two.
+- **Groups** hold users. A member holds the group's roles, and the group's policies apply to it. Groups do not nest, and none ships with the code. Giving a role to a group takes `access:AssignRole` on the role, as giving it to a user does. Adding a member gives them everything the group holds.
+- **A policy attached to a user** applies to that user alone. Roles and groups name what people do, and suit most grants; a policy on one user suits an exception.
 
 | Role | Held by | Policies |
 | --- | --- | --- |
@@ -271,8 +275,8 @@ The first four are global: the authorizer sets them, and a use case cannot forge
 | Built-in policy | Allows |
 | --- | --- |
 | `AdministratorAccess` | everything |
-| `AccessReadOnlyAccess` | reading policies, roles and who holds them (attached to no role) |
-| `AccessSelfService` | reading your own roles |
+| `AccessReadOnlyAccess` | reading policies, roles and groups, and who holds them (attached to no role) |
+| `AccessSelfService` | reading your own roles, groups and policies |
 | `UsersSelfService` | reading yourself |
 | `UsersReadOnlyAccess` | reading and listing any user |
 | `OrdersSelfService` | placing, reading, listing and cancelling your own orders |
@@ -286,8 +290,8 @@ The first four are global: the authorizer sets them, and a use case cannot forge
 | `JobsReadOnlyAccess` | seeing the jobs that died, their payloads and why (attached to no role: payloads can name people) |
 | `JobsFullAccess` | seeing, retrying and deleting the jobs that died (attached to no role) |
 
-- **Built-ins come from the code.** At startup, `InstallBuiltIns` creates the built-in roles and policies that are new, updates those the code changed, and detaches and deletes policies the code dropped. The API cannot change or delete them. Admins create their own roles and policies, and attach any policy to any role, through `/api/v1/policies` and `/api/v1/roles` or GraphQL.
-- **Changes apply at once.** The authorizer reads the caller's roles and policies on each request, so giving or taking a role, or changing a policy, applies from the caller's next request.
+- **Built-ins come from the code.** At startup, `InstallBuiltIns` creates the built-in roles and policies that are new, and updates those the code changed. It detaches a policy that the code dropped from every role, group and user, and deletes it. The API cannot change or delete them. Admins create their own roles, groups and policies, and attach any policy to any role, group or user, through `/api/v1/policies`, `/api/v1/roles`, `/api/v1/groups` and `/api/v1/users/{id}/policies`, or GraphQL.
+- **Changes apply at once.** The authorizer reads the caller's groups, roles and policies on each request. So giving or taking a role, adding or removing a member, or changing a policy applies from the caller's next request.
 - **The first admin** is made from the command line: `bento grant-role <email> admin` (`cargo run -p server -- grant-role …` in development). If admins lock themselves out, `bento attach-policy admin AdministratorAccess` or `bento detach-policy admin <policy>` is the way back.
 
 ## Feature flags
@@ -385,7 +389,7 @@ flowchart LR
 ```
 
 - **Databases.** A module's schema and migration history are in the central database (`DATABASE_URL`), or in its own (`<MODULE>_DATABASE_URL`). Moving a module to its own database changes nothing in its code, because no module queries another's tables (rule 4 of AGENTS.md); its migrations run there.
-- **Writer and reader.** Postgres adapters take a `platform::database::Database`. Writes, and reads that must see them, go to `writer()`. Reads that may be a moment behind go to `reader()`: today, the lists of users, orders, files and dead jobs. The reader is `DATABASE_READ_URL`, a replica such as an Aurora reader endpoint, if it is set; a module with its own database reads from it, or from `<MODULE>_DATABASE_READ_URL`. With no replica, the reader is the writer. A replica that lags means a new order can be missing from a list for that long; reads that decide what a caller may do never use it.
+- **Writer and reader.** Postgres adapters take a `platform::database::Database`. Writes, and reads that must see them, go to `writer()`. Reads that may be a moment behind go to `reader()`: today, the lists of users, orders, files, dead jobs and a group's members. The reader is `DATABASE_READ_URL`, a replica such as an Aurora reader endpoint, if it is set; a module with its own database reads from it, or from `<MODULE>_DATABASE_READ_URL`. With no replica, the reader is the writer. A replica that lags means a new order can be missing from a list for that long; reads that decide what a caller may do never use it.
 - **Pools.** There is one pool, of `DATABASE_MAX_CONNECTIONS`, per distinct URL, so modules on the same database share it, whatever variable names it.
 - **Caches.** `platform::cache::Cache` is a port: bytes under keys, each with a time to live. Without `CACHE_URL`, each module caches in the process's memory (`MemoryCache`). With it, modules share a server with the Redis protocol (`RedisCache`: Redis, Valkey, ElastiCache, MemoryDB), reading from `CACHE_READ_URL` if set, and keys are prefixed with the module's name, so modules never see each other's entries. A module can have its own: `<MODULE>_CACHE_URL`, `<MODULE>_CACHE_READ_URL`.
 - **A cache may forget anything.** An adapter that caches treats a failed cache like a miss and answers from its source. A Redis command has 500 ms. After a failure, the cache is skipped for 5 s; then one command tries it, and the others are skipped until it answers. So an outage costs requests almost nothing. It is logged when it starts and when it ends. The example is `orders_infrastructure::CachedCustomerDirectory`: it remembers in orders' cache which customers exist, so placing orders asks the users module once per customer, and it passes the same contract as the directory it wraps.
@@ -458,7 +462,7 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 | `GET` | `/api/v1/policies` | `access:ListPolicies` | List policies |
 | `GET` | `/api/v1/policies/{name}` | `access:GetPolicy` | Get a policy |
 | `PUT` | `/api/v1/policies/{name}` | `access:PutPolicy` | Create a policy, or replace its description and document |
-| `DELETE` | `/api/v1/policies/{name}` | `access:DeletePolicy` | Delete a policy that no role uses (204) |
+| `DELETE` | `/api/v1/policies/{name}` | `access:DeletePolicy` | Delete a policy that is attached to no role, group or user (204) |
 | `GET` | `/api/v1/roles` | `access:ListRoles` | List roles and their policies |
 | `PUT` | `/api/v1/roles/{role}` | `access:PutRole` | Create a role, or change its description |
 | `DELETE` | `/api/v1/roles/{role}` | `access:DeleteRole` | Delete a role; its holders lose it (204) |
@@ -467,6 +471,20 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 | `GET` | `/api/v1/users/{id}/roles` | `access:ListUserRoles`: yours | A user's roles |
 | `PUT` | `/api/v1/users/{id}/roles/{role}` | `access:AssignRole` | Give a user a role (204) |
 | `DELETE` | `/api/v1/users/{id}/roles/{role}` | `access:RevokeRole` | Take it away (204) |
+| `GET` | `/api/v1/users/{id}/groups` | `access:ListUserGroups`: yours | A user's groups |
+| `GET` | `/api/v1/users/{id}/policies` | `access:ListUserPolicies`: yours | The policies attached to a user |
+| `PUT` | `/api/v1/users/{id}/policies/{policy}` | `access:AttachUserPolicy` | Attach a policy to a user (204) |
+| `DELETE` | `/api/v1/users/{id}/policies/{policy}` | `access:DetachUserPolicy` | Detach it (204) |
+| `GET` | `/api/v1/groups` | `access:ListGroups` | List groups, with their roles and policies |
+| `PUT` | `/api/v1/groups/{group}` | `access:PutGroup` | Create a group, or change its description |
+| `DELETE` | `/api/v1/groups/{group}` | `access:DeleteGroup` | Delete a group; its members lose what it gave them (204) |
+| `GET` | `/api/v1/groups/{group}/members?limit&after&before` | `access:ListGroupMembers` | A page of a group's members, the most recently added first ([Lists](#lists)) |
+| `PUT` | `/api/v1/groups/{group}/members/{id}` | `access:AddGroupMember` | Add a user to a group (204) |
+| `DELETE` | `/api/v1/groups/{group}/members/{id}` | `access:RemoveGroupMember` | Take them out (204) |
+| `PUT` | `/api/v1/groups/{group}/roles/{role}` | `access:AssignRole` | Give a group a role (204) |
+| `DELETE` | `/api/v1/groups/{group}/roles/{role}` | `access:RevokeRole` | Take it away (204) |
+| `PUT` | `/api/v1/groups/{group}/policies/{policy}` | `access:AttachGroupPolicy` | Attach a policy to a group (204) |
+| `DELETE` | `/api/v1/groups/{group}/policies/{policy}` | `access:DetachGroupPolicy` | Detach it (204) |
 | `POST` | `/api/v1/orders` | `orders:PlaceOrder`: for yourself | Place an order for the caller |
 | `GET` | `/api/v1/orders?customerId&limit&after&before` | `orders:ListOrders`: yours | A page of a customer's orders (the caller's by default) |
 | `GET` | `/api/v1/orders/{id}` | `orders:GetOrder`: yours | Get an order |
@@ -509,7 +527,7 @@ A list that grows with use comes a page at a time, newest first, paged by keyset
 
 - **Errors.** A cursor that no page gave fails with `page.invalid_cursor`, as do `after` and `before` sent together. A limit out of range fails with `page.invalid_limit`. Both are 422 over REST and `BAD_USER_INPUT` in GraphQL.
 - **Cursors are opaque.** Clients send back what they were given. A cursor is not a secret: it holds where its item is in the list, which the page shows anyway.
-- **What is not paged.** There are no page numbers and no total counts. Policies, roles and feature flags come whole, as admins write them and they stay small.
+- **What is not paged.** There are no page numbers and no total counts. Policies, roles, groups and feature flags come whole, as admins write them and they stay small. A group's members come a page at a time.
 
 Middleware, outermost first: a request ID (`x-request-id`, generated when absent and echoed in the response), a span per request, named after its route, that continues the caller's trace, carries the request ID and is measured ([Telemetry](#telemetry)), a timeout (`APP_REQUEST_TIMEOUT_SECS`, answered with 503), and the resolution of the caller from the access token (`server/src/auth.rs`).
 

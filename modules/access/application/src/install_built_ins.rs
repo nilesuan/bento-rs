@@ -16,7 +16,7 @@ use kernel::{AppError, BuiltInPolicy, Clock};
 ///   `attach_to` roles then, and only then, so a policy an admin detached
 ///   stays detached. A policy whose description or document changed in the
 ///   code is updated. One that is no longer in the code is detached from
-///   every role and deleted.
+///   every role, group and principal, and deleted.
 /// - A role or a policy that an admin made under a built-in name stops the
 ///   install: taking it over could silently widen what its holders may do.
 #[derive(Clone)]
@@ -148,12 +148,8 @@ impl InstallBuiltIns {
         if retired.is_empty() {
             return Ok(());
         }
-        let roles = self.roles.list().await?;
         for name in retired {
-            for role in roles.iter().filter(|role| role.policies().contains(&name)) {
-                self.roles.detach(role.name(), &name).await?;
-            }
-            self.policies.delete(&name).await?;
+            self.policies.retire(&name).await?;
             report.removed.push(authorization::policy(name.as_str()));
         }
         Ok(())
