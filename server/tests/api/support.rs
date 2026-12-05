@@ -130,7 +130,16 @@ impl TestApp {
         Self::with_settings(&Settings::for_tests().with_provider(provider.settings())).await
     }
 
+    /// The app, stopping each request after `request_timeout`.
+    pub async fn with_request_timeout(request_timeout: Duration) -> Self {
+        Self::build(&Settings::for_tests(), request_timeout).await
+    }
+
     async fn with_settings(settings: &Settings) -> Self {
+        Self::build(settings, Duration::from_secs(30)).await
+    }
+
+    async fn build(settings: &Settings, request_timeout: Duration) -> Self {
         let mailbox = InMemoryMailbox::default();
         let modules =
             Modules::in_memory_with(settings, Arc::new(mailbox.clone()), Arc::new(SystemClock))
@@ -139,7 +148,7 @@ impl TestApp {
         let router = App {
             modules: modules.clone(),
             resources: None,
-            request_timeout: Duration::from_secs(30),
+            request_timeout,
             client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
             max_upload_bytes: MAX_UPLOAD_BYTES,
         }
