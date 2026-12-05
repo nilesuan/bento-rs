@@ -12,8 +12,10 @@ pub enum AccessError {
     /// The reason says where the document is wrong and how.
     #[error("invalid policy document: {0}")]
     InvalidPolicy(String),
-    #[error("descriptions are at most 1000 characters")]
-    DescriptionTooLong,
+    #[error(
+        "descriptions are at most 1000 characters, with no control character but line breaks and tabs"
+    )]
+    InvalidDescription,
     #[error("role not found")]
     UnknownRole,
     #[error("policy not found")]
@@ -58,7 +60,7 @@ impl From<AccessError> for AppError {
                 AppError::validation("access.invalid_policy_name", message)
             }
             AccessError::InvalidPolicy(_) => AppError::validation("access.invalid_policy", message),
-            AccessError::DescriptionTooLong => {
+            AccessError::InvalidDescription => {
                 AppError::validation("access.invalid_description", message)
             }
             AccessError::UnknownRole => AppError::not_found("access.unknown_role", message),

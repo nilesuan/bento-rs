@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use lettre::{
-    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+    Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
     message::{Mailbox, header::ContentType},
 };
 use notifications_domain::{DeliveryError, Email, EmailSender};
@@ -54,11 +54,16 @@ impl SmtpEmailSender {
 #[async_trait]
 impl EmailSender for SmtpEmailSender {
     async fn send(&self, email: &Email, deadline: std::time::Instant) -> Result<(), DeliveryError> {
-        let to: Mailbox = email
-            .to()
-            .as_str()
-            .parse()
-            .map_err(|err| DeliveryError::permanent(format!("invalid recipient: {err}")))?;
+        // A bare address, never a mailbox with a display name: what the
+        // domain checked is the one address the email goes to.
+        let to = Mailbox::new(
+            None,
+            email
+                .to()
+                .as_str()
+                .parse::<Address>()
+                .map_err(|err| DeliveryError::permanent(format!("invalid recipient: {err}")))?,
+        );
         let message = Message::builder()
             .from(self.from.clone())
             .to(to)

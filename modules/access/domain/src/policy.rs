@@ -36,11 +36,14 @@ impl fmt::Display for PolicyName {
 /// The longest description a policy or a role may have, in characters.
 pub const MAX_DESCRIPTION_CHARS: usize = 1_000;
 
+/// At most [`MAX_DESCRIPTION_CHARS`], and no control character but line
+/// breaks and tabs: Postgres cannot store a NUL, and the rest are never text.
 pub(crate) fn check_description(description: &str) -> Result<(), AccessError> {
-    if description.chars().count() <= MAX_DESCRIPTION_CHARS {
+    let allowed = |c: char| !c.is_control() || matches!(c, '\n' | '\r' | '\t');
+    if description.chars().count() <= MAX_DESCRIPTION_CHARS && description.chars().all(allowed) {
         Ok(())
     } else {
-        Err(AccessError::DescriptionTooLong)
+        Err(AccessError::InvalidDescription)
     }
 }
 
@@ -242,7 +245,7 @@ mod tests {
 
         assert_eq!(
             Policy::create(PolicyName::parse("P").unwrap(), &long, document("*"), at(0)),
-            Err(AccessError::DescriptionTooLong)
+            Err(AccessError::InvalidDescription)
         );
     }
 }
