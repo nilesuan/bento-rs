@@ -248,6 +248,29 @@ impl PolicyRepository for PgAccessStore {
         Ok(())
     }
 
+    async fn install(&self, policy: &Policy, roles: &[RoleName]) -> Result<(), AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        sqlx::query(
+            "INSERT INTO access.policies (name, description, document, built_in, created_at, updated_at) \
+             VALUES ($1, $2, $3::json, $4, $5, $6)",
+        )
+        .bind(policy.name().as_str())
+        .bind(policy.description())
+        .bind(policy.document().to_value().to_string())
+        .bind(policy.is_built_in())
+        .bind(policy.created_at())
+        .bind(policy.updated_at())
+        .execute(&mut *tx).await.map_err(AppError::internal)?;
+        for role in roles {
+            sqlx::query(
+                "INSERT INTO access.role_policies (role, policy, attached_at) VALUES ($1, $2, $3) ON CONFLICT \
+                 DO NOTHING",
+            )
+                .bind(role.as_str()).bind(policy.name().as_str()).bind(policy.created_at()).execute(&mut *tx).await.map_err(foreign_key)?;
+        }
+        tx.commit().await.map_err(AppError::internal)
+    }
+
     async fn delete(&self, name: &PolicyName) -> Result<(), AppError> {
         sqlx::query("DELETE FROM access.policies WHERE name = $1")
             .bind(name.as_str())

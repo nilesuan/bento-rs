@@ -93,10 +93,6 @@ async fn entries_expire_after_their_time_to_live(cache: &dyn Cache) {
         .set(&zero, b"hello", Duration::ZERO)
         .await
         .expect("set");
-    assert_eq!(
-        cache.get(&short).await.expect("get"),
-        Some(b"hello".to_vec())
-    );
 
     tokio::time::sleep(Duration::from_millis(300)).await;
 

@@ -33,7 +33,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - the same rules for agents, in AGENTS.md;
   - `cargo xtask migrations`, which fails on an edited merged migration, and on a new one that would break or block the running release. CI runs it in a new job, Migrations.
 
-  A project made from an earlier commit copies `xtask/src/migrations.rs`, `xtask/tests/migrations.rs`, the `migrations` command in `xtask/src/main.rs`, and the Migrations job of `.github/workflows/ci.yml`. Its branch protection then requires that job too.
+  A project made from an earlier commit copies `xtask/src/migrations.rs`, `xtask/tests/migrations.rs`, the `migrations` command in `xtask/src/main.rs`, and the Migrations job of `.github/workflows/ci.yml`. It adds `pub mod migrations;` to `xtask/src/lib.rs`, and makes `git` in `xtask/src/affected.rs` `pub(crate)`, since the new module calls it. Its branch protection then requires that job too.
 - **Groups, and policies attached to groups and users** (#23, [ADR 0024](docs/adr/0024-groups-and-policies-on-users.md)):
   - groups hold users, and are given roles and policies, which apply to their members from their next request;
   - a policy can be attached to one user, for an exception;
@@ -43,18 +43,19 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 ### Changed
 
-- **The minimum Rust version is 1.94.1** (#21), so the AWS SDK crates move to their newest releases, `aws-config` 1.13.4 and `aws-sdk-sqs` 1.123.0 ([ADR 0023](docs/adr/0023-minimum-rust-1-94-1.md)). CI's minimum-version job reads the version from `Cargo.toml`, and is named "Minimum Rust version", without the number. Someone on Rust 1.94.0 runs `rustup update`.
+- **The minimum Rust version is 1.94.1** (#21), so the AWS SDK crates move to their newest releases, `aws-config` 1.13.4 and `aws-sdk-sqs` 1.123.0 ([ADR 0023](docs/adr/0023-minimum-rust-1-94-1.md)). CI's minimum-version job reads the version from `Cargo.toml`, and is named "Minimum Rust version", without the number. A project on a tracking toolchain, such as `stable`, gets a new enough compiler with `rustup update`. One pinned to 1.94.0, in `rust-toolchain.toml`, CI or a Dockerfile, changes the pin to 1.94.1 or later: `rustup update` leaves a pinned version as it is.
 
 ### Fixed
 
 - **The image's base** (#18): both stages are Debian 13, `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot`, since distroless no longer updates its Debian 12 images ([KI-01](docs/product/known-issues.md)). A project made from an earlier commit changes the two `FROM` lines of its Dockerfile.
 
-- **The example `AUTH_JWT_SECRET` is refused** (#19): the server does not start with the secret `.env.example` used to hold, since anyone could sign tokens with it, and `.env.example` now holds none ([KI-11](docs/product/known-issues.md)). The quick start writes a generated secret to `.env`. A project that still uses the old example sets its own: the server says how.
+- **The example `AUTH_JWT_SECRET` is refused** (#19): the server does not start with the secret `.env.example` used to hold, since anyone could sign tokens with it, and `.env.example` now holds none ([KI-11](docs/product/known-issues.md)). The quick start writes a generated secret to `.env`. Projects copied from an earlier template must port the validation from [`JwtAccessTokens::new`](modules/identity/infrastructure/src/jwt.rs) to their JWT constructor so it rejects the published example at startup even if their configuration changes later. Replace the example with a generated secret wherever it is still configured.
 
 - **Limits on `/graphql`** (#20) ([KI-10](docs/product/known-issues.md)):
   - it reads a JSON body of up to 2 MB, and a batch of up to 10 operations; past either it answers 413, and a body that is not a GraphQL request gets a 422, all as problem details, as over REST;
   - one HTTP request runs one field that checks a password or sends an email, whatever its aliases and batch, so a rate limit per request holds for GraphQL as it does for REST;
-  - a client that batched more than 10 operations, or ran two such fields in one request, splits them. Multipart GraphQL requests are no longer read: no field takes a file.
+  - a client that batched more than 10 operations, or ran two such fields in one request, splits them. A refused field does not undo the fields before it in the same request: an email sent or a password changed stays so, even when the error hides their result, so check what happened before sending again, and send the refused field alone. Multipart GraphQL requests are no longer read: no field takes a file;
+  - projects copied from an earlier template port it from four places: `shared/web/src/costly.rs` (the `Costly` guard and `CostlyCalls`, exported from `shared/web/src/lib.rs`); the `graphql` handler in `server/src/app.rs`, which reads the body with `web::Bytes`, refuses a batch over `MAX_BATCH`, and gives each request a fresh `CostlyCalls`; `server/src/graphql.rs`, for the limits; and `#[graphql(guard = "Costly")]` on every field that hashes or checks a password or sends an email, as in `modules/identity/api/src/graphql.rs`.
 
 ### Required action
 

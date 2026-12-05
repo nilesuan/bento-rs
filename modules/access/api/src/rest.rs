@@ -291,7 +291,8 @@ async fn delete_group(
 
 #[derive(Debug, Deserialize)]
 struct ListMembersParams {
-    limit: Option<u32>,
+    /// As sent, so that any value out of range is `page.invalid_limit`.
+    limit: Option<String>,
     after: Option<String>,
     before: Option<String>,
 }
@@ -303,7 +304,7 @@ async fn list_group_members(
     Query(params): Query<ListMembersParams>,
 ) -> ApiResult<Json<PageDto<MemberDto>>> {
     let page = PageRequest::new(
-        params.limit,
+        params.limit.as_deref(),
         params.after.as_deref(),
         params.before.as_deref(),
     )?;

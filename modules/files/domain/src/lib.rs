@@ -15,6 +15,6 @@ mod file;
 pub mod jobs;
 mod ports;
 
-pub use error::FileError;
+pub use error::{FileError, FileInsertNotSaved};
 pub use file::{BlobKey, ContentType, File, FileId, FileName, OwnerId};
 pub use ports::{BlobStore, FileRepository};

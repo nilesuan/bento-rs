@@ -276,6 +276,8 @@ impl Modules {
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
         let access = InMemoryAccessStore::default();
+        let credentials = InMemoryCredentialRepository::default();
+        let refresh = InMemoryRefreshTokenRepository::default();
         let adapters = Adapters {
             users: Arc::new(InMemoryUserRepository::default()),
             orders: Arc::new(InMemoryOrderRepository::default()),
@@ -289,9 +291,9 @@ impl Modules {
             roles: Arc::new(access.clone()),
             groups: Arc::new(access.clone()),
             policy_source: Arc::new(access),
-            credentials: Arc::new(InMemoryCredentialRepository::default()),
-            refresh_tokens: Arc::new(InMemoryRefreshTokenRepository::default()),
-            one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::default()),
+            credentials: Arc::new(credentials.clone()),
+            refresh_tokens: Arc::new(refresh.clone()),
+            one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::new(credentials, refresh)),
             passwords: Arc::new(Argon2PasswordHasher::insecure_fast()),
             external_identities: Arc::new(InMemoryExternalIdentityRepository::default()),
             job_queue: Arc::new(InMemoryJobQueue::default()),
@@ -485,7 +487,8 @@ pub fn migrations() -> [(&'static str, &'static Migrator); 8] {
 }
 
 /// The name of every module, for the configuration to find each one's
-/// database and cache.
-pub fn module_names() -> [&'static str; 8] {
-    migrations().map(|(name, _)| name)
+/// database and cache. A `Vec`, so that only `migrations()` says how many
+/// modules there are.
+pub fn module_names() -> Vec<&'static str> {
+    migrations().iter().map(|(name, _)| *name).collect()
 }

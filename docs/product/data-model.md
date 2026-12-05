@@ -91,8 +91,8 @@ The migrations hold every type, null rule, check and index: [users](../../module
 - **How (sqlx 0.9.1).** An advisory lock makes instances take turns. The schema and history table are created if missing, so the login needs the right to create schemas. An applied migration that changed or is missing from the binary stops the run. Each migration runs in its own transaction.
 - **A merged migration is never edited** ([NFR-11](nonfunctional-requirements.md)): an edit fails every later run with a checksum error. Since #22, CI's Migrations job fails a pull request that edits one, and checks each new one against the [rules for changing the schema](../guides/change-the-database-schema.md).
 - **Existing and proposed versions.** The nine migrations above create tables and indexes only. None is proposed for 0.1.0.
-- **Expand, backfill, cutover and removal:** N/A: no migration has changed existing data yet, and no rule exists. Removing a module leaves its schema in place.
-- **Mixed versions:** no rule; [finding 3](#findings-from-reading-the-code) says what the code does.
+- **Expand, backfill, cutover and removal:** since #22, the [guide to changing the schema](../guides/change-the-database-schema.md#common-changes): expand in one release, backfill from a job in batches, switch reads once the backfill is done, and remove in a release after the one that stopped using the old shape. No migration has changed existing data yet. Removing a module leaves its schema in place.
+- **Mixed versions:** since #22, a migration must leave the running release working, during the rollout and after a rollback ([the rules](../guides/change-the-database-schema.md#the-rules)), and `cargo xtask migrations` checks what it can of that. [Finding 3](#findings-from-reading-the-code) says what the code does.
 - **Validation:** only the migrator's checks. `/health/ready` checks that the databases answer, not their schema.
 - **Failure:** a failed migration is rolled back and stops the command, naming the module; modules before it stay migrated. There are no down migrations: recovery is forward, or a restore.
 - **Backups before migrating:** the project's decision.
