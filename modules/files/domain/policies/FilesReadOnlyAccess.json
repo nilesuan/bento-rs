@@ -5,7 +5,7 @@
       "Sid": "ReadAnyFile",
       "Effect": "Allow",
       "Action": ["files:GetFile", "files:ListFiles"],
-      "Resource": "files:file/*"
+      "Resource": "urn:bento::files:file/*"
     }
   ]
 }

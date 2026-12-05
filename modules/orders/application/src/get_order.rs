@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::OrderView;
 
-/// Fetches one order. Needs `orders:GetOrder` on `orders:order/<id>`, with
+/// Fetches one order. Needs `orders:GetOrder` on `urn:bento::orders:order/<id>`, with
 /// the order's facts in the request: customers read their own through
 /// `OrdersSelfService`. An order the caller may not read is
 /// `orders.not_found`, like one that does not exist.

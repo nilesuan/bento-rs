@@ -7,10 +7,10 @@ use aws_sdk_sqs::{
     types::{Message, MessageSystemAttributeName},
 };
 use chrono::{DateTime, TimeDelta, Utc};
-use jobs_domain::{ClaimedJob, JobId, JobQueue, Lease, QueuedJob};
+use jobs_domain::{ClaimedJob, JobQueue, Lease, QueuedJob};
 use kernel::{AppError, Clock};
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+
+use crate::message::Body;
 
 /// The longest SQS delays a message before it can be received: 15 minutes.
 const LONGEST_DELAY_SECS: i64 = 900;
@@ -137,17 +137,10 @@ impl SqsJobQueue {
             })
             .and_then(|count| count.parse::<u32>().ok())
             .unwrap_or(1);
-        let job = QueuedJob::restore(
-            JobId::from_uuid(body.id),
-            body.kind,
-            body.payload,
-            lease_until,
-            body.tries.saturating_add(handed_out),
-            body.enqueued_at,
-            body.last_error,
-            body.trace,
-        );
-        Ok(Some(ClaimedJob::new(job, Lease::new(receipt))))
+        Ok(Some(ClaimedJob::new(
+            body.into_job(lease_until, handed_out),
+            Lease::new(receipt),
+        )))
     }
 }
 
@@ -240,39 +233,6 @@ impl JobQueue for SqsJobQueue {
     }
 }
 
-/// A job, as its message holds it.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Body {
-    id: Uuid,
-    kind: String,
-    payload: String,
-    run_at: DateTime<Utc>,
-    /// The tries made before the message was sent. SQS counts those since.
-    tries: u32,
-    enqueued_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    trace: Option<String>,
-}
-
-impl Body {
-    /// `job`, due at `run_at` after the tries it has had.
-    fn of(job: &QueuedJob, run_at: DateTime<Utc>, last_error: Option<&str>) -> Self {
-        Self {
-            id: job.id().as_uuid(),
-            kind: job.kind().to_owned(),
-            payload: job.payload().to_owned(),
-            run_at,
-            tries: job.attempts(),
-            enqueued_at: job.enqueued_at(),
-            last_error: last_error.map(str::to_owned),
-            trace: job.trace().map(str::to_owned),
-        }
-    }
-}
-
 /// `wait`, in the whole seconds SQS counts in, rounded up, so that a
 /// message never arrives before its time.
 fn whole_secs(wait: TimeDelta) -> i64 {
@@ -333,32 +293,5 @@ mod tests {
             [0, 0, 1, 3, 3]
         );
         assert_eq!(hidden(13 * 60 * 60 * 1_000), 43_200);
-    }
-
-    #[test]
-    fn a_message_holds_the_job_and_its_tries() {
-        let enqueued = DateTime::UNIX_EPOCH;
-        let job = QueuedJob::restore(
-            JobId::from_uuid(Uuid::nil()),
-            "files:DeleteContent".to_owned(),
-            r#"{"key":"files/1"}"#.to_owned(),
-            enqueued,
-            3,
-            enqueued,
-            None,
-            None,
-        );
-
-        let text = serde_json::to_string(&Body::of(&job, enqueued, Some("down"))).unwrap();
-
-        assert_eq!(
-            text,
-            r#"{"id":"00000000-0000-0000-0000-000000000000","kind":"files:DeleteContent","payload":"{\"key\":\"files/1\"}","runAt":"1970-01-01T00:00:00Z","tries":3,"enqueuedAt":"1970-01-01T00:00:00Z","lastError":"down"}"#
-        );
-        let read: Body = serde_json::from_str(&text).unwrap();
-        assert_eq!(
-            (read.tries, read.last_error.as_deref(), read.trace),
-            (3, Some("down"), None)
-        );
     }
 }

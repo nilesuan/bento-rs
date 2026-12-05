@@ -2,10 +2,14 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "SeeYourOwnRoles",
+      "Sid": "SeeWhatYouHold",
       "Effect": "Allow",
-      "Action": "access:ListUserRoles",
-      "Resource": "users:user/${principal:Id}"
+      "Action": [
+        "access:ListUserRoles",
+        "access:ListUserGroups",
+        "access:ListUserPolicies"
+      ],
+      "Resource": "urn:bento::users:user/${principal:Id}"
     }
   ]
 }

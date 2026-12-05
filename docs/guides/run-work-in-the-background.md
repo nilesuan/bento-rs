@@ -1,6 +1,6 @@
 # Run work in the background
 
-A **job** is work that a module queues and a worker runs later: work that can wait, such as a report, or that must outlast a failure of what it calls, such as a webhook or a clean-up in another store. The worker tries a job again while it fails, waiting longer each time, and keeps the jobs that die for an admin to retry or delete. Jobs wait in Postgres, or in SQS. The design is in [ADR 0019](../adr/0019-background-jobs.md), and what every queue promises in [ADR 0020](../adr/0020-jobs-on-sqs.md).
+A **job** is work that a module queues and a worker runs later: work that can wait, such as a report, or that must outlast a failure of what it calls, such as a webhook or a clean-up in another store. The worker tries a job again while it fails, waiting longer each time, and keeps the jobs that die for an admin to retry or delete. Jobs wait in Postgres, SQS or RabbitMQ. The design is in [ADR 0019](../adr/0019-background-jobs.md), what every queue promises in [ADR 0020](../adr/0020-jobs-on-sqs.md), and how RabbitMQ keeps it in [ADR 0021](../adr/0021-jobs-on-rabbitmq.md).
 
 This walkthrough follows the job that the files module already has, `files:DeleteContent`: deleting a file removes its record at once and queues the removal of its content, which is tried again while the blob store does not answer. A job of your own takes the same four steps.
 
@@ -118,6 +118,7 @@ Jobs wait in Postgres unless told otherwise. Every queue passes the same contrac
 | --- | --- | --- |
 | `postgres` (default) | the jobs module's database (`jobs.jobs`) | nothing more |
 | `sqs` | the SQS standard queue at `JOBS_SQS_QUEUE_URL` | AWS, or a service with its API, such as ElasticMQ or LocalStack |
+| `rabbitmq` | the quorum queue `JOBS_RABBITMQ_QUEUE` on the broker at `JOBS_RABBITMQ_URL` | RabbitMQ 4.4 or later |
 
 What every queue promises is less than Postgres keeps, so code must not count on more:
 - a job runs at least once;
@@ -155,12 +156,49 @@ What differs from Postgres:
 - **Long waits.** A job due more than 15 minutes ahead is sent again every 15 minutes until its time, at no cost in tries.
 - **Polling.** An idle worker keeps one long poll open, so it asks SQS for jobs about once a second: some 2.6 million requests a month for each idle instance.
 
+### RabbitMQ
+
+1. **Run RabbitMQ 4.4 or later.** From 4.4 on, a quorum queue keeps a message until the time in its `x-opt-delivery-time` header, and that is how a job waits ([RabbitMQ 4.4](https://www.rabbitmq.com/blog/2026/10/20/rabbitmq-4.4-release)). An older broker hands such a job out at once. A worker sees that it is early and sends it again, so no job runs before its time, but each job that waits goes round the queue until then, and every round logs a warning.
+2. **Set:**
+   ```sh
+   JOBS_QUEUE=rabbitmq
+   JOBS_RABBITMQ_URL=amqps://bento:<password>@rabbitmq.example.com/bento
+   JOBS_RABBITMQ_QUEUE=bento-jobs   # the default
+   ```
+   The URL's path is the virtual host: leave it out for `/`. The server declares the queue when it starts, durable and of the quorum type, unless it exists. A queue of that name of another type stops the server from starting, and so does one declared with arguments: RabbitMQ refuses to declare a queue again with arguments other than those it has. Give the queue what else it needs with policies.
+3. **Allow** the server's user to configure and read the queue, and to write to the default exchange, which sends to it: `rabbitmqctl set_permissions -p bento bento '^bento-jobs$' '^amq\.default$' '^bento-jobs$'`.
+4. **Keep the delivery limit higher than the most tries** of any kind of job (10 by default). A quorum queue drops a message once it has had it back more often than the limit, which is 20 unless a policy sets another. A lease that runs out counts, and so does a worker that stops, and so does a job that died while the dead jobs' database was down: it stays in the queue, and comes back when its lease runs out. A dead-letter exchange, set by a policy, keeps what the queue drops instead, and also the messages that hold no job, which a worker logs and rejects. RabbitMQ dead-letters at most once unless told otherwise: a message is lost if the exchange cannot take it then. Ask for `at-least-once`, which needs `reject-publish` as the queue's overflow.
+5. **Keep the consumer timeout longer than the longest lease**, which is the longest timeout of any kind of job plus a minute. RabbitMQ's is 30 minutes, unless `consumer_timeout` in `rabbitmq.conf` or a `consumer-timeout` policy sets another. Past it, RabbitMQ closes the worker's channel, and every job the worker holds goes back in the queue and runs again, perhaps while it still runs.
+
+One policy can set both, and send what the queue drops to `bento-jobs-dead`, an exchange that you declare and bind a queue to, at least once:
+
+```sh
+rabbitmqctl set_policy -p bento --apply-to quorum_queues bento-jobs '^bento-jobs$' \
+  '{"delivery-limit": 20, "consumer-timeout": 3600000, "dead-letter-exchange": "bento-jobs-dead",
+    "dead-letter-strategy": "at-least-once", "overflow": "reject-publish"}'
+```
+
+A job in that queue never reached the dead jobs, so admins do not see it. Move it back to `bento-jobs` (a shovel, or the management UI's "Move messages") once what dropped it is fixed, and it runs again.
+
+Locally, `docker compose up -d` runs RabbitMQ 4.4, with its management UI at <http://localhost:15672> (user `bento`, password `bento`):
+
+```sh
+JOBS_QUEUE=rabbitmq
+JOBS_RABBITMQ_URL=amqp://bento:bento@localhost:5672
+```
+
+What differs from Postgres:
+- **Leases live in the worker's process.** RabbitMQ has none. A worker holds each message it claimed, unacknowledged, and gives it back when its lease runs out. A worker that stops gives back all it held when its connection closes.
+- **Tries.** Each time RabbitMQ has a job back counts as a try: a lease that ran out, a worker that stopped, a consumer timeout, or a claim that failed and gave back what it took. RabbitMQ counts them in its `x-acquired-count` header.
+- **Polling.** A worker takes jobs one message at a time, and asks about once a second when the queue is empty.
+- **Outages.** When the connection drops, a worker opens another at its next claim, and the jobs it held go back in the queue. Until the broker answers, lapin, the AMQP client, logs errors of its own beside the worker's.
+
 ### Switching queues
 
 Jobs are not moved from one queue to another. To switch:
 
 1. Deploy with the new `JOBS_QUEUE`. From then on, jobs are queued there and its workers run them.
-2. Keep one worker on the old queue, `bento work` with the old `JOBS_QUEUE`, until it is empty: `SELECT count(*) FROM jobs.jobs` is 0 for Postgres, and SQS's `ApproximateNumberOfMessages`, `…NotVisible` and `…Delayed` are 0. Jobs queued to run later, and retries, keep it busy until their time.
+2. Keep one worker on the old queue, `bento work` with the old `JOBS_QUEUE`, until it is empty: `SELECT count(*) FROM jobs.jobs` is 0 for Postgres, and SQS's `ApproximateNumberOfMessages`, `…NotVisible` and `…Delayed` are 0, and RabbitMQ's queue holds no messages, ready, unacknowledged or waiting for their time. Jobs queued to run later, and retries, keep it busy until their time.
 3. Stop it. Rolling back is the same, the other way round.
 
 ## When a job dies

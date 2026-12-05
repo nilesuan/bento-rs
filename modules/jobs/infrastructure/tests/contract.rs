@@ -3,9 +3,12 @@
 //! each check against each adapter, as `queue::<adapter>::<check>` and
 //! `dead_jobs::<adapter>::<check>`.
 //! Postgres is ignored by default; see
-//! `modules/users/infrastructure/tests/contract.rs`. So is SQS, which runs
-//! against the ElasticMQ of `docker-compose.yml`, in a queue of its own for
-//! each check, and waits for time to pass where Postgres is told it has.
+//! `modules/users/infrastructure/tests/contract.rs`. So are SQS and
+//! RabbitMQ, which run against the ElasticMQ and the RabbitMQ of
+//! `docker-compose.yml`, in a queue of their own for each check, and wait
+//! for time to pass where Postgres is told it has.
+
+mod support;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use jobs_domain::{ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob};
@@ -21,6 +24,7 @@ mod queue {
     use std::{
         collections::HashSet,
         sync::{Arc, Mutex},
+        time::Duration,
     };
 
     use aws_sdk_sqs::config::{BehaviorVersion, Credentials, Region};
@@ -28,6 +32,7 @@ mod queue {
     use uuid::Uuid;
 
     use super::*;
+    use crate::support::{self, Scratch};
 
     kernel::contract_tests! {
         checks: [
@@ -51,6 +56,10 @@ mod queue {
         #[tokio::test]
         #[ignore = "needs ElasticMQ on localhost:9324 (docker compose up -d); run with --include-ignored"]
         sqs() => Queue::live(sqs_queue().await);
+
+        #[tokio::test]
+        #[ignore = "needs RabbitMQ on localhost:5672 (docker compose up -d); run with --include-ignored"]
+        rabbitmq() => rabbitmq_queue().await;
     }
 
     /// How long a claim leases its jobs.
@@ -64,6 +73,8 @@ mod queue {
     struct Queue {
         queue: Box<dyn JobQueue>,
         time: Time,
+        /// The queue that the check made on a broker, deleted when it ends.
+        _scratch: Option<Scratch>,
     }
 
     enum Time {
@@ -76,6 +87,7 @@ mod queue {
             Self {
                 queue: Box::new(queue),
                 time: Time::Told(Mutex::new(SystemClock.now())),
+                _scratch: None,
             }
         }
 
@@ -83,6 +95,7 @@ mod queue {
             Self {
                 queue: Box::new(queue),
                 time: Time::Live,
+                _scratch: None,
             }
         }
 
@@ -137,6 +150,24 @@ mod queue {
             assert_eq!(claimed.len(), 1, "one job is due");
             claimed.remove(0)
         }
+
+        /// The one job that is due again once a lease has run out. A broker
+        /// puts it back a moment after that, so a live queue is asked again
+        /// for up to two seconds, less than a lease.
+        async fn claim_one_returned(&self) -> ClaimedJob {
+            if matches!(self.time, Time::Live) {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while tokio::time::Instant::now() < deadline {
+                    let mut claimed = self.claim(10).await;
+                    if !claimed.is_empty() {
+                        assert_eq!(claimed.len(), 1, "one job is due");
+                        return claimed.remove(0);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            self.claim_one().await
+        }
     }
 
     /// A queue of its own on the ElasticMQ of `docker-compose.yml`.
@@ -156,6 +187,15 @@ mod queue {
             .expect("a queue on the ElasticMQ at localhost:9324 (docker compose up -d)");
         let url = created.queue_url().expect("the queue's URL").to_owned();
         SqsJobQueue::new(client, url, Arc::new(SystemClock))
+    }
+
+    /// A queue of its own on the RabbitMQ of `docker-compose.yml`.
+    async fn rabbitmq_queue() -> Queue {
+        let (queue, scratch) = support::rabbitmq_queue("contract", Arc::new(SystemClock)).await;
+        Queue {
+            _scratch: Some(scratch),
+            ..Queue::live(queue)
+        }
     }
 
     /// A job queued at `run_at`, to run then.
@@ -240,7 +280,7 @@ mod queue {
         queue.push(&job_at(queue.now())).await;
         let claimed = queue.claim_one().await;
 
-        queue.queue.complete(&claimed).await.expect("complete");
+        assert!(queue.queue.complete(&claimed).await.expect("complete"));
 
         queue.wait(LEASE).await;
         assert!(queue.claim(10).await.is_empty(), "done for good");
@@ -274,7 +314,7 @@ mod queue {
 
         queue.wait(LEASE).await;
 
-        let taken_over = queue.claim_one().await;
+        let taken_over = queue.claim_one_returned().await;
         assert_eq!(taken_over.job().id(), stopped.job().id());
         assert_eq!(
             taken_over.job().attempts(),
@@ -288,7 +328,7 @@ mod queue {
         queue.push(&job).await;
         let late = queue.claim_one().await;
         queue.wait(LEASE).await;
-        let current = queue.claim_one().await;
+        let current = queue.claim_one_returned().await;
 
         // The first worker gives the job back after its lease ran out, then
         // the worker that holds it now does too.

@@ -38,13 +38,13 @@ Then decide who may do it by default. Every signed-in user holds `UsersSelfServi
       "Sid": "ReadYourself",
       "Effect": "Allow",
       "Action": "users:GetUser",
-      "Resource": "users:user/${principal:Id}"
+      "Resource": "urn:bento::users:user/${principal:Id}"
     },
     {
       "Sid": "RenameYourself",
       "Effect": "Allow",
       "Action": "users:UpdateUser",
-      "Resource": "users:user/${principal:Id}"
+      "Resource": "urn:bento::users:user/${principal:Id}"
     }
   ]
 }
@@ -131,11 +131,11 @@ kernel::contract_tests! {
     // ...
 ```
 
-No migration is needed because the `name` column exists. A schema change would be a new file, `modules/users/infrastructure/migrations/<date -u +%Y%m%d%H%M%S>_<description>.sql`.
+No migration is needed because the `name` column exists. A schema change would be a new file, `modules/users/infrastructure/migrations/<date -u +%Y%m%d%H%M%S>_<description>.sql`, written as [Change the database schema](change-the-database-schema.md) says.
 
 ## 4. Application: the use case
 
-The use case takes the caller, `&Actor`, as its first argument and asks the authorizer before anything else: may this caller perform `users:UpdateUser` on `users:user/<id>`? Anonymous callers get a 401, and callers no policy allows a 403. The question needs nothing from the stored user, so it comes before the lookup, and a 403 tells a stranger nothing about whether the user exists. (Reads use `authorize_or_hide` instead, which answers with the user's 404, as `GetUser` does.)
+The use case takes the caller, `&Actor`, as its first argument and asks the authorizer before anything else: may this caller perform `users:UpdateUser` on `urn:bento::users:user/<id>`? Anonymous callers get a 401, and callers no policy allows a 403. The question needs nothing from the stored user, so it comes before the lookup, and a 403 tells a stranger nothing about whether the user exists. (Reads use `authorize_or_hide` instead, which answers with the user's 404, as `GetUser` does.)
 
 New file `modules/users/application/src/rename_user.rs`:
 
@@ -158,7 +158,7 @@ pub struct RenameUserInput {
 }
 
 /// Changes a user's display name. Needs `users:UpdateUser` on
-/// `users:user/<id>`: users rename themselves through `UsersSelfService`.
+/// `urn:bento::users:user/<id>`: users rename themselves through `UsersSelfService`.
 #[derive(Clone)]
 pub struct RenameUser {
     authorizer: Arc<dyn Authorizer>,
@@ -235,7 +235,7 @@ mod tests {
         assert_eq!(renamed.name, "Ada King");
         assert_eq!(
             authorizer.asked(),
-            [UPDATE_USER.on(format!("users:user/{ada}"))]
+            [UPDATE_USER.on(format!("urn:bento::users:user/{ada}"))]
         );
     }
 
@@ -344,6 +344,8 @@ impl UsersMutation {
     }
 }
 ```
+
+Renaming is cheap. A field whose use case hashes or checks a password, or sends an email, would also take `#[graphql(guard = "Costly")]` (from `web`), so that one HTTP request runs only one such field, however many aliases or batched operations ask for it.
 
 Export it from `modules/users/api/src/lib.rs` (`pub use graphql::{UsersMutation, UsersQuery};`), then add it to the `Mutation` root in `server/src/graphql.rs`, importing `users_api::UsersMutation`:
 

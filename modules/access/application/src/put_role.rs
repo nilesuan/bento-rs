@@ -9,7 +9,7 @@ use kernel::{Actor, AppError, Authorizer};
 use crate::RoleView;
 
 /// Creates a role, or changes the description of an existing one. Needs
-/// `access:PutRole` on `access:role/<name>`. Built-in roles cannot be
+/// `access:PutRole` on `urn:bento::access:role/<name>`. Built-in roles cannot be
 /// changed. A new role has no policies: attach them with
 /// [`AttachRolePolicy`](crate::AttachRolePolicy).
 #[derive(Clone)]
