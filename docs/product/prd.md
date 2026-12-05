@@ -77,7 +77,7 @@ Sources: "request" is the maintainer's request in the conversation that commissi
 ## Business rules and edge cases
 
 - **Authorization:** denied unless a policy allows it, and an explicit deny wins. Reading someone else's data answers 404, so its existence is not revealed. A caller without a token is anonymous, and only the `anonymous` role's policies apply to it ([architecture](../architecture.md#security)).
-- **Validation:** invalid input answers 422 with the field's problem, and a malformed request gets the same error format.
+- **Validation:** invalid input answers 422 with the field's problem, and a malformed REST request gets the same error format. A malformed `POST /graphql` body answers 400 in plain text (see the open questions).
 - **Duplicates:** an email address can belong to one account only. A refresh token works once, and using it again ends its session.
 - **Features:** a feature that is off, or whose state cannot be read, behaves as if it does not exist.
 - **Jobs:**
@@ -86,7 +86,7 @@ Sources: "request" is the maintainer's request in the conversation that commissi
   - a payload holds at most 64 KiB and never a secret;
   - only `Internal` errors are retried; any other error kills the job at once ([background jobs](../architecture.md#background-jobs)).
 - **Files:** the configured maximum size applies to every upload, and a download cannot run as a page in the browser.
-- **Partial failure:** email waits in an outbox in Postgres, and jobs in their queue, until a worker delivers them. When the mail provider or the blob store fails, that work waits and is tried again, and what was queued is not lost. Saving a change and queueing its job are two steps, not one transaction, so a failure between them leaves the change saved. Most use cases then return the error. Deleting a file returns success instead, since its record is gone, and logs that its content is left behind. No sweeper removes such contents yet ([not included](../architecture.md#not-included-yet)).
+- **Partial failure:** email waits in an outbox in Postgres, and jobs in their queue, until a worker delivers them. When the mail provider or the blob store fails, queued work waits and is tried again, within limits. An email is tried five times, and is then `failed`, as is one the provider refuses: it is never sent again, even once the provider recovers, and the user asks again ([runbook](runbook.md), RB-06). A job is tried as often as its kind allows, then kept as a dead job for an admin. An upload is not queued: when the blob store fails, it answers the error, and the caller sends it again. Saving a change and queueing its job are two steps, not one transaction, so a failure between them leaves the change saved. Most use cases then return the error. Deleting a file returns success instead, since its record is gone, and logs that its content is left behind. No sweeper removes such contents yet ([not included](../architecture.md#not-included-yet)).
 
 Shared terms are defined in [architecture.md](../architecture.md) and [conventions.md](../conventions.md).
 
