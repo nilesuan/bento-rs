@@ -35,9 +35,12 @@ pub struct DeliverDueNotifications {
 impl DeliverDueNotifications {
     pub const BATCH_SIZE: u32 = 20;
 
-    /// Longer than a batch can take. A notification claimed by a worker
+    /// The deadline for the whole batch. A notification claimed by a worker
     /// that then died is retried after this.
     const LEASE: TimeDelta = TimeDelta::minutes(5);
+
+    // Leave time for the outbox write after the send finishes or times out.
+    const UPDATE_RESERVE: TimeDelta = TimeDelta::seconds(5);
 
     pub fn new(
         notifications: Arc<dyn NotificationRepository>,
@@ -52,6 +55,10 @@ impl DeliverDueNotifications {
     }
 
     pub async fn execute(&self) -> Result<DeliveryReport, AppError> {
+        let send_budget = (Self::LEASE - Self::UPDATE_RESERVE)
+            .to_std()
+            .expect("positive send budget");
+        let batch_send_deadline = std::time::Instant::now() + send_budget;
         let now = self.clock.now();
         let due = self
             .notifications
@@ -60,14 +67,30 @@ impl DeliverDueNotifications {
 
         let mut report = DeliveryReport::default();
         for mut notification in due {
+            let lease = notification.next_attempt_at();
+            let started = std::time::Instant::now();
+            let Ok(remaining_budget) = (lease - self.clock.now() - Self::UPDATE_RESERVE).to_std()
+            else {
+                break;
+            };
+            let deadline = batch_send_deadline.min(started + remaining_budget);
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
             let outcome = match notification.message() {
-                Message::Email(email) => self.email.send(email).await,
+                Message::Email(email) => self.email.send(email, deadline).await,
             };
             match outcome {
                 Ok(()) => notification.record_delivery(self.clock.now()),
                 Err(err) => notification.record_failure(&err, self.clock.now()),
             }
-            self.notifications.update(&notification).await?;
+            if !self
+                .notifications
+                .update(&notification, lease, self.clock.now())
+                .await?
+            {
+                continue;
+            }
             match notification.status() {
                 NotificationStatus::Sent => report.sent += 1,
                 NotificationStatus::Pending => report.retrying += 1,
@@ -117,11 +140,50 @@ mod tests {
         assert_eq!(sent[0].to().as_str(), "ada@example.com");
     }
 
+    #[tokio::test]
+    async fn skips_sending_when_the_update_reserve_is_reached() {
+        assert_batch_does_not_send(TimeDelta::minutes(5) - TimeDelta::seconds(1)).await;
+    }
+
+    #[tokio::test]
+    async fn skips_a_batch_that_expired_during_claim() {
+        assert_batch_does_not_send(TimeDelta::minutes(6)).await;
+    }
+
+    async fn assert_batch_does_not_send(elapsed: TimeDelta) {
+        struct DelayedClaimClock(std::sync::atomic::AtomicBool, TimeDelta);
+        impl Clock for DelayedClaimClock {
+            fn now(&self) -> chrono::DateTime<chrono::Utc> {
+                let after_claim = self.0.swap(true, std::sync::atomic::Ordering::SeqCst);
+                SystemClock.now()
+                    + if after_claim {
+                        self.1
+                    } else {
+                        TimeDelta::zero()
+                    }
+            }
+        }
+        let outbox = Arc::new(InMemoryNotificationRepository::default());
+        queue(&outbox, "ada@example.com").await;
+        let mailbox = Arc::new(InMemoryMailbox::default());
+        let worker = DeliverDueNotifications::new(
+            outbox,
+            mailbox.clone(),
+            Arc::new(DelayedClaimClock(false.into(), elapsed)),
+        );
+        assert_eq!(worker.execute().await.unwrap().attempted(), 0);
+        assert!(mailbox.take().is_empty());
+    }
+
     struct Unreachable;
 
     #[async_trait]
     impl EmailSender for Unreachable {
-        async fn send(&self, _email: &Email) -> Result<(), DeliveryError> {
+        async fn send(
+            &self,
+            _email: &Email,
+            _deadline: std::time::Instant,
+        ) -> Result<(), DeliveryError> {
             Err(DeliveryError::temporary("connection refused"))
         }
     }

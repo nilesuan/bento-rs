@@ -6,6 +6,11 @@ use crate::{BlobKey, File, FileId, OwnerId};
 /// Where file records are kept. Implemented in `files-infrastructure`.
 #[async_trait]
 pub trait FileRepository: Send + Sync {
+    /// Inserts a file record. Use
+    /// [`FileInsertNotSaved::app_error`](crate::FileInsertNotSaved::app_error)
+    /// only when the adapter can guarantee the insert did not save the record.
+    /// Other errors leave the outcome unknown; the caller must keep the
+    /// blob because a saved record may already reference it.
     async fn insert(&self, file: &File) -> Result<(), AppError>;
 
     async fn find_by_id(&self, id: FileId) -> Result<Option<File>, AppError>;
