@@ -45,6 +45,7 @@ CI runs the tests with Postgres, S3, SQS, RabbitMQ and Redis, the ignored tests 
 | A shared crate, such as `shared/platform/` | Every crate that uses it, `server` and `xtask` | Built |
 | The root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `clippy.toml` or a workflow | Everything | Built |
 | The `Dockerfile` or `.dockerignore` | Nothing else | Built |
+| An `AGENTS.md` or `CLAUDE.md`, in any folder | `xtask`, whose architecture test checks them | Skipped |
 | The docs, or any other file outside every crate | Nothing | Skipped |
 
 `server` links every module, so it is checked whenever any module changes, and so is `xtask`, whose architecture test reads every crate's manifest. A push to `main` checks everything, and so does Run workflow (Actions, then CI) on any branch.
