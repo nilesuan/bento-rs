@@ -21,7 +21,7 @@ mod tests {
     use super::super::{
         EmailApi,
         fake::FakeApi,
-        tests::{FROM, email, sender},
+        tests::{FROM, email, later, sender},
     };
 
     #[tokio::test]
@@ -36,7 +36,7 @@ mod tests {
         };
 
         sender(mailgun, api.url(), FROM)
-            .send(&email())
+            .send(&email(), later())
             .await
             .unwrap();
 

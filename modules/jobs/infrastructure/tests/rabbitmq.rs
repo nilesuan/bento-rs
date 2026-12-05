@@ -87,8 +87,18 @@ async fn the_broker_keeps_a_job_that_waits_until_its_time() {
 
     assert!(get().await.expect("get").is_none(), "kept until its time");
 
-    tokio::time::sleep(Duration::from_millis(2_100)).await;
-    let due = get().await.expect("get").expect("handed out at its time");
+    // Asked directly, not through the queue, which would send a job that
+    // came early again: what the broker hands out, it hands out on time.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut due = None;
+    for _ in 0..40 {
+        due = get().await.expect("get");
+        if due.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let due = due.expect("handed out at its time, within two seconds");
     let body: serde_json::Value = serde_json::from_slice(&due.delivery.data).expect("JSON");
     assert_eq!(body["id"], job.id().as_uuid().to_string());
 }

@@ -39,7 +39,7 @@ None: this is the first release. To start a project, create a repository from th
 |---|---|---|---|
 | The image's runtime base, `gcr.io/distroless/cc-debian12`, is no longer updated | Every image built from the template | Build on `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot` | [KI-01](docs/product/known-issues.md) |
 | Nothing limits how often a caller may sign in, sign up or ask for an email | Projects that expose the API | Limit requests per address in a gateway or proxy | [KI-02](docs/product/known-issues.md) |
-| `/graphql` reads a body of any size and runs batches of any length | Projects that expose the API | Limit the body size at the proxy, and rate-limit `/graphql` | [KI-10](docs/product/known-issues.md) |
+| `/graphql` reads a body of any size and runs batches of any length, and one request can try many passwords | Projects that expose the API | Limit the body size at the proxy. A rate limit per request does not limit sign-ins over GraphQL, since a batch or aliases put many in one request: until KI-10 is fixed, sign in, sign up and send emails over REST only, rate-limited per address, and refuse those mutations on `/graphql` at the proxy | [KI-10](docs/product/known-issues.md) |
 | The server accepts the example `AUTH_JWT_SECRET` | Projects deployed with it | Give each environment its own secret | [KI-11](docs/product/known-issues.md) |
 | Sent emails, with their working links, and other old rows are kept | Projects that hold real users' data | Restrict access to the tables, and delete old rows on a schedule | [KI-04, KI-05](docs/product/known-issues.md) |
 

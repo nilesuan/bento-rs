@@ -33,11 +33,11 @@
 | T-02 Minimum Rust version | `cargo +1.94 check --workspace --all-targets --locked` on rustc 1.94.1 | Builds | Built | PASS | [CI job, `c615b15`](https://github.com/nilesuan/bento-rs/actions/runs/47364609118/job/145150892988) |
 | T-03 Every test, with services | `cargo test --workspace --locked -- --include-ignored`, with the five services | Every test passes | 92 test binaries: 578 passed, 0 failed, 0 ignored | PASS | [CI job, `c615b15`](https://github.com/nilesuan/bento-rs/actions/runs/47364609118/job/145150893088) |
 | T-04 Container image | `docker/build-push-action` builds the [Dockerfile](../../Dockerfile) | Builds | Built | PASS | [CI job, `c615b15`](https://github.com/nilesuan/bento-rs/actions/runs/47364609118/job/145150892430) |
-| T-05 Fast tests, no services (FR-18, NFR-03) | `cargo test --workspace --locked`, with the tests already built | Passes with no service running, in seconds | 493 passed, 0 failed, 85 ignored, in 5 seconds | PASS | Local run on `c615b15`, 2026-12-05 |
+| T-05 Fast tests, no services (FR-18, NFR-03) | `cargo test --workspace --locked`, with the tests already built | Passes with no service running, in seconds | 493 passed, 0 failed, 85 ignored, in 5 seconds | NOT RUN: no retained evidence | Local run on `c615b15`, 2026-12-05 |
 | T-06 Each lower pull request on its own | The four CI checks at the head of each of #1 to #13 | All pass | All four pass on each ([runs](#ci-runs-of-the-stack)) | PASS | CI runs below |
 | T-07 FR-01 to FR-17 | The tests named in each acceptance criterion of the [PRD](prd.md#prioritized-requirements), within T-03 | They pass | They passed | PASS | T-03 |
 | T-08 FR-19 and FR-20 | Review: AGENTS.md and the ADRs match the code; the [register](register.md) covers every subject | They match | Not reviewed yet | NOT RUN | Review of #16 |
-| T-09 Shutdown (NFR-10) | `bento serve` and `bento work` against local Postgres, each sent SIGTERM while idle | Each exits 0 after its workers stop | Both exited 0 within 0.03 seconds of the signal, after logging "notification worker stopped", "job worker stopped" and "stopped" | PASS | Local run on `c615b15`, 2026-12-05. Also by hand in #13 and #14, after running jobs |
+| T-09 Shutdown (NFR-10) | `bento serve` and `bento work` against local Postgres, each sent SIGTERM while idle | Each exits 0 after its workers stop | Both exited 0 within 0.03 seconds of the signal, after logging "notification worker stopped", "job worker stopped" and "stopped" | NOT RUN: no retained evidence | Local run on `c615b15`, 2026-12-05. Also by hand in #13 and #14, after running jobs |
 | T-10 Telemetry, by hand (FR-15) | Against Grafana's otel-lgtm image and a fake Sentry DSN: an upload that fails, sent with a known `traceparent` | A trace, metrics and logs in one trace; a Sentry event; no token or query string in any of them | As expected. SIGTERM stopped the server in under a second | PASS | The description of #10, at its own head; not repeated on `c615b15` |
 | T-11 Jobs in SQS, end to end, by hand (FR-12) | The real binary on ElasticMQ, with `APP_RUN_WORKERS=false`, then `bento work` | A deleted file's job waits in the queue, and `bento work` runs it | As expected | PASS | The description of #13 |
 | T-12 Jobs in RabbitMQ, by hand (FR-12) | RabbitMQ 4.4.1: how each return changes the counts; a 5-second consumer timeout; the guide's policy; the real binary | Every return counts as a try; no second copy after a closed channel; the policy applies | As expected | PASS | The description of #14 |
@@ -97,7 +97,7 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 
 ## Recommendation
 
-- **Acceptance criteria met:** FR-01 to FR-18 have passing evidence on `c615b15`, and so do the gates NFR-01 to NFR-07, NFR-09, NFR-10 and NFR-12. FR-21 has local evidence on #17 (T-15). FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on review, which has not happened yet.
+- **Acceptance criteria met:** FR-01 to FR-17 have passing evidence on `c615b15`, and so do the gates NFR-01, NFR-02, NFR-04 to NFR-06, NFR-09 and NFR-12. NFR-07 has passing evidence for `Debug` output only: logs are not tested, and KI-12 and KI-18 are open. FR-18, NFR-03 and NFR-10 have no retained evidence: T-05 and T-09 ran locally, but their output was not kept, and shutdown with work in progress has not been run. FR-21's rules pass in #17's own CI run (T-15); its timings ran locally only. FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on review, which has not happened yet.
 - **Remaining risks:** the [known issues](known-issues.md), above all KI-01, the image's base, and KI-10 and KI-11, the limits of `/graphql` and the example secret; the [risks](risks.md).
 - **Recommendation:** ready with conditions. Release 0.1.0 after the maintainer's review, once the image is built on Debian 13 (KI-01), `/graphql` has limits (KI-10), the example secret is refused (KI-11), and the other known issues have decisions.
 - **Actual release decision:** pending ([status](status.md)).
@@ -110,7 +110,7 @@ N/A: no quality score is required for this release.
 
 - A coding agent, Claude Code, wrote the code, the tests and these documents. It ran the local checks and pushed each pull request. The model recorded for the session that wrote #14 and #16 is `claude-opus-5-5`. For earlier pull requests no model version was recorded.
 - T-01 to T-04 and T-06 ran on GitHub's runners, and their results are GitHub's own records, linked above.
-- T-05 and T-09 were run by the agent on `c615b15`, on 2026-12-05. Their logs are not kept in the repository.
+- T-05 and T-09 were run by the agent on `c615b15`, on 2026-12-05. Their logs were not kept, so under the rule below they count as NOT RUN until they run again with their output kept.
 - T-10 to T-13 are as the agent recorded them in the pull request descriptions. Reruns were not recorded.
 - No run records exist beyond the pull request descriptions ([AI-assisted delivery](ai-assisted-delivery.md)). An agent's statement that something passed is not the evidence; the CI records are.
 
