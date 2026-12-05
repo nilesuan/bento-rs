@@ -20,6 +20,8 @@ opentelemetry-appender-tracing.workspace = true
 opentelemetry-otlp.workspace = true
 opentelemetry_sdk.workspace = true
 redis.workspace = true
+# The exporters' HTTP clients, built here to follow no redirects.
+reqwest = { workspace = true, features = ["blocking"] }
 sentry.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true

@@ -31,7 +31,7 @@ mod tests {
     use super::super::{
         EmailApi,
         fake::FakeApi,
-        tests::{FROM, email, sender},
+        tests::{FROM, email, later, sender},
     };
 
     fn postmark() -> EmailApi {
@@ -49,7 +49,7 @@ mod tests {
         );
 
         sender(postmark(), api.url(), FROM)
-            .send(&email())
+            .send(&email(), later())
             .await
             .unwrap();
 
@@ -80,7 +80,7 @@ mod tests {
         );
 
         let err = sender(postmark(), api.url(), FROM)
-            .send(&email())
+            .send(&email(), later())
             .await
             .unwrap_err();
 
