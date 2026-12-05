@@ -165,7 +165,7 @@ Set `AUTH_PROVIDER=oidc`, `AUTH_OIDC_ISSUER` and `AUTH_OIDC_AUDIENCE`, and name 
 
 ### Let another service call the API
 
-The program signs in as a service account ([ADR 0025](docs/adr/0025-service-accounts.md)). An admin creates it (`POST /api/v1/service-accounts`) and its first client secret (`POST /api/v1/service-accounts/{id}/secrets`), and gives it only the roles, groups or policies it needs. The program trades its id and secret for a 15-minute access token at `POST /api/v1/auth/token`, OAuth 2.0's client credentials grant, so any OAuth library works. It rotates its own secrets before they expire. The steps, with the rotation protocol, are in [docs/guides/call-the-api-from-another-service.md](docs/guides/call-the-api-from-another-service.md). Behind an identity provider there are no service accounts: use the provider's machine-to-machine clients.
+The program signs in as a service account ([ADR 0025](docs/adr/0025-service-accounts.md)). An admin creates it (`POST /api/v1/service-accounts`) and its first client secret (`POST /api/v1/service-accounts/{id}/secrets`), and gives it only the roles, groups or policies it needs. The program trades its id and secret for a 15-minute access token at `POST /api/v1/auth/token`, OAuth 2.0's client credentials grant, so any OAuth library works. It rotates its own secrets before they expire. The steps, with the rotation protocol, are in [docs/guides/call-the-api-from-another-service.md](docs/guides/call-the-api-from-another-service.md). Behind an identity provider there are no service accounts, and the provider's machine-to-machine tokens are refused, since they name no user: programs cannot call the API there yet.
 
 ### Send email through a provider
 

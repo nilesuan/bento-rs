@@ -2,7 +2,7 @@
 
 A program that calls the API for itself, rather than for a person, signs in as a **service account**. Examples: another server, a scheduled task, or a partner's system. It trades a client id and a client secret for an access token, with OAuth 2.0's client credentials grant. It then sends that token like any other caller, and rotates its own secrets before they expire ([ADR 0025](../adr/0025-service-accounts.md)).
 
-This needs the server to keep its own accounts. Behind an identity provider (`AUTH_PROVIDER=oidc`), use the provider's machine-to-machine clients instead (see [Behind an identity provider](#behind-an-identity-provider)).
+This needs the server to keep its own accounts. Behind an identity provider (`AUTH_PROVIDER=oidc`), programs cannot call the API yet (see [Behind an identity provider](#behind-an-identity-provider)).
 
 ## How it works
 
@@ -108,7 +108,7 @@ curl -X POST http://localhost:8080/api/v1/auth/token \
 | 400 `unsupported_grant_type` | Not `client_credentials` | Use the client credentials grant |
 | 400 `invalid_scope` | A `scope` was sent | Leave it out |
 | 401 `invalid_client` | Unknown client id; a wrong, expired or revoked secret; or no credentials. The answer does not say which | Check the secret store; if the secret was rotated away, alert a person |
-| 404 `identity.provider_managed` | The server is behind an identity provider | Use the provider's machine-to-machine clients |
+| 404 `identity.provider_managed` | The server is behind an identity provider | None yet: see [Behind an identity provider](#behind-an-identity-provider) |
 
 ## 5. Call the API
 

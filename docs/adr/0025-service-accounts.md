@@ -52,7 +52,7 @@ Alternatives:
   - The access module learns that a principal exists through its port `KnownPrincipals`. A bridge answers it from the users and identity modules.
 - **What belongs to a person stays a person's.** A use case that needs the caller to be a user refuses a service account with 403 `authorization.denied` (`Actor::require_user`). Examples are `GET /users/me`, and placing an order or uploading a file, which a user owns. A feature's rollout includes service accounts only through `everyone`.
 - **Deleting a service account** deletes its secrets. It also takes away its roles, groups and policies, through a bridge to the access module (`access_contracts::AccessGrants`).
-- **Behind an identity provider** (`AUTH_PROVIDER=oidc`) there are no service accounts: the token endpoint and the service-account routes answer `identity.provider_managed`. There, the provider's machine-to-machine clients are the way. Mapping their tokens to principals is a later decision.
+- **Behind an identity provider** (`AUTH_PROVIDER=oidc`) there are no service accounts: the token endpoint and the service-account routes answer `identity.provider_managed`. There, programs would use the provider's machine-to-machine clients, but their tokens name no user, so the API refuses them for now. Mapping those tokens to principals is a later decision.
 
 ## Consequences
 
