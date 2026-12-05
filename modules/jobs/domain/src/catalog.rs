@@ -2,6 +2,12 @@ use std::time::Duration;
 
 use kernel::JobKind;
 
+/// The longest a try of any kind may take, the same whatever the queue:
+/// SQS hides a message it hands out for 12 hours at most, and a claim
+/// leases its jobs for the longest timeout and a little more. Work that
+/// takes longer is split into jobs that each take less.
+pub const LONGEST_TIMEOUT: Duration = Duration::from_secs(11 * 60 * 60);
+
 /// Every kind of job the modules declare. Only these can be queued, so
 /// that a typo fails where the job is queued, not later in the worker.
 #[derive(Debug, Clone, Default)]
@@ -12,7 +18,8 @@ pub struct JobCatalog {
 
 impl JobCatalog {
     /// Fails when a name is not `<module>:<Job>`, such as
-    /// `files:DeleteContent`, or when two kinds share one.
+    /// `files:DeleteContent`, when two kinds share one, or when a kind's
+    /// timeout is longer than [`LONGEST_TIMEOUT`].
     pub fn new(kinds: impl IntoIterator<Item = JobKind>) -> Result<Self, String> {
         let mut kinds: Vec<JobKind> = kinds.into_iter().collect();
         kinds.sort_by_key(|kind| kind.name());
@@ -27,6 +34,15 @@ impl JobCatalog {
             .find(|pair| pair[0].name() == pair[1].name())
         {
             return Err(format!("the job {} is declared twice", pair[0].name()));
+        }
+        if let Some(kind) = kinds.iter().find(|kind| kind.timeout() > LONGEST_TIMEOUT) {
+            return Err(format!(
+                "a try of the job {} may take {:?}, more than the {:?} any queue leases a job for: \
+                 split the work into shorter jobs",
+                kind.name(),
+                kind.timeout(),
+                LONGEST_TIMEOUT
+            ));
         }
         Ok(Self { kinds })
     }
@@ -105,6 +121,22 @@ mod tests {
         assert_eq!(
             twice.unwrap_err(),
             "the job files:DeleteContent is declared twice"
+        );
+    }
+
+    #[test]
+    fn refuses_a_timeout_longer_than_any_queue_leases_a_job_for() {
+        let longest = DELETE_CONTENT.with_timeout(LONGEST_TIMEOUT);
+        let longer = DELETE_CONTENT.with_timeout(LONGEST_TIMEOUT + Duration::from_secs(1));
+
+        assert_eq!(
+            JobCatalog::new([longest]).unwrap().longest_timeout(),
+            LONGEST_TIMEOUT
+        );
+        assert_eq!(
+            JobCatalog::new([longer]).unwrap_err(),
+            "a try of the job files:DeleteContent may take 39601s, more than the 39600s any \
+             queue leases a job for: split the work into shorter jobs"
         );
     }
 }
