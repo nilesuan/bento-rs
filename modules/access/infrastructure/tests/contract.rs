@@ -80,6 +80,68 @@ async fn save_roles(store: &dyn RoleRepository, names: &[&str]) {
 }
 
 async fn policies_round_trip(store: &dyn AccessStore) {
+    let make = |padding: usize| json!({"Statement":{"Effect":"Allow","Action":"*","Resource":format!("orders:order/{}", "a".repeat(padding))}});
+    let overhead = PolicyDocument::from_value(&make(0))
+        .expect("valid policy")
+        .to_value()
+        .to_string()
+        .len();
+    let padding = PolicyDocument::MAX_BYTES - overhead;
+    assert!(PolicyDocument::from_value(&make(padding + 1)).is_err());
+    let edge = Policy::create(
+        policy_name("Boundary"),
+        "",
+        PolicyDocument::from_value(&make(padding)).expect("valid boundary document"),
+        SystemClock.now(),
+    )
+    .expect("valid boundary policy");
+    PolicyRepository::save(store, &edge)
+        .await
+        .expect("save boundary policy");
+    assert_eq!(
+        PolicyRepository::find(store, edge.name())
+            .await
+            .expect("reload boundary policy")
+            .as_ref(),
+        Some(&edge)
+    );
+    PolicyRepository::delete(store, edge.name())
+        .await
+        .expect("delete boundary policy");
+    let initial = policy("Atomic", "orders:*");
+    let role = role_name("initial");
+    assert!(
+        store
+            .install(&initial, std::slice::from_ref(&role))
+            .await
+            .is_err()
+    );
+    assert!(
+        PolicyRepository::find(store, initial.name())
+            .await
+            .expect("find after rollback")
+            .is_none()
+    );
+    save_roles(store, &["initial"]).await;
+    store
+        .install(&initial, std::slice::from_ref(&role))
+        .await
+        .expect("retry install");
+    assert!(
+        RoleRepository::find(store, &role)
+            .await
+            .expect("read initial role")
+            .expect("initial role exists")
+            .policies()
+            .contains(initial.name())
+    );
+    store
+        .detach(&role, initial.name())
+        .await
+        .expect("detach initial role");
+    PolicyRepository::delete(store, initial.name())
+        .await
+        .expect("delete test policy");
     let mut team = policy("Team", "orders:GetOrder");
     PolicyRepository::save(store, &team).await.expect("insert");
     assert_eq!(

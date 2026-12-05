@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use files_domain::{
-    BlobKey, ContentType, File, FileError, FileId, FileName, FileRepository, OwnerId,
+    BlobKey, ContentType, File, FileError, FileId, FileInsertNotSaved, FileName, FileRepository,
+    OwnerId,
 };
 use kernel::{AppError, PageRequest};
 use sqlx::PgPool;
@@ -60,7 +61,12 @@ impl FileRow {
 #[async_trait]
 impl FileRepository for PgFileRepository {
     async fn insert(&self, file: &File) -> Result<(), AppError> {
-        let size = i64::try_from(file.size_bytes()).map_err(AppError::internal)?;
+        let size = i64::try_from(file.size_bytes()).map_err(FileInsertNotSaved::app_error)?;
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(FileInsertNotSaved::app_error)?;
         sqlx::query(concat!(
             "INSERT INTO files.files (",
             columns!(),
@@ -73,8 +79,9 @@ impl FileRepository for PgFileRepository {
         .bind(size)
         .bind(file.blob_key().as_str())
         .bind(file.created_at())
-        .execute(&self.pool)
+        .execute(&mut *connection)
         .await
+        // Once sent, an error can mean the reply was lost after the insert.
         .map_err(AppError::internal)?;
         Ok(())
     }

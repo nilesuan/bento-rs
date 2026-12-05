@@ -109,7 +109,7 @@ Adapters of a port are interchangeable because each passes the same contract: on
 | `s3` | `S3BlobStore` | as objects in `FILES_S3_BUCKET`, on AWS or any service with the S3 API (`FILES_S3_ENDPOINT`) |
 | (tests, `Modules::in_memory`) | `InMemoryBlobStore` | in memory |
 
-The use cases take an `Arc<dyn BlobStore>`, and `server/src/main.rs` builds one from the configuration. Moving from a directory to S3 is a configuration change. Existing contents are not moved for you: a key is the file's name in the directory and the object's name after the prefix in the bucket, so copy them across before switching (`aws s3 sync data/files s3://<bucket>/<prefix> --exclude '.*'`). Until then, those files answer 500, and the log names each missing content. Another store, such as Azure Blob Storage, is one adapter and one more line in the contract's `contract_tests!`; when it passes, it can replace the others ([ADR 0011](adr/0011-file-storage.md)).
+The use cases take an `Arc<dyn BlobStore>`, and `server/src/main.rs` builds one from the configuration. Moving from a directory to S3 is a configuration change. Existing contents are not moved for you: a key is the file's name in the directory and the object's name after the prefix in the bucket, so keep the same keys when copying. Pause file mutations on all instances and let in-flight mutations finish. Complete the copy (`aws s3 sync data/files s3://<bucket>/<prefix> --exclude '.*'`), switch all instances to the new store, and only then resume mutations. A download whose content is missing from the active store returns 500, and the log names the missing content. Another store, such as Azure Blob Storage, is one adapter and one more line in the contract's `contract_tests!`; when it passes, it can replace the others ([ADR 0011](adr/0011-file-storage.md)).
 
 ## Talking to another module
 
@@ -294,7 +294,7 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 - **Migrations** are SQL files in `infrastructure/migrations/`, embedded into the binary at compile time (`sqlx::migrate!`). They are applied at startup (`DATABASE_RUN_MIGRATIONS=true`) or with `bento migrate`, in the order given by `server::migrators()`.
 - **Runtime-checked queries** (`sqlx::query_as` and `FromRow`), so building never needs a database. Postgres tests cover the SQL. See [ADR 0005](adr/0005-postgres-schema-per-module.md).
 - **Time** comes from `Clock`. `SystemClock` truncates to microseconds, Postgres' precision, so values survive a round trip.
-- **Secrets are never stored.** Passwords are Argon2id hashes; refresh tokens and email-link tokens are SHA-256 hashes.
+- **Identity stores hashes.** Passwords use Argon2id; refresh and email-link tokens use SHA-256. The notifications outbox retains complete email bodies, including verification and reset links, even after delivery. Anyone with access to those bodies can use an unexpired, unused link.
 - **File contents are not in Postgres.** They are in the blob store (`FILES_STORAGE`); the files table holds each file's key into it.
 
 ## Errors

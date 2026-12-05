@@ -81,7 +81,7 @@ The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), cli
 11. **No `unwrap()` outside tests** (clippy enforces this). Use `?`, or `expect("why this cannot fail")` for real invariants.
 12. **Every implementation of a port behaves the same.** When you change a port, update every adapter, and add checks to the port's contract (`infrastructure/tests/contract.rs`), which `kernel::contract_tests!` runs against each of them.
 13. **Use cases authorize.** A use case that reads or changes data takes `actor: &Actor` as its first argument and asks its `Authorizer` before anything else: `self.authorizer.authorize(actor, &ACTION.on(resource)).await?`, or `authorize_or_hide(actor, &request, NotFound)` for someone's data, so that callers who may not see it get its 404. Take the acting user from the actor, never from a request field. Handlers pass `CurrentActor`, resolvers pass `graphql_actor(ctx)`. Actions, resource types and condition keys are declared in the module's `domain/src/authorization.rs` (`MODULE_ACCESS`). Who may do what is decided by policies, never by code that checks roles. See [docs/architecture.md](docs/architecture.md#security).
-14. **Secrets stay secret.** Passwords and tokens are stored only as hashes, never logged, and never in a `Debug` output: types that hold one implement `Debug` by hand and redact it.
+14. **Secrets stay secret.** Identity stores passwords and tokens only as hashes (the notifications outbox and development mail log contain the emailed links). Keep secrets out of application logs and `Debug` output: types that hold one implement `Debug` by hand and redact it.
 
 ## Recipes
 

@@ -45,7 +45,7 @@ impl SmtpEmailSender {
 
 #[async_trait]
 impl EmailSender for SmtpEmailSender {
-    async fn send(&self, email: &Email) -> Result<(), DeliveryError> {
+    async fn send(&self, email: &Email, deadline: std::time::Instant) -> Result<(), DeliveryError> {
         let to: Mailbox = email
             .to()
             .as_str()
@@ -58,13 +58,24 @@ impl EmailSender for SmtpEmailSender {
             .header(ContentType::TEXT_PLAIN)
             .body(email.body().to_owned())
             .map_err(|err| DeliveryError::permanent(format!("cannot build the message: {err}")))?;
-        self.transport.send(message).await.map(drop).map_err(|err| {
-            if err.is_permanent() {
-                DeliveryError::permanent(err.to_string())
-            } else {
-                DeliveryError::temporary(err.to_string())
-            }
-        })
+        if std::time::Instant::now() >= deadline {
+            return Err(DeliveryError::temporary("delivery lease expired"));
+        }
+        // Leave time to record a transient failure even if the relay stalls.
+        let timeout = deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(30));
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(timeout.into()) => return Err(DeliveryError::temporary("SMTP delivery timed out")),
+            outcome = self.transport.send(message) => outcome,
+        }
+            .map(drop)
+            .map_err(|err| {
+                if err.is_permanent() {
+                    DeliveryError::permanent(err.to_string())
+                } else {
+                    DeliveryError::temporary(err.to_string())
+                }
+            })
     }
 }
 
@@ -75,7 +86,10 @@ pub struct LogEmailSender;
 
 #[async_trait]
 impl EmailSender for LogEmailSender {
-    async fn send(&self, email: &Email) -> Result<(), DeliveryError> {
+    async fn send(&self, email: &Email, deadline: std::time::Instant) -> Result<(), DeliveryError> {
+        if std::time::Instant::now() >= deadline {
+            return Err(DeliveryError::temporary("delivery lease expired"));
+        }
         tracing::info!(
             to = %email.to(),
             subject = email.subject().as_str(),

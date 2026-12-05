@@ -95,8 +95,9 @@ async fn lists_users_oldest_first(users: &dyn UserRepository) {
 }
 
 async fn pages_through_users(users: &dyn UserRepository) {
-    let first = user("first@example.com");
-    let second = user("second@example.com");
+    let now = SystemClock.now();
+    let first = user_at("first@example.com", now - TimeDelta::hours(1));
+    let second = user_at("second@example.com", now);
     users.insert(&first).await.expect("insert first");
     users.insert(&second).await.expect("insert second");
 

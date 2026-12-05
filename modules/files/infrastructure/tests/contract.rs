@@ -161,7 +161,7 @@ mod contents {
                 .with_region("us-east-1"),
             &S3Settings {
                 bucket: "bento-test".to_owned(),
-                prefix: format!("contract/{}", Uuid::now_v7()),
+                prefix: format!("contract/~{}", Uuid::now_v7()),
                 endpoint: Some("http://localhost:9090".to_owned()),
             },
         )
