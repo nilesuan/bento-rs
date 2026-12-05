@@ -14,7 +14,7 @@
 | Schema snapshot | `server/tests/api/schema.rs` | GraphQL contract changes are deliberate | nothing |
 | Binary | `server/tests/telemetry.rs` | the binary exports traces, metrics and logs over OTLP, as its environment says | `DATABASE_URL` |
 | Architecture | `xtask/tests/architecture.rs` | the dependency rule and the migration layout | nothing |
-| Migrations | `xtask/tests/migrations.rs`, and `cargo xtask migrations` for a branch | each migration keeps the running release working; a branch changes no merged migration | nothing |
+| Migrations | `xtask/tests/migrations.rs`, and `cargo xtask migrations` for a branch | each migration follows the [rules](guides/change-the-database-schema.md#the-check); a branch changes no merged migration. A rules check, not a proof: it accepts any `-- safe:` reason as written, so review still decides whether the running release keeps working | nothing |
 
 Test each behaviour at the lowest level that can show it. A validation rule, or what a policy allows, is a domain test. "A caller who may not read an order gets its 404" is a use-case test, with actors built by hand (`Actor::user(id)`) and a fake authorizer. "Sign-up with a taken email is a 409 with code `users.email_taken`" is an API test.
 

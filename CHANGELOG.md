@@ -33,7 +33,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - the same rules for agents, in AGENTS.md;
   - `cargo xtask migrations`, which fails on an edited merged migration, and on a new one that would break or block the running release. CI runs it in a new job, Migrations.
 
-  A project made from an earlier commit copies `xtask/src/migrations.rs`, `xtask/tests/migrations.rs`, the `migrations` command in `xtask/src/main.rs`, and the Migrations job of `.github/workflows/ci.yml`. Its branch protection then requires that job too.
+  A project made from an earlier commit copies `xtask/src/migrations.rs`, `xtask/tests/migrations.rs`, the `migrations` command in `xtask/src/main.rs`, and the Migrations job of `.github/workflows/ci.yml`. It adds `pub mod migrations;` to `xtask/src/lib.rs`, and makes `git` in `xtask/src/affected.rs` `pub(crate)`, since the new module calls it. Its branch protection then requires that job too.
 
 ### Changed
 
