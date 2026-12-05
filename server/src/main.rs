@@ -12,8 +12,9 @@
 //!   <policy>`: the way back when admins have locked themselves out, by
 //!   detaching `AdministratorAccess` from `admin` or attaching a `Deny`.
 //!
-//! All wiring lives in the `server` library so that tests build the same
-//! app; this file only reads configuration and runs the process.
+//! The wiring lives in the `server` library, so that tests build the same
+//! app. This file reads configuration, builds the adapters that it chooses
+//! (`blob_store`, `email_sender`, `job_queue`: rule 5), and runs the process.
 
 use std::{net::SocketAddr, sync::Arc};
 
