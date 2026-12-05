@@ -118,7 +118,9 @@ pub trait AccessTokens: Send + Sync {
 pub trait ExternalTokens: Send + Sync {
     /// The claims of a token that the provider signed for this server, or
     /// `None` for any other string. Does not check expiry: use cases do,
-    /// with their clock. Fails only when the provider's keys cannot be had.
+    /// with their clock. Fails only when the token names a key that the
+    /// provider's keys could not be fetched to find, as when it has rotated
+    /// to a new key while it cannot be reached: an outage, not a bad token.
     async fn verify(&self, token: &str) -> Result<Option<ExternalClaims>, AppError>;
 }
 
