@@ -3,7 +3,7 @@
 These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGENTS.md](../../AGENTS.md), whose rules apply here too. Notifications sends email through an outbox: a module posts an email, and the worker delivers it ([architecture](../../docs/architecture.md#notifications)).
 
 - **Never send from a use case.** Post to the outbox, through the module's own port and a bridge, as identity does. The worker tries each email up to 5 times, waiting longer each time.
-- **A sender says whether a failure is final**, with `DeliveryError::permanent` or `DeliveryError::temporary`:
+- **A sender says whether a failure is final**, with `DeliveryError::permanent` or `DeliveryError::temporary`, the one exception to rule 6 ([ADR 0034](../../docs/adr/0034-delivery-errors.md)):
   - a refusal, such as an address the provider rejects, fails the email at once;
   - an outage, a timeout or a rate limit is tried again;
   - over an API, a 4xx answer is final, except 408, 420, 425 and 429.

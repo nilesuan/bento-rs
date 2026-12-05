@@ -207,7 +207,7 @@ sequenceDiagram
 
 ### What they may do
 
-- **Use cases decide.** Every use case that reads or changes data takes `&Actor` first and asks its `kernel::Authorizer` before doing anything else but checking a [feature](#feature-flags):
+- **Use cases decide.** Every use case that reads or changes data takes `&Actor` first and asks its `kernel::Authorizer` before it returns or changes anything. Only checking a [feature](#feature-flags) may come first, and loading the resource when policies test its facts. Identity's flows that prove who the caller is, and use cases that only a bridge or the system calls, take no actor ([ADR 0033](adr/0033-who-authorizes.md)). The authorizer is asked so:
   - `authorizer.authorize(actor, &LIST_USERS.on(ALL_USERS))` gives a 401 (`authentication.required`) to anonymous callers and a 403 (`authorization.denied`) to users who may not;
   - `authorizer.authorize_or_hide(actor, &request, UserError::NotFound.into())` for data that belongs to someone: a caller who may not see it gets the resource's own 404, so that nobody can tell another person's data from missing data;
   - `authorizer.authorize_or_hide_unless_readable(actor, &request, read, hidden)` for changing someone's data: a caller who may read it but not change it gets a 403, and anyone else its 404;

@@ -99,6 +99,8 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 - **The minimum Rust version is 1.94.1** (#21), so the AWS SDK crates move to their newest releases, `aws-config` 1.13.4 and `aws-sdk-sqs` 1.123.0 ([ADR 0023](docs/adr/0023-minimum-rust-1-94-1.md)). CI's minimum-version job reads the version from `Cargo.toml`, and is named "Minimum Rust version", without the number. A project on a tracking toolchain, such as `stable`, gets a new enough compiler with `rustup update`. One pinned to 1.94.0, in `rust-toolchain.toml`, CI or a Dockerfile, changes the pin to 1.94.1 or later: `rustup update` leaves a pinned version as it is.
 
+- **Rules 6 and 13 name their exceptions** (#32, [ADR 0033](docs/adr/0033-who-authorizes.md), [ADR 0034](docs/adr/0034-delivery-errors.md)): a use case asks its authorizer before it returns or changes anything, after a feature check and, when policies test the resource's facts, loading it; identity's flows that prove who the caller is, and use cases that only a bridge or the system calls, take no actor; and `EmailSender::send` returns `DeliveryError`, which never reaches a client. The code already did so: only the rules and docs changed.
+
 ### Fixed
 
 - **The image's base** (#18): both stages are Debian 13, `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot`, since distroless no longer updates its Debian 12 images ([KI-01](docs/product/known-issues.md)). A project made from an earlier commit changes the two `FROM` lines of its Dockerfile.
