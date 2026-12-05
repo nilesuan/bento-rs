@@ -56,7 +56,7 @@ No date on this page is a commitment. The order of Next and Later is a forecast,
 | Date | Change | Evidence or constraint | Decision owner | Communication |
 |---|---|---|---|---|
 | 2026-12-05 | Roadmap created from the requests so far and the "not included" list | Pull request #16 | Maintainer | Pull request #16 |
-| 2026-12-06 | Rate limiting, CORS, retention, the record of access changes, erasure and safe rollouts moved to Now; the outbox move and the telemetry questions set for 0.2.0 | The maintainer's decisions on the [known issues](known-issues.md#risk-decision) and the [PRD's questions](prd.md#open-questions-and-decision) | Maintainer | The pull request that made this change |
+| 2026-12-06 | Rate limiting, CORS, retention, the record of access changes, erasure and safe rollouts moved to Now; the outbox move and the telemetry questions set for 0.2.0 | The maintainer's decisions on the [known issues](known-issues.md#risk-decision) and the [PRD's questions](prd.md#open-questions-and-decision) | Maintainer | #35 |
 
 ## Links
 
