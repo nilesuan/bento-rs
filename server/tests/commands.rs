@@ -4,6 +4,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/database.rs"]
+mod database;
+
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -11,85 +14,120 @@ use std::{
     process::{Command, Output},
 };
 
-/// The binary, with only these variables, and no `.env`: the working
-/// directory has none.
-fn bento(args: &[&str], database: &str, files: &Path) -> Output {
+use database::Database;
+
+/// The binary, run in `dir` with only these variables. The settings that
+/// choose a backend are given, so that a `.env` above `dir`, which the
+/// binary would read for what is not set, changes nothing that matters.
+fn bento(args: &[&str], database: &str, dir: &Path, files: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_bento"))
         .env_clear()
-        .current_dir(std::env::temp_dir())
+        .current_dir(dir)
         .envs([
             ("DATABASE_URL", database),
             ("AUTH_JWT_SECRET", "commands-test-only-0123456789abcdef"),
             ("MAIL_TRANSPORT", "log"),
+            ("FILES_STORAGE", "local"),
             ("FILES_LOCAL_DIR", files.to_str().expect("a UTF-8 path")),
+            ("JOBS_QUEUE", "postgres"),
         ])
         .args(args)
         .output()
         .expect("the binary runs")
 }
 
-/// A directory that this process cannot write, removed when dropped.
-struct ReadOnly(PathBuf);
+/// A new directory of the test's own, that this process cannot write, and
+/// that is removed when dropped.
+struct ReadOnly(tempfile::TempDir);
 
 impl ReadOnly {
     /// `None` where the process writes whatever the mode says, as root
     /// does: there, nothing can be shown.
-    fn new(name: &str) -> Option<Self> {
-        let dir = std::env::temp_dir().join(format!("bento-{name}-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create the directory");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("make it read-only");
+    fn new() -> Option<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("bento-commands-")
+            .tempdir()
+            .expect("a new directory");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555))
+            .expect("make it read-only");
         let dir = Self(dir);
-        fs::File::create(dir.0.join("root")).is_err().then_some(dir)
+        fs::File::create(dir.path().join("root"))
+            .is_err()
+            .then_some(dir)
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    /// A directory in this one, which cannot be made.
+    fn absent(&self) -> PathBuf {
+        self.path().join("files")
     }
 }
 
 impl Drop for ReadOnly {
+    /// Writable again, so that the directory can be removed after this.
     fn drop(&mut self) {
-        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::set_permissions(self.path(), fs::Permissions::from_mode(0o755));
     }
 }
 
 #[test]
 fn serve_and_work_stop_at_once_when_files_cannot_be_written() {
-    let Some(files) = ReadOnly::new("serve-and-work") else {
+    let Some(dir) = ReadOnly::new() else {
         return;
     };
     // Nothing answers there: the check comes before the database.
     let nowhere = "postgres://nobody@127.0.0.1:1/none";
 
-    for command in ["serve", "work"] {
-        let output = bento(&[command], nowhere, &files.0);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{command} started: {stderr}");
-        let expected = format!("FILES_LOCAL_DIR {} cannot be written", files.0.display());
-        assert!(
-            stderr.contains(&expected) && stderr.contains("FILES_STORAGE=s3"),
-            "{command}: {stderr}"
-        );
+    // A directory that cannot be written, and one that cannot be made.
+    for files in [dir.path().to_owned(), dir.absent()] {
+        for command in ["serve", "work"] {
+            let output = bento(&[command], nowhere, dir.path(), &files);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{command} started: {stderr}");
+            let expected = format!("FILES_LOCAL_DIR {} cannot be written", files.display());
+            assert!(
+                stderr.contains(&expected) && stderr.contains("FILES_STORAGE=s3"),
+                "{command}: {stderr}"
+            );
+        }
     }
 }
 
 #[test]
 #[ignore = "needs DATABASE_URL; run with --include-ignored"]
 fn one_off_commands_run_where_files_cannot_be_written() {
-    let database = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
-    let Some(files) = ReadOnly::new("one-off") else {
+    let database = Database::create(
+        "commands",
+        &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+    );
+    let Some(dir) = ReadOnly::new() else {
         return;
     };
+    // Missing, and it cannot be made: the commands neither make it nor
+    // write in it.
+    let files = dir.absent();
 
-    let migrate = bento(&["migrate"], &database, &files.0);
+    let migrate = bento(&["migrate"], &database.url, dir.path(), &files);
     let stderr = String::from_utf8_lossy(&migrate.stderr);
     assert!(migrate.status.success(), "{stderr}");
 
     // It gets through startup, with every module wired, to its own error.
     // attach-policy and detach-policy start the same way.
     let email = format!("nobody-{}@example.com", std::process::id());
-    let grant = bento(&["grant-role", &email, "admin"], &database, &files.0);
+    let grant = bento(
+        &["grant-role", &email, "admin"],
+        &database.url,
+        dir.path(),
+        &files,
+    );
     let stderr = String::from_utf8_lossy(&grant.stderr);
     assert!(
         stderr.contains(&format!("no user has the email {email:?}")),
         "{stderr}"
     );
     assert!(!stderr.contains("FILES_LOCAL_DIR"), "{stderr}");
+    assert!(!files.exists(), "the commands made FILES_LOCAL_DIR");
 }
