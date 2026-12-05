@@ -197,12 +197,9 @@ impl OidcTokens {
             .timeout(Duration::from_secs(10))
             // Never to a URL that would not be trusted to begin with.
             .redirect(redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 5 {
-                    attempt.error("too many redirects")
-                } else if is_trusted(attempt.url()).is_ok() {
-                    attempt.follow()
-                } else {
-                    attempt.error("a redirect to a URL that is not https")
+                match may_redirect(attempt.url(), attempt.previous()) {
+                    Ok(()) => attempt.follow(),
+                    Err(reason) => attempt.error(reason),
                 }
             }))
             .build()
@@ -521,6 +518,19 @@ async fn get_json<T: DeserializeOwned>(http: &reqwest::Client, url: &Url) -> Res
         body.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&body).map_err(|err| format!("not the JSON expected: {err}"))
+}
+
+/// Whether a fetch may follow a redirect to `url`, after `previous`: to a
+/// URL that would be trusted, never from https down to http, even on this
+/// machine, and at most five times.
+fn may_redirect(url: &Url, previous: &[Url]) -> Result<(), &'static str> {
+    if previous.len() >= 5 {
+        return Err("too many redirects");
+    }
+    if url.scheme() != "https" && previous.iter().any(|url| url.scheme() == "https") {
+        return Err("a redirect from https to http");
+    }
+    is_trusted(url).map_err(|_| "a redirect to a URL that is not https")
 }
 
 /// `url`, if keys and tokens may be trusted from it: over https, or over
@@ -867,6 +877,19 @@ mod tests {
             .err()
             .expect("refused");
         assert!(matches!(err, OidcSetupError::Missing("audience")), "{err}");
+    }
+
+    #[test]
+    fn redirects_never_leave_https() {
+        let url = |url: &str| Url::parse(url).unwrap();
+        let https = url("https://issuer.example/jwks");
+        let local = url("http://127.0.0.1:8080/jwks");
+
+        assert_eq!(may_redirect(&https, std::slice::from_ref(&https)), Ok(()));
+        assert_eq!(may_redirect(&local, std::slice::from_ref(&local)), Ok(()));
+        assert!(may_redirect(&local, std::slice::from_ref(&https)).is_err());
+        assert!(may_redirect(&url("http://issuer.example/jwks"), &[]).is_err());
+        assert!(may_redirect(&https, &vec![https.clone(); 5]).is_err());
     }
 
     /// A token signed with RS256, as most providers sign theirs, by a key
