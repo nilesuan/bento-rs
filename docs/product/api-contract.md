@@ -198,7 +198,7 @@ N/A: no events, webhooks or GraphQL subscriptions (`EmptySubscription` in [graph
 
 ### Requests and fields
 
-- **A route that takes JSON needs a body**, `{}` at least, with `Content-Type: application/json`, or it answers 422 `request.invalid_body`. Unknown fields are ignored, except by a rollout ([extract.rs](../../shared/web/src/extract.rs)).
+- **A route that takes JSON needs a body**, `{}` at least, with `Content-Type: application/json`, or it answers 422 `request.invalid_body`. Unknown fields are ignored, except by a rollout and the orders routes, whose body and query refuse them with 422 so that a stale `customerId` or a misspelt filter fails rather than act for the caller ([extract.rs](../../shared/web/src/extract.rs)).
 - **REST reads the input before authorizing**: a malformed request gets 422 even from a caller who would be refused, and a path id that is not a UUID gets 422 `request.invalid_path`, not 404.
 - **Units and names:** times are RFC 3339, in UTC. `totalCents` is a positive whole number of cents, in a currency that each project defines; `sizeBytes` is in bytes, `expiresIn` in seconds, `percent` 0 to 100. Names are camelCase, and enum values upper case (`PLACED`), except at the token endpoint, which speaks OAuth: snake_case (`expires_in`).
 - **Email addresses are trimmed and lowercased**, so two that differ only in case are one account.

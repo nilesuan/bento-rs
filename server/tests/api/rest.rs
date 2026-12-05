@@ -218,6 +218,22 @@ async fn customers_place_list_and_cancel_their_orders() {
     assert_eq!(listed.status, StatusCode::OK);
     assert_eq!(listed.body["items"].as_array().map(Vec::len), Some(1));
 
+    // A field or filter the routes do not know is refused, never ignored.
+    let stale = app
+        .post_as(
+            &ada,
+            "/api/v1/orders",
+            json!({ "customerId": ada.id.as_str(), "totalCents": 4200 }),
+        )
+        .await;
+    assert_eq!(stale.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(stale.body["code"], "request.invalid_body");
+    let misspelt = app
+        .get_as(&ada, &format!("/api/v1/orders?customer_id={}", ada.id))
+        .await;
+    assert_eq!(misspelt.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(misspelt.body["code"], "request.invalid_query");
+
     let cancel = format!("/api/v1/orders/{id}/cancel");
     let cancelled = app.post_empty_as(&ada, &cancel).await;
     assert_eq!(cancelled.status, StatusCode::OK);
