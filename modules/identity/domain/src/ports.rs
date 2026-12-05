@@ -198,7 +198,9 @@ pub trait ClientSecretRepository: Send + Sync {
         at: DateTime<Utc>,
     ) -> Result<bool, AppError>;
 
-    /// Records that the secret was exchanged for an access token at `at`.
+    /// Records that the secret was exchanged for an access token at `at`,
+    /// unless it records a later use already: overlapping exchanges may
+    /// record out of order.
     async fn record_use(&self, secret_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError>;
 }
 

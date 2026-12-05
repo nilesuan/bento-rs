@@ -309,6 +309,13 @@ async fn client_secrets_work_until_revoked_two_at_a_time(store: &dyn ServiceAcco
         .expect("record use");
     let used = store.find_by_hash(second.hash()).await.expect("find");
     assert_eq!(used.expect("kept").last_used_at(), Some(used_at));
+    // An exchange that started earlier and records later keeps the latest.
+    store
+        .record_use(second.id(), used_at - TimeDelta::seconds(1))
+        .await
+        .expect("record an older use");
+    let used = store.find_by_hash(second.hash()).await.expect("find");
+    assert_eq!(used.expect("kept").last_used_at(), Some(used_at));
 
     let orphan = ClientSecret::issue(Uuid::now_v7(), None, now)
         .expect("a valid secret")
