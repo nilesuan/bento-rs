@@ -24,6 +24,7 @@ mod queue {
     use std::{
         collections::HashSet,
         sync::{Arc, Mutex},
+        time::Duration,
     };
 
     use aws_sdk_sqs::config::{BehaviorVersion, Credentials, Region};
@@ -149,6 +150,24 @@ mod queue {
             assert_eq!(claimed.len(), 1, "one job is due");
             claimed.remove(0)
         }
+
+        /// The one job that is due again once a lease has run out. A broker
+        /// puts it back a moment after that, so a live queue is asked again
+        /// for up to two seconds, less than a lease.
+        async fn claim_one_returned(&self) -> ClaimedJob {
+            if matches!(self.time, Time::Live) {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while tokio::time::Instant::now() < deadline {
+                    let mut claimed = self.claim(10).await;
+                    if !claimed.is_empty() {
+                        assert_eq!(claimed.len(), 1, "one job is due");
+                        return claimed.remove(0);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            self.claim_one().await
+        }
     }
 
     /// A queue of its own on the ElasticMQ of `docker-compose.yml`.
@@ -261,7 +280,7 @@ mod queue {
         queue.push(&job_at(queue.now())).await;
         let claimed = queue.claim_one().await;
 
-        queue.queue.complete(&claimed).await.expect("complete");
+        assert!(queue.queue.complete(&claimed).await.expect("complete"));
 
         queue.wait(LEASE).await;
         assert!(queue.claim(10).await.is_empty(), "done for good");
@@ -295,7 +314,7 @@ mod queue {
 
         queue.wait(LEASE).await;
 
-        let taken_over = queue.claim_one().await;
+        let taken_over = queue.claim_one_returned().await;
         assert_eq!(taken_over.job().id(), stopped.job().id());
         assert_eq!(
             taken_over.job().attempts(),
@@ -309,7 +328,7 @@ mod queue {
         queue.push(&job).await;
         let late = queue.claim_one().await;
         queue.wait(LEASE).await;
-        let current = queue.claim_one().await;
+        let current = queue.claim_one_returned().await;
 
         // The first worker gives the job back after its lease ran out, then
         // the worker that holds it now does too.
