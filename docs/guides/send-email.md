@@ -36,15 +36,17 @@ Every transport needs `MAIL_FROM`, such as `Shop <no-reply@shop.example>`. Its d
 
 ## Providers' APIs
 
+Run the exports for your provider in the same shell you use to start the server. Replace the API key placeholder with your provider's key.
+
 ### Mailgun
 
 ```sh
-MAIL_TRANSPORT=mailgun
-MAIL_API_KEY=<a Mailgun API key>
-MAIL_MAILGUN_DOMAIN=mg.shop.example
-MAIL_FROM="Shop <no-reply@mg.shop.example>"
+export MAIL_TRANSPORT=mailgun
+export MAIL_API_KEY="<a Mailgun API key>"
+export MAIL_MAILGUN_DOMAIN=mg.shop.example
+export MAIL_FROM="Shop <no-reply@mg.shop.example>"
 # For a domain in the EU region:
-# MAIL_API_URL=https://api.eu.mailgun.net
+# export MAIL_API_URL=https://api.eu.mailgun.net
 ```
 
 The server posts a form to `/v3/<domain>/messages`. The key is the password of basic authentication, with the user name `api`.
@@ -52,23 +54,23 @@ The server posts a form to `/v3/<domain>/messages`. The key is the password of b
 ### Mailchimp Transactional
 
 ```sh
-MAIL_TRANSPORT=mailchimp
-MAIL_API_KEY=<a Mailchimp Transactional API key>
-MAIL_FROM="Shop <no-reply@shop.example>"
+export MAIL_TRANSPORT=mailchimp
+export MAIL_API_KEY="<a Mailchimp Transactional API key>"
+export MAIL_FROM="Shop <no-reply@shop.example>"
 ```
 
 Mailchimp Transactional, formerly Mandrill, is an add-on to a Mailchimp account. Its API keys are made in its own settings: Mailchimp's marketing API keys do not work here. The server posts JSON to `https://mandrillapp.com/api/1.4/messages/send`, with the key in the body.
 
-Mailchimp can answer 200 and still refuse a recipient. An answer of `rejected` or `invalid` fails the email at once, with Mailchimp's reason, such as `hard-bounce`. Until the sending domain is verified, it rejects every email.
+Mailchimp can answer 200 and still refuse a recipient. A readable response that says `rejected` or `invalid` fails the email at once, with Mailchimp's reason, such as `hard-bounce`. Until the sending domain is verified, it rejects every email.
 
 ### SendGrid
 
 ```sh
-MAIL_TRANSPORT=sendgrid
-MAIL_API_KEY=SG.<a key with Mail Send access>
-MAIL_FROM="Shop <no-reply@shop.example>"
+export MAIL_TRANSPORT=sendgrid
+export MAIL_API_KEY="SG.<a key with Mail Send access>"
+export MAIL_FROM="Shop <no-reply@shop.example>"
 # For an account in the EU region:
-# MAIL_API_URL=https://api.eu.sendgrid.com
+# export MAIL_API_URL=https://api.eu.sendgrid.com
 ```
 
 The server posts JSON to `/v3/mail/send`, with the key as a bearer token. The sender must be a verified Sender Identity: a single sender, or an address on an authenticated domain.
@@ -76,10 +78,10 @@ The server posts JSON to `/v3/mail/send`, with the key as a bearer token. The se
 ### Postmark
 
 ```sh
-MAIL_TRANSPORT=postmark
-MAIL_API_KEY=<the server's API token>
-MAIL_FROM="Shop <no-reply@shop.example>"
-# MAIL_POSTMARK_STREAM=outbound
+export MAIL_TRANSPORT=postmark
+export MAIL_API_KEY="<the server's API token>"
+export MAIL_FROM="Shop <no-reply@shop.example>"
+# export MAIL_POSTMARK_STREAM=outbound
 ```
 
 Each Postmark server has its own API tokens, under the server's API Tokens tab. Account tokens do not send email. The server posts JSON to `https://api.postmarkapp.com/email`, with the token in the `X-Postmark-Server-Token` header. The sender needs a confirmed sender signature, or a verified domain.
@@ -87,9 +89,9 @@ Each Postmark server has its own API tokens, under the server's API Tokens tab. 
 ### Resend
 
 ```sh
-MAIL_TRANSPORT=resend
-MAIL_API_KEY=re_<a key with sending access>
-MAIL_FROM="Shop <no-reply@shop.example>"
+export MAIL_TRANSPORT=resend
+export MAIL_API_KEY="re_<a key with sending access>"
+export MAIL_FROM="Shop <no-reply@shop.example>"
 ```
 
 The server posts JSON to `https://api.resend.com/emails`, with the key as a bearer token. The sending domain must be verified at Resend.
@@ -141,7 +143,7 @@ ORDER BY created_at DESC
 LIMIT 20;
 ```
 
-Delivery is at least once. An email can go out twice if the server stops between sending it and recording that it did, or if an answer the provider sent never arrives. An email the provider took is never sent again because its answer was cut short.
+Delivery is at least once. An email can go out twice if the server stops between sending it and recording that it did. Over HTTP, once the adapter receives a 2xx status, a body cut short does not cause a resend. Over SMTP, or if no HTTP status arrives, a cut-short reply can leave the server unsure whether the provider took the email, so a retry can send it twice.
 
 ## Try it
 
@@ -153,9 +155,9 @@ Delivery is at least once. An email can go out twice if the server stops between
 
 A provider with an HTTP API like these takes four changes:
 
-1. A variant of `EmailApi` (`modules/notifications/infrastructure/src/api.rs`), with its usual address and path.
-2. A file in `src/api/` that builds its request, with tests against `FakeApi`. Look at `resend.rs` for the simplest.
-3. A `MailProvider` in `platform::config`, and its name in `MAIL_TRANSPORT`.
+1. A variant of `EmailApi` (`modules/notifications/infrastructure/src/api.rs`), with its name, usual address and path. Add a match arm in `ApiEmailSender::request` that calls the new request builder.
+2. A file in `src/api/` that builds its request, with tests against `FakeApi`. Declare the module in `api.rs` alongside the existing providers. Look at `resend.rs` for the simplest example.
+3. A variant of `MailProvider` and `TransportKind` in `platform::config`. Recognize its name in `MAIL_TRANSPORT` parsing and add a match arm for the new `TransportKind` where `Config` constructs the mail transport.
 4. A line in `email_sender`, in `server/src/main.rs`.
 
 If the provider answers in a way the shared rule does not read, give it an `outcome` of its own, as `mailchimp.rs` does for Mailchimp's 200s. Anything that is not such an API is a new `EmailSender` adapter: for example, SES's own API, which needs AWS request signing.

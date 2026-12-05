@@ -136,6 +136,24 @@ impl Affected {
 }
 
 /// What `path`, relative to the workspace root, belongs to.
+/// `path` as one line of a log: a control character, such as a line break,
+/// is escaped. A file's name comes from the change, and CI's log reads
+/// commands from the start of a line.
+pub fn printable(path: &Path) -> String {
+    path.display()
+        .to_string()
+        .chars()
+        .flat_map(|c| {
+            let escaped: Vec<char> = if c.is_control() {
+                c.escape_default().collect()
+            } else {
+                vec![c]
+            };
+            escaped
+        })
+        .collect()
+}
+
 pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
     if matches_any(path, EVERYTHING) {
         return Owner::Everything;
@@ -337,6 +355,15 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_name_is_shown_on_one_line() {
+        assert_eq!(
+            printable(Path::new("docs/a\n::error::b.md")),
+            "docs/a\\n::error::b.md"
+        );
+        assert_eq!(printable(Path::new("docs/ok é.md")), "docs/ok é.md");
+    }
 
     fn package(name: &str, dir: &str, dependencies: &[&str], dev: &[&str]) -> Package {
         Package {

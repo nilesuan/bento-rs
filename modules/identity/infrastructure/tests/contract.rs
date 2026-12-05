@@ -25,11 +25,19 @@ async fn credentials_round_trip(store: &dyn CredentialRepository) {
     let now = SystemClock.now();
     let user_id = Uuid::now_v7();
     let mut credential = Credential::new(user_id, PasswordHash::from_phc("$argon2id$one"), now);
-    store.save(&credential).await.expect("insert");
+    assert!(store.insert(&credential).await.expect("insert"));
 
-    credential.change_password(PasswordHash::from_phc("$argon2id$two"), now);
+    let mut late = credential.clone();
+    late.change_password(PasswordHash::from_phc("$argon2id$two"), now);
+    assert!(
+        !store.insert(&late).await.expect("insert again"),
+        "a second insert must not replace the stored credential"
+    );
+    store
+        .verify_email(user_id, now)
+        .await
+        .expect("verify current password");
     credential.verify_email(now);
-    store.save(&credential).await.expect("upsert");
 
     assert_eq!(store.find(user_id).await.expect("find"), Some(credential));
     assert_eq!(store.find(Uuid::now_v7()).await.expect("find"), None);
@@ -78,6 +86,7 @@ async fn refresh_tokens_rotate_and_revoke(store: &dyn RefreshTokenRepository) {
         .revoke_session(session, now)
         .await
         .expect("revoke session");
+    assert!(store.insert(&issue(session)).await.is_err());
     let revoked = store
         .find(second.hash())
         .await
@@ -329,6 +338,13 @@ async fn client_secrets_work_until_revoked_two_at_a_time(store: &dyn ServiceAcco
         .expect("record use");
     let used = store.find_by_hash(second.hash()).await.expect("find");
     assert_eq!(used.expect("kept").last_used_at(), Some(used_at));
+    // An exchange that started earlier and records later keeps the latest.
+    store
+        .record_use(second.id(), used_at - TimeDelta::seconds(1))
+        .await
+        .expect("record an older use");
+    let used = store.find_by_hash(second.hash()).await.expect("find");
+    assert_eq!(used.expect("kept").last_used_at(), Some(used_at));
 
     let orphan = ClientSecret::issue(Uuid::now_v7(), None, now)
         .expect("a valid secret")
@@ -431,22 +447,24 @@ mod service_accounts {
 mod revoked_tokens {
     use std::time::Duration;
 
-    use chrono::TimeDelta;
+    use chrono::{TimeDelta, Utc};
     use identity_domain::{RevokedTokens, SessionId};
     use identity_infrastructure::{InMemoryRevokedTokens, RedisRevokedTokens};
     use platform::cache::{RedisCache, redis_connection};
     use uuid::Uuid;
 
+    // Each check gets a list that begins as it starts.
     kernel::contract_tests! {
         checks: [
             a_revoked_session_is_refused_and_no_other,
             a_revoked_principal_is_refused_in_every_session_and_in_none,
             entries_last_their_time_to_live_and_no_longer,
             several_sessions_or_none_can_be_revoked_at_once,
+            a_token_issued_before_the_list_began_is_refused,
         ];
 
         #[tokio::test]
-        in_memory() => InMemoryRevokedTokens::default();
+        in_memory() => InMemoryRevokedTokens::starting_at(Utc::now());
 
         #[tokio::test]
         #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
@@ -454,25 +472,51 @@ mod revoked_tokens {
     }
 
     /// The Valkey of `docker-compose.yml`, on the writer alone, as
-    /// `server` gives it.
+    /// `server` gives it, with keys of the check's own: a server that has
+    /// no list yet, as one that lost its data.
     fn redis() -> RedisRevokedTokens {
         let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
-        RedisRevokedTokens::new(RedisCache::new(
-            "the Valkey of docker-compose.yml",
-            connection.clone(),
-            connection,
-        ))
+        RedisRevokedTokens::with_prefix(
+            RedisCache::new(
+                "the Valkey of docker-compose.yml",
+                connection.clone(),
+                connection,
+            ),
+            format!("test:revoked:{}", Uuid::now_v7()),
+        )
     }
 
     /// Entries are kept a minute at most, so a shared server forgets them.
     const MINUTE: TimeDelta = TimeDelta::minutes(1);
 
+    /// Whether a token issued after the list began is refused.
     async fn revoked(
         list: &dyn RevokedTokens,
         principal: Uuid,
         session: Option<SessionId>,
     ) -> bool {
-        list.is_revoked(principal, session).await.expect("ask")
+        let issued_at = Utc::now() + TimeDelta::hours(1);
+        list.is_revoked(principal, session, issued_at)
+            .await
+            .expect("ask")
+    }
+
+    async fn a_token_issued_before_the_list_began_is_refused(list: &dyn RevokedTokens) {
+        let (user, session) = (Uuid::now_v7(), SessionId::new());
+        let before = Utc::now() - MINUTE;
+
+        for _ in 0..2 {
+            assert!(
+                list.is_revoked(user, Some(session), before)
+                    .await
+                    .expect("ask"),
+                "it may have been revoked before"
+            );
+            assert!(
+                !revoked(list, user, Some(session)).await,
+                "the list began once"
+            );
+        }
     }
 
     async fn a_revoked_session_is_refused_and_no_other(list: &dyn RevokedTokens) {
@@ -529,4 +573,58 @@ mod revoked_tokens {
             assert!(revoked(list, Uuid::now_v7(), Some(session)).await);
         }
     }
+}
+
+#[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn reset_link_survives_a_failed_credential_write(pool: PgPool) {
+    let links = PgOneTimeTokenRepository::new(pool.clone());
+    let credentials = PgCredentialRepository::new(pool.clone());
+    let now = SystemClock.now();
+    let user = Uuid::now_v7();
+    let link = OneTimeToken::issue(
+        SecretToken::generate().hash(),
+        user,
+        TokenPurpose::ResetPassword,
+        now,
+    );
+    links.insert(&link).await.expect("insert reset link");
+    sqlx::query("ALTER TABLE identity.credentials ADD CHECK (password_hash <> 'rejected')")
+        .execute(&pool)
+        .await
+        .expect("install failure fixture");
+    assert!(
+        links
+            .reset_password(user, link.hash(), PasswordHash::from_phc("rejected"), now)
+            .await
+            .is_err()
+    );
+    assert!(
+        links
+            .find(link.hash())
+            .await
+            .expect("read link after rollback")
+            .expect("link still exists")
+            .is_usable_for(TokenPurpose::ResetPassword, now)
+    );
+    links
+        .reset_password(user, link.hash(), PasswordHash::from_phc("accepted"), now)
+        .await
+        .expect("retry reset");
+    assert!(
+        credentials
+            .find(user)
+            .await
+            .expect("read credential")
+            .expect("credential exists")
+            .is_email_verified()
+    );
+    assert!(
+        !links
+            .find(link.hash())
+            .await
+            .expect("read consumed link")
+            .expect("link exists")
+            .is_usable_for(TokenPurpose::ResetPassword, now)
+    );
 }

@@ -1,7 +1,8 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use files_domain::{
-    BlobKey, ContentType, File, FileError, FileId, FileName, FileRepository, OwnerId,
+    BlobKey, ContentType, File, FileError, FileId, FileInsertNotSaved, FileName, FileRepository,
+    OwnerId,
 };
 use kernel::{AppError, Page, PageRequest, TimeAndId};
 use platform::database::{Database, push_page};
@@ -61,7 +62,13 @@ impl FileRow {
 #[async_trait]
 impl FileRepository for PgFileRepository {
     async fn insert(&self, file: &File) -> Result<(), AppError> {
-        let size = i64::try_from(file.size_bytes()).map_err(AppError::internal)?;
+        let size = i64::try_from(file.size_bytes()).map_err(FileInsertNotSaved::app_error)?;
+        let mut connection = self
+            .db
+            .writer()
+            .acquire()
+            .await
+            .map_err(FileInsertNotSaved::app_error)?;
         sqlx::query(concat!(
             "INSERT INTO files.files (",
             columns!(),
@@ -74,8 +81,9 @@ impl FileRepository for PgFileRepository {
         .bind(size)
         .bind(file.blob_key().as_str())
         .bind(file.created_at())
-        .execute(self.db.writer())
+        .execute(&mut *connection)
         .await
+        // Once sent, an error can mean the reply was lost after the insert.
         .map_err(AppError::internal)?;
         Ok(())
     }
@@ -111,11 +119,8 @@ impl FileRepository for PgFileRepository {
             .build_query_as::<FileRow>()
             .fetch_all(self.db.reader())
             .await
-            .map_err(AppError::internal)?
-            .into_iter()
-            .map(FileRow::into_file)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(page.page(files, sort_key))
+            .map_err(AppError::internal)?;
+        page.try_page(files, FileRow::into_file, sort_key)
     }
 
     async fn delete(&self, id: FileId) -> Result<(), AppError> {
@@ -133,5 +138,7 @@ impl FileRepository for PgFileRepository {
 
 /// A file's place in its owner's list: when it was uploaded, then its id.
 pub(crate) fn sort_key(file: &File) -> TimeAndId {
-    TimeAndId::new(file.created_at(), file.id().as_uuid())
+    // To the microsecond, as Postgres keeps it, so that in memory the list
+    // is in the same order, with the same cursors.
+    TimeAndId::new(file.created_at().trunc_subsecs(6), file.id().as_uuid())
 }

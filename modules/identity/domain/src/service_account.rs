@@ -161,9 +161,13 @@ impl ClientSecret {
         self.revoked_at.get_or_insert(at);
     }
 
-    /// Records that it was exchanged for an access token at `at`.
+    /// Records that it was exchanged for an access token at `at`. Two
+    /// exchanges that overlap may record out of order, so the latest time
+    /// stays.
     pub fn record_use(&mut self, at: DateTime<Utc>) {
-        self.last_used_at = Some(at);
+        if self.last_used_at.is_none_or(|last| last < at) {
+            self.last_used_at = Some(at);
+        }
     }
 
     pub fn id(&self) -> Uuid {

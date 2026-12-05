@@ -424,7 +424,7 @@ impl AccessMutation {
         Ok(true)
     }
 
-    /// Gives a group a role. Needs `access:AssignRole` on
+    /// Gives a group a role. Needs `access:AssignGroupRole` on
     /// `access:role/<role>`. Always true.
     async fn assign_group_role(
         &self,
@@ -440,7 +440,7 @@ impl AccessMutation {
         Ok(true)
     }
 
-    /// Takes a role away from a group. Needs `access:RevokeRole` on
+    /// Takes a role away from a group. Needs `access:RevokeGroupRole` on
     /// `access:role/<role>`. Always true.
     async fn revoke_group_role(
         &self,

@@ -223,14 +223,17 @@ async fn policies_are_checked_when_they_are_written() {
         )
     };
 
-    let typo = put(json!({ "Statement": [{ "Effect": "Allow", "Action": "orders:GetOrdr", "Resource": "*" }] })).await;
+    let typo = put(
+        json!({ "Statement": [{ "Effect": "Allow", "Action": "users:GetUsr", "Resource": "*" }] }),
+    )
+    .await;
     let grammar =
         put(json!({ "Statement": [{ "Effect": "Permit", "Action": "*", "Resource": "*" }] })).await;
     let key = put(json!({ "Statement": [{
         "Effect": "Deny",
         "Action": "*",
         "Resource": "*",
-        "Condition": { "StringEquals": { "orders:Customer": "x" } }
+        "Condition": { "StringEquals": { "users:Unknown": "x" } }
     }] }))
     .await;
 
@@ -249,7 +252,7 @@ async fn policies_are_checked_when_they_are_written() {
             .to_owned()
     };
     assert!(
-        detail(&typo).contains("Statement[0]: the action \"orders:GetOrdr\" matches no action"),
+        detail(&typo).contains("Statement[0]: the action \"users:GetUsr\" matches no action"),
         "{typo:?}"
     );
     assert!(
@@ -257,7 +260,7 @@ async fn policies_are_checked_when_they_are_written() {
         "{grammar:?}"
     );
     assert!(
-        detail(&key).contains("unknown condition key \"orders:Customer\""),
+        detail(&key).contains("unknown condition key \"users:Unknown\""),
         "{key:?}"
     );
 }

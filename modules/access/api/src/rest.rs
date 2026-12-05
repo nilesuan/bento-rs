@@ -39,8 +39,8 @@ use crate::dto::{
 /// - `GET    /api/v1/groups/{group}/members?limit&after&before` its members, the most recently added first (`access:ListGroupMembers`)
 /// - `PUT    /api/v1/groups/{group}/members/{id}` adds a user or a service account (`access:AddGroupMember`, 204)
 /// - `DELETE /api/v1/groups/{group}/members/{id}` removes it (`access:RemoveGroupMember`, 204)
-/// - `PUT    /api/v1/groups/{group}/roles/{role}` gives the group a role (`access:AssignRole`, 204)
-/// - `DELETE /api/v1/groups/{group}/roles/{role}` takes it away (`access:RevokeRole`, 204)
+/// - `PUT    /api/v1/groups/{group}/roles/{role}` gives the group a role (`access:AssignGroupRole`, 204)
+/// - `DELETE /api/v1/groups/{group}/roles/{role}` takes it away (`access:RevokeGroupRole`, 204)
 /// - `PUT    /api/v1/groups/{group}/policies/{policy}` attaches a policy (`access:AttachGroupPolicy`, 204)
 /// - `DELETE /api/v1/groups/{group}/policies/{policy}` detaches it (`access:DetachGroupPolicy`, 204)
 ///
@@ -334,7 +334,8 @@ async fn delete_group(
 
 #[derive(Debug, Deserialize)]
 struct ListMembersParams {
-    limit: Option<u32>,
+    /// As sent, so that any value out of range is `page.invalid_limit`.
+    limit: Option<String>,
     after: Option<String>,
     before: Option<String>,
 }
@@ -346,7 +347,7 @@ async fn list_group_members(
     Query(params): Query<ListMembersParams>,
 ) -> ApiResult<Json<PageDto<MemberDto>>> {
     let page = PageRequest::new(
-        params.limit,
+        params.limit.as_deref(),
         params.after.as_deref(),
         params.before.as_deref(),
     )?;

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use access_domain::{
     AccessError, GroupName, GroupRepository, RoleName, RoleRepository,
-    authorization::{self, ASSIGN_ROLE, GROUP_NAME},
+    authorization::{self, ASSIGN_GROUP_ROLE, GROUP_NAME},
 };
 use kernel::{Actor, AppError, Authorizer, Clock};
 
@@ -11,9 +11,10 @@ use crate::lookup::{existing_group, existing_role};
 /// Gives a group a role: its members hold it from their next request.
 /// Giving it twice changes nothing.
 ///
-/// Needs `access:AssignRole` on `access:role/<role>`, as giving the role to
-/// one user does. The request carries `access:GroupName`, so a policy can
-/// tell the two apart.
+/// Needs `access:AssignGroupRole` on `access:role/<role>`, not the
+/// `access:AssignRole` that gives it to one user: the group's members, those
+/// who join later included, all hold it. The request carries
+/// `access:GroupName`, so a policy can name the groups.
 #[derive(Clone)]
 pub struct AssignGroupRole {
     authorizer: Arc<dyn Authorizer>,
@@ -38,7 +39,7 @@ impl AssignGroupRole {
     }
 
     pub async fn execute(&self, actor: &Actor, group: &str, role: &str) -> Result<(), AppError> {
-        let request = ASSIGN_ROLE
+        let request = ASSIGN_GROUP_ROLE
             .on(authorization::role(role))
             .with(GROUP_NAME, group);
         self.authorizer.authorize(actor, &request).await?;
@@ -93,7 +94,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_policy_may_keep_someone_to_giving_roles_to_users() {
+    async fn giving_a_role_to_users_does_not_reach_groups() {
         let harness = Harness::new().await;
         harness
             .put_policy(
@@ -101,15 +102,32 @@ mod tests {
                 json!({ "Statement": {
                     "Effect": "Allow",
                     "Action": "access:AssignRole",
+                    "Resource": "access:role/support"
+                } }),
+            )
+            .await;
+        harness
+            .put_policy(
+                "GiveSupportToOps",
+                json!({ "Statement": {
+                    "Effect": "Allow",
+                    "Action": "access:AssignGroupRole",
                     "Resource": "access:role/support",
-                    "Condition": { "Null": { "access:GroupName": "true" } }
+                    "Condition": { "StringEquals": { "access:GroupName": "ops" } }
                 } }),
             )
             .await;
         harness.group("ops", &[], &[]).await;
+        harness.group("sales", &[], &[]).await;
         let lead = harness.user_with(&[]).await;
         harness.attach_to_user(&lead, "GiveSupportToPeople").await;
         let ada = harness.user_with(&[]).await.user_id().unwrap();
+        let to_group = |group| {
+            harness
+                .use_cases
+                .assign_group_role
+                .execute(&lead, group, "support")
+        };
 
         harness
             .use_cases
@@ -117,11 +135,15 @@ mod tests {
             .execute(&lead, Principal::User(ada), "support")
             .await
             .unwrap();
-        let to_group = harness
-            .use_cases
-            .assign_group_role
-            .execute(&lead, "ops", "support")
-            .await;
-        assert_eq!(to_group.unwrap_err().code(), "authorization.denied");
+        assert_eq!(
+            to_group("ops").await.unwrap_err().code(),
+            "authorization.denied"
+        );
+        harness.attach_to_user(&lead, "GiveSupportToOps").await;
+        to_group("ops").await.unwrap();
+        assert_eq!(
+            to_group("sales").await.unwrap_err().code(),
+            "authorization.denied"
+        );
     }
 }

@@ -21,9 +21,9 @@ This guide gives the rules, the steps for common changes, and how to release the
 ## The rules
 
 1. **Expand, then contract.** A release adds tables, nullable columns, columns with a constant default, indexes and constraints. Dropping, renaming or retyping what the previous release uses waits for a later release: one after the release that stopped using it runs everywhere.
-2. **Lock with a timeout.** A migration that changes an existing table, or adds a foreign key that references one, starts with `SET LOCAL lock_timeout = '5s';`. A foreign key locks the table it references against writes until the migration ends, even when the table that holds the key is new. If the lock is not free within 5 seconds, the migration fails and rolls back, and nothing waits behind it. Run it again later. Use `SET LOCAL`: a plain `SET` would outlast the migration on a pooled connection that the server goes on using.
+2. **Lock with a timeout.** A migration that changes an existing table, or adds a foreign key that references one, starts with `SET LOCAL lock_timeout = '5s';`. A foreign key locks the table it references against writes until the migration ends, even when the table that holds the key is new. The timeout bounds the wait; it does not prevent it. While the migration waits for its lock, queries that arrive behind it wait too, for up to the timeout. If the lock is not free in time, the migration fails and rolls back, and the queries go on. Run it again later. Pick a timeout that the service can stall for: 5 seconds is this template's choice, and a busy service may want less. Use `SET LOCAL`: a plain `SET` would outlast the migration on a pooled connection that the server goes on using. The value must be above zero: `0`, `DEFAULT` or a `RESET lock_timeout` turns the timeout off. A migration that only builds or drops an index `CONCURRENTLY` is the exception: it holds one statement, under `-- no-transaction`, and needs no timeout (rule 3).
 3. **Index concurrently.** On an existing table, use `CREATE INDEX CONCURRENTLY`, without `IF NOT EXISTS`. Put it alone in a migration whose first line is `-- no-transaction`. Reads and writes go on while it builds, so it needs no lock timeout. Drop an index the same way: `DROP INDEX CONCURRENTLY`.
-4. **Validate constraints later.** Add a `CHECK` or a foreign key to an existing table `NOT VALID`, which checks only new rows, and `VALIDATE CONSTRAINT` in a later migration, which checks the old rows without blocking writes. For a unique constraint, build the index concurrently, then `ADD CONSTRAINT … UNIQUE USING INDEX`.
+4. **Validate constraints later.** Add a `CHECK` or a foreign key to an existing table `NOT VALID`, which skips the old rows, and `VALIDATE CONSTRAINT` in a later migration, which checks them without blocking writes. For a unique constraint, build the index concurrently, then `ADD CONSTRAINT … UNIQUE USING INDEX`. `NOT VALID` still checks every new write, and a unique index checks writes while it builds. So the release that runs, and the one a rollback would return to, must already write only rows that pass. If they do not, ship that code first, in a release of its own, and fix the old rows that break the rule before you validate.
 5. **Fill rows in batches, outside migrations.** An `UPDATE` or `DELETE` in a migration locks every row it touches until the migration ends. Change many rows from a [job](run-work-in-the-background.md) or a command, in batches. A migration may change a few rows.
 6. **Avoid table rewrites.** Each of these rewrites the whole table while it blocks every query on it:
    - adding a column whose default is computed per row, such as `gen_random_uuid()` or `clock_timestamp()`;
@@ -59,25 +59,33 @@ CREATE INDEX CONCURRENTLY users_phone_idx ON users.users (phone);
 **Add a required column whose value comes from each row:**
 1. Add it nullable, with code that always sets it.
 2. Add `CONSTRAINT users_phone_not_null CHECK (phone IS NOT NULL) NOT VALID`, and fill the old rows from a job.
-3. Once they are filled, `VALIDATE CONSTRAINT users_phone_not_null`. Then `SET NOT NULL`, which trusts the valid constraint instead of reading every row, under `-- safe: users_phone_not_null is valid`. Then drop the constraint.
+3. Once they are filled, `VALIDATE CONSTRAINT users_phone_not_null`. Then `SET NOT NULL`, which trusts the valid constraint instead of reading every row, under `-- safe: users_phone_not_null is valid`. Then drop the constraint, under `-- safe: SET NOT NULL replaced users_phone_not_null`.
 
-**Add a foreign key or a check.** One release, two migrations: `ADD CONSTRAINT … NOT VALID`, then `VALIDATE CONSTRAINT …`. A foreign key joins tables of the same module only.
+**Add a foreign key or a check:**
+1. Unless the running release already writes only rows that pass, ship code that does. The constraint rejects its writes from the moment it is added, `NOT VALID` or not.
+2. Fix the old rows that break it, from a job.
+3. One release, two migrations: `ADD CONSTRAINT … NOT VALID`, then `VALIDATE CONSTRAINT …`.
 
-**Add a unique constraint.** One release, two migrations:
-- `CREATE UNIQUE INDEX CONCURRENTLY users_phone_key ON users.users (phone)`, alone, with `-- no-transaction`;
-- `ALTER TABLE users.users ADD CONSTRAINT users_phone_key UNIQUE USING INDEX users_phone_key`.
+A foreign key joins tables of the same module only.
 
-The index build fails while duplicates exist, so remove them first.
+**Add a unique constraint:**
+1. Unless the running release already never writes a duplicate, ship code that does not.
+2. Remove the duplicates: the index build fails while any exist, and refuses duplicate writes while it builds.
+3. One release, two migrations:
+   - `CREATE UNIQUE INDEX CONCURRENTLY users_phone_key ON users.users (phone)`, alone, with `-- no-transaction`;
+   - `ALTER TABLE users.users ADD CONSTRAINT users_phone_key UNIQUE USING INDEX users_phone_key`.
 
 **Rename a column, or change its type.** Never in place:
 1. Add the new column, with code that writes both columns and reads the old one.
-2. Fill the new column from a job, with code that reads the new column and still writes both.
-3. Ship code that stops using the old column.
-4. Drop the old column.
+2. Fill the new column from a job, in batches. Each batch is one `UPDATE` that computes the new value from the old one in the same row, and only where the new column is still empty: `UPDATE users.users SET full_name = name WHERE id = ANY($1) AND full_name IS NULL`. A value that the job read earlier and wrote later could overwrite a request's newer one.
+3. Once a query finds no row left to fill, ship code that reads the new column and still writes both. Not before: a row that the job has not reached would read as empty.
+4. Ship code that stops using the old column, as for a drop below.
+5. Drop the old column.
 
 **Drop a column or a table:**
-1. Ship code that no longer reads or writes it. If the column is `NOT NULL` without a default, the same release drops the `NOT NULL`, since the new code's inserts leave it out.
-2. Drop it, saying which release stopped using it: `-- safe: 0.4.0 stopped using users.legacy_name`.
+1. Ship code that no longer reads it, and still writes it.
+2. Once no instance of a release that reads it runs, ship code that stops writing it. If the column is `NOT NULL` without a default, this release's migration first drops the `NOT NULL`, since the new code's inserts leave it out. The release before still writes it, and no longer reads it, so a row without it breaks neither.
+3. Drop it, saying which release stopped using it: `-- safe: 0.4.0 stopped using users.legacy_name`.
 
 ## Releasing
 
@@ -97,18 +105,27 @@ To roll back, run the previous release: the schema only grew, so it still works.
 `bento migrate` exits with status 1, and the error names the module and the migration. The migrations before it stay applied.
 
 - **"canceling statement due to lock timeout".** A long transaction held the table. The migration rolled back, and nothing changed. To see which transactions are open longest, run `SELECT pid, now() - xact_start AS open_for, state, left(query, 80) FROM pg_stat_activity WHERE xact_start IS NOT NULL ORDER BY xact_start LIMIT 5;`. Then run `migrate` again.
-- **A `CREATE INDEX CONCURRENTLY` failed.** It leaves an invalid index behind, which Postgres updates but never uses. Find it with `SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;`, and drop it with `DROP INDEX CONCURRENTLY <name>;`. Then run `migrate` again. This is why such a migration leaves out `IF NOT EXISTS`: with it, the next run would skip the invalid index and succeed.
+- **A `CREATE INDEX CONCURRENTLY` failed.** It leaves an invalid index behind, which Postgres updates but never uses. Drop that index, and only that one:
+  1. Read the index's name in the failed migration's SQL, and connect to its module's writer: `<MODULE>_DATABASE_URL` if the module has a database of its own, otherwise `DATABASE_URL`.
+  2. Check that it is invalid: `SELECT indisvalid FROM pg_index WHERE indexrelid = '<module>.<index>'::regclass;` shows `f`. Another invalid index belongs to something else: leave it.
+  3. Check that nothing else is building it: no other `migrate` runs, and `SELECT pid, query FROM pg_stat_activity WHERE query ILIKE '%<index>%';` shows only your own query.
+  4. `DROP INDEX CONCURRENTLY <module>.<index>;`, then run `migrate` again.
+
+  This is why such a migration leaves out `IF NOT EXISTS`: with it, the next run would skip the invalid index and succeed.
+- **"relation … already exists" from a `-- no-transaction` migration.** sqlx runs such a migration's statement, then writes its history row, with no transaction around the two. A stop between them leaves a valid index, and a migration that counts as not applied. Check it on the module's writer, as above: `SELECT version FROM <module>._sqlx_migrations WHERE version = <the migration's timestamp>;` returns no row, and the index is the one the migration names. Then `DROP INDEX CONCURRENTLY <module>.<index>;` for that index only, and run `migrate` again.
 - **Anything else.** The old release keeps serving. A migration that no database has applied may still be corrected. Once any database has applied it, add a new one.
 
 ## The check
 
 `cargo xtask migrations` finds the migrations that your branch adds or changes, compared with where it left `origin/main` (`--base <branch>` if releases are built from another). It counts uncommitted files. CI compares a pull request with where it left the default branch too, even when the pull request is stacked on another, so the migrations of the pull requests below it count as new. It fails on any change to a merged migration, and on any new migration that breaks the rules above:
-- a lock on an existing table with no `SET LOCAL lock_timeout` before it, the lock that a foreign key takes on the table it references included;
+- a lock on an existing table with no finite `SET LOCAL lock_timeout` in effect, the lock that a foreign key takes on the table it references included: `0`, `DEFAULT` and `RESET` turn the timeout off;
+- a plain `SET lock_timeout`, which outlasts the migration, with or without `-- no-transaction`;
 - an index built or dropped without `CONCURRENTLY`, `CONCURRENTLY` in a transaction, or `IF NOT EXISTS` with it;
 - a `-- no-transaction` migration with more than one statement;
-- a drop, rename, type change, `SET NOT NULL` or dropped default on an existing table;
-- a constraint added without `NOT VALID`, or validated in the migration that added it;
-- an `UPDATE` or `DELETE` of an existing table;
+- a drop, rename, type change, `SET NOT NULL`, dropped default or dropped constraint on an existing table, or a `TRUNCATE` of one, whichever of its tables it is;
+- a constraint added without `NOT VALID`, validated in the migration that added it under any name, or a `PRIMARY KEY USING INDEX`, whose columns must be `NOT NULL` already;
+- an `UPDATE` or `DELETE` of an existing table, inside a `WITH` statement too;
+- a `NOT NULL` column added without a default, or with `DEFAULT NULL`;
 - a column that rewrites the table, or is checked against every row;
 - a table outside the module's schema;
 - a new table whose primary key is not made of UUIDs, or that has none.
@@ -118,10 +135,12 @@ To roll back, run the previous release: the schema only grew, so it still works.
 A statement that breaks a rule may still be safe: a drop after the release that stopped using the column, an `UPDATE` of a table that holds a few rows. Someone who has checked that writes why, in a comment above the statement, and the check accepts it:
 
 ```sql
+SET LOCAL lock_timeout = '5s';
+
 -- safe: 0.4.0 stopped using users.legacy_name, and runs everywhere.
 ALTER TABLE users.users DROP COLUMN legacy_name;
 ```
 
 Reviewers read these reasons. Some rules take no reason, because following them always costs little: the lock timeout, a single statement without a transaction, `CONCURRENTLY` outside a transaction, `VALIDATE` in its own migration, and the module's own schema.
 
-The check reads statements, not data. It cannot see inside functions, and it does not know how large a table is. Review still decides whether a migration is safe to run.
+The check reads statements, not data. It cannot see inside functions, and it does not know how large a table is. It accepts any `-- safe:` reason as written, without checking it, and it cannot tell whether the running release writes rows that a new constraint accepts. Review still decides whether a migration is safe to run.
