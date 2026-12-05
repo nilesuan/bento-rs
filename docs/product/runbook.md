@@ -233,7 +233,11 @@ N/A: the service uses no AI quality scores or prompt delivery.
 Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat model](threat-model.md) holds the scenarios.
 
 - **A leaked secret:** RB-08. Refresh tokens survive a new `AUTH_JWT_SECRET`.
-- **A leaked client secret:** revoke it with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`. Check the `lastUsedAt` of its service account's other secrets, and look for one that nobody created ([guide](../guides/call-the-api-from-another-service.md#7-revoke-or-delete)). If in doubt, delete the service account and make a new one. Access tokens already issued work for up to 15 minutes more.
+- **A leaked client secret:** an access token bought with it works until it expires, after the configured `AUTH_ACCESS_TOKEN_TTL_SECS` (900 seconds by default), and may create another secret. So contain before you clean up:
+  1. Deny `identity:CreateClientSecret` on `identity:service-account/<id>` to the service account: put a policy with that `Deny` (`PUT /api/v1/policies/{name}`) and attach it (`PUT /api/v1/service-accounts/{id}/policies/{name}`). Or delete the service account, which ends its secrets for good, and make a new one.
+  2. Revoke the leaked secret with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`.
+  3. Once `AUTH_ACCESS_TOKEN_TTL_SECS` has passed since step 1, list the secrets again. Check the `lastUsedAt` of the others, and revoke any that nobody created ([guide](../guides/call-the-api-from-another-service.md#7-revoke-or-delete)). One list before then proves nothing, since a token issued earlier may still create a secret.
+  4. Create the owner's next secret, then detach the deny.
 - **An unknown admin:** save `GET /api/v1/roles` and `GET /api/v1/policies`. List who holds `AdministratorAccess`, through a role, through a group, or attached to them:
 
   ```sh

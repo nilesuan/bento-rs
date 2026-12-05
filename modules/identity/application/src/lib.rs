@@ -11,7 +11,9 @@
 //! identity provider such as Auth0 or Firebase, whose tokens it checks
 //! ([`IdentityUseCases::with_provider`]). Then the account flows are the
 //! provider's, and here they answer `identity.provider_managed`, as service
-//! accounts do: the provider's own machine-to-machine clients replace them.
+//! accounts do. Programs cannot call the API behind a provider until its
+//! tokens are mapped to principals: the provider's machine-to-machine tokens
+//! name no user, and are refused.
 
 mod authenticate;
 mod create_client_secret;

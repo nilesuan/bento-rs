@@ -124,15 +124,18 @@ GraphQL takes the same header. A 403 `authorization.denied` means its roles, gro
 
 The service rotates its own secrets on a schedule, with its own access token: `IdentitySelfService`, which `service` holds, allows it for itself and no other service account. Rotate well before expiry, such as every 30 days for 90-day secrets. Alert a person when a rotation fails.
 
-1. **Get an access token** with the current secret, and keep the current secret's `id`.
-2. **List its secrets:** `GET /api/v1/service-accounts/{id}/secrets`. It lists the working secrets, newest first, with when each expires and was last used, but never the secrets themselves.
-3. **Revoke every listed secret but the current one:** `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`. A failed rotation can leave one behind, and only two can work at once.
-4. **Create the next secret:** `POST /api/v1/service-accounts/{id}/secrets`. A third answers 409 `identity.too_many_client_secrets`.
-5. **Store it** in the secret store, as the current secret.
-6. **Switch to it.** Get access tokens with the new secret. Wait until every copy of the service has read it from the store.
-7. **Revoke the old secret.** It stops working at once. Access tokens already bought with it work until they expire.
+The secret store holds two entries: `current`, which every copy of the service uses, and `previous`, which is empty except while a switch is under way. A run that stops part way leaves both set, and the next run finishes the switch before it starts another, so the old secret is never revoked while a copy may still use it.
 
-If the service stops at any step, the old secret still works, so the next run starts over safely. Over GraphQL the fields are `clientSecrets`, `createClientSecret` and `revokeClientSecret`.
+1. **Get an access token** with `current`, and keep the `id` of `current` and of `previous`, if any.
+2. **List its secrets:** `GET /api/v1/service-accounts/{id}/secrets`. It lists the working secrets, newest first, with when each expires and was last used, but never the secrets themselves.
+3. **Finish an unfinished switch.** If `previous` is set, an earlier run stopped after it stored the new secret. Wait until every copy of the service uses `current` (step 7), then revoke `previous` (`DELETE /api/v1/service-accounts/{id}/secrets/{secret}`; a second revocation answers 204 again) and clear it.
+4. **Revoke every listed secret that is neither `current` nor `previous`.** An earlier run that stopped after creating a secret and before storing it leaves one behind, and only two can work at once.
+5. **Create the next secret:** `POST /api/v1/service-accounts/{id}/secrets`. A third answers 409 `identity.too_many_client_secrets`.
+6. **Store it** as `current`, and the old secret as `previous`, in one write.
+7. **Switch to it.** Get access tokens with the new secret. Wait until every copy of the service has read it from the store.
+8. **Revoke `previous`, then clear it.** It stops working at once. Access tokens already bought with it work until they expire.
+
+If the service stops at any step, the secret that every copy uses still works: before step 6, `current` is the old secret, and from step 6 on, the old one stays until step 3 or 8 of a run finds every copy switched. Over GraphQL the fields are `clientSecrets`, `createClientSecret` and `revokeClientSecret`.
 
 An admin can do the same for any service account: rotate a leaked secret, or revoke them all. To make rotation an admin's job only, detach `IdentitySelfService` from `service`, or attach a policy that denies `identity:CreateClientSecret` on one service account.
 

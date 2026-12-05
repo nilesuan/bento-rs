@@ -94,7 +94,7 @@ The third column is the action that the use case asks for ([what they may do](..
 
 ### Access
 
-[rest.rs](../../modules/access/api/src/rest.rs). The routes under `/service-accounts/{id}` act as those under `/users/{id}` do, with the same actions, on `identity:service-account/<id>`.
+[rest.rs](../../modules/access/api/src/rest.rs). The routes under `/service-accounts/{id}` act as those under `/users/{id}` do, with the same actions. Listing a service account's roles, groups and policies, and attaching or detaching a policy, act on `identity:service-account/<id>`. Giving and taking a role act on the role, `access:role/<role>`, with `access:AssignRole` and `access:RevokeRole`, for a user and a service account alike. A `/users/{id}` route given a service account's id, or the other way round, answers 404 `access.unknown_user` or `access.unknown_service_account`.
 
 | Route | GraphQL | Who may call | Success | Notable errors |
 |---|---|---|---|---|
