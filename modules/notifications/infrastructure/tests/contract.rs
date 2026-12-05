@@ -19,6 +19,8 @@ kernel::contract_tests! {
         a_failed_attempt_is_retried_after_the_back_off,
         claims_the_longest_waiting_first_up_to_the_limit,
         does_not_claim_what_is_not_due,
+        rejects_stale_results,
+        rejects_results_saved_after_the_lease,
     ];
 
     #[tokio::test]
@@ -61,7 +63,7 @@ async fn claims_due_notifications_once_and_saves_outcomes(outbox: &dyn Notificat
 
     let mut delivered = claimed.remove(0);
     delivered.record_delivery(now);
-    outbox.update(&delivered).await.expect("update");
+    assert!(outbox.update(&delivered, lease, now).await.expect("update"));
     let later = outbox
         .claim_due(lease + TimeDelta::minutes(1), lease, 10)
         .await
@@ -78,14 +80,12 @@ async fn a_failed_attempt_is_retried_after_the_back_off(outbox: &dyn Notificatio
         .await
         .expect("insert");
     let now = SystemClock.now();
-    let mut claimed = outbox
-        .claim_due(now, now + TimeDelta::minutes(5), 10)
-        .await
-        .expect("claim");
+    let lease = now + TimeDelta::minutes(5);
+    let mut claimed = outbox.claim_due(now, lease, 10).await.expect("claim");
 
     let mut attempt = claimed.remove(0);
     attempt.record_failure(&DeliveryError::temporary("timeout"), now);
-    outbox.update(&attempt).await.expect("update");
+    assert!(outbox.update(&attempt, lease, now).await.expect("update"));
 
     let retry = outbox
         .claim_due(attempt.next_attempt_at(), now + TimeDelta::minutes(10), 10)
@@ -131,4 +131,64 @@ async fn does_not_claim_what_is_not_due(outbox: &dyn NotificationRepository) {
         .expect("claim");
 
     assert!(claimed.is_empty());
+}
+
+async fn rejects_stale_results(outbox: &dyn NotificationRepository) {
+    let notification = email_to("ada@example.com");
+    outbox.insert(&notification).await.expect("queue email");
+    let now = SystemClock.now();
+    let first = now + TimeDelta::seconds(5);
+    let second = first + TimeDelta::seconds(5);
+    let mut stale = outbox
+        .claim_due(now, first, 1)
+        .await
+        .expect("claim first lease")
+        .remove(0);
+    stale.record_delivery(first);
+    assert!(
+        !outbox
+            .update(&stale, first, first + TimeDelta::microseconds(1))
+            .await
+            .expect("reject an expired lease even without a reclaim")
+    );
+    let mut current = outbox
+        .claim_due(first, second, 1)
+        .await
+        .expect("claim second lease")
+        .remove(0);
+    assert!(
+        !outbox
+            .update(&stale, first, now)
+            .await
+            .expect("reject stale result")
+    );
+    current.record_failure(&DeliveryError::temporary("timeout"), first);
+    assert!(
+        outbox
+            .update(&current, second, first)
+            .await
+            .expect("save current result")
+    );
+}
+
+/// A worker that read the time before its lease ended, and saves after it
+/// did, is refused by the store's own clock.
+async fn rejects_results_saved_after_the_lease(outbox: &dyn NotificationRepository) {
+    let notification = email_to("ada@example.com");
+    outbox.insert(&notification).await.expect("queue email");
+    let now = SystemClock.now();
+    let lease = now + TimeDelta::milliseconds(50);
+    let mut claimed = outbox
+        .claim_due(now, lease, 1)
+        .await
+        .expect("claim")
+        .remove(0);
+    claimed.record_delivery(now);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !outbox
+            .update(&claimed, lease, now)
+            .await
+            .expect("reject a save after the lease")
+    );
 }

@@ -28,3 +28,19 @@ impl From<FileError> for AppError {
         }
     }
 }
+
+/// Internal error source proving that a file insert did not save its record.
+#[derive(Debug, thiserror::Error)]
+#[error("file record was not saved: {0}")]
+pub struct FileInsertNotSaved(#[source] Box<dyn std::error::Error + Send + Sync>);
+
+impl FileInsertNotSaved {
+    /// Creates an internal error without changing its client-facing code.
+    pub fn app_error(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> AppError {
+        AppError::internal(Self(source.into()))
+    }
+
+    pub fn is_reported_by(error: &AppError) -> bool {
+        std::error::Error::source(error).is_some_and(|source| source.is::<Self>())
+    }
+}

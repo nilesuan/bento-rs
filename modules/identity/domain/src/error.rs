@@ -27,6 +27,8 @@ pub enum IdentityError {
     EmailRequired,
     #[error("confirm your email address with the identity provider first")]
     EmailUnverified,
+    #[error("this account has a password already; sign in, or reset the password")]
+    AccountExists,
 }
 
 /// Where the module's error codes are defined. Codes are part of the API:
@@ -55,6 +57,7 @@ impl From<IdentityError> for AppError {
             IdentityError::EmailUnverified => {
                 AppError::forbidden("identity.email_unverified", message)
             }
+            IdentityError::AccountExists => AppError::conflict("identity.account_exists", message),
         }
     }
 }

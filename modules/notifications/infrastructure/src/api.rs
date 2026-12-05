@@ -123,6 +123,10 @@ pub struct ApiEmailSender {
 }
 
 impl ApiEmailSender {
+    /// The longest one request may take, unless the worker's deadline is
+    /// sooner.
+    const TIMEOUT: Duration = Duration::from_secs(15);
+
     /// `from` is an address such as `Bento <no-reply@example.com>`, on a
     /// domain that the provider has verified.
     pub fn new(settings: EmailApiSettings, from: &str) -> Result<Self, MailSetupError> {
@@ -162,7 +166,7 @@ impl ApiEmailSender {
                 env!("CARGO_PKG_VERSION")
             ))
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15))
+            .timeout(Self::TIMEOUT)
             // A redirect could take the key, which Mailchimp wants in the
             // body, somewhere else.
             .redirect(redirect::Policy::none())
@@ -200,11 +204,24 @@ impl ApiEmailSender {
 
 #[async_trait]
 impl EmailSender for ApiEmailSender {
-    async fn send(&self, email: &Email) -> Result<(), DeliveryError> {
+    async fn send(&self, email: &Email, deadline: std::time::Instant) -> Result<(), DeliveryError> {
         let provider = self.api.name();
-        let response = self.request(email).send().await.map_err(|err| {
-            DeliveryError::temporary(format!("{provider} could not be reached: {}", chain(&err)))
-        })?;
+        // The worker's deadline leaves time to record the outcome.
+        let left = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| DeliveryError::temporary("delivery lease expired"))?;
+        let response = self
+            .request(email)
+            .timeout(left.min(Self::TIMEOUT))
+            .send()
+            .await
+            .map_err(|err| {
+                DeliveryError::temporary(format!(
+                    "{provider} could not be reached: {}",
+                    chain(&err)
+                ))
+            })?;
         let status = response.status();
         // What the status says stands even if the rest of the answer is
         // lost: an email the provider took must not be sent twice.
@@ -275,6 +292,12 @@ fn message(answer: &[u8]) -> String {
     if words.is_empty() {
         return "no details".to_owned();
     }
+    bounded(words)
+}
+
+/// `words`, cut to [`MAX_REASON_CHARS`]: what a provider says about a
+/// failure is kept in the outbox, so it is kept short.
+fn bounded(words: String) -> String {
     if words.chars().count() > MAX_REASON_CHARS {
         let start: String = words.chars().take(MAX_REASON_CHARS).collect();
         return format!("{start}…");
@@ -351,6 +374,11 @@ mod tests {
 
     pub(super) const FROM: &str = "Shop <no-reply@shop.example>";
 
+    /// A deadline that a test never reaches.
+    pub(super) fn later() -> std::time::Instant {
+        std::time::Instant::now() + Duration::from_secs(60)
+    }
+
     pub(super) fn email() -> Email {
         Email::new(
             EmailAddress::parse("ada@example.com").unwrap(),
@@ -401,7 +429,7 @@ mod tests {
                 api.answer(status, r#"{"message": "'to' is not a valid address"}"#);
 
                 let err = sender(provider.clone(), api.url(), FROM)
-                    .send(&email())
+                    .send(&email(), later())
                     .await
                     .unwrap_err();
 
@@ -424,7 +452,7 @@ mod tests {
                 api.answer(status, "");
 
                 let err = sender(provider.clone(), api.url(), FROM)
-                    .send(&email())
+                    .send(&email(), later())
                     .await
                     .unwrap_err();
 
@@ -441,7 +469,7 @@ mod tests {
         drop(listener);
 
         let err = sender(EmailApi::Resend, &url, FROM)
-            .send(&email())
+            .send(&email(), later())
             .await
             .unwrap_err();
 
@@ -459,24 +487,37 @@ mod tests {
         for provider in every_api() {
             api.answer_cut_short(200);
             sender(provider.clone(), api.url(), FROM)
-                .send(&email())
+                .send(&email(), later())
                 .await
                 .unwrap_or_else(|err| panic!("{provider:?} took it, so it is sent: {err:?}"));
 
             api.answer_cut_short(422);
             let err = sender(provider.clone(), api.url(), FROM)
-                .send(&email())
+                .send(&email(), later())
                 .await
                 .unwrap_err();
             assert!(err.permanent, "{provider:?}: {err:?}");
 
             api.answer_cut_short(503);
             let err = sender(provider.clone(), api.url(), FROM)
-                .send(&email())
+                .send(&email(), later())
                 .await
                 .unwrap_err();
             assert!(!err.permanent, "{provider:?}: {err:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_once_the_deadline_has_passed() {
+        let api = FakeApi::start().await;
+
+        let err = sender(EmailApi::Resend, api.url(), FROM)
+            .send(&email(), std::time::Instant::now())
+            .await
+            .unwrap_err();
+
+        assert!(!err.permanent, "{err:?}");
+        assert!(api.requests().is_empty());
     }
 
     #[tokio::test]
@@ -486,7 +527,7 @@ mod tests {
         api.redirect_to(elsewhere.url());
 
         let err = sender(EmailApi::Mailchimp, api.url(), FROM)
-            .send(&email())
+            .send(&email(), later())
             .await
             .unwrap_err();
 
