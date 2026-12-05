@@ -109,4 +109,12 @@ impl SessionIssuer {
             email_verified,
         })
     }
+
+    /// Ends a session that [`issue`](Self::issue) began. Its access token
+    /// still works until it expires.
+    pub(crate) async fn revoke(&self, session_id: SessionId) -> Result<(), AppError> {
+        self.refresh_tokens
+            .revoke_session(session_id, self.clock.now())
+            .await
+    }
 }

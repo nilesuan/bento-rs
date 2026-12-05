@@ -14,7 +14,7 @@
 | Schema snapshot | `server/tests/api/schema.rs` | GraphQL contract changes are deliberate | nothing |
 | Binary | `server/tests/telemetry.rs` | the binary exports traces, metrics and logs over OTLP, as its environment says | `DATABASE_URL` |
 | Architecture | `xtask/tests/architecture.rs` | the dependency rule and the migration layout | nothing |
-| Migrations | `xtask/tests/migrations.rs`, and `cargo xtask migrations` for a branch | each migration keeps the running release working; a branch changes no merged migration | nothing |
+| Migrations | `xtask/tests/migrations.rs`, and `cargo xtask migrations` for a branch | each migration follows the [rules](guides/change-the-database-schema.md#the-check); a branch changes no merged migration. A rules check, not a proof: it accepts any `-- safe:` reason as written, so review still decides whether the running release keeps working | nothing |
 
 Test each behaviour at the lowest level that can show it. A validation rule, or what a policy allows, is a domain test. "A caller who may not read an order gets its 404" is a use-case test, with actors built by hand (`Actor::user(id)`) and a fake authorizer. "Sign-up with a taken email is a 409 with code `users.email_taken`" is an API test.
 
@@ -24,7 +24,9 @@ Test each behaviour at the lowest level that can show it. A validation rule, or 
 cargo test --workspace                      # everything except Postgres, S3, SQS, RabbitMQ and Redis
 cargo test -p users-domain                  # one crate
 cargo test -p 'users-*'                     # one module: every crate whose name starts with users-
-cargo test $(cargo xtask affected)          # what your change can affect, as CI chooses it
+if packages=$(cargo xtask affected); then [ -z "$packages" ] || cargo test $packages; fi
+                                            # what your change can affect, as CI chooses it:
+                                            # nothing when nothing is, and no test if it fails
 cargo test -p server --test api rest        # API tests whose name contains "rest"
 
 docker compose up -d                        # Postgres, S3Mock, ElasticMQ, RabbitMQ and Valkey, for the adapter tests
@@ -60,7 +62,7 @@ To see what CI will choose for your branch, run `cargo xtask affected --base <th
 - Pin time with `kernel::FixedClock`.
 - Use the in-memory adapters from the infrastructure crates. For a port without one, write a small fake in the test module (see `KnownCustomers` in `orders-application`).
 - Use cases ask a `kernel::testing::FakeAuthorizer` (the kernel's `testing` feature, a dev-dependency): `allow_all()`, `deny_all()`, or `allowing(|actor, request| …)` for a rule of your own. `asked()` returns what the use case asked, so a test can check the action, the resource and the facts. What the built-in policies allow is tested in the access module and end to end.
-- Use cases behind a feature get a `kernel::testing::FakeFeatures`: `off()`, the default, or `on(&[REORDER])`. Test both sides: off answers `feature.unavailable` and asks nothing else. End-to-end tests turn a feature on as an admin, through the API.
+- Use cases behind a feature get a `kernel::testing::FakeFeatures`: `off()`, the default, or `on(&[REORDER])`. Test both sides. For a use case gated by `require`, off returns `feature.unavailable` before any other work. For a feature that changes only part of a use case, check that `is_on` selects the existing behaviour when off and the new behaviour when on. End-to-end tests turn a feature on as an admin, through the API.
 - Use cases that queue jobs get a `kernel::testing::FakeJobs`, which keeps the jobs and runs none: check the kind and payload of each in `enqueued()`. `FakeJobs::down()` refuses them, as a queue that does not answer would. Test a job's handler on its own, with a `kernel::Job::new(…)`: what it does, that a second run does no harm, and that a payload it cannot read is not an `Internal` error, since only those are tried again.
 - Test a port's adapters with one suite, its contract, in `infrastructure/tests/contract.rs`. Write each check once, as an `async fn` that takes the port (`async fn lists_users_newest_first(users: &dyn UserRepository)`), and list it in `kernel::contract_tests!`, which runs every check against every adapter: `in_memory::lists_users_newest_first`, `postgres::lists_users_newest_first`. Both passing is what lets one replace the other. A new adapter, such as one for another database, is one more line in the macro.
 - A list's contract pages it both ways, through items that share a time, and checks that a new item does not move the next page: copy `pages_through_users_both_ways` and `a_new_user_does_not_move_the_next_page` from `modules/users/infrastructure/tests/contract.rs`.

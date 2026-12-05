@@ -67,7 +67,8 @@ Upload a file, and download it. Its content goes to `data/files`, the default `F
 curl -s 'localhost:8080/api/v1/files?name=notes.txt' -H "authorization: Bearer $TOKEN" \
   -H 'content-type: text/plain' --data-binary 'Hello, Ada'
 # {"id":"01a23e7d-1a4f-7c4e-9a0e-5b3c2f8d4e61","ownerId":"01a23e7c-fcbf-77c7-b536-cd57d9f17e3f","name":"notes.txt","contentType":"text/plain","sizeBytes":10,...}
-curl -s localhost:8080/api/v1/files/<the id>/content -H "authorization: Bearer $TOKEN"
+FILE_ID=01a23e7d-1a4f-7c4e-9a0e-5b3c2f8d4e61  # use the id returned by your upload
+curl -s "localhost:8080/api/v1/files/$FILE_ID/content" -H "authorization: Bearer $TOKEN"
 # Hello, Ada
 ```
 
@@ -198,7 +199,7 @@ docs/                    architecture, conventions, testing, guides, decision re
 | `cargo run -p server -- attach-policy <role> <policy>` | Attach a policy to a role; `detach-policy` takes it off. The way back after a lockout |
 | `cargo test --workspace` | Every test except Postgres; no database needed |
 | `cargo test -p 'users-*'` | One module's tests: every crate whose name starts with `users-` |
-| `cargo xtask affected` | The packages your change can affect, which CI checks on a pull request: `cargo test $(cargo xtask affected)` |
+| `cargo xtask affected` | The packages your change can affect, which CI checks on a pull request: `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi`, which tests nothing when nothing is affected |
 | `cargo test --workspace -- --include-ignored` | Every test, with `DATABASE_URL` set to a running Postgres, and S3Mock, ElasticMQ, RabbitMQ and Valkey running |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lint, as CI does |
 | `cargo xtask architecture` | Check the dependency rule and migration layout |

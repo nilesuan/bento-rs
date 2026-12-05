@@ -120,10 +120,7 @@ impl InstallBuiltIns {
                     let policy =
                         Policy::built_in(name.clone(), built_in.description, document, now)
                             .map_err(|err| broken(format!("the built-in policy {name}: {err}")))?;
-                    self.policies.save(&policy).await?;
-                    for role in &attach_to {
-                        self.roles.attach(role, &name, now).await?;
-                    }
+                    self.policies.install(&policy, &attach_to).await?;
                     report.created.push(authorization::policy(name.as_str()));
                 }
                 Some(policy) if !policy.is_built_in() => {

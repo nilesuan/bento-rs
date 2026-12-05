@@ -195,7 +195,8 @@ async fn reset_password(
 
 #[derive(Debug, Deserialize)]
 struct ListParams {
-    limit: Option<u32>,
+    /// As sent, so that any value out of range is `page.invalid_limit`.
+    limit: Option<String>,
     after: Option<String>,
     before: Option<String>,
 }
@@ -206,7 +207,7 @@ async fn list_service_accounts(
     Query(params): Query<ListParams>,
 ) -> ApiResult<Json<PageDto<ServiceAccountDto>>> {
     let page = PageRequest::new(
-        params.limit,
+        params.limit.as_deref(),
         params.after.as_deref(),
         params.before.as_deref(),
     )?;

@@ -16,8 +16,13 @@ use crate::{
 pub trait CredentialRepository: Send + Sync {
     async fn find(&self, user_id: Uuid) -> Result<Option<Credential>, AppError>;
 
-    /// Inserts the credential, or replaces the user's existing one.
-    async fn save(&self, credential: &Credential) -> Result<(), AppError>;
+    /// Confirms the current credential without replacing its password.
+    async fn verify_email(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError>;
+
+    /// Stores the user's first credential. Returns `false`, and changes
+    /// nothing, if the user has one already: a password reset may have set
+    /// it while sign-up was still running, and it must not be replaced.
+    async fn insert(&self, credential: &Credential) -> Result<bool, AppError>;
 }
 
 /// Where refresh tokens are kept (Postgres and in-memory).
@@ -54,6 +59,15 @@ pub trait OneTimeTokenRepository: Send + Sync {
     /// Marks the token used if it is not yet, atomically. Returns whether
     /// this call did.
     async fn mark_used(&self, hash: &TokenHash, at: DateTime<Utc>) -> Result<bool, AppError>;
+
+    /// Consumes a valid link, sets the verified credential, invalidates reset links and revokes sessions atomically.
+    async fn reset_password(
+        &self,
+        user_id: Uuid,
+        hash: &TokenHash,
+        password: PasswordHash,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError>;
 
     /// Marks every unused token of the user for `purpose` used, so that
     /// older links stop working.
@@ -113,7 +127,9 @@ pub trait AccessTokens: Send + Sync {
 pub trait ExternalTokens: Send + Sync {
     /// The claims of a token that the provider signed for this server, or
     /// `None` for any other string. Does not check expiry: use cases do,
-    /// with their clock. Fails only when the provider's keys cannot be had.
+    /// with their clock. Fails only when the token names a key that the
+    /// provider's keys could not be fetched to find, as when it has rotated
+    /// to a new key while it cannot be reached: an outage, not a bad token.
     async fn verify(&self, token: &str) -> Result<Option<ExternalClaims>, AppError>;
 }
 

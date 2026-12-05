@@ -429,12 +429,12 @@ type Mutation {
 	"""
 	removeGroupMember(group: String!, memberId: UUID!): Boolean!
 	"""
-	Gives a group a role. Needs `access:AssignRole` on
+	Gives a group a role. Needs `access:AssignGroupRole` on
 	`access:role/<role>`. Always true.
 	"""
 	assignGroupRole(group: String!, role: String!): Boolean!
 	"""
-	Takes a role away from a group. Needs `access:RevokeRole` on
+	Takes a role away from a group. Needs `access:RevokeGroupRole` on
 	`access:role/<role>`. Always true.
 	"""
 	revokeGroupRole(group: String!, role: String!): Boolean!

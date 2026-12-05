@@ -142,6 +142,23 @@ impl PolicyRepository for InMemoryAccessStore {
         Ok(())
     }
 
+    async fn install(&self, policy: &Policy, roles: &[RoleName]) -> Result<(), AppError> {
+        let mut state = self.write();
+        if state.policies.contains_key(policy.name()) {
+            return Err(AppError::internal("policy already exists"));
+        }
+        if roles.iter().any(|role| !state.roles.contains_key(role)) {
+            return Err(AccessError::UnknownRole.into());
+        }
+        state.policies.insert(policy.name().clone(), policy.clone());
+        state.attachments.extend(
+            roles
+                .iter()
+                .map(|role| (role.clone(), policy.name().clone())),
+        );
+        Ok(())
+    }
+
     async fn delete(&self, name: &PolicyName) -> Result<(), AppError> {
         let mut state = self.write();
         let in_use = state.attachments.iter().any(|(_, policy)| policy == name)

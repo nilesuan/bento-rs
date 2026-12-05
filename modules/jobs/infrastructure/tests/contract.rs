@@ -24,6 +24,7 @@ mod queue {
     use std::{
         collections::HashSet,
         sync::{Arc, Mutex},
+        time::Duration,
     };
 
     use aws_sdk_sqs::config::{BehaviorVersion, Credentials, Region};
@@ -42,7 +43,7 @@ mod queue {
             a_job_whose_lease_runs_out_is_claimed_again,
             a_job_given_back_late_is_not_lost,
             pushing_a_job_again_does_not_fail,
-            claims_made_at_once_take_different_jobs,
+            claims_made_at_once_take_every_job,
         ];
 
         #[tokio::test]
@@ -148,6 +149,24 @@ mod queue {
             let mut claimed = self.claim(10).await;
             assert_eq!(claimed.len(), 1, "one job is due");
             claimed.remove(0)
+        }
+
+        /// The one job that is due again once a lease has run out. A broker
+        /// puts it back a moment after that, so a live queue is asked again
+        /// for up to two seconds, less than a lease.
+        async fn claim_one_returned(&self) -> ClaimedJob {
+            if matches!(self.time, Time::Live) {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while tokio::time::Instant::now() < deadline {
+                    let mut claimed = self.claim(10).await;
+                    if !claimed.is_empty() {
+                        assert_eq!(claimed.len(), 1, "one job is due");
+                        return claimed.remove(0);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            self.claim_one().await
         }
     }
 
@@ -261,7 +280,7 @@ mod queue {
         queue.push(&job_at(queue.now())).await;
         let claimed = queue.claim_one().await;
 
-        queue.queue.complete(&claimed).await.expect("complete");
+        assert!(queue.queue.complete(&claimed).await.expect("complete"));
 
         queue.wait(LEASE).await;
         assert!(queue.claim(10).await.is_empty(), "done for good");
@@ -295,7 +314,7 @@ mod queue {
 
         queue.wait(LEASE).await;
 
-        let taken_over = queue.claim_one().await;
+        let taken_over = queue.claim_one_returned().await;
         assert_eq!(taken_over.job().id(), stopped.job().id());
         assert_eq!(
             taken_over.job().attempts(),
@@ -309,7 +328,7 @@ mod queue {
         queue.push(&job).await;
         let late = queue.claim_one().await;
         queue.wait(LEASE).await;
-        let current = queue.claim_one().await;
+        let current = queue.claim_one_returned().await;
 
         // The first worker gives the job back after its lease ran out, then
         // the worker that holds it now does too.
@@ -342,7 +361,11 @@ mod queue {
         assert_eq!(ids(&claimed), HashSet::from([job.id()]));
     }
 
-    async fn claims_made_at_once_take_different_jobs(queue: &Queue) {
+    /// Postgres and memory never hand one job to two claims. A standard SQS
+    /// queue may, now and then, which ElasticMQ never does: a queue that
+    /// keeps its own time is held only to taking every job.
+    async fn claims_made_at_once_take_every_job(queue: &Queue) {
+        let exclusive = matches!(queue.time, Time::Told(_));
         let now = queue.now();
         let mut pushed = HashSet::new();
         for n in 0..20 {
@@ -359,12 +382,18 @@ mod queue {
         );
         let mut seen = HashSet::new();
         for claimed in [a, b, c, d].iter().flatten() {
-            assert!(seen.insert(claimed.job().id()), "claimed twice");
+            assert!(
+                seen.insert(claimed.job().id()) || !exclusive,
+                "claimed twice"
+            );
         }
         for claimed in queue.claim_all(pushed.len() - seen.len(), 10).await {
-            assert!(seen.insert(claimed.job().id()), "claimed twice");
+            assert!(
+                seen.insert(claimed.job().id()) || !exclusive,
+                "claimed twice"
+            );
         }
-        assert_eq!(seen, pushed, "every job, once");
+        assert_eq!(seen, pushed, "every job");
     }
 }
 
@@ -376,6 +405,7 @@ mod dead_jobs {
         checks: [
             keeps_finds_and_deletes_dead_jobs,
             a_job_that_dies_again_takes_the_place_of_its_dead_job,
+            forgets_a_death_only_while_it_is_the_one_kept,
             lists_dead_jobs_newest_first_all_or_of_one_kind,
             pages_through_dead_jobs_of_a_kind_both_ways,
             a_new_dead_job_does_not_move_the_next_page,
@@ -430,6 +460,35 @@ mod dead_jobs {
         assert_eq!(err.code(), "jobs.not_found");
     }
 
+    async fn forgets_a_death_only_while_it_is_the_one_kept(dead_jobs: &dyn DeadJobRepository) {
+        let now = SystemClock.now();
+        let first = dead(JobId::generate(), DELETE_CONTENT, 1, "not found", now);
+        let again = dead(
+            first.id(),
+            DELETE_CONTENT,
+            10,
+            "the store did not answer",
+            now + TimeDelta::seconds(1),
+        );
+        dead_jobs.insert(&first).await.expect("insert");
+        dead_jobs.insert(&again).await.expect("insert again");
+
+        assert!(
+            !dead_jobs.forget(&first).await.expect("forget"),
+            "it died again since"
+        );
+        assert_eq!(
+            dead_jobs.find(first.id()).await.expect("find"),
+            Some(again.clone())
+        );
+        assert!(dead_jobs.forget(&again).await.expect("forget"));
+        assert_eq!(dead_jobs.find(first.id()).await.expect("find"), None);
+        assert!(
+            !dead_jobs.forget(&again).await.expect("forget"),
+            "gone already"
+        );
+    }
+
     async fn a_job_that_dies_again_takes_the_place_of_its_dead_job(
         dead_jobs: &dyn DeadJobRepository,
     ) {
@@ -478,12 +537,13 @@ mod dead_jobs {
         assert!(list(Some("files:deletecontent")).await.is_empty());
     }
 
-    /// Five dead jobs of one kind, the newest two dead at the same moment,
-    /// as the list orders them; and another kind's dead job between them.
+    /// Five dead jobs of one kind, as the list orders them, the second and
+    /// third dead at the same moment, so that a page of two ends between
+    /// them; and another kind's dead job at that moment too.
     async fn five_dead_jobs(dead_jobs: &dyn DeadJobRepository) -> Vec<DeadJob> {
         let now = SystemClock.now();
         let mut all = Vec::new();
-        for minutes_ago in [4, 3, 2, 0, 0] {
+        for minutes_ago in [3, 2, 1, 1, 0] {
             let job = dead_at(DELETE_CONTENT, now - TimeDelta::minutes(minutes_ago));
             dead_jobs.insert(&job).await.expect("insert");
             all.push(job);
@@ -515,8 +575,9 @@ mod dead_jobs {
         ))
         .await;
 
+        assert_eq!(all[1].died_at(), all[2].died_at(), "a tie between pages");
         assert_eq!(first.items(), &all[..2]);
-        assert_eq!(second.items(), &all[2..4], "ties broken by id");
+        assert_eq!(second.items(), &all[2..4], "past a tie, by id");
         assert_eq!(third.items(), &all[4..], "only this kind's");
         assert_eq!(third.next_cursor(), None);
 
@@ -526,6 +587,18 @@ mod dead_jobs {
         ))
         .await;
         assert_eq!(back, second, "the same page, cursors included");
+        let across = page(PageRequest::after(
+            first.next_cursor().expect("more").clone(),
+            1,
+        ))
+        .await;
+        assert_eq!(across.items(), &all[2..3], "on past a tie, by id");
+        let tie = page(PageRequest::before(
+            second.previous_cursor().expect("before").clone(),
+            1,
+        ))
+        .await;
+        assert_eq!(tie.items(), &all[1..2], "back before a tie, by id");
         let last = page(PageRequest::last(2)).await;
         assert_eq!(last.items(), &all[3..]);
     }
