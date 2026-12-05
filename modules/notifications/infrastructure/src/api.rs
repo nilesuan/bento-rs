@@ -90,13 +90,13 @@ pub struct EmailApiSettings {
     pub url: Option<String>,
 }
 
-/// Written by hand so the API key never reaches the logs.
+/// Written by hand so neither the API key nor the URL reaches the logs.
 impl fmt::Debug for EmailApiSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EmailApiSettings")
             .field("api", &self.api)
             .field("api_key", &"<redacted>")
-            .field("url", &self.url)
+            .field("url", &"<redacted>")
             .finish()
     }
 }
@@ -146,8 +146,7 @@ impl ApiEmailSender {
         endpoint
             .path_segments_mut()
             .map_err(|()| MailSetupError::ApiUrl {
-                url: url.to_owned(),
-                reason: "it cannot have a path",
+                reason: "it cannot have a path".to_owned(),
             })?
             .pop_if_empty()
             .extend(api.path());
@@ -312,18 +311,16 @@ fn chain(err: &dyn Error) -> String {
 
 /// `url`, if it is `https`, or `http` on this machine for tests.
 fn trusted_url(url: &str) -> Result<Url, MailSetupError> {
-    let refused = |reason| MailSetupError::ApiUrl {
-        url: url.to_owned(),
-        reason,
+    let refused = |reason: &str| MailSetupError::ApiUrl {
+        reason: reason.to_owned(),
     };
-    let mut parsed = Url::parse(url).map_err(|_| refused("it is not a URL"))?;
+    let parsed = Url::parse(url).map_err(|err| MailSetupError::ApiUrl {
+        reason: err.to_string(),
+    })?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        // Not repeated in the error: the password may be the key.
-        parsed.set_username("").and(parsed.set_password(None)).ok();
-        return Err(MailSetupError::ApiUrl {
-            url: parsed.to_string(),
-            reason: "it cannot hold a user name or password; the key is set on its own",
-        });
+        return Err(refused(
+            "it cannot hold a user name or password; the key is set on its own",
+        ));
     }
     match parsed.scheme() {
         "https" => Ok(parsed),
@@ -613,6 +610,27 @@ mod tests {
     }
 
     #[test]
+    fn invalid_api_url_errors_name_the_setting_without_showing_the_value() {
+        for (url, reason) in [
+            ("https://user:url-secret@[invalid]", "invalid IPv6 address"),
+            ("http://example.com/?token=url-secret", "it must use https"),
+            (
+                "https://user:url-secret@example.com/?token=url-secret",
+                "it cannot hold a user name or password",
+            ),
+        ] {
+            let err = ApiEmailSender::new(settings(EmailApi::Resend, "key", Some(url)), FROM)
+                .err()
+                .expect("refused");
+            let message = err.to_string();
+            assert!(message.contains("MAIL_API_URL"), "{message}");
+            assert!(message.contains(reason), "{message}");
+            assert!(!message.contains("url-secret"), "{message}");
+            assert!(!format!("{err:?}").contains("url-secret"), "{err:?}");
+        }
+    }
+
+    #[test]
     fn a_key_a_domain_and_a_sender_are_needed() {
         let refused = |settings, from| ApiEmailSender::new(settings, from).err().expect("refused");
 
@@ -647,10 +665,17 @@ mod tests {
     }
 
     #[test]
-    fn debug_output_leaves_out_the_key() {
-        let debug = format!("{:?}", settings(EmailApi::Resend, "re_s3cr3t", None));
+    fn debug_output_leaves_out_the_key_and_url() {
+        let settings = settings(
+            EmailApi::Resend,
+            "re_s3cr3t",
+            Some("https://url-user:url-secret@example.com"),
+        );
+        let debug = format!("{settings:?}");
 
         assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(!debug.contains("url-user"), "{debug}");
+        assert!(!debug.contains("url-secret"), "{debug}");
         assert!(debug.contains("Resend"), "{debug}");
     }
 }

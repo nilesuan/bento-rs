@@ -298,13 +298,13 @@ pub struct MailApiConfig {
     pub api_url: Option<String>,
 }
 
-/// Written by hand so the API key never reaches the logs.
+/// Written by hand so neither the API key nor the URL reaches the logs.
 impl fmt::Debug for MailApiConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MailApiConfig")
             .field("provider", &self.provider)
             .field("api_key", &"<redacted>")
-            .field("api_url", &self.api_url)
+            .field("api_url", &"<redacted>")
             .finish()
     }
 }
@@ -1036,10 +1036,13 @@ mod tests {
             SECRET,
             ("MAIL_TRANSPORT", "resend"),
             ("MAIL_API_KEY", "re_hunter2"),
+            ("MAIL_API_URL", "https://url-user:url-secret@example.com"),
         ])
         .unwrap();
         let debug = format!("{resend:?}");
         assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("url-user"), "{debug}");
+        assert!(!debug.contains("url-secret"), "{debug}");
         assert!(debug.contains("Resend"), "{debug}");
     }
 }

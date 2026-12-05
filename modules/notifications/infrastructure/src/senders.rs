@@ -20,8 +20,8 @@ pub enum MailSetupError {
     Missing(&'static str),
     #[error("the {0} has characters that cannot be sent, such as a line break")]
     Invalid(&'static str),
-    #[error("{url:?} is not a URL that can be trusted: {reason}")]
-    ApiUrl { url: String, reason: &'static str },
+    #[error("invalid MAIL_API_URL: {reason}")]
+    ApiUrl { reason: String },
     #[error("could not set up an HTTP client: {0}")]
     Client(#[source] reqwest::Error),
 }
