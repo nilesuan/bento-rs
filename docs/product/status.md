@@ -69,7 +69,7 @@ The boundary is the release decision for 0.1.0. The [register](register.md) hold
 | 4 | Branch protection on `main` ([RISK-09](risks.md)) | Everything | The four existing checks required before the first merge. What changed, which #17 adds, required from #17's merge on: until then no pull request below it reports it | Maintainer | Before the first merge, and again at #17's |
 
 The next actions, in order:
-1. Review the stack from #1 up. Turn on branch protection before the first merge. The fixes that did not wait for review are in it: KI-01 (#18), KI-11 (#19), KI-10 (#20) and KI-21 (#30).
+1. Review the stack from #1 up. Turn on branch protection before the first merge. The fixes that did not wait for review are in it: KI-01 (#18), KI-11 (#19), KI-10 (#20) and KI-21 (#30); #32 holds the fixes from the review of #1, among them KI-04 and KI-12.
 2. Merge from the top down, each pull request into the one below it and #1 into `main`, so that #26's rewritten migrations reach `main` with the ones they replace ([delivery plan](delivery-plan.md#ordered-work)). Check that the release commit holds the four fixes before tagging.
 3. Record the decisions.
 4. Tag 0.1.0 and publish its release notes.
