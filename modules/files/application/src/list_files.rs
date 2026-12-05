@@ -4,13 +4,13 @@ use files_domain::{
     FileRepository, OwnerId,
     authorization::{ALL_FILES, LIST_FILES, OWNER_ID},
 };
-use kernel::{Actor, AppError, Authorizer, PageRequest};
+use kernel::{Actor, AppError, Authorizer, Page, PageRequest};
 use uuid::Uuid;
 
 use crate::FileView;
 
-/// Lists an owner's files, oldest first: the signed-in user's own when no
-/// owner is given. Needs `files:ListFiles` on `files:file/*`, with the
+/// Lists an owner's files, a page at a time, newest first: the signed-in user's own when no
+/// owner is given. Needs `files:ListFiles` on `urn:bento::files:file/*`, with the
 /// owner as `files:OwnerId`.
 #[derive(Clone)]
 pub struct ListFiles {
@@ -28,7 +28,7 @@ impl ListFiles {
         actor: &Actor,
         owner_id: Option<Uuid>,
         page: PageRequest,
-    ) -> Result<Vec<FileView>, AppError> {
+    ) -> Result<Page<FileView>, AppError> {
         let owner_id = owner_id.or(actor.user_id());
         let mut request = LIST_FILES.on(ALL_FILES);
         if let Some(id) = owner_id {
@@ -43,7 +43,7 @@ impl ListFiles {
             .files
             .list_by_owner(OwnerId::from_uuid(owner_id), page)
             .await?;
-        Ok(files.iter().map(FileView::from).collect())
+        Ok(files.map(|file| FileView::from(&file)))
     }
 }
 
@@ -69,8 +69,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].owner_id, ada);
+        assert_eq!(listed.items().len(), 1);
+        assert_eq!(listed.items()[0].owner_id, ada);
         assert_eq!(
             authorizer.asked(),
             [LIST_FILES.on(ALL_FILES).with(OWNER_ID, ada)]

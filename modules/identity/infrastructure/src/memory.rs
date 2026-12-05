@@ -97,12 +97,24 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
         Ok(())
     }
 
-    async fn revoke_all(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
-        lock(&self.tokens)
+    async fn revoke_all(
+        &self,
+        user_id: Uuid,
+        at: DateTime<Utc>,
+        issued_since: DateTime<Utc>,
+    ) -> Result<Vec<SessionId>, AppError> {
+        let mut sessions = Vec::new();
+        let mut tokens = lock(&self.tokens);
+        for token in tokens
             .values_mut()
             .filter(|token| token.user_id() == user_id)
-            .for_each(|token| token.revoke(at));
-        Ok(())
+        {
+            token.revoke(at);
+            if token.issued_at() >= issued_since && !sessions.contains(&token.session_id()) {
+                sessions.push(token.session_id());
+            }
+        }
+        Ok(sessions)
     }
 }
 

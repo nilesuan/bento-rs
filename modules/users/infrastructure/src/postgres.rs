@@ -1,7 +1,8 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use kernel::{AppError, PageRequest};
-use platform::database::Database;
+use chrono::{DateTime, SubsecRound, Utc};
+use kernel::{AppError, Page, PageRequest, TimeAndId};
+use platform::database::{Database, push_page};
+use sqlx::QueryBuilder;
 use users_domain::{Email, User, UserError, UserId, UserName, UserRepository};
 use uuid::Uuid;
 
@@ -91,20 +92,23 @@ impl UserRepository for PgUserRepository {
     }
 
     // From the reader: a list may lag a moment behind the writes.
-    async fn list(&self, page: PageRequest) -> Result<Vec<User>, AppError> {
-        sqlx::query_as::<_, UserRow>(
-            "SELECT id, email, name, created_at FROM users.users \
-             ORDER BY created_at, id LIMIT $1 OFFSET $2",
-        )
-        .bind(i64::from(page.limit()))
-        .bind(i64::from(page.offset()))
-        .fetch_all(self.db.reader())
-        .await
-        .map_err(AppError::internal)?
-        .into_iter()
-        .map(UserRow::into_user)
-        .collect()
+    async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError> {
+        let mut query = QueryBuilder::new("SELECT id, email, name, created_at FROM users.users");
+        push_page(&mut query, &page, ("created_at", "id"), false)?;
+        let users = query
+            .build_query_as::<UserRow>()
+            .fetch_all(self.db.reader())
+            .await
+            .map_err(AppError::internal)?;
+        page.try_page(users, UserRow::into_user, sort_key)
     }
+}
+
+/// A user's place in the list: when they registered, then their id.
+pub(crate) fn sort_key(user: &User) -> TimeAndId {
+    // To the microsecond, as Postgres keeps it, so that in memory the list
+    // is in the same order, with the same cursors.
+    TimeAndId::new(user.created_at().trunc_subsecs(6), user.id().as_uuid())
 }
 
 /// The constraint that `err` violates, if it is a unique violation.

@@ -93,7 +93,7 @@ impl FeatureStore for PgFeatureStore {
         sqlx::query(concat!(
             "INSERT INTO features.rollouts (",
             columns!(),
-            ") VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (feature) DO UPDATE SET \
+            ", id) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (feature) DO UPDATE SET \
              everyone = EXCLUDED.everyone, percent = EXCLUDED.percent, users = EXCLUDED.users, \
              updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by"
         ))
@@ -103,6 +103,9 @@ impl FeatureStore for PgFeatureStore {
         .bind(users)
         .bind(state.updated_at)
         .bind(state.updated_by)
+        // The row's key, made with its first rollout and kept after
+        // (ADR 0028): a rollout is found by its feature.
+        .bind(Uuid::now_v7())
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;

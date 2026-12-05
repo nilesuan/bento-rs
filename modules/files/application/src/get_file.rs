@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::FileView;
 
-/// Fetches a file's record. Needs `files:GetFile` on `files:file/<id>`,
+/// Fetches a file's record. Needs `files:GetFile` on `urn:bento::files:file/<id>`,
 /// with the file's facts in the request: users read their own through
 /// `FilesSelfService`. A file the caller may not read is `files.not_found`,
 /// like one that does not exist.

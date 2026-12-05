@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::{AccessError, PolicyName, policy::check_description};
+use crate::{AccessError, PolicyName, RoleId, id::built_in_id, policy::check_description};
 
 /// A role's name: lower-case letters, digits and underscores, starting with
 /// a letter, at most 63 characters. Matches the check in the migration.
@@ -12,6 +12,8 @@ impl RoleName {
     pub const AUTHENTICATED: &'static str = "authenticated";
     /// Held by every caller without an access token, without being given.
     pub const ANONYMOUS: &'static str = "anonymous";
+    /// Held by every service account, without being given.
+    pub const SERVICE: &'static str = "service";
 
     pub fn parse(raw: &str) -> Result<Self, AccessError> {
         let valid = raw.len() <= 63
@@ -34,10 +36,15 @@ impl RoleName {
         Self(Self::ANONYMOUS.to_owned())
     }
 
-    /// Whether callers hold the role by what they are (signed in or not)
-    /// rather than by being given it. Nobody can be given or lose it.
+    pub fn service() -> Self {
+        Self(Self::SERVICE.to_owned())
+    }
+
+    /// Whether callers hold the role by what they are (a signed-in user, a
+    /// service account, or neither) rather than by being given it. Nobody
+    /// can be given or lose it.
     pub fn is_implicit(&self) -> bool {
-        self.0 == Self::AUTHENTICATED || self.0 == Self::ANONYMOUS
+        [Self::AUTHENTICATED, Self::ANONYMOUS, Self::SERVICE].contains(&self.0.as_str())
     }
 
     pub fn as_str(&self) -> &str {
@@ -59,6 +66,7 @@ impl fmt::Display for RoleName {
 /// admins may attach and detach their policies and give them to users.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Role {
+    id: RoleId,
     name: RoleName,
     description: String,
     built_in: bool,
@@ -74,6 +82,7 @@ impl Role {
         }
         check_description(description)?;
         Ok(Self {
+            id: RoleId::generate(),
             name,
             description: description.to_owned(),
             built_in: false,
@@ -81,9 +90,11 @@ impl Role {
         })
     }
 
-    /// A role that ships with the code.
+    /// A role that ships with the code. Its id comes from its name, so
+    /// that it is the same wherever it is installed.
     pub fn built_in(name: RoleName, description: &str) -> Self {
         Self {
+            id: RoleId::from_uuid(built_in_id("role", name.as_str())),
             name,
             description: description.to_owned(),
             built_in: true,
@@ -93,6 +104,7 @@ impl Role {
 
     /// Rebuilds a role from storage. For repository adapters only.
     pub fn restore(
+        id: RoleId,
         name: RoleName,
         description: String,
         built_in: bool,
@@ -101,6 +113,7 @@ impl Role {
         policies.sort();
         policies.dedup();
         Self {
+            id,
             name,
             description,
             built_in,
@@ -130,6 +143,10 @@ impl Role {
             None => self.built_in = false,
         }
         before != (self.built_in, self.description.clone())
+    }
+
+    pub fn id(&self) -> RoleId {
+        self.id
     }
 
     pub fn name(&self) -> &RoleName {
@@ -177,9 +194,10 @@ mod tests {
     }
 
     #[test]
-    fn authenticated_and_anonymous_are_implicit() {
+    fn authenticated_anonymous_and_service_are_implicit() {
         assert!(RoleName::authenticated().is_implicit());
         assert!(RoleName::anonymous().is_implicit());
+        assert!(RoleName::service().is_implicit());
         assert!(!RoleName::parse("admin").unwrap().is_implicit());
     }
 
@@ -190,6 +208,18 @@ mod tests {
             Err(AccessError::BuiltInRole)
         );
         assert!(Role::create(RoleName::parse("auditor").unwrap(), "Reads logs.").is_ok());
+    }
+
+    #[test]
+    fn a_built_in_role_has_the_same_id_wherever_it_is_installed() {
+        let name = || RoleName::parse("support").unwrap();
+        let built_in = Role::built_in(name(), "Support staff.");
+
+        assert_eq!(built_in.id(), Role::built_in(name(), "Anything").id());
+        assert_ne!(
+            Role::create(name(), "").unwrap().id(),
+            Role::create(name(), "").unwrap().id()
+        );
     }
 
     #[test]
