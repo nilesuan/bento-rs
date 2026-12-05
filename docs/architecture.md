@@ -464,7 +464,7 @@ Token responses (sign-up, sign-in, refresh) carry `Cache-Control: no-store`.
 
 A list that grows with use comes a page at a time, newest first, paged by keyset ([ADR 0018](adr/0018-keyset-pagination.md)). A page starts next to an item that a cursor names, never at an offset, so rows added or removed elsewhere do not move it. A deep page reads as few rows as the first.
 
-- **REST** takes `limit` (20 by default, at most 100) and a cursor that a page gave: `after` for the next page, of older items, or `before` for the previous one, of newer items. The body holds the items and the cursors of the pages on either side, `null` at either end of the list:
+- **REST** takes `limit` (20 by default, at most 100) and a cursor that a page gave: `after` for the next page, of older items, or `before` for the previous one, of newer items. The body holds the items and the cursors of the pages on either side, `null` at either end of the list. A page read from a cursor gives the cursor back the way it came without looking: if the items there were deleted since, it leads to an empty page:
 
   ```json
   { "items": [{ "id": "…", "totalCents": 4200 }], "nextCursor": "AQEAAAGb…", "previousCursor": null }
@@ -476,7 +476,7 @@ A list that grows with use comes a page at a time, newest first, paged by keyset
   { orders(first: 20, after: "AQEAAAGb…") { nodes { id } pageInfo { hasNextPage endCursor } } }
   ```
 
-- **Errors.** A cursor that no page gave fails with `page.invalid_cursor`, as do `after` and `before` sent together. A limit out of range fails with `page.invalid_limit`. Both are 422 over REST and `BAD_USER_INPUT` in GraphQL.
+- **Errors.** A cursor that cannot be read fails with `page.invalid_cursor`, as do a cursor of another list's order and `after` and `before` sent together. Whether a page gave it is not checked: it is only a position. A limit that is not a whole number from 1 to 100 fails with `page.invalid_limit`. Both are 422 over REST and `BAD_USER_INPUT` in GraphQL.
 - **Cursors are opaque.** Clients send back what they were given. A cursor is not a secret: it holds where its item is in the list, which the page shows anyway.
 - **What is not paged.** There are no page numbers and no total counts. Policies, roles and feature flags come whole, as admins write them and they stay small.
 
