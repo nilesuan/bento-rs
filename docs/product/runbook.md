@@ -228,7 +228,7 @@ N/A: the service uses no AI quality scores or prompt delivery.
 Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat model](threat-model.md) holds the scenarios.
 
 - **A leaked secret:** RB-08. Refresh tokens survive a new `AUTH_JWT_SECRET`.
-- **A leaked client secret:** revoke it with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`. Check the `lastUsedAt` of its service account's other secrets, and look for one that nobody created ([guide](../guides/call-the-api-from-another-service.md#7-revoke-or-delete)). If in doubt, delete the service account and make a new one. Access tokens already issued work for up to 15 minutes more.
+- **A leaked client secret:** revoke it with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`. Check the `lastUsedAt` of its service account's other secrets, and look for one that nobody created ([guide](../guides/call-the-api-from-another-service.md#7-revoke-or-delete)). If in doubt, delete the service account and make a new one. Revoking the secret stops the access tokens it bought at once, on every instance that shares the list of revoked tokens ([ADR 0026](../adr/0026-revoke-access-tokens.md)).
 - **An unknown admin:** save `GET /api/v1/roles` and `GET /api/v1/policies`. List who holds `AdministratorAccess`, through a role, through a group, or attached to them:
 
   ```sh
