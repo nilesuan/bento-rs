@@ -63,13 +63,14 @@ impl JobQueue for InMemoryJobQueue {
         Ok(claimed)
     }
 
-    async fn complete(&self, job: &ClaimedJob) -> Result<(), AppError> {
+    async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError> {
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         let id = job.job().id();
         if jobs.get(&id).is_some_and(|entry| holds(entry, job)) {
             jobs.remove(&id);
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn retry(
@@ -140,10 +141,12 @@ impl DeadJobRepository for InMemoryDeadJobRepository {
         let jobs = self.jobs.read().unwrap_or_else(PoisonError::into_inner);
         let of_kind = jobs
             .values()
-            .filter(|job| kind.is_none_or(|kind| job.kind() == kind))
-            .cloned();
-        // Newest first, in Postgres's order.
-        page.read(of_kind, crate::postgres::sort_key)
+            .filter(|job| kind.is_none_or(|kind| job.kind() == kind));
+        // Newest first, in Postgres's order. Only the page's jobs are
+        // copied.
+        Ok(page
+            .read(of_kind, |job| crate::postgres::sort_key(job))?
+            .map(DeadJob::clone))
     }
 
     async fn delete(&self, id: JobId) -> Result<(), AppError> {
@@ -152,5 +155,18 @@ impl DeadJobRepository for InMemoryDeadJobRepository {
             Some(_) => Ok(()),
             None => Err(JobsError::NotFound.into()),
         }
+    }
+
+    async fn forget(&self, job: &DeadJob) -> Result<bool, AppError> {
+        let mut jobs = self.jobs.write().unwrap_or_else(PoisonError::into_inner);
+        // When it died says which death it is, as in Postgres.
+        if jobs
+            .get(&job.id())
+            .is_some_and(|kept| kept.died_at() == job.died_at())
+        {
+            jobs.remove(&job.id());
+            return Ok(true);
+        }
+        Ok(false)
     }
 }

@@ -60,6 +60,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// - **Every message is confirmed** by the broker before the call that sent
 ///   it returns, and one that no queue takes is an error.
 ///
+/// - **Sending and taking use two connections.** A broker short of memory
+///   or disk blocks every connection that publishes, and reads nothing more
+///   from it, so claims, acknowledgements and rejects have a connection of
+///   their own, which never publishes, and keep emptying the queue.
+///
 /// Leases live in this process: a claim is completed or given back by the
 /// queue that made it, as the worker does. Dead jobs are not kept here: they
 /// stay in Postgres, whatever the queue. The URL may hold a password, so
@@ -68,8 +73,44 @@ pub struct RabbitJobQueue {
     url: String,
     queue: String,
     clock: Arc<dyn Clock>,
-    session: tokio::sync::Mutex<Arc<Session>>,
+    publisher: Link,
+    consumer: Link,
     leases: Leases,
+}
+
+/// One connection to the broker, for one role, opened again when it
+/// closes. The consumer's is opened at the first claim, so a server that
+/// only queues jobs holds one connection.
+struct Link {
+    role: Role,
+    session: tokio::sync::Mutex<Option<Arc<Session>>>,
+}
+
+impl Link {
+    fn new(role: Role) -> Self {
+        Self {
+            role,
+            session: tokio::sync::Mutex::new(None),
+        }
+    }
+}
+
+/// What a connection is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// Sends jobs, and waits for the broker to confirm each.
+    Publish,
+    /// Takes jobs, acknowledges them and gives them back.
+    Consume,
+}
+
+impl Role {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Publish => "publish",
+            Self::Consume => "consume",
+        }
+    }
 }
 
 /// The deliveries held for claims, by their lease's token.
@@ -102,34 +143,61 @@ impl RabbitJobQueue {
         queue: impl Into<String>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, AppError> {
-        let url = url.into();
-        let queue = queue.into();
-        let session = Session::open(&url, &queue).await?;
-        Ok(Self {
-            url,
-            queue,
+        let jobs = Self {
+            url: url.into(),
+            queue: queue.into(),
             clock,
-            session: tokio::sync::Mutex::new(Arc::new(session)),
+            publisher: Link::new(Role::Publish),
+            consumer: Link::new(Role::Consume),
             leases: Leases::default(),
-        })
+        };
+        // Declares the queue, and checks its type, before the server starts.
+        jobs.session(&jobs.publisher).await?;
+        Ok(jobs)
     }
 
-    /// The session to use: the current one while its channel is open, or
-    /// else a new one. The broker has put back every message that a closed
-    /// channel held, and counted their tries.
-    async fn session(&self) -> Result<Arc<Session>, AppError> {
-        let mut current = self.session.lock().await;
-        if !current.channel.status().connected() {
-            tracing::warn!(queue = %self.queue, "the channel to RabbitMQ closed; opening another");
-            let fresh = Session::open(&self.url, &self.queue).await?;
-            close(&std::mem::replace(&mut *current, Arc::new(fresh)).connection).await;
+    /// The session to use for `link`: its current one while its channel is
+    /// open, or else a new one. The broker has put back every message that a
+    /// closed channel held, and counted their tries.
+    async fn session(&self, link: &Link) -> Result<Arc<Session>, AppError> {
+        let mut current = link.session.lock().await;
+        if let Some(session) = current.as_ref() {
+            if session.channel.status().connected() {
+                return Ok(Arc::clone(session));
+            }
+            tracing::warn!(
+                queue = %self.queue,
+                role = link.role.name(),
+                "the channel to RabbitMQ closed; opening another"
+            );
         }
-        Ok(Arc::clone(&current))
+        let fresh = Arc::new(Session::open(&self.url, &self.queue, link.role).await?);
+        if let Some(stale) = current.replace(Arc::clone(&fresh)) {
+            close(&stale.connection).await;
+        }
+        Ok(fresh)
+    }
+
+    /// [`publish`](Self::publish), given up on at `deadline`, the end of the
+    /// lease of a delivery that the job replaces: a broker short of memory
+    /// or disk holds a publisher until it recovers, and the delivery must go
+    /// back by then. A copy that the broker keeps after all runs too.
+    async fn publish_by(&self, body: &Body, deadline: DateTime<Utc>) -> Result<(), AppError> {
+        let left = (deadline - self.clock.now()).to_std().unwrap_or_default();
+        tokio::time::timeout(left, self.publish(body))
+            .await
+            .map_err(|_| {
+                AppError::internal(
+                    "RabbitMQ did not confirm a job before the lease of the one it replaces ran \
+                     out",
+                )
+            })?
     }
 
     /// Sends `body`, to be handed out at its time, and waits for the broker
     /// to confirm it.
-    async fn publish(&self, session: &Session, body: &Body) -> Result<(), AppError> {
+    async fn publish(&self, body: &Body) -> Result<(), AppError> {
+        let session = self.session(&self.publisher).await?;
         let payload = serde_json::to_vec(body).map_err(AppError::internal)?;
         let confirmation = session
             .channel
@@ -166,7 +234,6 @@ impl RabbitJobQueue {
     /// if its job came early.
     async fn take(
         &self,
-        session: &Session,
         delivery: Delivery,
         now: DateTime<Utc>,
         lease_until: DateTime<Utc>,
@@ -202,7 +269,7 @@ impl RabbitJobQueue {
             // in is acknowledged: if this stops in between, the job is there
             // twice rather than never.
             let body = body.tried(returned);
-            if let Err(err) = self.publish(session, &body).await {
+            if let Err(err) = self.publish_by(&body, lease_until).await {
                 give_back(&delivery.acker).await;
                 return Err(err);
             }
@@ -243,10 +310,7 @@ impl RabbitJobQueue {
             else {
                 break;
             };
-            match self
-                .take(session, message.delivery, now, lease_until)
-                .await?
-            {
+            match self.take(message.delivery, now, lease_until).await? {
                 Taken::Job(job) => claimed.push(job),
                 Taken::Nothing => {}
                 Taken::Early => break,
@@ -289,8 +353,7 @@ impl RabbitJobQueue {
 #[async_trait]
 impl JobQueue for RabbitJobQueue {
     async fn push(&self, job: &QueuedJob) -> Result<(), AppError> {
-        let session = self.session().await?;
-        self.publish(&session, &Body::of(job, job.run_at(), job.last_error()))
+        self.publish(&Body::of(job, job.run_at(), job.last_error()))
             .await
     }
 
@@ -300,7 +363,7 @@ impl JobQueue for RabbitJobQueue {
         lease_until: DateTime<Utc>,
         limit: u32,
     ) -> Result<Vec<ClaimedJob>, AppError> {
-        let session = self.session().await?;
+        let session = self.session(&self.consumer).await?;
         let mut claimed = Vec::new();
         if let Err(err) = self
             .claim_into(&session, now, lease_until, limit, &mut claimed)
@@ -318,20 +381,20 @@ impl JobQueue for RabbitJobQueue {
         Ok(claimed)
     }
 
-    async fn complete(&self, job: &ClaimedJob) -> Result<(), AppError> {
+    async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError> {
         // A lease that ran out: the job is back in the queue, and runs again.
         let Some(acker) = self.settle(job.lease()) else {
-            return Ok(());
+            return Ok(false);
         };
-        if acker
+        let acked = acker
             .ack(BasicAckOptions::default())
             .await
-            .map_err(AppError::internal)?
-        {
-            Ok(())
-        } else {
-            Err(channel_closed())
+            .map_err(AppError::internal)?;
+        if !acked {
+            // Its channel closed: the job is back in the queue too.
+            tracing::warn!("{}", channel_closed());
         }
+        Ok(acked)
     }
 
     async fn retry(
@@ -351,22 +414,26 @@ impl JobQueue for RabbitJobQueue {
         }
         let body = Body::of(job.job(), run_at, Some(error));
         // Sent before the message it came in is acknowledged: if this stops
-        // in between, the job runs twice rather than never.
-        let sent = match self.session().await {
-            Ok(session) => self.publish(&session, &body).await,
-            Err(err) => Err(err),
-        };
-        if let Err(err) = sent {
-            // Held for the rest of its lease, as if this had not been called.
-            self.hold(job.lease().as_str().to_owned(), acker, job.job().run_at());
+        // in between, the job runs twice rather than never. Given up on when
+        // the lease runs out, opening a connection included, so that the
+        // delivery goes back then, as it would had this not been called.
+        let lease_until = job.job().run_at();
+        if let Err(err) = self.publish_by(&body, lease_until).await {
+            // Held for the rest of its lease, if any is left.
+            self.hold(job.lease().as_str().to_owned(), acker, lease_until);
             return Err(err);
         }
-        // If its channel has closed since, RabbitMQ has put that message
-        // back too, and the job runs once more.
-        acker
+        let acked = acker
             .ack(BasicAckOptions::default())
             .await
             .map_err(AppError::internal)?;
+        if !acked {
+            tracing::warn!(
+                retry_at = %run_at,
+                "the channel that a job came on closed while it was sent again: RabbitMQ has \
+                 put it back as well, so it runs now, and again at its retry"
+            );
+        }
         Ok(())
     }
 }
@@ -378,8 +445,9 @@ struct Session {
 }
 
 impl Session {
-    async fn open(url: &str, queue: &str) -> Result<Self, AppError> {
-        let properties = ConnectionProperties::default().with_connection_name("bento jobs".into());
+    async fn open(url: &str, queue: &str, role: Role) -> Result<Self, AppError> {
+        let properties = ConnectionProperties::default()
+            .with_connection_name(format!("bento jobs ({})", role.name()).into());
         let connection =
             tokio::time::timeout(CONNECT_TIMEOUT, Connection::connect(url, properties))
                 .await
@@ -390,7 +458,7 @@ impl Session {
                     ))
                 })?
                 .map_err(AppError::internal)?;
-        match Self::channel(&connection, queue).await {
+        match Self::channel(&connection, queue, role).await {
             Ok(channel) => Ok(Self {
                 connection,
                 channel,
@@ -402,13 +470,15 @@ impl Session {
         }
     }
 
-    /// A channel on which the broker confirms every message, after
-    /// declaring `queue`.
-    async fn channel(connection: &Connection, queue: &str) -> lapin::Result<Channel> {
+    /// A channel for `role`, after declaring `queue`. The broker confirms
+    /// every message sent on a channel that publishes.
+    async fn channel(connection: &Connection, queue: &str, role: Role) -> lapin::Result<Channel> {
         let channel = connection.create_channel().await?;
-        channel
-            .confirm_select(ConfirmSelectOptions::default())
-            .await?;
+        if role == Role::Publish {
+            channel
+                .confirm_select(ConfirmSelectOptions::default())
+                .await?;
+        }
         let mut arguments = FieldTable::default();
         arguments.insert(
             "x-queue-type".into(),

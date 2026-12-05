@@ -124,7 +124,9 @@ What every queue promises is less than Postgres keeps, so code must not count on
 - a job runs at least once;
 - order is best effort;
 - a job pushed twice may run twice;
-- a worker that finishes after its lease ran out may run the job once more.
+- a worker that finishes after its lease ran out may run the job once more;
+- on SQS, two workers may now and then run one job at the same time;
+- a try takes 11 hours at most: the server does not start with a kind whose timeout is longer.
 
 ### SQS
 
@@ -136,7 +138,7 @@ What every queue promises is less than Postgres keeps, so code must not count on
    AWS_REGION=eu-west-1
    ```
    Credentials are read as every AWS SDK reads them: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, a profile, or the instance, task or pod role.
-3. **Allow** `sqs:SendMessage`, `sqs:ReceiveMessage` and `sqs:DeleteMessage` on the queue: the API instances send, and the workers do all three. A queue encrypted with a key of your own also needs `kms:GenerateDataKey` and `kms:Decrypt` on the key.
+3. **Allow** `sqs:SendMessage`, `sqs:ReceiveMessage` and `sqs:DeleteMessage` on the queue: the API instances send, and the workers do all three. A queue encrypted with a key of your own also needs `kms:GenerateDataKey` and `kms:Decrypt` on the key. Allow nobody else to send: a worker runs whatever job a message holds, so sending to the queue is as powerful as writing to the jobs module's tables.
 4. **A redrive policy is optional.** It moves away messages that hold no job, which a worker logs and leaves alone. Its `maxReceiveCount` must be higher than the most tries of any kind of job (10 by default). Otherwise SQS moves a job to its own dead-letter queue before the job has had all its tries, and admins never see it.
 5. **Keep the retention period** (4 days by default) longer than any backlog you expect. A message that waits longer is lost. Retries and long waits send new messages, so only jobs that no worker reaches are at risk.
 
@@ -165,15 +167,18 @@ What differs from Postgres:
    ```
    The URL's path is the virtual host: leave it out for `/`. The server declares the queue when it starts, durable and of the quorum type, unless it exists. A queue of that name of another type stops the server from starting, and so does one declared with arguments: RabbitMQ refuses to declare a queue again with arguments other than those it has. Give the queue what else it needs with policies.
 3. **Allow** the server's user to configure and read the queue, and to write to the default exchange, which sends to it: `rabbitmqctl set_permissions -p bento bento '^bento-jobs$' '^amq\.default$' '^bento-jobs$'`.
-4. **Keep the delivery limit higher than the most tries** of any kind of job (10 by default). A quorum queue drops a message once it has had it back more often than the limit, which is 20 unless a policy sets another. A lease that runs out counts, and so does a worker that stops. A dead-letter exchange, set by a policy, keeps what the queue drops instead, and also the messages that hold no job, which a worker logs and rejects.
+4. **Keep the delivery limit higher than the most tries** of any kind of job (10 by default). A quorum queue drops a message once it has had it back more often than the limit, which is 20 unless a policy sets another. A lease that runs out counts, and so does a worker that stops, and so does a job that died while the dead jobs' database was down: it stays in the queue, and comes back when its lease runs out. A dead-letter exchange, set by a policy, keeps what the queue drops instead, and also the messages that hold no job, which a worker logs and rejects. RabbitMQ dead-letters at most once unless told otherwise: a message is lost if the exchange cannot take it then. Ask for `at-least-once`, which needs `reject-publish` as the queue's overflow.
 5. **Keep the consumer timeout longer than the longest lease**, which is the longest timeout of any kind of job plus a minute. RabbitMQ's is 30 minutes, unless `consumer_timeout` in `rabbitmq.conf` or a `consumer-timeout` policy sets another. Past it, RabbitMQ closes the worker's channel, and every job the worker holds goes back in the queue and runs again, perhaps while it still runs.
 
-One policy can set both, and send what the queue drops to `bento-jobs-dead`, an exchange that you declare and bind a queue to:
+One policy can set both, and send what the queue drops to `bento-jobs-dead`, an exchange that you declare and bind a queue to, at least once:
 
 ```sh
 rabbitmqctl set_policy -p bento --apply-to quorum_queues bento-jobs '^bento-jobs$' \
-  '{"delivery-limit": 20, "consumer-timeout": 3600000, "dead-letter-exchange": "bento-jobs-dead"}'
+  '{"delivery-limit": 20, "consumer-timeout": 3600000, "dead-letter-exchange": "bento-jobs-dead",
+    "dead-letter-strategy": "at-least-once", "overflow": "reject-publish"}'
 ```
+
+A job in that queue never reached the dead jobs, so admins do not see it. Move it back to `bento-jobs` (a shovel, or the management UI's "Move messages") once what dropped it is fixed, and it runs again.
 
 Locally, `docker compose up -d` runs RabbitMQ 4.4, with its management UI at <http://localhost:15672> (user `bento`, password `bento`):
 
@@ -187,6 +192,14 @@ What differs from Postgres:
 - **Tries.** Each time RabbitMQ has a job back counts as a try: a lease that ran out, a worker that stopped, a consumer timeout, or a claim that failed and gave back what it took. RabbitMQ counts them in its `x-acquired-count` header.
 - **Polling.** A worker takes jobs one message at a time, and asks about once a second when the queue is empty.
 - **Outages.** When the connection drops, a worker opens another at its next claim, and the jobs it held go back in the queue. Until the broker answers, lapin, the AMQP client, logs errors of its own beside the worker's.
+
+### Switching queues
+
+Jobs are not moved from one queue to another. To switch:
+
+1. Deploy with the new `JOBS_QUEUE`. From then on, jobs are queued there and its workers run them.
+2. Keep one worker on the old queue, `bento work` with the old `JOBS_QUEUE`, until it is empty: `SELECT count(*) FROM jobs.jobs` is 0 for Postgres, and SQS's `ApproximateNumberOfMessages`, `…NotVisible` and `…Delayed` are 0, and RabbitMQ's queue holds no messages, ready, unacknowledged or waiting for their time. Jobs queued to run later, and retries, keep it busy until their time.
+3. Stop it. Rolling back is the same, the other way round.
 
 ## When a job dies
 

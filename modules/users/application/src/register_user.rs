@@ -39,7 +39,12 @@ impl RegisterUser {
         if let Some(user) = self.registered(id).await? {
             return Ok(user);
         }
-        if self.users.find_by_email(&email).await?.is_some() {
+        if let Some(holder) = self.users.find_by_email(&email).await? {
+            // A call racing this one under the same id may have registered
+            // between the two lookups.
+            if id.is_some_and(|id| holder.id() == id) {
+                return Ok(UserView::from(&holder));
+            }
             return Err(UserError::EmailTaken.into());
         }
 
@@ -177,19 +182,28 @@ mod tests {
     }
 
     /// Lets one registration through, as another one racing it would see
-    /// the store: empty, until it inserts.
+    /// the store: empty, until it inserts, or, with `before_email_lookup`,
+    /// until it looks the email up.
     struct Racing {
         inner: InMemoryUserRepository,
         winner: Mutex<Option<User>>,
+        before_email_lookup: bool,
+    }
+
+    impl Racing {
+        async fn let_the_winner_in(&self) -> Result<(), AppError> {
+            let winner = self.winner.lock().unwrap().take();
+            if let Some(winner) = winner {
+                self.inner.insert(&winner).await?;
+            }
+            Ok(())
+        }
     }
 
     #[async_trait]
     impl UserRepository for Racing {
         async fn insert(&self, user: &User) -> Result<(), AppError> {
-            let winner = self.winner.lock().unwrap().take();
-            if let Some(winner) = winner {
-                self.inner.insert(&winner).await?;
-            }
+            self.let_the_winner_in().await?;
             self.inner.insert(user).await
         }
 
@@ -198,6 +212,9 @@ mod tests {
         }
 
         async fn find_by_email(&self, email: &Email) -> Result<Option<User>, AppError> {
+            if self.before_email_lookup {
+                self.let_the_winner_in().await?;
+            }
             self.inner.find_by_email(email).await
         }
 
@@ -208,28 +225,35 @@ mod tests {
 
     #[tokio::test]
     async fn two_registrations_racing_under_one_id_get_the_same_user() {
-        let id = Uuid::now_v7();
-        let now = DateTime::from_timestamp(1_767_225_600, 0).unwrap();
-        let winner = User::register_with_id(
-            UserId::from_uuid(id),
-            Email::parse("ada@example.com").unwrap(),
-            UserName::parse("Ada Lovelace").unwrap(),
-            now,
-        );
-        let register = RegisterUser::new(
-            Arc::new(Racing {
-                inner: InMemoryUserRepository::default(),
-                winner: Mutex::new(Some(winner.clone())),
-            }),
-            Arc::new(FixedClock(now)),
-        );
+        for before_email_lookup in [false, true] {
+            let id = Uuid::now_v7();
+            let now = DateTime::from_timestamp(1_767_225_600, 0).unwrap();
+            let winner = User::register_with_id(
+                UserId::from_uuid(id),
+                Email::parse("ada@example.com").unwrap(),
+                UserName::parse("Ada Lovelace").unwrap(),
+                now,
+            );
+            let register = RegisterUser::new(
+                Arc::new(Racing {
+                    inner: InMemoryUserRepository::default(),
+                    winner: Mutex::new(Some(winner.clone())),
+                    before_email_lookup,
+                }),
+                Arc::new(FixedClock(now)),
+            );
 
-        let user = register
-            .execute(input_with_id(id, "ada@example.com"))
-            .await
-            .unwrap();
+            let user = register
+                .execute(input_with_id(id, "ada@example.com"))
+                .await
+                .unwrap();
 
-        assert_eq!(user, UserView::from(&winner));
+            assert_eq!(
+                user,
+                UserView::from(&winner),
+                "the winner registered before the email lookup: {before_email_lookup}"
+            );
+        }
     }
 
     #[tokio::test]
