@@ -372,7 +372,9 @@ mod tests {
                 "DateLessThan": { "request:CurrentTime": "2030-01-01T00:00:00Z" }
             }
         } });
-        grant(&harness, "support", "OfficeOnly", office_hours).await;
+        // On `authenticated`, so that every user below holds the policy, and
+        // only the facts about the caller decide.
+        grant(&harness, "authenticated", "OfficeOnly", office_hours).await;
         let support = harness.user_with(&["support"]).await;
         let office = support
             .clone()
@@ -399,6 +401,27 @@ mod tests {
         );
         assert_eq!(
             decide(&harness, &stranger, &forged).await,
+            Decision::ImplicitDeny,
+            "the stranger holds the policy, but not the role it tests"
+        );
+        assert_eq!(
+            decide(&harness, &stranger, &request).await,
+            Decision::ImplicitDeny
+        );
+
+        // An anonymous caller has no id, so a statement on its own resources
+        // never applies to it, whatever id the request claims.
+        let own_orders = json!({ "Statement": {
+            "Effect": "Allow",
+            "Action": "orders:GetOrder",
+            "Resource": "urn:bento::orders:order/${principal:Id}"
+        } });
+        grant(&harness, "anonymous", "OwnOrders", own_orders).await;
+        let claims_an_id = GET_ORDER
+            .on("urn:bento::orders:order/1")
+            .with(ConditionKey::new("principal:Id"), "1");
+        assert_eq!(
+            decide(&harness, &Actor::anonymous(), &claims_an_id).await,
             Decision::ImplicitDeny
         );
     }

@@ -3,7 +3,7 @@ use kernel::{APP, BuiltInPolicy, ModuleAccess};
 use crate::{
     AccessError, PolicyDocument,
     document::{Statement, is_module},
-    evaluation::GLOBAL_KEYS,
+    evaluation::{GLOBAL_KEYS, PRINCIPAL_GROUP, PRINCIPAL_ROLE},
     pattern::Pattern,
 };
 
@@ -16,11 +16,12 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct Catalog {
     modules: Vec<ModuleAccess>,
+    retired_policies: Vec<&'static str>,
 }
 
 impl Catalog {
-    /// Fails when two modules share a prefix, or a module names an action or
-    /// a key outside its own prefix.
+    /// Fails when two modules share a prefix, a module names an action or a
+    /// key outside its own prefix, or two built-in policies share a name.
     pub fn new(modules: impl IntoIterator<Item = ModuleAccess>) -> Result<Self, String> {
         let modules: Vec<ModuleAccess> = modules.into_iter().collect();
         for (index, module) in modules.iter().enumerate() {
@@ -49,7 +50,41 @@ impl Catalog {
                 }
             }
         }
-        Ok(Self { modules })
+        let mut names: Vec<&str> = modules
+            .iter()
+            .flat_map(|module| module.policies)
+            .map(|policy| policy.name)
+            .collect();
+        names.sort_unstable();
+        if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(format!("two built-in policies are named {:?}", pair[0]));
+        }
+        Ok(Self {
+            modules,
+            retired_policies: Vec::new(),
+        })
+    }
+
+    /// The built-in policies that the code no longer ships, by name:
+    /// `InstallBuiltIns` detaches and deletes them. A built-in policy that is
+    /// neither shipped nor retired, such as one a newer release installed, is
+    /// left as it is. Fails when a retired name is still shipped.
+    pub fn retiring(mut self, names: &[&'static str]) -> Result<Self, String> {
+        if let Some(name) = names
+            .iter()
+            .find(|name| self.built_in_policies().any(|policy| policy.name == **name))
+        {
+            return Err(format!(
+                "the built-in policy {name:?} is both shipped and retired"
+            ));
+        }
+        self.retired_policies = names.to_vec();
+        Ok(self)
+    }
+
+    /// The names that [`Catalog::retiring`] was given.
+    pub fn retired_policies(&self) -> &[&'static str] {
+        &self.retired_policies
     }
 
     /// The policies that ship with the modules.
@@ -80,6 +115,14 @@ impl Catalog {
         }
         for key in statement.variables() {
             self.check_key(key)?;
+            // A variable stands for one value; these keys hold a list, so
+            // the statement could never match as written.
+            if [PRINCIPAL_ROLE, PRINCIPAL_GROUP].contains(&key) {
+                return Err(format!(
+                    "${{{key}}} holds a list, so it cannot be a variable: test it in a \
+                     Condition with ForAnyValue: instead"
+                ));
+            }
         }
         Ok(())
     }
@@ -378,5 +421,64 @@ mod tests {
         }])
         .unwrap_err();
         assert!(stray.contains("outside its prefix"), "{stray}");
+    }
+
+    #[test]
+    fn a_key_that_holds_a_list_is_no_variable() {
+        for key in ["principal:Role", "principal:Group"] {
+            let in_resource = check(json!({
+                "Effect": "Deny",
+                "Action": "orders:GetOrder",
+                "Resource": format!("urn:bento::orders:order/${{{key}}}")
+            }))
+            .unwrap_err();
+            assert!(in_resource.contains("holds a list"), "{in_resource}");
+            let in_condition = check(json!({
+                "Effect": "Deny",
+                "Action": "orders:GetOrder",
+                "Resource": "*",
+                "Condition": { "StringEquals": { "orders:CustomerId": format!("${{{key}}}") } }
+            }))
+            .unwrap_err();
+            assert!(in_condition.contains("holds a list"), "{in_condition}");
+        }
+    }
+
+    #[test]
+    fn a_built_in_policy_name_belongs_to_one_module_and_is_shipped_or_retired() {
+        const SELF_SERVICE: &[BuiltInPolicy] = &[BuiltInPolicy {
+            name: "SelfService",
+            description: "",
+            document: "{}",
+            attach_to: &[],
+        }];
+        let users = ModuleAccess {
+            module: "users",
+            actions: &[],
+            resource_types: &[],
+            condition_keys: &[],
+            policies: SELF_SERVICE,
+        };
+        let orders = ModuleAccess {
+            policies: SELF_SERVICE,
+            ..ORDERS
+        };
+
+        let twice = Catalog::new([users, orders]).unwrap_err();
+        assert!(
+            twice.contains("two built-in policies are named \"SelfService\""),
+            "{twice}"
+        );
+
+        let both = Catalog::new([orders])
+            .unwrap()
+            .retiring(&["SelfService"])
+            .unwrap_err();
+        assert!(both.contains("both shipped and retired"), "{both}");
+        let retired = Catalog::new([ORDERS])
+            .unwrap()
+            .retiring(&["SelfService"])
+            .unwrap();
+        assert_eq!(retired.retired_policies(), ["SelfService"]);
     }
 }

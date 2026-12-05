@@ -4,8 +4,10 @@ use chrono::{DateTime, Utc};
 
 use crate::{AccessError, PolicyDocument, PolicyId, id::built_in_id};
 
-/// A policy's name: 1 to 128 letters, digits and `+=,.@_-`, as in IAM.
-/// Built-in ones are PascalCase: `OrdersReadOnlyAccess`.
+/// A policy's name: 1 to 128 letters, digits and `+=,.@_-`, as in IAM, but
+/// not dots alone: `.` and `..` are dot segments, which clients resolve in a
+/// URL, so no REST route could reach the policy. Built-in ones are
+/// PascalCase: `OrdersReadOnlyAccess`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PolicyName(String);
 
@@ -14,7 +16,8 @@ impl PolicyName {
         let valid = (1..=128).contains(&raw.len())
             && raw
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"+=,.@_-".contains(&b));
+                .all(|b| b.is_ascii_alphanumeric() || b"+=,.@_-".contains(&b))
+            && !raw.bytes().all(|b| b == b'.');
         if valid {
             Ok(Self(raw.to_owned()))
         } else {
@@ -207,11 +210,22 @@ mod tests {
             "OrdersReadOnlyAccess",
             "team-a.read@v2",
             "a",
+            ".hidden",
+            "a..b",
             &"a".repeat(128),
         ] {
             assert!(PolicyName::parse(good).is_ok(), "{good}");
         }
-        for bad in ["", "has space", "slash/no", "ünïcode", &"a".repeat(129)] {
+        for bad in [
+            "",
+            "has space",
+            "slash/no",
+            "ünïcode",
+            ".",
+            "..",
+            "...",
+            &"a".repeat(129),
+        ] {
             assert_eq!(
                 PolicyName::parse(bad),
                 Err(AccessError::InvalidPolicyName),

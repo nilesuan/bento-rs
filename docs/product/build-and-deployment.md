@@ -112,8 +112,8 @@ Roll back by running the previous image with the previous configuration:
 |---|---|---|
 | Code, configuration | Yes | Redeploy, and restart every process |
 | A migration | No: the previous binary refuses a newer history when it migrates at start | Fix forward. If the migrations only added things, run the previous image with `DATABASE_RUN_MIGRATIONS=false`. As a last resort, restore the backups from step 4, every database together, which loses later writes |
-| Built-in policies | Partly: the previous image restores its own documents, and deletes newer policies with their attachments | Rolling forward recreates them. Attach them to other roles again by hand |
-| Built-in roles | No: a newer role stays as an ordinary role, and its holders keep it | **Hazard:** rolling forward again stops at start, since an ordinary role holds a built-in name ([`install_built_ins.rs`](../../modules/access/application/src/install_built_ins.rs#L82)). Deleting the role lets it start, but takes the role from its holders |
+| Built-in policies | Partly: the previous image restores its own documents of the policies it ships. Since #32 it leaves newer policies, and their attachments, as they are; before, it deleted them | Rolling forward restores the newer documents. With an image before #32, attach the recreated policies to other roles again by hand |
+| Built-in roles | Since #32, nothing to undo: the previous image leaves a newer role as it is. Before, it made it an ordinary role | **Hazard, with an image before #32:** rolling forward again stops at start, since an ordinary role holds a built-in name ([`install_built_ins.rs`](../../modules/access/application/src/install_built_ins.rs)). Deleting the role lets it start, but takes the role from its holders |
 | Jobs of a newer kind | No: the older workers kill them | Retry them after rolling forward (RB-05) |
 | Emails sent, jobs run, contents deleted | No | None |
 | `JOBS_QUEUE` or `FILES_STORAGE` | No: jobs and contents stay where they were written | RB-09 |

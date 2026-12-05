@@ -7,7 +7,7 @@ pub enum AccessError {
     InvalidRoleName,
     #[error("group names are lower-case letters, digits and underscores, starting with a letter")]
     InvalidGroupName,
-    #[error("policy names are 1 to 128 letters, digits and +=,.@_-")]
+    #[error("policy names are 1 to 128 letters, digits and +=,.@_-, and not dots alone")]
     InvalidPolicyName,
     /// The reason says where the document is wrong and how.
     #[error("invalid policy document: {0}")]

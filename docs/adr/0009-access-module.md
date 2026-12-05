@@ -3,6 +3,7 @@
 - Status: accepted; who holds roles and policies is widened by [0024](0024-groups-and-policies-on-users.md) and [0025](0025-service-accounts.md)
 - Date: 2026-12-04
 - Amended by [0029](0029-urn-resource-names.md): resources are named by URNs, `urn:bento::orders:order/<id>`
+- Amended by [0032](0032-retire-built-ins-by-name.md): a build retires only the built-ins it names as retired, and leaves those it does not know
 
 ## Context
 

@@ -96,9 +96,18 @@ pub fn catalog() -> anyhow::Result<Catalog> {
         features_domain::authorization::MODULE_ACCESS,
         jobs_domain::authorization::MODULE_ACCESS,
     ])
+    .and_then(|catalog| catalog.retiring(RETIRED_BUILT_IN_POLICIES))
     .map_err(anyhow::Error::msg)
     .context("the modules' authorization declarations are inconsistent")
 }
+
+/// The built-in policies that the code no longer ships, by name, never to
+/// be reused. The next start detaches each from every role, group and
+/// principal, and deletes it. A built-in policy that is in neither the
+/// modules nor this list is left as it is, since a newer release may have
+/// installed it. Removing a module, or a policy from one: list its built-in
+/// policies here.
+pub const RETIRED_BUILT_IN_POLICIES: &[&str] = &[];
 
 /// Every feature that the modules are releasing, each off until an admin
 /// turns it on. Adding a module with features: add its `features::FEATURES`
@@ -404,6 +413,21 @@ impl Modules {
                 updated = ?installed.updated,
                 removed = ?installed.removed,
                 "built-in roles and policies brought in step with the code"
+            );
+        }
+        if !installed.unknown.is_empty() {
+            tracing::warn!(
+                unknown = ?installed.unknown,
+                "built-in roles and policies that this build does not know are left as they \
+                 are: a newer build made them. If the code dropped them, retire them by name \
+                 (RETIRED_BUILT_IN_POLICIES, access_domain::authorization::RETIRED_ROLES)"
+            );
+        }
+        if !installed.stale.is_empty() {
+            tracing::warn!(
+                stale = ?installed.stale,
+                "stored policies name actions, resources or keys that no module declares any \
+                 more, so a statement in them may never apply: fix or delete them"
             );
         }
         let authorizer = access.authorizer.clone();
