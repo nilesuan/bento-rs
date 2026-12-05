@@ -60,6 +60,16 @@ pub trait RoleRepository: Send + Sync {
     /// the one with its name. Its policies and members are untouched.
     async fn save(&self, role: &Role) -> Result<(), AppError>;
 
+    /// Saves the role as [`RoleRepository::save`] does, and attaches these
+    /// existing policies to it, atomically: a new built-in role never stays
+    /// without the policies it ships with. Attaching twice changes nothing.
+    async fn install(
+        &self,
+        role: &Role,
+        policies: &[PolicyName],
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+
     /// Deletes the role with its attachments, and takes it from the
     /// principals and groups that hold it; a missing one changes nothing.
     async fn delete(&self, name: &RoleName) -> Result<(), AppError>;

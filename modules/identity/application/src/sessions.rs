@@ -19,6 +19,11 @@ use crate::IdentityPorts;
 /// rollout (ADR 0026).
 pub const MAX_ACCESS_TOKEN_TTL: TimeDelta = TimeDelta::seconds(60 * 60);
 
+/// The longest a session may last unused: ten years. A setting meant as
+/// "never" would otherwise pass startup and overflow the date of each new
+/// token, so that every sign-in failed.
+pub const MAX_REFRESH_TOKEN_TTL: TimeDelta = TimeDelta::days(3650);
+
 /// How long a revocation is kept: until every access token it refuses has
 /// expired, under any setting. A minute more covers a token issued by a
 /// request that raced the revocation, and clocks that differ a little.
@@ -33,7 +38,8 @@ pub struct SessionSettings {
     /// too, since the authorizer reads them on every request. At most
     /// [`MAX_ACCESS_TOKEN_TTL`].
     pub access_token_ttl: TimeDelta,
-    /// How long a session lasts without being used.
+    /// How long a session lasts without being used. At most
+    /// [`MAX_REFRESH_TOKEN_TTL`].
     pub refresh_token_ttl: TimeDelta,
 }
 

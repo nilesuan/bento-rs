@@ -60,7 +60,7 @@ The frequencies below are proposals. The maintainer has not agreed to them yet.
 
 | Item | In use | Support | Source | Action and owner |
 |---|---|---|---|---|
-| Runtime base image | `gcr.io/distroless/cc-debian13:nonroot`, since #18, pinned by digest since #28 | Updated: distroless publishes only Debian 13 images | [Distroless README](https://github.com/GoogleContainerTools/distroless/blob/main/README.md) | Move with the build base when distroless moves to the next Debian. Maintainer |
+| Runtime base image | `gcr.io/distroless/base-nossl-debian13:nonroot` since #33 (`cc-debian13` since #18), pinned by digest since #28. libgcc comes from the build image | Updated: distroless publishes only Debian 13 images | [Distroless README](https://github.com/GoogleContainerTools/distroless/blob/main/README.md) | Move with the build base when distroless moves to the next Debian. Maintainer |
 | Build base image | `rust:1-slim-trixie` (Debian 13), since #18, pinned by digest since #28 | Regular support until 9 August 2028, then LTS until 30 June 2030 | [Debian trixie](https://www.debian.org/releases/trixie/index.en.html) | Keep both stages on the same Debian release, since the binary needs the glibc it was linked against. Maintainer |
 | Postgres | 18, the version tested | Until 14 November 2030; Postgres 19 was released on 19 November 2026 and is not tested yet | [PostgreSQL versioning](https://www.postgresql.org/support/versioning/) | Test 19 when a project needs it. Maintainer |
 | RabbitMQ | 4.4.1, the version tested; the adapter needs 4.4 or later | Not checked | None | Check the supported series before each release. Maintainer |
@@ -83,7 +83,7 @@ No schedule has been agreed, so nothing is overdue yet. Review this plan before 
 ## Maintaining delivery agents and controls
 
 Agents write most of the changes ([AI-assisted delivery](ai-assisted-delivery.md)).
-- **Context:** [AGENTS.md](../../AGENTS.md) is the agents' context. It changes in the same pull request as any command, rule or layout that it describes. Its commands were last run on `c615b15`, on 2026-12-05 ([test report](test-report.md)).
+- **Context:** the AGENTS.md files are the agents' context: [the root's](../../AGENTS.md), and those of the folders it lists. Each changes in the same pull request as any command, rule or layout that it describes. The root's commands were last run on `c615b15`, on 2026-12-05 ([test report](test-report.md)).
 - **Versions:** the agent's model and tool versions are not pinned. When they are known, the pull request records them. That is a limitation of the evidence.
 - **Access:** the agent acts with the GitHub credentials of the machine it runs on. Review them before each release, and revoke what is unused.
 - **Stopping:** the maintainer stops the session. Revoking the GitHub token stops whatever else is still running.
@@ -94,7 +94,7 @@ N/A: the template has no AI features.
 
 ## Telemetry and AI control maintenance
 
-- **Telemetry:** OpenTelemetry's crates are released together. Upgrade them together, and check the semantic conventions when they change. Keep metric attributes to few values ([AGENTS.md](../../AGENTS.md)). Each project reviews its own telemetry's use, cost and retention ([observability plan](observability-plan.md)).
+- **Telemetry:** OpenTelemetry's crates are released together. Upgrade them together, and check the semantic conventions when they change. Keep metric attributes to few values ([modules/AGENTS.md](../../modules/AGENTS.md#record-what-happens)). Each project reviews its own telemetry's use, cost and retention ([observability plan](observability-plan.md)).
 - **AI controls:** N/A: there are no AI features.
 
 ## Vulnerability and security operations loop

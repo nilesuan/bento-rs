@@ -32,8 +32,10 @@ pub enum IdentityError {
          letters, digits, `-` and `_`"
     )]
     InvalidServiceAccountName,
-    #[error("descriptions are at most 1000 characters")]
-    DescriptionTooLong,
+    #[error(
+        "descriptions are at most 1000 characters, with no control character but line breaks and tabs"
+    )]
+    InvalidDescription,
     #[error("another service account has this name")]
     ServiceAccountNameTaken,
     #[error("there is no service account with this id")]
@@ -84,7 +86,7 @@ impl From<IdentityError> for AppError {
             IdentityError::InvalidServiceAccountName => {
                 AppError::validation("identity.invalid_service_account_name", message)
             }
-            IdentityError::DescriptionTooLong => {
+            IdentityError::InvalidDescription => {
                 AppError::validation("identity.invalid_description", message)
             }
             IdentityError::ServiceAccountNameTaken => {

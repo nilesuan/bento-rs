@@ -275,6 +275,39 @@ impl RoleRepository for InMemoryAccessStore {
         Ok(())
     }
 
+    async fn install(
+        &self,
+        role: &Role,
+        policies: &[PolicyName],
+        _at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let mut state = self.write();
+        same_id(
+            state.roles.get(role.name()).map(|stored| stored.id),
+            role.id(),
+        )?;
+        if policies
+            .iter()
+            .any(|policy| !state.policies.contains_key(policy))
+        {
+            return Err(AccessError::UnknownPolicy.into());
+        }
+        state.roles.insert(
+            role.name().clone(),
+            StoredRole {
+                id: role.id(),
+                description: role.description().to_owned(),
+                built_in: role.is_built_in(),
+            },
+        );
+        state.attachments.extend(
+            policies
+                .iter()
+                .map(|policy| (role.name().clone(), policy.clone())),
+        );
+        Ok(())
+    }
+
     async fn delete(&self, name: &RoleName) -> Result<(), AppError> {
         let mut state = self.write();
         state.roles.remove(name);

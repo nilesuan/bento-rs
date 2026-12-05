@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use access_domain::{
     Catalog, Policy, PolicyDocument, PolicyName, PolicyRepository, Role, RoleName, RoleRepository,
-    authorization::{self, BUILT_IN_ROLES},
+    authorization::{self, BUILT_IN_ROLES, RETIRED_ROLES},
 };
 use kernel::{AppError, BuiltInPolicy, Clock};
 
@@ -10,15 +10,18 @@ use kernel::{AppError, BuiltInPolicy, Clock};
 /// stored ones in step with it. `server` runs it at startup, before it
 /// serves anything; running it again changes nothing.
 ///
-/// - Built-in roles are created when missing. A role that is no longer
-///   built in is kept as an ordinary role, since users may hold it.
+/// - Built-in roles are created when missing, together with the built-in
+///   policies that already exist and attach to them, such as for a role new
+///   in this release. A role in [`RETIRED_ROLES`] is kept as an ordinary
+///   role, since users may hold it.
 /// - Built-in policies are created when missing and attached to their
-///   `attach_to` roles then. A policy that exists already is attached only
-///   to those of its roles that this run created, such as a role new in this
-///   release, so a policy an admin detached from an older role stays
-///   detached. A policy whose description or document changed in the
-///   code is updated. One that is no longer in the code is detached from
-///   every role, group and principal, and deleted.
+///   `attach_to` roles then, so a policy an admin detached from a role stays
+///   detached. A policy whose description or document changed in the code
+///   is updated. One the catalog retires is detached from every role, group
+///   and principal, and deleted.
+/// - A built-in role or policy that this code neither ships nor retires is
+///   left as it is, and reported: a newer release made it, and an older
+///   build, during a rollout or after a rollback, must not undo it.
 /// - A role or a policy that an admin made under a built-in name stops the
 ///   install: taking it over could silently widen what its holders may do.
 #[derive(Clone)]
@@ -35,9 +38,16 @@ pub struct InstallBuiltIns {
 pub struct InstalledBuiltIns {
     pub created: Vec<String>,
     pub updated: Vec<String>,
-    /// Policies that left the code, deleted, and roles that left it, kept
-    /// as ordinary roles.
+    /// Policies that the code retires, deleted, and roles that it retires,
+    /// kept as ordinary roles.
     pub removed: Vec<String>,
+    /// Built-in roles and policies that this code neither ships nor retires,
+    /// left as they are: a newer release made them.
+    pub unknown: Vec<String>,
+    /// Policies that admins wrote and that the catalog no longer accepts,
+    /// such as one naming an action a release renamed: statements that may
+    /// never apply. Left as they are, for an admin to fix.
+    pub stale: Vec<String>,
 }
 
 impl InstalledBuiltIns {
@@ -64,28 +74,50 @@ impl InstallBuiltIns {
 
     pub async fn execute(&self) -> Result<InstalledBuiltIns, AppError> {
         let mut report = InstalledBuiltIns::default();
-        let new_roles = self.install_roles(&mut report).await?;
-        self.install_policies(&mut report, &new_roles).await?;
+        let shipped = self
+            .catalog
+            .built_in_policies()
+            .map(|built_in| self.parse(built_in))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.install_roles(&mut report, &shipped).await?;
+        self.install_policies(&mut report, &shipped).await?;
         Ok(report)
     }
 
-    /// Returns the roles it created.
     async fn install_roles(
         &self,
         report: &mut InstalledBuiltIns,
-    ) -> Result<Vec<RoleName>, AppError> {
+        shipped: &[Parsed],
+    ) -> Result<(), AppError> {
         let stored = self.roles.list().await?;
-        let mut created = Vec::new();
+        let stored_policies = self.policies.list().await?;
+        let now = self.clock.now();
         for built_in in BUILT_IN_ROLES {
             let name = RoleName::parse(built_in.name)
                 .map_err(|err| broken(format!("the built-in role {:?}: {err}", built_in.name)))?;
             match stored.iter().find(|role| role.name() == &name) {
                 None => {
+                    // The built-in policies that exist already and attach
+                    // to it, in the same transaction: a role new in this
+                    // release is never left without them.
+                    let attach: Vec<PolicyName> = shipped
+                        .iter()
+                        .filter(|policy| policy.attach_to.contains(&name))
+                        .filter(|policy| {
+                            stored_policies
+                                .iter()
+                                .any(|stored| stored.is_built_in() && stored.name() == &policy.name)
+                        })
+                        .map(|policy| policy.name.clone())
+                        .collect();
                     self.roles
-                        .save(&Role::built_in(name.clone(), built_in.description))
+                        .install(
+                            &Role::built_in(name.clone(), built_in.description),
+                            &attach,
+                            now,
+                        )
                         .await?;
                     report.created.push(authorization::role(name.as_str()));
-                    created.push(name);
                 }
                 Some(role) if !role.is_built_in() => return Err(taken("role", name.as_str())),
                 Some(role) => {
@@ -97,74 +129,72 @@ impl InstallBuiltIns {
                 }
             }
         }
-        let retired = stored.into_iter().filter(|role| {
+        let others = stored.into_iter().filter(|role| {
             role.is_built_in()
                 && !BUILT_IN_ROLES
                     .iter()
                     .any(|built_in| built_in.name == role.name().as_str())
         });
-        for mut role in retired {
-            role.sync_built_in(None);
-            self.roles.save(&role).await?;
-            report
-                .removed
-                .push(authorization::role(role.name().as_str()));
+        for mut role in others {
+            let name = authorization::role(role.name().as_str());
+            if RETIRED_ROLES.contains(&role.name().as_str()) {
+                role.sync_built_in(None);
+                self.roles.save(&role).await?;
+                report.removed.push(name);
+            } else {
+                report.unknown.push(name);
+            }
         }
-        Ok(created)
+        Ok(())
     }
 
     async fn install_policies(
         &self,
         report: &mut InstalledBuiltIns,
-        new_roles: &[RoleName],
+        shipped: &[Parsed],
     ) -> Result<(), AppError> {
         let now = self.clock.now();
-        let mut shipped = Vec::new();
-        for built_in in self.catalog.built_in_policies() {
-            let Parsed {
-                name,
-                document,
-                attach_to,
-            } = self.parse(built_in)?;
-            shipped.push(name.clone());
-            match self.policies.find(&name).await? {
+        for Parsed {
+            name,
+            description,
+            document,
+            attach_to,
+        } in shipped
+        {
+            match self.policies.find(name).await? {
                 None => {
-                    let policy =
-                        Policy::built_in(name.clone(), built_in.description, document, now)
-                            .map_err(|err| broken(format!("the built-in policy {name}: {err}")))?;
-                    self.policies.install(&policy, &attach_to).await?;
+                    let policy = Policy::built_in(name.clone(), description, document.clone(), now)
+                        .map_err(|err| broken(format!("the built-in policy {name}: {err}")))?;
+                    self.policies.install(&policy, attach_to).await?;
                     report.created.push(authorization::policy(name.as_str()));
                 }
                 Some(policy) if !policy.is_built_in() => {
                     return Err(taken("policy", name.as_str()));
                 }
                 Some(mut policy) => {
-                    if policy.sync_built_in(built_in.description, document, now) {
+                    if policy.sync_built_in(description, document.clone(), now) {
                         self.policies.save(&policy).await?;
                         report.updated.push(authorization::policy(name.as_str()));
-                    }
-                    // A role new in this release, such as `service`, gets
-                    // the policies that existed before it.
-                    for role in attach_to.iter().filter(|role| new_roles.contains(role)) {
-                        self.roles.attach(role, &name, now).await?;
                     }
                 }
             }
         }
-        let retired: Vec<PolicyName> = self
-            .policies
-            .list()
-            .await?
-            .into_iter()
-            .filter(|policy| policy.is_built_in() && !shipped.contains(policy.name()))
-            .map(|policy| policy.name().clone())
-            .collect();
-        if retired.is_empty() {
-            return Ok(());
-        }
-        for name in retired {
-            self.policies.retire(&name).await?;
-            report.removed.push(authorization::policy(name.as_str()));
+        for policy in self.policies.list().await? {
+            let name = policy.name();
+            if !policy.is_built_in() {
+                // Written when the catalog accepted it: one that it no
+                // longer accepts may hold a statement that never applies.
+                if self.catalog.validate(policy.document()).is_err() {
+                    report.stale.push(authorization::policy(name.as_str()));
+                }
+            } else if shipped.iter().any(|shipped| &shipped.name == name) {
+                // Installed above.
+            } else if self.catalog.retired_policies().contains(&name.as_str()) {
+                self.policies.retire(name).await?;
+                report.removed.push(authorization::policy(name.as_str()));
+            } else {
+                report.unknown.push(authorization::policy(name.as_str()));
+            }
         }
         Ok(())
     }
@@ -185,6 +215,7 @@ impl InstallBuiltIns {
             .collect::<Result<_, _>>()?;
         Ok(Parsed {
             name,
+            description: built_in.description,
             document,
             attach_to,
         })
@@ -193,6 +224,7 @@ impl InstallBuiltIns {
 
 struct Parsed {
     name: PolicyName,
+    description: &'static str,
     document: PolicyDocument,
     attach_to: Vec<RoleName>,
 }
@@ -279,16 +311,20 @@ mod tests {
             attach_to: &["support"],
         }];
         let harness = Harness::new().await;
-        let install = |module: ModuleAccess| {
+        let install = |catalog: Catalog| {
             InstallBuiltIns::new(
-                Arc::new(catalog_with(module)),
+                Arc::new(catalog),
                 Arc::new(harness.store.clone()),
                 Arc::new(harness.store.clone()),
                 Arc::new(SystemClock),
             )
         };
+        let v2 = ModuleAccess {
+            policies: V2_POLICIES,
+            ..V1
+        };
 
-        let first = install(V1).execute().await.unwrap();
+        let first = install(catalog_with(V1)).execute().await.unwrap();
         assert_eq!(
             first.created,
             [
@@ -296,16 +332,20 @@ mod tests {
                 "urn:bento::access:policy/ReportsWrite"
             ]
         );
-        let second = install(ModuleAccess {
-            policies: V2_POLICIES,
-            ..V1
-        })
-        .execute()
-        .await
-        .unwrap();
+        // Dropped without being retired: left alone, as an older build
+        // leaves what a newer one made.
+        let unnamed = install(catalog_with(v2)).execute().await.unwrap();
+        assert_eq!(unnamed.unknown, ["urn:bento::access:policy/ReportsWrite"]);
+        assert!(unnamed.removed.is_empty());
+        let second = install(catalog_with(v2).retiring(&["ReportsWrite"]).unwrap())
+            .execute()
+            .await
+            .unwrap();
 
-        assert_eq!(second.updated, ["urn:bento::access:policy/ReportsRead"]);
+        assert_eq!(unnamed.updated, ["urn:bento::access:policy/ReportsRead"]);
+        assert!(second.updated.is_empty());
         assert_eq!(second.removed, ["urn:bento::access:policy/ReportsWrite"]);
+        assert!(second.unknown.is_empty());
         assert_eq!(harness.policies_of("admin").await, ["AdministratorAccess"]);
         assert_eq!(harness.policies_of("support").await, ["ReportsRead"]);
         let read = harness.get_policy("ReportsRead").await;
@@ -358,6 +398,88 @@ mod tests {
             ["AdministratorAccess"],
             "an older role keeps what an admin detached"
         );
+    }
+
+    /// An older build that starts after a newer one, during a rollout or
+    /// after a rollback, leaves the newer built-ins as they are.
+    #[tokio::test]
+    async fn an_older_build_leaves_what_a_newer_one_installed() {
+        const NEWER: ModuleAccess = ModuleAccess {
+            module: "reports",
+            actions: &[Action::new("reports:Read")],
+            resource_types: &["report"],
+            condition_keys: &[],
+            policies: &[BuiltInPolicy {
+                name: "ReportsRead",
+                description: "",
+                document: r#"{ "Statement": { "Effect": "Allow", "Action": "reports:Read", "Resource": "*" } }"#,
+                attach_to: &["support"],
+            }],
+        };
+        let harness = Harness::new().await;
+        InstallBuiltIns::new(
+            Arc::new(catalog_with(NEWER)),
+            Arc::new(harness.store.clone()),
+            Arc::new(harness.store.clone()),
+            Arc::new(SystemClock),
+        )
+        .execute()
+        .await
+        .unwrap();
+        let auditor = Role::built_in(RoleName::parse("auditor").unwrap(), "A newer role.");
+        RoleRepository::save(&harness.store, &auditor)
+            .await
+            .unwrap();
+
+        let older = harness.use_cases.install_built_ins.execute().await.unwrap();
+
+        assert!(older.removed.is_empty(), "{older:?}");
+        assert_eq!(
+            older.unknown,
+            [
+                "urn:bento::access:role/auditor",
+                "urn:bento::access:policy/ReportsRead"
+            ]
+        );
+        assert_eq!(harness.policies_of("support").await, ["ReportsRead"]);
+        let roles = harness.roles().await;
+        let stored = roles
+            .iter()
+            .find(|role| role.name() == auditor.name())
+            .unwrap();
+        assert!(stored.is_built_in(), "still built in, for the newer build");
+    }
+
+    /// A policy an admin wrote when the catalog accepted it, which a later
+    /// release no longer does: reported, and left for an admin to fix.
+    #[tokio::test]
+    async fn reports_stored_policies_the_catalog_no_longer_accepts() {
+        const V1: ModuleAccess = ModuleAccess {
+            module: "reports",
+            actions: &[Action::new("reports:Read")],
+            resource_types: &["report"],
+            condition_keys: &[],
+            policies: &[],
+        };
+        let harness = Harness::new().await;
+        let deny = Policy::create(
+            PolicyName::parse("NoReports").unwrap(),
+            "",
+            PolicyDocument::from_value(&json!({
+                "Statement": { "Effect": "Deny", "Action": "reports:Read", "Resource": "*" }
+            }))
+            .unwrap(),
+            SystemClock.now(),
+        )
+        .unwrap();
+        catalog_with(V1).validate(deny.document()).unwrap();
+        PolicyRepository::save(&harness.store, &deny).await.unwrap();
+
+        // A release without `reports:Read`, the catalog the harness uses.
+        let report = harness.use_cases.install_built_ins.execute().await.unwrap();
+
+        assert_eq!(report.stale, ["urn:bento::access:policy/NoReports"]);
+        assert!(harness.get_policy("NoReports").await.document.is_object());
     }
 
     #[tokio::test]
