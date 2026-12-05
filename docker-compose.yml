@@ -41,7 +41,7 @@ services:
   elasticmq:
     image: softwaremill/elasticmq-native:1.7.1
     ports:
-      - "9324:9324"
+      - "127.0.0.1:9324:9324"
     volumes:
       - ./docker/elasticmq.conf:/opt/elasticmq.conf:ro
 

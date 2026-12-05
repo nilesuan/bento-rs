@@ -38,7 +38,7 @@ mod queue {
             a_job_whose_lease_runs_out_is_claimed_again,
             a_job_given_back_late_is_not_lost,
             pushing_a_job_again_does_not_fail,
-            claims_made_at_once_take_different_jobs,
+            claims_made_at_once_take_every_job,
         ];
 
         #[tokio::test]
@@ -321,7 +321,11 @@ mod queue {
         assert_eq!(ids(&claimed), HashSet::from([job.id()]));
     }
 
-    async fn claims_made_at_once_take_different_jobs(queue: &Queue) {
+    /// Postgres and memory never hand one job to two claims. A standard SQS
+    /// queue may, now and then, which ElasticMQ never does: a queue that
+    /// keeps its own time is held only to taking every job.
+    async fn claims_made_at_once_take_every_job(queue: &Queue) {
+        let exclusive = matches!(queue.time, Time::Told(_));
         let now = queue.now();
         let mut pushed = HashSet::new();
         for n in 0..20 {
@@ -338,12 +342,18 @@ mod queue {
         );
         let mut seen = HashSet::new();
         for claimed in [a, b, c, d].iter().flatten() {
-            assert!(seen.insert(claimed.job().id()), "claimed twice");
+            assert!(
+                seen.insert(claimed.job().id()) || !exclusive,
+                "claimed twice"
+            );
         }
         for claimed in queue.claim_all(pushed.len() - seen.len(), 10).await {
-            assert!(seen.insert(claimed.job().id()), "claimed twice");
+            assert!(
+                seen.insert(claimed.job().id()) || !exclusive,
+                "claimed twice"
+            );
         }
-        assert_eq!(seen, pushed, "every job, once");
+        assert_eq!(seen, pushed, "every job");
     }
 }
 

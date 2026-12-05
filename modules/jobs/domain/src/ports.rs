@@ -14,8 +14,9 @@ use crate::{ClaimedJob, DeadJob, JobId, QueuedJob};
 /// runs out first, because its worker stopped, is due again.
 ///
 /// Delivery is at least once. A job can run more than once: when it is
-/// pushed twice, or when its worker is too slow and finishes after another
-/// worker has claimed it again. A queue may ignore what that late worker
+/// pushed twice, when its worker is too slow and finishes after another
+/// worker has claimed it again, or, on SQS, when two claims take it at
+/// once. A queue may ignore what that late worker
 /// does with its claim, or apply it, but never loses the job: a late
 /// `complete` follows a try that succeeded, and a late `retry` at most runs
 /// the job once more.
@@ -27,9 +28,15 @@ pub trait JobQueue: Send + Sync {
     async fn push(&self, job: &QueuedJob) -> Result<(), AppError>;
 
     /// Takes up to `limit` jobs that are due at `now`, and leases each until
-    /// `lease_until`: until then, no other claim returns it. Each claim
-    /// counts as a try, so a job claimed again because its worker stopped
-    /// counts that try too.
+    /// `lease_until`, when it is due again unless its try has ended. Each
+    /// claim counts as a try, so a job claimed again because its worker
+    /// stopped counts that try too.
+    ///
+    /// A lease keeps other claims away as a rule, not a promise. Postgres
+    /// and memory never hand a leased job to another claim, but a standard
+    /// SQS queue now and then hands one message out twice at once. Two
+    /// workers may then run one job at the same time, and handlers must
+    /// allow it.
     ///
     /// Jobs come roughly in the order they fell due, but no queue promises
     /// it. A claim can take fewer jobs than are due, or none at all, while

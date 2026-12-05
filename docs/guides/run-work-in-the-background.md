@@ -123,7 +123,9 @@ What every queue promises is less than Postgres keeps, so code must not count on
 - a job runs at least once;
 - order is best effort;
 - a job pushed twice may run twice;
-- a worker that finishes after its lease ran out may run the job once more.
+- a worker that finishes after its lease ran out may run the job once more;
+- on SQS, two workers may now and then run one job at the same time;
+- a try takes 11 hours at most: the server does not start with a kind whose timeout is longer.
 
 ### SQS
 
@@ -135,7 +137,7 @@ What every queue promises is less than Postgres keeps, so code must not count on
    AWS_REGION=eu-west-1
    ```
    Credentials are read as every AWS SDK reads them: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, a profile, or the instance, task or pod role.
-3. **Allow** `sqs:SendMessage`, `sqs:ReceiveMessage` and `sqs:DeleteMessage` on the queue: the API instances send, and the workers do all three. A queue encrypted with a key of your own also needs `kms:GenerateDataKey` and `kms:Decrypt` on the key.
+3. **Allow** `sqs:SendMessage`, `sqs:ReceiveMessage` and `sqs:DeleteMessage` on the queue: the API instances send, and the workers do all three. A queue encrypted with a key of your own also needs `kms:GenerateDataKey` and `kms:Decrypt` on the key. Allow nobody else to send: a worker runs whatever job a message holds, so sending to the queue is as powerful as writing to the jobs module's tables.
 4. **A redrive policy is optional.** It moves away messages that hold no job, which a worker logs and leaves alone. Its `maxReceiveCount` must be higher than the most tries of any kind of job (10 by default). Otherwise SQS moves a job to its own dead-letter queue before the job has had all its tries, and admins never see it.
 5. **Keep the retention period** (4 days by default) longer than any backlog you expect. A message that waits longer is lost. Retries and long waits send new messages, so only jobs that no worker reaches are at risk.
 
@@ -152,6 +154,14 @@ What differs from Postgres:
 - **Tries.** They come from SQS's count of how often it has handed a message out, which SQS calls approximate.
 - **Long waits.** A job due more than 15 minutes ahead is sent again every 15 minutes until its time, at no cost in tries.
 - **Polling.** An idle worker keeps one long poll open, so it asks SQS for jobs about once a second: some 2.6 million requests a month for each idle instance.
+
+### Switching queues
+
+Jobs are not moved from one queue to another. To switch:
+
+1. Deploy with the new `JOBS_QUEUE`. From then on, jobs are queued there and its workers run them.
+2. Keep one worker on the old queue, `bento work` with the old `JOBS_QUEUE`, until it is empty: `SELECT count(*) FROM jobs.jobs` is 0 for Postgres, and SQS's `ApproximateNumberOfMessages`, `…NotVisible` and `…Delayed` are 0. Jobs queued to run later, and retries, keep it busy until their time.
+3. Stop it. Rolling back is the same, the other way round.
 
 ## When a job dies
 

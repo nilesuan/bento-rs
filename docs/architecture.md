@@ -123,7 +123,7 @@ Where jobs wait is chosen the same way:
 | `sqs` | `SqsJobQueue` | as messages in the SQS standard queue `JOBS_SQS_QUEUE_URL`, on AWS or any service with its API (`AWS_ENDPOINT_URL_SQS`) |
 | (tests, `Modules::in_memory`) | `InMemoryJobQueue` | in memory |
 
-Jobs queued in one are not moved to another: let the workers empty the old queue before switching. Dead jobs stay in Postgres whatever the queue ([guide](guides/run-work-in-the-background.md#choosing-the-queue)).
+Jobs queued in one are not moved to another: after switching, a worker on the old queue runs until it is empty ([guide](guides/run-work-in-the-background.md#switching-queues)). Dead jobs stay in Postgres whatever the queue ([guide](guides/run-work-in-the-background.md#choosing-the-queue)).
 
 Who keeps the accounts is chosen the same way. With `AUTH_PROVIDER=oidc`, identity's `ExternalTokens` port is answered by `OidcTokens`, for whichever provider `AUTH_OIDC_ISSUER` names: moving from Firebase to Cognito, or from Auth0 to Entra ID, changes the configuration and no code. Users who already exist must be linked to their new identities before the switch, or their first call is refused with `users.email_taken` ([guide](guides/use-an-identity-provider.md#bring-existing-users-along)).
 
@@ -331,7 +331,7 @@ Email goes out through SMTP (`MAIL_TRANSPORT=smtp`), which is Mailpit in develop
 
 Work that can wait, or that must outlast a failure of what it calls, is a job ([ADR 0019](adr/0019-background-jobs.md), [guide](guides/run-work-in-the-background.md)). A module declares each kind of job (`domain/src/jobs.rs`: `JobKind::new("files:DeleteContent")`), queues jobs from its use cases through `kernel::Jobs`, and runs them with a `kernel::JobHandler` in its application layer. The jobs module implements the port, and keeps the jobs in its `JobQueue` until they are done: in Postgres (`jobs.jobs`), or in SQS ([ADR 0020](adr/0020-jobs-on-sqs.md)).
 
-- **A worker in each instance** claims due jobs and runs up to `JOBS_CONCURRENCY` of them at once, each in a task of its own, with its kind's timeout (60 seconds by default). Postgres hands each job to one claim (`FOR UPDATE SKIP LOCKED`), and so does SQS (it hides a message it has handed out). `bento serve` runs the worker beside the API, and `bento work` alone (`APP_RUN_WORKERS=false` keeps it out of `serve`).
+- **A worker in each instance** claims due jobs and runs up to `JOBS_CONCURRENCY` of them at once, each in a task of its own, with its kind's timeout (60 seconds by default). Postgres hands each job to one claim (`FOR UPDATE SKIP LOCKED`). SQS hides a message it has handed out, but a standard queue may now and then hand one out twice at once, so handlers must allow one job to run twice at the same time. `bento serve` runs the worker beside the API, and `bento work` alone (`APP_RUN_WORKERS=false` keeps it out of `serve`).
 - **A claim is a try, and a lease.** The job is due again when the lease runs out, so the job of a worker that stops runs again, and that try counts.
 - **At least once.** A job can run twice: when it is queued twice, or when a worker finishes after its lease ran out. Handlers are idempotent. A job's id is the same on every try, for use as an idempotency key. Order is best effort.
 - **The error decides.** An `Internal` error (an outage, a timeout, a panic) is tried again: 15 seconds later, then twice as long after each failure, up to an hour, each wait cut by up to half (jitter), up to the kind's number of tries (10 by default). Any other error kills the job at once.
