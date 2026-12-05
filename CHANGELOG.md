@@ -73,10 +73,14 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 - **Resources are named by URNs** (#27, [ADR 0029](docs/adr/0029-urn-resource-names.md)): `urn:<app>:<tenant>:<module>:<type>/<id>`, such as `urn:bento::orders:order/<id>`, where the name was `orders:order/<id>`:
   - the app is the project's name, which `cargo xtask rename` sets. The tenant is empty: it is there so that resources can belong to tenants later without names changing shape;
-  - in a policy, `*` and `?` may stand in any part (`urn:bento::orders:*`, `urn:bento::*`), and a resource of another application, of a tenant, or of a module or type that does not exist is refused, wildcards included;
+  - in a policy, `*` and `?` may stand in any part (`urn:bento::orders:*`, `urn:bento::*`), and a resource of another application, of a tenant, or of a module or type that does not exist is refused, wildcards included. Nothing after the first `*` is checked, since it may stand for anything: `urn:bento::*:ordr/*` is accepted, and matches nothing;
   - modules build the names with `kernel::urn`.
 
-  A database that ran an earlier version of the stack holds built-in policies with the old names, and the server refuses to start on it: drop the `access` schema, and migrate again.
+  A database that ran an earlier version of the stack holds built-in policies with the old names, and the server refuses to start on it: drop the `access` schema, and migrate again. No release has the old names, so only development and test databases are concerned. Dropping the schema deletes every policy, role and group that an admin made, every group's members, and every role and policy given to a user or a service account, `admin` included; migrating restores the built-in roles and policies alone, with their default attachments, even those an admin had detached. So before dropping it, export what was made (`GET /api/v1/policies`, `/roles`, `/groups`, and each group's members). After migrating:
+  - put the policies again, each resource but `*` with `urn:bento::` in front, which keeps its meaning (`orders:order/*` becomes `urn:bento::orders:order/*`);
+  - put the roles and groups again, with their policies and members;
+  - give `admin` again, with `bento grant-role <email> admin`, and the other roles;
+  - detach again any built-in policy that had been detached.
 
 - **A migration is merged once it is on `main`** (#26, [ADR 0027](docs/adr/0027-merged-means-on-the-default-branch.md)): CI compares a pull request's migrations with where it left the default branch, as the check does locally, so a pull request stacked on another may still change the migrations that one adds. A migration that a lower pull request has brought onto the default branch since, squashed or rebased, counts as merged too: a copy that differs is refused. Such a stack is merged from the top down.
 
