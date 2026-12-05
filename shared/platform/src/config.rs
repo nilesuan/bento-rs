@@ -354,7 +354,17 @@ pub enum ConfigError {
         value: String,
         reason: String,
     },
+    #[error(
+        "AUTH_JWT_SECRET is the example from .env.example, which anyone can read: \
+         it only serves on a loopback APP_HOST. Generate one with `openssl rand -base64 48`"
+    )]
+    PublicJwtSecret,
 }
+
+/// The `AUTH_JWT_SECRET` of `.env.example`. It is published, so anyone
+/// could sign tokens with it: it is refused unless the server listens on
+/// this machine alone.
+pub const EXAMPLE_JWT_SECRET: &str = "local-development-only-change-me-0123456789";
 
 impl Config {
     /// Reads the configuration from the process environment, with the
@@ -391,7 +401,7 @@ impl Config {
                 Ok(((*module).to_owned(), config))
             })
             .collect::<Result<_, ConfigError>>()?;
-        Ok(Self {
+        let config = Self {
             http: HttpConfig {
                 host: env.parse_or("APP_HOST", "127.0.0.1")?,
                 port: env.parse_or("APP_PORT", "8080")?,
@@ -454,7 +464,14 @@ impl Config {
                 // 10 MiB.
                 max_bytes: env.parse_or("FILES_MAX_BYTES", "10485760")?,
             },
-        })
+        };
+        if let AuthConfig::Builtin(auth) = &config.auth
+            && auth.jwt_secret == EXAMPLE_JWT_SECRET
+            && !config.http.host.is_loopback()
+        {
+            return Err(ConfigError::PublicJwtSecret);
+        }
+        Ok(config)
     }
 }
 
@@ -551,6 +568,26 @@ mod tests {
 
     fn module<'a>(config: &'a Config, name: &str) -> &'a ModuleConfig {
         &config.modules[name]
+    }
+
+    #[test]
+    fn the_published_example_secret_serves_this_machine_alone() {
+        let on = |host| {
+            config(&[
+                ("DATABASE_URL", "postgres://localhost/bento"),
+                ("AUTH_JWT_SECRET", EXAMPLE_JWT_SECRET),
+                ("APP_HOST", host),
+            ])
+        };
+
+        assert!(on("127.0.0.1").is_ok());
+        assert!(on("::1").is_ok());
+        assert!(matches!(on("0.0.0.0"), Err(ConfigError::PublicJwtSecret)));
+        assert!(
+            include_str!("../../../.env.example")
+                .contains(&format!("\nAUTH_JWT_SECRET={EXAMPLE_JWT_SECRET}\n")),
+            "EXAMPLE_JWT_SECRET is the one in .env.example"
+        );
     }
 
     #[test]
