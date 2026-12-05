@@ -1,6 +1,6 @@
 # 0019. Run background jobs from a queue behind a port, with retries and dead jobs
 
-- Status: accepted
+- Status: accepted; what the queue promises is narrowed by [0020](0020-jobs-on-sqs.md)
 - Date: 2026-12-05
 
 ## Context

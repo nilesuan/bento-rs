@@ -5,7 +5,7 @@
       "Sid": "EveryRollout",
       "Effect": "Allow",
       "Action": ["features:ListFeatures", "features:ListEnabledFeatures"],
-      "Resource": "features:feature/*"
+      "Resource": "urn:bento::features:feature/*"
     }
   ]
 }

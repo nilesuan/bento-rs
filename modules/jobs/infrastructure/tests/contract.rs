@@ -3,7 +3,12 @@
 //! each check against each adapter, as `queue::<adapter>::<check>` and
 //! `dead_jobs::<adapter>::<check>`.
 //! Postgres is ignored by default; see
-//! `modules/users/infrastructure/tests/contract.rs`.
+//! `modules/users/infrastructure/tests/contract.rs`. So are SQS and
+//! RabbitMQ, which run against the ElasticMQ and the RabbitMQ of
+//! `docker-compose.yml`, in a queue of their own for each check, and wait
+//! for time to pass where Postgres is told it has.
+
+mod support;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use jobs_domain::{ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob};
@@ -16,29 +21,182 @@ use sqlx::PgPool;
 
 /// Where jobs wait for a worker.
 mod queue {
-    use std::collections::HashSet;
+    use std::{
+        collections::HashSet,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use aws_sdk_sqs::config::{BehaviorVersion, Credentials, Region};
+    use jobs_infrastructure::SqsJobQueue;
+    use uuid::Uuid;
 
     use super::*;
+    use crate::support::{self, Scratch};
 
     kernel::contract_tests! {
         checks: [
-            claims_due_jobs_those_due_longest_first,
+            claims_due_jobs_and_leases_them,
             a_claim_takes_no_more_than_its_limit,
+            a_completed_job_is_gone,
             a_job_given_back_is_due_again_at_its_time_with_its_error,
             a_job_whose_lease_runs_out_is_claimed_again,
-            pushing_a_job_again_keeps_the_first,
-            claims_made_at_once_take_different_jobs,
+            a_job_given_back_late_is_not_lost,
+            pushing_a_job_again_does_not_fail,
+            claims_made_at_once_take_every_job,
         ];
 
         #[tokio::test]
-        in_memory() => InMemoryJobQueue::default();
+        in_memory() => Queue::told(InMemoryJobQueue::default());
 
         #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PgJobQueue::new(with_read_only_reader(pool));
+        postgres(pool: PgPool) => Queue::told(PgJobQueue::new(with_read_only_reader(pool)));
+
+        #[tokio::test]
+        #[ignore = "needs ElasticMQ on localhost:9324 (docker compose up -d); run with --include-ignored"]
+        sqs() => Queue::live(sqs_queue().await);
+
+        #[tokio::test]
+        #[ignore = "needs RabbitMQ on localhost:5672 (docker compose up -d); run with --include-ignored"]
+        rabbitmq() => rabbitmq_queue().await;
     }
 
-    const LEASE: TimeDelta = TimeDelta::minutes(5);
+    /// How long a claim leases its jobs.
+    const LEASE: TimeDelta = TimeDelta::seconds(3);
+    /// How long a job given back waits.
+    const WAIT: TimeDelta = TimeDelta::seconds(2);
+
+    /// A queue under test, and the time it is at. Postgres and memory are
+    /// told the time, which moves on at once. A broker such as SQS keeps its
+    /// own, so the checks wait for it, in seconds that it can count.
+    struct Queue {
+        queue: Box<dyn JobQueue>,
+        time: Time,
+        /// The queue that the check made on a broker, deleted when it ends.
+        _scratch: Option<Scratch>,
+    }
+
+    enum Time {
+        Told(Mutex<DateTime<Utc>>),
+        Live,
+    }
+
+    impl Queue {
+        fn told(queue: impl JobQueue + 'static) -> Self {
+            Self {
+                queue: Box::new(queue),
+                time: Time::Told(Mutex::new(SystemClock.now())),
+                _scratch: None,
+            }
+        }
+
+        fn live(queue: impl JobQueue + 'static) -> Self {
+            Self {
+                queue: Box::new(queue),
+                time: Time::Live,
+                _scratch: None,
+            }
+        }
+
+        fn now(&self) -> DateTime<Utc> {
+            match &self.time {
+                Time::Told(now) => *now.lock().expect("the time"),
+                Time::Live => SystemClock.now(),
+            }
+        }
+
+        /// Lets `time` go by.
+        async fn wait(&self, time: TimeDelta) {
+            match &self.time {
+                Time::Told(now) => *now.lock().expect("the time") += time,
+                Time::Live => tokio::time::sleep(time.to_std().expect("a wait")).await,
+            }
+        }
+
+        async fn push(&self, job: &QueuedJob) {
+            self.queue.push(job).await.expect("push");
+        }
+
+        /// Claims up to `limit` jobs, leased for [`LEASE`].
+        async fn claim(&self, limit: u32) -> Vec<ClaimedJob> {
+            let now = self.now();
+            let claimed = self
+                .queue
+                .claim(now, now + LEASE, limit)
+                .await
+                .expect("claim");
+            assert!(claimed.len() <= limit as usize, "no more than the limit");
+            claimed
+        }
+
+        /// Claims, `limit` jobs at a time, until `wanted` jobs are claimed
+        /// or a claim takes none: a queue may hand out fewer jobs at once
+        /// than are due.
+        async fn claim_all(&self, wanted: usize, limit: u32) -> Vec<ClaimedJob> {
+            let mut claimed = Vec::new();
+            while claimed.len() < wanted {
+                let more = self.claim(limit).await;
+                if more.is_empty() {
+                    break;
+                }
+                claimed.extend(more);
+            }
+            claimed
+        }
+
+        async fn claim_one(&self) -> ClaimedJob {
+            let mut claimed = self.claim(10).await;
+            assert_eq!(claimed.len(), 1, "one job is due");
+            claimed.remove(0)
+        }
+
+        /// The one job that is due again once a lease has run out. A broker
+        /// puts it back a moment after that, so a live queue is asked again
+        /// for up to two seconds, less than a lease.
+        async fn claim_one_returned(&self) -> ClaimedJob {
+            if matches!(self.time, Time::Live) {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while tokio::time::Instant::now() < deadline {
+                    let mut claimed = self.claim(10).await;
+                    if !claimed.is_empty() {
+                        assert_eq!(claimed.len(), 1, "one job is due");
+                        return claimed.remove(0);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            self.claim_one().await
+        }
+    }
+
+    /// A queue of its own on the ElasticMQ of `docker-compose.yml`.
+    async fn sqs_queue() -> SqsJobQueue {
+        let config = aws_sdk_sqs::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url("http://localhost:9324")
+            .region(Region::new("elasticmq"))
+            .credentials_provider(Credentials::new("x", "x", None, None, "contract"))
+            .build();
+        let client = aws_sdk_sqs::Client::from_conf(config);
+        let created = client
+            .create_queue()
+            .queue_name(format!("contract-{}", Uuid::now_v7()))
+            .send()
+            .await
+            .expect("a queue on the ElasticMQ at localhost:9324 (docker compose up -d)");
+        let url = created.queue_url().expect("the queue's URL").to_owned();
+        SqsJobQueue::new(client, url, Arc::new(SystemClock))
+    }
+
+    /// A queue of its own on the RabbitMQ of `docker-compose.yml`.
+    async fn rabbitmq_queue() -> Queue {
+        let (queue, scratch) = support::rabbitmq_queue("contract", Arc::new(SystemClock)).await;
+        Queue {
+            _scratch: Some(scratch),
+            ..Queue::live(queue)
+        }
+    }
 
     /// A job queued at `run_at`, to run then.
     fn job_at(run_at: DateTime<Utc>) -> QueuedJob {
@@ -55,35 +213,32 @@ mod queue {
         )
     }
 
-    async fn claim(queue: &dyn JobQueue, now: DateTime<Utc>, limit: u32) -> Vec<ClaimedJob> {
-        queue.claim(now, now + LEASE, limit).await.expect("claim")
-    }
-
-    async fn claim_one(queue: &dyn JobQueue, now: DateTime<Utc>) -> ClaimedJob {
-        let mut claimed = claim(queue, now, 10).await;
-        assert_eq!(claimed.len(), 1, "one job is due");
-        claimed.remove(0)
-    }
-
-    fn ids(claimed: &[ClaimedJob]) -> Vec<JobId> {
+    fn ids(claimed: &[ClaimedJob]) -> HashSet<JobId> {
         claimed.iter().map(|claim| claim.job().id()).collect()
     }
 
-    async fn claims_due_jobs_those_due_longest_first(queue: &dyn JobQueue) {
-        let now = SystemClock.now();
+    async fn claims_due_jobs_and_leases_them(queue: &Queue) {
+        let now = queue.now();
         let newer = job_at(now - TimeDelta::seconds(10));
         let older = job_at(now - TimeDelta::seconds(20));
         let not_yet = job_at(now + TimeDelta::seconds(10));
         for job in [&newer, &not_yet, &older] {
-            queue.push(job).await.expect("push");
+            queue.push(job).await;
         }
 
-        let claimed = claim(queue, now, 10).await;
+        let claimed = queue.claim_all(2, 10).await;
 
-        assert_eq!(ids(&claimed), [older.id(), newer.id()]);
-        let first = claimed[0].job();
+        assert_eq!(ids(&claimed), HashSet::from([older.id(), newer.id()]));
+        let first = claimed
+            .iter()
+            .map(ClaimedJob::job)
+            .find(|job| job.id() == older.id())
+            .expect("the older job");
         assert_eq!(first.attempts(), 1, "each claim is a try");
-        assert_eq!(first.run_at(), now + LEASE, "due again when the lease ends");
+        assert!(
+            first.run_at() >= now + LEASE,
+            "due again once the lease runs out"
+        );
         assert_eq!(
             (
                 first.kind(),
@@ -98,121 +253,147 @@ mod queue {
                 older.trace()
             )
         );
-        assert!(claim(queue, now, 10).await.is_empty(), "leased");
+        assert!(queue.claim(10).await.is_empty(), "leased");
     }
 
-    async fn a_claim_takes_no_more_than_its_limit(queue: &dyn JobQueue) {
-        let now = SystemClock.now();
+    async fn a_claim_takes_no_more_than_its_limit(queue: &Queue) {
+        let now = queue.now();
         let jobs: Vec<QueuedJob> = (1..=3)
             .map(|n| job_at(now - TimeDelta::seconds(n)))
             .collect();
         for job in &jobs {
-            queue.push(job).await.expect("push");
+            queue.push(job).await;
         }
 
-        let first = claim(queue, now, 2).await;
-        let second = claim(queue, now, 2).await;
+        let first = queue.claim(2).await;
+        let rest = queue.claim_all(3 - first.len(), 2).await;
 
-        assert_eq!(ids(&first), [jobs[2].id(), jobs[1].id()]);
-        assert_eq!(ids(&second), [jobs[0].id()]);
+        assert!(!first.is_empty(), "jobs are due");
+        let mut seen = ids(&first);
+        for claimed in &rest {
+            assert!(seen.insert(claimed.job().id()), "claimed twice");
+        }
+        assert_eq!(seen, jobs.iter().map(QueuedJob::id).collect());
     }
 
-    async fn a_job_given_back_is_due_again_at_its_time_with_its_error(queue: &dyn JobQueue) {
-        let now = SystemClock.now();
-        queue.push(&job_at(now)).await.expect("push");
-        let first = claim_one(queue, now).await;
+    async fn a_completed_job_is_gone(queue: &Queue) {
+        queue.push(&job_at(queue.now())).await;
+        let claimed = queue.claim_one().await;
+
+        assert!(queue.queue.complete(&claimed).await.expect("complete"));
+
+        queue.wait(LEASE).await;
+        assert!(queue.claim(10).await.is_empty(), "done for good");
+    }
+
+    async fn a_job_given_back_is_due_again_at_its_time_with_its_error(queue: &Queue) {
+        queue.push(&job_at(queue.now())).await;
+        let first = queue.claim_one().await;
 
         queue
-            .retry(
-                &first,
-                now + TimeDelta::seconds(30),
-                "the store did not answer",
-            )
+            .queue
+            .retry(&first, queue.now() + WAIT, "the store did not answer")
             .await
             .expect("retry");
 
-        assert!(
-            claim(queue, now + TimeDelta::seconds(29), 10)
-                .await
-                .is_empty(),
-            "not due yet"
-        );
-        let again = claim_one(queue, now + TimeDelta::seconds(30)).await;
+        assert!(queue.claim(10).await.is_empty(), "not due yet");
+        queue.wait(WAIT).await;
+        let again = queue.claim_one().await;
         assert_eq!(again.job().id(), first.job().id());
         assert_eq!(
             (again.job().attempts(), again.job().last_error()),
             (2, Some("the store did not answer"))
         );
+        assert_eq!(again.job().trace(), first.job().trace());
     }
 
-    async fn a_job_whose_lease_runs_out_is_claimed_again(queue: &dyn JobQueue) {
-        let now = SystemClock.now();
-        queue.push(&job_at(now)).await.expect("push");
-        let stopped = claim_one(queue, now).await;
-        assert!(
-            claim(queue, now + LEASE - TimeDelta::seconds(1), 10)
-                .await
-                .is_empty(),
-            "still leased"
-        );
+    async fn a_job_whose_lease_runs_out_is_claimed_again(queue: &Queue) {
+        queue.push(&job_at(queue.now())).await;
+        let stopped = queue.claim_one().await;
+        assert!(queue.claim(10).await.is_empty(), "still leased");
 
-        let taken_over = claim_one(queue, now + LEASE).await;
-        assert_eq!(taken_over.job().attempts(), 2);
+        queue.wait(LEASE).await;
 
-        // The first worker comes back too late: what it does changes nothing.
-        assert!(
-            !queue.complete(&stopped).await.expect("complete"),
-            "not its job any more"
-        );
-        queue.retry(&stopped, now, "late").await.expect("retry");
-        let third = claim_one(queue, now + LEASE * 2).await;
+        let taken_over = queue.claim_one_returned().await;
+        assert_eq!(taken_over.job().id(), stopped.job().id());
         assert_eq!(
-            (third.job().attempts(), third.job().last_error()),
-            (3, None)
-        );
-
-        assert!(queue.complete(&third).await.expect("complete"));
-        assert!(
-            claim(queue, now + LEASE * 10, 10).await.is_empty(),
-            "done for good"
+            taken_over.job().attempts(),
+            2,
+            "the try that never ended counts"
         );
     }
 
-    async fn pushing_a_job_again_keeps_the_first(queue: &dyn JobQueue) {
-        let now = SystemClock.now();
+    async fn a_job_given_back_late_is_not_lost(queue: &Queue) {
+        let job = job_at(queue.now());
+        queue.push(&job).await;
+        let late = queue.claim_one().await;
+        queue.wait(LEASE).await;
+        let current = queue.claim_one_returned().await;
+
+        // The first worker gives the job back after its lease ran out, then
+        // the worker that holds it now does too.
+        queue
+            .queue
+            .retry(&late, queue.now(), "late")
+            .await
+            .expect("late retry");
+        queue
+            .queue
+            .retry(&current, queue.now(), "the store did not answer")
+            .await
+            .expect("retry");
+
+        let again = queue.claim_all(2, 10).await;
+        assert!(!again.is_empty(), "claimed again");
+        assert_eq!(ids(&again), HashSet::from([job.id()]));
+    }
+
+    async fn pushing_a_job_again_does_not_fail(queue: &Queue) {
+        let now = queue.now();
         let job = job_at(now);
         let again = QueuedJob::new(job.id(), job.kind(), "{}", now, now, None);
 
-        queue.push(&job).await.expect("push");
-        queue.push(&again).await.expect("push again");
+        queue.push(&job).await;
+        queue.push(&again).await;
 
-        let claimed = claim_one(queue, now).await;
-        assert_eq!(claimed.job().payload(), job.payload());
+        let claimed = queue.claim_all(2, 10).await;
+        assert!(!claimed.is_empty(), "claimed");
+        assert_eq!(ids(&claimed), HashSet::from([job.id()]));
     }
 
-    async fn claims_made_at_once_take_different_jobs(queue: &dyn JobQueue) {
-        let now = SystemClock.now();
+    /// Postgres and memory never hand one job to two claims. A standard SQS
+    /// queue may, now and then, which ElasticMQ never does: a queue that
+    /// keeps its own time is held only to taking every job.
+    async fn claims_made_at_once_take_every_job(queue: &Queue) {
+        let exclusive = matches!(queue.time, Time::Told(_));
+        let now = queue.now();
         let mut pushed = HashSet::new();
         for n in 0..20 {
             let job = job_at(now - TimeDelta::milliseconds(n));
-            queue.push(&job).await.expect("push");
+            queue.push(&job).await;
             pushed.insert(job.id());
         }
 
         let (a, b, c, d) = tokio::join!(
-            claim(queue, now, 6),
-            claim(queue, now, 6),
-            claim(queue, now, 6),
-            claim(queue, now, 6),
+            queue.claim(6),
+            queue.claim(6),
+            queue.claim(6),
+            queue.claim(6),
         );
         let mut seen = HashSet::new();
         for claimed in [a, b, c, d].iter().flatten() {
-            assert!(seen.insert(claimed.job().id()), "claimed twice");
+            assert!(
+                seen.insert(claimed.job().id()) || !exclusive,
+                "claimed twice"
+            );
         }
-        for claimed in claim(queue, now, 20).await {
-            assert!(seen.insert(claimed.job().id()), "claimed twice");
+        for claimed in queue.claim_all(pushed.len() - seen.len(), 10).await {
+            assert!(
+                seen.insert(claimed.job().id()) || !exclusive,
+                "claimed twice"
+            );
         }
-        assert_eq!(seen, pushed, "every job, once");
+        assert_eq!(seen, pushed, "every job");
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "jobs-infrastructure"
-description = "Jobs adapters: the queue and the dead jobs, in Postgres or in memory."
+description = "Jobs adapters: the queue in Postgres, SQS, RabbitMQ or memory, and the dead jobs in Postgres or memory."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,14 +13,20 @@ kernel.workspace = true
 platform.workspace = true
 jobs-domain.workspace = true
 async-trait.workspace = true
+aws-config.workspace = true
+aws-sdk-sqs.workspace = true
 chrono.workspace = true
+lapin.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 kernel = { workspace = true, features = ["testing"] }
 platform = { workspace = true, features = ["testing"] }
-tokio.workspace = true
 
 [lints]
 workspace = true

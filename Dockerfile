@@ -1,7 +1,23 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+
+# Every image this file pulls is pinned by digest, so that a build gets the
+# images that were reviewed, and the same ones each time (ADR 0030). The tag
+# beside a digest says where it came from, for people; the digest decides.
+# Dependabot proposes new digests for the `FROM` lines
+# (.github/dependabot.yml), in pull requests that CI builds and scans. It
+# does not read the `# syntax` line above, the BuildKit frontend that reads
+# this file: update that digest by hand
+# (`docker buildx imagetools inspect docker/dockerfile:1`).
 
 # ---- build ----
-FROM rust:1-slim-bookworm AS build
+# Debian 13 (trixie), like the run stage: the binary needs the glibc it was
+# linked against.
+FROM rust:1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS build
+# cargo-auditable writes the list of crates compiled into the binary inside
+# it, so that a scanner and the image's SBOM see them, not only Debian's
+# packages. It has its own layer, before the source, so builds reuse it.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo install cargo-auditable --locked --version 0.7.8
 WORKDIR /app
 COPY . .
 # Cache mounts keep the cargo registry and the compiled dependencies between
@@ -16,15 +32,26 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/target,sharing=locked \
     find . -path ./target -prune -o -type f -exec touch {} + \
-    && cargo build --release --locked --package server \
+    && cargo auditable build --release --locked --package server \
     && cp target/release/bento /usr/local/bin/bento
 # Where file contents go with FILES_STORAGE=local. The runtime image has no
 # shell to make it, so it is made here and copied with its owner set.
 RUN mkdir -p /data/files
+# The run stage's base has no libgcc, which the binary needs to unwind a
+# panic. It is copied from this stage, with the package's record, so that a
+# scanner and the SBOM see it as they see the base's own packages.
+RUN mkdir -p /runtime/var/lib/dpkg/status.d \
+    && dpkg -L libgcc-s1 | grep '\.so' | xargs cp --parents --no-dereference -t /runtime \
+    && dpkg-query --status libgcc-s1 > /runtime/var/lib/dpkg/status.d/libgcc-s1
 
 # ---- run ----
-# distroless/cc: glibc and libgcc only, no shell, runs as a non-root user.
-FROM gcr.io/distroless/cc-debian12:nonroot
+# distroless/base-nossl: glibc, CA certificates and time zones, no OpenSSL,
+# no shell, runs as a non-root user. bento speaks TLS with rustls, so
+# OpenSSL would only be something to patch (ADR 0035). Distroless updates
+# only its Debian 13 images. How to run it locked down:
+# docs/guides/run-the-image.md.
+FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:4006ac92504be607b70de01d1f64f38288c69fcd8faa820f6d3aed266ea32ac5
+COPY --from=build /runtime/ /
 COPY --from=build /usr/local/bin/bento /usr/local/bin/bento
 # Owned by the nonroot user (65532), so a volume mounted on /data/files
 # starts out writable: `docker run -v bento-files:/data/files …`.

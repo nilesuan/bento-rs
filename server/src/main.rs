@@ -12,22 +12,26 @@
 //!   <policy>`: the way back when admins have locked themselves out, by
 //!   detaching `AdministratorAccess` from `admin` or attaching a `Deny`.
 //!
-//! All wiring lives in the `server` library so that tests build the same
-//! app; this file only reads configuration and runs the process.
+//! The wiring lives in the `server` library, so that tests build the same
+//! app. This file reads configuration, builds the adapters that it chooses
+//! (`blob_store`, `email_sender`, `job_queue`: rule 5), and runs the process.
 
 use std::{net::SocketAddr, sync::Arc};
 
+use access_application::Principal;
 use anyhow::{Context, bail};
 use axum::http::HeaderName;
 use files_domain::BlobStore;
 use files_infrastructure::{LocalBlobStore, S3BlobStore, S3Settings};
-use kernel::{Actor, SystemClock};
+use jobs_domain::JobQueue;
+use jobs_infrastructure::{PgJobQueue, RabbitJobQueue, SqsJobQueue};
+use kernel::{Actor, Clock, SystemClock};
 use notifications_domain::EmailSender;
 use notifications_infrastructure::{
     ApiEmailSender, EmailApi, EmailApiSettings, LogEmailSender, SmtpEmailSender,
 };
 use platform::{
-    config::{Config, FileStorage, MailProvider, MailTransport},
+    config::{Config, FileStorage, JobQueueConfig, MailProvider, MailTransport},
     database,
     resources::Resources,
     telemetry::{self, Service},
@@ -112,6 +116,9 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
+    if matches!(command, Command::Serve | Command::Work) {
+        check_file_storage(config)?;
+    }
     let resources = Resources::connect(config)
         .await
         .context("connecting to the databases")?;
@@ -151,18 +158,63 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
 }
 
 /// The modules, wired to their databases and caches, and to the configured
-/// mail transport and file storage. Installs the built-in roles and
-/// policies.
+/// mail transport, file storage and job queue. Installs the built-in roles
+/// and policies.
 async fn modules(config: &Config, resources: &Resources) -> anyhow::Result<Modules> {
     let settings = Settings::from_config(config)?;
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     Modules::postgres(
         resources,
         email_sender(config)?,
         blob_store(config)?,
+        job_queue(config, resources, clock.clone()).await?,
         &settings,
-        Arc::new(SystemClock),
+        clock,
     )
     .await
+}
+
+/// Stops `serve` and `work` before they start when they could not store
+/// files, rather than let each upload fail. The one-off commands store no
+/// files, and must also run where nothing can be written, such as a
+/// read-only container without a volume, so they do not check.
+fn check_file_storage(config: &Config) -> anyhow::Result<()> {
+    if let FileStorage::Local { dir } = &config.files.storage {
+        LocalBlobStore::new(dir).check_writable().with_context(|| {
+            format!(
+                "FILES_LOCAL_DIR {} cannot be written. Mount a writable volume there, or \
+                     keep files in S3 (FILES_STORAGE=s3)",
+                dir.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Where jobs wait for a worker: `JOBS_QUEUE`. Every queue passes the same
+/// contract, so choosing another changes nothing else. Dead jobs stay in
+/// the jobs module's database whatever the queue.
+async fn job_queue(
+    config: &Config,
+    resources: &Resources,
+    clock: Arc<dyn Clock>,
+) -> anyhow::Result<Arc<dyn JobQueue>> {
+    Ok(match &config.jobs.queue {
+        JobQueueConfig::Postgres => Arc::new(PgJobQueue::new(resources.module("jobs")?.database)),
+        JobQueueConfig::Sqs { queue_url } => {
+            Arc::new(SqsJobQueue::from_env(queue_url.clone(), clock).await)
+        }
+        JobQueueConfig::RabbitMq { broker, queue } => Arc::new(
+            RabbitJobQueue::connect(&broker.url, queue.clone(), clock)
+                .await
+                .with_context(|| {
+                    format!(
+                        "opening the job queue {queue} on RabbitMQ ({})",
+                        broker.variable
+                    )
+                })?,
+        ),
+    })
 }
 
 /// How email leaves: `MAIL_TRANSPORT`. The notifications module sees only
@@ -205,10 +257,7 @@ fn email_sender(config: &Config) -> anyhow::Result<Arc<dyn EmailSender>> {
 /// changes nothing else; every store passes the same contract.
 fn blob_store(config: &Config) -> anyhow::Result<Arc<dyn BlobStore>> {
     Ok(match &config.files.storage {
-        FileStorage::Local { dir } => Arc::new(
-            LocalBlobStore::new(dir)
-                .with_context(|| format!("creating FILES_LOCAL_DIR {}", dir.display()))?,
-        ),
+        FileStorage::Local { dir } => Arc::new(LocalBlobStore::new(dir)),
         FileStorage::S3(s3) => Arc::new(
             S3BlobStore::from_env(&S3Settings {
                 bucket: s3.bucket.clone(),
@@ -336,7 +385,7 @@ async fn grant_role(modules: &Modules, email: &str, role: &str) -> anyhow::Resul
     modules
         .access
         .assign_role
-        .execute(&Actor::system(), user.id, role)
+        .execute(&Actor::system(), Principal::User(user.id), role)
         .await
         .with_context(|| format!("giving {email} the {role:?} role"))?;
     println!("{email} has the {role} role, from their next request.");

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use jobs_domain::{JobCatalog, JobId, JobQueue, JobsError, QueuedJob};
+use jobs_domain::{JobCatalog, JobId, JobQueue, JobsError, MAX_PAYLOAD_BYTES, QueuedJob};
 use kernel::{AppError, Clock, NewJob};
 use uuid::Uuid;
 
@@ -27,11 +27,20 @@ impl EnqueueJob {
 
     /// Queues `job`, due from its `run_at` or now, and returns its id.
     /// `trace` is the trace that queues it, which each try links to. Fails
-    /// if no module declares the job's kind.
+    /// if no module declares the job's kind, or if its payload is larger
+    /// than [`MAX_PAYLOAD_BYTES`]: both are bugs.
     pub async fn execute(&self, job: NewJob, trace: Option<String>) -> Result<Uuid, AppError> {
         let kind = job.kind().name();
         if self.catalog.find(kind).is_none() {
             return Err(JobsError::UnknownKind(kind.to_owned()).into());
+        }
+        let bytes = job.payload().len();
+        if bytes > MAX_PAYLOAD_BYTES {
+            return Err(JobsError::PayloadTooLarge {
+                kind: kind.to_owned(),
+                bytes,
+            }
+            .into());
         }
         let now = self.clock.now();
         let queued = QueuedJob::new(
@@ -49,6 +58,8 @@ impl EnqueueJob {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as _;
+
     use chrono::TimeDelta;
     use kernel::ErrorKind;
 
@@ -95,6 +106,34 @@ mod tests {
         );
         assert_eq!(
             jobs.at(at(60)).claim_jobs.execute(10).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_payload_larger_than_every_queue_takes() {
+        let jobs = Jobs::new();
+        let largest = "x".repeat(MAX_PAYLOAD_BYTES - 2);
+        let too_large = "x".repeat(MAX_PAYLOAD_BYTES - 1);
+        let enqueue = |key: &str| {
+            let job = NewJob::new(DELETE_CONTENT, &key).unwrap();
+            let jobs = jobs.at(at(0));
+            async move { jobs.enqueue_job.execute(job, None).await }
+        };
+
+        enqueue(&largest).await.expect("the largest payload");
+        let err = enqueue(&too_large).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal, "a bug in the module");
+        assert_eq!(
+            err.source().map(ToString::to_string).as_deref(),
+            Some(
+                "the payload of a files:DeleteContent job is 65537 bytes, more than the 65536 \
+                 a job may carry: put ids in it, not records"
+            )
+        );
+        assert_eq!(
+            jobs.at(at(0)).claim_jobs.execute(10).await.unwrap().len(),
             1
         );
     }

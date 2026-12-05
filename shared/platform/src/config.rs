@@ -26,7 +26,53 @@ pub struct Config {
     pub auth: AuthConfig,
     pub mail: MailConfig,
     pub files: FilesConfig,
+    pub jobs: JobsConfig,
     pub workers: WorkersConfig,
+}
+
+/// The jobs module: where jobs wait for a worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobsConfig {
+    pub queue: JobQueueConfig,
+}
+
+/// Where jobs wait for a worker: `JOBS_QUEUE`. Dead jobs stay in the jobs
+/// module's database, whatever the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobQueueConfig {
+    /// In the jobs module's database (`postgres`, the default).
+    Postgres,
+    /// In an SQS standard queue, or one of another service with its API,
+    /// such as ElasticMQ or LocalStack (`sqs`). Credentials, the region and
+    /// an endpoint other than AWS's (`AWS_ENDPOINT_URL_SQS`) are read as
+    /// every AWS SDK reads them.
+    Sqs { queue_url: String },
+    /// In a quorum queue on RabbitMQ 4.4 or later (`rabbitmq`): `queue`
+    /// (`JOBS_RABBITMQ_QUEUE`, `bento-jobs` by default) on the broker at
+    /// `broker` (`JOBS_RABBITMQ_URL`, `amqp://` or `amqps://`). The server
+    /// declares the queue if it does not exist.
+    RabbitMq { broker: Endpoint, queue: String },
+}
+
+/// The values `JOBS_QUEUE` takes.
+#[derive(Debug, Clone, Copy)]
+enum QueueKind {
+    Postgres,
+    Sqs,
+    RabbitMq,
+}
+
+impl FromStr for QueueKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "postgres" => Ok(Self::Postgres),
+            "sqs" => Ok(Self::Sqs),
+            "rabbitmq" => Ok(Self::RabbitMq),
+            _ => Err("expected `postgres`, `sqs` or `rabbitmq`".to_owned()),
+        }
+    }
 }
 
 /// The background workers: the one that runs the jobs the modules queue,
@@ -328,8 +374,10 @@ pub enum AuthConfig {
 pub struct BuiltinAuthConfig {
     /// Signs access tokens: at least 32 bytes, secret, and the same on
     /// every instance. Changing it signs everyone out of their current
-    /// access token (refresh tokens keep working).
-    pub jwt_secret: String,
+    /// access token (refresh tokens keep working). Every command but
+    /// `migrate` needs it, and checks it when it wires the modules, so
+    /// that a migration job needs only the database.
+    pub jwt_secret: Option<String>,
     /// The `iss` claim of access tokens.
     pub jwt_issuer: String,
     pub access_token_ttl: Duration,
@@ -414,8 +462,8 @@ pub enum MailTransport {
     /// Through an email provider's HTTP API: `mailgun`, `mailchimp`,
     /// `sendgrid`, `postmark` or `resend`.
     Api(MailApiConfig),
-    /// Written to the log instead of sent, links included (`log`).
-    /// Development only.
+    /// Not sent: the log gets each email's recipient and subject, never its
+    /// body (`log`). Development only.
     Log,
 }
 
@@ -569,17 +617,7 @@ pub enum ConfigError {
     /// An invalid value that may hold a secret, so it is not repeated.
     #[error("invalid value for {name} (not shown, as it may hold a secret): {reason}")]
     InvalidSecret { name: &'static str, reason: String },
-    #[error(
-        "AUTH_JWT_SECRET is the example from .env.example, which anyone can read: \
-         it only serves on a loopback APP_HOST. Generate one with `openssl rand -base64 48`"
-    )]
-    PublicJwtSecret,
 }
-
-/// The `AUTH_JWT_SECRET` of `.env.example`. It is published, so anyone
-/// could sign tokens with it: it is refused unless the server listens on
-/// this machine alone.
-pub const EXAMPLE_JWT_SECRET: &str = "local-development-only-change-me-0123456789";
 
 impl Config {
     /// Reads the configuration from the process environment, with the
@@ -650,7 +688,7 @@ impl Config {
             },
             auth: match env.parse_or("AUTH_PROVIDER", "builtin")? {
                 AuthProvider::Builtin => AuthConfig::Builtin(BuiltinAuthConfig {
-                    jwt_secret: env.required("AUTH_JWT_SECRET")?,
+                    jwt_secret: env.optional("AUTH_JWT_SECRET"),
                     jwt_issuer: env.parse_or("AUTH_JWT_ISSUER", "bento")?,
                     access_token_ttl: Duration::from_secs(
                         env.parse_or("AUTH_ACCESS_TOKEN_TTL_SECS", "900")?,
@@ -703,17 +741,23 @@ impl Config {
                 // 10 MiB.
                 max_bytes: env.parse_or("FILES_MAX_BYTES", "10485760")?,
             },
+            jobs: JobsConfig {
+                queue: match env.parse_or("JOBS_QUEUE", "postgres")? {
+                    QueueKind::Postgres => JobQueueConfig::Postgres,
+                    QueueKind::Sqs => JobQueueConfig::Sqs {
+                        queue_url: env.sqs_queue_url()?,
+                    },
+                    QueueKind::RabbitMq => JobQueueConfig::RabbitMq {
+                        broker: env.rabbitmq_url()?,
+                        queue: env.optional_or("JOBS_RABBITMQ_QUEUE", "bento-jobs"),
+                    },
+                },
+            },
             workers: WorkersConfig {
                 with_server: env.parse_or("APP_RUN_WORKERS", "true")?,
                 job_concurrency: env.parse_or("JOBS_CONCURRENCY", "8")?,
             },
         };
-        if let AuthConfig::Builtin(auth) = &config.auth
-            && auth.jwt_secret == EXAMPLE_JWT_SECRET
-            && !config.http.host.is_loopback()
-        {
-            return Err(ConfigError::PublicJwtSecret);
-        }
         Ok(config)
     }
 }
@@ -936,6 +980,34 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
         }
     }
 
+    /// `JOBS_SQS_QUEUE_URL`, the URL of a standard queue: a FIFO queue
+    /// cannot delay one message.
+    fn sqs_queue_url(&self) -> Result<String, ConfigError> {
+        let url = self.non_blank("JOBS_SQS_QUEUE_URL")?;
+        if url.trim_end_matches('/').ends_with(".fifo") {
+            return Err(ConfigError::Invalid {
+                name: "JOBS_SQS_QUEUE_URL",
+                value: url,
+                reason: "a FIFO queue cannot delay one message: use a standard queue".to_owned(),
+            });
+        }
+        Ok(url)
+    }
+
+    /// `JOBS_RABBITMQ_URL`, the broker's `amqp://` or `amqps://` URL. It
+    /// usually holds a password, so no error repeats it.
+    fn rabbitmq_url(&self) -> Result<Endpoint, ConfigError> {
+        let name = "JOBS_RABBITMQ_URL";
+        let url = self.non_blank(name)?;
+        if !(url.starts_with("amqp://") || url.starts_with("amqps://")) {
+            return Err(ConfigError::InvalidSecret {
+                name,
+                reason: "expected an `amqp://` or `amqps://` URL".to_owned(),
+            });
+        }
+        Ok(Endpoint::new(name, url))
+    }
+
     /// Email through `provider`'s HTTP API, with `MAIL_API_KEY`.
     fn mail_api(&self, provider: MailProvider) -> Result<MailTransport, ConfigError> {
         Ok(MailTransport::Api(MailApiConfig {
@@ -1145,27 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn the_published_example_secret_serves_this_machine_alone() {
-        let on = |host| {
-            config(&[
-                ("DATABASE_URL", "postgres://localhost/bento"),
-                ("AUTH_JWT_SECRET", EXAMPLE_JWT_SECRET),
-                ("APP_HOST", host),
-            ])
-        };
-
-        assert!(on("127.0.0.1").is_ok());
-        assert!(on("::1").is_ok());
-        assert!(matches!(on("0.0.0.0"), Err(ConfigError::PublicJwtSecret)));
-        assert!(
-            include_str!("../../../.env.example")
-                .contains(&format!("\nAUTH_JWT_SECRET={EXAMPLE_JWT_SECRET}\n")),
-            "EXAMPLE_JWT_SECRET is the one in .env.example"
-        );
-    }
-
-    #[test]
-    fn only_the_database_url_and_the_jwt_secret_are_required() {
+    fn the_defaults_given_a_database_url_and_a_jwt_secret() {
         let config = config(&[("DATABASE_URL", "postgres://localhost/app"), SECRET]).unwrap();
 
         assert_eq!(config.http.addr().to_string(), "127.0.0.1:8080");
@@ -1198,6 +1250,7 @@ mod tests {
                 max_bytes: 10 * 1024 * 1024,
             }
         );
+        assert_eq!(config.jobs.queue, JobQueueConfig::Postgres);
         assert_eq!(
             config.workers,
             WorkersConfig {
@@ -1205,6 +1258,89 @@ mod tests {
                 job_concurrency: NonZeroU32::new(8).unwrap(),
             }
         );
+    }
+
+    #[test]
+    fn jobs_can_wait_in_an_sqs_standard_queue() {
+        let sqs = [DATABASE, SECRET, ("JOBS_QUEUE", "sqs")];
+        let url = "https://sqs.eu-west-1.amazonaws.com/123456789012/bento-jobs";
+
+        assert!(matches!(
+            config(&sqs),
+            Err(ConfigError::Missing("JOBS_SQS_QUEUE_URL"))
+        ));
+        assert_eq!(
+            config(&[sqs[0], sqs[1], sqs[2], ("JOBS_SQS_QUEUE_URL", url)])
+                .unwrap()
+                .jobs
+                .queue,
+            JobQueueConfig::Sqs {
+                queue_url: url.to_owned()
+            }
+        );
+        let fifo = config(&[
+            sqs[0],
+            sqs[1],
+            sqs[2],
+            (
+                "JOBS_SQS_QUEUE_URL",
+                "https://sqs.eu-west-1.amazonaws.com/1/jobs.fifo",
+            ),
+        ])
+        .unwrap_err();
+        assert!(fifo.to_string().contains("use a standard queue"), "{fifo}");
+    }
+
+    #[test]
+    fn jobs_can_wait_in_a_rabbitmq_quorum_queue() {
+        let rabbitmq = [DATABASE, SECRET, ("JOBS_QUEUE", "rabbitmq")];
+        let url = "amqps://bento:s3cret@rabbitmq.example.com/jobs";
+        let broker = ("JOBS_RABBITMQ_URL", url);
+
+        assert!(matches!(
+            config(&rabbitmq),
+            Err(ConfigError::Missing("JOBS_RABBITMQ_URL"))
+        ));
+        assert_eq!(
+            config(&[rabbitmq[0], rabbitmq[1], rabbitmq[2], broker])
+                .unwrap()
+                .jobs
+                .queue,
+            JobQueueConfig::RabbitMq {
+                broker: endpoint("JOBS_RABBITMQ_URL", url),
+                queue: "bento-jobs".to_owned(),
+            }
+        );
+        let named = config(&[
+            rabbitmq[0],
+            rabbitmq[1],
+            rabbitmq[2],
+            broker,
+            ("JOBS_RABBITMQ_QUEUE", "orders-jobs"),
+        ])
+        .unwrap();
+        assert_eq!(
+            named.jobs.queue,
+            JobQueueConfig::RabbitMq {
+                broker: endpoint("JOBS_RABBITMQ_URL", url),
+                queue: "orders-jobs".to_owned(),
+            }
+        );
+        let shown = format!("{:?}", named.jobs);
+        assert!(!shown.contains("s3cret"), "{shown}");
+        let http = config(&[
+            rabbitmq[0],
+            rabbitmq[1],
+            rabbitmq[2],
+            (
+                "JOBS_RABBITMQ_URL",
+                "http://bento:s3cret@rabbitmq.example.com",
+            ),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(http.contains("amqp://"), "{http}");
+        assert!(!http.contains("s3cret"), "{http}");
     }
 
     #[test]
@@ -1398,10 +1534,13 @@ mod tests {
             config(&[SECRET]),
             Err(ConfigError::Missing("DATABASE_URL"))
         ));
-        assert!(matches!(
-            config(&[("DATABASE_URL", "postgres://x")]),
-            Err(ConfigError::Missing("AUTH_JWT_SECRET"))
-        ));
+        // Not missing here: `migrate` needs no secret, and the commands
+        // that do check it when they wire the modules.
+        let without_secret = config(&[("DATABASE_URL", "postgres://x")]).unwrap();
+        let AuthConfig::Builtin(auth) = without_secret.auth else {
+            panic!("this server keeps the accounts by default");
+        };
+        assert_eq!(auth.jwt_secret, None);
     }
 
     #[test]
@@ -1937,6 +2076,7 @@ mod tests {
             ("MAIL_TRANSPORT", "pigeon"),
             ("FILES_STORAGE", "floppy"),
             ("FILES_MAX_BYTES", "-1"),
+            ("JOBS_QUEUE", "carrier-pigeon"),
         ] {
             let err =
                 config(&[("DATABASE_URL", "postgres://x"), SECRET, (name, value)]).unwrap_err();

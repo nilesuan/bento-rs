@@ -15,9 +15,10 @@ mod error;
 mod job;
 mod ports;
 
-pub use catalog::JobCatalog;
+pub use catalog::{JobCatalog, LONGEST_TIMEOUT};
 pub use error::JobsError;
 pub use job::{
-    ClaimedJob, DeadJob, JobId, Lease, MAX_ERROR_CHARS, QueuedJob, clip_error, retry_delay,
+    ClaimedJob, DeadJob, JobId, Lease, MAX_ERROR_CHARS, MAX_PAYLOAD_BYTES, QueuedJob, clip_error,
+    retry_delay,
 };
 pub use ports::{DeadJobRepository, JobQueue};

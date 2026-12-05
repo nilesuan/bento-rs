@@ -177,9 +177,10 @@ impl ClaimedJob {
     }
 }
 
-/// What makes a claim a claim. The queue checks it when the try ends, so
-/// that a worker whose lease ran out cannot finish a job that another
-/// worker has claimed since. What it holds is the adapter's business.
+/// What makes a claim a claim, which the queue is given back when the try
+/// ends: a token that Postgres checks, so that a worker whose lease ran out
+/// cannot finish a job that another worker has claimed since, or the
+/// receipt of an SQS message. What it holds is the adapter's business.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lease(String);
 
@@ -283,6 +284,12 @@ impl DeadJob {
 /// The longest error kept with a job, in characters: enough for a chain of
 /// causes, too little for a dump.
 pub const MAX_ERROR_CHARS: usize = 2_000;
+
+/// The largest payload a job may carry, in bytes, the same whatever the
+/// queue: every queue takes it with room to spare (SQS takes messages of up
+/// to 1 MiB, and bills each 64 KiB as a request). A payload holds ids and
+/// values, never whole records.
+pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// `error`, cut to [`MAX_ERROR_CHARS`].
 pub fn clip_error(error: &str) -> String {

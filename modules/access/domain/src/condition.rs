@@ -419,6 +419,8 @@ fn parse_date(value: &str) -> Option<DateTime<Utc>> {
 }
 
 /// An IP address range: `203.0.113.0/24`, `2001:db8::/32`, or one address.
+/// An IPv4-mapped range, `::ffff:203.0.113.0/120`, is the IPv4 range it
+/// maps, so that it holds for a client however its address was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cidr {
     network: IpAddr,
@@ -437,13 +439,24 @@ impl Cidr {
             Some(prefix) => prefix.parse::<u8>().ok().filter(|prefix| *prefix <= max)?,
             None => max,
         };
+        if let IpAddr::V6(v6) = network
+            && let Some(v4) = v6.to_ipv4_mapped()
+            && prefix >= 96
+        {
+            return Some(Self {
+                network: IpAddr::V4(v4),
+                prefix: prefix - 96,
+            });
+        }
         Some(Self { network, prefix })
     }
 
     fn contains(self, ip: IpAddr) -> bool {
-        // An IPv4 client on an IPv6 socket shows up as ::ffff:a.b.c.d.
+        // An IPv4 client on an IPv6 socket shows up as ::ffff:a.b.c.d, and
+        // an IPv6 range may cover IPv4 clients through their mapped form.
         let ip = match ip {
             IpAddr::V6(v6) if self.network.is_ipv4() => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+            IpAddr::V4(v4) if self.network.is_ipv6() => IpAddr::V6(v4.to_ipv6_mapped()),
             _ => ip,
         };
         match (self.network, ip) {
@@ -627,6 +640,21 @@ mod tests {
         assert!(holds(
             json!({ "IpAddress": { "request:SourceIp": "0.0.0.0/0" } }),
             &mapped
+        ));
+
+        // A mapped range holds for the IPv4 address, read either way.
+        let v4 = context(&[("request:SourceIp", &["10.1.2.3"])]);
+        let mapped_v4 = context(&[("request:SourceIp", &["::ffff:10.1.2.3"])]);
+        let elsewhere = context(&[("request:SourceIp", &["11.0.0.1"])]);
+        for network in ["::ffff:10.0.0.0/104", "::ffff:10.1.2.3"] {
+            let condition = json!({ "IpAddress": { "request:SourceIp": network } });
+            assert!(holds(condition.clone(), &v4), "{network}");
+            assert!(holds(condition.clone(), &mapped_v4), "{network}");
+            assert!(!holds(condition, &elsewhere), "{network}");
+        }
+        assert!(holds(
+            json!({ "IpAddress": { "request:SourceIp": "::/0" } }),
+            &v4
         ));
     }
 

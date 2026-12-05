@@ -8,6 +8,14 @@ pub enum JobsError {
     /// A module queued a job of a kind that no module declares: a bug.
     #[error("no module declares the job kind {0:?}; add it to the module's JOBS")]
     UnknownKind(String),
+    /// A module queued a job whose payload is larger than any queue takes:
+    /// a bug.
+    #[error(
+        "the payload of a {kind} job is {bytes} bytes, more than the {max} a job may carry: \
+         put ids in it, not records",
+        max = crate::MAX_PAYLOAD_BYTES
+    )]
+    PayloadTooLarge { kind: String, bytes: usize },
     /// A dead job that an admin retried is of a kind that no module
     /// declares any more: no handler would run it.
     #[error(
@@ -23,7 +31,9 @@ impl From<JobsError> for AppError {
     fn from(err: JobsError) -> Self {
         match err {
             JobsError::NotFound => AppError::not_found("jobs.not_found", err.to_string()),
-            JobsError::UnknownKind(_) => AppError::internal(err),
+            JobsError::UnknownKind(_) | JobsError::PayloadTooLarge { .. } => {
+                AppError::internal(err)
+            }
             JobsError::KindNotDeclared(_) => {
                 AppError::conflict("jobs.kind_not_declared", err.to_string())
             }
