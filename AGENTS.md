@@ -119,7 +119,7 @@ A migration runs while the previous release is still serving, and that release m
 
 1. **Add a migration**, never edit one: `modules/<module>/infrastructure/migrations/<date -u +%Y%m%d%H%M%S>_<description>.sql`. It changes only its module's schema, and names tables `<module>.<table>`.
 2. **Expand now, contract later.** Add tables, nullable columns, columns with a constant default, indexes, and constraints `NOT VALID`. Dropping, renaming, retyping or `SET NOT NULL` on what the previous release uses is a later pull request's migration. That migration ships only after the release whose code stopped using the old shape runs everywhere. A rename is a new column that the code writes alongside the old one, never `RENAME`.
-3. **Lock with a timeout.** A migration that changes an existing table starts with `SET LOCAL lock_timeout = '5s';`. Never a plain `SET`.
+3. **Lock with a timeout.** A migration that changes an existing table, or adds a foreign key that references one, starts with `SET LOCAL lock_timeout = '5s';`. Never a plain `SET`.
 4. **Index concurrently.** On an existing table: `CREATE INDEX CONCURRENTLY`, without `IF NOT EXISTS`, alone in a migration whose very first line is `-- no-transaction`. Such a migration holds exactly one statement.
 5. **Validate later.** Add a `CHECK` or foreign key to an existing table `NOT VALID`, and `VALIDATE CONSTRAINT` in a later migration.
 6. **Change many rows from a job**, in batches, never with an `UPDATE` or `DELETE` in a migration.

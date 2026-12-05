@@ -204,6 +204,28 @@ impl File<'_> {
         {
             self.qualified(statement.line, table);
         }
+        if words.starts_with(&["CREATE"]) || words.starts_with(&["ALTER"]) {
+            self.references(statement, &words);
+        }
+    }
+
+    /// A foreign key locks the table it references against writes until
+    /// the migration ends, even when the table that holds the key is new.
+    fn references(&mut self, statement: &Statement, words: &Words) {
+        for at in 0..words.tokens.len() {
+            if words.is(at, "REFERENCES")
+                && let Some(table) = words.get(at + 1)
+                && self.exists(table)
+            {
+                self.ask_for_lock_timeout(
+                    statement.line,
+                    &format!(
+                        "a foreign key locks `{table}`, the table it references, against writes \
+                         until the migration ends, even when the table that holds the key is new"
+                    ),
+                );
+            }
+        }
     }
 
     /// `SET LOCAL lock_timeout`, which ends with the migration's transaction.
@@ -657,6 +679,11 @@ impl File<'_> {
     }
 
     fn needs_lock_timeout(&mut self, line: usize, table: &str) {
+        self.ask_for_lock_timeout(line, &format!("this locks `{table}`, which exists already"));
+    }
+
+    /// Reports, once, that `lock` needs a lock timeout before it.
+    fn ask_for_lock_timeout(&mut self, line: usize, lock: &str) {
         if self.lock_timeout || self.asked_for_lock_timeout {
             return;
         }
@@ -671,9 +698,8 @@ impl File<'_> {
         self.report(
             line,
             &format!(
-                "this locks `{table}`, which exists already, with no lock timeout. Waiting for \
-                 its lock behind a long query, it would make every query on the table wait \
-                 behind it. {fix}"
+                "{lock}. No lock timeout is set: while it waits for a long transaction to \
+                 release the table, every query that its lock would block waits behind it. {fix}"
             ),
         );
     }
@@ -1087,6 +1113,33 @@ mod tests {
         fails(
             "-- no-transaction\nALTER TABLE users.users ADD COLUMN phone TEXT;",
             "take `-- no-transaction` away",
+        );
+    }
+
+    /// A foreign key takes a `SHARE ROW EXCLUSIVE` lock on the table it
+    /// references, as a local Postgres 18 showed: while a transaction wrote
+    /// to that table, `CREATE TABLE … REFERENCES` waited for its lock until
+    /// the lock timeout canceled it.
+    #[test]
+    fn a_foreign_key_to_an_existing_table_needs_a_lock_timeout() {
+        for sql in [
+            "CREATE TABLE users.sessions (user_id UUID NOT NULL REFERENCES users.users (id));",
+            "CREATE TABLE users.sessions (\n  user_id UUID,\n  \
+             FOREIGN KEY (user_id) REFERENCES users.users (id)\n);",
+            "CREATE TABLE users.sessions (user_id UUID);\n\
+             ALTER TABLE users.sessions ADD FOREIGN KEY (user_id) REFERENCES users.users (id);",
+        ] {
+            fails(sql, "a foreign key locks `users.users`");
+        }
+        passes(
+            "SET LOCAL lock_timeout = '5s';\n\
+             CREATE TABLE users.sessions (user_id UUID NOT NULL REFERENCES users.users (id));",
+        );
+        passes(
+            "CREATE TABLE users.teams (id UUID PRIMARY KEY);\n\
+             CREATE TABLE users.members (\n  id UUID PRIMARY KEY,\n  \
+             team_id UUID REFERENCES users.teams (id),\n  \
+             mentor_id UUID REFERENCES users.members (id)\n);",
         );
     }
 

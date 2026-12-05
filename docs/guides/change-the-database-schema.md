@@ -19,7 +19,7 @@ This guide gives the rules, the steps for common changes, and how to release the
 ## The rules
 
 1. **Expand, then contract.** A release adds tables, nullable columns, columns with a constant default, indexes and constraints. Dropping, renaming or retyping what the previous release uses waits for a later release: one after the release that stopped using it runs everywhere.
-2. **Lock with a timeout.** A migration that changes an existing table starts with `SET LOCAL lock_timeout = '5s';`. If the lock is not free within 5 seconds, the migration fails and rolls back, and nothing waits behind it. Run it again later. Use `SET LOCAL`: a plain `SET` would outlast the migration on a pooled connection that the server goes on using.
+2. **Lock with a timeout.** A migration that changes an existing table, or adds a foreign key that references one, starts with `SET LOCAL lock_timeout = '5s';`. A foreign key locks the table it references against writes until the migration ends, even when the table that holds the key is new. If the lock is not free within 5 seconds, the migration fails and rolls back, and nothing waits behind it. Run it again later. Use `SET LOCAL`: a plain `SET` would outlast the migration on a pooled connection that the server goes on using.
 3. **Index concurrently.** On an existing table, use `CREATE INDEX CONCURRENTLY`, without `IF NOT EXISTS`. Put it alone in a migration whose first line is `-- no-transaction`. Reads and writes go on while it builds, so it needs no lock timeout. Drop an index the same way: `DROP INDEX CONCURRENTLY`.
 4. **Validate constraints later.** Add a `CHECK` or a foreign key to an existing table `NOT VALID`, which checks only new rows, and `VALIDATE CONSTRAINT` in a later migration, which checks the old rows without blocking writes. For a unique constraint, build the index concurrently, then `ADD CONSTRAINT … UNIQUE USING INDEX`.
 5. **Fill rows in batches, outside migrations.** An `UPDATE` or `DELETE` in a migration locks every row it touches until the migration ends. Change many rows from a [job](run-work-in-the-background.md) or a command, in batches. A migration may change a few rows.
@@ -34,7 +34,7 @@ This guide gives the rules, the steps for common changes, and how to release the
 
 Each step is a release, deployed everywhere before the next one starts.
 
-**Add a table, a nullable column or an index.** One release. A table that the same migration creates needs no lock timeout and no `CONCURRENTLY`. For an existing table, `20270101120000_add_phone.sql`:
+**Add a table, a nullable column or an index.** One release. A table that the same migration creates needs no lock timeout and no `CONCURRENTLY`, unless it has a foreign key to an existing table. For an existing table, `20270101120000_add_phone.sql`:
 
 ```sql
 SET LOCAL lock_timeout = '5s';
@@ -101,7 +101,7 @@ To roll back, run the previous release: the schema only grew, so it still works.
 ## The check
 
 `cargo xtask migrations` finds the migrations that your branch adds or changes, compared with where it left `origin/main` (`--base <branch>` for another). It counts uncommitted files. It fails on any change to a merged migration, and on any new migration that breaks the rules above:
-- a lock on an existing table with no `SET LOCAL lock_timeout` before it;
+- a lock on an existing table with no `SET LOCAL lock_timeout` before it, the lock that a foreign key takes on the table it references included;
 - an index built or dropped without `CONCURRENTLY`, `CONCURRENTLY` in a transaction, or `IF NOT EXISTS` with it;
 - a `-- no-transaction` migration with more than one statement;
 - a drop, rename, type change, `SET NOT NULL` or dropped default on an existing table;
