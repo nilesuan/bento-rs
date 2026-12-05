@@ -109,7 +109,7 @@ Adapters of a port are interchangeable because each passes the same contract: on
 | `s3` | `S3BlobStore` | as objects in `FILES_S3_BUCKET`, on AWS or any service with the S3 API (`FILES_S3_ENDPOINT`) |
 | (tests, `Modules::in_memory`) | `InMemoryBlobStore` | in memory |
 
-The use cases take an `Arc<dyn BlobStore>`, and `server/src/main.rs` builds one from the configuration. Moving from a directory to S3 is a configuration change. Existing contents are not moved for you: a key is the file's name in the directory and the object's name after the prefix in the bucket, so copy them across before switching (`aws s3 sync data/files s3://<bucket>/<prefix> --exclude '.*'`). Until then, those files answer 500, and the log names each missing content. Another store, such as Azure Blob Storage, is one adapter and one more line in the contract's `contract_tests!`; when it passes, it can replace the others ([ADR 0011](adr/0011-file-storage.md)).
+The use cases take an `Arc<dyn BlobStore>`, and `server/src/main.rs` builds one from the configuration. Moving from a directory to S3 is a configuration change. Existing contents are not moved for you: a key is the file's name in the directory and the object's name after the prefix in the bucket, so keep the same keys when copying. Pause file mutations on all instances and let in-flight mutations finish. Complete the copy (`aws s3 sync data/files s3://<bucket>/<prefix> --exclude '.*'`), switch all instances to the new store, and only then resume mutations. A download whose content is missing from the active store returns 500, and the log names the missing content. Another store, such as Azure Blob Storage, is one adapter and one more line in the contract's `contract_tests!`; when it passes, it can replace the others ([ADR 0011](adr/0011-file-storage.md)).
 
 ## Talking to another module
 
@@ -254,6 +254,7 @@ The first four are global: the authorizer sets them, and a use case cannot forge
 
 - **Built-ins come from the code.** At startup, `InstallBuiltIns` creates the built-in roles and policies that are new, updates those the code changed, and detaches and deletes policies the code dropped. The API cannot change or delete them. Admins create their own roles and policies, and attach any policy to any role, through `/api/v1/policies` and `/api/v1/roles` or GraphQL.
 - **Changes apply at once.** The authorizer reads the caller's roles and policies on each request, so giving or taking a role, or changing a policy, applies from the caller's next request.
+- **Whoever may write a policy decides what its roles allow.** A role follows the current document of each policy attached to it, as in AWS IAM, and `PutPolicy` checks who may write the policy's name, not what its new statements grant. Give `access:PutPolicy` on a policy that is attached to a role only to someone you would let attach any policy to that role.
 - **The first admin** is made from the command line: `bento grant-role <email> admin` (`cargo run -p server -- grant-role …` in development). If admins lock themselves out, `bento attach-policy admin AdministratorAccess` or `bento detach-policy admin <policy>` is the way back.
 
 ## Notifications
@@ -294,7 +295,7 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 - **Migrations** are SQL files in `infrastructure/migrations/`, embedded into the binary at compile time (`sqlx::migrate!`). They are applied at startup (`DATABASE_RUN_MIGRATIONS=true`) or with `bento migrate`, in the order given by `server::migrations()`, each module's to its own database.
 - **Runtime-checked queries** (`sqlx::query_as` and `FromRow`), so building never needs a database. Postgres tests cover the SQL. See [ADR 0005](adr/0005-postgres-schema-per-module.md).
 - **Time** comes from `Clock`. `SystemClock` truncates to microseconds, Postgres' precision, so values survive a round trip.
-- **Secrets are never stored.** Passwords are Argon2id hashes; refresh tokens and email-link tokens are SHA-256 hashes.
+- **Identity stores hashes.** Passwords use Argon2id; refresh and email-link tokens use SHA-256. The notifications outbox retains complete email bodies, including verification and reset links, even after delivery. Anyone with access to those bodies can use an unexpired, unused link.
 - **File contents are not in Postgres.** They are in the blob store (`FILES_STORAGE`); the files table holds each file's key into it.
 
 ## Databases and caches per module
@@ -417,7 +418,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `APP_PORT` | `8080` | Bind port |
 | `APP_REQUEST_TIMEOUT_SECS` | `30` | Per-request timeout |
 | `APP_WEB_URL` | `http://localhost:3000` | The web app that links in emails point to (`/verify-email?token=…`, `/reset-password?token=…`) |
-| `APP_CLIENT_IP_HEADER` | unset | Behind a reverse proxy, the header it puts the client's address in (`X-Forwarded-For`); the rightmost address is used. Unset, the caller is the TCP peer. Policies test it as `request:SourceIp` |
+| `APP_CLIENT_IP_HEADER` | unset | Behind a reverse proxy, the header it puts the client's address in (`X-Forwarded-For`); the rightmost address is used. Unset, the caller is the TCP peer. Policies test it as `request:SourceIp`. Set it only when the server can be reached through that proxy alone, and the proxy always sets or appends the header: the server does not check who sent it |
 | `AUTH_JWT_SECRET` | required | Signs access tokens: at least 32 bytes, secret, the same on every instance (`openssl rand -base64 48`) |
 | `AUTH_JWT_ISSUER` | `bento` | The `iss` claim of access tokens |
 | `AUTH_ACCESS_TOKEN_TTL_SECS` | `900` | Access-token lifetime, and so how long a token keeps working after its session is signed out |

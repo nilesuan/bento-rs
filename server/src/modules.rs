@@ -174,6 +174,8 @@ impl Modules {
     /// `email` once delivered.
     pub async fn in_memory(email: Arc<dyn EmailSender>, clock: Arc<dyn Clock>) -> Self {
         let access = InMemoryAccessStore::default();
+        let credentials = InMemoryCredentialRepository::default();
+        let refresh = InMemoryRefreshTokenRepository::default();
         let adapters = Adapters {
             users: Arc::new(InMemoryUserRepository::default()),
             orders: Arc::new(InMemoryOrderRepository::default()),
@@ -185,9 +187,9 @@ impl Modules {
             policies: Arc::new(access.clone()),
             roles: Arc::new(access.clone()),
             policy_source: Arc::new(access),
-            credentials: Arc::new(InMemoryCredentialRepository::default()),
-            refresh_tokens: Arc::new(InMemoryRefreshTokenRepository::default()),
-            one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::default()),
+            credentials: Arc::new(credentials.clone()),
+            refresh_tokens: Arc::new(refresh.clone()),
+            one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::new(credentials, refresh)),
             passwords: Arc::new(Argon2PasswordHasher::insecure_fast()),
         };
         Self::wire(adapters, &Settings::for_tests(), clock)

@@ -60,7 +60,8 @@ Upload a file, and download it. Its content goes to `data/files`, the default `F
 curl -s 'localhost:8080/api/v1/files?name=notes.txt' -H "authorization: Bearer $TOKEN" \
   -H 'content-type: text/plain' --data-binary 'Hello, Ada'
 # {"id":"01a23e7d-1a4f-7c4e-9a0e-5b3c2f8d4e61","ownerId":"01a23e7c-fcbf-77c7-b536-cd57d9f17e3f","name":"notes.txt","contentType":"text/plain","sizeBytes":10,...}
-curl -s localhost:8080/api/v1/files/<the id>/content -H "authorization: Bearer $TOKEN"
+FILE_ID=01a23e7d-1a4f-7c4e-9a0e-5b3c2f8d4e61  # use the id returned by your upload
+curl -s "localhost:8080/api/v1/files/$FILE_ID/content" -H "authorization: Bearer $TOKEN"
 # Hello, Ada
 ```
 

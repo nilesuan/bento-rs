@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use files_domain::{
-    BlobStore, ContentType, File, FileName, FileRepository, OwnerId,
+    BlobStore, ContentType, File, FileInsertNotSaved, FileName, FileRepository, OwnerId,
     authorization::{UPLOAD_FILE, on_file},
 };
 use kernel::{Actor, AppError, Authorizer, Clock};
@@ -76,11 +76,18 @@ impl UploadFile {
 
         self.blobs.put(file.blob_key(), input.content).await?;
         if let Err(err) = self.files.insert(&file).await {
-            if let Err(cleanup) = self.blobs.delete(file.blob_key()).await {
+            if FileInsertNotSaved::is_reported_by(&err) {
+                if let Err(cleanup) = self.blobs.delete(file.blob_key()).await {
+                    tracing::warn!(
+                        key = %file.blob_key(),
+                        error = ?cleanup,
+                        "could not remove the content of a file whose record was not saved"
+                    );
+                }
+            } else {
                 tracing::warn!(
                     key = %file.blob_key(),
-                    error = ?cleanup,
-                    "could not remove the content of a file whose record was not saved"
+                    "kept file content because saving the record had an unknown outcome"
                 );
             }
             return Err(err);
@@ -218,13 +225,21 @@ mod tests {
         assert!(blobs.is_empty());
     }
 
-    /// Saves nothing: every insert fails.
-    struct BrokenRepository;
+    /// Can simulate a failure before saving or a lost reply after saving.
+    #[derive(Default)]
+    struct BrokenRepository {
+        saved: Option<InMemoryFileRepository>,
+    }
 
     #[async_trait]
     impl FileRepository for BrokenRepository {
-        async fn insert(&self, _: &File) -> Result<(), AppError> {
-            Err(AppError::internal("database down"))
+        async fn insert(&self, file: &File) -> Result<(), AppError> {
+            if let Some(saved) = &self.saved {
+                saved.insert(file).await.unwrap();
+                Err(AppError::internal("lost reply"))
+            } else {
+                Err(FileInsertNotSaved::app_error("database down"))
+            }
         }
 
         async fn find_by_id(&self, _: FileId) -> Result<Option<File>, AppError> {
@@ -245,7 +260,7 @@ mod tests {
         let blobs = Arc::new(InMemoryBlobStore::default());
         let uploader = upload(
             Arc::new(FakeAuthorizer::allow_all()),
-            Arc::new(BrokenRepository),
+            Arc::new(BrokenRepository::default()),
             &blobs,
         );
 
@@ -256,5 +271,35 @@ mod tests {
 
         assert_eq!(err.code(), "internal");
         assert!(blobs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn content_is_kept_when_the_insert_reply_is_lost() {
+        let blobs = Arc::new(InMemoryBlobStore::default());
+        let saved = InMemoryFileRepository::default();
+        let uploader = upload(
+            Arc::new(FakeAuthorizer::allow_all()),
+            Arc::new(BrokenRepository {
+                saved: Some(saved.clone()),
+            }),
+            &blobs,
+        );
+        let owner = Uuid::now_v7();
+
+        let err = uploader
+            .execute(&user(owner), input(None))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), "internal");
+        let records = saved
+            .list_by_owner(OwnerId::from_uuid(owner), PageRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            blobs.get(records[0].blob_key()).await.unwrap(),
+            Some(b"hello".to_vec())
+        );
     }
 }
