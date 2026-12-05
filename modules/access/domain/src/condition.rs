@@ -443,8 +443,8 @@ impl Cidr {
     fn contains(self, ip: IpAddr) -> bool {
         // An IPv4 client on an IPv6 socket shows up as ::ffff:a.b.c.d.
         let ip = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-            IpAddr::V4(_) => ip,
+            IpAddr::V6(v6) if self.network.is_ipv4() => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+            _ => ip,
         };
         match (self.network, ip) {
             (IpAddr::V4(network), IpAddr::V4(ip)) => {
@@ -618,6 +618,10 @@ mod tests {
         ));
         assert!(holds(
             json!({ "IpAddress": { "request:SourceIp": "192.0.2.0/24" } }),
+            &mapped
+        ));
+        assert!(holds(
+            json!({ "IpAddress": { "request:SourceIp": "::ffff:192.0.2.0/120" } }),
             &mapped
         ));
         assert!(holds(

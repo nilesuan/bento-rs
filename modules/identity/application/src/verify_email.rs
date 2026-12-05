@@ -36,8 +36,7 @@ impl VerifyEmail {
             .await?
             .filter(|token| token.is_usable_for(TokenPurpose::VerifyEmail, now))
             .ok_or(IdentityError::InvalidLink)?;
-        let mut credential = self
-            .credentials
+        self.credentials
             .find(token.user_id())
             .await?
             .ok_or(IdentityError::InvalidLink)?;
@@ -45,8 +44,7 @@ impl VerifyEmail {
             return Err(IdentityError::InvalidLink.into());
         }
 
-        credential.verify_email(now);
-        self.credentials.save(&credential).await
+        self.credentials.verify_email(token.user_id(), now).await
     }
 }
 

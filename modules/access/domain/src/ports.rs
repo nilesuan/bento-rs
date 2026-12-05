@@ -17,6 +17,9 @@ pub trait PolicyRepository: Send + Sync {
     /// Inserts the policy, or replaces the one with its name.
     async fn save(&self, policy: &Policy) -> Result<(), AppError>;
 
+    /// Creates a new policy and its initial attachments atomically.
+    async fn install(&self, policy: &Policy, roles: &[RoleName]) -> Result<(), AppError>;
+
     /// Deletes the policy; a missing one changes nothing. Fails with
     /// `access.policy_in_use` while the policy is attached to a role.
     async fn delete(&self, name: &PolicyName) -> Result<(), AppError>;
