@@ -216,6 +216,13 @@ pub fn trace_id(span: &Span) -> Option<String> {
         .then(|| span_context.trace_id().to_string())
 }
 
+/// `future`, reporting errors where the code that calls this does: for a
+/// task that it spawns, which would otherwise report to the thread's hub,
+/// without the breadcrumbs and tags of [`report_errors`].
+pub fn in_current_reports<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    future.bind_hub(Hub::current())
+}
+
 /// Runs `future`, the handling of one request, with error reports of its
 /// own. What it logs at `ERROR` reaches Sentry as `name`, such as
 /// `GET /api/v1/orders/{id}`, with `tags` and the trace of `span`, and only
@@ -866,6 +873,40 @@ mod tests {
         };
         let exception = event.exception.last().expect("an exception");
         assert_eq!(exception.value.as_deref(), Some("disk full"));
+    }
+
+    #[test]
+    fn a_task_spawned_with_the_current_reports_reports_with_its_spawner() {
+        // One thread, which the log's subscriber is on. The spawned task
+        // is polled apart from the future that spawned it, so without
+        // `in_current_reports` it reports to the thread's hub.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        let events = sentry::test::with_captured_events(|| {
+            with_layers(&Providers::default(), true, || {
+                runtime.block_on(report_errors(
+                    "files:DeleteContent",
+                    &[("job.id", "j-1")],
+                    &Span::none(),
+                    async {
+                        tracing::info!("claimed");
+                        let task = tokio::spawn(in_current_reports(async {
+                            tracing::warn!("the store is slow");
+                            tracing::error!("the handler failed");
+                        }));
+                        task.await.unwrap();
+                    },
+                ));
+            });
+        });
+
+        let [event] = events.as_slice() else {
+            panic!("expected one event, got {events:?}");
+        };
+        assert_eq!(event.tags.get("job.id").map(String::as_str), Some("j-1"));
+        assert_eq!(breadcrumbs(event), ["claimed", "the store is slow"]);
     }
 
     #[test]
