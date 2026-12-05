@@ -81,6 +81,9 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | #29 instructions for agents by folder | `2486dd3` | [47482497113](https://github.com/nilesuan/bento-rs/actions/runs/47482497113), 2026-12-05 05:11 | 5 of 5 pass. The Docker image job had nothing to check |
 | #30 serve and work stop when files cannot be written | `d9f56a3` | [47553592143](https://github.com/nilesuan/bento-rs/actions/runs/47553592143), 2026-12-05 18:25 | 5 of 6 pass. The Docker image job's scan failed: the base held `libssl3t64` 3.5.9, fixed by #33 |
 | #32 fixes from the review of #1 | `c57de0e` | [47567243359](https://github.com/nilesuan/bento-rs/actions/runs/47567243359), 2026-12-05 20:45 | 5 of 6 pass. The Docker image job's scan failed as on #30 |
+| #33 the image without OpenSSL | `2cd0371` | [47569725730](https://github.com/nilesuan/bento-rs/actions/runs/47569725730), 2026-12-05 21:11 | 6 of 6 pass, the image's start and scan among them |
+| #1, holding the whole stack | `ecad5b5` | [47571125239](https://github.com/nilesuan/bento-rs/actions/runs/47571125239), 2026-12-05 21:25 | 6 of 6 pass, with `main`'s commits |
+| `main` after #1 merged | `ce0be9a` | [47574506679](https://github.com/nilesuan/bento-rs/actions/runs/47574506679), 2026-12-05 22:01 | 6 of 6 pass, the image's build, start and scan among them |
 
 ## Defects and gaps
 

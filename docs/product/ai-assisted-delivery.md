@@ -22,8 +22,8 @@ This record combines three of the handbook's templates for a one-maintainer repo
   - The agent runs on the maintainer's machine. It commits with the repository's local Git identity, a GitHub noreply address, so no personal address enters the history.
   - It pushes and opens pull requests with the machine's GitHub CLI credentials.
   - It has no service identity of its own.
-- **A second route, once #15 merges:** Claude Code in GitHub Actions, acting as the Claude GitHub App.
-  - `claude-code-review.yml` reviews every pull request and comments on it.
+- **A second route, since #15 merged on 2026-12-05:** Claude Code in GitHub Actions, acting as the Claude GitHub App.
+  - `claude-code-review.yml` reviewed each pull request and commented on it. The maintainer turned it off on 2026-12-05, so no pull request gets that review until the maintainer turns it on again.
   - `claude.yml` answers `@claude` in issues and pull requests. #15's description says only people with write access can start it.
   - Both authenticate with the repository secret `CLAUDE_CODE_OAUTH_TOKEN`, and both runs are kept in the Actions history.
 - **Environments:** the developer machine, with local services in Docker, and GitHub. There is no deployment.
@@ -45,7 +45,7 @@ Standing authorization covers the routine work. Anything beyond it needs a new d
 | Commit | Feature branches only; Conventional Commits | The local Git configuration | Standing | The history |
 | Push, and open pull requests | Feature branches, each stacked on the one before | The GitHub CLI's credentials | Standing; each pull request says what it is stacked on | Every pull request of the stack |
 | Look things up outside | Public documentation and registries, with generic clients and no personal details | Instruction only | Standing | Sources cited in ADRs and pull requests |
-| Merge, push to `main`, or delete a branch | Not allowed | Instruction only: the credentials allow it, and `main` has no protection | The maintainer, alone | None |
+| Merge, push to `main`, or delete a branch | Not allowed | Instruction only: the credentials allow it. Since 2026-12-05, `main` requires CI's checks, so a failing change merges only with `--admin` | The maintainer, alone | None |
 | Change the repository's settings | Not allowed | Instruction only | The maintainer, alone | None |
 | Publish outside the repository, or send personal details anywhere | Not allowed unless the maintainer asks | Instruction only | The maintainer, explicitly | None |
 | Deploy | N/A: nothing is deployed | None | None | None |
@@ -60,7 +60,8 @@ Shell commands, scripts and subagents are alternate routes to every action above
   - GitHub's secret scanning and push protection refuse pushes that hold a secret of a known pattern.
   - The agent tool's permission mode decides which commands run without asking.
 - **Advisory only:** the AGENTS.md rules that no check covers, not merging, not pushing to `main`, and the privacy rules. An instruction file is not an access-control boundary.
-- **The gap:** the credentials the agent on the maintainer's machine uses can merge and push to `main`, and only instruction stops it. Branch protection with required checks ([RISK-09](risks.md)) would stop a failing change. Only a separate identity makes "never merge" enforceable, since a required review cannot tell the agent from the maintainer while they share credentials. The Claude GitHub App of #15 is such an identity for agents in GitHub Actions; agents on the maintainer's machine have none yet.
+- **Paused by the maintainer:** since 2026-12-05 the review workflow of #15 is turned off, and only the maintainer starts Claude in GitHub, until the maintainer turns it on again.
+- **The gap:** the credentials the agent on the maintainer's machine uses can merge and push to `main`, and only instruction stops it. Since 2026-12-05, branch protection's required checks ([RISK-09](risks.md)) stop a failing change, unless an admin passes them deliberately with `--admin`. Only a separate identity makes "never merge" enforceable, since a required review cannot tell the agent from the maintainer while they share credentials. The Claude GitHub App of #15 is such an identity for agents in GitHub Actions; agents on the maintainer's machine have none yet.
 
 ## Data and resource limits
 
