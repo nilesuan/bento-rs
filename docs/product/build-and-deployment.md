@@ -43,14 +43,14 @@ The local commands are in the [README](../../README.md) and [testing](../testing
 - Since 2026-12-05, branch protection on `main` requires the six jobs, What changed among them, since a skipped job counts as passed ([RISK-09](risks.md)). It asks for no approval, and an admin can pass it only deliberately, with `gh pr merge --admin`.
 - The release's evidence comes from a run that checks everything: the push to `main`, or Run workflow on the candidate.
 
-**The image** has two Debian 13 stages (since #18; Debian 12 until [KI-01](known-issues.md) was fixed). The build stage, on `rust:1-slim-trixie` pinned by digest, runs `cargo auditable build --release --locked --package server`, which writes the list of the binary's crates into it, for scanners and the SBOM. The run stage, on `gcr.io/distroless/base-nossl-debian13:nonroot` since #33 (`cc-debian13` before), has no shell and no OpenSSL, runs as user 65532, and holds the binary, the build stage's libgcc, and an empty `/data/files` ([ADR 0035](../adr/0035-image-without-openssl.md)). The image sets `APP_HOST=0.0.0.0`, `APP_PORT=8080`, `LOG_FORMAT=json` and `FILES_LOCAL_DIR=/data/files`. Its entrypoint is the binary, in exec form, with no arguments: it serves by default, and receives SIGTERM as PID 1. It holds no `.env` and no secret, and declares no `HEALTHCHECK`. Its size is Not measured.
+**The image** has two Debian 13 stages (since #18; Debian 12 until [KI-01](known-issues.md) was fixed). The build stage, on `rust:1-slim-trixie` pinned by digest, runs `cargo auditable build --release --locked --package server`, which writes the list of the binary's crates into it, for scanners and the SBOM. The run stage, on `gcr.io/distroless/base-nossl-debian13:nonroot` since #33 (`cc-debian13` before), has no shell and no OpenSSL, runs as user 65532, and holds the binary, the build stage's libgcc, and an empty `/data/files` ([ADR 0035](../adr/0035-image-without-openssl.md)). The image sets `APP_HOST=0.0.0.0`, `APP_PORT=8080`, `APP_SHUTDOWN_DELAY_SECS=5`, `LOG_FORMAT=json` and `FILES_LOCAL_DIR=/data/files`. Its build takes the build argument `GIT_COMMIT`, which CI and the release workflow set to the commit they build, and which the binary reports as its commit ([ADR 0044](../adr/0044-drain-probe-workers-and-name-the-commit.md)). Its entrypoint is the binary, in exec form, with no arguments: it serves by default, and receives SIGTERM as PID 1. It holds no `.env` and no secret, and declares no `HEALTHCHECK`. Its size is Not measured.
 
 ## Deployment procedure
 
 | Command ([`main.rs`](../../server/src/main.rs)) | Container ([C4](c4.md)) | What it does |
 |---|---|---|
 | `bento`, or `bento serve` | C-SERVE | Serves the API and the probes, and runs the workers unless `APP_RUN_WORKERS=false` |
-| `bento work` | C-WORK | Runs the job and email workers, with no listener |
+| `bento work` | C-WORK | Runs the job and email workers. With `APP_HEALTH_PORT`, answers the probes on that port, and nothing else |
 | `bento migrate` | C-CLI | Applies pending migrations |
 | `bento grant-role <email> <role>` | C-CLI | Gives a user a role: how the first admin is made |
 | `bento attach-policy` or `detach-policy <role> <policy>` | C-CLI | Repairs a lockout |
@@ -59,7 +59,7 @@ Every command checks the configuration, connects to every database, and migrates
 
 To scale the workers apart, set `APP_RUN_WORKERS=false` on C-SERVE, and run C-WORK with the same image and configuration and the command `work` ([guide](../guides/run-work-in-the-background.md#running-the-workers)). With no worker anywhere, no job runs and no email is sent, silently.
 
-**Stopping.** On SIGTERM the process logs "shutting down", stops accepting connections, and lets requests finish within `APP_REQUEST_TIMEOUT_SECS`. The workers finish their tries, and their batch of up to 20 emails. It logs "stopped", sends its telemetry, allowing each signal up to 5 seconds, and exits 0. The listener closes at once: readiness never answers 503 first. The grace period should cover these waits, which are Not measured. A process killed early loses no queued work: its jobs and emails are claimed again when their leases end, after 2 minutes for a job with the default timeout and 5 for an email, which may then be sent twice.
+**Stopping.** On SIGTERM the process logs "shutting down", and its workers claim nothing more. C-SERVE then answers `/health/ready` with 503 for `APP_SHUTDOWN_DELAY_SECS` (5 in the image, 0 by default) while it serves every request, logging "readiness answers 503; serving until the delay ends"; then it stops accepting connections and lets requests finish within `APP_REQUEST_TIMEOUT_SECS`. C-WORK answers readiness with 503 from the signal on. The workers finish their tries, and their batch of up to 20 emails. The process logs "stopped", sends its telemetry, allowing each signal up to 5 seconds, and exits 0 ([ADR 0044](../adr/0044-drain-probe-workers-and-name-the-commit.md)). The grace period should cover the delay and these waits: 45 seconds for C-SERVE with the defaults, and the longest job's timeout for C-WORK ([run the image](../guides/run-the-image.md#3-run-it-in-kubernetes)). The waits themselves are Not measured. A process killed early loses no queued work: its jobs and emails are claimed again when their leases end, after 2 minutes for a job with the default timeout and 5 for an email, which may then be sent twice.
 
 **Procedure**, for Docker. NOT RUN: nothing is deployed, though CI covers part of steps 5 and 6. The [runbook](runbook.md) adds checks.
 
@@ -71,7 +71,7 @@ To scale the workers apart, set `APP_RUN_WORKERS=false` on C-SERVE, and run C-WO
 | 4. Back up | Take a backup, or note a restore point, of every database the migrations change: `DATABASE_URL`'s, and each module's own (`<MODULE>_DATABASE_URL`) | | Migrations, and a database with no restore point |
 | 5. Migrate | `docker run --rm --env-file <env file> <image> migrate` | "migrations applied", and exit status 0 | Exit status 1: the error names the module |
 | 6. Roll out C-SERVE | With `DATABASE_RUN_MIGRATIONS=false` | "listening", and 200 from `/health/ready` | An instance exits or stays unready: keep the old ones |
-| 7. Roll out C-WORK | Where `APP_RUN_WORKERS=false`, with the command `work` | "running background jobs" | One exits |
+| 7. Roll out C-WORK | Where `APP_RUN_WORKERS=false`, with the command `work`, and `APP_HEALTH_PORT` | "running background jobs", and 200 from `/health/ready` on `APP_HEALTH_PORT` | One exits or stays unready |
 | 8. First admin | Once: `docker run --rm --env-file <env file> <image> grant-role admin@example.com admin` | "admin@example.com has the admin role, from their next request." | "no user has the email" (RB-02) |
 | 9. Verify | RB-03 | No new errors, dead jobs or failed emails | Roll back or fix forward |
 
@@ -97,9 +97,9 @@ The template takes no backups. Applying a migration, deleting a dead job or a fi
 
 ## Verification and observation
 
-- **Probes**, in [`app.rs`](../../server/src/app.rs). Use `GET /health/live` for liveness: 200 while the process serves. Use `GET /health/ready` for readiness: 200 when every database answers, else 503, with the warning "readiness check failed" naming the variable. It checks no other dependency. `bento work` has no probe.
+- **Probes**, in [`health.rs`](../../server/src/health.rs). On C-SERVE's port, use `GET /health/live` for liveness: 200 while the process serves. Use `GET /health/ready` for readiness: 200 when every database answers, else 503, with the warning "readiness check failed" naming the variable, and 503 from the moment the process is told to stop. It checks no other dependency. C-WORK answers the same two on `APP_HEALTH_PORT`, when it is set: liveness is 503, with "liveness check failed", when a worker has stopped or has not gone round in a minute (jobs) or about 6 (email); readiness is 503 when a database does not answer or the last claim from the job queue failed.
 - **Signals.** RB-03, and the [observability plan](observability-plan.md). No dashboard or alert ships.
-- **Deployment markers.** None: `service.version` is 0.1.0 for every build. Set `SENTRY_RELEASE`, and an attribute in `OTEL_RESOURCE_ATTRIBUTES`, to the tag or commit. Those attributes take priority over the code's.
+- **Deployment markers.** A binary built with `GIT_COMMIT`, as the image is, names its commit: `vcs.ref.head.revision` on every export, Sentry's release `bento@<version>+<commit>`, and the log's "starting" line, with `version` and `commit`. `service.version` stays the crate's version, 0.1.0. A binary built without it names no commit. `SENTRY_RELEASE` and `OTEL_RESOURCE_ATTRIBUTES` take priority over the code's.
 - **Observation period.** The project's: Unknown.
 
 ## Failure and recovery
@@ -122,13 +122,10 @@ Once a migration has run, recovery is forward by default. The project's release 
 
 ## Evidence and maintenance
 
-- **Evidence.** CI run 47364609118 passed on `c615b15` (#14) on 2026-12-04, as on each lower pull request (T-06). Its test `the_binary_exports_traces_metrics_and_logs_over_otlp` starts the binary against Postgres, migrating at start, and gets 200 from both probes. Shutdown: T-09, run locally, since CI ends the binary with SIGKILL. Deployment and rollback: NOT RUN.
+- **Evidence.** CI run 47364609118 passed on `c615b15` (#14) on 2026-12-04, as on each lower pull request (T-06). Its test `the_binary_exports_traces_metrics_and_logs_over_otlp` starts the binary against Postgres, migrating at start, and gets 200 from both probes. Shutdown: T-09, run locally, since CI ends the binary with SIGKILL. Since ADR 0044, `server/tests/probes.rs` sends SIGTERM to `serve` and `work`, and runs with the Postgres tests, in CI too: passed locally on 2026-12-06, before any CI run. Deployment and rollback: NOT RUN.
 - **Findings, open for the Maintainer** (the stop and rollout questions are also in the [PRD](prd.md#open-questions-and-decision)):
   - CI checks no licences, and no crate outside the binary, and `main` does not require its jobs ([`ci.yml`](../../.github/workflows/ci.yml));
   - the release workflow has never run, since nothing is tagged ([`release.yml`](../../.github/workflows/release.yml));
-  - readiness does not fail before the listener closes ([`main.rs`](../../server/src/main.rs#L347));
-  - `bento work` has no health signal ([`main.rs`](../../server/src/main.rs#L292));
-  - telemetry carries the version, not the commit ([`main.rs`](../../server/src/main.rs#L101-L102));
   - a rollback demotes a newer built-in role, and blocks rolling forward ([`install_built_ins.rs`](../../modules/access/application/src/install_built_ins.rs#L92-L104), [KI-14](known-issues.md)).
 
 ## Integration and release identities

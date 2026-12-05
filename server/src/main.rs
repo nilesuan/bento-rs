@@ -2,9 +2,12 @@
 //!
 //! - `bento` (or `bento serve`) serves the API, and runs the background
 //!   workers (jobs, and the email outbox) unless `APP_RUN_WORKERS` is
-//!   `false`.
+//!   `false`. Told to stop, it answers readiness with 503 for
+//!   `APP_SHUTDOWN_DELAY_SECS` while it still serves, then stops accepting
+//!   connections and finishes the requests in flight.
 //! - `bento work` runs only the background workers, for deployments that
-//!   scale them apart from the API.
+//!   scale them apart from the API, and answers the health probes on
+//!   `APP_HEALTH_PORT` when that is set.
 //! - `bento migrate` applies pending migrations and exits.
 //! - `bento grant-role <email> <role>` gives a user a role, such as the
 //!   first `admin`.
@@ -37,9 +40,28 @@ use platform::{
     telemetry::{self, Service},
 };
 use server::{
-    App, ClientIp, Modules, Settings, Worker, deliver_notifications, migrations, module_names,
+    App, ClientIp, Health, Heartbeat, Modules, Settings, Worker, deliver_notifications, migrations,
+    module_names, notification_heartbeat,
 };
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+
+/// The program, as telemetry names it. The commit is the one a build
+/// names in `GIT_COMMIT`, as the image's does; `cargo build` without it
+/// names none.
+const SERVICE: Service = Service {
+    name: env!("CARGO_BIN_NAME"),
+    version: env!("CARGO_PKG_VERSION"),
+    commit: commit(option_env!("GIT_COMMIT")),
+};
+
+/// `GIT_COMMIT` as the build set it, unless it was blank, as a build
+/// argument that was not given leaves it.
+const fn commit(value: Option<&'static str>) -> Option<&'static str> {
+    match value {
+        Some(commit) if !commit.is_empty() => Some(commit),
+        _ => None,
+    }
+}
 
 enum Command {
     Serve,
@@ -96,15 +118,13 @@ fn main() -> anyhow::Result<()> {
     // Telemetry starts before the async runtime, so that every thread of it
     // reports errors, and stops after it, so that what was recorded until
     // the end is sent.
-    let telemetry = telemetry::init(
-        &config.log,
-        &config.telemetry,
-        Service {
-            name: env!("CARGO_BIN_NAME"),
-            version: env!("CARGO_PKG_VERSION"),
-        },
-    )
-    .context("setting up telemetry")?;
+    let telemetry =
+        telemetry::init(&config.log, &config.telemetry, SERVICE).context("setting up telemetry")?;
+    tracing::info!(
+        version = SERVICE.version,
+        commit = SERVICE.commit.unwrap_or("unknown"),
+        "starting"
+    );
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -152,7 +172,7 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
         }
         Command::Work => {
             let modules = modules(config, &resources).await?;
-            work(&modules, config).await
+            work(&modules, resources, config).await
         }
     }
 }
@@ -271,32 +291,36 @@ fn blob_store(config: &Config) -> anyhow::Result<Arc<dyn BlobStore>> {
 
 /// The background workers, running until `stopped` turns true: the one
 /// that runs the modules' jobs, and the one that delivers the email
-/// outbox. Each instance may run them; leases keep two instances from
-/// doing the same work.
+/// outbox, with the heartbeat of each. Each instance may run them; leases
+/// keep two instances from doing the same work.
 fn start_workers(
     modules: &Modules,
     config: &Config,
     stopped: &watch::Receiver<bool>,
-) -> Vec<(&'static str, JoinHandle<()>)> {
+) -> (Vec<(&'static str, JoinHandle<()>)>, Vec<Heartbeat>) {
     let jobs = Worker::new(
         &modules.jobs,
         modules.job_handlers.clone(),
         config.workers.job_concurrency,
     );
+    let notifications = notification_heartbeat();
+    let heartbeats = vec![jobs.heartbeat(), notifications.clone()];
     tracing::info!(
         concurrency = config.workers.job_concurrency.get(),
         "running background jobs"
     );
-    vec![
+    let workers = vec![
         ("the job worker", tokio::spawn(jobs.run(stopped.clone()))),
         (
             "the notification worker",
             tokio::spawn(deliver_notifications(
                 modules.notifications.deliver_due.clone(),
                 stopped.clone(),
+                notifications,
             )),
         ),
-    ]
+    ];
+    (workers, heartbeats)
 }
 
 /// Waits for each of `workers` to end what it has in hand.
@@ -307,13 +331,52 @@ async fn stop_workers(workers: Vec<(&'static str, JoinHandle<()>)>) -> anyhow::R
     Ok(())
 }
 
-/// Runs the background workers, and nothing else, until Ctrl-C or SIGTERM.
-async fn work(modules: &Modules, config: &Config) -> anyhow::Result<()> {
+/// Runs the background workers until Ctrl-C or SIGTERM, and with
+/// `APP_HEALTH_PORT`, answers the health probes on that port, and nothing
+/// else: liveness fails when a worker is stuck or has ended, readiness when
+/// a database or the job queue does not answer. Readiness answers 503 from
+/// the signal on, and the probes are answered until the workers have
+/// stopped.
+async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyhow::Result<()> {
+    // Bound before the workers start, so that a port in use stops the
+    // command before it claims anything.
+    let listener = match config.workers.health_port {
+        Some(port) => {
+            let addr = SocketAddr::new(config.http.host, port);
+            let listener = TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding {addr} for the probes (APP_HEALTH_PORT)"))?;
+            Some((addr, listener))
+        }
+        None => None,
+    };
     let (stop, stopped) = watch::channel(false);
-    let workers = start_workers(modules, config, &stopped);
+    let (workers, heartbeats) = start_workers(modules, config, &stopped);
+    let health = Health::new(Some(Arc::new(resources)), heartbeats);
+    let (probes_done, probes_stop) = watch::channel(false);
+    let probes = listener.map(|(addr, listener)| {
+        tracing::info!(%addr, "answering the health probes");
+        let mut probes_stop = probes_stop;
+        tokio::spawn(
+            axum::serve(listener, health.router())
+                .with_graceful_shutdown(async move {
+                    let _ = probes_stop.wait_for(|done| *done).await;
+                })
+                .into_future(),
+        )
+    });
+
     shutdown_signal().await;
+    health.stop();
     stop.send_replace(true);
     stop_workers(workers).await?;
+    probes_done.send_replace(true);
+    if let Some(probes) = probes {
+        probes
+            .await
+            .context("the health probes crashed")?
+            .context("answering the health probes")?;
+    }
     tracing::info!("stopped");
     Ok(())
 }
@@ -331,12 +394,16 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
     }
 
     let (stop, stopped) = watch::channel(false);
+    // The probes report on the process and its databases, as before:
+    // workers that run beside the API do not take it out of service.
+    // Run them apart, with `bento work`, to have them probed.
     let workers = if config.workers.with_server {
-        start_workers(&modules, config, &stopped)
+        start_workers(&modules, config, &stopped).0
     } else {
         tracing::info!("background workers off (APP_RUN_WORKERS=false): run `bento work`");
         Vec::new()
     };
+    let health = Health::new(Some(Arc::new(resources)), Vec::new());
 
     let client_ip = match &config.http.client_ip_header {
         None => ClientIp::Peer,
@@ -347,17 +414,18 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
     };
     let app = App {
         modules,
-        resources: Some(Arc::new(resources)),
+        health: health.clone(),
         request_timeout: config.http.request_timeout,
         client_ip,
         max_upload_bytes: config.files.max_bytes,
     };
     let addr = config.http.addr();
-    let listener = tokio::net::TcpListener::bind(addr)
+    let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
     tracing::info!(%addr, "listening");
 
+    let delay = config.http.shutdown_delay;
     axum::serve(
         listener,
         app.router()
@@ -365,7 +433,10 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
+        // The workers need no delay: they take no more work from now on,
+        // and end what they have in hand while it runs.
         stop.send_replace(true);
+        health.drain(delay).await;
     })
     .await
     .context("serving HTTP")?;

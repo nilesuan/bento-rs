@@ -76,6 +76,10 @@ spec:
     spec:
       # The API never calls Kubernetes.
       automountServiceAccountToken: false
+      # Stopping takes APP_SHUTDOWN_DELAY_SECS (5 in the image), then up to
+      # APP_REQUEST_TIMEOUT_SECS (30) for the requests in flight, then a few
+      # seconds to send the last telemetry.
+      terminationGracePeriodSeconds: 45
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -98,6 +102,7 @@ spec:
             capabilities: { drop: ["ALL"] }
           readinessProbe:
             httpGet: { path: /health/ready, port: 8080 }
+            periodSeconds: 5
           livenessProbe:
             httpGet: { path: /health/live, port: 8080 }
           resources:
@@ -105,12 +110,33 @@ spec:
             limits: { memory: 512Mi }
 ```
 
+- **Stopping.** On SIGTERM, the server answers `/health/ready` with 503 for `APP_SHUTDOWN_DELAY_SECS`, which the image sets to 5, while it still serves every request; then it stops accepting connections and finishes those in flight ([ADR 0044](../adr/0044-drain-probe-workers-and-name-the-commit.md)). Kubernetes takes the pod out of its Service as it sends SIGTERM, and the delay covers the seconds that kube-proxy and the ingress take to notice. A load balancer that checks the pods itself needs a delay of at least its check interval times its unhealthy threshold. Keep `terminationGracePeriodSeconds` above the delay plus `APP_REQUEST_TIMEOUT_SECS`, plus 10 seconds: the default, 30, is too short. A pod killed sooner loses no queued work, but cuts off the requests it still serves.
+
 - **Files.** With more than one replica, keep files in S3. A volume belongs to one pod, so a file uploaded through one replica would be missing from the others.
 - **Revoked tokens.** With more than one replica, set `CACHE_URL` or `IDENTITY_CACHE_URL`, so that a sign-out reaches every replica ([KI-20](../product/known-issues.md)).
 - **Migrations.** Run `migrate` as a Job, with the same image, digest and security context, before each rollout.
-- **Workers.** A Deployment for `bento work` takes the same spec, with `args: ["work"]` and no probes. `bento work` has no health signal yet.
+- **Workers.** A Deployment for `bento work` takes the same spec, with `args: ["work"]`, and the probes on a port of its own, which no Service exposes. Liveness fails when a worker is stuck or has stopped; readiness when a database or the job queue does not answer, so a rollout of workers that cannot reach the queue stops:
+
+  ```yaml
+      spec:
+        # The longest job may take its kind's timeout, 60 seconds by
+        # default. A try cut short runs again once its lease runs out.
+        terminationGracePeriodSeconds: 75
+        containers:
+          - name: bento-work
+            args: ["work"]
+            env:
+              - name: APP_HEALTH_PORT
+                value: "8081"
+            readinessProbe:
+              httpGet: { path: /health/ready, port: 8081 }
+            livenessProbe:
+              httpGet: { path: /health/live, port: 8081 }
+              periodSeconds: 10
+  ```
+- **Checked** on 2026-12-06 with Docker, not in Kubernetes, on an image of this guide's branch: `docker stop` on `serve` got 503 from `/health/ready`, and 200 from `/health/live` and `/graphql`, for 5 seconds, then exit 0; `work` with `APP_HEALTH_PORT=8081` answered 200 on both probes and 404 on the API, and exited 0 on `docker stop`.
 - **Unsigned images.** To have the cluster refuse images this workflow did not sign, use an admission policy, such as Sigstore's policy-controller or Kyverno, with the identity from step 1.
 
 ## 4. Build it yourself
 
-`docker build -t bento .` builds from the same pinned base images as a release. CI builds and scans the image on every change that can change it. A release, run by a version tag (`git tag v0.1.0 && git push origin v0.1.0`), builds from nothing, scans, publishes and signs ([`release.yml`](../../.github/workflows/release.yml)). The first release of a private repository needs a signing key first: `cosign generate-key-pair github://<owner>/<repo>` stores it in the repository's secrets.
+`docker build --build-arg GIT_COMMIT=$(git rev-parse HEAD) -t bento .` builds from the same pinned base images as a release, and names the commit in the binary's telemetry and Sentry release, as CI and a release do ([name the commit](observability.md#name-the-commit)). Without the argument, the binary names no commit. CI builds and scans the image on every change that can change it. A release, run by a version tag (`git tag v0.1.0 && git push origin v0.1.0`), builds from nothing, scans, publishes and signs ([`release.yml`](../../.github/workflows/release.yml)). The first release of a private repository needs a signing key first: `cosign generate-key-pair github://<owner>/<repo>` stores it in the repository's secrets.

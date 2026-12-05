@@ -8,7 +8,8 @@ src/main.rs            the commands (serve, work, migrate, grant-role, attach-po
 src/modules.rs         which adapter implements each port (Modules::postgres, Modules::in_memory, wire),
                        and what each module declares: migrations(), catalog(), feature_catalog(), job_catalog()
 src/bridges/           one module's port, answered with another module's contract
-src/app.rs             HTTP router, middleware, health probes
+src/app.rs             HTTP router, middleware
+src/health.rs          the health probes, for serve and for work (APP_HEALTH_PORT), and each worker loop's Heartbeat
 src/auth.rs            middleware: access token and address -> kernel::Actor for each request
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
 src/graphql.rs         the GraphQL schema, merged from every module
@@ -18,6 +19,8 @@ schema.graphql         GraphQL schema snapshot (generated, committed)
 tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
 tests/commands.rs      serve and work stop at start where they cannot store files; the one-off commands still run
+tests/probes.rs        serve drains before it stops; work answers its probes, and is unready without its queue
+tests/support/         what the tests that run the binary share: a database of their own, requests over TCP
 ```
 
 ## Commands
@@ -37,6 +40,7 @@ tests/commands.rs      serve and work stop at start where they cannot store file
 - **A new module, feature, kind of job or migration** is registered here: follow "Add a module" in [modules/AGENTS.md](../modules/AGENTS.md#add-a-module). The server does not start while a kind of job has no handler.
 - **An adapter that configuration chooses** is built in `main.rs`, from a setting in `platform::config` ([shared/AGENTS.md](../shared/AGENTS.md)).
 - **`serve` and `work` check at start what they cannot work without**, such as writing in `FILES_LOCAL_DIR` (`check_file_storage`), and stop with an error that says how to fix it, rather than fail at each request. The one-off commands (`migrate`, `grant-role` and the policy commands) also run in a read-only container without a volume: never make them check, create or write what they do not use, and keep constructors such as `LocalBlobStore::new` from touching it.
+- **A loop that `bento work` runs** holds `Heartbeat::running()`'s guard, and beats each time round, within the bound its heartbeat was made with: its liveness probe fails otherwise. A change that makes a round take longer moves that bound with it ([ADR 0044](../docs/adr/0044-drain-probe-workers-and-name-the-commit.md)).
 - **End-to-end tests** run the whole application with in-memory adapters:
   - start with `TestApp::in_memory()`;
   - then use `sign_up`, `admin`, `grant`, `get_as`, `post_as`, `graphql_as`, `run_jobs` and `emails`.

@@ -1,0 +1,193 @@
+//! The binary's probes, as an orchestrator sees them: `serve`, told to
+//! stop, answers readiness with 503 while it still serves, for
+//! `APP_SHUTDOWN_DELAY_SECS`, then stops; `work` answers the probes on
+//! `APP_HEALTH_PORT`, and its readiness fails while it cannot reach the job
+//! queue.
+
+#![cfg(unix)]
+
+#[path = "support/database.rs"]
+mod database;
+#[path = "support/http.rs"]
+mod http;
+
+use std::{
+    path::Path,
+    process::{Child, Command, ExitStatus, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use database::Database;
+use http::{free_port, get};
+
+/// The binary, killed when the test ends if it still runs.
+struct Bento(Child);
+
+impl Bento {
+    /// Runs `command` against `database`, in `dir`, with only these
+    /// variables and `extra`: no `.env` is read, since `dir` has none.
+    fn start(command: &str, database: &str, dir: &Path, extra: &[(&str, &str)]) -> Self {
+        let files = dir.join("files");
+        Self(
+            Command::new(env!("CARGO_BIN_EXE_bento"))
+                .arg(command)
+                .env_clear()
+                .current_dir(dir)
+                .envs([
+                    ("DATABASE_URL", database),
+                    ("APP_HOST", "127.0.0.1"),
+                    ("AUTH_JWT_SECRET", "probes-test-only-0123456789abcdef"),
+                    ("MAIL_TRANSPORT", "log"),
+                    ("FILES_STORAGE", "local"),
+                    ("FILES_LOCAL_DIR", files.to_str().expect("a UTF-8 path")),
+                    ("JOBS_QUEUE", "postgres"),
+                    ("RUST_LOG", "info"),
+                ])
+                .envs(extra.iter().copied())
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("the binary starts"),
+        )
+    }
+
+    /// SIGTERM, as an orchestrator stops a container.
+    fn terminate(&self) {
+        let sent = Command::new("kill")
+            .args(["-TERM", &self.0.id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(sent.success(), "SIGTERM was not sent");
+    }
+
+    /// How it exited, waiting until `deadline` at most.
+    fn exit(&mut self, deadline: Instant) -> ExitStatus {
+        loop {
+            if let Some(status) = self.0.try_wait().expect("its status") {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "it did not exit");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Bento {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Waits until `GET path` answers `status`.
+fn wait_for(port: u16, path: &str, status: u16, deadline: Instant) {
+    while get(port, path, deadline) != Some(status) {
+        assert!(Instant::now() < deadline, "{path} never answered {status}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+fn serve_answers_readiness_with_503_and_serves_until_the_delay_ends() {
+    let database = Database::create(
+        "drain",
+        &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+    );
+    let dir = tempfile::tempdir().expect("a directory");
+    let port = free_port();
+    let delay = Duration::from_secs(2);
+    let mut serve = Bento::start(
+        "serve",
+        &database.url,
+        dir.path(),
+        &[
+            ("APP_PORT", &port.to_string()),
+            ("APP_SHUTDOWN_DELAY_SECS", &delay.as_secs().to_string()),
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    wait_for(port, "/health/ready", 200, deadline);
+
+    serve.terminate();
+    let told = Instant::now();
+    let deadline = told + Duration::from_secs(30);
+    wait_for(port, "/health/ready", 503, deadline);
+
+    // Within the delay, every other request is still served, on new
+    // connections too.
+    assert_eq!(get(port, "/health/live", deadline), Some(200));
+    assert_eq!(get(port, "/graphql", deadline), Some(200));
+    assert_eq!(get(port, "/api/v1/users/me", deadline), Some(401));
+    assert!(told.elapsed() < delay, "the checks took the whole delay");
+
+    let status = serve.exit(deadline);
+    assert!(status.success(), "{status}");
+    assert!(
+        told.elapsed() >= delay,
+        "it stopped {:?} after",
+        told.elapsed()
+    );
+    assert_eq!(get(port, "/health/live", Instant::now() + delay), None);
+}
+
+#[test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+fn work_answers_the_probes_on_its_own_port_and_nothing_else() {
+    let database = Database::create(
+        "work_probes",
+        &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+    );
+    let dir = tempfile::tempdir().expect("a directory");
+    let port = free_port();
+    let mut work = Bento::start(
+        "work",
+        &database.url,
+        dir.path(),
+        &[("APP_HEALTH_PORT", &port.to_string())],
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    wait_for(port, "/health/ready", 200, deadline);
+
+    assert_eq!(get(port, "/health/live", deadline), Some(200));
+    assert_eq!(get(port, "/api/v1/users/me", deadline), Some(404));
+    assert_eq!(get(port, "/graphql", deadline), Some(404));
+
+    work.terminate();
+    let status = work.exit(deadline);
+    assert!(status.success(), "{status}");
+}
+
+#[test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+fn work_is_not_ready_while_it_cannot_reach_the_job_queue() {
+    let database = Database::create(
+        "work_queue",
+        &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+    );
+    let dir = tempfile::tempdir().expect("a directory");
+    let port = free_port();
+    // An SQS endpoint where nothing listens.
+    let nowhere = format!("http://127.0.0.1:{}", free_port());
+    let queue = format!("{nowhere}/000000000000/bento-jobs");
+    let _work = Bento::start(
+        "work",
+        &database.url,
+        dir.path(),
+        &[
+            ("APP_HEALTH_PORT", &port.to_string()),
+            ("JOBS_QUEUE", "sqs"),
+            ("JOBS_SQS_QUEUE_URL", &queue),
+            ("AWS_ENDPOINT_URL_SQS", &nowhere),
+            ("AWS_REGION", "us-east-1"),
+            ("AWS_ACCESS_KEY_ID", "test"),
+            ("AWS_SECRET_ACCESS_KEY", "test"),
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    wait_for(port, "/health/live", 200, deadline);
+
+    // Its databases answer, and the queue does not.
+    wait_for(port, "/health/ready", 503, deadline);
+    assert_eq!(get(port, "/health/live", deadline), Some(200));
+}

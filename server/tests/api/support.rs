@@ -16,7 +16,7 @@ use kernel::{Actor, NewJob, SystemClock};
 use notifications_domain::Email;
 use notifications_infrastructure::InMemoryMailbox;
 use serde_json::{Value, json};
-use server::{App, ClientIp, Modules, Settings, Worker};
+use server::{App, ClientIp, Health, Modules, Settings, Worker};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -35,6 +35,8 @@ pub const MAX_UPLOAD_BYTES: usize = 64 * 1024;
 pub struct TestApp {
     router: Router,
     modules: Modules,
+    /// What the probes answer, as the process keeps it.
+    health: Health,
     mailbox: InMemoryMailbox,
     /// Every email delivered so far, oldest first.
     sent: Mutex<Vec<Email>>,
@@ -136,9 +138,10 @@ impl TestApp {
             Modules::in_memory_with(settings, Arc::new(mailbox.clone()), Arc::new(SystemClock))
                 .await
                 .expect("the modules start");
+        let health = Health::default();
         let router = App {
             modules: modules.clone(),
-            resources: None,
+            health: health.clone(),
             request_timeout: Duration::from_secs(30),
             client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
             max_upload_bytes: MAX_UPLOAD_BYTES,
@@ -147,9 +150,17 @@ impl TestApp {
         Self {
             router,
             modules,
+            health,
             mailbox,
             sent: Mutex::default(),
         }
+    }
+
+    /// Begins to stop, as `bento serve` does on SIGTERM, for as long as the
+    /// test runs: `APP_SHUTDOWN_DELAY_SECS` is the time between this and
+    /// when the server stops accepting connections.
+    pub fn begin_stopping(&self) {
+        self.health.stop();
     }
 
     pub async fn get(&self, uri: &str) -> TestResponse {

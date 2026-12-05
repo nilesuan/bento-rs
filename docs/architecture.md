@@ -372,6 +372,7 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 - `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(resources, email, blobs, job_queue, settings, clock)` in production, where `resources` holds each module's database and cache, and `Modules::in_memory(email, clock)` for tests and demos (`Modules::in_memory_with(settings, email, clock)` for other settings, such as an identity provider's). `Settings::authentication` says who keeps the accounts: this server, which signs its own tokens, or an identity provider, whose keys `OidcTokens` fetches before the modules start. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), `feature_catalog()` every feature the modules declare (`FEATURES`), `job_catalog()` every kind of job (`JOBS`), with each module's `job_handlers()`, and `migrations()` lists every module by name, with its migrations.
 - `src/bridges/` answers one module's ports with another module's contracts, one file per module whose ports it answers.
 - `src/app.rs` mounts each module's REST router, `/graphql` and the health probes, and adds middleware.
+- `src/health.rs` answers the probes, for `bento serve` beside the API and for `bento work` on a port of its own, and holds the `Heartbeat` that each worker loop beats.
 - `src/auth.rs` is the middleware that turns a request's access token and address into its `Actor`.
 - `src/graphql.rs` merges each module's query and mutation objects into one schema (`MergedObject`).
 - `src/jobs.rs` holds `TracedJobs`, the `kernel::Jobs` that every module gets, and the `Worker` that runs their jobs.
@@ -409,6 +410,8 @@ flowchart LR
 - **What is not a cache.** The identity module keeps the list of revoked access tokens on its cache server, but not through the `Cache` port: an entry it lost would let a revoked token back in. It runs commands through `ModuleResources::cache_server`, on the writer, never a replica, and an error fails the request that carries a token instead of counting as a miss. Without a cache server, the list is in the process's memory, which suits one instance only. The server warns at startup when the cache server may evict keys (`maxmemory-policy` other than `noeviction`) ([ADR 0026](adr/0026-revoke-access-tokens.md)).
 - **Other services** a module alone uses are configured with variables named after it, as `FILES_S3_BUCKET` and `FILES_S3_ENDPOINT` are.
 - **Startup and readiness.** Before it serves, the server checks every distinct database, writers and readers, and stops with an error that names the variable of one that does not answer, never its URL. `/health/ready` checks the same databases. Caches are checked at startup too, but one that does not answer is only logged: a cache outage must not stop instances from starting or take them out of service. Requests without a token work through it; requests with one fail while the identity module's cache server does not answer. A cache URL that cannot be parsed does stop the server. With `FILES_STORAGE=local`, `serve` and `work` write a file in `FILES_LOCAL_DIR` and remove it before they connect to anything, and stop if they cannot, as in a read-only container without a volume. The one-off commands store no files, and do not check.
+- **Stopping.** On SIGTERM or Ctrl-C, `bento serve` tells the workers beside it to stop, then answers `/health/ready` with 503 for `APP_SHUTDOWN_DELAY_SECS` (0 by default, 5 in the image) while it still serves every request, so that load balancers stop sending it requests first. Then it stops accepting connections, finishes the requests in flight, waits for the workers to end what they have in hand, and exits ([ADR 0044](adr/0044-drain-probe-workers-and-name-the-commit.md)).
+- **The workers' probes.** `bento work` serves no API. With `APP_HEALTH_PORT`, it answers `/health/live` and `/health/ready` on that port, and nothing else. Liveness fails when a worker loop has ended or has not gone round in longer than it may: a minute for the job worker, about 6 for the notification worker, whose batches may take 5. Readiness fails when a database does not answer, or the job worker's last claim from the queue failed, and from the moment it is told to stop.
 
 | A module's | Comes from | Or else |
 | --- | --- | --- |
@@ -456,7 +459,7 @@ Code records what happens with `tracing`, in any layer, and `platform::telemetry
 - **OpenTelemetry** sends traces, metrics and logs over OTLP once an endpoint is set;
 - **Sentry** gets errors and panics once `SENTRY_DSN` is set.
 
-Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every request is a server span named after its route (`GET /api/v1/orders/{id}`), which continues the caller's trace. Its duration goes into `http.server.request.duration`. An internal error becomes a Sentry issue, with the request's ID and trace. Each try of a background job is a consumer span, `job <kind>`, in a trace of its own that links to the one that queued the job; its duration goes into `jobs.try.duration`. [guides/observability.md](guides/observability.md) has the settings for each backend.
+Every export names the service, `service.name` and `service.version`, and, when the build named it in `GIT_COMMIT`, as the image's does, the commit, `vcs.ref.head.revision`; Sentry's release is then `bento@<version>+<commit>` ([ADR 0044](adr/0044-drain-probe-workers-and-name-the-commit.md)). Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every request is a server span named after its route (`GET /api/v1/orders/{id}`), which continues the caller's trace. Its duration goes into `http.server.request.duration`. An internal error becomes a Sentry issue, with the request's ID and trace. Each try of a background job is a consumer span, `job <kind>`, in a trace of its own that links to the one that queued the job; its duration goes into `jobs.try.duration`. [guides/observability.md](guides/observability.md) has the settings for each backend.
 
 ## HTTP surface
 
@@ -534,7 +537,7 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 | `POST` | `/graphql` | as above, per field | GraphQL queries and mutations |
 | `GET` | `/graphql` | anyone | GraphiQL |
 | `GET` | `/health/live` | anyone | Liveness: the process is up |
-| `GET` | `/health/ready` | anyone | Readiness: every database answers, writers and readers |
+| `GET` | `/health/ready` | anyone | Readiness: every database answers, writers and readers; 503 once the server is stopping |
 
 Token responses (sign-up, sign-in, refresh, the token endpoint) and new client secrets carry `Cache-Control: no-store` over REST, and every `/graphql` answer does too.
 
@@ -575,6 +578,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `APP_HOST` | `127.0.0.1` | Bind address (the Docker image uses `0.0.0.0`) |
 | `APP_PORT` | `8080` | Bind port |
 | `APP_REQUEST_TIMEOUT_SECS` | `30` | Per-request timeout |
+| `APP_SHUTDOWN_DELAY_SECS` | `0` (the Docker image uses `5`) | How long `bento serve` goes on serving once told to stop, while `/health/ready` answers 503, before it stops accepting connections. A load balancer that checks instances itself needs at least its interval times its unhealthy threshold. A grace period covers this, then `APP_REQUEST_TIMEOUT_SECS` |
 | `APP_WEB_URL` | `http://localhost:3000` | The web app that links in emails point to (`/verify-email?token=…`, `/reset-password?token=…`) |
 | `APP_CLIENT_IP_HEADER` | unset | Behind a reverse proxy, the header it puts the client's address in (`X-Forwarded-For`); the rightmost address is used, with or without a port (`203.0.113.7:51234`, `[2001:db8::1]:51234`). When it holds no address, `request:SourceIp` is unset and a WARN says so. Unset, the caller is the TCP peer. Policies test it as `request:SourceIp`. Set it only when the server can be reached through that proxy alone, and the proxy always sets or appends the header: the server does not check who sent it. One proxy only: behind a chain of two that each append, the rightmost address is the first proxy's, and every client would share it. Have the outer proxy set the header and the inner one pass it on, or the inner one replace it |
 | `AUTH_PROVIDER` | `builtin` | Who keeps the accounts: `builtin`, this server, with passwords and its own tokens; or `oidc`, an identity provider, whose tokens clients send ([guide](guides/use-an-identity-provider.md)) |
@@ -602,6 +606,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `FILES_MAX_BYTES` | `10485760` | The largest upload, in bytes (10 MiB). Uploads are held in memory while they are stored |
 | `APP_RUN_WORKERS` | `true` | Whether `bento serve` also runs the background workers: the jobs and the email outbox. `false` where `bento work` runs them apart |
 | `JOBS_CONCURRENCY` | `8` | How many jobs each instance runs at once |
+| `APP_HEALTH_PORT` | unset | The port, on `APP_HOST`, where `bento work` answers `/health/live` and `/health/ready`, and nothing else. Unset, it listens on nothing. `bento serve` answers its probes on `APP_PORT`, and ignores it |
 | `JOBS_QUEUE` | `postgres` | Where jobs wait for a worker: `postgres`, the jobs module's database, `sqs` or `rabbitmq` ([guide](guides/run-work-in-the-background.md#choosing-the-queue)). Dead jobs stay in Postgres |
 | `JOBS_SQS_QUEUE_URL` | required for `sqs` | The URL of an SQS standard queue (FIFO queues cannot delay one message): `http://localhost:9324/000000000000/bento-jobs` for the ElasticMQ of `docker-compose.yml` |
 | `AWS_ENDPOINT_URL_SQS` | unset (AWS) | A service other than AWS that speaks the SQS API: `http://localhost:9324` for ElasticMQ, or LocalStack |
@@ -617,7 +622,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` | `bento`, none | The service's name, and more about it, such as `deployment.environment.name=production` |
 | `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER`, `OTEL_LOGS_EXPORTER` | `otlp` once an endpoint is set | `none` turns a signal off. The other `OTEL_*` variables are OpenTelemetry's standard ones ([guide](guides/observability.md#settings)) |
 | `SENTRY_DSN` | unset | The Sentry project that errors and panics go to. Secret |
-| `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` | `production`, `bento@<version>` | How Sentry labels them |
+| `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` | `production`, `bento@<version>`, or `bento@<version>+<commit>` from a build that names its commit | How Sentry labels them |
 
 ## Not included (yet)
 

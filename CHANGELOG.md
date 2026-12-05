@@ -75,6 +75,12 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - [run the image](docs/guides/run-the-image.md) checks a signature, and runs the image read-only, without capabilities or new privileges, in Docker and in Kubernetes.
 
   CI's jobs now get a token that can only read.
+- **Stopping, probing the workers, and the build's commit** (#PR, [ADR 0044](docs/adr/0044-drain-probe-workers-and-name-the-commit.md)):
+  - on SIGTERM, `bento serve` answers `/health/ready` with 503 for `APP_SHUTDOWN_DELAY_SECS` while it still serves every request, so that load balancers stop sending it requests before it stops accepting them. It is 0 by default, and 5 in the image. Its workers stop taking work at once;
+  - `bento work` answers `/health/live` and `/health/ready` on `APP_HEALTH_PORT`, and nothing else, when that is set. Liveness fails when a worker has stopped or is stuck; readiness when a database does not answer, or the job worker's last claim from the queue failed;
+  - a binary built with `GIT_COMMIT` names its commit: OpenTelemetry's `vcs.ref.head.revision`, Sentry's release `bento@<version>+<commit>`, and a `starting` log line with the version and the commit. The Dockerfile takes it as a build argument, and CI and the release workflow pass it. `service.version` stays the version.
+
+  A project made from an earlier commit copies `server/src/health.rs`, the changes to `server/src/main.rs`, `server/src/app.rs`, `server/src/jobs.rs`, `server/src/worker.rs`, `shared/platform/src/config.rs` and `shared/platform/src/telemetry.rs`, the public `LEASE` of `modules/notifications/application/src/deliver_due.rs`, the `Dockerfile`, and the `build-args` of both workflows; raises `terminationGracePeriodSeconds` above the delay plus `APP_REQUEST_TIMEOUT_SECS` ([run the image](docs/guides/run-the-image.md#3-run-it-in-kubernetes)); and sets `APP_HEALTH_PORT`, with probes, on its workers.
 
 ### Changed
 

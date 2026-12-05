@@ -36,8 +36,9 @@ impl DeliverDueNotifications {
     pub const BATCH_SIZE: u32 = 20;
 
     /// The deadline for the whole batch. A notification claimed by a worker
-    /// that then died is retried after this.
-    const LEASE: TimeDelta = TimeDelta::minutes(5);
+    /// that then died is retried after this. `server` reads it to know how
+    /// long a batch may keep the worker.
+    pub const LEASE: TimeDelta = TimeDelta::minutes(5);
 
     // Leave time for the outbox write after the send finishes or times out.
     const UPDATE_RESERVE: TimeDelta = TimeDelta::seconds(5);

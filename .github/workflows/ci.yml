@@ -234,6 +234,8 @@ jobs:
           context: .
           load: true
           tags: bento:ci
+          # The commit that telemetry and Sentry name, as in a release.
+          build-args: GIT_COMMIT=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
       # The run stage holds only the libraries the binary is known to need

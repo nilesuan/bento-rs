@@ -53,7 +53,8 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 |---|---|---|---|
 | ERROR | `internal error` | `error`, `details` (the cause's full `Debug`) | [error.rs] |
 | WARN | `the request failed` (a 5xx) | `status`, `latency_ms` | [observability.rs] |
-| WARN | `readiness check failed` | `error` | [app.rs] |
+| WARN | `readiness check failed` | `error`: a database, or a worker that could not reach its queue | [health.rs] |
+| WARN | `liveness check failed` (`bento work`) | `problem`: the worker that has stopped or is stuck | [health.rs] |
 | DEBUG | `access token refused; caller is anonymous` | `reason` | [auth.rs] |
 | INFO | `no account for a good access token; …` | `reason` | [auth.rs] |
 | INFO | `an account was made for a new user of …` | `user_id`, `issuer` | [provider.rs] |
@@ -81,7 +82,7 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | WARN | `slow statement: …` (sqlx, 1 second or more) | `summary`, `db.statement`, `elapsed_secs`, `slow_threshold` and others | sqlx defaults |
 | WARN | `could not send the last traces` (or `metrics`, `logs`) | `error` | [telemetry.rs] |
 
-Startup and shutdown events are in [main.rs] and [modules.rs].
+Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: among them `starting`, with `version` and `commit`; `readiness answers 503; serving until the delay ends`, with `delay_secs`; and `answering the health probes`, with `addr`.
 
 ### What is not measured
 
@@ -98,7 +99,7 @@ Startup and shutdown events are in [main.rs] and [modules.rs].
 
 - **Naming, units, labels, and schema ownership:** HTTP signals follow OpenTelemetry's conventions; durations are in seconds; metric attributes take few values, never ids or paths ([conventions](../conventions.md)). The maintainer owns the names; unit tests catch a change.
 - **Request, job, and trace correlation:** `request_id` on the span, its stdout lines and the Sentry tag; trace and span IDs on OTLP log records; callers' traces continued; job tries linked to the trace that queued them. Emails and outgoing calls carry no trace.
-- **Environment, release, and deployment identifiers:** `service.name`, `service.version` and `OTEL_RESOURCE_ATTRIBUTES`; `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` and the host's name. The project adds the environment and, with several instances, an instance identifier.
+- **Environment, release, and deployment identifiers:** `service.name`, `service.version`, the build's commit as `vcs.ref.head.revision` when the build named it (`GIT_COMMIT`, as the image's does), and `OTEL_RESOURCE_ATTRIBUTES`; `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` (`bento@<version>+<commit>` by default from such a build) and the host's name; the log's `starting` line, with `version` and `commit`. The project adds the environment and, with several instances, an instance identifier.
 - **Sampling and high-cardinality limits:** all traces kept by default (`parentbased_always_on`), job tries sampled apart from their requests; logs filtered, not sampled ([limits](../guides/observability.md#limits)).
 - **Sensitive fields and redaction:** the [data policy](#telemetry-data-policy), under rule 14 of [AGENTS.md](../../AGENTS.md#rules).
 - **Collection, transport, storage, access, and retention:** the [export paths](#export-paths). Storage, access and retention are the project's; telemetry with user ids is personal data ([privacy](privacy.md)).
@@ -214,7 +215,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [observability.rs]: ../../server/src/observability.rs
 [jobs.rs]: ../../server/src/jobs.rs
 [worker.rs]: ../../server/src/worker.rs
-[app.rs]: ../../server/src/app.rs
+[health.rs]: ../../server/src/health.rs
 [auth.rs]: ../../server/src/auth.rs
 [main.rs]: ../../server/src/main.rs
 [modules.rs]: ../../server/src/modules.rs

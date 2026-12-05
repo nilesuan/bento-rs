@@ -29,8 +29,16 @@ use tokio::{sync::watch, task::JoinSet, time::MissedTickBehavior};
 use tracing::{Instrument, Span, field::Empty};
 use uuid::Uuid;
 
+use crate::Heartbeat;
+
 /// How often an idle worker looks for due jobs.
 pub const JOB_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long the job worker may go without going round before it counts as
+/// stuck. It goes round at least every [`JOB_POLL_INTERVAL`], after a
+/// claim, which waits at most 5 seconds for a database connection, or 1
+/// for SQS's long poll: a minute is far past either.
+pub const JOB_STALL: Duration = Duration::from_secs(60);
 
 /// The `kernel::Jobs` that `server` gives every module: queues each job
 /// with the trace that queues it, so that each of its tries links to it.
@@ -118,6 +126,7 @@ pub struct Worker {
     handlers: Arc<Handlers>,
     concurrency: u32,
     metrics: JobMetrics,
+    heartbeat: Heartbeat,
 }
 
 impl Worker {
@@ -130,17 +139,26 @@ impl Worker {
             handlers: Arc::new(handlers),
             concurrency: concurrency.get(),
             metrics: JobMetrics::new(&global::meter(env!("CARGO_PKG_NAME"))),
+            heartbeat: Heartbeat::new("the job worker", JOB_STALL),
         }
+    }
+
+    /// What [`run`](Self::run) beats each time round, and tells whether its
+    /// last claim reached the queue: `bento work`'s probes read it.
+    pub fn heartbeat(&self) -> Heartbeat {
+        self.heartbeat.clone()
     }
 
     /// Runs jobs until `shutdown` turns true, then waits for the tries in
     /// hand to end: each ends by its kind's timeout. A try that the process
     /// stops before it ends runs again once its lease runs out.
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
+        let _running = self.heartbeat.running();
         let mut tries = JoinSet::new();
         let mut poll = tokio::time::interval(JOB_POLL_INTERVAL);
         poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
+            self.heartbeat.beat();
             // Asked to stop, before this started or while it claimed.
             if *shutdown.borrow_and_update() {
                 break;
@@ -149,7 +167,9 @@ impl Worker {
             let busy = u32::try_from(tries.len()).unwrap_or(u32::MAX);
             let free = self.concurrency.saturating_sub(busy);
             if free > 0 {
-                match self.claim.execute(free).await {
+                let claimed = self.claim.execute(free).await;
+                self.heartbeat.reached(claimed.is_ok());
+                match claimed {
                     Ok(claims) => {
                         // As many as there was room for: there may be more.
                         let backlog = claims.len() == free as usize;
