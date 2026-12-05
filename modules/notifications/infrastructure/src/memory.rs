@@ -64,6 +64,9 @@ impl NotificationRepository for InMemoryNotificationRepository {
         lease_until: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<bool, AppError> {
+        // Like Postgres, which also checks its own clock: a worker that read
+        // `now` before the lease ended may save after it did.
+        let now = now.max(Utc::now());
         let mut notifications = self
             .notifications
             .lock()

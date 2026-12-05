@@ -123,6 +123,42 @@ async fn rejects_stale_results(outbox: &dyn NotificationRepository) {
     );
 }
 
+/// A worker that read the time before its lease ended, and saves after it
+/// did, is refused by the store's own clock.
+async fn rejects_results_saved_after_the_lease(outbox: &dyn NotificationRepository) {
+    let notification = email_to("ada@example.com");
+    outbox.insert(&notification).await.expect("queue email");
+    let now = SystemClock.now();
+    let lease = now + TimeDelta::milliseconds(50);
+    let mut claimed = outbox
+        .claim_due(now, lease, 1)
+        .await
+        .expect("claim")
+        .remove(0);
+    claimed.record_delivery(now);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !outbox
+            .update(&claimed, lease, now)
+            .await
+            .expect("reject a save after the lease")
+    );
+}
+
+#[tokio::test]
+async fn memory_rejects_results_saved_after_the_lease() {
+    rejects_results_saved_after_the_lease(
+        &notifications_infrastructure::InMemoryNotificationRepository::default(),
+    )
+    .await;
+}
+
+#[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn postgres_rejects_results_saved_after_the_lease(pool: PgPool) {
+    rejects_results_saved_after_the_lease(&PgNotificationRepository::new(pool)).await;
+}
+
 #[tokio::test]
 async fn memory_rejects_stale_results() {
     rejects_stale_results(&notifications_infrastructure::InMemoryNotificationRepository::default())
