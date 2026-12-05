@@ -26,6 +26,11 @@ use redis::{
 /// what can be found again, and treat an error like a miss: an adapter that
 /// caches must still answer when its cache does not.
 ///
+/// A cache may also answer with an older value for a moment: a [`RedisCache`]
+/// that reads from a replica can return the value that a `set` or a
+/// `delete` has just replaced. Cache only entries that never change once
+/// set, or whose value may be that old for up to their time to live.
+///
 /// Every adapter passes the same contract, `shared/platform/tests/cache.rs`.
 #[async_trait]
 pub trait Cache: Send + Sync {
@@ -147,7 +152,8 @@ impl Cache for MemoryCache {
 /// Reads go to the reader, writes to the writer; they are the same
 /// connection unless a replica is configured (`CACHE_READ_URL`). A read
 /// from a replica can miss a value set a moment before, which a cache
-/// treats as any other miss.
+/// treats as any other miss, or return the value that a `set` or `delete`
+/// has just replaced: see [`Cache`] for what may be cached.
 ///
 /// A cache must never be what makes a request slow. A command fails after
 /// [`RedisCache::TIMEOUT`]. After a failure, every command fails at once
@@ -223,8 +229,8 @@ impl RedisCache {
         command: Cmd,
     ) -> Result<T, AppError> {
         let probe = match self.breaker.admit(self.now()) {
-            Admission::Run => false,
-            Admission::Probe => true,
+            Admission::Run => None,
+            Admission::Probe(outage) => Some(outage),
             Admission::Skip => {
                 return Err(AppError::internal(format!(
                     "the cache at {} is paused after a failure",
@@ -237,14 +243,18 @@ impl RedisCache {
                 // The client connects again after a failure, but it reports
                 // a reconnection that failed while the server was down to
                 // the next command. So a probe gets a second try.
-                Err(_) if probe => command.query_async::<T>(&mut connection.clone()).await,
+                Err(_) if probe.is_some() => {
+                    command.query_async::<T>(&mut connection.clone()).await
+                }
                 result => result,
             }
         })
         .await;
         let error = match outcome {
             Ok(Ok(value)) => {
-                if self.breaker.answered() {
+                if let Some(outage) = probe
+                    && self.breaker.answered(outage)
+                {
                     tracing::info!(cache = %self.name, "the cache answers again");
                 }
                 return Ok(value);
@@ -270,12 +280,17 @@ impl RedisCache {
 /// Decides when commands skip a server that failed: for a pause after each
 /// failure. When a pause ends, one command, the probe, tries the server,
 /// and the others are skipped until it answers or the next pause ends.
+/// Only a probe ends an outage, and only the outage it was let through in:
+/// a command that was sent before an outage started and answers after it
+/// says nothing about the server now.
 ///
 /// Times are milliseconds from any fixed start.
 #[derive(Debug)]
 struct Breaker {
     /// 0 while the server answers; otherwise until when commands skip it.
     paused_until: AtomicU64,
+    /// Counts the outages, so that a probe ends only its own.
+    outages: AtomicU64,
     pause: u64,
 }
 
@@ -284,8 +299,8 @@ enum Admission {
     /// The server answers: run the command.
     Run,
     /// A pause has ended: run the command, to find out whether the server
-    /// answers again.
-    Probe,
+    /// answers again. Holds the outage it probes.
+    Probe(u64),
     /// The server failed: fail the command without sending it.
     Skip,
 }
@@ -294,6 +309,7 @@ impl Breaker {
     fn new(pause: Duration) -> Self {
         Self {
             paused_until: AtomicU64::new(0),
+            outages: AtomicU64::new(0),
             pause: u64::try_from(pause.as_millis()).unwrap_or(u64::MAX).max(1),
         }
     }
@@ -317,15 +333,15 @@ impl Breaker {
             .paused_until
             .compare_exchange(until, next, Ordering::Relaxed, Ordering::Relaxed)
         {
-            Ok(_) => Admission::Probe,
+            Ok(_) => Admission::Probe(self.outages.load(Ordering::Relaxed)),
             Err(_) => Admission::Skip,
         }
     }
 
-    /// Records that the server answered. True when that ends an outage.
-    fn answered(&self) -> bool {
-        // A load first: while the server answers, nothing is written.
-        self.paused_until.load(Ordering::Relaxed) != 0
+    /// Records that the probe of `outage` answered. True when that ends
+    /// the outage; false if a later one has started since.
+    fn answered(&self, outage: u64) -> bool {
+        self.outages.load(Ordering::Relaxed) == outage
             && self.paused_until.swap(0, Ordering::Relaxed) != 0
     }
 
@@ -333,7 +349,11 @@ impl Breaker {
     /// outage.
     fn failed(&self, now: u64) -> bool {
         let until = now.saturating_add(self.pause);
-        self.paused_until.swap(until, Ordering::Relaxed) == 0
+        let started = self.paused_until.swap(until, Ordering::Relaxed) == 0;
+        if started {
+            self.outages.fetch_add(1, Ordering::Relaxed);
+        }
+        started
     }
 }
 
@@ -471,7 +491,7 @@ mod tests {
 
         assert_eq!(breaker.admit(1_001), Admission::Skip);
         assert_eq!(breaker.admit(5_999), Admission::Skip);
-        assert_eq!(breaker.admit(6_000), Admission::Probe);
+        assert_eq!(breaker.admit(6_000), Admission::Probe(1));
     }
 
     #[test]
@@ -479,26 +499,47 @@ mod tests {
         let breaker = Breaker::new(Duration::from_secs(5));
         breaker.failed(0);
 
-        assert_eq!(breaker.admit(5_000), Admission::Probe);
+        assert_eq!(breaker.admit(5_000), Admission::Probe(1));
         assert_eq!(breaker.admit(5_000), Admission::Skip);
         assert_eq!(breaker.admit(9_999), Admission::Skip);
         // The probe has not answered: another one tries a pause later.
-        assert_eq!(breaker.admit(10_000), Admission::Probe);
+        assert_eq!(breaker.admit(10_000), Admission::Probe(1));
     }
 
     #[test]
     fn an_outage_is_reported_once_when_it_starts_and_once_when_it_ends() {
         let breaker = Breaker::new(Duration::from_secs(5));
-        assert!(!breaker.answered(), "no outage to end");
+        assert!(!breaker.answered(0), "no outage to end");
 
         assert!(breaker.failed(0));
-        assert_eq!(breaker.admit(5_000), Admission::Probe);
+        assert_eq!(breaker.admit(5_000), Admission::Probe(1));
         assert!(!breaker.failed(5_100), "the same outage");
-        assert_eq!(breaker.admit(10_100), Admission::Probe);
-        assert!(breaker.answered(), "the outage ends");
+        assert_eq!(breaker.admit(10_100), Admission::Probe(1));
+        assert!(breaker.answered(1), "the outage ends");
 
         assert_eq!(breaker.admit(10_200), Admission::Run);
-        assert!(!breaker.answered());
+        assert!(!breaker.answered(1));
+    }
+
+    #[test]
+    fn only_the_probe_of_an_outage_ends_it() {
+        let breaker = Breaker::new(Duration::from_secs(5));
+        // Sent before the outage; its answer ends nothing, since run() asks
+        // the breaker only about probes.
+        assert_eq!(breaker.admit(0), Admission::Run);
+        assert!(breaker.failed(100), "another command fails");
+        assert_eq!(breaker.admit(200), Admission::Skip);
+
+        let Admission::Probe(first) = breaker.admit(5_100) else {
+            panic!("the pause has ended");
+        };
+        assert!(breaker.answered(first));
+        assert!(breaker.failed(5_200), "a second outage");
+        assert!(
+            !breaker.answered(first),
+            "a late answer to the first probe does not end the second outage"
+        );
+        assert_eq!(breaker.admit(5_300), Admission::Skip);
     }
 
     #[tokio::test]

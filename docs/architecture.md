@@ -113,7 +113,7 @@ Adapters of a port are interchangeable because each passes the same contract: on
 | `s3` | `S3BlobStore` | as objects in `FILES_S3_BUCKET`, on AWS or any service with the S3 API (`FILES_S3_ENDPOINT`) |
 | (tests, `Modules::in_memory`) | `InMemoryBlobStore` | in memory |
 
-The use cases take an `Arc<dyn BlobStore>`, and `server/src/main.rs` builds one from the configuration. Moving from a directory to S3 is a configuration change. Existing contents are not moved for you: a key is the file's name in the directory and the object's name after the prefix in the bucket, so copy them across before switching (`aws s3 sync data/files s3://<bucket>/<prefix> --exclude '.*'`). Until then, those files answer 500, and the log names each missing content. Another store, such as Azure Blob Storage, is one adapter and one more line in the contract's `contract_tests!`; when it passes, it can replace the others ([ADR 0011](adr/0011-file-storage.md)).
+The use cases take an `Arc<dyn BlobStore>`, and `server/src/main.rs` builds one from the configuration. Moving from a directory to S3 is a configuration change. Existing contents are not moved for you: a key is the file's name in the directory and the object's name after the prefix in the bucket, so keep the same keys when copying. Pause file mutations on all instances and let in-flight mutations finish. Complete the copy (`aws s3 sync data/files s3://<bucket>/<prefix> --exclude '.*'`), switch all instances to the new store, and only then resume mutations. A download whose content is missing from the active store returns 500, and the log names the missing content. Another store, such as Azure Blob Storage, is one adapter and one more line in the contract's `contract_tests!`; when it passes, it can replace the others ([ADR 0011](adr/0011-file-storage.md)).
 
 Where jobs wait is chosen the same way:
 
@@ -124,9 +124,9 @@ Where jobs wait is chosen the same way:
 | `rabbitmq` | `RabbitJobQueue` | as messages in the quorum queue `JOBS_RABBITMQ_QUEUE`, on the RabbitMQ 4.4 or later at `JOBS_RABBITMQ_URL` |
 | (tests, `Modules::in_memory`) | `InMemoryJobQueue` | in memory |
 
-Jobs queued in one are not moved to another: let the workers empty the old queue before switching. Dead jobs stay in Postgres whatever the queue ([guide](guides/run-work-in-the-background.md#choosing-the-queue)).
+Jobs queued in one are not moved to another: after switching, a worker on the old queue runs until it is empty ([guide](guides/run-work-in-the-background.md#switching-queues)). Dead jobs stay in Postgres whatever the queue ([guide](guides/run-work-in-the-background.md#choosing-the-queue)).
 
-Who keeps the accounts is chosen the same way. With `AUTH_PROVIDER=oidc`, identity's `ExternalTokens` port is answered by `OidcTokens`, for whichever provider `AUTH_OIDC_ISSUER` names: moving from Firebase to Cognito, or from Auth0 to Entra ID, changes the configuration and nothing else ([guide](guides/use-an-identity-provider.md)).
+Who keeps the accounts is chosen the same way. With `AUTH_PROVIDER=oidc`, identity's `ExternalTokens` port is answered by `OidcTokens`, for whichever provider `AUTH_OIDC_ISSUER` names: moving from Firebase to Cognito, or from Auth0 to Entra ID, changes the configuration and no code. Users who already exist must be linked to their new identities before the switch, or their first call is refused with `users.email_taken` ([guide](guides/use-an-identity-provider.md#bring-existing-users-along)).
 
 So is how email leaves. notifications' `EmailSender` port is answered by `SmtpEmailSender` for `MAIL_TRANSPORT=smtp`, by `ApiEmailSender` for a provider's API (`mailgun`, `mailchimp`, `sendgrid`, `postmark`, `resend`) and by `LogEmailSender` for `log`. `server/src/main.rs` builds the one the configuration names, so moving from Mailgun to Postmark, or from an API to an SMTP relay, changes nothing else ([guide](guides/send-email.md)).
 
@@ -250,7 +250,7 @@ Operators: `StringEquals`, `StringNotEquals`, `StringEqualsIgnoreCase`, `StringN
 | `orders:Status` | `PLACED` or `CANCELLED` |
 | `orders:TotalCents` | the order's total, in cents |
 | `access:PolicyName` | the policy being attached to or detached from a role, a group, a user or a service account |
-| `access:GroupName` | the group being given a role or losing one; absent when the role is a user's or a service account's |
+| `access:GroupName` | the group being given a role or losing one, with `access:AssignGroupRole` and `access:RevokeGroupRole` |
 | `files:OwnerId` | the owner of the file, whose files are listed, or who uploads one |
 | `files:ContentType` | the file's media type without parameters, lowercased: `image/png` |
 | `files:Size` | the size of the file's content, in bytes |
@@ -266,11 +266,11 @@ The first five are global: the authorizer sets them, and a use case cannot forge
 | `features` | `ListFeatures`, `UpdateFeature`, `ListEnabledFeatures` | `features:feature/<name>` |
 | `jobs` | `ListDeadJobs`, `GetDeadJob`, `RetryDeadJob`, `DeleteDeadJob` | `jobs:dead-job/<id>` |
 | `identity` | `ListServiceAccounts`, `CreateServiceAccount`, `GetServiceAccount`, `DeleteServiceAccount`, `ListClientSecrets`, `CreateClientSecret`, `RevokeClientSecret` | `identity:service-account/<id>` |
-| `access` | `ListPolicies`, `GetPolicy`, `PutPolicy`, `DeletePolicy`, `ListRoles`, `PutRole`, `DeleteRole`, `AttachRolePolicy`, `DetachRolePolicy`, `AssignRole`, `RevokeRole`, `ListUserRoles`, `ListGroups`, `PutGroup`, `DeleteGroup`, `ListGroupMembers`, `AddGroupMember`, `RemoveGroupMember`, `AttachGroupPolicy`, `DetachGroupPolicy`, `ListUserGroups`, `ListUserPolicies`, `AttachUserPolicy`, `DetachUserPolicy` | `access:policy/<name>`, `access:role/<name>`, `access:group/<name>`; the `User` actions act on `users:user/<id>`, or on `identity:service-account/<id>` for a service account |
+| `access` | `ListPolicies`, `GetPolicy`, `PutPolicy`, `DeletePolicy`, `ListRoles`, `PutRole`, `DeleteRole`, `AttachRolePolicy`, `DetachRolePolicy`, `AssignRole`, `RevokeRole`, `ListUserRoles`, `AssignGroupRole`, `RevokeGroupRole`, `ListGroups`, `PutGroup`, `DeleteGroup`, `ListGroupMembers`, `AddGroupMember`, `RemoveGroupMember`, `AttachGroupPolicy`, `DetachGroupPolicy`, `ListUserGroups`, `ListUserPolicies`, `AttachUserPolicy`, `DetachUserPolicy` | `access:policy/<name>`, `access:role/<name>`, `access:group/<name>`; the `User` actions act on `users:user/<id>`, or on `identity:service-account/<id>` for a service account |
 
 - **Modules declare what they can be asked.** Each module lists its actions, resource types and condition keys, and the policies it ships, in `domain/src/authorization.rs` (`MODULE_ACCESS`), with the policy documents in `domain/policies/`. A policy is checked against these lists when it is written: an unknown action, resource type or condition key is a 422 (`access.invalid_policy`) that names the statement.
 - **Roles** are held by users, service accounts and groups. Every signed-in user also holds `authenticated`, every service account `service`, and every caller without a token `anonymous`; nobody, and no group, can be given or lose these three.
-- **Groups** hold users and service accounts. A member holds the group's roles, and the group's policies apply to it. Groups do not nest, and none ships with the code. Giving a role to a group takes `access:AssignRole` on the role, as giving it to a user does. Adding a member gives them everything the group holds.
+- **Groups** hold users and service accounts. A member holds the group's roles, and the group's policies apply to it. Groups do not nest, and none ships with the code. Giving a role to a group takes `access:AssignGroupRole` on the role, not the `access:AssignRole` that gives it to a user, since the group's members, later ones included, all hold it: a policy that lets someone give a role to users does not reach groups. Adding a member gives them everything the group holds.
 - **A policy attached to a user or a service account** applies to it alone. Roles and groups name what people and programs do, and suit most grants; a policy on one of them suits an exception.
 
 | Role | Held by | Policies |
@@ -303,6 +303,7 @@ The first five are global: the authorizer sets them, and a use case cannot forge
 
 - **Built-ins come from the code.** At startup, `InstallBuiltIns` creates the built-in roles and policies that are new, and updates those the code changed. It detaches a policy that the code dropped from every role, group, user and service account, and deletes it. The API cannot change or delete them. Admins create their own roles, groups and policies, and attach any policy to any role, group, user or service account, through `/api/v1/policies`, `/api/v1/roles`, `/api/v1/groups`, `/api/v1/users/{id}/policies` and `/api/v1/service-accounts/{id}/policies`, or GraphQL.
 - **Changes apply at once.** The authorizer reads the caller's groups, roles and policies on each request. So giving or taking a role, adding or removing a member, or changing a policy applies from the caller's next request, a service account's too.
+- **Whoever may write a policy decides what its roles, groups, users and service accounts allow.** A role, group, user or service account follows the current document of each policy attached to it, as in AWS IAM, and `PutPolicy` checks who may write the policy's name, not what its new statements grant. Give `access:PutPolicy` on a policy that is attached to a role, group, user or service account only to someone you would let attach any policy to it.
 - **The first admin** is made from the command line: `bento grant-role <email> admin` (`cargo run -p server -- grant-role …` in development). If admins lock themselves out, `bento attach-policy admin AdministratorAccess` or `bento detach-policy admin <policy>` is the way back.
 
 ## Feature flags
@@ -346,7 +347,7 @@ Email goes out through SMTP (`MAIL_TRANSPORT=smtp`), which is Mailpit in develop
 
 Work that can wait, or that must outlast a failure of what it calls, is a job ([ADR 0019](adr/0019-background-jobs.md), [guide](guides/run-work-in-the-background.md)). A module declares each kind of job (`domain/src/jobs.rs`: `JobKind::new("files:DeleteContent")`), queues jobs from its use cases through `kernel::Jobs`, and runs them with a `kernel::JobHandler` in its application layer. The jobs module implements the port, and keeps the jobs in its `JobQueue` until they are done: in Postgres (`jobs.jobs`), in SQS ([ADR 0020](adr/0020-jobs-on-sqs.md)) or in RabbitMQ ([ADR 0021](adr/0021-jobs-on-rabbitmq.md)).
 
-- **A worker in each instance** claims due jobs and runs up to `JOBS_CONCURRENCY` of them at once, each in a task of its own, with its kind's timeout (60 seconds by default). Postgres hands each job to one claim (`FOR UPDATE SKIP LOCKED`), and so do SQS, which hides a message it has handed out, and RabbitMQ, which keeps it with the channel that took it. `bento serve` runs the worker beside the API, and `bento work` alone (`APP_RUN_WORKERS=false` keeps it out of `serve`).
+- **A worker in each instance** claims due jobs and runs up to `JOBS_CONCURRENCY` of them at once, each in a task of its own, with its kind's timeout (60 seconds by default). Postgres hands each job to one claim (`FOR UPDATE SKIP LOCKED`), and so does RabbitMQ, which keeps it with the channel that took it. SQS hides a message it has handed out, but a standard queue may now and then hand one out twice at once, so handlers must allow one job to run twice at the same time. `bento serve` runs the worker beside the API, and `bento work` alone (`APP_RUN_WORKERS=false` keeps it out of `serve`).
 - **A claim is a try, and a lease.** The job is due again when the lease runs out, so the job of a worker that stops runs again, and that try counts.
 - **At least once.** A job can run twice: when it is queued twice, or when a worker finishes after its lease ran out. Handlers are idempotent. A job's id is the same on every try, for use as an idempotency key. Order is best effort.
 - **The error decides.** An `Internal` error (an outage, a timeout, a panic) is tried again: 15 seconds later, then twice as long after each failure, up to an hour, each wait cut by up to half (jitter), up to the kind's number of tries (10 by default). Any other error kills the job at once.
@@ -384,7 +385,7 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 - **Runtime-checked queries** (`sqlx::query_as` and `FromRow`), so building never needs a database. Postgres tests cover the SQL. See [ADR 0005](adr/0005-postgres-schema-per-module.md).
 - **Time** comes from `Clock`. `SystemClock` truncates to microseconds, Postgres' precision, so values survive a round trip.
 - **Lists seek, never skip.** A list is ordered by a unique key, its time and then its id, and an index in that order lets Postgres go straight to the cursor (`(customer_id, placed_at, id)` for a customer's orders). `platform::database::push_page` writes the condition, the order and the limit ([Lists](#lists)).
-- **Secrets are never stored.** Passwords are Argon2id hashes; refresh tokens and email-link tokens are SHA-256 hashes.
+- **Identity stores hashes.** Passwords use Argon2id; refresh and email-link tokens use SHA-256. The notifications outbox retains complete email bodies, including verification and reset links, even after delivery. Anyone with access to those bodies can use an unexpired, unused link.
 - **File contents are not in Postgres.** They are in the blob store (`FILES_STORAGE`); the files table holds each file's key into it.
 
 ## Databases and caches per module
@@ -402,7 +403,7 @@ flowchart LR
 - **Databases.** A module's schema and migration history are in the central database (`DATABASE_URL`), or in its own (`<MODULE>_DATABASE_URL`). Moving a module to its own database changes nothing in its code, because no module queries another's tables (rule 4 of AGENTS.md); its migrations run there.
 - **Writer and reader.** Postgres adapters take a `platform::database::Database`. Writes, and reads that must see them, go to `writer()`. Reads that may be a moment behind go to `reader()`: today, the lists of users, orders, files, dead jobs and a group's members. The reader is `DATABASE_READ_URL`, a replica such as an Aurora reader endpoint, if it is set; a module with its own database reads from it, or from `<MODULE>_DATABASE_READ_URL`. With no replica, the reader is the writer. A replica that lags means a new order can be missing from a list for that long; reads that decide what a caller may do never use it.
 - **Pools.** There is one pool, of `DATABASE_MAX_CONNECTIONS`, per distinct URL, so modules on the same database share it, whatever variable names it.
-- **Caches.** `platform::cache::Cache` is a port: bytes under keys, each with a time to live. Without `CACHE_URL`, each module caches in the process's memory (`MemoryCache`). With it, modules share a server with the Redis protocol (`RedisCache`: Redis, Valkey, ElastiCache, MemoryDB), reading from `CACHE_READ_URL` if set, and keys are prefixed with the module's name, so modules never see each other's entries. A module can have its own: `<MODULE>_CACHE_URL`, `<MODULE>_CACHE_READ_URL`.
+- **Caches.** `platform::cache::Cache` is a port: bytes under keys, each with a time to live. Without `CACHE_URL`, each module caches in the process's memory (`MemoryCache`). With it, modules share a server with the Redis protocol (`RedisCache`: Redis, Valkey, ElastiCache, MemoryDB), reading from `CACHE_READ_URL` if set, and keys are prefixed with the module's name, so modules never see each other's entries. A module can have its own: `<MODULE>_CACHE_URL`, `<MODULE>_CACHE_READ_URL`. A read from a replica can return a value that a `set` or `delete` has just replaced, so cache only entries that never change once set, or that may be that old for their time to live.
 - **A cache may forget anything.** An adapter that caches treats a failed cache like a miss and answers from its source. A Redis command has 500 ms. After a failure, the cache is skipped for 5 s; then one command tries it, and the others are skipped until it answers. So an outage costs requests almost nothing. It is logged when it starts and when it ends. The example is `orders_infrastructure::CachedCustomerDirectory`: it remembers in orders' cache which customers exist, so placing orders asks the users module once per customer, and it passes the same contract as the directory it wraps.
 - **What is not a cache.** The identity module keeps the list of revoked access tokens on its cache server, but not through the `Cache` port: an entry it lost would let a revoked token back in. It runs commands through `ModuleResources::cache_server`, on the writer, never a replica, and an error fails the request that carries a token instead of counting as a miss. Without a cache server, the list is in the process's memory, which suits one instance only. The server warns at startup when the cache server may evict keys (`maxmemory-policy` other than `noeviction`) ([ADR 0026](adr/0026-revoke-access-tokens.md)).
 - **Other services** a module alone uses are configured with variables named after it, as `FILES_S3_BUCKET` and `FILES_S3_ENDPOINT` are.
@@ -508,8 +509,8 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 | `GET` | `/api/v1/groups/{group}/members?limit&after&before` | `access:ListGroupMembers` | A page of a group's members, the most recently added first ([Lists](#lists)) |
 | `PUT` | `/api/v1/groups/{group}/members/{id}` | `access:AddGroupMember` | Add a user or a service account to a group (204) |
 | `DELETE` | `/api/v1/groups/{group}/members/{id}` | `access:RemoveGroupMember` | Take them out (204) |
-| `PUT` | `/api/v1/groups/{group}/roles/{role}` | `access:AssignRole` | Give a group a role (204) |
-| `DELETE` | `/api/v1/groups/{group}/roles/{role}` | `access:RevokeRole` | Take it away (204) |
+| `PUT` | `/api/v1/groups/{group}/roles/{role}` | `access:AssignGroupRole` | Give a group a role (204) |
+| `DELETE` | `/api/v1/groups/{group}/roles/{role}` | `access:RevokeGroupRole` | Take it away (204) |
 | `PUT` | `/api/v1/groups/{group}/policies/{policy}` | `access:AttachGroupPolicy` | Attach a policy to a group (204) |
 | `DELETE` | `/api/v1/groups/{group}/policies/{policy}` | `access:DetachGroupPolicy` | Detach it (204) |
 | `POST` | `/api/v1/orders` | `orders:PlaceOrder`: for yourself | Place an order for the caller |
@@ -540,7 +541,7 @@ Token responses (sign-up, sign-in, refresh, the token endpoint) and new client s
 
 A list that grows with use comes a page at a time, newest first, paged by keyset ([ADR 0018](adr/0018-keyset-pagination.md)). A page starts next to an item that a cursor names, never at an offset, so rows added or removed elsewhere do not move it. A deep page reads as few rows as the first.
 
-- **REST** takes `limit` (20 by default, at most 100) and a cursor that a page gave: `after` for the next page, of older items, or `before` for the previous one, of newer items. The body holds the items and the cursors of the pages on either side, `null` at either end of the list:
+- **REST** takes `limit` (20 by default, at most 100) and a cursor that a page gave: `after` for the next page, of older items, or `before` for the previous one, of newer items. The body holds the items and the cursors of the pages on either side, `null` at either end of the list. A page read from a cursor gives the cursor back the way it came without looking: if the items there were deleted since, it leads to an empty page:
 
   ```json
   { "items": [{ "id": "…", "totalCents": 4200 }], "nextCursor": "AQEAAAGb…", "previousCursor": null }
@@ -552,7 +553,7 @@ A list that grows with use comes a page at a time, newest first, paged by keyset
   { orders(first: 20, after: "AQEAAAGb…") { nodes { id } pageInfo { hasNextPage endCursor } } }
   ```
 
-- **Errors.** A cursor that no page gave fails with `page.invalid_cursor`, as do `after` and `before` sent together. A limit out of range fails with `page.invalid_limit`. Both are 422 over REST and `BAD_USER_INPUT` in GraphQL.
+- **Errors.** A cursor that cannot be read fails with `page.invalid_cursor`, as do a cursor of another list's order and `after` and `before` sent together. Whether a page gave it is not checked: it is only a position. A limit that is not a whole number from 1 to 100 fails with `page.invalid_limit`. Both are 422 over REST and `BAD_USER_INPUT` in GraphQL.
 - **Cursors are opaque.** Clients send back what they were given. A cursor is not a secret: it holds where its item is in the list, which the page shows anyway.
 - **What is not paged.** There are no page numbers and no total counts. Policies, roles, groups and feature flags come whole, as admins write them and they stay small. A group's members and service accounts come a page at a time, and a service account's client secrets whole, since at most two work.
 
@@ -574,7 +575,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `APP_PORT` | `8080` | Bind port |
 | `APP_REQUEST_TIMEOUT_SECS` | `30` | Per-request timeout |
 | `APP_WEB_URL` | `http://localhost:3000` | The web app that links in emails point to (`/verify-email?token=…`, `/reset-password?token=…`) |
-| `APP_CLIENT_IP_HEADER` | unset | Behind a reverse proxy, the header it puts the client's address in (`X-Forwarded-For`); the rightmost address is used. Unset, the caller is the TCP peer. Policies test it as `request:SourceIp` |
+| `APP_CLIENT_IP_HEADER` | unset | Behind a reverse proxy, the header it puts the client's address in (`X-Forwarded-For`); the rightmost address is used. Unset, the caller is the TCP peer. Policies test it as `request:SourceIp`. Set it only when the server can be reached through that proxy alone, and the proxy always sets or appends the header: the server does not check who sent it. One proxy only: behind a chain of two that each append, the rightmost address is the first proxy's, and every client would share it. Have the outer proxy set the header and the inner one pass it on, or the inner one replace it |
 | `AUTH_PROVIDER` | `builtin` | Who keeps the accounts: `builtin`, this server, with passwords and its own tokens; or `oidc`, an identity provider, whose tokens clients send ([guide](guides/use-an-identity-provider.md)) |
 | `AUTH_JWT_SECRET` | required for `builtin` | Signs access tokens: at least 32 bytes, secret, the same on every instance (`openssl rand -base64 48`). The example once published in `.env.example` is refused |
 | `AUTH_JWT_ISSUER` | `bento` | The `iss` claim of access tokens |
@@ -605,7 +606,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `AWS_ENDPOINT_URL_SQS` | unset (AWS) | A service other than AWS that speaks the SQS API: `http://localhost:9324` for ElasticMQ, or LocalStack |
 | `JOBS_RABBITMQ_URL` | required for `rabbitmq` | The broker, `amqp://` or `amqps://`, whose path is the virtual host: `amqp://bento:bento@localhost:5672` for the RabbitMQ of `docker-compose.yml`. It usually holds a password, so it is never logged |
 | `JOBS_RABBITMQ_QUEUE` | `bento-jobs` | The quorum queue that jobs wait in, which the server declares when it starts if it does not exist |
-| `CACHE_URL` | unset (memory) | The central cache server: `redis://host:6379/0`, `rediss://` for TLS. It also keeps the list of revoked access tokens, unless `IDENTITY_CACHE_URL` names another: required with more than one instance, and best set to `maxmemory-policy noeviction` |
+| `CACHE_URL` | unset (memory) | The central cache server: `redis://host:6379/0`, or `rediss://` for TLS, which any server reached over a network should use, since `redis://` sends its password and entries in clear. It also keeps the list of revoked access tokens, unless `IDENTITY_CACHE_URL` names another: required with more than one instance, and best set to `maxmemory-policy noeviction` |
 | `CACHE_READ_URL` | unset | A replica of it, to read from |
 | `<MODULE>_DATABASE_URL`, `<MODULE>_DATABASE_READ_URL`, `<MODULE>_CACHE_URL`, `<MODULE>_CACHE_READ_URL` | unset | A module's own database, replica, cache and cache replica, for it alone: `FILES_DATABASE_URL` ([above](#databases-and-caches-per-module)) |
 | `RUST_LOG` | `info,sqlx::postgres::notice=warn` | Log filter (`EnvFilter` syntax) |

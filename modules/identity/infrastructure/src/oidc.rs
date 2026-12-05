@@ -10,7 +10,8 @@
 //! are an hour old, so that a key the provider withdraws stops working: at
 //! most once a minute, so that tokens naming made-up keys cannot make it
 //! hammer the provider. While the provider cannot be reached, it keeps the
-//! keys it has.
+//! keys it has, and a token signed with a key it does not have fails with
+//! an internal error rather than making its caller anonymous.
 
 use std::{
     collections::HashMap,
@@ -134,6 +135,15 @@ struct KeyCache {
     /// When they were last fetched again, whether that worked or not:
     /// `None` until they are.
     refetched: Option<Instant>,
+    /// Whether the last fetch failed, so that the keys may be missing one.
+    stale: bool,
+}
+
+/// A key set as fetched: how many keys the provider published, and those
+/// that can check signatures.
+struct Fetched {
+    published: usize,
+    keys: HashMap<String, Key>,
 }
 
 #[derive(Clone)]
@@ -187,12 +197,9 @@ impl OidcTokens {
             .timeout(Duration::from_secs(10))
             // Never to a URL that would not be trusted to begin with.
             .redirect(redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 5 {
-                    attempt.error("too many redirects")
-                } else if is_trusted(attempt.url()).is_ok() {
-                    attempt.follow()
-                } else {
-                    attempt.error("a redirect to a URL that is not https")
+                match may_redirect(attempt.url(), attempt.previous()) {
+                    Ok(()) => attempt.follow(),
+                    Err(reason) => attempt.error(reason),
                 }
             }))
             .build()
@@ -226,7 +233,8 @@ impl OidcTokens {
             .map_err(|reason| OidcSetupError::Fetch {
                 url: jwks_url.to_string(),
                 reason,
-            })?;
+            })?
+            .keys;
         if keys.is_empty() {
             return Err(OidcSetupError::NoKeys {
                 url: jwks_url.to_string(),
@@ -241,6 +249,7 @@ impl OidcTokens {
                 keys,
                 fetched: now,
                 refetched: None,
+                stale: false,
             }),
             fetching: Mutex::new(()),
             keys_max_age: KEYS_MAX_AGE,
@@ -257,15 +266,36 @@ impl OidcTokens {
         self
     }
 
-    async fn check(&self, token: &str) -> Option<ExternalClaims> {
+    /// What a good token says. Fails only when the token names a key that
+    /// the provider's keys could not be fetched to find.
+    async fn check(&self, token: &str) -> Result<Option<ExternalClaims>, AppError> {
+        let Some(header) = Self::header(token) else {
+            return Ok(None);
+        };
+        let Some(kid) = header.kid.as_deref() else {
+            return Ok(None);
+        };
+        let Some(key) = self.key(kid).await? else {
+            return Ok(None);
+        };
+        Ok(self.decode(token, &header, &key))
+    }
+
+    /// The token's header, if the token is worth checking.
+    fn header(token: &str) -> Option<jsonwebtoken::Header> {
         if token.len() > MAX_TOKEN_BYTES {
             return None;
         }
         let header = jsonwebtoken::decode_header(token).ok()?;
-        if !ALGORITHMS.contains(&header.alg) {
-            return None;
-        }
-        let key = self.key(header.kid.as_deref()?).await?;
+        ALGORITHMS.contains(&header.alg).then_some(header)
+    }
+
+    fn decode(
+        &self,
+        token: &str,
+        header: &jsonwebtoken::Header,
+        key: &Key,
+    ) -> Option<ExternalClaims> {
         if key
             .algorithm
             .is_some_and(|algorithm| algorithm != header.alg)
@@ -299,8 +329,9 @@ impl OidcTokens {
             return None;
         }
         let subject = match claims.get(&self.settings.subject_claim)? {
+            // A string, as OpenID Connect requires: the number 1 and the
+            // string "1" must not name the same user.
             Value::String(subject) => subject.clone(),
-            Value::Number(subject) => subject.to_string(),
             _ => return None,
         };
         if subject.is_empty() || subject.len() > MAX_SUBJECT_BYTES {
@@ -328,17 +359,31 @@ impl OidcTokens {
     }
 
     /// The key with this id, fetching the keys again if it is unknown, or
-    /// if they are old.
-    async fn key(&self, kid: &str) -> Option<Key> {
+    /// if they are old. Fails when the key is unknown and the last fetch
+    /// failed: the provider may have rotated to it.
+    async fn key(&self, kid: &str) -> Result<Option<Key>, AppError> {
         if let Some(key) = self.cached(kid, true) {
-            return Some(key);
+            return Ok(Some(key));
         }
         let _one_at_a_time = self.fetching.lock().await;
         // Another request may have fetched them while this one waited.
         if self.cached(kid, true).is_none() && self.due() {
             self.refetch().await;
         }
-        self.cached(kid, false)
+        if let Some(key) = self.cached(kid, false) {
+            return Ok(Some(key));
+        }
+        if self
+            .cache
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stale
+        {
+            return Err(AppError::internal(
+                "a token names a key the identity provider's keys could not be fetched to find",
+            ));
+        }
+        Ok(None)
     }
 
     /// The key with this id, if the keys are not too old for `fresh`.
@@ -357,26 +402,45 @@ impl OidcTokens {
             .is_none_or(|refetched| refetched.elapsed() >= self.refetch_after)
     }
 
-    /// Fetches the keys, keeping the old ones if that fails.
+    /// Fetches the keys. Keeps the old ones if that fails, or if none of
+    /// those published can be read, but not if none are published: the
+    /// provider has withdrawn them all.
     async fn refetch(&self) {
+        // Counted before it starts, so that a fetch whose request gives up
+        // on it counts too.
+        self.cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .refetched = Some(Instant::now());
         let fetched = fetch_keys(&self.http, &self.jwks_url).await;
         let mut cache = self.cache.write().unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
-        cache.refetched = Some(now);
         match fetched {
-            Ok(keys) if !keys.is_empty() => {
+            Ok(Fetched { published, keys }) if published == 0 || !keys.is_empty() => {
+                if keys.is_empty() {
+                    tracing::warn!(
+                        url = %self.jwks_url,
+                        "the identity provider published no keys; every token is refused until it does"
+                    );
+                }
                 cache.keys = keys;
-                cache.fetched = now;
+                cache.fetched = Instant::now();
+                cache.stale = false;
             }
-            Ok(_) => tracing::warn!(
-                url = %self.jwks_url,
-                "the identity provider published no keys; the ones it had are kept"
-            ),
-            Err(reason) => tracing::warn!(
-                url = %self.jwks_url,
-                %reason,
-                "could not fetch the identity provider's keys; the ones it had are kept"
-            ),
+            Ok(_) => {
+                tracing::warn!(
+                    url = %self.jwks_url,
+                    "none of the identity provider's keys could be read; the ones it had are kept"
+                );
+                cache.stale = true;
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    url = %self.jwks_url,
+                    %reason,
+                    "could not fetch the identity provider's keys; the ones it had are kept"
+                );
+                cache.stale = true;
+            }
         }
     }
 }
@@ -384,7 +448,7 @@ impl OidcTokens {
 #[async_trait]
 impl ExternalTokens for OidcTokens {
     async fn verify(&self, token: &str) -> Result<Option<ExternalClaims>, AppError> {
-        Ok(self.check(token).await)
+        self.check(token).await
     }
 }
 
@@ -403,9 +467,10 @@ struct KeySet {
 
 /// The provider's keys for checking signatures, by id. A key that cannot
 /// be read, that is for encryption, or that has no id, is left out.
-async fn fetch_keys(http: &reqwest::Client, url: &Url) -> Result<HashMap<String, Key>, String> {
+async fn fetch_keys(http: &reqwest::Client, url: &Url) -> Result<Fetched, String> {
     let set: KeySet = get_json(http, url).await?;
-    Ok(set
+    let published = set.keys.len();
+    let keys = set
         .keys
         .into_iter()
         .filter_map(|key| serde_json::from_value::<Jwk>(key).ok())
@@ -425,11 +490,12 @@ async fn fetch_keys(http: &reqwest::Client, url: &Url) -> Result<HashMap<String,
             };
             Some((jwk.common.key_id?, key))
         })
-        .collect())
+        .collect();
+    Ok(Fetched { published, keys })
 }
 
 async fn get_json<T: DeserializeOwned>(http: &reqwest::Client, url: &Url) -> Result<T, String> {
-    let response = http
+    let mut response = http
         .get(url.clone())
         .header(header::ACCEPT, "application/json")
         .send()
@@ -442,11 +508,29 @@ async fn get_json<T: DeserializeOwned>(http: &reqwest::Client, url: &Url) -> Res
     {
         return Err("the document is too large".to_owned());
     }
-    let body = response.bytes().await.map_err(|err| err.to_string())?;
-    if body.len() > MAX_DOCUMENT_BYTES {
-        return Err("the document is too large".to_owned());
+    // Read a piece at a time, so that a body of unknown length, such as a
+    // compressed one, stops at the limit.
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
+        if body.len() + chunk.len() > MAX_DOCUMENT_BYTES {
+            return Err("the document is too large".to_owned());
+        }
+        body.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&body).map_err(|err| format!("not the JSON expected: {err}"))
+}
+
+/// Whether a fetch may follow a redirect to `url`, after `previous`: to a
+/// URL that would be trusted, never from https down to http, even on this
+/// machine, and at most five times.
+fn may_redirect(url: &Url, previous: &[Url]) -> Result<(), &'static str> {
+    if previous.len() >= 5 {
+        return Err("too many redirects");
+    }
+    if url.scheme() != "https" && previous.iter().any(|url| url.scheme() == "https") {
+        return Err("a redirect from https to http");
+    }
+    is_trusted(url).map_err(|_| "a redirect to a URL that is not https")
 }
 
 /// `url`, if keys and tokens may be trusted from it: over https, or over
@@ -464,6 +548,10 @@ fn trusted_url(url: &str) -> Result<Url, OidcSetupError> {
 }
 
 fn is_trusted(url: &Url) -> Result<(), &'static str> {
+    // A URL is logged when a fetch fails: it must not carry a password.
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("it must not hold a user name or a password");
+    }
     match url.scheme() {
         "https" => Ok(()),
         "http" if is_this_machine(url) => Ok(()),
@@ -498,7 +586,10 @@ mod tests {
     }
 
     async fn verify(tokens: &OidcTokens, token: &str) -> Option<ExternalClaims> {
-        tokens.verify(token).await.expect("never fails")
+        tokens
+            .verify(token)
+            .await
+            .expect("fails only when the keys cannot be fetched")
     }
 
     #[tokio::test]
@@ -679,6 +770,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_numeric_subject_names_nobody() {
+        let provider = FakeProvider::start().await;
+        let tokens = tokens(&provider).await;
+        let mut claims = provider.claims("ada");
+        claims["sub"] = json!(1234);
+
+        assert_eq!(verify(&tokens, &provider.sign(&claims)).await, None);
+    }
+
+    #[tokio::test]
+    async fn when_the_provider_withdraws_every_key_every_token_is_refused() {
+        let provider = FakeProvider::start().await;
+        let tokens = tokens(&provider)
+            .await
+            .with_key_timing(Duration::ZERO, Duration::ZERO);
+        let token = provider.token("ada");
+
+        provider.withdraw_every_key();
+
+        assert_eq!(verify(&tokens, &token).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_new_key_that_cannot_be_fetched_is_an_error_not_an_anonymous_caller() {
+        let provider = FakeProvider::start().await;
+        let tokens = tokens(&provider).await;
+        provider.rotate_key();
+        provider.go_down();
+        let token = provider.token("ada");
+
+        let first = tokens.verify(&token).await;
+        let within_the_minute = tokens.verify(&token).await;
+
+        assert!(first.is_err(), "{first:?}");
+        assert!(within_the_minute.is_err(), "{within_the_minute:?}");
+    }
+
+    #[tokio::test]
     async fn keeps_its_keys_while_the_provider_is_down() {
         let provider = FakeProvider::start().await;
         let tokens = tokens(&provider)
@@ -731,6 +860,8 @@ mod tests {
             ("http://127.0.0.1:8080", true),
             ("http://[::1]:8080", true),
             ("http://issuer.example", false),
+            ("https://user:secret@issuer.example", false),
+            ("https://user@issuer.example", false),
             ("ftp://issuer.example", false),
             ("not a url", false),
         ] {
@@ -746,6 +877,19 @@ mod tests {
             .err()
             .expect("refused");
         assert!(matches!(err, OidcSetupError::Missing("audience")), "{err}");
+    }
+
+    #[test]
+    fn redirects_never_leave_https() {
+        let url = |url: &str| Url::parse(url).unwrap();
+        let https = url("https://issuer.example/jwks");
+        let local = url("http://127.0.0.1:8080/jwks");
+
+        assert_eq!(may_redirect(&https, std::slice::from_ref(&https)), Ok(()));
+        assert_eq!(may_redirect(&local, std::slice::from_ref(&local)), Ok(()));
+        assert!(may_redirect(&local, std::slice::from_ref(&https)).is_err());
+        assert!(may_redirect(&url("http://issuer.example/jwks"), &[]).is_err());
+        assert!(may_redirect(&https, &vec![https.clone(); 5]).is_err());
     }
 
     /// A token signed with RS256, as most providers sign theirs, by a key

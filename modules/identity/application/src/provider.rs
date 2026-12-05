@@ -56,7 +56,10 @@ impl ProviderSignIn {
             .map(str::trim)
             .filter(|email| !email.is_empty())
             .ok_or(IdentityError::EmailRequired)?;
-        // An address the provider has not confirmed could be anyone's.
+        // An address the provider says it has not confirmed could be
+        // anyone's. One it says nothing about is taken as it comes: some
+        // providers, such as Entra ID, leave the claim out and set
+        // addresses themselves (see the guide).
         if claims.email_verified == Some(false) {
             return Err(IdentityError::EmailUnverified.into());
         }

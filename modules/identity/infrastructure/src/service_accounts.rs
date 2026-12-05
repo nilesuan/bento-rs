@@ -384,12 +384,15 @@ impl ClientSecretRepository for PgServiceAccountStore {
     }
 
     async fn record_use(&self, secret_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
-        sqlx::query("UPDATE identity.client_secrets SET last_used_at = $2 WHERE id = $1")
-            .bind(secret_id)
-            .bind(at)
-            .execute(self.db.writer())
-            .await
-            .map_err(AppError::internal)?;
+        sqlx::query(
+            "UPDATE identity.client_secrets SET last_used_at = $2 \
+             WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < $2)",
+        )
+        .bind(secret_id)
+        .bind(at)
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
         Ok(())
     }
 }

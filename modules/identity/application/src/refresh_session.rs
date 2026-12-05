@@ -133,6 +133,37 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_redemption_leaves_no_active_successor() {
+        let harness = Harness::new();
+        let token = harness.sign_up("ada@example.com").await.refresh_token;
+        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let redeem = || {
+            let (refresh, token, gate) = (
+                harness.accounts.refresh_session.clone(),
+                token.clone(),
+                gate.clone(),
+            );
+            tokio::spawn(async move {
+                gate.wait().await;
+                refresh.execute(&token).await
+            })
+        };
+        let (a, b) = tokio::join!(redeem(), redeem());
+        let results = [a.unwrap(), b.unwrap()];
+        assert!(results.iter().any(Result::is_err));
+        for session in results.into_iter().flatten() {
+            assert!(
+                harness
+                    .accounts
+                    .refresh_session
+                    .execute(&session.refresh_token)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn an_expired_or_unknown_refresh_token_is_refused() {
         let harness = Harness::new();

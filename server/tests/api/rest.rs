@@ -128,7 +128,7 @@ async fn malformed_requests_get_the_same_error_format() {
     assert_eq!(path.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(path.body["code"], "request.invalid_path");
 
-    let query = app.get_as(&admin, "/api/v1/users?limit=lots").await;
+    let query = app.get_as(&admin, "/api/v1/users?limit=1&limit=2").await;
     assert_eq!(query.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(query.body["code"], "request.invalid_query");
 
@@ -184,6 +184,19 @@ async fn lists_are_read_a_page_at_a_time() {
         let refused = app.get_as(&admin, &format!("/api/v1/users?{query}")).await;
         assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
         assert_eq!(refused.body["code"], code, "{query}");
+    }
+    for list in ["/api/v1/users", "/api/v1/orders", "/api/v1/files"] {
+        for limit in ["0", "101", "-1", "4294967296", "lots"] {
+            let refused = app.get_as(&admin, &format!("{list}?limit={limit}")).await;
+            assert_eq!(
+                refused.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{list} {limit}"
+            );
+            assert_eq!(refused.body["code"], "page.invalid_limit", "{list} {limit}");
+        }
+        let default = app.get_as(&admin, list).await;
+        assert_eq!(default.status, StatusCode::OK, "{list}: {default:?}");
     }
 }
 

@@ -61,6 +61,8 @@ impl FinishJob {
     ) -> Result<Outcome, AppError> {
         let err = match outcome {
             Ok(()) => {
+                // Another claim may hold it, its lease having run out: then
+                // that claim's try ends it.
                 self.queue.complete(&claim.job).await?;
                 return Ok(Outcome::Done);
             }
@@ -92,7 +94,9 @@ impl FinishJob {
 }
 
 /// Keeps `job` as a dead job, dead at `now` after `tries` tries because of
-/// `error`, then takes it out of the queue.
+/// `error`, then takes it out of the queue. If its lease has run out and
+/// another claim holds it, the dead job is forgotten again: the job is not
+/// dead, and the other claim's try decides what becomes of it.
 pub(crate) async fn bury(
     queue: &dyn JobQueue,
     dead: &dyn DeadJobRepository,
@@ -103,9 +107,15 @@ pub(crate) async fn bury(
 ) -> Result<(), AppError> {
     // Kept before it leaves the queue: if taking it out fails, it is
     // claimed and dies again, but it is never lost.
-    dead.insert(&DeadJob::new(job.job(), tries, error, now))
-        .await?;
-    queue.complete(job).await
+    let record = DeadJob::new(job.job(), tries, error, now);
+    dead.insert(&record).await?;
+    if !queue.complete(job).await? {
+        // Only this death: if the other claim's try killed the job too, it
+        // kept a dead job of its own in place of this one, which stays.
+        dead.forget(&record).await?;
+        tracing::warn!("the job's lease ran out before it died; another worker holds it");
+    }
+    Ok(())
 }
 
 /// Why a try failed, for admins and the logs: the error's code and
@@ -245,5 +255,42 @@ mod tests {
         assert_eq!(dead[0].attempts, 1);
         assert_eq!(dead[0].error, "files.not_found: no file has that id");
         assert_eq!(dead[0].payload, r#""files/1""#);
+    }
+
+    #[tokio::test]
+    async fn a_try_whose_lease_ran_out_keeps_no_dead_job() {
+        let jobs = Jobs::new();
+        enqueue(&jobs, at(0)).await;
+        let stale = jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
+        // Its lease runs out, and another worker claims the job.
+        let current = jobs.at(at(10_000)).claim_jobs.execute(10).await.unwrap();
+        assert_eq!(current.len(), 1);
+
+        jobs.at(at(10_001))
+            .finish_job
+            .execute(
+                &stale[0],
+                Err(AppError::not_found(
+                    "files.not_found",
+                    "no file has that id",
+                )),
+            )
+            .await
+            .unwrap();
+
+        assert!(jobs.dead_jobs().await.is_empty(), "the other try holds it");
+        jobs.at(at(10_002))
+            .finish_job
+            .execute(&current[0], Ok(()))
+            .await
+            .unwrap();
+        assert!(
+            jobs.at(at(20_000))
+                .claim_jobs
+                .execute(10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

@@ -157,18 +157,20 @@ impl JobQueue for SqsJobQueue {
         lease_until: DateTime<Utc>,
         limit: u32,
     ) -> Result<Vec<ClaimedJob>, AppError> {
-        let hidden = whole_secs(lease_until - now).clamp(0, LONGEST_VISIBILITY_SECS);
-        let hidden = i32::try_from(hidden).map_err(AppError::internal)?;
         let mut claimed = Vec::new();
         // One receive for each ten jobs wanted, at most: a job that arrives
         // early takes a place without a claim, and waits for the next.
         for _ in 0..limit.div_ceil(MOST_PER_RECEIVE) {
             let wanted = (limit - u32::try_from(claimed.len()).map_err(AppError::internal)?)
                 .min(MOST_PER_RECEIVE);
-            if wanted == 0 {
+            // What is left of the lease when this receive is sent: SQS hides
+            // a message from when it hands it out, so a receive sent later
+            // in the claim hides its messages for less.
+            let hidden = visibility_secs(lease_until - self.clock.now());
+            if wanted == 0 || hidden == 0 {
                 break;
             }
-            let received = self
+            let received = match self
                 .client
                 .receive_message()
                 .queue_url(&self.queue_url)
@@ -178,11 +180,29 @@ impl JobQueue for SqsJobQueue {
                 .message_system_attribute_names(MessageSystemAttributeName::ApproximateReceiveCount)
                 .send()
                 .await
-                .map_err(AppError::internal)?;
+            {
+                Ok(received) => received,
+                Err(err) if claimed.is_empty() => return Err(AppError::internal(err)),
+                // The jobs already received are hidden, and counted as
+                // tried: they run now rather than come back after the lease.
+                Err(err) => {
+                    tracing::warn!(error = %err, "a receive failed; the claim keeps what it took");
+                    break;
+                }
+            };
             let messages = received.messages();
             for message in messages {
-                if let Some(job) = self.take(message, now, lease_until).await? {
-                    claimed.push(job);
+                // One message that cannot be sent on does not cost the
+                // others their claim: it comes back when its lease runs out.
+                match self.take(message, now, lease_until).await {
+                    Ok(Some(job)) => claimed.push(job),
+                    Ok(None) => {}
+                    Err(err) => tracing::warn!(
+                        error = %err,
+                        message.id = message.message_id(),
+                        "a job that arrived early could not be sent again; it comes back when \
+                         its lease runs out"
+                    ),
                 }
             }
             if messages.len() < wanted as usize {
@@ -192,8 +212,12 @@ impl JobQueue for SqsJobQueue {
         Ok(claimed)
     }
 
-    async fn complete(&self, job: &ClaimedJob) -> Result<(), AppError> {
-        self.delete(job.lease().as_str()).await
+    /// SQS cannot tell a lease that ran out from one that holds: deleting
+    /// with an old receipt may succeed. So this says `true`, whatever it
+    /// removed.
+    async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError> {
+        self.delete(job.lease().as_str()).await?;
+        Ok(true)
     }
 
     async fn retry(
@@ -214,6 +238,15 @@ impl JobQueue for SqsJobQueue {
 fn whole_secs(wait: TimeDelta) -> i64 {
     let millis = wait.num_milliseconds();
     millis.div_euclid(1_000) + i64::from(millis.rem_euclid(1_000) > 0)
+}
+
+/// How long to hide a message handed out now, for a lease that has `left`
+/// to run: in whole seconds, rounded up so that it never comes back before
+/// the lease ends, and as much as SQS hides a message. Nothing once the
+/// lease has run out.
+fn visibility_secs(left: TimeDelta) -> i32 {
+    // Within 0..=43_200, so it fits.
+    whole_secs(left).clamp(0, LONGEST_VISIBILITY_SECS) as i32
 }
 
 /// The delay to send a message with, to be received after `wait`: as much
@@ -243,5 +276,22 @@ mod tests {
         );
         assert_eq!(delay(15 * 60 * 1_000), 900);
         assert_eq!(delay(60 * 60 * 1_000), 900, "the rest comes later");
+    }
+
+    #[test]
+    fn a_message_is_hidden_until_the_lease_ends_up_to_twelve_hours() {
+        let hidden = |millis| visibility_secs(TimeDelta::milliseconds(millis));
+
+        assert_eq!(
+            [
+                hidden(-1),
+                hidden(0),
+                hidden(1),
+                hidden(2_999),
+                hidden(3_000)
+            ],
+            [0, 0, 1, 3, 3]
+        );
+        assert_eq!(hidden(13 * 60 * 60 * 1_000), 43_200);
     }
 }

@@ -175,7 +175,11 @@ impl AccessUseCases {
                 clock.clone(),
             ),
             revoke_role: RevokeRole::new(authorizer.clone(), roles.clone()),
-            list_user_roles: ListUserRoles::new(authorizer.clone(), roles.clone()),
+            list_user_roles: ListUserRoles::new(
+                authorizer.clone(),
+                roles.clone(),
+                principals.clone(),
+            ),
             list_groups: ListGroups::new(authorizer.clone(), groups.clone()),
             put_group: PutGroup::new(authorizer.clone(), groups.clone()),
             delete_group: DeleteGroup::new(authorizer.clone(), groups.clone()),
@@ -205,15 +209,19 @@ impl AccessUseCases {
                 groups.clone(),
                 policies.clone(),
             ),
-            list_user_groups: ListUserGroups::new(authorizer.clone(), groups),
+            list_user_groups: ListUserGroups::new(authorizer.clone(), groups, principals.clone()),
             attach_user_policy: AttachUserPolicy::new(
                 authorizer.clone(),
                 policies.clone(),
-                principals,
+                principals.clone(),
                 clock,
             ),
-            detach_user_policy: DetachUserPolicy::new(authorizer.clone(), policies.clone()),
-            list_user_policies: ListUserPolicies::new(authorizer.clone(), policies),
+            detach_user_policy: DetachUserPolicy::new(
+                authorizer.clone(),
+                policies.clone(),
+                principals.clone(),
+            ),
+            list_user_policies: ListUserPolicies::new(authorizer.clone(), policies, principals),
             authorizer,
         }
     }

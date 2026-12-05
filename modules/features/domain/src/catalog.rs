@@ -1,5 +1,14 @@
 use kernel::Feature;
 
+/// Why the declared features could not be collected into a catalog.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FeatureCatalogError {
+    #[error("{0:?} is not a feature name: <module>:<Feature>, such as orders:Reorder")]
+    MalformedName(&'static str),
+    #[error("the feature {0} is declared twice")]
+    DuplicateName(&'static str),
+}
+
 /// Every feature the modules declare. Rollouts can be set only for these,
 /// so that a typo is an error instead of a rollout that never applies.
 #[derive(Debug, Clone, Default)]
@@ -11,20 +20,17 @@ pub struct FeatureCatalog {
 impl FeatureCatalog {
     /// Fails when a name is not `<module>:<Feature>`, such as
     /// `orders:Reorder`, or when two features share one.
-    pub fn new(features: impl IntoIterator<Item = Feature>) -> Result<Self, String> {
+    pub fn new(features: impl IntoIterator<Item = Feature>) -> Result<Self, FeatureCatalogError> {
         let mut features: Vec<Feature> = features.into_iter().collect();
         features.sort_by_key(|feature| feature.name());
         if let Some(feature) = features.iter().find(|feature| !is_name(feature.name())) {
-            return Err(format!(
-                "{:?} is not a feature name: <module>:<Feature>, such as orders:Reorder",
-                feature.name()
-            ));
+            return Err(FeatureCatalogError::MalformedName(feature.name()));
         }
         if let Some(pair) = features
             .windows(2)
             .find(|pair| pair[0].name() == pair[1].name())
         {
-            return Err(format!("the feature {} is declared twice", pair[0].name()));
+            return Err(FeatureCatalogError::DuplicateName(pair[0].name()));
         }
         Ok(Self { features })
     }
@@ -88,7 +94,13 @@ mod tests {
             "orders:Re:order",
         ] {
             let err = FeatureCatalog::new([Feature::new(bad, "")]).unwrap_err();
-            assert!(err.contains("is not a feature name"), "{bad}: {err}");
+            assert_eq!(err, FeatureCatalogError::MalformedName(bad));
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{bad:?} is not a feature name: <module>:<Feature>, such as orders:Reorder"
+                )
+            );
         }
         let long = format!("orders:R{}", "e".repeat(121));
         assert!(FeatureCatalog::new([Feature::new(long.leak(), "")]).is_err());
@@ -101,6 +113,10 @@ mod tests {
 
         let err = FeatureCatalog::new([REORDER, THUMBNAILS, again]).unwrap_err();
 
-        assert_eq!(err, "the feature orders:Reorder is declared twice");
+        assert_eq!(err, FeatureCatalogError::DuplicateName("orders:Reorder"));
+        assert_eq!(
+            err.to_string(),
+            "the feature orders:Reorder is declared twice"
+        );
     }
 }

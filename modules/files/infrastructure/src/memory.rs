@@ -33,12 +33,12 @@ impl FileRepository for InMemoryFileRepository {
         page: PageRequest,
     ) -> Result<Page<File>, AppError> {
         let files = self.files.read().unwrap_or_else(PoisonError::into_inner);
-        let theirs = files
-            .iter()
-            .filter(|file| file.owner_id() == owner_id)
-            .cloned();
-        // Newest first, in Postgres's order.
-        page.read(theirs, crate::postgres::sort_key)
+        let theirs = files.iter().filter(|file| file.owner_id() == owner_id);
+        // Newest first, in Postgres's order. Only the page's files are
+        // copied.
+        Ok(page
+            .read(theirs, |file| crate::postgres::sort_key(file))?
+            .map(File::clone))
     }
 
     async fn delete(&self, id: FileId) -> Result<(), AppError> {
