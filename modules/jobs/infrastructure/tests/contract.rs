@@ -160,7 +160,10 @@ mod queue {
         assert_eq!(taken_over.job().attempts(), 2);
 
         // The first worker comes back too late: what it does changes nothing.
-        queue.complete(&stopped).await.expect("complete");
+        assert!(
+            !queue.complete(&stopped).await.expect("complete"),
+            "not its job any more"
+        );
         queue.retry(&stopped, now, "late").await.expect("retry");
         let third = claim_one(queue, now + LEASE * 2).await;
         assert_eq!(
@@ -168,7 +171,7 @@ mod queue {
             (3, None)
         );
 
-        queue.complete(&third).await.expect("complete");
+        assert!(queue.complete(&third).await.expect("complete"));
         assert!(
             claim(queue, now + LEASE * 10, 10).await.is_empty(),
             "done for good"
@@ -221,6 +224,7 @@ mod dead_jobs {
         checks: [
             keeps_finds_and_deletes_dead_jobs,
             a_job_that_dies_again_takes_the_place_of_its_dead_job,
+            forgets_a_death_only_while_it_is_the_one_kept,
             lists_dead_jobs_newest_first_all_or_of_one_kind,
             pages_through_dead_jobs_of_a_kind_both_ways,
             a_new_dead_job_does_not_move_the_next_page,
@@ -273,6 +277,35 @@ mod dead_jobs {
         assert_eq!(dead_jobs.find(job.id()).await.expect("find"), None);
         let err = dead_jobs.delete(job.id()).await.expect_err("gone");
         assert_eq!(err.code(), "jobs.not_found");
+    }
+
+    async fn forgets_a_death_only_while_it_is_the_one_kept(dead_jobs: &dyn DeadJobRepository) {
+        let now = SystemClock.now();
+        let first = dead(JobId::generate(), DELETE_CONTENT, 1, "not found", now);
+        let again = dead(
+            first.id(),
+            DELETE_CONTENT,
+            10,
+            "the store did not answer",
+            now + TimeDelta::seconds(1),
+        );
+        dead_jobs.insert(&first).await.expect("insert");
+        dead_jobs.insert(&again).await.expect("insert again");
+
+        assert!(
+            !dead_jobs.forget(&first).await.expect("forget"),
+            "it died again since"
+        );
+        assert_eq!(
+            dead_jobs.find(first.id()).await.expect("find"),
+            Some(again.clone())
+        );
+        assert!(dead_jobs.forget(&again).await.expect("forget"));
+        assert_eq!(dead_jobs.find(first.id()).await.expect("find"), None);
+        assert!(
+            !dead_jobs.forget(&again).await.expect("forget"),
+            "gone already"
+        );
     }
 
     async fn a_job_that_dies_again_takes_the_place_of_its_dead_job(

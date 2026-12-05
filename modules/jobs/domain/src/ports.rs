@@ -28,8 +28,9 @@ pub trait JobQueue: Send + Sync {
     ) -> Result<Vec<ClaimedJob>, AppError>;
 
     /// Removes the job: it is done, or it is kept as a dead job. Does
-    /// nothing if its lease has run out and another claim holds it.
-    async fn complete(&self, job: &ClaimedJob) -> Result<(), AppError>;
+    /// nothing if its lease has run out and another claim holds it, and
+    /// returns whether it removed the job.
+    async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError>;
 
     /// Gives the job back, due again at `run_at`, with the `error` of the
     /// try that failed. Does nothing if its lease has run out and another
@@ -60,4 +61,9 @@ pub trait DeadJobRepository: Send + Sync {
     /// Forgets a dead job. Fails with
     /// [`JobsError::NotFound`](crate::JobsError::NotFound) if there is none.
     async fn delete(&self, id: JobId) -> Result<(), AppError>;
+
+    /// Forgets `job` if it is still the dead job kept under its id, as
+    /// when it died: one kept since, because the job died again, stays.
+    /// Returns whether it forgot it.
+    async fn forget(&self, job: &DeadJob) -> Result<bool, AppError>;
 }

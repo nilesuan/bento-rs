@@ -119,14 +119,14 @@ impl JobQueue for PgJobQueue {
             .collect()
     }
 
-    async fn complete(&self, job: &ClaimedJob) -> Result<(), AppError> {
-        sqlx::query("DELETE FROM jobs.jobs WHERE id = $1 AND lease = $2")
+    async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError> {
+        let removed = sqlx::query("DELETE FROM jobs.jobs WHERE id = $1 AND lease = $2")
             .bind(job.job().id().as_uuid())
             .bind(lease(job)?)
             .execute(self.db.writer())
             .await
             .map_err(AppError::internal)?;
-        Ok(())
+        Ok(removed.rows_affected() == 1)
     }
 
     async fn retry(
@@ -260,6 +260,18 @@ impl DeadJobRepository for PgDeadJobRepository {
             return Err(JobsError::NotFound.into());
         }
         Ok(())
+    }
+
+    async fn forget(&self, job: &DeadJob) -> Result<bool, AppError> {
+        // When it died says which death it is: a job that died again since
+        // was kept with a later time, in place of this one.
+        let deleted = sqlx::query("DELETE FROM jobs.dead_jobs WHERE id = $1 AND died_at = $2")
+            .bind(job.id().as_uuid())
+            .bind(job.died_at())
+            .execute(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        Ok(deleted.rows_affected() == 1)
     }
 }
 

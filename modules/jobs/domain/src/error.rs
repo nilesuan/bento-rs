@@ -8,6 +8,13 @@ pub enum JobsError {
     /// A module queued a job of a kind that no module declares: a bug.
     #[error("no module declares the job kind {0:?}; add it to the module's JOBS")]
     UnknownKind(String),
+    /// A dead job that an admin retried is of a kind that no module
+    /// declares any more: no handler would run it.
+    #[error(
+        "no module declares the job kind {0:?} any more, so nothing would run it: deploy one \
+         that does, or delete the dead job"
+    )]
+    KindNotDeclared(String),
 }
 
 /// Where the module's error codes are defined. Codes are part of the API:
@@ -17,6 +24,9 @@ impl From<JobsError> for AppError {
         match err {
             JobsError::NotFound => AppError::not_found("jobs.not_found", err.to_string()),
             JobsError::UnknownKind(_) => AppError::internal(err),
+            JobsError::KindNotDeclared(_) => {
+                AppError::conflict("jobs.kind_not_declared", err.to_string())
+            }
         }
     }
 }

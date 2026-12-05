@@ -63,13 +63,14 @@ impl JobQueue for InMemoryJobQueue {
         Ok(claimed)
     }
 
-    async fn complete(&self, job: &ClaimedJob) -> Result<(), AppError> {
+    async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError> {
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         let id = job.job().id();
         if jobs.get(&id).is_some_and(|entry| holds(entry, job)) {
             jobs.remove(&id);
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn retry(
@@ -154,5 +155,18 @@ impl DeadJobRepository for InMemoryDeadJobRepository {
             Some(_) => Ok(()),
             None => Err(JobsError::NotFound.into()),
         }
+    }
+
+    async fn forget(&self, job: &DeadJob) -> Result<bool, AppError> {
+        let mut jobs = self.jobs.write().unwrap_or_else(PoisonError::into_inner);
+        // When it died says which death it is, as in Postgres.
+        if jobs
+            .get(&job.id())
+            .is_some_and(|kept| kept.died_at() == job.died_at())
+        {
+            jobs.remove(&job.id());
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
