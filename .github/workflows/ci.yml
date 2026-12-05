@@ -11,8 +11,18 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Every job reads the code and nothing more. The release workflow asks for
+# what publishing needs.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
+
+# Actions are pinned by commit, which a tag cannot move, and Dependabot
+# proposes new ones (ADR 0030). dtolnay/rust-toolchain publishes no
+# versions, only a branch per toolchain, so it is named by branch: it runs
+# with this read-only token, in jobs that build nothing that ships.
 
 jobs:
   # A pull request checks only the packages its change can affect, and
@@ -32,13 +42,13 @@ jobs:
       all: ${{ steps.affected.outputs.all }}
       image: ${{ steps.affected.outputs.image }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # A pull request is checked out as its merge into the base branch,
           # whose first parent is the base: those two commits hold the change.
           fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Prints `packages` (`--workspace`, or `-p <package>` for each
       # affected one, or nothing), `all` and `image`, and explains them in
       # the log.
@@ -59,11 +69,11 @@ jobs:
     env:
       PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Only a run that builds everything saves the cache: the first
           # save for a lockfile is the one kept, and a run that builds a few
@@ -82,14 +92,14 @@ jobs:
     if: needs.changes.outputs.packages != ''
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Every branch and its history: a pull request's migrations are
           # compared with where it left the default branch, even when it
           # is stacked on another pull request (ADR 0027).
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ needs.changes.outputs.all == 'true' }}
       - name: Check the migrations
@@ -161,9 +171,9 @@ jobs:
       DATABASE_URL: postgres://bento:bento@localhost:5432/bento
       PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ needs.changes.outputs.all == 'true' }}
       # The image has no health check the runner can use, so wait for its API.
@@ -186,7 +196,7 @@ jobs:
     env:
       PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The `rust-version` of Cargo.toml, exactly (ADR 0023). A minor version
       # alone, such as `1.94`, would install its newest patch release.
       - id: msrv
@@ -197,7 +207,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ needs.changes.outputs.all == 'true' }}
       # `+<version>` beats rust-toolchain.toml, which asks for latest stable.
@@ -213,11 +223,26 @@ jobs:
     if: needs.changes.outputs.image == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          push: false
+          load: true
+          tags: bento:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # Fails on a known vulnerability, high or critical, that has a fix: in
+      # Debian's packages, or in a crate compiled into the binary, which
+      # cargo-auditable lists inside it. A vulnerability with no fix yet is
+      # not counted: nothing in a pull request could remove it.
+      - name: Scan the image
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: bento:ci
+          fail-build: true
+          severity-cutoff: high
+          only-fixed: true
+          output-format: table

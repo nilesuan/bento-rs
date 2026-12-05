@@ -60,6 +60,13 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - `cargo xtask migrations` refuses a new table whose primary key is not made of UUIDs.
 
   The access, identity and features migrations were rewritten in place, since none was on `main` ([ADR 0027](docs/adr/0027-merged-means-on-the-default-branch.md)). A database that ran an earlier version of the stack refuses them: drop the `access`, `identity` and `features` schemas, and migrate again.
+- **A signed image, from pinned inputs** (#28, [ADR 0030](docs/adr/0030-pin-scan-and-sign-the-image.md)):
+  - the base images and the Dockerfile's frontend are pinned by digest, and the actions by commit. Dependabot proposes updates weekly;
+  - the binary lists its crates inside it (`cargo auditable`), and CI scans the image with Grype on every change that can change it. A high or critical vulnerability with a fix fails the job;
+  - a version tag publishes the image to the GitHub Container Registry, with an SBOM and provenance, and signs it with cosign: without a key for a public repository, with one for a private repository;
+  - [run the image](docs/guides/run-the-image.md) checks a signature, and runs the image read-only, without capabilities or new privileges, in Docker and in Kubernetes.
+
+  CI's jobs now get a token that can only read.
 
 ### Changed
 

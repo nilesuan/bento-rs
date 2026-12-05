@@ -76,6 +76,7 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | #24 service accounts | `4dacc35` | [47467134695](https://github.com/nilesuan/bento-rs/actions/runs/47467134695), 2026-12-05 | 6 of 6 pass |
 | #25 revoked access tokens | `4942142` | [47475499426](https://github.com/nilesuan/bento-rs/actions/runs/47475499426), 2026-12-05 03:59 | 6 of 6 pass |
 | #26 UUID primary keys | `baed0ec` | [47475612874](https://github.com/nilesuan/bento-rs/actions/runs/47475612874), 2026-12-05 03:59 | 6 of 6 pass, the migration check against `main` among them |
+| #27 resources named by URNs | `94b6f95` | [47477053499](https://github.com/nilesuan/bento-rs/actions/runs/47477053499), 2026-12-05 04:16 | 6 of 6 pass |
 
 ## Defects and gaps
 

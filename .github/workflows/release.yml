@@ -1,0 +1,157 @@
+name: Release image
+
+# Publishes the image to the GitHub Container Registry, with an SBOM and
+# build provenance, and signs it (ADR 0030). A version tag runs it:
+#
+#   git tag v0.1.0 && git push origin v0.1.0
+#
+# Run workflow runs it on any branch, to try it: the image is tagged only
+# `sha-<commit>`. How to verify an image: docs/guides/run-the-image.md.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Nothing by default: the job asks for what it needs.
+permissions: {}
+
+# Two releases of the same ref never run at once, and neither is cancelled
+# halfway through publishing.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    name: Build, scan, publish and sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      # To push to ghcr.io.
+      packages: write
+      # For a keyless signature: Sigstore certifies the workflow's identity.
+      id-token: write
+    steps:
+      # A registry's names are lower case; an owner's need not be.
+      - name: Name the image
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      # Keyless signing writes the repository's name and this workflow's
+      # path into a certificate in Sigstore's public logs. That suits a
+      # public repository. A private one signs with a key instead, kept in
+      # the secrets COSIGN_PRIVATE_KEY and COSIGN_PASSWORD
+      # (`cosign generate-key-pair github://<owner>/<repo>`), or publishes
+      # nothing. Decided before anything is pushed.
+      - name: Choose how to sign
+        id: signing
+        env:
+          KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ -n "$KEY" ]; then
+            echo "with=key" >> "$GITHUB_OUTPUT"
+          elif [ "$PRIVATE" = true ]; then
+            echo "::error::A private repository signs with a key, so that its name stays out of Sigstore's public logs. Set the secrets COSIGN_PRIVATE_KEY and COSIGN_PASSWORD: cosign generate-key-pair github://$GITHUB_REPOSITORY"
+            exit 1
+          else
+            echo "with=identity" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=long
+
+      # Built from nothing: the release reads no cache, so nothing that a CI
+      # run left behind reaches the image it signs. The second build below
+      # reuses this one's layers, on the same builder.
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: bento:release
+          labels: ${{ steps.meta.outputs.labels }}
+      # An image with a known vulnerability, high or critical, that has a
+      # fix is never published.
+      - name: Scan
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: bento:release
+          fail-build: true
+          severity-cutoff: high
+          only-fixed: true
+          output-format: table
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # The SBOM lists Debian's packages and the binary's crates, in SPDX;
+      # the provenance says how, where and from which commit it was built
+      # (SLSA). Both are attestations in the image's index, so the
+      # signature of the index covers them.
+      - name: Publish
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          sbom: true
+          provenance: mode=max
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # By digest, never by tag: a tag can be moved to another image.
+      - name: Sign
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          WITH: ${{ steps.signing.outputs.with }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          if [ "$WITH" = key ]; then
+            cosign sign --yes --key env://COSIGN_PRIVATE_KEY "$IMAGE@$DIGEST"
+          else
+            cosign sign --yes "$IMAGE@$DIGEST"
+          fi
+      # As someone who pulls the image would check it.
+      - name: Verify the signature
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          WITH: ${{ steps.signing.outputs.with }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          WORKFLOW: ${{ github.workflow_ref }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          if [ "$WITH" = key ]; then
+            cosign public-key --key env://COSIGN_PRIVATE_KEY > cosign.pub
+            cosign verify --key cosign.pub "$IMAGE@$DIGEST" > /dev/null
+          else
+            cosign verify "$IMAGE@$DIGEST" \
+              --certificate-identity "https://github.com/$WORKFLOW" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          fi
+          {
+            echo "### Published"
+            echo
+            echo "\`$IMAGE@$DIGEST\`, signed, with an SBOM and provenance."
+            echo
+            echo "Tags: $(echo "$TAGS" | tr '\n' ' ')"
+          } >> "$GITHUB_STEP_SUMMARY"

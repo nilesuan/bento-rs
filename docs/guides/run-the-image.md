@@ -1,0 +1,113 @@
+# Run the image
+
+The image holds one binary, `bento`, on distroless Debian 13: no shell, no package manager, and the non-root user 65532. A release publishes it to the GitHub Container Registry, signed, with an SBOM and build provenance ([ADR 0030](../adr/0030-pin-scan-and-sign-the-image.md)). This guide checks an image before it runs, then runs it with as few rights as it needs. Which commands to run, and in which order, is in [build and deployment](../product/build-and-deployment.md#deployment-procedure).
+
+## 1. Check the image
+
+Find the digest a tag points at, check that digest's signature, then run that digest, never the tag: a tag can be moved to another image.
+
+```sh
+IMAGE=ghcr.io/<owner>/<repo>
+DIGEST=$(docker buildx imagetools inspect "$IMAGE:0.1.0" --format '{{ .Manifest.Digest }}')
+cosign verify "$IMAGE@$DIGEST" \
+  --certificate-identity-regexp '^https://github\.com/<owner>/<repo>/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null \
+  && echo "$IMAGE@$DIGEST"
+```
+
+The identity says that this repository's release workflow built the image, from a version tag. A project that signs with a key, as a private one does, checks with `cosign verify --key cosign.pub "$IMAGE@$DIGEST"` instead.
+
+What is in the image, and how it was built, both covered by that signature:
+
+```sh
+docker buildx imagetools inspect "$IMAGE@sha256:<digest>" --format '{{ json .SBOM }}'
+docker buildx imagetools inspect "$IMAGE@sha256:<digest>" --format '{{ json .Provenance }}'
+```
+
+The SBOM, in SPDX, lists Debian's packages and the crates compiled into the binary, which `cargo auditable` records inside it. The provenance names the commit, the workflow and the build's inputs. A scanner reads the crates too: `grype "$IMAGE@sha256:<digest>"`, or `trivy image`.
+
+## 2. Run it with Docker
+
+```sh
+docker run --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  --memory 512m --pids-limit 256 \
+  -v bento-files:/data/files --env-file prod.env -p 8080:8080 \
+  "$IMAGE@sha256:<digest>"
+```
+
+| Setting | Why |
+|---|---|
+| `--read-only` | Nothing in the image can change, so code that an attacker runs cannot leave files behind. The binary writes only to `FILES_LOCAL_DIR`, `/data/files`, when `FILES_STORAGE=local`: mount a volume there, or keep files in S3 (`FILES_STORAGE=s3`), which needs no writable path. |
+| `--cap-drop ALL` | The binary needs no Linux capability: it listens on 8080, not below 1024, and changes no file's owner. |
+| `--security-opt no-new-privileges:true` | Nothing in the container can gain rights through a setuid binary or file capabilities. The image has neither, and this keeps it so. |
+| User 65532 | The image's `nonroot` user. `--user 65532:65532` says it again. Never run the image as root. |
+| `--memory`, `--pids-limit` | Bound what one container can take. 512 MB and 256 are starting points, Not measured: set them from your own load. |
+| seccomp, AppArmor, SELinux | Keep the runtime's defaults: Docker's default seccomp profile, the `docker-default` AppArmor profile, and the `container_t` SELinux type. The binary needs nothing they deny. Never run it `unconfined`. |
+
+Without a volume, `/data/files` is part of the read-only root. The server does not notice at start: it checks that the directory exists, not that it can write there. It serves, and each upload fails ([KI-21](../product/known-issues.md)).
+
+One-off commands run with the same settings, and need no volume: `docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true --env-file prod.env "$IMAGE@sha256:<digest>" migrate`.
+
+Checked on 2026-12-05 with Docker's defaults:
+
+- **The server:** it ran with the settings above and a volume, and answered 200 on `/health/live` and `/health/ready`.
+- **One-off commands, without a volume:** `migrate` applied the migrations, and `grant-role` got through startup to its own error.
+- **Not checked:** AppArmor and SELinux hosts.
+
+## 3. Run it in Kubernetes
+
+The same settings, as a pod's security context. They meet the `restricted` [Pod Security Standard](https://kubernetes.io/docs/concepts/security/pod-security-standards/), so the namespace can enforce it.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bento
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: bento }
+  template:
+    metadata:
+      labels: { app: bento }
+    spec:
+      # The API never calls Kubernetes.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: bento
+          image: ghcr.io/<owner>/<repo>@sha256:<digest>
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - secretRef: { name: bento }
+          env:
+            # A Job runs `migrate` before each rollout.
+            - name: DATABASE_RUN_MIGRATIONS
+              value: "false"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          readinessProbe:
+            httpGet: { path: /health/ready, port: 8080 }
+          livenessProbe:
+            httpGet: { path: /health/live, port: 8080 }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 512Mi }
+```
+
+- **Files.** With more than one replica, keep files in S3. A volume belongs to one pod, so a file uploaded through one replica would be missing from the others.
+- **Revoked tokens.** With more than one replica, set `CACHE_URL` or `IDENTITY_CACHE_URL`, so that a sign-out reaches every replica ([KI-20](../product/known-issues.md)).
+- **Migrations.** Run `migrate` as a Job, with the same image, digest and security context, before each rollout.
+- **Workers.** A Deployment for `bento work` takes the same spec, with `args: ["work"]` and no probes. `bento work` has no health signal yet.
+- **Unsigned images.** To have the cluster refuse images this workflow did not sign, use an admission policy, such as Sigstore's policy-controller or Kyverno, with the identity from step 1.
+
+## 4. Build it yourself
+
+`docker build -t bento .` builds from the same pinned base images as a release. CI builds and scans the image on every change that can change it. A release, run by a version tag (`git tag v0.1.0 && git push origin v0.1.0`), builds from nothing, scans, publishes and signs ([`release.yml`](../../.github/workflows/release.yml)). The first release of a private repository needs a signing key first: `cosign generate-key-pair github://<owner>/<repo>` stores it in the repository's secrets.

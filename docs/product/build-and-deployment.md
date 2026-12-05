@@ -18,7 +18,7 @@ This guide describes the code at `c615b15`. A project made from the template tak
 
 - **Source.** One Cargo workspace of 38 crates, with `Cargo.lock` committed. Release 0.1.0 is pull requests #1 to #14, then this documentation, #16, then #17, which checks only what a change can affect, merged in order onto `main` ([delivery plan](delivery-plan.md)).
 - **Toolchain.** The latest stable Rust ([`rust-toolchain.toml`](../../rust-toolchain.toml)), edition 2024, and a floor of 1.94.1, which the AWS SDK crates set ([`Cargo.toml`](../../Cargo.toml), [ADR 0023](../adr/0023-minimum-rust-1-94-1.md)). CI checks both, the floor exactly.
-- **Artifacts.** The binary `bento`, from the `server` package, and the image from the [`Dockerfile`](../../Dockerfile). Nothing is published: there is no registry, release workflow, deployment manifest or infrastructure code.
+- **Artifacts.** The binary `bento`, from the `server` package, and the image from the [`Dockerfile`](../../Dockerfile). Since #28, a version tag publishes the image to the GitHub Container Registry, signed, with an SBOM and provenance ([`release.yml`](../../.github/workflows/release.yml), [ADR 0030](../adr/0030-pin-scan-and-sign-the-image.md)). Nothing has been tagged yet. There is no deployment manifest or infrastructure code: [run the image](../guides/run-the-image.md) has examples for Docker and Kubernetes.
 - **Environments.** None: [`docker-compose.yml`](../../docker-compose.yml) is for development. Each project decides, and records here, its hosting and TLS (the image serves plain HTTP on port 8080), registry, environments, probes, backups ([NFR-15](nonfunctional-requirements.md)) and secret store.
 
 ## Build and verification
@@ -36,14 +36,14 @@ The local commands are in the [README](../../README.md) and [testing](../testing
 | Migrations | A package is affected | `cargo xtask migrations --base HEAD^1` on a pull request, `--all` otherwise | No merged migration changes, and each new one follows the [rules](../guides/change-the-database-schema.md) |
 | Test | A package is affected | `cargo test $PACKAGES --locked -- --include-ignored`, with Postgres 18, S3Mock, ElasticMQ, RabbitMQ and Valkey as services | Every test, with each port's contract against every adapter, and the binary against Postgres |
 | Minimum Rust version | A package is affected | `cargo +$MSRV check $PACKAGES --all-targets --locked`, where `MSRV` is the `rust-version` of `Cargo.toml` | It builds on the floor |
-| Docker image | The image is affected | `docker/build-push-action`, with `push: false` | The image builds. Nothing runs, scans or pushes it |
+| Docker image | The image is affected | `docker/build-push-action`, loading the image, then Grype through `anchore/scan-action` | The image builds, and has no high or critical vulnerability with a fix, in Debian's packages or the binary's crates. Nothing runs or pushes it |
 
-- With `--locked`, CI fails if `Cargo.lock` would change. The toolchain and the base images are not pinned, and actions are named by major version.
-- CI has no dependency audit, image scan, SBOM or signature.
+- With `--locked`, CI fails if `Cargo.lock` would change. Since #28, the base images and the Dockerfile's frontend are pinned by digest, and the actions by commit, except dtolnay/rust-toolchain, which has no versions. Dependabot proposes updates. The Rust toolchain of CI's checks still floats.
+- Every job's token can only read. The image scan checks the crates compiled into the binary, not the others, and neither licences nor vulnerabilities below high ([RISK-05](risks.md)). A release adds the SBOM and the signature.
 - On 2026-12-05, `main` had no branch protection and no rulesets, so merging does not require the jobs. A skipped job counts as passed, so protection, once set, must require What changed along with the five others ([RISK-09](risks.md)).
 - The release's evidence comes from a run that checks everything: the push to `main`, or Run workflow on the candidate.
 
-**The image** has two Debian 13 stages (since #18; Debian 12 until [KI-01](known-issues.md) was fixed). The build stage, on `rust:1-slim-trixie`, runs `cargo build --release --locked --package server`. The run stage, on `gcr.io/distroless/cc-debian13:nonroot`, has no shell, runs as user 65532, and holds the binary and an empty `/data/files`. The image sets `APP_HOST=0.0.0.0`, `APP_PORT=8080`, `LOG_FORMAT=json` and `FILES_LOCAL_DIR=/data/files`. Its entrypoint is the binary, in exec form, with no arguments: it serves by default, and receives SIGTERM as PID 1. It holds no `.env` and no secret, and declares no `HEALTHCHECK`. Its size is Not measured.
+**The image** has two Debian 13 stages (since #18; Debian 12 until [KI-01](known-issues.md) was fixed). The build stage, on `rust:1-slim-trixie` pinned by digest, runs `cargo auditable build --release --locked --package server`, which writes the list of the binary's crates into it, for scanners and the SBOM. The run stage, on `gcr.io/distroless/cc-debian13:nonroot`, has no shell, runs as user 65532, and holds the binary and an empty `/data/files`. The image sets `APP_HOST=0.0.0.0`, `APP_PORT=8080`, `LOG_FORMAT=json` and `FILES_LOCAL_DIR=/data/files`. Its entrypoint is the binary, in exec form, with no arguments: it serves by default, and receives SIGTERM as PID 1. It holds no `.env` and no secret, and declares no `HEALTHCHECK`. Its size is Not measured.
 
 ## Deployment procedure
 
@@ -66,7 +66,7 @@ To scale the workers apart, set `APP_RUN_WORKERS=false` on C-SERVE, and run C-WO
 | Step | Action | Expected | Stop if |
 |---|---|---|---|
 | 1. Qualify | On a commit that passed CI, read the changelog, and run `git diff --name-status <deployed>..<new> -- 'modules/*/infrastructure/migrations/*'` | Only `A` lines | An `M` or `D` line, or a migration that the running release cannot work with |
-| 2. Build | `docker build -t <image> .`, with `<image>` named after the commit, and push it | Record the digest | |
+| 2. Build | Tag the commit `vX.Y.Z` and push the tag: [`release.yml`](../../.github/workflows/release.yml) builds, scans, publishes and signs the image. Or `docker build -t <image> .` and push it | A signed digest ([run the image](../guides/run-the-image.md#1-check-the-image)); record it | The scan fails, or the signature does not verify |
 | 3. Configure | Set the [configuration](#configuration-and-data-changes) | | |
 | 4. Back up | Take a backup, or note a restore point | | Migrations, and no restore point |
 | 5. Migrate | `docker run --rm --env-file <env file> <image> migrate` | "migrations applied", and exit status 0 | Exit status 1: the error names the module |
@@ -123,8 +123,9 @@ Once a migration has run, recovery is forward by default. The project's release 
 
 - **Evidence.** CI run 47364609118 passed on `c615b15` (#14) on 2026-12-04, as on each lower pull request (T-06). Its test `the_binary_exports_traces_metrics_and_logs_over_otlp` starts the binary against Postgres, migrating at start, and gets 200 from both probes. Shutdown: T-09, run locally, since CI ends the binary with SIGKILL. Deployment and rollback: NOT RUN.
 - **Findings, open for the Maintainer** (the stop and rollout questions are also in the [PRD](prd.md#open-questions-and-decision)):
-  - the base images and Rust are not pinned ([`Dockerfile`](../../Dockerfile));
-  - CI has no audit, scan, SBOM or signature, and `main` does not require its jobs ([`ci.yml`](../../.github/workflows/ci.yml));
+  - CI checks no licences, and no crate outside the binary, and `main` does not require its jobs ([`ci.yml`](../../.github/workflows/ci.yml));
+  - the release workflow has never run, since nothing is tagged ([`release.yml`](../../.github/workflows/release.yml));
+  - a read-only `FILES_LOCAL_DIR` passes the check at start, and uploads then fail ([KI-21](known-issues.md));
   - readiness does not fail before the listener closes ([`main.rs`](../../server/src/main.rs#L347));
   - `bento work` has no health signal ([`main.rs`](../../server/src/main.rs#L292));
   - telemetry carries the version, not the commit ([`main.rs`](../../server/src/main.rs#L101-L102));
@@ -140,6 +141,6 @@ N/A: the template has no platform. Each project writes this per environment, fro
 
 ## Completion check
 
-- [ ] Build inputs and release identity are reproducible and traceable. The toolchain and the base images float, and there is no tag yet.
+- [ ] Build inputs and release identity are reproducible and traceable. The image's base images and the actions are pinned, and a release is signed with its provenance, but there is no tag yet, and CI's Rust toolchain floats.
 - [x] Deployment steps include prerequisites, expected results, and stop conditions.
 - [ ] Migration risks, verification, and recovery are documented and exercised where applicable. Nothing is deployed, so nothing is exercised.

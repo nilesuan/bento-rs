@@ -46,6 +46,7 @@
 | NFR-15 | Recovery | No target. All state is in Postgres and, where configured, the blob store and the broker | Each project sets its RTO and RPO | Not measured ([runbook](runbook.md)) | The project |
 | NFR-16 | Capacity and cost | No target. An idle worker polls its queue about once a second, a cost on SQS of some 2.6 million requests a month per idle instance | Each project sets its budget | Not measured ([guide](../guides/run-work-in-the-background.md#choosing-the-queue)) | The project |
 | NFR-17 | Supportability | Every command, rule and behaviour change is documented in the same pull request | Every change | The definition of done in [AGENTS.md](../../AGENTS.md#definition-of-done); review | Maintainer |
+| NFR-18 | Security: supply chain | The image is built only from inputs pinned by digest or commit. A change that can change it fails on a high or critical vulnerability that has a fix, in Debian's packages or the binary's crates. A release is published signed, with an SBOM and provenance | Every change that can change the image; every release | CI's Docker image job; the release workflow, which verifies its own signature ([ADR 0030](../adr/0030-pin-scan-and-sign-the-image.md)) | Maintainer |
 
 ## Tradeoffs and constraints
 
@@ -68,6 +69,7 @@
 | NFR-10 | `c615b15`, an Apple M1 laptop, local Postgres | PASS | T-09 in the [test report](test-report.md): `bento serve` and `bento work` each exited 0 within 0.03 seconds of SIGTERM, on 2026-12-05 | Shutdown while a job runs was checked by hand only, in #13 and #14; CI does not test shutdown |
 | NFR-08, NFR-11, NFR-17 | `c615b15` | NOT RUN | Review only | Maintainer, at the release review |
 | NFR-13, NFR-15, NFR-16 | Not applicable to the template | NOT RUN | No targets | The project sets targets and tests them |
+| NFR-18 | #28, GitHub Actions | NOT RUN for a release | The scan runs in each Docker image job ([test report](test-report.md)) | The release workflow runs on the first tag |
 | NFR-14 | Not applicable | N/A | No user interface | The project, if it adds one |
 
 ## Completion check
