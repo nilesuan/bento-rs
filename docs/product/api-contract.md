@@ -92,8 +92,8 @@ The third column is the action that the use case asks for ([what they may do](..
 | `GET /groups/{group}/members` | `groupMembers` | `access:ListGroupMembers` | 200, a page | 404 `access.unknown_group` |
 | `PUT /groups/{group}/members/{id}` | `addGroupMember` | `access:AddGroupMember` | 204 | 404 `access.unknown_group`, `access.unknown_user` |
 | `DELETE /groups/{group}/members/{id}` | `removeGroupMember` | `access:RemoveGroupMember` | 204 | 404 `access.unknown_group` |
-| `PUT /groups/{group}/roles/{role}` | `assignGroupRole` | `access:AssignRole`, with `access:GroupName` | 204 | 404 `access.unknown_group`, `access.unknown_role`; 422 `access.implicit_role` |
-| `DELETE /groups/{group}/roles/{role}` | `revokeGroupRole` | `access:RevokeRole`, with `access:GroupName` | 204 | 404 `access.unknown_group`, `access.unknown_role`; 422 `access.implicit_role` |
+| `PUT /groups/{group}/roles/{role}` | `assignGroupRole` | `access:AssignGroupRole`, with `access:GroupName` | 204 | 404 `access.unknown_group`, `access.unknown_role`; 422 `access.implicit_role` |
+| `DELETE /groups/{group}/roles/{role}` | `revokeGroupRole` | `access:RevokeGroupRole`, with `access:GroupName` | 204 | 404 `access.unknown_group`, `access.unknown_role`; 422 `access.implicit_role` |
 | `PUT /groups/{group}/policies/{policy}` | `attachGroupPolicy` | `access:AttachGroupPolicy` | 204 | 404 `access.unknown_group`, `access.unknown_policy` |
 | `DELETE /groups/{group}/policies/{policy}` | `detachGroupPolicy` | `access:DetachGroupPolicy` | 204 | 404 `access.unknown_group`, `access.unknown_policy` |
 

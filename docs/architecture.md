@@ -243,7 +243,7 @@ Operators: `StringEquals`, `StringNotEquals`, `StringEqualsIgnoreCase`, `StringN
 | `orders:Status` | `PLACED` or `CANCELLED` |
 | `orders:TotalCents` | the order's total, in cents |
 | `access:PolicyName` | the policy being attached to or detached from a role, a group or a user |
-| `access:GroupName` | the group being given a role or losing one; absent when the role is a user's |
+| `access:GroupName` | the group being given a role or losing one, with `access:AssignGroupRole` and `access:RevokeGroupRole` |
 | `files:OwnerId` | the owner of the file, whose files are listed, or who uploads one |
 | `files:ContentType` | the file's media type without parameters, lowercased: `image/png` |
 | `files:Size` | the size of the file's content, in bytes |
@@ -258,11 +258,11 @@ The first five are global: the authorizer sets them, and a use case cannot forge
 | `files` | `UploadFile`, `GetFile` (the record and the content), `ListFiles`, `DeleteFile` | `files:file/<id>` |
 | `features` | `ListFeatures`, `UpdateFeature`, `ListEnabledFeatures` | `features:feature/<name>` |
 | `jobs` | `ListDeadJobs`, `GetDeadJob`, `RetryDeadJob`, `DeleteDeadJob` | `jobs:dead-job/<id>` |
-| `access` | `ListPolicies`, `GetPolicy`, `PutPolicy`, `DeletePolicy`, `ListRoles`, `PutRole`, `DeleteRole`, `AttachRolePolicy`, `DetachRolePolicy`, `AssignRole`, `RevokeRole`, `ListUserRoles`, `ListGroups`, `PutGroup`, `DeleteGroup`, `ListGroupMembers`, `AddGroupMember`, `RemoveGroupMember`, `AttachGroupPolicy`, `DetachGroupPolicy`, `ListUserGroups`, `ListUserPolicies`, `AttachUserPolicy`, `DetachUserPolicy` | `access:policy/<name>`, `access:role/<name>`, `access:group/<name>`; the `User` actions act on `users:user/<id>` |
+| `access` | `ListPolicies`, `GetPolicy`, `PutPolicy`, `DeletePolicy`, `ListRoles`, `PutRole`, `DeleteRole`, `AttachRolePolicy`, `DetachRolePolicy`, `AssignRole`, `RevokeRole`, `ListUserRoles`, `AssignGroupRole`, `RevokeGroupRole`, `ListGroups`, `PutGroup`, `DeleteGroup`, `ListGroupMembers`, `AddGroupMember`, `RemoveGroupMember`, `AttachGroupPolicy`, `DetachGroupPolicy`, `ListUserGroups`, `ListUserPolicies`, `AttachUserPolicy`, `DetachUserPolicy` | `access:policy/<name>`, `access:role/<name>`, `access:group/<name>`; the `User` actions act on `users:user/<id>` |
 
 - **Modules declare what they can be asked.** Each module lists its actions, resource types and condition keys, and the policies it ships, in `domain/src/authorization.rs` (`MODULE_ACCESS`), with the policy documents in `domain/policies/`. A policy is checked against these lists when it is written: an unknown action, resource type or condition key is a 422 (`access.invalid_policy`) that names the statement.
 - **Roles** are held by users and by groups. Every signed-in user also holds `authenticated`, and every caller without a token `anonymous`; nobody, and no group, can be given or lose these two.
-- **Groups** hold users. A member holds the group's roles, and the group's policies apply to it. Groups do not nest, and none ships with the code. Giving a role to a group takes `access:AssignRole` on the role, as giving it to a user does. Adding a member gives them everything the group holds.
+- **Groups** hold users. A member holds the group's roles, and the group's policies apply to it. Groups do not nest, and none ships with the code. Giving a role to a group takes `access:AssignGroupRole` on the role, not the `access:AssignRole` that gives it to a user, since the group's members, later ones included, all hold it: a policy that lets someone give a role to users does not reach groups. Adding a member gives them everything the group holds.
 - **A policy attached to a user** applies to that user alone. Roles and groups name what people do, and suit most grants; a policy on one user suits an exception.
 
 | Role | Held by | Policies |
@@ -482,8 +482,8 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 | `GET` | `/api/v1/groups/{group}/members?limit&after&before` | `access:ListGroupMembers` | A page of a group's members, the most recently added first ([Lists](#lists)) |
 | `PUT` | `/api/v1/groups/{group}/members/{id}` | `access:AddGroupMember` | Add a user to a group (204) |
 | `DELETE` | `/api/v1/groups/{group}/members/{id}` | `access:RemoveGroupMember` | Take them out (204) |
-| `PUT` | `/api/v1/groups/{group}/roles/{role}` | `access:AssignRole` | Give a group a role (204) |
-| `DELETE` | `/api/v1/groups/{group}/roles/{role}` | `access:RevokeRole` | Take it away (204) |
+| `PUT` | `/api/v1/groups/{group}/roles/{role}` | `access:AssignGroupRole` | Give a group a role (204) |
+| `DELETE` | `/api/v1/groups/{group}/roles/{role}` | `access:RevokeGroupRole` | Take it away (204) |
 | `PUT` | `/api/v1/groups/{group}/policies/{policy}` | `access:AttachGroupPolicy` | Attach a policy to a group (204) |
 | `DELETE` | `/api/v1/groups/{group}/policies/{policy}` | `access:DetachGroupPolicy` | Detach it (204) |
 | `POST` | `/api/v1/orders` | `orders:PlaceOrder`: for yourself | Place an order for the caller |

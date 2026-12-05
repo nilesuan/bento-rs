@@ -39,8 +39,8 @@ use crate::dto::{
 /// - `GET    /api/v1/groups/{group}/members?limit&after&before` its members, the most recently added first (`access:ListGroupMembers`)
 /// - `PUT    /api/v1/groups/{group}/members/{id}` adds a user (`access:AddGroupMember`, 204)
 /// - `DELETE /api/v1/groups/{group}/members/{id}` removes them (`access:RemoveGroupMember`, 204)
-/// - `PUT    /api/v1/groups/{group}/roles/{role}` gives the group a role (`access:AssignRole`, 204)
-/// - `DELETE /api/v1/groups/{group}/roles/{role}` takes it away (`access:RevokeRole`, 204)
+/// - `PUT    /api/v1/groups/{group}/roles/{role}` gives the group a role (`access:AssignGroupRole`, 204)
+/// - `DELETE /api/v1/groups/{group}/roles/{role}` takes it away (`access:RevokeGroupRole`, 204)
 /// - `PUT    /api/v1/groups/{group}/policies/{policy}` attaches a policy (`access:AttachGroupPolicy`, 204)
 /// - `DELETE /api/v1/groups/{group}/policies/{policy}` detaches it (`access:DetachGroupPolicy`, 204)
 pub fn router(use_cases: AccessUseCases) -> Router {

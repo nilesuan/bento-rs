@@ -37,7 +37,8 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 - **Groups, and policies attached to groups and users** (#23, [ADR 0024](docs/adr/0024-groups-and-policies-on-users.md)):
   - groups hold users, and are given roles and policies, which apply to their members from their next request;
   - a policy can be attached to one user, for an exception;
-  - policies can test the caller's groups, with `principal:Group`, and tell a role given to a group from one given to a user, with `access:GroupName`;
+  - giving a role to a group, or taking it away, is `access:AssignGroupRole` or `access:RevokeGroupRole` on the role: a policy that allows `access:AssignRole` gives roles to users only. `access:GroupName` names the group, and `principal:Group` lets policies test the caller's groups;
+  - while the previous release serves, during the rollout or after a rollback, its instances ignore groups and policies attached to users, a deny among them included. Rely on them once no earlier instance serves;
   - `/api/v1/groups`, `/api/v1/users/{id}/groups` and `/api/v1/users/{id}/policies`, and the same over GraphQL. A group's members come a page at a time;
   - every user may list their own groups and policies (`AccessSelfService`).
 

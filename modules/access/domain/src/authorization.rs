@@ -16,6 +16,11 @@ pub const ATTACH_ROLE_POLICY: Action = Action::new("access:AttachRolePolicy");
 pub const DETACH_ROLE_POLICY: Action = Action::new("access:DetachRolePolicy");
 pub const ASSIGN_ROLE: Action = Action::new("access:AssignRole");
 pub const REVOKE_ROLE: Action = Action::new("access:RevokeRole");
+/// Giving a role to a group reaches every member, those who join later
+/// included, so it is an action of its own: a policy that lets someone give
+/// a role to users does not let them give it to a group.
+pub const ASSIGN_GROUP_ROLE: Action = Action::new("access:AssignGroupRole");
+pub const REVOKE_GROUP_ROLE: Action = Action::new("access:RevokeGroupRole");
 pub const LIST_USER_ROLES: Action = Action::new("access:ListUserRoles");
 pub const LIST_GROUPS: Action = Action::new("access:ListGroups");
 pub const PUT_GROUP: Action = Action::new("access:PutGroup");
@@ -35,8 +40,9 @@ pub const LIST_USER_POLICIES: Action = Action::new("access:ListUserPolicies");
 /// some policies but not others.
 pub const POLICY_NAME: ConditionKey = ConditionKey::new("access:PolicyName");
 
-/// The group that `access:AssignRole` gives a role to, or `access:RevokeRole`
-/// takes it from. Missing when the role goes to, or leaves, a user.
+/// The group that `access:AssignGroupRole` gives a role to, or
+/// `access:RevokeGroupRole` takes it from, so that a policy can name the
+/// groups someone may give a role to.
 pub const GROUP_NAME: ConditionKey = ConditionKey::new("access:GroupName");
 
 /// Every policy, for listing.
@@ -113,6 +119,8 @@ pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
         ASSIGN_ROLE,
         REVOKE_ROLE,
         LIST_USER_ROLES,
+        ASSIGN_GROUP_ROLE,
+        REVOKE_GROUP_ROLE,
         LIST_GROUPS,
         PUT_GROUP,
         DELETE_GROUP,
