@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use files_domain::{
     BlobKey, ContentType, File, FileError, FileId, FileInsertNotSaved, FileName, FileRepository,
     OwnerId,
@@ -119,11 +119,8 @@ impl FileRepository for PgFileRepository {
             .build_query_as::<FileRow>()
             .fetch_all(self.db.reader())
             .await
-            .map_err(AppError::internal)?
-            .into_iter()
-            .map(FileRow::into_file)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(page.page(files, sort_key))
+            .map_err(AppError::internal)?;
+        page.try_page(files, FileRow::into_file, sort_key)
     }
 
     async fn delete(&self, id: FileId) -> Result<(), AppError> {
@@ -141,5 +138,7 @@ impl FileRepository for PgFileRepository {
 
 /// A file's place in its owner's list: when it was uploaded, then its id.
 pub(crate) fn sort_key(file: &File) -> TimeAndId {
-    TimeAndId::new(file.created_at(), file.id().as_uuid())
+    // To the microsecond, as Postgres keeps it, so that in memory the list
+    // is in the same order, with the same cursors.
+    TimeAndId::new(file.created_at().trunc_subsecs(6), file.id().as_uuid())
 }

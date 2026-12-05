@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use kernel::{AppError, Page, PageRequest, TimeAndId};
 use orders_domain::{CustomerId, Order, OrderError, OrderId, OrderRepository, OrderStatus};
 use platform::database::{Database, push_page};
@@ -123,15 +123,14 @@ impl OrderRepository for PgOrderRepository {
             .build_query_as::<OrderRow>()
             .fetch_all(self.db.reader())
             .await
-            .map_err(AppError::internal)?
-            .into_iter()
-            .map(OrderRow::into_order)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(page.page(orders, sort_key))
+            .map_err(AppError::internal)?;
+        page.try_page(orders, OrderRow::into_order, sort_key)
     }
 }
 
 /// An order's place in a customer's list: when it was placed, then its id.
 pub(crate) fn sort_key(order: &Order) -> TimeAndId {
-    TimeAndId::new(order.placed_at(), order.id().as_uuid())
+    // To the microsecond, as Postgres keeps it, so that in memory the list
+    // is in the same order, with the same cursors.
+    TimeAndId::new(order.placed_at().trunc_subsecs(6), order.id().as_uuid())
 }
