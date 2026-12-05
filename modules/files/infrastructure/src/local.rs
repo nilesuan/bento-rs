@@ -22,28 +22,38 @@ pub struct LocalBlobStore {
 }
 
 impl LocalBlobStore {
-    /// Creates `dir` if it does not exist, and checks nothing more. Only
-    /// the commands that store files call [`Self::check_writable`]: the
-    /// others must run even where `dir` cannot be written, as in a
-    /// read-only container.
-    pub fn new(dir: impl Into<PathBuf>) -> io::Result<Self> {
-        let dir = dir.into();
-        std::fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+    /// Keeps files in `dir`, and touches nothing yet. Only the commands
+    /// that store files call [`Self::check_writable`], which creates it: the
+    /// others must run even where `dir` cannot be created or written, as in
+    /// a read-only container.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
     }
 
-    /// Writes a small file in the directory, as an upload does, then
-    /// removes it. It fails where an upload would, such as on a read-only
-    /// filesystem, so that a command that stores files can stop when it
-    /// starts, rather than fail at each upload. The file's name starts with
-    /// `.`, as no key's does.
+    /// Creates the directory if it is missing, then does what an upload
+    /// does: writes a small file and waits until it is on disk, removes it,
+    /// and syncs the directory. It fails where an upload would, such as on
+    /// a read-only filesystem or in a directory it cannot read, so that a
+    /// command that stores files can stop when it starts, rather than fail
+    /// at each upload.
+    ///
+    /// The file is a new one, whose name starts with `.`, as no key's does:
+    /// it never truncates or follows what is there, and only a file it made
+    /// is removed.
     pub fn check_writable(&self) -> io::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
         let probe = self.dir.join(format!(".writable.{}.tmp", Uuid::now_v7()));
-        let written = write_synced(&probe, b"bento");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)?;
+        let written = file.write_all(b"bento").and_then(|()| file.sync_all());
+        drop(file);
         let removed = std::fs::remove_file(&probe);
         // When the write failed, its error is the one that matters.
         written?;
-        removed
+        removed?;
+        sync_dir(&self.dir)
     }
 
     fn path(&self, key: &BlobKey) -> PathBuf {
@@ -110,9 +120,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_new_store_touches_nothing_and_the_check_creates_its_directory() {
+        let parent = tempfile::tempdir().expect("a temporary directory");
+        let dir = parent.path().join("files");
+        let store = LocalBlobStore::new(&dir);
+        assert!(!dir.exists(), "new creates nothing");
+
+        store.check_writable().expect("the directory can be made");
+        assert!(dir.is_dir(), "the check creates the directory");
+    }
+
+    #[test]
     fn a_directory_that_can_be_written_passes_and_keeps_nothing() {
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let store = LocalBlobStore::new(dir.path()).expect("a usable directory");
+        let store = LocalBlobStore::new(dir.path());
 
         store
             .check_writable()
@@ -123,25 +144,44 @@ mod tests {
         assert_eq!(left, 0, "the check removes its file");
     }
 
+    /// Checks `dir` with the given mode, back to `0o755` after. `None`
+    /// where the process writes whatever the mode says, as root does:
+    /// there, nothing can be shown.
     #[cfg(unix)]
-    #[test]
-    fn a_directory_that_cannot_be_written_fails() {
+    fn checked_with_mode(mode: u32) -> Option<io::Result<()>> {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let store = LocalBlobStore::new(dir.path()).expect("the directory exists");
-        let mode =
+        let store = LocalBlobStore::new(dir.path());
+        let set =
             |mode| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode));
-        mode(0o555).expect("make the directory read-only");
-        // Root writes whatever the mode says: there, nothing can be shown.
-        let privileged = std::fs::File::create(dir.path().join("root")).is_ok();
+        set(mode).expect("set the directory's mode");
+        let privileged = std::fs::File::create(dir.path().join("root")).is_ok()
+            && std::fs::File::open(dir.path()).is_ok();
         let checked = store.check_writable();
-        mode(0o755).expect("let the directory be removed");
-        if privileged {
-            return;
-        }
+        set(0o755).expect("let the directory be removed");
+        (!privileged).then_some(checked)
+    }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_be_written_fails() {
+        let Some(checked) = checked_with_mode(0o555) else {
+            return;
+        };
         let err = checked.expect_err("a read-only directory fails the check");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    }
+
+    /// An upload syncs the directory after its rename, which opens it for
+    /// reading.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_be_read_fails() {
+        let Some(checked) = checked_with_mode(0o333) else {
+            return;
+        };
+        let err = checked.expect_err("a directory that cannot be read fails the check");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
     }
 }

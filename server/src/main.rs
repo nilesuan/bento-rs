@@ -179,15 +179,13 @@ async fn modules(config: &Config, resources: &Resources) -> anyhow::Result<Modul
 /// read-only container without a volume, so they do not check.
 fn check_file_storage(config: &Config) -> anyhow::Result<()> {
     if let FileStorage::Local { dir } = &config.files.storage {
-        LocalBlobStore::new(dir)
-            .and_then(|store| store.check_writable())
-            .with_context(|| {
-                format!(
-                    "FILES_LOCAL_DIR {} cannot be written. Mount a writable volume there, or \
+        LocalBlobStore::new(dir).check_writable().with_context(|| {
+            format!(
+                "FILES_LOCAL_DIR {} cannot be written. Mount a writable volume there, or \
                      keep files in S3 (FILES_STORAGE=s3)",
-                    dir.display()
-                )
-            })?;
+                dir.display()
+            )
+        })?;
     }
     Ok(())
 }
@@ -258,10 +256,7 @@ fn email_sender(config: &Config) -> anyhow::Result<Arc<dyn EmailSender>> {
 /// changes nothing else; every store passes the same contract.
 fn blob_store(config: &Config) -> anyhow::Result<Arc<dyn BlobStore>> {
     Ok(match &config.files.storage {
-        FileStorage::Local { dir } => Arc::new(
-            LocalBlobStore::new(dir)
-                .with_context(|| format!("creating FILES_LOCAL_DIR {}", dir.display()))?,
-        ),
+        FileStorage::Local { dir } => Arc::new(LocalBlobStore::new(dir)),
         FileStorage::S3(s3) => Arc::new(
             S3BlobStore::from_env(&S3Settings {
                 bucket: s3.bucket.clone(),

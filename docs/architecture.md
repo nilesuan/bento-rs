@@ -594,7 +594,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `MAIL_POSTMARK_STREAM` | `outbound` | Postmark's message stream |
 | `MAIL_FROM` | `no-reply@example.com` | The sender, such as `Shop <no-reply@shop.example>`, on a domain the provider has verified |
 | `FILES_STORAGE` | `local` | Where file contents are kept: `local` (a directory) or `s3` |
-| `FILES_LOCAL_DIR` | `data/files` | The directory, for `local`, created at startup if it is missing. `serve` and `work` do not start unless they can write in it (the Docker image uses `/data/files`: mount a volume there). With more than one instance, it must be shared |
+| `FILES_LOCAL_DIR` | `data/files` | The directory, for `local`. `serve` and `work` create it at startup if it is missing, and do not start unless they can write in it; the other commands neither create it nor write in it (the Docker image uses `/data/files`: mount a volume there). With more than one instance, it must be shared |
 | `FILES_S3_BUCKET` | required for `s3` | The bucket |
 | `FILES_S3_PREFIX` | empty | Put in front of every key, such as `uploads/` |
 | `FILES_S3_ENDPOINT` | unset (AWS) | A service other than AWS that speaks the S3 API: `http://localhost:9090` for the S3Mock of `docker-compose.yml`, or MinIO, Garage, R2 |
