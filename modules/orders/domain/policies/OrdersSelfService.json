@@ -10,7 +10,7 @@
         "orders:ListOrders",
         "orders:CancelOrder"
       ],
-      "Resource": "orders:order/*",
+      "Resource": "urn:bento::orders:order/*",
       "Condition": {
         "StringEquals": { "orders:CustomerId": "${principal:Id}" }
       }

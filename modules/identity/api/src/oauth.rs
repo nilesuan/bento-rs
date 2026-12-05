@@ -1,0 +1,340 @@
+//! The OAuth 2.0 token endpoint, `POST /api/v1/auth/token`: a service
+//! account's client id and secret for an access token, by the client
+//! credentials grant (RFC 6749, section 4.4).
+//!
+//! It speaks OAuth, not this API's dialect: a form-encoded request, and a
+//! response with OAuth's field names and errors (section 5), which OAuth
+//! client libraries expect. Only a server that keeps its own accounts has
+//! it; behind an identity provider it answers `identity.provider_managed`,
+//! as the other `/api/v1/auth` routes do.
+
+use axum::{
+    extract::State,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use identity_application::IdentityUseCases;
+use serde::{Deserialize, Serialize};
+use web::{ApiError, Bytes, Json};
+
+/// The form a client posts. Not `Debug`: it holds the secret.
+#[derive(Default, Deserialize)]
+struct TokenForm {
+    grant_type: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    scope: Option<String>,
+}
+
+/// A successful response (section 5.1). Not `Debug`: it holds the token.
+#[derive(Serialize)]
+struct TokenResponse {
+    access_token: String,
+    token_type: &'static str,
+    expires_in: i64,
+}
+
+/// An error, as the token endpoint reports one (section 5.2).
+#[derive(Debug)]
+struct OAuthError {
+    status: StatusCode,
+    error: &'static str,
+    description: &'static str,
+}
+
+impl OAuthError {
+    fn invalid_request(description: &'static str) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            error: "invalid_request",
+            description,
+        }
+    }
+
+    /// The client could not be authenticated: unknown id, wrong, expired or
+    /// revoked secret, or no credentials at all. Which one is not said.
+    fn invalid_client() -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            error: "invalid_client",
+            description: "the client id or the client secret is wrong, or the secret has \
+                          expired or was revoked",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: &'static str,
+    error_description: &'static str,
+}
+
+impl IntoResponse for OAuthError {
+    fn into_response(self) -> Response {
+        let body = ErrorBody {
+            error: self.error,
+            error_description: self.description,
+        };
+        let mut response = (
+            self.status,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(body),
+        )
+            .into_response();
+        if self.status == StatusCode::UNAUTHORIZED {
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static(r#"Basic realm="bento""#),
+            );
+        }
+        response
+    }
+}
+
+pub(crate) async fn token(
+    State(use_cases): State<IdentityUseCases>,
+    headers: HeaderMap,
+    Bytes(body): Bytes,
+) -> Response {
+    let service_accounts = match use_cases.service_accounts() {
+        Ok(service_accounts) => service_accounts,
+        Err(err) => return ApiError(err).into_response(),
+    };
+    let (client_id, client_secret) = match credentials(&headers, &body) {
+        Ok(credentials) => credentials,
+        Err(err) => return err.into_response(),
+    };
+    match service_accounts
+        .issue_service_token
+        .execute(&client_id, &client_secret)
+        .await
+    {
+        Ok(token) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(TokenResponse {
+                access_token: token.access_token,
+                token_type: "Bearer",
+                expires_in: token.expires_in_secs,
+            }),
+        )
+            .into_response(),
+        Err(err) if err.code() == "identity.invalid_client" => {
+            OAuthError::invalid_client().into_response()
+        }
+        Err(err) => ApiError(err).into_response(),
+    }
+}
+
+/// The client id and secret of the request, read as RFC 6749 lets a client
+/// send them: in an HTTP Basic `Authorization` header (section 2.3.1), or in
+/// the form, but not both.
+fn credentials(headers: &HeaderMap, body: &[u8]) -> Result<(String, String), OAuthError> {
+    let form_encoded = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| {
+            media
+                .trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        });
+    if !form_encoded {
+        return Err(OAuthError::invalid_request(
+            "send the request as application/x-www-form-urlencoded",
+        ));
+    }
+    // A repeated parameter is an error (section 3.2), and so is one the
+    // form cannot hold.
+    let form: TokenForm = serde_urlencoded::from_bytes(body).map_err(|_| {
+        OAuthError::invalid_request("the form is malformed, or repeats a parameter")
+    })?;
+    // A parameter sent without a value counts as left out (section 3.1).
+    let given = |value: Option<String>| value.filter(|value| !value.is_empty());
+    match given(form.grant_type).as_deref() {
+        Some("client_credentials") => {}
+        Some(_) => {
+            return Err(OAuthError {
+                status: StatusCode::BAD_REQUEST,
+                error: "unsupported_grant_type",
+                description: "this endpoint grants client_credentials only",
+            });
+        }
+        None => return Err(OAuthError::invalid_request("grant_type is missing")),
+    }
+    if given(form.scope).is_some() {
+        return Err(OAuthError {
+            status: StatusCode::BAD_REQUEST,
+            error: "invalid_scope",
+            description: "tokens here have no scopes: what a service account may do is \
+                          decided by its policies",
+        });
+    }
+    let (form_id, form_secret) = (given(form.client_id), given(form.client_secret));
+    match basic_credentials(headers)? {
+        Some((id, secret)) => {
+            if form_secret.is_some() {
+                return Err(OAuthError::invalid_request(
+                    "send the client secret one way: in the Authorization header or the form",
+                ));
+            }
+            if form_id.is_some_and(|form_id| form_id != id) {
+                return Err(OAuthError::invalid_request(
+                    "client_id differs from the client id in the Authorization header",
+                ));
+            }
+            Ok((id, secret))
+        }
+        None => match (form_id, form_secret) {
+            (Some(id), Some(secret)) => Ok((id, secret)),
+            _ => Err(OAuthError::invalid_client()),
+        },
+    }
+}
+
+/// The client id and secret in an `Authorization: Basic` header, if the
+/// request has one.
+///
+/// RFC 6749 form-encodes both before they are joined and encoded in base64.
+/// Here client ids are UUIDs and secrets URL-safe base64, which form
+/// encoding leaves as they are, so there is nothing to decode: a value that
+/// would need decoding matches nothing anyway.
+fn basic_credentials(headers: &HeaderMap) -> Result<Option<(String, String)>, OAuthError> {
+    let Some(value) = headers.get(header::AUTHORIZATION) else {
+        return Ok(None);
+    };
+    let decoded = value
+        .to_str()
+        .ok()
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
+        .and_then(|(_, encoded)| STANDARD.decode(encoded.trim()).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(OAuthError::invalid_client)?;
+    let (id, secret) = decoded
+        .split_once(':')
+        .ok_or_else(OAuthError::invalid_client)?;
+    Ok(Some((id.to_owned(), secret.to_owned())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(header::HeaderName, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(name.clone(), HeaderValue::from_str(value).unwrap());
+        }
+        headers
+    }
+
+    const FORM: (header::HeaderName, &str) =
+        (header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+
+    fn basic(id: &str, secret: &str) -> (header::HeaderName, String) {
+        (
+            header::AUTHORIZATION,
+            format!("Basic {}", STANDARD.encode(format!("{id}:{secret}"))),
+        )
+    }
+
+    #[test]
+    fn reads_the_credentials_from_basic_auth_or_the_form() {
+        let (name, value) = basic("an-id", "a-secret");
+        let with_basic = headers(&[FORM, (name, &value)]);
+        let read = |headers: &HeaderMap, body: &str| credentials(headers, body.as_bytes());
+
+        let expected = ("an-id".to_owned(), "a-secret".to_owned());
+        assert_eq!(
+            read(&with_basic, "grant_type=client_credentials").unwrap(),
+            expected
+        );
+        assert_eq!(
+            read(
+                &with_basic,
+                "grant_type=client_credentials&client_id=an-id&scope="
+            )
+            .unwrap(),
+            expected,
+            "the id may be in the form too, and an empty parameter counts as left out"
+        );
+        assert_eq!(
+            read(
+                &headers(&[FORM]),
+                "grant_type=client_credentials&client_id=an-id&client_secret=a-secret"
+            )
+            .unwrap(),
+            expected
+        );
+        let charset = headers(&[(
+            header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded; charset=UTF-8",
+        )]);
+        assert!(
+            read(
+                &charset,
+                "grant_type=client_credentials&client_id=a&client_secret=b"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn refuses_what_oauth_refuses() {
+        let (name, value) = basic("an-id", "a-secret");
+        let with_basic = headers(&[FORM, (name, &value)]);
+        let form = headers(&[FORM]);
+        let error = |headers: &HeaderMap, body: &str| {
+            credentials(headers, body.as_bytes()).unwrap_err().error
+        };
+
+        for (headers, body, expected) in [
+            (
+                &headers(&[]),
+                "grant_type=client_credentials",
+                "invalid_request",
+            ),
+            (&form, "", "invalid_request"),
+            (&form, "grant_type=password", "unsupported_grant_type"),
+            (
+                &form,
+                "grant_type=client_credentials&grant_type=client_credentials",
+                "invalid_request",
+            ),
+            (
+                &with_basic,
+                "grant_type=client_credentials&scope=orders",
+                "invalid_scope",
+            ),
+            (
+                &with_basic,
+                "grant_type=client_credentials&client_secret=a-secret",
+                "invalid_request",
+            ),
+            (
+                &with_basic,
+                "grant_type=client_credentials&client_id=another-id",
+                "invalid_request",
+            ),
+            (&form, "grant_type=client_credentials", "invalid_client"),
+            (
+                &form,
+                "grant_type=client_credentials&client_id=an-id",
+                "invalid_client",
+            ),
+            (
+                &headers(&[FORM, (header::AUTHORIZATION, "Bearer a-token")]),
+                "grant_type=client_credentials",
+                "invalid_client",
+            ),
+            (
+                &headers(&[FORM, (header::AUTHORIZATION, "Basic not base64!")]),
+                "grant_type=client_credentials",
+                "invalid_client",
+            ),
+        ] {
+            assert_eq!(error(headers, body), expected, "{body}");
+        }
+    }
+}

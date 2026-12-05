@@ -16,6 +16,8 @@ argon2.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 jsonwebtoken.workspace = true
+# The list of revoked tokens, through platform's RedisCache.
+redis.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

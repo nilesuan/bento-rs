@@ -374,8 +374,10 @@ pub enum AuthConfig {
 pub struct BuiltinAuthConfig {
     /// Signs access tokens: at least 32 bytes, secret, and the same on
     /// every instance. Changing it signs everyone out of their current
-    /// access token (refresh tokens keep working).
-    pub jwt_secret: String,
+    /// access token (refresh tokens keep working). Every command but
+    /// `migrate` needs it, and checks it when it wires the modules, so
+    /// that a migration job needs only the database.
+    pub jwt_secret: Option<String>,
     /// The `iss` claim of access tokens.
     pub jwt_issuer: String,
     pub access_token_ttl: Duration,
@@ -460,8 +462,8 @@ pub enum MailTransport {
     /// Through an email provider's HTTP API: `mailgun`, `mailchimp`,
     /// `sendgrid`, `postmark` or `resend`.
     Api(MailApiConfig),
-    /// Written to the log instead of sent, links included (`log`).
-    /// Development only.
+    /// Not sent: the log gets each email's recipient and subject, never its
+    /// body (`log`). Development only.
     Log,
 }
 
@@ -686,7 +688,7 @@ impl Config {
             },
             auth: match env.parse_or("AUTH_PROVIDER", "builtin")? {
                 AuthProvider::Builtin => AuthConfig::Builtin(BuiltinAuthConfig {
-                    jwt_secret: env.required("AUTH_JWT_SECRET")?,
+                    jwt_secret: env.optional("AUTH_JWT_SECRET"),
                     jwt_issuer: env.parse_or("AUTH_JWT_ISSUER", "bento")?,
                     access_token_ttl: Duration::from_secs(
                         env.parse_or("AUTH_ACCESS_TOKEN_TTL_SECS", "900")?,
@@ -1215,7 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_database_url_and_the_jwt_secret_are_required() {
+    fn the_defaults_given_a_database_url_and_a_jwt_secret() {
         let config = config(&[("DATABASE_URL", "postgres://localhost/app"), SECRET]).unwrap();
 
         assert_eq!(config.http.addr().to_string(), "127.0.0.1:8080");
@@ -1532,10 +1534,13 @@ mod tests {
             config(&[SECRET]),
             Err(ConfigError::Missing("DATABASE_URL"))
         ));
-        assert!(matches!(
-            config(&[("DATABASE_URL", "postgres://x")]),
-            Err(ConfigError::Missing("AUTH_JWT_SECRET"))
-        ));
+        // Not missing here: `migrate` needs no secret, and the commands
+        // that do check it when they wire the modules.
+        let without_secret = config(&[("DATABASE_URL", "postgres://x")]).unwrap();
+        let AuthConfig::Builtin(auth) = without_secret.auth else {
+            panic!("this server keeps the accounts by default");
+        };
+        assert_eq!(auth.jwt_secret, None);
     }
 
     #[test]

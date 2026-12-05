@@ -15,7 +15,7 @@ pub struct PlaceOrderInput {
 
 /// Places an order for the signed-in user, who becomes its customer.
 ///
-/// Needs `orders:PlaceOrder` on `orders:order/*`. The request carries the
+/// Needs `orders:PlaceOrder` on `urn:bento::orders:order/*`. The request carries the
 /// customer (`orders:CustomerId`) and the total (`orders:TotalCents`), so a
 /// policy can, for example, deny orders over some amount.
 #[derive(Clone)]
@@ -136,7 +136,10 @@ mod tests {
             .await
             .unwrap_err();
 
+        // A signed-in caller whose user is gone: their request cannot be
+        // met as sent, so 422, not 401, which would invite signing in again.
         assert_eq!(err.code(), "orders.unknown_customer");
+        assert_eq!(err.kind(), kernel::ErrorKind::Validation);
     }
 
     #[tokio::test]

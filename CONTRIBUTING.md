@@ -4,13 +4,13 @@ This repository is AI-first: most changes are expected to be written by coding a
 
 ## Before you start
 
-- Read [AGENTS.md](AGENTS.md): commands, rules, recipes and the definition of done. Agents load it automatically.
+- Read [AGENTS.md](AGENTS.md): commands, rules and the definition of done, and the folders that have instructions of their own, such as [modules/AGENTS.md](modules/AGENTS.md), with the recipes for work in a module. Agents read them too.
 - For anything bigger than a small fix, open an issue with the **Task** template first. It asks for a goal, acceptance criteria and what is out of scope. A good issue is the best prompt you can give an agent.
 
 ## Workflow
 
 1. Branch from `main`: `<type>/<short-description>`, for example `feat/order-refunds`.
-2. Make the change, following the recipes in AGENTS.md.
+2. Make the change, following AGENTS.md and the AGENTS.md of each folder you change.
 3. Run the definition-of-done checks locally:
    ```sh
    cargo fmt --all
@@ -34,7 +34,7 @@ CI already checks formatting, lints, tests, the dependency rule and the GraphQL 
 - Do new error codes follow `<module>.<snake_case>`, with no shipped code changed?
 - Is the `server/schema.graphql` diff intended, and backward compatible?
 - Are migrations only added, never edited?
-- Are the docs and AGENTS.md still true?
+- Are the docs and the AGENTS.md files still true?
 
 ## Commits
 

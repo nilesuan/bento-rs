@@ -5,7 +5,7 @@
       "Sid": "ReadAnyUser",
       "Effect": "Allow",
       "Action": ["users:GetUser", "users:ListUsers"],
-      "Resource": "users:user/*"
+      "Resource": "urn:bento::users:user/*"
     }
   ]
 }

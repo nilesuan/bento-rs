@@ -36,7 +36,7 @@ The frequencies below are proposals. The maintainer has not agreed to them yet.
 
 | Activity | Asset or scope | Frequency or trigger | Owner and backup | Procedure | Evidence of completion | Escalation |
 |---|---|---|---|---|---|---|
-| Dependency and vulnerability review | `Cargo.lock`; the base and service images | Monthly and before each release; at once when an advisory names a crate in use | Maintainer; no backup | Read Dependabot's alerts and pull requests, which cover `main`. `cargo update`, which stays within the minimum Rust version. Check a branch's crates against the [RustSec advisories](https://rustsec.org/) with `cargo audit` or `cargo deny`, until CI does it ([risks](risks.md), RISK-05). Read the images' release notes | A pull request of updates, with CI passing | [SECURITY.md](../../SECURITY.md) |
+| Dependency and vulnerability review | `Cargo.lock`; the base and service images | Monthly and before each release; at once when an advisory names a crate in use | Maintainer; no backup | Read Dependabot's alerts and pull requests, which cover `main`. `cargo update`, which stays within the minimum Rust version. Check a branch's crates against the [RustSec advisories](https://rustsec.org/) with `cargo audit` or `cargo deny`: CI's image scan covers only the binary's crates, and high and critical vulnerabilities with a fix ([risks](risks.md), RISK-05). Review and merge Dependabot's weekly pull requests for the base images' digests and the actions' commits ([ADR 0030](../adr/0030-pin-scan-and-sign-the-image.md)), and update the Dockerfile frontend's digest by hand, which Dependabot does not read. Read the images' release notes | A pull request of updates, with CI passing | [SECURITY.md](../../SECURITY.md) |
 | Patching and upgrades | The minimum Rust version; the actions; the service images | The minimum: every six months, or when a fix needs a newer Rust. The rest: before each release | Maintainer; no backup | Raising the minimum takes an ADR, and changes `rust-version` in `Cargo.toml`, which CI's job reads ([ADR 0023](../adr/0023-minimum-rust-1-94-1.md)) | A pull request, with CI passing | None |
 | Backup and recovery exercise | N/A: the template keeps no data, and GitHub holds the repository | None | None | None | None | None |
 | Access, key and certificate review | Who may push to and administer the repository; the GitHub credentials that agents use; the one repository secret, `CLAUDE_CODE_OAUTH_TOKEN`, which the Claude workflows of #15 use (`ci.yml` uses none) | Before each release | Maintainer; no backup | Review the repository's collaborators; revoke unused tokens | A line in [status](status.md) | None |
@@ -60,8 +60,8 @@ The frequencies below are proposals. The maintainer has not agreed to them yet.
 
 | Item | In use | Support | Source | Action and owner |
 |---|---|---|---|---|
-| Runtime base image | `gcr.io/distroless/cc-debian13:nonroot`, since #18 | Updated: distroless publishes only Debian 13 images | [Distroless README](https://github.com/GoogleContainerTools/distroless/blob/main/README.md) | Move with the build base when distroless moves to the next Debian. Maintainer |
-| Build base image | `rust:1-slim-trixie` (Debian 13), since #18 | Regular support until 9 August 2028, then LTS until 30 June 2030 | [Debian trixie](https://www.debian.org/releases/trixie/index.en.html) | Keep both stages on the same Debian release, since the binary needs the glibc it was linked against. Maintainer |
+| Runtime base image | `gcr.io/distroless/base-nossl-debian13:nonroot` since #33 (`cc-debian13` since #18), pinned by digest since #28. libgcc comes from the build image | Updated: distroless publishes only Debian 13 images | [Distroless README](https://github.com/GoogleContainerTools/distroless/blob/main/README.md) | Move with the build base when distroless moves to the next Debian. Maintainer |
+| Build base image | `rust:1-slim-trixie` (Debian 13), since #18, pinned by digest since #28 | Regular support until 9 August 2028, then LTS until 30 June 2030 | [Debian trixie](https://www.debian.org/releases/trixie/index.en.html) | Keep both stages on the same Debian release, since the binary needs the glibc it was linked against. Maintainer |
 | Postgres | 18, the version tested | Until 14 November 2030; Postgres 19 was released on 19 November 2026 and is not tested yet | [PostgreSQL versioning](https://www.postgresql.org/support/versioning/) | Test 19 when a project needs it. Maintainer |
 | RabbitMQ | 4.4.1, the version tested; the adapter needs 4.4 or later | Not checked | None | Check the supported series before each release. Maintainer |
 | Minimum Rust version | 1.94.1, since #21 | The Rust project supports only the latest stable; the minimum is the template's own promise | [ADR 0023](../adr/0023-minimum-rust-1-94-1.md) | Review every six months. Maintainer |
@@ -83,7 +83,7 @@ No schedule has been agreed, so nothing is overdue yet. Review this plan before 
 ## Maintaining delivery agents and controls
 
 Agents write most of the changes ([AI-assisted delivery](ai-assisted-delivery.md)).
-- **Context:** [AGENTS.md](../../AGENTS.md) is the agents' context. It changes in the same pull request as any command, rule or layout that it describes. Its commands were last run on `c615b15`, on 2026-12-05 ([test report](test-report.md)).
+- **Context:** the AGENTS.md files are the agents' context: [the root's](../../AGENTS.md), and those of the folders it lists. Each changes in the same pull request as any command, rule or layout that it describes. The root's commands were last run on `c615b15`, on 2026-12-05 ([test report](test-report.md)).
 - **Versions:** the agent's model and tool versions are not pinned. When they are known, the pull request records them. That is a limitation of the evidence.
 - **Access:** the agent acts with the GitHub credentials of the machine it runs on. Review them before each release, and revoke what is unused.
 - **Stopping:** the maintainer stops the session. Revoking the GitHub token stops whatever else is still running.
@@ -94,7 +94,7 @@ N/A: the template has no AI features.
 
 ## Telemetry and AI control maintenance
 
-- **Telemetry:** OpenTelemetry's crates are released together. Upgrade them together, and check the semantic conventions when they change. Keep metric attributes to few values ([AGENTS.md](../../AGENTS.md)). Each project reviews its own telemetry's use, cost and retention ([observability plan](observability-plan.md)).
+- **Telemetry:** OpenTelemetry's crates are released together. Upgrade them together, and check the semantic conventions when they change. Keep metric attributes to few values ([modules/AGENTS.md](../../modules/AGENTS.md#record-what-happens)). Each project reviews its own telemetry's use, cost and retention ([observability plan](observability-plan.md)).
 - **AI controls:** N/A: there are no AI features.
 
 ## Vulnerability and security operations loop

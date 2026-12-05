@@ -1,6 +1,6 @@
-//! Adapters for the access domain's ports. `KnownUsers` is answered by the
-//! users module, through a bridge in `server`: this crate depends on no
-//! other module.
+//! Adapters for the access domain's ports. `KnownPrincipals` is answered by
+//! the users and identity modules, through a bridge in `server`: this crate
+//! depends on no other module.
 
 mod memory;
 mod postgres;

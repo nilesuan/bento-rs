@@ -158,17 +158,17 @@ Every `bento` command but `migrate` starts the modules, so it reads the provider
 Users who already exist, from `AUTH_PROVIDER=builtin` or from another provider, have no link to their new identity: their first call would be refused with `users.email_taken`. First run the new release's `bento migrate`, still with the old `AUTH_PROVIDER`, so that `identity.external_identities` exists. Import the users into the provider, then link each identity to its user before switching:
 
 ```sql
-INSERT INTO identity.external_identities (issuer, subject, user_id, linked_at)
-VALUES ('https://securetoken.google.com/my-project', '<their subject at the provider>', '<their id in users.users>', now());
+INSERT INTO identity.external_identities (id, issuer, subject, user_id, linked_at)
+VALUES (uuidv7(), 'https://securetoken.google.com/my-project', '<their subject at the provider>', '<their id in users.users>', now());
 ```
 
-Most providers can import users in bulk and report the subject that each one gets. Some let you choose it: in Firebase, the UID can be the user's ID here. Passwords are stored as Argon2id hashes in `identity.credentials`. Whether a provider can import them varies; if it cannot, users set a new password at the provider.
+`uuidv7()` is Postgres 18's: the link's own key ([ADR 0028](../adr/0028-uuid-primary-keys.md)). Most providers can import users in bulk and report the subject that each one gets. Some let you choose it: in Firebase, the UID can be the user's ID here. Passwords are stored as Argon2id hashes in `identity.credentials`. Whether a provider can import them varies; if it cannot, users set a new password at the provider.
 
 Going back to `builtin` works the other way round: the users are still here, and those without a password set one with a password reset (`POST /api/v1/auth/request-password-reset`). Correct their addresses before you switch. An address is copied from the provider once, when the user is created, so one that changed at the provider is stale here, and whoever holds the old address could set the account's password with a reset. Compare `users.users` with the provider's export, and update each address that differs.
 
 ## Tokens are not revoked
 
-The API checks a token by itself, so a token keeps working until it expires, even after its user has signed out or been blocked at the provider. Keep tokens short-lived, an hour or less, as Firebase's and Cognito's are by default. Roles and policies, by contrast, apply from the next request.
+The API checks a provider's token by itself, so the token keeps working until it expires, even after its user has signed out or been blocked at the provider. The tokens this server signs are different: their sessions can be ended, which stops them at once ([ADR 0026](../adr/0026-revoke-access-tokens.md)). Keep tokens short-lived, an hour or less, as Firebase's and Cognito's are by default. Roles and policies, by contrast, apply from the next request.
 
 ## Keys and outages
 
@@ -195,5 +195,5 @@ End-to-end tests start the app against `identity_infrastructure::testing::FakePr
 ## Not included
 
 - More than one provider at a time, or a provider and passwords together. One provider can bring many: Firebase, Auth0, Cognito and Okta sign people in with Google, Apple, GitHub or SAML themselves.
-- Tokens that name no user, such as machine-to-machine (client credentials) tokens. They are refused only because they carry no email address: the API cannot tell them from a user's token otherwise. Don't add an email claim to them at the provider (with a mapper, a hook or an action), or each client becomes a user.
+- Tokens that name no user, such as machine-to-machine (client credentials) tokens. They are refused only because they carry no email address: the API cannot tell them from a user's token otherwise. Don't add an email claim to them at the provider (with a mapper, a hook or an action), or each client becomes a user. This server's own service accounts are unavailable behind a provider too, so programs cannot call the API yet ([call the API from another service](call-the-api-from-another-service.md#behind-an-identity-provider)).
 - Copying profile changes from the provider, and removing users whom the provider deleted.

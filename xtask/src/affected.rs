@@ -24,7 +24,10 @@ use std::{
     process::Command,
 };
 
-use crate::metadata::{Metadata, cargo_metadata};
+use crate::{
+    agents,
+    metadata::{Metadata, cargo_metadata},
+};
 
 /// Files that every build reads: a change to one affects every package. An
 /// entry that ends in `/` stands for everything in that directory.
@@ -43,6 +46,12 @@ const EVERYTHING: &[&str] = &[
 
 /// Files that the image's build reads, besides the packages.
 const IMAGE_FILES: &[&str] = &["Dockerfile", ".dockerignore"];
+
+/// Instructions for coding agents, which any folder may hold
+/// ([ADR 0031](../../docs/adr/0031-instructions-per-folder.md)). No build
+/// reads them, even inside a package: only the architecture test of
+/// [`TOOLING`] does.
+const AGENT_FILES: &[&str] = &[agents::AGENTS, agents::CLAUDE];
 
 /// The package whose binary the image holds (the Dockerfile builds it).
 const IMAGE_PACKAGE: &str = "server";
@@ -155,6 +164,15 @@ pub fn printable(path: &Path) -> String {
 }
 
 pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
+    if path
+        .file_name()
+        .is_some_and(|name| AGENT_FILES.iter().any(|agent| name == *agent))
+    {
+        return match packages.iter().find(|package| package.name == TOOLING) {
+            Some(tooling) => Owner::Tests(&tooling.name),
+            None => Owner::Nothing,
+        };
+    }
     if matches_any(path, EVERYTHING) {
         return Owner::Everything;
     }
@@ -335,7 +353,7 @@ pub fn changed_files(root: &Path, base: &str) -> Result<Vec<PathBuf>, String> {
     Ok(files.into_iter().collect())
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
         .args(args)
         .current_dir(root)
@@ -558,6 +576,25 @@ mod tests {
             affected.github_output(),
             "packages=\nall=false\nimage=false\n"
         );
+    }
+
+    #[test]
+    fn instructions_for_agents_affect_only_the_check_that_reads_them() {
+        let affected = changing(&[
+            "AGENTS.md",
+            "CLAUDE.md",
+            "modules/AGENTS.md",
+            "server/AGENTS.md",
+            "server/CLAUDE.md",
+            "shared/kernel/AGENTS.md",
+            "xtask/AGENTS.md",
+            ".github/AGENTS.md",
+        ]);
+        assert_eq!(names(&affected), ["xtask"]);
+        assert!(!affected.image);
+
+        let code = changing(&["server/src/AGENTS.rs"]);
+        assert_eq!(names(&code), ["server", "xtask"], "only those two names");
     }
 
     #[test]

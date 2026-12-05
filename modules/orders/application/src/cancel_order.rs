@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::OrderView;
 
-/// Cancels an order. Needs `orders:CancelOrder` on `orders:order/<id>`,
+/// Cancels an order. Needs `orders:CancelOrder` on `urn:bento::orders:order/<id>`,
 /// with the order's facts: customers cancel their own through
 /// `OrdersSelfService`. Fails with `orders.already_cancelled` the second
 /// time.
