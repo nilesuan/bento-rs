@@ -32,6 +32,8 @@ impl ListRoles {
 
 #[cfg(test)]
 mod tests {
+    use access_domain::{Role, RoleName};
+
     use crate::{RoleView, testing::Harness};
 
     #[tokio::test]
@@ -55,6 +57,10 @@ mod tests {
         assert_eq!(
             roles[0],
             RoleView {
+                // A built-in role's id comes from its name.
+                id: Role::built_in(RoleName::parse("admin").unwrap(), "")
+                    .id()
+                    .as_uuid(),
                 name: "admin".to_owned(),
                 description: "Administrators: everything, through AdministratorAccess.".to_owned(),
                 built_in: true,

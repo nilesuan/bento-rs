@@ -2,7 +2,7 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 
-use crate::{AccessError, PolicyDocument};
+use crate::{AccessError, PolicyDocument, PolicyId, id::built_in_id};
 
 /// A policy's name: 1 to 128 letters, digits and `+=,.@_-`, as in IAM.
 /// Built-in ones are PascalCase: `OrdersReadOnlyAccess`.
@@ -51,6 +51,7 @@ pub(crate) fn check_description(description: &str) -> Result<(), AccessError> {
 /// and refuses to change or delete them. Admins create the others.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
+    id: PolicyId,
     name: PolicyName,
     description: String,
     document: PolicyDocument,
@@ -69,6 +70,7 @@ impl Policy {
     ) -> Result<Self, AccessError> {
         check_description(description)?;
         Ok(Self {
+            id: PolicyId::generate(),
             name,
             description: description.to_owned(),
             document,
@@ -78,7 +80,8 @@ impl Policy {
         })
     }
 
-    /// A policy that ships with the code.
+    /// A policy that ships with the code. Its id comes from its name, so
+    /// that it is the same wherever it is installed.
     pub fn built_in(
         name: PolicyName,
         description: &str,
@@ -86,6 +89,7 @@ impl Policy {
         now: DateTime<Utc>,
     ) -> Result<Self, AccessError> {
         Ok(Self {
+            id: PolicyId::from_uuid(built_in_id("policy", name.as_str())),
             built_in: true,
             ..Self::create(name, description, document, now)?
         })
@@ -93,6 +97,7 @@ impl Policy {
 
     /// Rebuilds a policy from storage. For repository adapters only.
     pub fn restore(
+        id: PolicyId,
         name: PolicyName,
         description: String,
         document: PolicyDocument,
@@ -101,6 +106,7 @@ impl Policy {
         updated_at: DateTime<Utc>,
     ) -> Self {
         Self {
+            id,
             name,
             description,
             document,
@@ -144,6 +150,10 @@ impl Policy {
         self.document = document;
         self.updated_at = now;
         true
+    }
+
+    pub fn id(&self) -> PolicyId {
+        self.id
     }
 
     pub fn name(&self) -> &PolicyName {

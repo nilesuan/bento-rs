@@ -73,6 +73,8 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | #21 the minimum Rust is 1.94.1 | `73af94a` | [47421816857](https://github.com/nilesuan/bento-rs/actions/runs/47421816857), 20:45 | 5 of 5 pass, everything checked, on rustc 1.94.1 |
 | #22 rules for changing the database schema | `ceb1a6e` | [47460876209](https://github.com/nilesuan/bento-rs/actions/runs/47460876209), 2026-12-05 01:22 | 6 of 6 pass, the new Migrations job among them |
 | #23 groups, and policies on groups and users | `44b0e55` | [47461513774](https://github.com/nilesuan/bento-rs/actions/runs/47461513774), 2026-12-05 01:28 | 6 of 6 pass |
+| #24 service accounts | `4dacc35` | [47467134695](https://github.com/nilesuan/bento-rs/actions/runs/47467134695), 2026-12-05 | 6 of 6 pass |
+| #25 revoked access tokens | `64b50e2` | [47473172895](https://github.com/nilesuan/bento-rs/actions/runs/47473172895), 2026-12-05 03:33 | 6 of 6 pass |
 
 ## Defects and gaps
 

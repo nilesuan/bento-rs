@@ -5,7 +5,8 @@
 
 use access_domain::{
     CallerPolicies, GrantRepository, Group, GroupName, GroupRepository, Member, Policy,
-    PolicyDocument, PolicyName, PolicyRepository, PolicySource, Role, RoleName, RoleRepository,
+    PolicyDocument, PolicyName, PolicyRepository, PolicySource, Role, RoleId, RoleName,
+    RoleRepository,
 };
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
 use chrono::TimeDelta;
@@ -18,6 +19,7 @@ use uuid::Uuid;
 kernel::contract_tests! {
     checks: [
         policies_round_trip,
+        ids_last_and_a_name_has_one,
         roles_and_attachments,
         assignments,
         the_policies_of_a_caller,
@@ -165,6 +167,92 @@ async fn policies_round_trip(store: &dyn AccessStore) {
     );
 }
 
+/// Every role, policy and group keeps the id it was made with, wherever it
+/// is read from. A name has one id: saving another under it is refused, as
+/// for a request that lost a race to create it, and the stored one stays.
+async fn ids_last_and_a_name_has_one(store: &dyn AccessStore) {
+    let auditor = Role::create(role_name("auditor"), "Reads logs.").expect("a role");
+    let admin = || Role::built_in(role_name("admin"), "Built in.");
+    let team = policy("Team", "orders:GetOrder");
+    let ops = Group::create(group_name("ops"), "Operations.").expect("a group");
+    RoleRepository::save(store, &auditor).await.expect("save");
+    for _ in 0..2 {
+        RoleRepository::save(store, &admin())
+            .await
+            .expect("a built-in has one id, so two instances can install it at once");
+    }
+    PolicyRepository::save(store, &team).await.expect("save");
+    GroupRepository::save(store, &ops).await.expect("save");
+    let (ada, now) = (Uuid::now_v7(), SystemClock.now());
+    store
+        .assign(ada, auditor.name(), now)
+        .await
+        .expect("assign");
+    store
+        .attach_to(ada, team.name(), now)
+        .await
+        .expect("attach");
+    GroupRepository::add_member(store, ops.name(), ada, now)
+        .await
+        .expect("add");
+
+    let roles = RoleRepository::list(store).await.expect("list");
+    let ids: Vec<RoleId> = roles.iter().map(Role::id).collect();
+    assert_eq!(ids, [admin().id(), auditor.id()]);
+    let held = store.roles_of(ada).await.expect("roles of");
+    assert_eq!(
+        held.iter().map(Role::id).collect::<Vec<_>>(),
+        [auditor.id()]
+    );
+    let policies = store.policies_of(ada).await.expect("policies of");
+    assert_eq!(policies, std::slice::from_ref(&team));
+    let groups = store.groups_of(ada).await.expect("groups of");
+    assert_eq!(groups, std::slice::from_ref(&ops));
+    let caller = store
+        .policies_for(Some(ada), &role_name("authenticated"))
+        .await
+        .expect("policies for");
+    assert_eq!(caller.policies, std::slice::from_ref(&team));
+
+    let taken = [
+        RoleRepository::save(
+            store,
+            &Role::create(role_name("auditor"), "Another.").expect("a role"),
+        )
+        .await,
+        PolicyRepository::save(store, &policy("Team", "orders:*")).await,
+        GroupRepository::save(
+            store,
+            &Group::create(group_name("ops"), "Another.").expect("a group"),
+        )
+        .await,
+    ];
+    for result in taken {
+        assert_eq!(
+            result.expect_err("the name is taken").code(),
+            "access.changed_concurrently"
+        );
+    }
+    assert_eq!(
+        RoleRepository::find(store, auditor.name())
+            .await
+            .expect("find"),
+        Some(auditor)
+    );
+    assert_eq!(
+        PolicyRepository::find(store, team.name())
+            .await
+            .expect("find"),
+        Some(team)
+    );
+    assert_eq!(
+        GroupRepository::find(store, ops.name())
+            .await
+            .expect("find"),
+        Some(ops)
+    );
+}
+
 async fn roles_and_attachments(store: &dyn AccessStore) {
     save_roles(store, &["support", "a_team", "ab"]).await;
     let mut built_in = Role::built_in(role_name("admin"), "Built in.");
@@ -193,14 +281,19 @@ async fn roles_and_attachments(store: &dyn AccessStore) {
     let names: Vec<&str> = roles.iter().map(|role| role.name().as_str()).collect();
     assert_eq!(names, ["a_team", "ab", "admin", "support"]);
     assert!(!roles[2].is_built_in());
+    let found = RoleRepository::find(store, &support)
+        .await
+        .expect("find")
+        .expect("saved");
     assert_eq!(
-        RoleRepository::find(store, &support).await.expect("find"),
-        Some(Role::restore(
+        found,
+        Role::restore(
+            found.id(),
             support.clone(),
             "The support role.".to_owned(),
             false,
             vec![read.clone(), write.clone()],
-        ))
+        )
     );
     let unknown_role = store
         .attach(&role_name("wizard"), &read, now)
@@ -372,8 +465,12 @@ async fn groups_with_roles_and_policies(store: &dyn AccessStore) {
     save_policies(store, &["Read", "Write"]).await;
     save_groups(store, &["ops", "a_team", "ab"]).await;
     let (ops, now) = (group_name("ops"), SystemClock.now());
-    let mut renamed = Group::create(ops.clone(), "Operations.").expect("a group");
-    GroupRepository::save(store, &renamed)
+    let mut described = GroupRepository::find(store, &ops)
+        .await
+        .expect("find")
+        .expect("saved");
+    described.describe("Operations.").expect("describe");
+    GroupRepository::save(store, &described)
         .await
         .expect("update");
 
@@ -395,7 +492,8 @@ async fn groups_with_roles_and_policies(store: &dyn AccessStore) {
         .map(|group| group.name().to_string())
         .collect();
     assert_eq!(names, ["a_team", "ab", "ops"]);
-    renamed = Group::restore(
+    let expected = Group::restore(
+        described.id(),
         ops.clone(),
         "Operations.".to_owned(),
         vec![role_name("billing"), role_name("support")],
@@ -403,7 +501,7 @@ async fn groups_with_roles_and_policies(store: &dyn AccessStore) {
     );
     assert_eq!(
         GroupRepository::find(store, &ops).await.expect("find"),
-        Some(renamed),
+        Some(expected),
         "saving again changes the description, and keeps roles and policies"
     );
     for (result, code) in [

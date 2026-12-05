@@ -73,9 +73,9 @@ jobs:
       # $PACKAGES is unquoted so that the shell splits it into arguments.
       - run: cargo clippy $PACKAGES --all-targets --locked -- -D warnings
 
-  # Merged migrations never change, and new ones must keep the running
-  # release working: docs/guides/change-the-database-schema.md. A job of its
-  # own, so that a problem here hides no other result.
+  # Migrations on the default branch never change, and new ones must keep
+  # the running release working: docs/guides/change-the-database-schema.md.
+  # A job of its own, so that a problem here hides no other result.
   migrations:
     name: Migrations
     needs: changes
@@ -84,16 +84,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # As in What changed: the merge commit and its base.
-          fetch-depth: 2
+          # Every branch and its history: a pull request's migrations are
+          # compared with where it left the default branch, even when it
+          # is stacked on another pull request (ADR 0027).
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ needs.changes.outputs.all == 'true' }}
       - name: Check the migrations
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            cargo --locked xtask migrations --base HEAD^1
+            cargo --locked xtask migrations --base "origin/$DEFAULT_BRANCH"
           else
             cargo --locked xtask migrations --all
           fi

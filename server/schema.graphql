@@ -183,6 +183,10 @@ A group of users. Its members hold the roles given to it, and the
 policies attached to it apply to them.
 """
 type Group {
+	"""
+	Never changes. Routes and policies name the group, not its id.
+	"""
+	id: UUID!
 	name: String!
 	description: String!
 	"""
@@ -573,6 +577,10 @@ grammar of AWS IAM. It applies to the roles, groups and users it is
 attached to.
 """
 type Policy {
+	"""
+	Never changes. Routes and policies name the policy, not its id.
+	"""
+	id: UUID!
 	name: String!
 	description: String!
 	"""
@@ -791,6 +799,10 @@ A role: who the policies attached to it apply to. Every signed-in user
 holds `authenticated`, and every anonymous caller `anonymous`.
 """
 type Role {
+	"""
+	Never changes. Routes and policies name the role, not its id.
+	"""
+	id: UUID!
 	name: String!
 	description: String!
 	"""

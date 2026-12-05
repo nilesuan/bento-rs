@@ -36,6 +36,10 @@ pub enum AccessError {
     ImplicitRole,
     #[error("the policy is attached to a role, a group or a user; detach it first")]
     PolicyInUse,
+    /// Another request created a role, a policy or a group of this name
+    /// between this one's lookup and its write: its id is not this one's.
+    #[error("another request created one of this name at the same moment; try again")]
+    ChangedConcurrently,
 }
 
 /// Where the module's error codes are defined. Codes are part of the API:
@@ -71,6 +75,9 @@ impl From<AccessError> for AppError {
             AccessError::BuiltInPolicy => AppError::conflict("access.built_in_policy", message),
             AccessError::ImplicitRole => AppError::validation("access.implicit_role", message),
             AccessError::PolicyInUse => AppError::conflict("access.policy_in_use", message),
+            AccessError::ChangedConcurrently => {
+                AppError::conflict("access.changed_concurrently", message)
+            }
         }
     }
 }

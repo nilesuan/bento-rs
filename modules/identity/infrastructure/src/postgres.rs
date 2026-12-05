@@ -112,9 +112,11 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
     async fn insert(&self, token: &RefreshToken) -> Result<(), AppError> {
         sqlx::query(
             "INSERT INTO identity.refresh_tokens \
-                 (token_hash, session_id, user_id, issued_at, expires_at, used_at, revoked_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                 (id, token_hash, session_id, user_id, issued_at, expires_at, used_at, revoked_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
+        // The row's key; the token is found by its hash (ADR 0028).
+        .bind(Uuid::now_v7())
         .bind(token.hash().as_bytes().as_slice())
         .bind(token.session_id().as_uuid())
         .bind(token.user_id())
@@ -251,9 +253,11 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
     async fn insert(&self, token: &OneTimeToken) -> Result<(), AppError> {
         sqlx::query(
             "INSERT INTO identity.one_time_tokens \
-                 (token_hash, user_id, purpose, issued_at, expires_at, used_at) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+                 (id, token_hash, user_id, purpose, issued_at, expires_at, used_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
+        // The row's key; the token is found by its hash (ADR 0028).
+        .bind(Uuid::now_v7())
         .bind(token.hash().as_bytes().as_slice())
         .bind(token.user_id())
         .bind(purpose_name(token.purpose()))
@@ -358,11 +362,13 @@ impl ExternalIdentityRepository for PgExternalIdentityRepository {
         // A link that exists stays as it is. The no-op update makes
         // RETURNING give its account too.
         sqlx::query_scalar(
-            "INSERT INTO identity.external_identities (issuer, subject, user_id, linked_at) \
-             VALUES ($1, $2, $3, $4) \
+            "INSERT INTO identity.external_identities (id, issuer, subject, user_id, linked_at) \
+             VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT (issuer, subject) DO UPDATE SET issuer = EXCLUDED.issuer \
              RETURNING user_id",
         )
+        // The row's key, kept by a link that exists (ADR 0028).
+        .bind(Uuid::now_v7())
         .bind(&identity.issuer)
         .bind(&identity.subject)
         .bind(user_id)

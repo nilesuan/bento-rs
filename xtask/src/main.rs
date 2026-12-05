@@ -19,9 +19,9 @@ commands:
   migrations      check that merged migrations are unchanged, and that new
                   ones keep the running release working
                   (docs/guides/change-the-database-schema.md)
-    --base <ref>    new and edited migrations are those that differ from
-                    <ref>, from where this branch left it (default:
-                    origin/main)
+    --base <ref>    the branch releases are built from: a migration that
+                    is on it is merged, and never changes; the others are
+                    new (default: origin/main)
     --all           check every migration against the rules, without git
   rename <name>   rename the project: binary, database, URLs and docs";
 
@@ -109,7 +109,7 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
         Ok(found) => found,
         Err(err) => {
             eprintln!(
-                "error: {err}\nPass --base <ref>, the branch the change will be merged into, or --all."
+                "error: {err}\nPass --base <ref>, the branch releases are built from, or --all."
             );
             return ExitCode::FAILURE;
         }
@@ -119,10 +119,10 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
     for path in &changes.edited {
         problems += 1;
         eprintln!(
-            "- {}: this migration is merged already, and merged migrations never change: \
-             a server whose database ran the old one refuses to start, and one that did not \
-             runs something else. Restore it from {base}, and make the change in a new \
-             migration.\n",
+            "- {}: this migration is merged already, on {base}, and merged migrations never \
+             change: a server whose database ran the old one refuses to start, and one that \
+             did not runs something else. Restore it from {base}, and make the change in a \
+             new migration.\n",
             path.display()
         );
     }

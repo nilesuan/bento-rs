@@ -233,15 +233,19 @@ Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat mod
 
   ```sh
   psql "$DATABASE_URL" <<'SQL'
-  WITH admin_roles AS (SELECT role FROM access.role_policies WHERE policy = 'AdministratorAccess')
-  SELECT user_id AS principal, 'role ' || role AS through FROM access.role_assignments
-    WHERE role IN (SELECT role FROM admin_roles)
+  WITH admin AS (SELECT id FROM access.policies WHERE name = 'AdministratorAccess'),
+  admin_roles AS (SELECT rp.role_id FROM access.role_policies rp JOIN admin ON admin.id = rp.policy_id),
+  admin_groups AS (
+    SELECT gr.group_id FROM access.group_roles gr JOIN admin_roles USING (role_id)
+    UNION SELECT gp.group_id FROM access.group_policies gp JOIN admin ON admin.id = gp.policy_id
+  )
+  SELECT a.principal_id AS principal, 'role ' || r.name AS through FROM access.role_assignments a
+    JOIN admin_roles USING (role_id) JOIN access.roles r ON r.id = a.role_id
   UNION ALL
-  SELECT principal_id, 'group ' || group_name FROM access.group_members
-    WHERE group_name IN (SELECT group_name FROM access.group_roles WHERE role IN (SELECT role FROM admin_roles)
-                         UNION SELECT group_name FROM access.group_policies WHERE policy = 'AdministratorAccess')
+  SELECT m.principal_id, 'group ' || g.name FROM access.group_members m
+    JOIN admin_groups USING (group_id) JOIN access.groups g ON g.id = m.group_id
   UNION ALL
-  SELECT principal_id, 'its own policy' FROM access.principal_policies WHERE policy = 'AdministratorAccess';
+  SELECT pp.principal_id, 'its own policy' FROM access.principal_policies pp JOIN admin ON admin.id = pp.policy_id;
   SQL
   ```
 

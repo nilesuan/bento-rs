@@ -100,10 +100,10 @@ The third column is the action that the use case asks for ([what they may do](..
 |---|---|---|---|---|
 | `GET /policies` | `policies` | `access:ListPolicies` | 200 | — |
 | `GET /policies/{name}` | `policy` | `access:GetPolicy` | 200 | 404 `access.unknown_policy` |
-| `PUT /policies/{name}` | `putPolicy` | `access:PutPolicy` | 200, even on create | 409 `access.built_in_policy`; 422 `access.invalid_policy` |
+| `PUT /policies/{name}` | `putPolicy` | `access:PutPolicy` | 200, even on create | 409 `access.built_in_policy`, `access.changed_concurrently`; 422 `access.invalid_policy` |
 | `DELETE /policies/{name}` | `deletePolicy` | `access:DeletePolicy` | 204 | 404 `access.unknown_policy`; 409 `access.policy_in_use`, `access.built_in_policy` |
 | `GET /roles` | `roles` | `access:ListRoles` | 200 | — |
-| `PUT /roles/{role}` | `putRole` | `access:PutRole` | 200 | 409 `access.built_in_role`; 422 `access.invalid_role_name` |
+| `PUT /roles/{role}` | `putRole` | `access:PutRole` | 200 | 409 `access.built_in_role`, `access.changed_concurrently`; 422 `access.invalid_role_name` |
 | `DELETE /roles/{role}` | `deleteRole` | `access:DeleteRole` | 204 | 404 `access.unknown_role`; 409 `access.built_in_role` |
 | `PUT /roles/{role}/policies/{policy}` | `attachRolePolicy` | `access:AttachRolePolicy` | 204 | 404 `access.unknown_role`, `access.unknown_policy` |
 | `DELETE /roles/{role}/policies/{policy}` | `detachRolePolicy` | `access:DetachRolePolicy` | 204 | — |
@@ -122,7 +122,7 @@ The third column is the action that the use case asks for ([what they may do](..
 | `PUT /service-accounts/{id}/policies/{policy}` | `attachServiceAccountPolicy` | `access:AttachUserPolicy` | 204 | 404 `access.unknown_service_account`, `access.unknown_policy` |
 | `DELETE /service-accounts/{id}/policies/{policy}` | `detachServiceAccountPolicy` | `access:DetachUserPolicy` | 204 | 404 `access.unknown_policy` |
 | `GET /groups` | `groups` | `access:ListGroups` | 200 | — |
-| `PUT /groups/{group}` | `putGroup` | `access:PutGroup` | 200, even on create | 422 `access.invalid_group_name` |
+| `PUT /groups/{group}` | `putGroup` | `access:PutGroup` | 200, even on create | 409 `access.changed_concurrently`; 422 `access.invalid_group_name` |
 | `DELETE /groups/{group}` | `deleteGroup` | `access:DeleteGroup` | 204 | 404 `access.unknown_group` |
 | `GET /groups/{group}/members` | `groupMembers` | `access:ListGroupMembers` | 200, a page | 404 `access.unknown_group` |
 | `PUT /groups/{group}/members/{id}` | `addGroupMember` | `access:AddGroupMember`; the id is a user's or a service account's | 204 | 404 `access.unknown_group`, `access.unknown_principal` |
@@ -265,6 +265,7 @@ No route reads an `Idempotency-Key` header.
 | 409 `identity.too_many_client_secrets` | Two secrets already work | Revoke one that is not in use, then create the next | After a revocation |
 | 400 or 401 from `/auth/token`: `invalid_request`, `unsupported_grant_type`, `invalid_scope`, `invalid_client` | OAuth's errors ([service accounts](#service-accounts)) | Fix the request; for `invalid_client`, check the stored secret and alert a person | Never unchanged |
 | 409 `orders.already_cancelled`, `access.built_in_*`, `access.policy_in_use` | The state forbids the change | Read it. Detach a policy before deleting it; built-ins cannot change | After the state changes |
+| 409 `access.changed_concurrently` | Another request created a role, a policy or a group of the same name at the same moment | Try again: the `PUT` then updates it | At once |
 | 500 `internal`; 503 with an empty body | A bug or an outage, logged with its cause; or the timeout | Repeat a read with backoff; check before repeating a write | With backoff |
 
 `identity.invalid_token` (401) never reaches clients, and nor does `identity.invalid_client`: the token endpoint answers OAuth's `invalid_client` in its place.

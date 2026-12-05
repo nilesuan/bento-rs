@@ -22,6 +22,7 @@ mod document;
 mod error;
 mod evaluation;
 mod group;
+mod id;
 mod pattern;
 mod policy;
 mod ports;
@@ -36,6 +37,7 @@ pub use evaluation::{
     Verdict, evaluate,
 };
 pub use group::{Group, GroupName, Member};
+pub use id::{GroupId, PolicyId, RoleId};
 pub use policy::{MAX_DESCRIPTION_CHARS, Policy, PolicyName};
 pub use ports::{
     CallerPolicies, GrantRepository, GroupRepository, KnownPrincipals, PolicyRepository,

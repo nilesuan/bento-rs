@@ -53,8 +53,17 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - while the list cannot answer, requests with a token fail with 500 rather than let a revoked token in.
 
   With more than one instance, a deployment needs `CACHE_URL` or `IDENTITY_CACHE_URL`, on a server set to `maxmemory-policy noeviction` ([KI-18](docs/product/known-issues.md)).
+- **Every primary key is made of UUIDs** (#26, [ADR 0028](docs/adr/0028-uuid-primary-keys.md)):
+  - roles, policies and groups have ids, which their responses carry as `id`, and the tables that link them hold ids, not names. Routes and policies still name them;
+  - refresh and one-time tokens, links to a provider's users, and rollouts have an `id` key, beside the hash, issuer and subject, or feature they are found by;
+  - a built-in role's or policy's id comes from its name, and two requests that create the same name at once get 409 `access.changed_concurrently` for the second;
+  - `cargo xtask migrations` refuses a new table whose primary key is not made of UUIDs.
+
+  The access, identity and features migrations were rewritten in place, since none was on `main` ([ADR 0027](docs/adr/0027-merged-means-on-the-default-branch.md)). A database that ran an earlier version of the stack refuses them: drop the `access`, `identity` and `features` schemas, and migrate again.
 
 ### Changed
+
+- **A migration is merged once it is on `main`** (#26, [ADR 0027](docs/adr/0027-merged-means-on-the-default-branch.md)): CI compares a pull request's migrations with where it left the default branch, as the check does locally, so a pull request stacked on another may still change the migrations that one adds.
 
 - **The minimum Rust version is 1.94.1** (#21), so the AWS SDK crates move to their newest releases, `aws-config` 1.13.4 and `aws-sdk-sqs` 1.123.0 ([ADR 0023](docs/adr/0023-minimum-rust-1-94-1.md)). CI's minimum-version job reads the version from `Cargo.toml`, and is named "Minimum Rust version", without the number. Someone on Rust 1.94.0 runs `rustup update`.
 
