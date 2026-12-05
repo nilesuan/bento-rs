@@ -309,7 +309,8 @@ pub fn migrations() -> [(&'static str, &'static Migrator); 6] {
 }
 
 /// The name of every module, for the configuration to find each one's
-/// database and cache.
-pub fn module_names() -> [&'static str; 6] {
-    migrations().map(|(name, _)| name)
+/// database and cache. A `Vec`, so that only `migrations()` says how many
+/// modules there are.
+pub fn module_names() -> Vec<&'static str> {
+    migrations().iter().map(|(name, _)| *name).collect()
 }

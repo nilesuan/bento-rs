@@ -32,7 +32,7 @@ services:
     environment:
       COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: bento,bento-test
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
 
   # A cache with the Redis protocol, for CACHE_URL=redis://localhost:6379
   # and for the Redis contract tests. Valkey is the open-source (BSD) fork
@@ -40,7 +40,7 @@ services:
   valkey:
     image: valkey/valkey:9-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "valkey-cli", "ping"]
       interval: 5s
