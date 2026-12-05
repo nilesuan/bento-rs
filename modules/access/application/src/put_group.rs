@@ -9,7 +9,7 @@ use kernel::{Actor, AppError, Authorizer};
 use crate::GroupView;
 
 /// Creates a group, or changes the description of an existing one. Needs
-/// `access:PutGroup` on `access:group/<name>`. A new group has no members,
+/// `access:PutGroup` on `urn:bento::access:group/<name>`. A new group has no members,
 /// roles or policies.
 #[derive(Clone)]
 pub struct PutGroup {

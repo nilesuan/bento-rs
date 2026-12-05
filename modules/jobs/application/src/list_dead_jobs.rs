@@ -9,7 +9,7 @@ use kernel::{Actor, AppError, Authorizer, Page, PageRequest};
 use crate::DeadJobView;
 
 /// Lists dead jobs, newest first: all of them, or those of one kind. Needs
-/// `jobs:ListDeadJobs` on `jobs:dead-job/*`, with `jobs:Kind` when only
+/// `jobs:ListDeadJobs` on `urn:bento::jobs:dead-job/*`, with `jobs:Kind` when only
 /// one kind is asked for, so that a policy can cover one module's jobs.
 /// A page of every kind is asked about again with each kind it holds: a
 /// policy that denies one kind denies the page, and the caller asks for
@@ -78,7 +78,7 @@ mod tests {
         assert_eq!(all.items().len(), 1);
         assert!(some.items().is_empty());
         let asked = jobs.authorizer.asked();
-        assert_eq!(asked[0].resource(), "jobs:dead-job/*");
+        assert_eq!(asked[0].resource(), "urn:bento::jobs:dead-job/*");
         assert_eq!(asked[0].values(KIND), None);
         assert_eq!(
             asked[1].values(KIND),

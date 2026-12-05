@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::delete_content::ContentToDelete;
 
 /// Deletes a file: its record, then, in the background, its content. Needs
-/// `files:DeleteFile` on `files:file/<id>`, with the file's facts: users
+/// `files:DeleteFile` on `urn:bento::files:file/<id>`, with the file's facts: users
 /// delete their own through `FilesSelfService`.
 ///
 /// Someone who may read the file but not delete it is told so (403); to

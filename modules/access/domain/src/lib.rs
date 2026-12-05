@@ -3,7 +3,7 @@
 //!
 //! - A **policy** is a JSON document of statements, in the grammar of AWS
 //!   IAM: each statement allows or denies **actions** (`orders:CancelOrder`)
-//!   on **resources** (`orders:order/*`), optionally under **conditions**
+//!   on **resources** (`urn:bento::orders:order/*`), optionally under **conditions**
 //!   (`StringEquals orders:CustomerId ${principal:Id}`).
 //! - A **role** is who policies apply to. Users are given roles; every
 //!   signed-in user also holds `authenticated`, every anonymous caller
@@ -22,9 +22,11 @@ mod document;
 mod error;
 mod evaluation;
 mod group;
+mod id;
 mod pattern;
 mod policy;
 mod ports;
+mod principal;
 mod role;
 
 pub use catalog::Catalog;
@@ -35,8 +37,11 @@ pub use evaluation::{
     Verdict, evaluate,
 };
 pub use group::{Group, GroupName, Member};
+pub use id::{GroupId, PolicyId, RoleId};
 pub use policy::{MAX_DESCRIPTION_CHARS, Policy, PolicyName};
 pub use ports::{
-    CallerPolicies, GroupRepository, KnownUsers, PolicyRepository, PolicySource, RoleRepository,
+    CallerPolicies, GrantRepository, GroupRepository, KnownPrincipals, PolicyRepository,
+    PolicySource, RoleRepository,
 };
+pub use principal::Principal;
 pub use role::{Role, RoleName};

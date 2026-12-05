@@ -19,7 +19,7 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 | GraphQL type name | set explicitly, without the `Dto` suffix | `#[graphql(name = "User")]` |
 | Error code | `<module>.<snake_case>` | `orders.already_cancelled` |
 | Action | `<module>:<VerbNoun>`, a constant in the module's `domain/src/authorization.rs` | `orders:CancelOrder` (`CANCEL_ORDER`) |
-| Resource | `<module>:<type>/<id>`, built by a function in `authorization.rs` | `orders:order/<id>` (`order(id)`) |
+| Resource | a URN, `urn:<app>:<tenant>:<module>:<type>/<id>` with the tenant empty, built with `kernel::urn` by a function in `authorization.rs` | `urn:bento::orders:order/<id>` (`order(id)`) |
 | Condition key | `<module>:<PascalCase>`, a constant in `authorization.rs` | `orders:CustomerId` (`CUSTOMER_ID`) |
 | Feature | `<module>:<PascalCase>`, a constant in the module's `domain/src/features.rs`; never reused | `orders:Reorder` (`REORDER`) |
 | Built-in policy | `<Module><Purpose>`, PascalCase, unique across modules, a JSON file in `domain/policies/` | `OrdersSelfService`, `OrdersReadOnlyAccess` |
@@ -32,17 +32,17 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 
 - Make invalid states unrepresentable. Fields are private; values are created by constructors that validate (`Email::parse`, `Order::place`). `restore` exists only for repository adapters rebuilding stored data.
 - Give anything with rules a value object (`Email`, `UserName`).
-- Identifiers are newtypes over UUIDv7 (`UserId::generate()`), so they sort by creation time.
+- Identifiers are newtypes over UUIDv7 (`UserId::generate()`), so they sort by creation time. Each is its table's primary key: every table's key is made of UUIDs, and what callers look a row up by, such as a role's name, is a unique column beside it ([ADR 0028](adr/0028-uuid-primary-keys.md)). A built-in role's or policy's id is derived from its name instead, so that it is the same everywhere.
 - Time comes from the injected `Clock`; never call `Utc::now()` in domain or application code.
 - Money is an integer number of cents (`i64`).
 - State changes are methods that enforce their rules and return a domain error when they don't hold (`Order::cancel`).
 
 ## Authorization
 
-- A use case that reads or changes data takes `actor: &Actor` as its first argument and asks its `Authorizer` before anything else but a feature check. Transports never decide; they pass `CurrentActor` or `graphql_actor(ctx)` along.
+- A use case that reads or changes data takes `actor: &Actor` as its first argument and asks its `Authorizer` before it returns or changes anything. Only a feature check may come first, and loading the resource when policies test its facts, as `GetOrder` does; nothing else is done with it until the authorizer answers. Transports never decide; they pass `CurrentActor` or `graphql_actor(ctx)` along. The exceptions are identity's flows that prove who the caller is (sign-up, sign-in, sessions, email links, the token endpoint), and use cases that only a bridge or the system calls ([ADR 0033](adr/0033-who-authorizes.md)).
 - Ask about the most specific resource you know: `GET_ORDER.on(order(id))`, not `ALL_ORDERS`, so that policies can name one resource. Add the facts a policy may test with `.with(KEY, value)`; for an entity, give the module a helper that builds the whole request (`on_order(GET_ORDER, &order)`).
 - For data that belongs to someone, use `authorize_or_hide(actor, &request, NotFound)`: callers who may not see it get the resource's 404, so they cannot tell it exists. When someone may see a resource but not change it, a 403 is fine.
-- Take the acting user from the actor (`actor.require_user()?`), never from the request body. A `customerId` in a body would let anyone act for anyone.
+- Take the acting user from the actor (`actor.require_user()?`), never from the request body. A `customerId` in a body would let anyone act for anyone. `require_user` refuses service accounts too, with a 403: use it where the caller must be a person, such as the owner of what it creates. To record who acted, a user or a service account, use `actor.principal_id()`.
 - Who may do what belongs in policies, not in code: no `if actor is admin`. Ownership is a condition (`"orders:CustomerId": "${principal:Id}"`) in a built-in policy attached to `authenticated`.
 - Declare every action, resource type and condition key in `MODULE_ACCESS`; the access module refuses policies that name anything else.
 - Built-in policies are JSON files in `domain/policies/`, registered in `MODULE_ACCESS` with the roles they are attached to (`attach_to`). Changing the file changes the policy at the next startup.

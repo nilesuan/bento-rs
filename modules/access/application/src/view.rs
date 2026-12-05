@@ -6,6 +6,7 @@ use uuid::Uuid;
 /// A policy as use cases return it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyView {
+    pub id: Uuid,
     pub name: String,
     pub description: String,
     /// The document in canonical form: `Version` first, `Statement` an array.
@@ -18,6 +19,7 @@ pub struct PolicyView {
 impl From<&Policy> for PolicyView {
     fn from(policy: &Policy) -> Self {
         Self {
+            id: policy.id().as_uuid(),
             name: policy.name().to_string(),
             description: policy.description().to_owned(),
             document: policy.document().to_value(),
@@ -31,6 +33,7 @@ impl From<&Policy> for PolicyView {
 /// A role as use cases return it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleView {
+    pub id: Uuid,
     pub name: String,
     pub description: String,
     pub built_in: bool,
@@ -41,6 +44,7 @@ pub struct RoleView {
 impl From<&Role> for RoleView {
     fn from(role: &Role) -> Self {
         Self {
+            id: role.id().as_uuid(),
             name: role.name().to_string(),
             description: role.description().to_owned(),
             built_in: role.is_built_in(),
@@ -52,6 +56,7 @@ impl From<&Role> for RoleView {
 /// A group as use cases return it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupView {
+    pub id: Uuid,
     pub name: String,
     pub description: String,
     /// The names of the roles given to it.
@@ -63,6 +68,7 @@ pub struct GroupView {
 impl From<&Group> for GroupView {
     fn from(group: &Group) -> Self {
         Self {
+            id: group.id().as_uuid(),
             name: group.name().to_string(),
             description: group.description().to_owned(),
             roles: group.roles().iter().map(ToString::to_string).collect(),
@@ -71,7 +77,8 @@ impl From<&Group> for GroupView {
     }
 }
 
-/// A member of a group: a user's id, and when they were added.
+/// A member of a group: the id of a user or a service account, and when it
+/// was added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemberView {
     pub id: Uuid,

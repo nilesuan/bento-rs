@@ -1,39 +1,52 @@
 use std::sync::Arc;
 
-use access_domain::{
-    GroupRepository,
-    authorization::{self, LIST_USER_GROUPS},
-};
+use access_domain::{GroupRepository, KnownPrincipals, Principal, authorization::LIST_USER_GROUPS};
 use kernel::{Actor, AppError, Authorizer};
-use uuid::Uuid;
 
 use crate::GroupView;
+use crate::lookup::known_principal;
 
-/// The groups a user is a member of, by name, with their roles and
-/// policies. Needs `access:ListUserGroups` on `users:user/<id>`: the
-/// built-in `AccessSelfService` policy lets every user list their own.
+/// The groups a user or a service account is a member of, by name, with
+/// their roles and policies. Needs `access:ListUserGroups` on the principal,
+/// `urn:bento::users:user/<id>` or `urn:bento::identity:service-account/<id>`: the built-in
+/// `AccessSelfService` policy lets every user list their own.
 #[derive(Clone)]
 pub struct ListUserGroups {
     authorizer: Arc<dyn Authorizer>,
     groups: Arc<dyn GroupRepository>,
+    principals: Arc<dyn KnownPrincipals>,
 }
 
 impl ListUserGroups {
-    pub fn new(authorizer: Arc<dyn Authorizer>, groups: Arc<dyn GroupRepository>) -> Self {
-        Self { authorizer, groups }
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        groups: Arc<dyn GroupRepository>,
+        principals: Arc<dyn KnownPrincipals>,
+    ) -> Self {
+        Self {
+            authorizer,
+            groups,
+            principals,
+        }
     }
 
-    pub async fn execute(&self, actor: &Actor, user_id: Uuid) -> Result<Vec<GroupView>, AppError> {
+    pub async fn execute(
+        &self,
+        actor: &Actor,
+        principal: Principal,
+    ) -> Result<Vec<GroupView>, AppError> {
         self.authorizer
-            .authorize(actor, &LIST_USER_GROUPS.on(authorization::user(user_id)))
+            .authorize(actor, &LIST_USER_GROUPS.on(principal.resource()))
             .await?;
-        let groups = self.groups.groups_of(user_id).await?;
+        known_principal(self.principals.as_ref(), principal).await?;
+        let groups = self.groups.groups_of(principal.id()).await?;
         Ok(groups.iter().map(GroupView::from).collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use access_domain::Principal;
     use kernel::Actor;
 
     use crate::testing::Harness;
@@ -47,7 +60,12 @@ mod tests {
         let ada_id = ada.user_id().unwrap();
         let bob = harness.user_with(&[]).await;
         let admin = harness.user_with(&["admin"]).await;
-        let list = |actor| harness.use_cases.list_user_groups.execute(actor, ada_id);
+        let list = |actor| {
+            harness
+                .use_cases
+                .list_user_groups
+                .execute(actor, Principal::User(ada_id))
+        };
 
         let own: Vec<String> = list(&ada)
             .await

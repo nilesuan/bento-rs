@@ -1,42 +1,55 @@
 use std::sync::Arc;
 
 use access_domain::{
-    PolicyRepository,
-    authorization::{self, LIST_USER_POLICIES},
+    KnownPrincipals, PolicyRepository, Principal, authorization::LIST_USER_POLICIES,
 };
 use kernel::{Actor, AppError, Authorizer};
-use uuid::Uuid;
 
 use crate::PolicyView;
+use crate::lookup::known_principal;
 
-/// The policies attached to a user directly, by name: not those of their
-/// roles or groups. Needs `access:ListUserPolicies` on `users:user/<id>`:
+/// The policies attached to a user or a service account directly, by
+/// name: not those of its roles or groups. Needs `access:ListUserPolicies`
+/// on the principal, `urn:bento::users:user/<id>` or `urn:bento::identity:service-account/<id>`:
 /// the built-in `AccessSelfService` policy lets every user list their own.
 #[derive(Clone)]
 pub struct ListUserPolicies {
     authorizer: Arc<dyn Authorizer>,
     policies: Arc<dyn PolicyRepository>,
+    principals: Arc<dyn KnownPrincipals>,
 }
 
 impl ListUserPolicies {
-    pub fn new(authorizer: Arc<dyn Authorizer>, policies: Arc<dyn PolicyRepository>) -> Self {
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        policies: Arc<dyn PolicyRepository>,
+        principals: Arc<dyn KnownPrincipals>,
+    ) -> Self {
         Self {
             authorizer,
             policies,
+            principals,
         }
     }
 
-    pub async fn execute(&self, actor: &Actor, user_id: Uuid) -> Result<Vec<PolicyView>, AppError> {
+    pub async fn execute(
+        &self,
+        actor: &Actor,
+        principal: Principal,
+    ) -> Result<Vec<PolicyView>, AppError> {
         self.authorizer
-            .authorize(actor, &LIST_USER_POLICIES.on(authorization::user(user_id)))
+            .authorize(actor, &LIST_USER_POLICIES.on(principal.resource()))
             .await?;
-        let policies = self.policies.policies_of(user_id).await?;
+        known_principal(self.principals.as_ref(), principal).await?;
+        let policies = self.policies.policies_of(principal.id()).await?;
         Ok(policies.iter().map(PolicyView::from).collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use access_domain::Principal;
+
     use crate::testing::Harness;
 
     #[tokio::test]
@@ -58,7 +71,7 @@ mod tests {
             harness
                 .use_cases
                 .list_user_policies
-                .execute(actor, ada.user_id().unwrap())
+                .execute(actor, Principal::User(ada.user_id().unwrap()))
         };
 
         let own: Vec<String> = list(&ada)

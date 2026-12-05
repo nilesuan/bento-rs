@@ -1,0 +1,34 @@
+# Keeps the pins of ADR 0030 current: the Dockerfile's base images, by
+# digest, and the workflows' actions, by commit. Each update is a pull
+# request, which CI builds and scans like any other. Security updates skip
+# the cooldown.
+version: 2
+updates:
+  # The `FROM` lines of the Dockerfile. Dependabot does not read its
+  # `# syntax` line: that digest is updated by hand.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    # Three days, so that fixes to Debian's packages arrive soon.
+    cooldown:
+      default-days: 3
+    commit-message:
+      prefix: build
+      include: scope
+
+  # The actions of .github/workflows, in one pull request a week.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # A release that turns out to be compromised is usually caught within
+    # days, as trivy-action's tags were in March 2026.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+      include: scope

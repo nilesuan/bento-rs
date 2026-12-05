@@ -11,7 +11,7 @@ use crate::lookup::{existing_group, existing_policy};
 /// Attaches a policy to a group: it applies to the group's members from
 /// their next request. Attaching it twice changes nothing.
 ///
-/// Needs `access:AttachGroupPolicy` on `access:group/<group>`. The request
+/// Needs `access:AttachGroupPolicy` on `urn:bento::access:group/<group>`. The request
 /// carries `access:PolicyName`, so a policy can let someone attach some
 /// policies but not others.
 #[derive(Clone)]

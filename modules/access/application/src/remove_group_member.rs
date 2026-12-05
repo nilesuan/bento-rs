@@ -9,10 +9,11 @@ use uuid::Uuid;
 
 use crate::lookup::existing_group;
 
-/// Takes a user out of a group. From their next request, they no longer
-/// hold its roles, and its policies no longer apply to them. Removing
-/// someone who is not a member changes nothing. Needs
-/// `access:RemoveGroupMember` on `access:group/<name>`.
+/// Takes a user or a service account out of a group, by its id. From its
+/// next request, it no longer holds the group's roles, and the group's
+/// policies no longer apply to it. Removing a principal that is not a
+/// member changes nothing. Needs `access:RemoveGroupMember` on
+/// `urn:bento::access:group/<name>`.
 #[derive(Clone)]
 pub struct RemoveGroupMember {
     authorizer: Arc<dyn Authorizer>,
@@ -24,13 +25,18 @@ impl RemoveGroupMember {
         Self { authorizer, groups }
     }
 
-    pub async fn execute(&self, actor: &Actor, group: &str, user_id: Uuid) -> Result<(), AppError> {
+    pub async fn execute(
+        &self,
+        actor: &Actor,
+        group: &str,
+        member_id: Uuid,
+    ) -> Result<(), AppError> {
         self.authorizer
             .authorize(actor, &REMOVE_GROUP_MEMBER.on(authorization::group(group)))
             .await?;
         let group = GroupName::parse(group)?;
         existing_group(self.groups.as_ref(), &group).await?;
-        self.groups.remove_member(&group, user_id).await
+        self.groups.remove_member(&group, member_id).await
     }
 }
 

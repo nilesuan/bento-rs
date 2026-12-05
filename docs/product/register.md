@@ -59,7 +59,7 @@ Every document here is owned by the Maintainer and was last reviewed on 2026-12-
 | DOC-27 | Engineering standards | [conventions.md](../conventions.md) | Current | Contributors, agents | With each convention |
 | DOC-28 | Test strategy | [testing.md](../testing.md) | Current | Contributors, agents | When the test approach changes |
 | DOC-29 | Developer guides | [guides/](../guides/) | Current | Contributors, agents | With the code they describe |
-| DOC-30 | Agent context, commands, rules and definition of done | [AGENTS.md](../../AGENTS.md), read by Claude Code through [CLAUDE.md](../../CLAUDE.md) | Current | Agents, contributors | With every command, rule or layout change |
+| DOC-30 | Agent context, commands, rules and definition of done | [AGENTS.md](../../AGENTS.md), and an AGENTS.md in each folder that it lists; Claude Code reads each through the [CLAUDE.md](../../CLAUDE.md) beside it | Current | Agents, contributors | With every command, rule or layout change |
 | DOC-31 | Contribution guide, and pull request and issue templates | [CONTRIBUTING.md](../../CONTRIBUTING.md), [pull request template](../../.github/pull_request_template.md), [issue templates](../../.github/ISSUE_TEMPLATE/) | Current | Contributors | When the process changes |
 | DOC-32 | Repository README, with the environment guide | [README.md](../../README.md), [.env.example](../../.env.example), [docker-compose.yml](../../docker-compose.yml) | Current | Everyone | With each command or setting |
 | DOC-33 | Licence | [LICENSE](../../LICENSE), MIT | Current | Everyone | If the licence changes |

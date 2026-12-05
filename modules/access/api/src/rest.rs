@@ -1,4 +1,4 @@
-use access_application::AccessUseCases;
+use access_application::{AccessUseCases, Principal};
 use axum::{
     Router,
     extract::State,
@@ -37,12 +37,16 @@ use crate::dto::{
 /// - `PUT    /api/v1/groups/{group}` creates a group or changes its description (`access:PutGroup`)
 /// - `DELETE /api/v1/groups/{group}` deletes one (`access:DeleteGroup`, 204)
 /// - `GET    /api/v1/groups/{group}/members?limit&after&before` its members, the most recently added first (`access:ListGroupMembers`)
-/// - `PUT    /api/v1/groups/{group}/members/{id}` adds a user (`access:AddGroupMember`, 204)
-/// - `DELETE /api/v1/groups/{group}/members/{id}` removes them (`access:RemoveGroupMember`, 204)
+/// - `PUT    /api/v1/groups/{group}/members/{id}` adds a user or a service account (`access:AddGroupMember`, 204)
+/// - `DELETE /api/v1/groups/{group}/members/{id}` removes it (`access:RemoveGroupMember`, 204)
 /// - `PUT    /api/v1/groups/{group}/roles/{role}` gives the group a role (`access:AssignGroupRole`, 204)
 /// - `DELETE /api/v1/groups/{group}/roles/{role}` takes it away (`access:RevokeGroupRole`, 204)
 /// - `PUT    /api/v1/groups/{group}/policies/{policy}` attaches a policy (`access:AttachGroupPolicy`, 204)
 /// - `DELETE /api/v1/groups/{group}/policies/{policy}` detaches it (`access:DetachGroupPolicy`, 204)
+///
+/// A service account's roles, groups and policies have the same routes as a
+/// user's, under `/api/v1/service-accounts/{id}`, and need the same actions
+/// on `urn:bento::identity:service-account/<id>`.
 pub fn router(use_cases: AccessUseCases) -> Router {
     Router::new()
         .route("/api/v1/policies", get(list_policies))
@@ -56,17 +60,10 @@ pub fn router(use_cases: AccessUseCases) -> Router {
             "/api/v1/roles/{role}/policies/{policy}",
             put(attach_role_policy).delete(detach_role_policy),
         )
-        .route("/api/v1/users/{id}/roles", get(list_user_roles))
-        .route(
-            "/api/v1/users/{id}/roles/{role}",
-            put(assign_role).delete(revoke_role),
-        )
-        .route("/api/v1/users/{id}/groups", get(list_user_groups))
-        .route("/api/v1/users/{id}/policies", get(list_user_policies))
-        .route(
-            "/api/v1/users/{id}/policies/{policy}",
-            put(attach_user_policy).delete(detach_user_policy),
-        )
+        .merge(principal_routes::<User>("/api/v1/users"))
+        .merge(principal_routes::<ServiceAccount>(
+            "/api/v1/service-accounts",
+        ))
         .route("/api/v1/groups", get(list_groups))
         .route(
             "/api/v1/groups/{group}",
@@ -181,80 +178,126 @@ async fn detach_role_policy(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_user_roles(
+/// What the `{id}` of a route names: a user or a service account.
+trait Holder: 'static {
+    fn principal(id: Uuid) -> Principal;
+}
+
+struct User;
+struct ServiceAccount;
+
+impl Holder for User {
+    fn principal(id: Uuid) -> Principal {
+        Principal::User(id)
+    }
+}
+
+impl Holder for ServiceAccount {
+    fn principal(id: Uuid) -> Principal {
+        Principal::ServiceAccount(id)
+    }
+}
+
+/// The routes of the roles, groups and policies of the principals under
+/// `prefix`, which `H` names.
+fn principal_routes<H: Holder>(prefix: &str) -> Router<AccessUseCases> {
+    Router::new()
+        .route(&format!("{prefix}/{{id}}/roles"), get(list_roles_of::<H>))
+        .route(
+            &format!("{prefix}/{{id}}/roles/{{role}}"),
+            put(assign_role::<H>).delete(revoke_role::<H>),
+        )
+        .route(&format!("{prefix}/{{id}}/groups"), get(list_groups_of::<H>))
+        .route(
+            &format!("{prefix}/{{id}}/policies"),
+            get(list_policies_of::<H>),
+        )
+        .route(
+            &format!("{prefix}/{{id}}/policies/{{policy}}"),
+            put(attach_policy_to::<H>).delete(detach_policy_from::<H>),
+        )
+}
+
+async fn list_roles_of<H: Holder>(
     State(use_cases): State<AccessUseCases>,
     CurrentActor(actor): CurrentActor,
-    Path(user_id): Path<Uuid>,
+    Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Vec<RoleDto>>> {
-    let roles = use_cases.list_user_roles.execute(&actor, user_id).await?;
+    let roles = use_cases
+        .list_user_roles
+        .execute(&actor, H::principal(id))
+        .await?;
     Ok(Json(roles.into_iter().map(RoleDto::from).collect()))
 }
 
-async fn assign_role(
+async fn assign_role<H: Holder>(
     State(use_cases): State<AccessUseCases>,
     CurrentActor(actor): CurrentActor,
-    Path((user_id, role)): Path<(Uuid, String)>,
+    Path((id, role)): Path<(Uuid, String)>,
 ) -> ApiResult<StatusCode> {
     use_cases
         .assign_role
-        .execute(&actor, user_id, &role)
+        .execute(&actor, H::principal(id), &role)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn revoke_role(
+async fn revoke_role<H: Holder>(
     State(use_cases): State<AccessUseCases>,
     CurrentActor(actor): CurrentActor,
-    Path((user_id, role)): Path<(Uuid, String)>,
+    Path((id, role)): Path<(Uuid, String)>,
 ) -> ApiResult<StatusCode> {
     use_cases
         .revoke_role
-        .execute(&actor, user_id, &role)
+        .execute(&actor, H::principal(id), &role)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_user_groups(
+async fn list_groups_of<H: Holder>(
     State(use_cases): State<AccessUseCases>,
     CurrentActor(actor): CurrentActor,
-    Path(user_id): Path<Uuid>,
+    Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Vec<GroupDto>>> {
-    let groups = use_cases.list_user_groups.execute(&actor, user_id).await?;
+    let groups = use_cases
+        .list_user_groups
+        .execute(&actor, H::principal(id))
+        .await?;
     Ok(Json(groups.into_iter().map(GroupDto::from).collect()))
 }
 
-async fn list_user_policies(
+async fn list_policies_of<H: Holder>(
     State(use_cases): State<AccessUseCases>,
     CurrentActor(actor): CurrentActor,
-    Path(user_id): Path<Uuid>,
+    Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Vec<PolicyDto>>> {
     let policies = use_cases
         .list_user_policies
-        .execute(&actor, user_id)
+        .execute(&actor, H::principal(id))
         .await?;
     Ok(Json(policies.into_iter().map(PolicyDto::from).collect()))
 }
 
-async fn attach_user_policy(
+async fn attach_policy_to<H: Holder>(
     State(use_cases): State<AccessUseCases>,
     CurrentActor(actor): CurrentActor,
-    Path((user_id, policy)): Path<(Uuid, String)>,
+    Path((id, policy)): Path<(Uuid, String)>,
 ) -> ApiResult<StatusCode> {
     use_cases
         .attach_user_policy
-        .execute(&actor, user_id, &policy)
+        .execute(&actor, H::principal(id), &policy)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn detach_user_policy(
+async fn detach_policy_from<H: Holder>(
     State(use_cases): State<AccessUseCases>,
     CurrentActor(actor): CurrentActor,
-    Path((user_id, policy)): Path<(Uuid, String)>,
+    Path((id, policy)): Path<(Uuid, String)>,
 ) -> ApiResult<StatusCode> {
     use_cases
         .detach_user_policy
-        .execute(&actor, user_id, &policy)
+        .execute(&actor, H::principal(id), &policy)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -318,11 +361,11 @@ async fn list_group_members(
 async fn add_group_member(
     State(use_cases): State<AccessUseCases>,
     CurrentActor(actor): CurrentActor,
-    Path((group, user_id)): Path<(String, Uuid)>,
+    Path((group, member_id)): Path<(String, Uuid)>,
 ) -> ApiResult<StatusCode> {
     use_cases
         .add_group_member
-        .execute(&actor, &group, user_id)
+        .execute(&actor, &group, member_id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -330,11 +373,11 @@ async fn add_group_member(
 async fn remove_group_member(
     State(use_cases): State<AccessUseCases>,
     CurrentActor(actor): CurrentActor,
-    Path((group, user_id)): Path<(String, Uuid)>,
+    Path((group, member_id)): Path<(String, Uuid)>,
 ) -> ApiResult<StatusCode> {
     use_cases
         .remove_group_member
-        .execute(&actor, &group, user_id)
+        .execute(&actor, &group, member_id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

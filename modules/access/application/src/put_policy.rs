@@ -19,7 +19,7 @@ pub struct PutPolicyInput {
 
 /// Creates a policy, or replaces the description and document of an
 /// existing one; the roles it is attached to get the new document at once.
-/// Needs `access:PutPolicy` on `access:policy/<name>`.
+/// Needs `access:PutPolicy` on `urn:bento::access:policy/<name>`.
 ///
 /// The document must parse, and every action, resource type and condition
 /// key in it must exist, so a typo is an error instead of a statement that
@@ -101,7 +101,7 @@ mod tests {
         let created = put(json!({ "Statement": { "Effect": "Allow", "Action": "orders:GetOrder", "Resource": "*" } }))
             .await
             .unwrap();
-        let replaced = put(json!({ "Statement": [{ "Effect": "Deny", "Action": ["orders:*"], "Resource": "orders:order/*" }] }))
+        let replaced = put(json!({ "Statement": [{ "Effect": "Deny", "Action": ["orders:*"], "Resource": "urn:bento::orders:order/*" }] }))
             .await
             .unwrap();
 
