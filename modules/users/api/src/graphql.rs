@@ -1,8 +1,8 @@
-use async_graphql::{Context, Object, Result};
-use kernel::{ErrorKind, PageRequest};
+use async_graphql::{Context, Object, Result, connection::Connection};
+use kernel::ErrorKind;
 use users_application::UsersUseCases;
 use uuid::Uuid;
-use web::{graphql_actor, graphql_error};
+use web::{connection, graphql_actor, graphql_error, graphql_page};
 
 use crate::dto::UserDto;
 
@@ -50,20 +50,24 @@ impl UsersQuery {
         }
     }
 
-    /// Every user, oldest first. Needs `users:ListUsers`.
+    /// Every user, newest first, a page at a time: the `first` users
+    /// (20, at most 100), older than the user `after` names, or the `last`
+    /// ones, newer than the user `before` names. Needs `users:ListUsers`.
     async fn users(
         &self,
         ctx: &Context<'_>,
-        limit: Option<u32>,
-        offset: Option<u32>,
-    ) -> Result<Vec<UserDto>> {
-        let page = PageRequest::new(limit, offset).map_err(graphql_error)?;
+        first: Option<i32>,
+        after: Option<String>,
+        last: Option<i32>,
+        before: Option<String>,
+    ) -> Result<Connection<String, UserDto>> {
+        let page = graphql_page(first, after, last, before)?;
         let users = self
             .use_cases
             .list_users
             .execute(graphql_actor(ctx), page)
             .await
             .map_err(graphql_error)?;
-        Ok(users.into_iter().map(UserDto::from).collect())
+        Ok(connection(users))
     }
 }

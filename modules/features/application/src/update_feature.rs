@@ -22,7 +22,7 @@ pub struct UpdateFeatureInput {
 
 /// Sets who a feature is on for, replacing what it was: an empty input
 /// turns it off for everyone. Needs `features:UpdateFeature` on
-/// `features:feature/<name>`. It applies from the next request, and is
+/// `urn:bento::features:feature/<name>`. It applies from the next request, and is
 /// logged with who made it.
 #[derive(Clone)]
 pub struct UpdateFeature {
@@ -64,7 +64,7 @@ impl UpdateFeature {
             name: feature.name().to_owned(),
             rollout: Rollout::new(input.everyone, input.percent, input.users)?,
             updated_at: self.clock.now(),
-            updated_by: actor.user_id(),
+            updated_by: actor.principal_id(),
         };
         self.store.save(&state).await?;
         tracing::info!(
@@ -129,7 +129,7 @@ mod tests {
         assert_eq!(stored.rollout.percent(), 10);
         assert_eq!(
             authorizer.asked(),
-            [UPDATE_FEATURE.on("features:feature/orders:Reorder")]
+            [UPDATE_FEATURE.on("urn:bento::features:feature/orders:Reorder")]
         );
     }
 

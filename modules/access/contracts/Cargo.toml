@@ -1,0 +1,17 @@
+[package]
+name = "access-contracts"
+description = "The access module's public interface: the only access crate other modules may depend on."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kernel.workspace = true
+async-trait.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

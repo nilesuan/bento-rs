@@ -10,7 +10,7 @@ use crate::lookup::existing_role;
 
 /// Deletes a role: its holders lose it and its policies are detached (the
 /// policies themselves stay). Needs `access:DeleteRole` on
-/// `access:role/<name>`. Built-in roles cannot be deleted.
+/// `urn:bento::access:role/<name>`. Built-in roles cannot be deleted.
 #[derive(Clone)]
 pub struct DeleteRole {
     authorizer: Arc<dyn Authorizer>,

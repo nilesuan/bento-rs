@@ -1,5 +1,6 @@
-//! Files use cases, one file each.
+//! Files use cases, one file each, and the handlers of the module's jobs.
 
+mod delete_content;
 mod delete_file;
 mod download_file;
 mod get_file;
@@ -9,9 +10,10 @@ mod view;
 
 use std::sync::Arc;
 
-use files_domain::{BlobStore, FileRepository};
-use kernel::{Authorizer, Clock};
+use files_domain::{BlobStore, FileRepository, jobs::DELETE_CONTENT};
+use kernel::{Authorizer, Clock, JobHandler, JobKind, Jobs};
 
+pub use delete_content::DeleteContent;
 pub use delete_file::DeleteFile;
 pub use download_file::DownloadFile;
 pub use get_file::GetFile;
@@ -19,7 +21,8 @@ pub use list_files::ListFiles;
 pub use upload_file::{UploadFile, UploadFileInput};
 pub use view::{FileContent, FileView};
 
-/// Every files use case, cloned into each transport (REST, GraphQL).
+/// Every files use case, cloned into each transport (REST, GraphQL), and
+/// the handlers of the module's jobs.
 #[derive(Clone)]
 pub struct FilesUseCases {
     pub upload_file: UploadFile,
@@ -27,15 +30,18 @@ pub struct FilesUseCases {
     pub download_file: DownloadFile,
     pub list_files: ListFiles,
     pub delete_file: DeleteFile,
+    pub delete_content: DeleteContent,
 }
 
 impl FilesUseCases {
     /// `authorizer` decides what each caller may do: the access module's,
     /// in the server. `blobs` keeps the contents, wherever `server` decided.
+    /// `jobs` queues the module's jobs: the jobs module's, in the server.
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
         files: Arc<dyn FileRepository>,
         blobs: Arc<dyn BlobStore>,
+        jobs: Arc<dyn Jobs>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
@@ -43,8 +49,16 @@ impl FilesUseCases {
             get_file: GetFile::new(authorizer.clone(), files.clone()),
             download_file: DownloadFile::new(authorizer.clone(), files.clone(), blobs.clone()),
             list_files: ListFiles::new(authorizer.clone(), files.clone()),
-            delete_file: DeleteFile::new(authorizer, files, blobs),
+            delete_file: DeleteFile::new(authorizer, files, jobs),
+            delete_content: DeleteContent::new(blobs),
         }
+    }
+
+    /// The handler of each kind of job the module runs, as
+    /// `files_domain::jobs::JOBS` lists them: `server` gives them to the
+    /// worker.
+    pub fn job_handlers(&self) -> Vec<(JobKind, Arc<dyn JobHandler>)> {
+        vec![(DELETE_CONTENT, Arc::new(self.delete_content.clone()))]
     }
 }
 

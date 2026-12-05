@@ -1,12 +1,98 @@
-use async_graphql::{Context, Object, Result};
-use identity_application::{AccountUseCases, IdentityUseCases};
-use web::{graphql_actor, graphql_error};
+use async_graphql::{Context, Object, Result, connection::Connection};
+use identity_application::{AccountUseCases, IdentityUseCases, ServiceAccountUseCases};
+use kernel::ErrorKind;
+use uuid::Uuid;
+use web::{Costly, connection, graphql_actor, graphql_error, graphql_page};
 
-use crate::dto::{ResetPasswordRequest, SessionDto, SignInRequest, SignUpRequest};
+use crate::dto::{
+    ClientSecretDto, CreateClientSecretRequest, CreateServiceAccountRequest, NewClientSecretDto,
+    ResetPasswordRequest, ServiceAccountDto, SessionDto, SignInRequest, SignUpRequest,
+};
+
+/// The identity fields of the GraphQL `Query` root: service accounts. When
+/// an identity provider keeps the accounts, each fails with
+/// `identity.provider_managed`.
+pub struct IdentityQuery {
+    use_cases: IdentityUseCases,
+}
+
+impl IdentityQuery {
+    pub fn new(use_cases: IdentityUseCases) -> Self {
+        Self { use_cases }
+    }
+
+    fn service_account_use_cases(&self) -> Result<&ServiceAccountUseCases> {
+        self.use_cases.service_accounts().map_err(graphql_error)
+    }
+}
+
+#[Object]
+impl IdentityQuery {
+    /// The service accounts, the newest first, a page at a time: the
+    /// `first` ones (20, at most 100), created before the one `after`
+    /// names, or the `last` ones, created after the one `before` names.
+    /// Needs `identity:ListServiceAccounts`.
+    async fn service_accounts(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<i32>,
+        after: Option<String>,
+        last: Option<i32>,
+        before: Option<String>,
+    ) -> Result<Connection<String, ServiceAccountDto>> {
+        let page = graphql_page(first, after, last, before)?;
+        let accounts = self
+            .service_account_use_cases()?
+            .list_service_accounts
+            .execute(graphql_actor(ctx), page)
+            .await
+            .map_err(graphql_error)?;
+        Ok(connection(accounts))
+    }
+
+    /// One service account; null if there is none with this id. Needs
+    /// `identity:GetServiceAccount` on `urn:bento::identity:service-account/<id>`.
+    async fn service_account(
+        &self,
+        ctx: &Context<'_>,
+        id: Uuid,
+    ) -> Result<Option<ServiceAccountDto>> {
+        match self
+            .service_account_use_cases()?
+            .get_service_account
+            .execute(graphql_actor(ctx), id)
+            .await
+        {
+            Ok(account) => Ok(Some(account.into())),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(graphql_error(err)),
+        }
+    }
+
+    /// The client secrets of a service account that work, the newest
+    /// first: never the secrets themselves. Needs
+    /// `identity:ListClientSecrets` on `urn:bento::identity:service-account/<id>`.
+    async fn client_secrets(
+        &self,
+        ctx: &Context<'_>,
+        service_account_id: Uuid,
+    ) -> Result<Vec<ClientSecretDto>> {
+        let secrets = self
+            .service_account_use_cases()?
+            .list_client_secrets
+            .execute(graphql_actor(ctx), service_account_id)
+            .await
+            .map_err(graphql_error)?;
+        Ok(secrets.into_iter().map(ClientSecretDto::from).collect())
+    }
+}
 
 /// The identity fields of the GraphQL `Mutation` root. None needs an
 /// access token except `resendEmailVerification`. When an identity
 /// provider keeps the accounts, each fails with `identity.provider_managed`.
+///
+/// The fields that hash or check a password, or send an email, are
+/// [`Costly`]: an HTTP request runs one of them, as over REST.
 pub struct IdentityMutation {
     use_cases: IdentityUseCases,
 }
@@ -19,11 +105,16 @@ impl IdentityMutation {
     fn accounts(&self) -> Result<&AccountUseCases> {
         self.use_cases.accounts().map_err(graphql_error)
     }
+
+    fn service_account_use_cases(&self) -> Result<&ServiceAccountUseCases> {
+        self.use_cases.service_accounts().map_err(graphql_error)
+    }
 }
 
 #[Object]
 impl IdentityMutation {
     /// Creates an account and signs in. Emails a link to confirm the address.
+    #[graphql(guard = "Costly")]
     async fn sign_up(&self, input: SignUpRequest) -> Result<SessionDto> {
         let session = self
             .accounts()?
@@ -35,6 +126,7 @@ impl IdentityMutation {
     }
 
     /// Starts a session.
+    #[graphql(guard = "Costly")]
     async fn sign_in(&self, input: SignInRequest) -> Result<SessionDto> {
         let session = self
             .accounts()?
@@ -56,7 +148,8 @@ impl IdentityMutation {
         Ok(session.into())
     }
 
-    /// Ends the session the refresh token belongs to. Always true.
+    /// Ends the session the refresh token belongs to, and stops its access
+    /// tokens at once. Always true.
     async fn sign_out(&self, refresh_token: String) -> Result<bool> {
         self.accounts()?
             .sign_out
@@ -79,6 +172,7 @@ impl IdentityMutation {
 
     /// Emails the signed-in user a new link to confirm their address.
     /// Always true.
+    #[graphql(guard = "Costly")]
     async fn resend_email_verification(&self, ctx: &Context<'_>) -> Result<bool> {
         self.accounts()?
             .resend_email_verification
@@ -90,6 +184,7 @@ impl IdentityMutation {
 
     /// Emails a password-reset link, if a user has this address. Always
     /// true, so that nobody can find out which addresses have accounts.
+    #[graphql(guard = "Costly")]
     async fn request_password_reset(&self, email: String) -> Result<bool> {
         self.accounts()?
             .request_password_reset
@@ -101,10 +196,81 @@ impl IdentityMutation {
 
     /// Sets a new password with the token from the reset link and signs out
     /// every session. Always true.
+    #[graphql(guard = "Costly")]
     async fn reset_password(&self, input: ResetPasswordRequest) -> Result<bool> {
         self.accounts()?
             .reset_password
             .execute(input.into())
+            .await
+            .map_err(graphql_error)?;
+        Ok(true)
+    }
+
+    /// Creates a service account, which may do nothing yet but what the
+    /// `service` role allows: give it roles, groups or policies, and a
+    /// client secret. Needs `identity:CreateServiceAccount`.
+    async fn create_service_account(
+        &self,
+        ctx: &Context<'_>,
+        input: CreateServiceAccountRequest,
+    ) -> Result<ServiceAccountDto> {
+        let account = self
+            .service_account_use_cases()?
+            .create_service_account
+            .execute(graphql_actor(ctx), &input.name, &input.description)
+            .await
+            .map_err(graphql_error)?;
+        Ok(account.into())
+    }
+
+    /// Deletes a service account, its client secrets, and what it was
+    /// given. Needs `identity:DeleteServiceAccount` on
+    /// `urn:bento::identity:service-account/<id>`. Always true.
+    async fn delete_service_account(&self, ctx: &Context<'_>, id: Uuid) -> Result<bool> {
+        self.service_account_use_cases()?
+            .delete_service_account
+            .execute(graphql_actor(ctx), id)
+            .await
+            .map_err(graphql_error)?;
+        Ok(true)
+    }
+
+    /// Creates a client secret for a service account, and returns it this
+    /// once. A service account has at most two that work. Needs
+    /// `identity:CreateClientSecret` on `urn:bento::identity:service-account/<id>`,
+    /// which every service account has on itself.
+    async fn create_client_secret(
+        &self,
+        ctx: &Context<'_>,
+        service_account_id: Uuid,
+        input: Option<CreateClientSecretRequest>,
+    ) -> Result<NewClientSecretDto> {
+        let input = input.unwrap_or_default();
+        let secret = self
+            .service_account_use_cases()?
+            .create_client_secret
+            .execute(
+                graphql_actor(ctx),
+                service_account_id,
+                input.expires_in_days,
+            )
+            .await
+            .map_err(graphql_error)?;
+        Ok(secret.into())
+    }
+
+    /// Revokes a client secret: it stops working at once. Needs
+    /// `identity:RevokeClientSecret` on `urn:bento::identity:service-account/<id>`,
+    /// which every service account has on itself. Always true.
+    async fn revoke_client_secret(
+        &self,
+        ctx: &Context<'_>,
+        service_account_id: Uuid,
+        secret_id: Uuid,
+    ) -> Result<bool> {
+        self.service_account_use_cases()?
+            .revoke_client_secret
+            .execute(graphql_actor(ctx), service_account_id, secret_id)
             .await
             .map_err(graphql_error)?;
         Ok(true)

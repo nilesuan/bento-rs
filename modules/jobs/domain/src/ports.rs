@@ -1,0 +1,90 @@
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use kernel::{AppError, Page, PageRequest};
+
+use crate::{ClaimedJob, DeadJob, JobId, QueuedJob};
+
+/// Where jobs wait until a worker runs them. Implemented in
+/// `jobs-infrastructure`: Postgres, SQS and in memory. Every implementation
+/// passes the same contract, `tests/contract.rs`, and promises only what
+/// all of them keep.
+///
+/// A worker claims due jobs, which leases each to it for one try, then
+/// completes the job or gives it back for another try. A job whose lease
+/// runs out first, because its worker stopped, is due again.
+///
+/// Delivery is at least once. A job can run more than once: when it is
+/// pushed twice, when its worker is too slow and finishes after another
+/// worker has claimed it again, or, on SQS, when two claims take it at
+/// once. A queue may ignore what that late worker
+/// does with its claim, or apply it, but never loses the job: a late
+/// `complete` follows a try that succeeded, and a late `retry` at most runs
+/// the job once more.
+#[async_trait]
+pub trait JobQueue: Send + Sync {
+    /// Adds `job`, to be claimed once its `run_at` has come, never before.
+    /// Pushing a job again, under the same id, does not fail, but may run
+    /// it twice.
+    async fn push(&self, job: &QueuedJob) -> Result<(), AppError>;
+
+    /// Takes up to `limit` jobs that are due at `now`, and leases each until
+    /// `lease_until`, when it is due again unless its try has ended. Each
+    /// claim counts as a try, so a job claimed again because its worker
+    /// stopped counts that try too.
+    ///
+    /// A lease keeps other claims away as a rule, not a promise. Postgres
+    /// and memory never hand a leased job to another claim, but a standard
+    /// SQS queue now and then hands one message out twice at once. Two
+    /// workers may then run one job at the same time, and handlers must
+    /// allow it.
+    ///
+    /// Jobs come roughly in the order they fell due, but no queue promises
+    /// it. A claim can take fewer jobs than are due, or none at all, while
+    /// another claim holds them; the worker claims again.
+    async fn claim(
+        &self,
+        now: DateTime<Utc>,
+        lease_until: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Vec<ClaimedJob>, AppError>;
+
+    /// Removes the job: it is done, or it is kept as a dead job. Returns
+    /// `false`, and changes nothing, when the queue knows that the lease
+    /// has run out and another claim holds the job. A queue that cannot
+    /// tell, such as SQS, removes it if it can and returns `true`.
+    async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError>;
+
+    /// Gives the job back, due again at `run_at`, with the `error` of the
+    /// try that failed and the tries made so far.
+    async fn retry(
+        &self,
+        job: &ClaimedJob,
+        run_at: DateTime<Utc>,
+        error: &str,
+    ) -> Result<(), AppError>;
+}
+
+/// Where dead jobs are kept until an admin retries or deletes them.
+/// Implemented in `jobs-infrastructure` (Postgres and in-memory), whatever
+/// queue the jobs ran from.
+#[async_trait]
+pub trait DeadJobRepository: Send + Sync {
+    /// Keeps `job`, in place of a dead job with the same id: one that died
+    /// again after an admin retried it.
+    async fn insert(&self, job: &DeadJob) -> Result<(), AppError>;
+
+    async fn find(&self, id: JobId) -> Result<Option<DeadJob>, AppError>;
+
+    /// A page of dead jobs, newest first: by when they died, then by id
+    /// ([`TimeAndId`](kernel::TimeAndId)). Only those of `kind`, if given.
+    async fn list(&self, kind: Option<&str>, page: PageRequest) -> Result<Page<DeadJob>, AppError>;
+
+    /// Forgets a dead job. Fails with
+    /// [`JobsError::NotFound`](crate::JobsError::NotFound) if there is none.
+    async fn delete(&self, id: JobId) -> Result<(), AppError>;
+
+    /// Forgets `job` if it is still the dead job kept under its id, as
+    /// when it died: one kept since, because the job died again, stays.
+    /// Returns whether it forgot it.
+    async fn forget(&self, job: &DeadJob) -> Result<bool, AppError>;
+}

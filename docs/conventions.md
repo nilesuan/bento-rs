@@ -19,7 +19,7 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 | GraphQL type name | set explicitly, without the `Dto` suffix | `#[graphql(name = "User")]` |
 | Error code | `<module>.<snake_case>` | `orders.already_cancelled` |
 | Action | `<module>:<VerbNoun>`, a constant in the module's `domain/src/authorization.rs` | `orders:CancelOrder` (`CANCEL_ORDER`) |
-| Resource | `<module>:<type>/<id>`, built by a function in `authorization.rs` | `orders:order/<id>` (`order(id)`) |
+| Resource | a URN, `urn:<app>:<tenant>:<module>:<type>/<id>` with the tenant empty, built with `kernel::urn` by a function in `authorization.rs` | `urn:bento::orders:order/<id>` (`order(id)`) |
 | Condition key | `<module>:<PascalCase>`, a constant in `authorization.rs` | `orders:CustomerId` (`CUSTOMER_ID`) |
 | Feature | `<module>:<PascalCase>`, a constant in the module's `domain/src/features.rs`; never reused | `orders:Reorder` (`REORDER`) |
 | Built-in policy | `<Module><Purpose>`, PascalCase, unique across modules, a JSON file in `domain/policies/` | `OrdersSelfService`, `OrdersReadOnlyAccess` |
@@ -32,17 +32,17 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 
 - Make invalid states unrepresentable. Fields are private; values are created by constructors that validate (`Email::parse`, `Order::place`). `restore` exists only for repository adapters rebuilding stored data.
 - Give anything with rules a value object (`Email`, `UserName`).
-- Identifiers are newtypes over UUIDv7 (`UserId::generate()`), so they sort by creation time.
+- Identifiers are newtypes over UUIDv7 (`UserId::generate()`), so they sort by creation time. Each is its table's primary key: every table's key is made of UUIDs, and what callers look a row up by, such as a role's name, is a unique column beside it ([ADR 0028](adr/0028-uuid-primary-keys.md)). A built-in role's or policy's id is derived from its name instead, so that it is the same everywhere.
 - Time comes from the injected `Clock`; never call `Utc::now()` in domain or application code.
 - Money is an integer number of cents (`i64`).
 - State changes are methods that enforce their rules and return a domain error when they don't hold (`Order::cancel`).
 
 ## Authorization
 
-- A use case that reads or changes data takes `actor: &Actor` as its first argument and asks its `Authorizer` before anything else but a feature check. Transports never decide; they pass `CurrentActor` or `graphql_actor(ctx)` along.
+- A use case that reads or changes data takes `actor: &Actor` as its first argument and asks its `Authorizer` before it returns or changes anything. Only a feature check may come first, and loading the resource when policies test its facts, as `GetOrder` does; nothing else is done with it until the authorizer answers. Transports never decide; they pass `CurrentActor` or `graphql_actor(ctx)` along. The exceptions are identity's flows that prove who the caller is (sign-up, sign-in, sessions, email links, the token endpoint), and use cases that only a bridge or the system calls ([ADR 0033](adr/0033-who-authorizes.md)).
 - Ask about the most specific resource you know: `GET_ORDER.on(order(id))`, not `ALL_ORDERS`, so that policies can name one resource. Add the facts a policy may test with `.with(KEY, value)`; for an entity, give the module a helper that builds the whole request (`on_order(GET_ORDER, &order)`).
 - For data that belongs to someone, use `authorize_or_hide(actor, &request, NotFound)`: callers who may not see it get the resource's 404, so they cannot tell it exists. When someone may see a resource but not change it, a 403 is fine.
-- Take the acting user from the actor (`actor.require_user()?`), never from the request body. A `customerId` in a body would let anyone act for anyone.
+- Take the acting user from the actor (`actor.require_user()?`), never from the request body. A `customerId` in a body would let anyone act for anyone. `require_user` refuses service accounts too, with a 403: use it where the caller must be a person, such as the owner of what it creates. To record who acted, a user or a service account, use `actor.principal_id()`.
 - Who may do what belongs in policies, not in code: no `if actor is admin`. Ownership is a condition (`"orders:CustomerId": "${principal:Id}"`) in a built-in policy attached to `authenticated`.
 - Declare every action, resource type and condition key in `MODULE_ACCESS`; the access module refuses policies that name anything else.
 - Built-in policies are JSON files in `domain/policies/`, registered in `MODULE_ACCESS` with the roles they are attached to (`attach_to`). Changing the file changes the policy at the next startup.
@@ -61,9 +61,27 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 - **Domain**: one `thiserror` enum per module (`UserError`). Its `From<UserError> for AppError` impl is the single place that assigns kinds and stable codes.
 - **Application**: return `Result<_, AppError>` and use `?`; domain errors convert automatically.
 - **Infrastructure**: map known database errors to domain errors (a unique violation becomes `UserError::EmailTaken`) and anything unexpected to `AppError::internal(err)`.
-- **API**: REST handlers return `ApiResult<_>` and use `?`. GraphQL resolvers use `.map_err(graphql_error)`. A GraphQL lookup that finds nothing returns `null`, not an error.
+- **API**: REST handlers return `ApiResult<_>` and use `?`. GraphQL resolvers use `.map_err(graphql_error)`. A GraphQL lookup that finds nothing returns `null`, not an error. A field that hashes or checks a password, or sends an email, takes `#[graphql(guard = "Costly")]`, and a second such field in the same HTTP request fails with `graphql.too_many_costly_fields`.
 - **Binary**: `anyhow` is used only in `server/src/main.rs`, for startup failures.
 - `Display` of an `AppError` is safe to show a client; its `Debug` (with the source) is for logs.
+
+## Lists
+
+- A list that grows with use is paged ([ADR 0018](adr/0018-keyset-pagination.md)). Its port method takes a `PageRequest` and returns a `Page<T>`: `async fn list_by_owner(&self, owner_id: OwnerId, page: PageRequest) -> Result<Page<File>, AppError>`. A list that admins write and that stays small, such as roles, may return a `Vec`.
+- Build the `PageRequest` at the edge, with `PageRequest::new(limit, after, before)` in a handler and `web::graphql_page(first, after, last, before)` in a resolver, so that a use case never sees a bad limit or cursor. The use case authorizes first, then turns entities into views with `page.map(…)`.
+- Order a list by a unique key, `kernel::TimeAndId` (its time, then its id), and give both adapters one function for an item's key: `pub(crate) fn sort_key(file: &File) -> TimeAndId`, in `postgres.rs`.
+  - **Postgres:** build the query with `sqlx::QueryBuilder`, end it with `platform::database::push_page(&mut query, &page, ("created_at", "id"), filtered)`, and turn the rows into the page with `page.page(rows, sort_key)`. Read from `reader()` (rule 4).
+  - **In memory:** `page.read(items, crate::postgres::sort_key)`.
+  - **Index:** the filter's columns, then the time, then the id: `(owner_id, created_at, id)`.
+- REST returns `Json(PageDto::new(page))`, with `limit`, `after` and `before` in its query. GraphQL returns `Connection<String, Dto>`, from `web::connection(page)`, with `first`, `after`, `last` and `before`.
+- A list in another order needs a key of its own: a type that implements `CursorKey` (the trait's documentation has an example), unique for each item (end it with the id), with a kind that no other key uses. `push_page` writes the condition for `TimeAndId` only, so the adapter writes its key's, in the same shape.
+
+## Jobs
+
+- Work that can wait, or that must outlast a failure of what it calls, is a job ([ADR 0019](adr/0019-background-jobs.md), [guide](guides/run-work-in-the-background.md)). Never `tokio::spawn` it from a use case or a handler: nothing would retry it, and a restart would lose it.
+- A kind of job is a `kernel::JobKind` in `domain/src/jobs.rs`, named `<module>:<Job>` (`files:DeleteContent`), listed in the module's `JOBS`. Its handler implements `kernel::JobHandler` in the application layer, next to the use cases, and the module's `<Module>UseCases::job_handlers()` lists it.
+- A payload is a small `Serialize` struct of ids and values, never a whole record and never a secret: the job reads what is current when it runs, and admins read the payloads of the jobs that die.
+- Queue a job once the change it follows is saved. A handler is idempotent, acts as `Actor::system()`, and returns `Internal` for what may pass (it is tried again) and any other kind for what never will (it dies at once).
 
 ## Async and traits
 
@@ -77,7 +95,7 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 - Time work worth seeing in a trace with a span: `#[tracing::instrument(skip_all, fields(order_id = %id))]`. Name it after what it does, and put ids in fields.
 - Internal errors are logged once, at the edge, by `shared/web`. Don't log and rethrow. Work outside a request, such as a worker's, logs its own at `ERROR`, with the error as a value, so that error trackers keep its type and causes: `tracing::error!(error = &err as &dyn std::error::Error, "…")`.
 - Metrics use OpenTelemetry's API, in adapters and `server` only. Their attributes take few values, such as an outcome or a route: never an id, an email address or a path.
-- Never log secrets or personal data. Types that hold one write their own `Debug` that redacts it: `DatabaseConfig`, `BuiltinAuthConfig`, `SentryConfig`, `MailTransport`, `MailApiConfig`, `EmailApiSettings`, `Password`, `SecretToken`, `SignInInput`. So do the types that hold an email, whose body may carry a link that verifies an address or resets a password: `EmailMessage`, `QueueEmailInput`, `Email` and `OutgoingEmail` leave the body out. Wire types that carry a password or token do not derive `Debug` at all.
+- Never log secrets or personal data. Types that hold one write their own `Debug` that redacts it: `Endpoint` (each database and cache URL in `DatabaseConfig`), `BuiltinAuthConfig`, `SentryConfig`, `MailTransport`, `MailApiConfig`, `EmailApiSettings`, `Password`, `SecretToken`, `SignInInput`. So do the types that hold an email, whose body may carry a link that verifies an address or resets a password: `EmailMessage`, `QueueEmailInput`, `Email` and `OutgoingEmail` leave the body out. Wire types that carry a password or token do not derive `Debug` at all.
 
 ## Dependencies
 

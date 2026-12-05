@@ -4,10 +4,15 @@
 //! name, type and size), in a [`FileRepository`], and its content, in a
 //! [`BlobStore`]. Content can live in a directory or in S3 without the rest
 //! of the module knowing which: `server` picks the adapter.
+//!
+//! Deleting a file removes its record at once and queues the removal of
+//! its content as a job ([`jobs::DELETE_CONTENT`]), which is tried again
+//! while the store does not answer.
 
 pub mod authorization;
 mod error;
 mod file;
+pub mod jobs;
 mod ports;
 
 pub use error::{FileError, FileInsertNotSaved};

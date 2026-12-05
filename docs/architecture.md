@@ -14,11 +14,12 @@ The [decision records](adr/) explain why each of these choices was made.
 
 | Module | Purpose | Keep it? |
 | --- | --- | --- |
-| `identity` | **Authentication**: sign-up, sign-in, sessions (access and refresh tokens), email verification, password reset. Or an identity provider keeps the accounts (Firebase, Auth0, Cognito, Entra ID, Okta, Keycloak), and identity checks its tokens. Passwords, tokens and links to providers live here; users live in `users`. | Yes: it is the authentication most APIs need. |
-| `access` | **Authorization**: IAM-style policies, the roles they are attached to, and who holds them. Decides what each caller may do. | Yes. |
+| `identity` | **Authentication**: sign-up, sign-in, sessions (access and refresh tokens), email verification, password reset; and service accounts, which programs sign in as, with a client secret. Or an identity provider keeps the accounts (Firebase, Auth0, Cognito, Entra ID, Okta, Keycloak), and identity checks its tokens. Passwords, tokens, service accounts and links to providers live here; users live in `users`. | Yes: it is the authentication most APIs need. |
+| `access` | **Authorization**: IAM-style policies; the roles, groups, users and service accounts they are attached to; who holds each role, and who is in each group. Decides what each caller may do. | Yes. |
 | `features` | **Feature flags**: which features are released, and to whom: everyone, a share of users or named users. Every feature is off until an admin turns it on. | Yes. |
 | `notifications` | Sends messages for other modules: email today, over SMTP or through a provider's API (Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend), with room for SMS and push. An outbox makes delivery reliable. | Yes. |
 | `files` | Files that users upload and download. Records live in Postgres; contents live in a directory or in S3 (`FILES_STORAGE`), behind a port. | Yes, if you store files; delete it otherwise. |
+| `jobs` | **Background jobs**: work that modules queue through `kernel::Jobs`, which a worker runs with a timeout, tries again after longer and longer waits, and keeps for admins to retry or delete when it dies. Jobs wait in Postgres, SQS or RabbitMQ (`JOBS_QUEUE`), behind a port; dead jobs stay in Postgres. | Yes. |
 | `users` | Who the users are: email, name. Other modules refer to users by id. | Usually; extend it. |
 | `orders` | An example business module: private data, ownership, and policies with conditions. | Delete it once you have your own. |
 
@@ -29,9 +30,9 @@ The first three are named after what they manage, not after the verbs "authentic
 | Crate | Role |
 | --- | --- |
 | `server` | The binary and **composition root**: wires modules to adapters, bridges modules to each other, builds the router and the GraphQL schema, owns startup, shutdown and health. |
-| `shared/kernel` | What every module agrees on: `AppError`/`ErrorKind`, `Actor` (who is calling), `Authorizer` (the port that decides what they may do), `FeatureFlags` (the port that says which features are on for them), `Clock`, `PageRequest`. No I/O. |
+| `shared/kernel` | What every module agrees on: `AppError`/`ErrorKind`, `Actor` (who is calling), `Authorizer` (the port that decides what they may do), `FeatureFlags` (the port that says which features are on for them), `Jobs` and `JobHandler` (the port that queues background jobs, and what runs them), `Clock`, and the pages of lists (`PageRequest`, `Page`, `Cursor`). No I/O. |
 | `shared/platform` | Runtime plumbing: configuration, telemetry (stdout, OpenTelemetry, Sentry), each module's database (a writer and a reader) and cache (the `Cache` port, in memory or Redis), and the migration runner. |
-| `shared/web` | Transport helpers: problem-details errors, GraphQL error mapping, extractors, the caller (`CurrentActor`, `graphql_actor`). |
+| `shared/web` | Transport helpers: problem-details errors, GraphQL error mapping, extractors, the caller (`CurrentActor`, `graphql_actor`), and the `Costly` guard. |
 | `modules/<m>/contracts` | What the module offers other modules: traits and plain data types, which only `server`'s bridges use. Optional. |
 | `modules/<m>/domain` | Entities, value objects, rules, domain errors, and the **ports** (traits) the domain needs. |
 | `modules/<m>/application` | Use cases. They orchestrate the domain through ports. |
@@ -114,6 +115,17 @@ Adapters of a port are interchangeable because each passes the same contract: on
 
 The use cases take an `Arc<dyn BlobStore>`, and `server/src/main.rs` builds one from the configuration. Moving from a directory to S3 is a configuration change. Existing contents are not moved for you: a key is the file's name in the directory and the object's name after the prefix in the bucket, so keep the same keys when copying. Pause file mutations on all instances and let in-flight mutations finish. Complete the copy (`aws s3 sync data/files s3://<bucket>/<prefix> --exclude '.*'`), switch all instances to the new store, and only then resume mutations. A download whose content is missing from the active store returns 500, and the log names the missing content. Another store, such as Azure Blob Storage, is one adapter and one more line in the contract's `contract_tests!`; when it passes, it can replace the others ([ADR 0011](adr/0011-file-storage.md)).
 
+Where jobs wait is chosen the same way:
+
+| `JOBS_QUEUE` | Adapter | Jobs wait |
+| --- | --- | --- |
+| `postgres` (default) | `PgJobQueue` | in the jobs module's database |
+| `sqs` | `SqsJobQueue` | as messages in the SQS standard queue `JOBS_SQS_QUEUE_URL`, on AWS or any service with its API (`AWS_ENDPOINT_URL_SQS`) |
+| `rabbitmq` | `RabbitJobQueue` | as messages in the quorum queue `JOBS_RABBITMQ_QUEUE`, on the RabbitMQ 4.4 or later at `JOBS_RABBITMQ_URL` |
+| (tests, `Modules::in_memory`) | `InMemoryJobQueue` | in memory |
+
+Jobs queued in one are not moved to another: after switching, a worker on the old queue runs until it is empty ([guide](guides/run-work-in-the-background.md#switching-queues)). Dead jobs stay in Postgres whatever the queue ([guide](guides/run-work-in-the-background.md#choosing-the-queue)).
+
 Who keeps the accounts is chosen the same way. With `AUTH_PROVIDER=oidc`, identity's `ExternalTokens` port is answered by `OidcTokens`, for whichever provider `AUTH_OIDC_ISSUER` names: moving from Firebase to Cognito, or from Auth0 to Entra ID, changes the configuration and no code. Users who already exist must be linked to their new identities before the switch, or their first call is refused with `users.email_taken` ([guide](guides/use-an-identity-provider.md#bring-existing-users-along)).
 
 So is how email leaves. notifications' `EmailSender` port is answered by `SmtpEmailSender` for `MAIL_TRANSPORT=smtp`, by `ApiEmailSender` for a provider's API (`mailgun`, `mailchimp`, `sendgrid`, `postmark`, `resend`) and by `LogEmailSender` for `log`. `server/src/main.rs` builds the one the configuration names, so moving from Mailgun to Postmark, or from an API to an SMTP relay, changes nothing else ([guide](guides/send-email.md)).
@@ -148,9 +160,10 @@ Every link between modules is a bridge:
 | Module | Needs (its port) | From (the contract) | Bridge, in `server/src/bridges/` |
 | --- | --- | --- | --- |
 | orders | `CustomerDirectory` | `users_contracts::UserDirectory` | `orders::UsersCustomerDirectory` |
-| access | `KnownUsers` | `users_contracts::UserDirectory` | `access::UsersKnownUsers` |
+| access | `KnownPrincipals` | `users_contracts::UserDirectory`, `identity_contracts::ServiceAccountDirectory` | `access::UsersAndServiceAccounts` |
 | identity | `UserAccounts` | `users_contracts::{UserDirectory, UserRegistry}` | `identity::UsersAccounts` |
 | identity | `EmailOutbox` | `notifications_contracts::Notifier` | `identity::NotificationsEmailOutbox` |
+| identity | `PrincipalGrants` | `access_contracts::AccessGrants` | `identity::AccessPrincipalGrants` |
 
 Identity writes its own emails: `EmailIdentityMailer`, in its infrastructure, puts the words and links together and posts the result to identity's `EmailOutbox`, which the bridge hands to the notifications module. A new email changes identity only.
 
@@ -160,7 +173,7 @@ Calls between modules carry no actor: the calling module has already decided tha
 
 ## Security
 
-Authentication (who is calling) happens once per request, at the edge. Authorization (what they may do) happens in the use cases, where the data is, by evaluating the policies of the caller's roles ([ADR 0009](adr/0009-access-module.md)).
+Authentication (who is calling) happens once per request, at the edge. Authorization (what they may do) happens in the use cases, where the data is, by evaluating the policies that apply to the caller: those of its roles, of its groups, and its own ([ADR 0009](adr/0009-access-module.md), [ADR 0024](adr/0024-groups-and-policies-on-users.md)).
 
 ```mermaid
 sequenceDiagram
@@ -175,25 +188,31 @@ sequenceDiagram
     I-->>M: the user's Actor
     M->>H: request, with the Actor and the caller's address
     H->>U: execute(&actor, id)
-    U->>Z: authorize_or_hide(actor, orders:GetOrder on orders:order/{id}, orders:CustomerId = ...)
+    U->>Z: authorize_or_hide(actor, orders:GetOrder on urn:bento::orders:order/{id}, orders:CustomerId = ...)
     Z-->>U: allowed, or 401, 403 or the order's 404
     U-->>H: OrderView, or the error
 ```
 
 ### Who is calling
 
-- **Signing in** returns an access token and a refresh token. The access token is a JWT (HS256) that lives 15 minutes and carries the user's id, so checking it needs no database query. The refresh token is a random secret, stored only as a SHA-256 hash, that buys a new pair once: using it again revokes the whole session ([ADR 0008](adr/0008-identity-module.md)).
+- **Signing in** returns an access token and a refresh token. The access token is a JWT (HS256) that lives 15 minutes and carries the user's id and its session's, so checking it needs no database query: its signature, its expiry, and one Redis command that asks whether its session has ended, which refuses it at once ([ADR 0026](adr/0026-revoke-access-tokens.md)). The refresh token is a random secret, stored only as a SHA-256 hash, that buys a new pair once: using it again revokes the whole session ([ADR 0008](adr/0008-identity-module.md)).
 - **Or an identity provider keeps the accounts** (`AUTH_PROVIDER=oidc`): clients sign in with Firebase, Auth0, Cognito, Entra ID, Okta, Keycloak or another OpenID Connect provider, and send its token. Identity checks the token against the provider's published keys, which it caches, and finds the user linked to the token's issuer and subject, creating the user on their first call. Users are never linked by email address. The account flows answer 404 `identity.provider_managed` ([ADR 0015](adr/0015-identity-providers.md), [guide](guides/use-an-identity-provider.md)).
-- **The caller** is a `kernel::Actor`: anonymous, a user, or the system, which is for the command line and background jobs and is never built from a request. It also carries the caller's address, from the TCP connection or, behind a proxy, from `APP_CLIENT_IP_HEADER`. `server/src/auth.rs` resolves it and stores it in the request. Handlers take it with `web::CurrentActor`, resolvers with `web::graphql_actor(ctx)`, and pass it to the use case. A missing, invalid or expired token makes the caller anonymous instead of failing the request, so that signing in and refreshing keep working when a client sends a stale token; a 401 then carries `WWW-Authenticate: Bearer error="invalid_token"`. A good token that cannot be given a user, such as a provider's without an email address, ends the request with the reason (`identity.email_required`, 403).
+- **Programs sign in as service accounts**, with OAuth 2.0's client credentials grant ([ADR 0025](adr/0025-service-accounts.md), [guide](guides/call-the-api-from-another-service.md)).
+  - At `POST /api/v1/auth/token`, a service account trades its id and a client secret for an access token of the usual kind, whose `sub` and `client_id` name it. There is no refresh token.
+  - Secrets are 256 random bits, stored as SHA-256 hashes, and expire, after 90 days by default.
+  - At most two secrets work at once, so a program can rotate its own: make the next one, switch to it, revoke the old one.
+  - Revoking a secret stops the access tokens it bought at once, and deleting a service account stops all of its own.
+  - Behind an identity provider there are no service accounts.
+- **The caller** is a `kernel::Actor`: anonymous, a user, a service account, or the system, which is for the command line and background jobs and is never built from a request. It also carries the caller's address, from the TCP connection or, behind a proxy, from `APP_CLIENT_IP_HEADER`. `server/src/auth.rs` resolves it and stores it in the request. Handlers take it with `web::CurrentActor`, resolvers with `web::graphql_actor(ctx)`, and pass it to the use case. What belongs to a person, such as placing an order for yourself, takes `actor.require_user()`, which refuses a service account with 403 `authorization.denied`. A missing, invalid or expired token makes the caller anonymous instead of failing the request, so that signing in and refreshing keep working when a client sends a stale token; a 401 then carries `WWW-Authenticate: Bearer error="invalid_token"`, unless the route asks for other credentials, as the token endpoint asks for HTTP Basic. A good token that cannot be given a user, such as a provider's without an email address, ends the request with the reason (`identity.email_required`, 403).
 
 ### What they may do
 
-- **Use cases decide.** Every use case that reads or changes data takes `&Actor` first and asks its `kernel::Authorizer` before doing anything else but checking a [feature](#feature-flags):
+- **Use cases decide.** Every use case that reads or changes data takes `&Actor` first and asks its `kernel::Authorizer` before it returns or changes anything. Only checking a [feature](#feature-flags) may come first, and loading the resource when policies test its facts. Identity's flows that prove who the caller is, and use cases that only a bridge or the system calls, take no actor ([ADR 0033](adr/0033-who-authorizes.md)). The authorizer is asked so:
   - `authorizer.authorize(actor, &LIST_USERS.on(ALL_USERS))` gives a 401 (`authentication.required`) to anonymous callers and a 403 (`authorization.denied`) to users who may not;
   - `authorizer.authorize_or_hide(actor, &request, UserError::NotFound.into())` for data that belongs to someone: a caller who may not see it gets the resource's own 404, so that nobody can tell another person's data from missing data;
   - `authorizer.authorize_or_hide_unless_readable(actor, &request, read, hidden)` for changing someone's data: a caller who may read it but not change it gets a 403, and anyone else its 404;
   - a request carries the facts that policies test: `on_order(GET_ORDER, &order)` adds the order's customer, status and total.
-- **Policies** are JSON documents in the grammar of AWS IAM: who may do what to which resources, under which conditions. A policy applies to the roles it is attached to. Everything is denied unless a statement allows it, and a statement that denies it wins over any that allows it. Every signed-in user holds this one, through `authenticated`:
+- **Policies** are JSON documents in the grammar of AWS IAM: who may do what to which resources, under which conditions. A policy applies to the roles, groups, users and service accounts it is attached to. Everything is denied unless a statement allows it, and a statement that denies it wins over any that allows it. Every signed-in user holds this one, through `authenticated`:
 
 ```json
 {
@@ -202,7 +221,7 @@ sequenceDiagram
     "Sid": "YourOwnOrders",
     "Effect": "Allow",
     "Action": ["orders:PlaceOrder", "orders:GetOrder", "orders:ListOrders", "orders:CancelOrder"],
-    "Resource": "orders:order/*",
+    "Resource": "urn:bento::orders:order/*",
     "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
   }]
 }
@@ -215,50 +234,61 @@ sequenceDiagram
 | `Sid` | optional: 1 to 128 letters and digits |
 | `Effect` | `Allow` or `Deny` |
 | `Action` / `NotAction` | `*` or `<module>:<Action>`, one or an array; `*` and `?` are wildcards; case-insensitive |
-| `Resource` / `NotResource` | `*` or `<module>:<type>/<id>`, one or an array; wildcards, and variables such as `${principal:Id}`; case-sensitive |
+| `Resource` / `NotResource` | `*` or a URN, `urn:<app>:<tenant>:<module>:<type>/<id>`, one or an array; `*` and `?` are wildcards in any part, and variables such as `${principal:Id}`; case-sensitive |
 | `Condition` | `{ "<operator>": { "<key>": value or values } }`, optional; every operator and key must hold |
 
 Operators: `StringEquals`, `StringNotEquals`, `StringEqualsIgnoreCase`, `StringNotEqualsIgnoreCase`, `StringLike`, `StringNotLike`; `NumericEquals`, `NumericNotEquals`, `NumericLessThan`, `NumericLessThanEquals`, `NumericGreaterThan`, `NumericGreaterThanEquals`; the same six for `Date`; `Bool`; `IpAddress` and `NotIpAddress` (addresses or CIDR ranges); `Null`. A `ForAnyValue:` or `ForAllValues:` prefix tests keys with several values, and an `IfExists` suffix makes the condition hold when the request lacks the key. `Principal` is refused, and so are `${…}` variables in actions.
 
 | Condition key | Value |
 | --- | --- |
-| `principal:Id` | the caller's user id; absent for anonymous callers |
-| `principal:Role` | every role the caller holds, implicit ones included |
+| `principal:Id` | the caller's id: a user's or a service account's; absent for anonymous callers |
+| `principal:Role` | every role the caller holds, implicit ones and its groups' included |
+| `principal:Group` | every group the caller is in; absent when it is in none |
 | `request:CurrentTime` | the time of the request |
 | `request:SourceIp` | the caller's address, when it is known |
 | `orders:CustomerId` | the customer whose order it is, whose orders are listed, or who places one |
 | `orders:Status` | `PLACED` or `CANCELLED` |
 | `orders:TotalCents` | the order's total, in cents |
-| `access:PolicyName` | the policy being attached to or detached from a role |
+| `access:PolicyName` | the policy being attached to or detached from a role, a group, a user or a service account |
+| `access:GroupName` | the group being given a role or losing one, with `access:AssignGroupRole` and `access:RevokeGroupRole` |
 | `files:OwnerId` | the owner of the file, whose files are listed, or who uploads one |
 | `files:ContentType` | the file's media type without parameters, lowercased: `image/png` |
 | `files:Size` | the size of the file's content, in bytes |
+| `jobs:Kind` | the kind of a dead job, such as `files:DeleteContent`, or of those listed |
 
-The first four are global: the authorizer sets them, and a use case cannot forge them.
+The first five are global: the authorizer sets them, and a use case cannot forge them.
 
 | Module | Actions | Resources |
 | --- | --- | --- |
-| `users` | `GetUser`, `ListUsers` | `users:user/<id>` |
-| `orders` | `PlaceOrder`, `GetOrder`, `ListOrders`, `CancelOrder` | `orders:order/<id>` |
-| `files` | `UploadFile`, `GetFile` (the record and the content), `ListFiles`, `DeleteFile` | `files:file/<id>` |
-| `features` | `ListFeatures`, `UpdateFeature`, `ListEnabledFeatures` | `features:feature/<name>` |
-| `access` | `ListPolicies`, `GetPolicy`, `PutPolicy`, `DeletePolicy`, `ListRoles`, `PutRole`, `DeleteRole`, `AttachRolePolicy`, `DetachRolePolicy`, `AssignRole`, `RevokeRole`, `ListUserRoles` | `access:policy/<name>`, `access:role/<name>`; `ListUserRoles` acts on `users:user/<id>` |
+| `users` | `GetUser`, `ListUsers` | `urn:bento::users:user/<id>` |
+| `orders` | `PlaceOrder`, `GetOrder`, `ListOrders`, `CancelOrder` | `urn:bento::orders:order/<id>` |
+| `files` | `UploadFile`, `GetFile` (the record and the content), `ListFiles`, `DeleteFile` | `urn:bento::files:file/<id>` |
+| `features` | `ListFeatures`, `UpdateFeature`, `ListEnabledFeatures` | `urn:bento::features:feature/<name>` |
+| `jobs` | `ListDeadJobs`, `GetDeadJob`, `RetryDeadJob`, `DeleteDeadJob` | `urn:bento::jobs:dead-job/<id>` |
+| `identity` | `ListServiceAccounts`, `CreateServiceAccount`, `GetServiceAccount`, `DeleteServiceAccount`, `ListClientSecrets`, `CreateClientSecret`, `RevokeClientSecret` | `urn:bento::identity:service-account/<id>` |
+| `access` | `ListPolicies`, `GetPolicy`, `PutPolicy`, `DeletePolicy`, `ListRoles`, `PutRole`, `DeleteRole`, `AttachRolePolicy`, `DetachRolePolicy`, `AssignRole`, `RevokeRole`, `ListUserRoles`, `AssignGroupRole`, `RevokeGroupRole`, `ListGroups`, `PutGroup`, `DeleteGroup`, `ListGroupMembers`, `AddGroupMember`, `RemoveGroupMember`, `AttachGroupPolicy`, `DetachGroupPolicy`, `ListUserGroups`, `ListUserPolicies`, `AttachUserPolicy`, `DetachUserPolicy` | `urn:bento::access:policy/<name>`, `urn:bento::access:role/<name>`, `urn:bento::access:group/<name>`; the `User` actions act on `urn:bento::users:user/<id>`, or on `urn:bento::identity:service-account/<id>` for a service account |
 
-- **Modules declare what they can be asked.** Each module lists its actions, resource types and condition keys, and the policies it ships, in `domain/src/authorization.rs` (`MODULE_ACCESS`), with the policy documents in `domain/policies/`. A policy is checked against these lists when it is written: an unknown action, resource type or condition key is a 422 (`access.invalid_policy`) that names the statement.
-- **Roles** are held by users. Every signed-in user also holds `authenticated`, and every caller without a token `anonymous`; nobody can be given or lose these two.
+- **Resources are named by URNs**: `urn:<app>:<tenant>:<module>:<type>/<id>`, such as `urn:bento::orders:order/0193…` ([ADR 0029](adr/0029-urn-resource-names.md)). `<app>` is the project's name (`kernel::APP`, which `cargo xtask rename` sets), and `<tenant>` is empty: no resource belongs to a tenant yet. Each module's `authorization.rs` builds its names with `kernel::urn` (`order(id)`, `ALL_ORDERS`). In a policy, `*` and `?` may stand in any part, and a `*` may run across parts: `urn:bento::orders:*` is every resource of orders, and `urn:bento::*` everything. A pattern is checked part by part when it is written, wildcards included, up to its first `*`.
+- **Modules declare what they can be asked.** Each module lists its actions, resource types and condition keys, and the policies it ships, in `domain/src/authorization.rs` (`MODULE_ACCESS`), with the policy documents in `domain/policies/`. A policy is checked against these lists when it is written: an unknown action, module, resource type or condition key, or a resource of another application or of a tenant, is a 422 (`access.invalid_policy`) that names the statement.
+- **Roles** are held by users, service accounts and groups. Every signed-in user also holds `authenticated`, every service account `service`, and every caller without a token `anonymous`; nobody, and no group, can be given or lose these three. They do not overlap: a signed-in caller holds `authenticated` and not `anonymous`, and a caller whose token is refused is anonymous. So a policy on `anonymous` alone opens a route to callers without a token, and to those with a stale one, but not to signed-in users: to open it to everyone, attach the policy to `anonymous`, `authenticated` and `service`.
+- **Groups** hold users and service accounts. A member holds the group's roles, and the group's policies apply to it. Groups do not nest, and none ships with the code. Giving a role to a group takes `access:AssignGroupRole` on the role, not the `access:AssignRole` that gives it to a user, since the group's members, later ones included, all hold it: a policy that lets someone give a role to users does not reach groups. Adding a member gives them everything the group holds.
+- **A policy attached to a user or a service account** applies to it alone. Roles and groups name what people and programs do, and suit most grants; a policy on one of them suits an exception.
 
 | Role | Held by | Policies |
 | --- | --- | --- |
 | `admin` | users given it | `AdministratorAccess` (everything) |
 | `support` | users given it | `UsersReadOnlyAccess`, `OrdersReadOnlyAccess`, `FeaturesReadOnlyAccess` |
 | `authenticated` | every signed-in user | `AccessSelfService`, `UsersSelfService`, `OrdersSelfService`, `FilesSelfService`, `FeaturesSelfService` |
+| `service` | every service account | `IdentitySelfService`, `FeaturesSelfService` |
 | `anonymous` | every caller without a token | `FeaturesSelfService` |
 
 | Built-in policy | Allows |
 | --- | --- |
 | `AdministratorAccess` | everything |
-| `AccessReadOnlyAccess` | reading policies, roles and who holds them (attached to no role) |
-| `AccessSelfService` | reading your own roles |
+| `AccessReadOnlyAccess` | reading policies, roles and groups, and who holds them (attached to no role) |
+| `AccessSelfService` | reading your own roles, groups and policies |
+| `IdentitySelfService` | for a service account: reading itself, and listing, creating and revoking its own client secrets |
+| `IdentityReadOnlyAccess` | seeing every service account, and when its secrets expire and were last used, never the secrets (attached to no role) |
 | `UsersSelfService` | reading yourself |
 | `UsersReadOnlyAccess` | reading and listing any user |
 | `OrdersSelfService` | placing, reading, listing and cancelling your own orders |
@@ -269,10 +299,12 @@ The first four are global: the authorizer sets them, and a use case cannot forge
 | `FeaturesSelfService` | asking which features are on for you |
 | `FeaturesReadOnlyAccess` | seeing every feature and who it is on for |
 | `FeaturesFullAccess` | setting who any feature is on for (attached to no role) |
+| `JobsReadOnlyAccess` | seeing the jobs that died, their payloads and why (attached to no role: payloads can name people) |
+| `JobsFullAccess` | seeing, retrying and deleting the jobs that died (attached to no role) |
 
-- **Built-ins come from the code.** At startup, `InstallBuiltIns` creates the built-in roles and policies that are new, updates those the code changed, and detaches and deletes policies the code dropped. The API cannot change or delete them. Admins create their own roles and policies, and attach any policy to any role, through `/api/v1/policies` and `/api/v1/roles` or GraphQL.
-- **Changes apply at once.** The authorizer reads the caller's roles and policies on each request, so giving or taking a role, or changing a policy, applies from the caller's next request.
-- **Whoever may write a policy decides what its roles allow.** A role follows the current document of each policy attached to it, as in AWS IAM, and `PutPolicy` checks who may write the policy's name, not what its new statements grant. Give `access:PutPolicy` on a policy that is attached to a role only to someone you would let attach any policy to that role.
+- **Built-ins come from the code.** At startup, `InstallBuiltIns` creates the built-in roles and policies that are new, and updates those the code changed. It detaches a policy that the code retires, by listing it in `RETIRED_BUILT_IN_POLICIES` (`server/src/modules.rs`), from every role, group, user and service account, and deletes it; a built-in that this build neither ships nor retires, which a newer build made, it leaves as it is, with a WARN ([ADR 0032](adr/0032-retire-built-ins-by-name.md)). It also warns about stored policies that the catalog no longer accepts, such as one that names an action a release renamed. The API cannot change or delete them. Admins create their own roles, groups and policies, and attach any policy to any role, group, user or service account, through `/api/v1/policies`, `/api/v1/roles`, `/api/v1/groups`, `/api/v1/users/{id}/policies` and `/api/v1/service-accounts/{id}/policies`, or GraphQL.
+- **Changes apply at once.** The authorizer reads the caller's groups, roles and policies on each request. So giving or taking a role, adding or removing a member, or changing a policy applies from the caller's next request, a service account's too.
+- **Whoever may write a policy decides what its roles, groups, users and service accounts allow.** A role, group, user or service account follows the current document of each policy attached to it, as in AWS IAM, and `PutPolicy` checks who may write the policy's name, not what its new statements grant. Give `access:PutPolicy` on a policy that is attached to a role, group, user or service account only to someone you would let attach any policy to it.
 - **The first admin** is made from the command line: `bento grant-role <email> admin` (`cargo run -p server -- grant-role …` in development). If admins lock themselves out, `bento attach-policy admin AdministratorAccess` or `bento detach-policy admin <policy>` is the way back.
 
 ## Feature flags
@@ -296,52 +328,65 @@ A rollout says who a feature is on for: any caller that one of its parts include
 | `percent` | that share of signed-in users, from 0 to 100 |
 | `users` | these signed-in users, at most 1000 |
 
-- **A user's place in the percentage is fixed:** the first 8 bytes of the SHA-256 of `<feature>/<user id>`, as a number, modulo 100. Raising the share only adds users, and each feature picks its own share of them. Callers who are not signed in, and the system, are in only through `everyone`.
+- **A user's place in the percentage is fixed:** the first 8 bytes of the SHA-256 of `<feature>/<user id>`, as a number, modulo 100. Raising the share only adds users, and each feature picks its own share of them. Callers who are not signed in, service accounts and the system are in only through `everyone`.
 - **Admins set rollouts at run time**, with `PUT /api/v1/features/{name}` or the `updateFeature` mutation (`features:UpdateFeature`). A rollout replaces the one before, and `{}` turns the feature off. Checks read `features.rollouts` from the writer, so a change applies from the next request. Each rollout records when it was set and by whom, and each change is logged.
-- **Clients ask what is on for them**, with `GET /api/v1/features/enabled` or `enabledFeatures`, to show or hide what the server would refuse anyway. Every caller may ask (`FeaturesSelfService`, attached to `authenticated` and `anonymous`). When the rollouts cannot be read, this answers an error rather than an empty list, so that a client can keep what it had.
+- **Clients ask what is on for them**, with `GET /api/v1/features/enabled` or `enabledFeatures`, to show or hide what the server would refuse anyway. Every caller may ask (`FeaturesSelfService`, attached to `authenticated`, `service` and `anonymous`). When the rollouts cannot be read, this answers an error rather than an empty list, so that a client can keep what it had.
 
 The port follows the model of [OpenFeature](https://openfeature.dev), the open standard for feature flags: a flag is evaluated for a caller, and any failure gives the default, which here is always off. A provider such as LaunchDarkly, Unleash or flagd can implement `kernel::FeatureFlags` in place of the features module, with no change to the use cases.
 
 ## Notifications
 
-The notifications module offers `notifications_contracts::Notifier`, which other modules reach through a bridge (identity's `EmailOutbox`). Sending does not talk to a mail server: it adds a row to the module's outbox (`notifications.notifications`). A worker in `bento serve` (`server/src/worker.rs`) delivers what is due every 5 seconds:
+The notifications module offers `notifications_contracts::Notifier`, which other modules reach through a bridge (identity's `EmailOutbox`). Sending does not talk to a mail server: it adds a row to the module's outbox (`notifications.notifications`). A worker in `bento serve`, or in `bento work` where the workers run apart (`server/src/worker.rs`), delivers what is due every 5 seconds:
 
 - A failed delivery is retried after 1, 2, 4, 8 minutes, up to 5 attempts, then marked failed. A refusal fails at once: an SMTP 5xx reply, an HTTP 4xx other than 408, 420, 425 and 429, or a recipient that Mailchimp rejects. The reason is kept in `last_error`.
 - Each batch is claimed with `FOR UPDATE SKIP LOCKED` and a 5-minute lease, so several instances can run workers side by side, and a notification held by a worker that crashed is retried when its lease ends.
 - Delivery is at least once: a crash between sending and recording can send an email twice.
 
-Email goes out through SMTP (`MAIL_TRANSPORT=smtp`), which is Mailpit in development (`docker compose up -d`, inbox at <http://localhost:8025>). It can also go through a provider's HTTP API (`mailgun`, `mailchimp`, `sendgrid`, `postmark` or `resend`, with `MAIL_API_KEY`), or be written to the log (`log`). Every transport sends the same emails and sorts failures by the same rule ([ADR 0016](adr/0016-email-providers.md), [guide](guides/send-email.md)). A notification has a channel (`Message::Email` today); SMS or push is a new channel, a sender port and an adapter ([ADR 0010](adr/0010-notifications-module.md)).
+Email goes out through SMTP (`MAIL_TRANSPORT=smtp`), which is Mailpit in development (`docker compose up -d`, inbox at <http://localhost:8025>). It can also go through a provider's HTTP API (`mailgun`, `mailchimp`, `sendgrid`, `postmark` or `resend`, with `MAIL_API_KEY`), or be left unsent, with its recipient and subject in the log (`log`). Every transport sends the same emails and sorts failures by the same rule ([ADR 0016](adr/0016-email-providers.md), [guide](guides/send-email.md)). A notification has a channel (`Message::Email` today); SMS or push is a new channel, a sender port and an adapter ([ADR 0010](adr/0010-notifications-module.md)).
+
+## Background jobs
+
+Work that can wait, or that must outlast a failure of what it calls, is a job ([ADR 0019](adr/0019-background-jobs.md), [guide](guides/run-work-in-the-background.md)). A module declares each kind of job (`domain/src/jobs.rs`: `JobKind::new("files:DeleteContent")`), queues jobs from its use cases through `kernel::Jobs`, and runs them with a `kernel::JobHandler` in its application layer. The jobs module implements the port, and keeps the jobs in its `JobQueue` until they are done: in Postgres (`jobs.jobs`), in SQS ([ADR 0020](adr/0020-jobs-on-sqs.md)) or in RabbitMQ ([ADR 0021](adr/0021-jobs-on-rabbitmq.md)).
+
+- **A worker in each instance** claims due jobs and runs up to `JOBS_CONCURRENCY` of them at once, each in a task of its own, with its kind's timeout (60 seconds by default). Postgres hands each job to one claim (`FOR UPDATE SKIP LOCKED`), and so does RabbitMQ, which keeps it with the channel that took it. SQS hides a message it has handed out, but a standard queue may now and then hand one out twice at once, so handlers must allow one job to run twice at the same time. `bento serve` runs the worker beside the API, and `bento work` alone (`APP_RUN_WORKERS=false` keeps it out of `serve`).
+- **A claim is a try, and a lease.** The job is due again when the lease runs out, so the job of a worker that stops runs again, and that try counts.
+- **At least once.** A job can run twice: when it is queued twice, or when a worker finishes after its lease ran out. Handlers are idempotent. A job's id is the same on every try, for use as an idempotency key. Order is best effort.
+- **The error decides.** An `Internal` error (an outage, a timeout, a panic) is tried again: 15 seconds later, then twice as long after each failure, up to an hour, each wait cut by up to half (jitter), up to the kind's number of tries (10 by default). Any other error kills the job at once.
+- **Dead jobs are kept** in `jobs.dead_jobs` (the dead-letter queue), with their payload, tries and last error, until an admin retries or deletes them (`/api/v1/jobs/dead`). Retrying queues the same job, with all its tries ahead of it.
+- **Each try is a trace of its own**, a consumer span `job <kind>` linked to the trace that queued the job, and its duration is recorded in `jobs.try.duration`.
 
 ## Files
 
 The files module keeps what users upload. A file is a record in Postgres (`files.files`: owner, name, media type, size and key) and its content, in a `BlobStore` under that key ([ADR 0011](adr/0011-file-storage.md)).
 
-- **Content before record.** An upload stores the content, then the record; deleting removes the record, then the content. A failure in between leaves content that no record points to, never a record without content.
+- **Content before record.** An upload stores the content, then the record. Deleting removes the record, then queues a job (`files:DeleteContent`) that removes the content, tried again while the store does not answer. A failure in between leaves content that no record points to, never a record without content.
 - **Uploads are REST only:** `POST /api/v1/files?name=<name>`, with the content as the body and its media type as `Content-Type`. The body is held in memory, up to `FILES_MAX_BYTES` (10 MiB by default); a larger one gets a 413 (`request.too_large`).
 - **Policies can test what is uploaded.** `files:ContentType` is the media type without parameters, lowercased, so a `Deny` on `text/html` also stops `Text/HTML; charset=utf-8`. `files:Size` is the size in bytes, for limits per role.
-- **Downloads cannot act as pages.** `GET /api/v1/files/{id}/content` answers with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, so an uploaded HTML or SVG file is saved, not run.
+- **Downloads cannot act as pages.** `GET /api/v1/files/{id}/content` answers with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, so an uploaded HTML or SVG file is saved, not run. It also carries `Cache-Control: private, no-store`, so no shared cache keeps a copy.
 - **Names** are what downloads are saved as: 1 to 255 characters, with no slashes, control characters or text-direction overrides (which can make `invoice‮fdp.exe` display as `invoiceexe.pdf`). Non-ASCII names reach the browser through `filename*` (RFC 8187).
 
 ## Composition root
 
 `server` is the only crate that sees everything:
 
-- `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(resources, email, blobs, settings, clock)` in production, where `resources` holds each module's database and cache, and `Modules::in_memory(email, clock)` for tests and demos (`Modules::in_memory_with(settings, email, clock)` for other settings, such as an identity provider's). `Settings::authentication` says who keeps the accounts: this server, which signs its own tokens, or an identity provider, whose keys `OidcTokens` fetches before the modules start. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), `feature_catalog()` every feature the modules declare (`FEATURES`), and `migrations()` lists every module by name, with its migrations.
+- `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(resources, email, blobs, job_queue, settings, clock)` in production, where `resources` holds each module's database and cache, and `Modules::in_memory(email, clock)` for tests and demos (`Modules::in_memory_with(settings, email, clock)` for other settings, such as an identity provider's). `Settings::authentication` says who keeps the accounts: this server, which signs its own tokens, or an identity provider, whose keys `OidcTokens` fetches before the modules start. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), `feature_catalog()` every feature the modules declare (`FEATURES`), `job_catalog()` every kind of job (`JOBS`), with each module's `job_handlers()`, and `migrations()` lists every module by name, with its migrations.
 - `src/bridges/` answers one module's ports with another module's contracts, one file per module whose ports it answers.
 - `src/app.rs` mounts each module's REST router, `/graphql` and the health probes, and adds middleware.
 - `src/auth.rs` is the middleware that turns a request's access token and address into its `Actor`.
 - `src/graphql.rs` merges each module's query and mutation objects into one schema (`MergedObject`).
+- `src/jobs.rs` holds `TracedJobs`, the `kernel::Jobs` that every module gets, and the `Worker` that runs their jobs.
 - `src/worker.rs` delivers queued notifications in the background.
-- `src/main.rs` reads configuration, picks the email transport and the file storage, connects every module to its database and cache, migrates, then serves (`bento`), only migrates (`bento migrate`), gives a user a role (`bento grant-role <email> <role>`), or attaches a policy to a role or detaches it (`bento attach-policy <role> <policy>`, `bento detach-policy <role> <policy>`).
+- `src/main.rs` reads configuration, picks the email transport, the file storage and the job queue, connects every module to its database and cache, migrates, then serves (`bento`), runs only the background workers (`bento work`), only migrates (`bento migrate`), gives a user a role (`bento grant-role <email> <role>`), or attaches a policy to a role or detaches it (`bento attach-policy <role> <policy>`, `bento detach-policy <role> <policy>`).
 
 ## Data
 
 - **PostgreSQL, one schema per module.** A module's tables and its migration history (`<module>._sqlx_migrations`) live in its own schema, configured in `infrastructure/sqlx.toml`. Migration versions never collide across modules.
 - **No cross-module joins or foreign keys.** A module refers to another module's data by id only (`orders.customer_id`), and asks about it through a port of its own, which a bridge answers.
-- **Migrations** are SQL files in `infrastructure/migrations/`, embedded into the binary at compile time (`sqlx::migrate!`). They are applied at startup (`DATABASE_RUN_MIGRATIONS=true`) or with `bento migrate`, in the order given by `server::migrations()`, each module's to its own database.
+- **Migrations** are SQL files in `infrastructure/migrations/`, embedded into the binary at compile time (`sqlx::migrate!`). They are applied at startup (`DATABASE_RUN_MIGRATIONS=true`) or with `bento migrate`, in the order given by `server::migrations()`, each module's to its own database. Each one must keep the running release working, since it runs while that release serves: [Change the database schema](guides/change-the-database-schema.md) has the rules, which `cargo xtask migrations` checks.
 - **Runtime-checked queries** (`sqlx::query_as` and `FromRow`), so building never needs a database. Postgres tests cover the SQL. See [ADR 0005](adr/0005-postgres-schema-per-module.md).
 - **Time** comes from `Clock`. `SystemClock` truncates to microseconds, Postgres' precision, so values survive a round trip.
-- **Identity stores hashes.** Passwords use Argon2id; refresh and email-link tokens use SHA-256. The notifications outbox retains complete email bodies, including verification and reset links, even after delivery. Anyone with access to those bodies can use an unexpired, unused link.
+- **Lists seek, never skip.** A list is ordered by a unique key, its time and then its id, and an index in that order lets Postgres go straight to the cursor (`(customer_id, placed_at, id)` for a customer's orders). `platform::database::push_page` writes the condition, the order and the limit ([Lists](#lists)).
+- **Identity stores hashes.** Passwords use Argon2id; refresh and email-link tokens use SHA-256. The notifications outbox keeps an email's body, which may hold a verification or reset link, until the email is sent or given up on, and then empties it. Anyone who can read a pending email's body can use its link.
 - **File contents are not in Postgres.** They are in the blob store (`FILES_STORAGE`); the files table holds each file's key into it.
 
 ## Databases and caches per module
@@ -357,12 +402,13 @@ flowchart LR
 ```
 
 - **Databases.** A module's schema and migration history are in the central database (`DATABASE_URL`), or in its own (`<MODULE>_DATABASE_URL`). Moving a module to its own database changes nothing in its code, because no module queries another's tables (rule 4 of AGENTS.md); its migrations run there.
-- **Writer and reader.** Postgres adapters take a `platform::database::Database`. Writes, and reads that must see them, go to `writer()`. Reads that may be a moment behind go to `reader()`: today, the lists of users, orders and files. The reader is `DATABASE_READ_URL`, a replica such as an Aurora reader endpoint, if it is set; a module with its own database reads from it, or from `<MODULE>_DATABASE_READ_URL`. With no replica, the reader is the writer. A replica that lags means a new order can be missing from a list for that long; reads that decide what a caller may do never use it.
+- **Writer and reader.** Postgres adapters take a `platform::database::Database`. Writes, and reads that must see them, go to `writer()`. Reads that may be a moment behind go to `reader()`: today, the lists of users, orders, files, dead jobs and a group's members. The reader is `DATABASE_READ_URL`, a replica such as an Aurora reader endpoint, if it is set; a module with its own database reads from it, or from `<MODULE>_DATABASE_READ_URL`. With no replica, the reader is the writer. A replica that lags means a new order can be missing from a list for that long; reads that decide what a caller may do never use it.
 - **Pools.** There is one pool, of `DATABASE_MAX_CONNECTIONS`, per distinct URL, so modules on the same database share it, whatever variable names it.
 - **Caches.** `platform::cache::Cache` is a port: bytes under keys, each with a time to live. Without `CACHE_URL`, each module caches in the process's memory (`MemoryCache`). With it, modules share a server with the Redis protocol (`RedisCache`: Redis, Valkey, ElastiCache, MemoryDB), reading from `CACHE_READ_URL` if set, and keys are prefixed with the module's name, so modules never see each other's entries. A module can have its own: `<MODULE>_CACHE_URL`, `<MODULE>_CACHE_READ_URL`. A read from a replica can return a value that a `set` or `delete` has just replaced, so cache only entries that never change once set, or that may be that old for their time to live.
 - **A cache may forget anything.** An adapter that caches treats a failed cache like a miss and answers from its source. A Redis command has 500 ms. After a failure, the cache is skipped for 5 s; then one command tries it, and the others are skipped until it answers. So an outage costs requests almost nothing. It is logged when it starts and when it ends. The example is `orders_infrastructure::CachedCustomerDirectory`: it remembers in orders' cache which customers exist, so placing orders asks the users module once per customer, and it passes the same contract as the directory it wraps.
+- **What is not a cache.** The identity module keeps the list of revoked access tokens on its cache server, but not through the `Cache` port: an entry it lost would let a revoked token back in. It runs commands through `ModuleResources::cache_server`, on the writer, never a replica, and an error fails the request that carries a token instead of counting as a miss. Without a cache server, the list is in the process's memory, which suits one instance only. The server warns at startup when the cache server may evict keys (`maxmemory-policy` other than `noeviction`) ([ADR 0026](adr/0026-revoke-access-tokens.md)).
 - **Other services** a module alone uses are configured with variables named after it, as `FILES_S3_BUCKET` and `FILES_S3_ENDPOINT` are.
-- **Startup and readiness.** Before it serves, the server checks every distinct database, writers and readers, and stops with an error that names the variable of one that does not answer, never its URL. `/health/ready` checks the same databases. Caches are checked at startup too, but one that does not answer is only logged: requests work without it, so a cache outage must not stop instances from starting or take them out of service. A cache URL that cannot be parsed does stop the server.
+- **Startup and readiness.** Before it serves, the server checks every distinct database, writers and readers, and stops with an error that names the variable of one that does not answer, never its URL. `/health/ready` checks the same databases. Caches are checked at startup too, but one that does not answer is only logged: a cache outage must not stop instances from starting or take them out of service. Requests without a token work through it; requests with one fail while the identity module's cache server does not answer. A cache URL that cannot be parsed does stop the server. With `FILES_STORAGE=local`, `serve` and `work` write a file in `FILES_LOCAL_DIR` and remove it before they connect to anything, and stop if they cannot, as in a read-only container without a volume. The one-off commands store no files, and do not check.
 
 | A module's | Comes from | Or else |
 | --- | --- | --- |
@@ -399,7 +445,7 @@ REST errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem detai
 
 GraphQL errors carry the same information in `extensions`: `{ "code": "CONFLICT", "reason": "users.email_taken" }`.
 
-Malformed requests are rejected in the same format: `request.invalid_body`, `request.invalid_path`, `request.invalid_query`, `page.invalid_limit`, and `request.too_large` (413) for a body over the route's limit. A use case behind a feature that is off for the caller answers `feature.unavailable` (404). Internal errors are logged with their source at the edge (`shared/web`); clients only ever see "internal error".
+Malformed REST requests are rejected in the same format: `request.invalid_body`, `request.invalid_path`, `request.invalid_query`, `page.invalid_limit`, and `request.too_large` (413) for a body over the route's limit. A use case behind a feature that is off for the caller answers `feature.unavailable` (404). Internal errors are logged with their source at the edge (`shared/web`); clients only ever see "internal error".
 
 Two codes come from the kernel and appear everywhere: `authentication.required` (401: sign in first) and `authorization.denied` (403: no policy allows it, or one denies it, as `detail` says). A 401 response carries `WWW-Authenticate: Bearer`.
 
@@ -410,7 +456,7 @@ Code records what happens with `tracing`, in any layer, and `platform::telemetry
 - **OpenTelemetry** sends traces, metrics and logs over OTLP once an endpoint is set;
 - **Sentry** gets errors and panics once `SENTRY_DSN` is set.
 
-Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every request is a server span named after its route (`GET /api/v1/orders/{id}`), which continues the caller's trace. Its duration goes into `http.server.request.duration`. An internal error becomes a Sentry issue, with the request's ID and trace. [guides/observability.md](guides/observability.md) has the settings for each backend.
+Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every request is a server span named after its route (`GET /api/v1/orders/{id}`), which continues the caller's trace. Its duration goes into `http.server.request.duration`. An internal error becomes a Sentry issue, with the request's ID and trace. Each try of a background job is a consumer span, `job <kind>`, in a trace of its own that links to the one that queued the job; its duration goes into `jobs.try.duration`. [guides/observability.md](guides/observability.md) has the settings for each backend.
 
 ## HTTP surface
 
@@ -424,13 +470,14 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 | `POST` | `/api/v1/auth/resend-verification` | signed in | Email a new verification link (204) |
 | `POST` | `/api/v1/auth/request-password-reset` | anyone | Email a reset link, if the address has an account (always 202) |
 | `POST` | `/api/v1/auth/reset-password` | anyone | Set a new password with the emailed token (204) |
+| `POST` | `/api/v1/auth/token` | a service account's id and client secret | An access token, by OAuth's client credentials grant: form-encoded, answered in OAuth's format, not this API's |
 | `GET` | `/api/v1/users/me` | signed in | The caller |
 | `GET` | `/api/v1/users/{id}` | `users:GetUser`: yourself | Get a user |
-| `GET` | `/api/v1/users?limit&offset` | `users:ListUsers` | List users |
+| `GET` | `/api/v1/users?limit&after&before` | `users:ListUsers` | A page of users ([Lists](#lists)) |
 | `GET` | `/api/v1/policies` | `access:ListPolicies` | List policies |
 | `GET` | `/api/v1/policies/{name}` | `access:GetPolicy` | Get a policy |
 | `PUT` | `/api/v1/policies/{name}` | `access:PutPolicy` | Create a policy, or replace its description and document |
-| `DELETE` | `/api/v1/policies/{name}` | `access:DeletePolicy` | Delete a policy that no role uses (204) |
+| `DELETE` | `/api/v1/policies/{name}` | `access:DeletePolicy` | Delete a policy that is attached to no role, group, user or service account (204) |
 | `GET` | `/api/v1/roles` | `access:ListRoles` | List roles and their policies |
 | `PUT` | `/api/v1/roles/{role}` | `access:PutRole` | Create a role, or change its description |
 | `DELETE` | `/api/v1/roles/{role}` | `access:DeleteRole` | Delete a role; its holders lose it (204) |
@@ -439,29 +486,81 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 | `GET` | `/api/v1/users/{id}/roles` | `access:ListUserRoles`: yours | A user's roles |
 | `PUT` | `/api/v1/users/{id}/roles/{role}` | `access:AssignRole` | Give a user a role (204) |
 | `DELETE` | `/api/v1/users/{id}/roles/{role}` | `access:RevokeRole` | Take it away (204) |
+| `GET` | `/api/v1/users/{id}/groups` | `access:ListUserGroups`: yours | A user's groups |
+| `GET` | `/api/v1/users/{id}/policies` | `access:ListUserPolicies`: yours | The policies attached to a user |
+| `PUT` | `/api/v1/users/{id}/policies/{policy}` | `access:AttachUserPolicy` | Attach a policy to a user (204) |
+| `DELETE` | `/api/v1/users/{id}/policies/{policy}` | `access:DetachUserPolicy` | Detach it (204) |
+| `GET` | `/api/v1/service-accounts?limit&after&before` | `identity:ListServiceAccounts` | A page of service accounts, the newest first ([Lists](#lists)) |
+| `POST` | `/api/v1/service-accounts` | `identity:CreateServiceAccount` | Create a service account (201) |
+| `GET` | `/api/v1/service-accounts/{id}` | `identity:GetServiceAccount`: itself | Get a service account |
+| `DELETE` | `/api/v1/service-accounts/{id}` | `identity:DeleteServiceAccount` | Delete it, its secrets and what it was given (204) |
+| `GET` | `/api/v1/service-accounts/{id}/secrets` | `identity:ListClientSecrets`: its own | Its client secrets that work, the newest first: when each expires and was last used, never the secret |
+| `POST` | `/api/v1/service-accounts/{id}/secrets` | `identity:CreateClientSecret`: its own | Create a client secret, returned this once (201); at most two work |
+| `DELETE` | `/api/v1/service-accounts/{id}/secrets/{secret}` | `identity:RevokeClientSecret`: its own | Revoke it, at once (204) |
+| `GET` | `/api/v1/service-accounts/{id}/roles` | `access:ListUserRoles` | A service account's roles |
+| `PUT` | `/api/v1/service-accounts/{id}/roles/{role}` | `access:AssignRole` | Give a service account a role (204) |
+| `DELETE` | `/api/v1/service-accounts/{id}/roles/{role}` | `access:RevokeRole` | Take it away (204) |
+| `GET` | `/api/v1/service-accounts/{id}/groups` | `access:ListUserGroups` | A service account's groups |
+| `GET` | `/api/v1/service-accounts/{id}/policies` | `access:ListUserPolicies` | The policies attached to a service account |
+| `PUT` | `/api/v1/service-accounts/{id}/policies/{policy}` | `access:AttachUserPolicy` | Attach a policy to a service account (204) |
+| `DELETE` | `/api/v1/service-accounts/{id}/policies/{policy}` | `access:DetachUserPolicy` | Detach it (204) |
+| `GET` | `/api/v1/groups` | `access:ListGroups` | List groups, with their roles and policies |
+| `PUT` | `/api/v1/groups/{group}` | `access:PutGroup` | Create a group, or change its description |
+| `DELETE` | `/api/v1/groups/{group}` | `access:DeleteGroup` | Delete a group; its members lose what it gave them (204) |
+| `GET` | `/api/v1/groups/{group}/members?limit&after&before` | `access:ListGroupMembers` | A page of a group's members, the most recently added first ([Lists](#lists)) |
+| `PUT` | `/api/v1/groups/{group}/members/{id}` | `access:AddGroupMember` | Add a user or a service account to a group (204) |
+| `DELETE` | `/api/v1/groups/{group}/members/{id}` | `access:RemoveGroupMember` | Take them out (204) |
+| `PUT` | `/api/v1/groups/{group}/roles/{role}` | `access:AssignGroupRole` | Give a group a role (204) |
+| `DELETE` | `/api/v1/groups/{group}/roles/{role}` | `access:RevokeGroupRole` | Take it away (204) |
+| `PUT` | `/api/v1/groups/{group}/policies/{policy}` | `access:AttachGroupPolicy` | Attach a policy to a group (204) |
+| `DELETE` | `/api/v1/groups/{group}/policies/{policy}` | `access:DetachGroupPolicy` | Detach it (204) |
 | `POST` | `/api/v1/orders` | `orders:PlaceOrder`: for yourself | Place an order for the caller |
-| `GET` | `/api/v1/orders?customerId&limit&offset` | `orders:ListOrders`: yours | List a customer's orders (the caller's by default) |
+| `GET` | `/api/v1/orders?customerId&limit&after&before` | `orders:ListOrders`: yours | A page of a customer's orders (the caller's by default) |
 | `GET` | `/api/v1/orders/{id}` | `orders:GetOrder`: yours | Get an order |
 | `POST` | `/api/v1/orders/{id}/cancel` | `orders:CancelOrder`: yours | Cancel an order |
 | `POST` | `/api/v1/orders/{id}/reorder` | `orders:GetOrder`, then `orders:PlaceOrder`: yours; behind `orders:Reorder` | Place the same order again (201) |
 | `POST` | `/api/v1/files?name` | `files:UploadFile`: for yourself | Upload the body as a file of the caller's (201); its `Content-Type` is the file's |
-| `GET` | `/api/v1/files?ownerId&limit&offset` | `files:ListFiles`: yours | List an owner's files (the caller's by default) |
+| `GET` | `/api/v1/files?ownerId&limit&after&before` | `files:ListFiles`: yours | A page of an owner's files (the caller's by default) |
 | `GET` | `/api/v1/files/{id}` | `files:GetFile`: yours | Get a file's record |
 | `GET` | `/api/v1/files/{id}/content` | `files:GetFile`: yours | Download its content, as an attachment |
-| `DELETE` | `/api/v1/files/{id}` | `files:DeleteFile`: yours | Delete it, record and content (204) |
+| `DELETE` | `/api/v1/files/{id}` | `files:DeleteFile`: yours | Delete it: the record at once, the content by a job (204) |
 | `GET` | `/api/v1/features` | `features:ListFeatures` | Every feature, and who it is on for |
 | `PUT` | `/api/v1/features/{name}` | `features:UpdateFeature` | Set who a feature is on for; `{}` turns it off |
 | `GET` | `/api/v1/features/enabled` | `features:ListEnabledFeatures`: anyone | The names of the features that are on for the caller |
+| `GET` | `/api/v1/jobs/dead?kind&limit&after&before` | `jobs:ListDeadJobs` | A page of the jobs that died, newest first: all, or those of one kind |
+| `GET` | `/api/v1/jobs/dead/{id}` | `jobs:GetDeadJob` | Get one: its payload, tries and last error |
+| `POST` | `/api/v1/jobs/dead/{id}/retry` | `jobs:RetryDeadJob` | Queue it again, with all its tries ahead of it (202) |
+| `DELETE` | `/api/v1/jobs/dead/{id}` | `jobs:DeleteDeadJob` | Forget it without running it (204) |
 | `POST` | `/graphql` | as above, per field | GraphQL queries and mutations |
 | `GET` | `/graphql` | anyone | GraphiQL |
 | `GET` | `/health/live` | anyone | Liveness: the process is up |
 | `GET` | `/health/ready` | anyone | Readiness: every database answers, writers and readers |
 
-Token responses (sign-up, sign-in, refresh) carry `Cache-Control: no-store`.
+Token responses (sign-up, sign-in, refresh, the token endpoint) and new client secrets carry `Cache-Control: no-store` over REST, and every `/graphql` answer does too.
+
+### Lists
+
+A list that grows with use comes a page at a time, newest first, paged by keyset ([ADR 0018](adr/0018-keyset-pagination.md)). A page starts next to an item that a cursor names, never at an offset, so rows added or removed elsewhere do not move it. A deep page reads as few rows as the first.
+
+- **REST** takes `limit` (20 by default, at most 100) and a cursor that a page gave: `after` for the next page, of older items, or `before` for the previous one, of newer items. The body holds the items and the cursors of the pages on either side, `null` at either end of the list. A page read from a cursor gives the cursor back the way it came without looking: if the items there were deleted since, it leads to an empty page:
+
+  ```json
+  { "items": [{ "id": "…", "totalCents": 4200 }], "nextCursor": "AQEAAAGb…", "previousCursor": null }
+  ```
+
+- **GraphQL** returns a Relay connection: `first` and `after`, or `last` and `before`:
+
+  ```graphql
+  { orders(first: 20, after: "AQEAAAGb…") { nodes { id } pageInfo { hasNextPage endCursor } } }
+  ```
+
+- **Errors.** A cursor that cannot be read fails with `page.invalid_cursor`, as do a cursor of another list's order and `after` and `before` sent together. Whether a page gave it is not checked: it is only a position. A limit that is not a whole number from 1 to 100 fails with `page.invalid_limit`. Both are 422 over REST and `BAD_USER_INPUT` in GraphQL.
+- **Cursors are opaque.** Clients send back what they were given. A cursor is not a secret: it holds where its item is in the list, which the page shows anyway.
+- **What is not paged.** There are no page numbers and no total counts. Policies, roles, groups and feature flags come whole, as admins write them and they stay small. A group's members and service accounts come a page at a time, and a service account's client secrets whole, since at most two work.
 
 Middleware, outermost first: a request ID (`x-request-id`, generated when absent and echoed in the response), a span per request, named after its route, that continues the caller's trace, carries the request ID and is measured ([Telemetry](#telemetry)), a timeout (`APP_REQUEST_TIMEOUT_SECS`, answered with 503), and the resolution of the caller from the access token (`server/src/auth.rs`).
 
-The GraphQL schema limits query depth (10) and complexity (1000). Its SDL is committed as `server/schema.graphql`. A test fails when the code and the file disagree, so every API change is visible in review.
+`POST /graphql` reads a JSON body of up to 2 MB, axum's default, holding one operation or a batch of up to 10 (`MAX_BATCH` in `server/src/graphql.rs`). Past either limit, or when the body is not a GraphQL request, it answers with a problem response, as REST does: 413 `request.too_large` or `graphql.batch_too_long`, or 422 `request.invalid_body`. The schema limits each operation's depth (10) and complexity (1000). Fields that hash or check a password, or send an email, are guarded with `web::Costly`: the operations of one request share a single such call, so aliases and batches cannot multiply sign-in attempts or emails past a rate limit that counts requests. The schema's SDL is committed as `server/schema.graphql`. A test fails when the code and the file disagree, so every API change is visible in review.
 
 ## Configuration
 
@@ -477,17 +576,17 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `APP_PORT` | `8080` | Bind port |
 | `APP_REQUEST_TIMEOUT_SECS` | `30` | Per-request timeout |
 | `APP_WEB_URL` | `http://localhost:3000` | The web app that links in emails point to (`/verify-email?token=…`, `/reset-password?token=…`) |
-| `APP_CLIENT_IP_HEADER` | unset | Behind a reverse proxy, the header it puts the client's address in (`X-Forwarded-For`); the rightmost address is used. Unset, the caller is the TCP peer. Policies test it as `request:SourceIp`. Set it only when the server can be reached through that proxy alone, and the proxy always sets or appends the header: the server does not check who sent it. One proxy only: behind a chain of two that each append, the rightmost address is the first proxy's, and every client would share it. Have the outer proxy set the header and the inner one pass it on, or the inner one replace it |
+| `APP_CLIENT_IP_HEADER` | unset | Behind a reverse proxy, the header it puts the client's address in (`X-Forwarded-For`); the rightmost address is used, with or without a port (`203.0.113.7:51234`, `[2001:db8::1]:51234`). When it holds no address, `request:SourceIp` is unset and a WARN says so. Unset, the caller is the TCP peer. Policies test it as `request:SourceIp`. Set it only when the server can be reached through that proxy alone, and the proxy always sets or appends the header: the server does not check who sent it. One proxy only: behind a chain of two that each append, the rightmost address is the first proxy's, and every client would share it. Have the outer proxy set the header and the inner one pass it on, or the inner one replace it |
 | `AUTH_PROVIDER` | `builtin` | Who keeps the accounts: `builtin`, this server, with passwords and its own tokens; or `oidc`, an identity provider, whose tokens clients send ([guide](guides/use-an-identity-provider.md)) |
-| `AUTH_JWT_SECRET` | required for `builtin` | Signs access tokens: at least 32 bytes, secret, the same on every instance (`openssl rand -base64 48`). The one in `.env.example` is public, and the server refuses it unless `APP_HOST` is a loopback address |
+| `AUTH_JWT_SECRET` | required for `builtin`, by every command but `migrate` | Signs access tokens: at least 32 bytes, secret, the same on every instance (`openssl rand -base64 48`). The example once published in `.env.example` is refused |
 | `AUTH_JWT_ISSUER` | `bento` | The `iss` claim of access tokens |
-| `AUTH_ACCESS_TOKEN_TTL_SECS` | `900` | Access-token lifetime, and so how long a token keeps working after its session is signed out |
-| `AUTH_REFRESH_TOKEN_TTL_SECS` | `2592000` | How long a session lasts unused (30 days) |
+| `AUTH_ACCESS_TOKEN_TTL_SECS` | `900` | Access-token lifetime, at most `3600`, which is how long a revocation is kept ([ADR 0026](adr/0026-revoke-access-tokens.md)) |
+| `AUTH_REFRESH_TOKEN_TTL_SECS` | `2592000` | How long a session lasts unused (30 days); at most 315360000, ten years, or the server does not start |
 | `AUTH_OIDC_ISSUER` | required for `oidc` | The identity provider, exactly as its tokens' `iss` says. Its discovery document is `<issuer>/.well-known/openid-configuration` |
 | `AUTH_OIDC_AUDIENCE` | required for `oidc` | This API, as the provider knows it: what a token's audience must hold |
 | `AUTH_OIDC_AUDIENCE_CLAIM`, `AUTH_OIDC_SUBJECT_CLAIM`, `AUTH_OIDC_EMAIL_CLAIM`, `AUTH_OIDC_EMAIL_VERIFIED_CLAIM`, `AUTH_OIDC_NAME_CLAIM` | `aud`, `sub`, `email`, `email_verified`, `name` | The claims of the provider's tokens that hold the audience, the user, their email address, whether it is verified, and their name: `client_id` for Cognito's access tokens, `oid` for Entra ID, `uid` for Okta |
 | `AUTH_OIDC_JWKS_URL` | from discovery | Where the provider's keys are, for a provider without a discovery document |
-| `MAIL_TRANSPORT` | `smtp` | How email leaves: `smtp`; a provider's API, `mailgun`, `mailchimp` (Mailchimp Transactional), `sendgrid`, `postmark` or `resend`; or `log`, to write emails to the log instead ([guide](guides/send-email.md)) |
+| `MAIL_TRANSPORT` | `smtp` | How email leaves: `smtp`; a provider's API, `mailgun`, `mailchimp` (Mailchimp Transactional), `sendgrid`, `postmark` or `resend`; or `log`, to log each email's recipient and subject instead of sending it ([guide](guides/send-email.md)) |
 | `MAIL_SMTP_URL` | `smtp://localhost:1025` | The SMTP server (Mailpit in development); `smtps://user:password@host:465` for a provider |
 | `MAIL_API_KEY` | required for an API | The provider's API key, or Postmark's server token |
 | `MAIL_API_URL` | the provider's | Where its API is, if not at the usual address: another region, such as `https://api.eu.mailgun.net` |
@@ -495,13 +594,20 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `MAIL_POSTMARK_STREAM` | `outbound` | Postmark's message stream |
 | `MAIL_FROM` | `no-reply@example.com` | The sender, such as `Shop <no-reply@shop.example>`, on a domain the provider has verified |
 | `FILES_STORAGE` | `local` | Where file contents are kept: `local` (a directory) or `s3` |
-| `FILES_LOCAL_DIR` | `data/files` | The directory, for `local`, created at startup (the Docker image uses `/data/files`: mount a volume there). With more than one instance, it must be shared |
+| `FILES_LOCAL_DIR` | `data/files` | The directory, for `local`. `serve` and `work` create it at startup if it is missing, and do not start unless they can write in it; the other commands neither create it nor write in it (the Docker image uses `/data/files`: mount a volume there). With more than one instance, it must be shared |
 | `FILES_S3_BUCKET` | required for `s3` | The bucket |
 | `FILES_S3_PREFIX` | empty | Put in front of every key, such as `uploads/` |
 | `FILES_S3_ENDPOINT` | unset (AWS) | A service other than AWS that speaks the S3 API: `http://localhost:9090` for the S3Mock of `docker-compose.yml`, or MinIO, Garage, R2 |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | unset | Credentials and region for `s3`, read as the AWS SDKs read them. Unset on AWS, the instance, task or pod role is used |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | unset | Credentials and region for `s3` and `sqs`, read as the AWS SDKs read them. Unset on AWS, the instance, task or pod role is used |
 | `FILES_MAX_BYTES` | `10485760` | The largest upload, in bytes (10 MiB). Uploads are held in memory while they are stored |
-| `CACHE_URL` | unset (memory) | The central cache server: `redis://host:6379/0`, or `rediss://` for TLS, which any server reached over a network should use, since `redis://` sends its password and entries in clear |
+| `APP_RUN_WORKERS` | `true` | Whether `bento serve` also runs the background workers: the jobs and the email outbox. `false` where `bento work` runs them apart |
+| `JOBS_CONCURRENCY` | `8` | How many jobs each instance runs at once |
+| `JOBS_QUEUE` | `postgres` | Where jobs wait for a worker: `postgres`, the jobs module's database, `sqs` or `rabbitmq` ([guide](guides/run-work-in-the-background.md#choosing-the-queue)). Dead jobs stay in Postgres |
+| `JOBS_SQS_QUEUE_URL` | required for `sqs` | The URL of an SQS standard queue (FIFO queues cannot delay one message): `http://localhost:9324/000000000000/bento-jobs` for the ElasticMQ of `docker-compose.yml` |
+| `AWS_ENDPOINT_URL_SQS` | unset (AWS) | A service other than AWS that speaks the SQS API: `http://localhost:9324` for ElasticMQ, or LocalStack |
+| `JOBS_RABBITMQ_URL` | required for `rabbitmq` | The broker, `amqp://` or `amqps://`, whose path is the virtual host: `amqp://bento:bento@localhost:5672` for the RabbitMQ of `docker-compose.yml`. It usually holds a password, so it is never logged |
+| `JOBS_RABBITMQ_QUEUE` | `bento-jobs` | The quorum queue that jobs wait in, which the server declares when it starts if it does not exist |
+| `CACHE_URL` | unset (memory) | The central cache server: `redis://host:6379/0`, or `rediss://` for TLS, which any server reached over a network should use, since `redis://` sends its password and entries in clear. It also keeps the list of revoked access tokens, unless `IDENTITY_CACHE_URL` names another: required with more than one instance, and best set to `maxmemory-policy noeviction` |
 | `CACHE_READ_URL` | unset | A replica of it, to read from |
 | `<MODULE>_DATABASE_URL`, `<MODULE>_DATABASE_READ_URL`, `<MODULE>_CACHE_URL`, `<MODULE>_CACHE_READ_URL` | unset | A module's own database, replica, cache and cache replica, for it alone: `FILES_DATABASE_URL` ([above](#databases-and-caches-per-module)) |
 | `RUST_LOG` | `info,sqlx::postgres::notice=warn` | Log filter (`EnvFilter` syntax) |
@@ -519,9 +625,11 @@ These are deliberate gaps, each a good first decision record and pull request:
 
 - Rate limiting, which the sign-in, sign-up and password-reset endpoints need before they face the internet, and CORS.
 - Passwords and an identity provider together, or more than one provider (one or the other today), copying profile changes from a provider, multi-factor authentication without one, account lockout, and changing an email address.
+- Service accounts that sign in without a shared secret, with `private_key_jwt`, mutual TLS or workload identity federation; and behind an identity provider, its machine-to-machine tokens as principals.
 - SMS and push notifications (the channel and sender ports are ready for them), email templates in HTML, and bounces that providers report after sending, through their webhooks.
-- Deleting old rows: expired tokens and delivered notifications are kept for now.
+- Deleting old rows: expired tokens and delivered notifications are kept for now, and dead jobs until an admin deletes them.
 - Asynchronous integration events between modules.
+- Other brokers for jobs, such as Azure Service Bus or NATS JetStream: each is an adapter of `JobQueue` that passes its contract. Jobs that recur on a schedule, a job's progress, and cancelling a job in flight.
 - An OpenAPI document for the REST API.
 - Streaming uploads and downloads, and presigned S3 URLs: contents pass through the server and are held in memory, up to `FILES_MAX_BYTES`. A sweeper for contents that a failure left without a record.
 - OTLP over gRPC (a collector translates), and continuous profiling.
