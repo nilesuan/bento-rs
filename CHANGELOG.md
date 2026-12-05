@@ -52,7 +52,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - every request with a token asks a list of revoked tokens, kept in Redis on the identity module's cache server (`IDENTITY_CACHE_URL` or `CACHE_URL`), each entry until the tokens it stops have expired. Without a cache server, the list is in memory, which suits one instance;
   - while the list cannot answer, requests with a token fail with 500 rather than let a revoked token in.
 
-  With more than one instance, a deployment needs `CACHE_URL` or `IDENTITY_CACHE_URL`, on a server set to `maxmemory-policy noeviction` ([KI-18](docs/product/known-issues.md)).
+  With more than one instance, a deployment needs `CACHE_URL` or `IDENTITY_CACHE_URL`, on a server set to `maxmemory-policy noeviction` ([KI-20](docs/product/known-issues.md)).
 
 ### Changed
 
