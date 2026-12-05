@@ -10,11 +10,14 @@ on:
     #   - "src/**/*.js"
     #   - "src/**/*.jsx"
 
-# One review per pull request at a time: a push cancels the review of the
-# head it replaces, which could otherwise post on a commit that is gone.
+# One review per pull request at a time. Only a push cancels the review in
+# progress, which is of the head it replaces and could otherwise post on a
+# commit that is gone. A re-run replays its old event, and a reopen or a
+# ready-for-review names the same head: they wait instead, and the check
+# below skips them when the head has moved or has been reviewed.
 concurrency:
   group: claude-review-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event.action == 'synchronize' && github.run_attempt == 1 }}
 
 jobs:
   claude-review:
