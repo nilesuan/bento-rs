@@ -71,7 +71,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 - **A signed image, from pinned inputs** (#28, [ADR 0030](docs/adr/0030-pin-scan-and-sign-the-image.md)):
   - the base images and the Dockerfile's frontend are pinned by digest, and the actions by commit. Dependabot proposes updates weekly;
   - the binary lists its crates inside it (`cargo auditable`), and CI scans the image with Grype on every change that can change it. A high or critical vulnerability with a fix fails the job;
-  - a version tag publishes the image to the GitHub Container Registry, with an SBOM and provenance, and signs it with cosign: without a key for a public repository, with one for a private repository;
+  - a version tag publishes the image to the GitHub Container Registry, with an SBOM and provenance, and signs it with cosign: without a key for a public repository, with one for a private repository, whose signature records the ref. The image is pushed by digest, scanned there, signed and verified, and only then tagged, so a tag never names an image that failed. The major and minor tag moves only to the newest patch of its line;
   - [run the image](docs/guides/run-the-image.md) checks a signature, and runs the image read-only, without capabilities or new privileges, in Docker and in Kubernetes.
 
   CI's jobs now get a token that can only read.

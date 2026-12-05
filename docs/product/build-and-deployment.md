@@ -66,7 +66,7 @@ To scale the workers apart, set `APP_RUN_WORKERS=false` on C-SERVE, and run C-WO
 | Step | Action | Expected | Stop if |
 |---|---|---|---|
 | 1. Qualify | On a commit that passed CI, read the changelog, and run `git diff --name-status <deployed>..<new> -- 'modules/*/infrastructure/migrations/*'` | Only `A` lines | An `M` or `D` line, or a migration that the running release cannot work with |
-| 2. Build | Tag the commit `vX.Y.Z` and push the tag: [`release.yml`](../../.github/workflows/release.yml) builds, scans, publishes and signs the image. Or `docker build -t <image> .` and push it | A signed digest ([run the image](../guides/run-the-image.md#1-check-the-image)); record it | The scan fails, or the signature does not verify |
+| 2. Build | Tag the commit `vX.Y.Z` and push the tag: [`release.yml`](../../.github/workflows/release.yml) builds, scans, publishes and signs the image. A project that publishes without the workflow does each of its steps: `docker build -t <image> .`, `grype <image> --only-fixed --fail-on high`, push it, then `cosign sign --key cosign.key <image>@<digest>` on the pushed digest | A signed digest ([run the image](../guides/run-the-image.md#1-check-the-image)); record it | The scan fails, or the signature does not verify |
 | 3. Configure | Set the [configuration](#configuration-and-data-changes) | | |
 | 4. Back up | Take a backup, or note a restore point, of every database the migrations change: `DATABASE_URL`'s, and each module's own (`<MODULE>_DATABASE_URL`) | | Migrations, and a database with no restore point |
 | 5. Migrate | `docker run --rm --env-file <env file> <image> migrate` | "migrations applied", and exit status 0 | Exit status 1: the error names the module |
