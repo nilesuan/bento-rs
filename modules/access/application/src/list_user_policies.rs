@@ -42,8 +42,16 @@ mod tests {
     #[tokio::test]
     async fn users_list_their_own_policies_and_admins_anyones() {
         let harness = Harness::new().await;
+        // A policy that grants nothing in access, so that only
+        // AccessSelfService can let Ada list her own.
+        harness
+            .put_policy(
+                "ReadOrders",
+                serde_json::json!({ "Statement": { "Effect": "Allow", "Action": "orders:GetOrder", "Resource": "*" } }),
+            )
+            .await;
         let ada = harness.user_with(&[]).await;
-        harness.attach_to_user(&ada, "AccessReadOnlyAccess").await;
+        harness.attach_to_user(&ada, "ReadOrders").await;
         let bob = harness.user_with(&[]).await;
         let admin = harness.user_with(&["admin"]).await;
         let list = |actor| {
@@ -60,7 +68,7 @@ mod tests {
             .map(|policy| policy.name)
             .collect();
 
-        assert_eq!(own, ["AccessReadOnlyAccess"]);
+        assert_eq!(own, ["ReadOrders"]);
         assert_eq!(list(&admin).await.unwrap().len(), 1);
         assert_eq!(list(&bob).await.unwrap_err().code(), "authorization.denied");
     }
