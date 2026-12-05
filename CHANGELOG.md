@@ -34,10 +34,72 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - `cargo xtask migrations`, which fails on an edited merged migration, and on a new one that would break or block the running release. CI runs it in a new job, Migrations.
 
   A project made from an earlier commit copies `xtask/src/migrations.rs`, `xtask/tests/migrations.rs`, the `migrations` command in `xtask/src/main.rs`, and the Migrations job of `.github/workflows/ci.yml`. It adds `pub mod migrations;` to `xtask/src/lib.rs`, and makes `git` in `xtask/src/affected.rs` `pub(crate)`, since the new module calls it. Its branch protection then requires that job too.
+- **Groups, and policies attached to groups and users** (#23, [ADR 0024](docs/adr/0024-groups-and-policies-on-users.md)):
+  - groups hold users, and are given roles and policies, which apply to their members from their next request;
+  - a policy can be attached to one user, for an exception;
+  - giving a role to a group, or taking it away, is `access:AssignGroupRole` or `access:RevokeGroupRole` on the role: a policy that allows `access:AssignRole` gives roles to users only. `access:GroupName` names the group, and `principal:Group` lets policies test the caller's groups;
+  - while the previous release serves, during the rollout or after a rollback, its instances ignore groups and policies attached to users, a deny among them included. Rely on them once no earlier instance serves;
+  - `/api/v1/groups`, `/api/v1/users/{id}/groups` and `/api/v1/users/{id}/policies`, and the same over GraphQL. A group's members come a page at a time;
+  - every user may list their own groups and policies (`AccessSelfService`).
+- **Service accounts, for programs that call the API** (#24, [ADR 0025](docs/adr/0025-service-accounts.md)):
+  - a program trades its client secret for a 15-minute access token at `POST /api/v1/auth/token`, by OAuth 2.0's client credentials grant, so any OAuth library can sign it in;
+  - client secrets expire, after 90 days by default, and at most two work at once, so that a program can rotate its own ([guide](docs/guides/call-the-api-from-another-service.md)). An admin can revoke one at once;
+  - service accounts hold roles, join groups and have policies attached, as users do. Each holds the implicit role `service`, whose `IdentitySelfService` lets it see itself and rotate its own secrets;
+  - `/api/v1/service-accounts`, with their secrets, roles, groups and policies, and the same over GraphQL. Deleting a service account takes its secrets, roles, groups and policies with it;
+  - a group's member can be a service account, so `addGroupMember` and `removeGroupMember` take `memberId` in place of #23's `userId`, and an unknown member is `access.unknown_principal`;
+  - a service account's access token has `sub` `service-account:<id>`, so that a release from before service accounts, still serving during the rollout or after a rollback, refuses it instead of reading it as a user's;
+  - every `/graphql` answer carries `Cache-Control: no-store`, since `createClientSecret`, like the sign-in mutations, returns a secret.
+
+  Before upgrading, rename any role an admin made named `service`: the new built-in role takes that name, and the server refuses to start while an ordinary role holds it.
+- **Signing out stops access tokens at once** (#25, [ADR 0026](docs/adr/0026-revoke-access-tokens.md)):
+  - access tokens carry their session in `sid`: a user's session, or the client secret that bought a service account's token;
+  - signing out, a password reset and a reused refresh token stop the session's access tokens at once, revoking a client secret stops the tokens it bought, and deleting a service account stops all of its own;
+  - every request with a token asks a list of revoked tokens, kept in Redis on the identity module's cache server (`IDENTITY_CACHE_URL` or `CACHE_URL`), each entry until the tokens it stops have expired. Without a cache server, the list is in memory, which suits one instance;
+  - while the list cannot answer, requests with a token fail with 500 rather than let a revoked token in;
+  - a list knows when it began, and refuses every token issued before: after a restart, or once Redis has lost its data, clients refresh once, and no revoked token works again;
+  - an entry is kept for an hour and a minute, the longest an access token may live, whatever its setting: `AUTH_ACCESS_TOKEN_TTL_SECS` above 3600 stops the start, and a token that claims a longer life is refused;
+  - sign-out and a reused refresh token revoke the session's refresh tokens before they list its access tokens, so that an outage of the list leaves no session refreshing.
+
+  With more than one instance, a deployment needs `CACHE_URL` or `IDENTITY_CACHE_URL`, on a server set to `maxmemory-policy noeviction` ([KI-20](docs/product/known-issues.md)).
+- **Every primary key is made of UUIDs** (#26, [ADR 0028](docs/adr/0028-uuid-primary-keys.md)):
+  - roles, policies and groups have ids, which their responses carry as `id`, and the tables that link them hold ids, not names. Routes and policies still name them;
+  - refresh and one-time tokens, links to a provider's users, and rollouts have an `id` key, beside the hash, issuer and subject, or feature they are found by;
+  - a built-in role's or policy's id comes from its name, and two requests that create the same name at once get 409 `access.changed_concurrently` for the second;
+  - `cargo xtask migrations` refuses a new table whose primary key is not made of UUIDs.
+
+  The access, identity and features migrations were rewritten in place, since none was on `main` ([ADR 0027](docs/adr/0027-merged-means-on-the-default-branch.md)). A database that ran an earlier version of the stack refuses them: drop the `access`, `identity` and `features` schemas, and migrate again.
+- **A signed image, from pinned inputs** (#28, [ADR 0030](docs/adr/0030-pin-scan-and-sign-the-image.md)):
+  - the base images and the Dockerfile's frontend are pinned by digest, and the actions by commit. Dependabot proposes updates weekly;
+  - the binary lists its crates inside it (`cargo auditable`), and CI scans the image with Grype on every change that can change it. A high or critical vulnerability with a fix fails the job;
+  - a version tag publishes the image to the GitHub Container Registry, with an SBOM and provenance, and signs it with cosign: without a key for a public repository, with one for a private repository, whose signature records the ref. The image is pushed by digest, scanned there, signed and verified, and only then tagged, so a tag never names an image that failed. The major and minor tag moves only to the newest patch of its line;
+  - [run the image](docs/guides/run-the-image.md) checks a signature, and runs the image read-only, without capabilities or new privileges, in Docker and in Kubernetes.
+
+  CI's jobs now get a token that can only read.
 
 ### Changed
 
+- **Instructions for agents, by folder** (#29, [ADR 0031](docs/adr/0031-instructions-per-folder.md)):
+  - the root's AGENTS.md keeps what applies everywhere, and went from 32 KB, near the 32 KiB that Codex reads, to 16 KB;
+  - nine folders have an AGENTS.md of their own: `modules/`, which holds the recipes for work in a module, `modules/identity/`, `modules/access/`, `modules/notifications/`, `server/`, `shared/`, `xtask/`, `docs/` and `.github/`. A CLAUDE.md beside each imports it, so that Claude Code loads it;
+  - `cargo xtask architecture` checks that the files are paired, linked both ways, and fit in Codex's 32 KiB from the root down to any folder.
+
+  A project that added to its AGENTS.md moves each addition to the file of the folder it is about.
+- **Resources are named by URNs** (#27, [ADR 0029](docs/adr/0029-urn-resource-names.md)): `urn:<app>:<tenant>:<module>:<type>/<id>`, such as `urn:bento::orders:order/<id>`, where the name was `orders:order/<id>`:
+  - the app is the project's name, which `cargo xtask rename` sets. The tenant is empty: it is there so that resources can belong to tenants later without names changing shape;
+  - in a policy, `*` and `?` may stand in any part (`urn:bento::orders:*`, `urn:bento::*`), and a resource of another application, of a tenant, or of a module or type that does not exist is refused, wildcards included. Nothing after the first `*` is checked, since it may stand for anything: `urn:bento::*:ordr/*` is accepted, and matches nothing;
+  - modules build the names with `kernel::urn`.
+
+  A database that ran an earlier version of the stack holds built-in policies with the old names, and the server refuses to start on it: drop the `access` schema, and migrate again. No release has the old names, so only development and test databases are concerned. Dropping the schema deletes every policy, role and group that an admin made, every group's members, and every role and policy given to a user or a service account, `admin` included; migrating restores the built-in roles and policies alone, with their default attachments, even those an admin had detached. So before dropping it, export what was made (`GET /api/v1/policies`, `/roles`, `/groups`, and each group's members). After migrating:
+  - put the policies again, each resource but `*` with `urn:bento::` in front, which keeps its meaning (`orders:order/*` becomes `urn:bento::orders:order/*`);
+  - put the roles and groups again, with their policies and members;
+  - give `admin` again, with `bento grant-role <email> admin`, and the other roles;
+  - detach again any built-in policy that had been detached.
+
+- **A migration is merged once it is on `main`** (#26, [ADR 0027](docs/adr/0027-merged-means-on-the-default-branch.md)): CI compares a pull request's migrations with where it left the default branch, as the check does locally, so a pull request stacked on another may still change the migrations that one adds. A migration that a lower pull request has brought onto the default branch since, squashed or rebased, counts as merged too: a copy that differs is refused. Such a stack is merged from the top down.
+
 - **The minimum Rust version is 1.94.1** (#21), so the AWS SDK crates move to their newest releases, `aws-config` 1.13.4 and `aws-sdk-sqs` 1.123.0 ([ADR 0023](docs/adr/0023-minimum-rust-1-94-1.md)). CI's minimum-version job reads the version from `Cargo.toml`, and is named "Minimum Rust version", without the number. A project on a tracking toolchain, such as `stable`, gets a new enough compiler with `rustup update`. One pinned to 1.94.0, in `rust-toolchain.toml`, CI or a Dockerfile, changes the pin to 1.94.1 or later: `rustup update` leaves a pinned version as it is.
+
+- **Rules 6 and 13 name their exceptions** (#32, [ADR 0033](docs/adr/0033-who-authorizes.md), [ADR 0034](docs/adr/0034-delivery-errors.md)): a use case asks its authorizer before it returns or changes anything, after a feature check and, when policies test the resource's facts, loading it; identity's flows that prove who the caller is, and use cases that only a bridge or the system calls, take no actor; and `EmailSender::send` returns `DeliveryError`, which never reaches a client. The code already did so: only the rules and docs changed.
 
 ### Fixed
 
@@ -51,6 +113,36 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - a client that batched more than 10 operations, or ran two such fields in one request, splits them. A refused field does not undo the fields before it in the same request: an email sent or a password changed stays so, even when the error hides their result, so check what happened before sending again, and send the refused field alone. Multipart GraphQL requests are no longer read: no field takes a file;
   - projects copied from an earlier template port it from four places: `shared/web/src/costly.rs` (the `Costly` guard and `CostlyCalls`, exported from `shared/web/src/lib.rs`); the `graphql` handler in `server/src/app.rs`, which reads the body with `web::Bytes`, refuses a batch over `MAX_BATCH`, and gives each request a fresh `CostlyCalls`; `server/src/graphql.rs`, for the limits; and `#[graphql(guard = "Costly")]` on every field that hashes or checks a password or sends an email, as in `modules/identity/api/src/graphql.rs`.
 
+- **The server stops at start when it cannot store files** (#30) ([KI-21](docs/product/known-issues.md)): with `FILES_STORAGE=local`, `serve` and `work` write a file in `FILES_LOCAL_DIR` and remove it before they connect to anything, and stop with an error that says to mount a writable volume or keep files in S3. Before, a read-only container without a volume started, served, and failed each upload. `migrate`, `grant-role` and the policy commands store no files, and still run there, even where `FILES_LOCAL_DIR` is missing and cannot be made. A project made from an earlier commit copies `LocalBlobStore::new` and `LocalBlobStore::check_writable` from `modules/files/infrastructure/src/local.rs`: `new` now creates nothing, and returns the store rather than a `Result`, so a `new` that creates the directory or writes a file in it goes. It also copies `blob_store`, `check_file_storage` and its call at the start of `run` from `server/src/main.rs`.
+
+- **Sent emails keep no link** (#32) ([KI-04](docs/product/known-issues.md)): the outbox empties an email's body once it is sent or given up on, so only an email still waiting to go holds its link. A project made from an earlier commit copies `Message::forget_contents`, with its calls in `record_delivery` and `record_failure` (`modules/notifications/domain/src/notification.rs`), and `Email::forget_body` (`email.rs`); and in `PgNotificationRepository::update`, `body = $9` with `.bind(email.body())` as the ninth binding. A worker of an earlier build still keeps the body of what it sends, so once no earlier build runs, the project empties the bodies already kept with `UPDATE notifications.notifications SET body = '' WHERE status <> 'pending'`, and again after any rollback to one.
+
+- **The `log` mail transport logs no body** (#32) ([KI-12](docs/product/known-issues.md)): it logs each email's recipient and subject, where it logged the whole email, links included. Read links in development through Mailpit. A project made from an earlier commit removes `body = email.body()` from `LogEmailSender` in `modules/notifications/infrastructure/src/senders.rs`.
+
+- **One unreadable outbox row no longer stops email** (#32): the outbox claims only email rows, and marks a row it cannot read failed, with the field in `last_error`, where one such row failed every batch and kept the rest leased until it ended. Each failed delivery is logged, at WARN while it will be retried and at ERROR once given up, naming the notification but not the reason, which can repeat the address. The run's summary is now `notification delivery run`. A project made from an earlier commit copies `claim_due` in `modules/notifications/infrastructure/src/postgres.rs` and the logging in `modules/notifications/application/src/deliver_due.rs`, and renames the event in its alerts.
+
+- **SMTP opens a connection for each email** (#32): lettre's `pool` feature is off, so an email whose send ran out of time can no longer leave its connection, with a reply still due, to the next email. A project made from an earlier commit removes `"pool"` from lettre's features in the root `Cargo.toml`.
+
+- **Text with control characters is refused** (#32): an email address, a user's name, an email's subject, and the description of a role, policy, group or service account answer 422 with their module's code (`users.invalid_email`, `users.invalid_name`, `access.invalid_description`, `identity.invalid_description`) where a NUL made Postgres fail with 500. Descriptions keep line breaks and tabs. An email address also refuses `<>"(),;:[]\`, so that no sender reads it as a display name, a comment, a route or a list, and SMTP sends to the bare address. Emails greet "Hello" rather than the name given at sign-up, which anyone can choose for a stranger's address. A project made from an earlier commit copies the parsers in `modules/users/domain/src/email.rs` and `name.rs`, `modules/notifications/domain/src/email.rs`, `check_description` in `modules/access/domain/src/policy.rs` and `ServiceAccount::create`, the recipient in `SmtpEmailSender::send`, and the greetings in `modules/identity/infrastructure/src/mailer.rs`. Before it deploys, it looks for stored rows that no longer parse, which the users adapter would report as corrupt: `SELECT id FROM users.users WHERE name ~ '[[:cntrl:]]' OR email ~ '[<>"(),;:\[\]\\[:cntrl:]]'`.
+
+- **The orders routes refuse fields they do not know** (#32): `POST /api/v1/orders` with a `customerId`, which it ignored before placing the order for the caller, and `GET /api/v1/orders` with a misspelt filter such as `customer_id`, which listed the caller's own orders, now answer 422 `request.invalid_body` and `request.invalid_query`, as GraphQL already refused them. A project made from an earlier commit adds `deny_unknown_fields` to `PlaceOrderRequest` in `modules/orders/api/src/dto.rs` and `ListOrdersParams` in `rest.rs`, and to the request types of its own modules where a stale field could act for the caller.
+
+- **A proxy's address with a port is read** (#32): with `APP_CLIENT_IP_HEADER` set, an entry such as `203.0.113.7:51234` or `[2001:db8::1]:51234` gives `request:SourceIp`, where it left it unset and policies that test it refused the caller. A header with no address logs a WARN, without its value. A project made from an earlier commit copies `source_ip` and `parse_address` in `server/src/auth.rs`.
+
+- **A sign-in that a password reset overtakes is ended** (#32): sign-in reads the credential again once it has begun the session, and revokes the session and answers `identity.invalid_credentials` when a reset changed the password meanwhile, as sign-up already did. A project made from an earlier commit copies the end of `SignIn::execute` in `modules/identity/application/src/sign_in.rs`.
+
+- **A session's lifetime is at most ten years** (#32): `AUTH_REFRESH_TOKEN_TTL_SECS` above 315360000 stops the server at start, where a value meant as "never" passed startup and made every sign-in panic. A project made from an earlier commit copies `MAX_REFRESH_TOKEN_TTL` in `modules/identity/application/src/sessions.rs` and `refresh_token_ttl` in `server/src/modules.rs`.
+
+- **`bento migrate` needs no `AUTH_JWT_SECRET`** (#32): a migration job needs only the database. The other commands still stop without the secret, now when they wire the modules. A project made from an earlier commit makes `BuiltinAuthConfig::jwt_secret` an `Option` in `shared/platform/src/config.rs`, and requires it in `Settings::from_config` in `server/src/modules.rs`.
+
+- **A refused access token is reported over GraphQL too** (#32): every response to a request whose token was refused carries `WWW-Authenticate: Bearer error="invalid_token"`, GraphQL's 200 included, so a client can tell a refused token from none. A project made from an earlier commit drops the 401 condition in `resolve_actor` in `server/src/auth.rs`.
+
+- **An older build no longer undoes a newer one's built-ins** (#32, [ADR 0032](docs/adr/0032-retire-built-ins-by-name.md)) ([KI-14](docs/product/known-issues.md)): a build retires only the built-in policies listed in `RETIRED_BUILT_IN_POLICIES` (`server/src/modules.rs`) and the roles in `RETIRED_ROLES`, and leaves the built-ins it does not know as they are, with a WARN. Before, an older build that started during a rollout or after a rollback deleted the newer built-in policies with their attachments, and demoted the newer roles, after which the newer build refused to start. A new built-in role is created with its built-in policies in one transaction, two modules cannot ship a policy with the same name, and startup warns about stored policies that the catalog no longer accepts. A project made from an earlier commit copies `modules/access/application/src/install_built_ins.rs`, `Catalog::retiring` and the name check in `Catalog::new` (`modules/access/domain/src/catalog.rs`), `RoleRepository::install` with both adapters and its contract check, `RETIRED_ROLES`, and `RETIRED_BUILT_IN_POLICIES` with the warnings in `server/src/modules.rs`; and it lists there the built-in policies it removed since it was made, or they stay installed.
+
+- **Policy documents and names that could never work are refused** (#32): an IPv4-mapped range such as `::ffff:10.0.0.0/104` is read as the IPv4 range it maps, where it never matched an IPv4 caller; `${principal:Role}` and `${principal:Group}`, which hold lists, are refused as variables (422 `access.invalid_policy`); and a policy name made only of dots, which no REST route can reach, is refused (422 `access.invalid_policy_name`), in the domain and by a new `CHECK` on `access.policies`, added `NOT VALID` for a later migration to validate. A project made from an earlier commit copies `Cidr` in `modules/access/domain/src/condition.rs`, the variable check in `Catalog::validate_statement`, `PolicyName::parse`, and the migration `20261205203810_policy_names_not_only_dots.sql`. Before it deploys, it renames any stored policy named only with dots.
+
+- **The image has no OpenSSL** (#33, [ADR 0035](docs/adr/0035-image-without-openssl.md)): it runs on `gcr.io/distroless/base-nossl-debian13:nonroot`, with libgcc copied from the build stage, in place of `cc-debian13`. bento speaks TLS with rustls and never used OpenSSL. `cc-debian13` carried `libssl3t64` 3.5.9, whose high vulnerabilities Debian fixed in 3.5.10, so every image build failed its scan until distroless published a new image. A project made from an earlier commit copies the `Dockerfile`, and the step "Start the binary" of `.github/workflows/ci.yml` and `release.yml`, which fails an image whose binary cannot find a library; if it added a crate that links OpenSSL or libstdc++, it copies that library into the image the same way, or stays on `cc`.
+
 ### Required action
 
 None: this is the first release. To start a project, create a repository from the template and follow the [new project guide](docs/guides/new-project.md).
@@ -60,7 +152,7 @@ None: this is the first release. To start a project, create a repository from th
 | Issue | Affected | Workaround | Tracking |
 |---|---|---|---|
 | Nothing limits how often a caller may sign in, sign up or ask for an email | Projects that expose the API | Limit requests per address in a gateway or proxy | [KI-02](docs/product/known-issues.md) |
-| Sent emails, with their working links, and other old rows are kept | Projects that hold real users' data | Restrict access to the tables, and delete old rows on a schedule | [KI-04, KI-05](docs/product/known-issues.md) |
+| Old rows are kept: sent and failed emails with their addresses, used tokens, dead jobs | Projects that hold real users' data | Restrict access to the tables, and delete old rows on a schedule | [KI-05](docs/product/known-issues.md) |
 
 The full list is in [known issues](docs/product/known-issues.md).
 

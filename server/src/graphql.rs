@@ -2,7 +2,7 @@ use access_api::{AccessMutation, AccessQuery};
 use async_graphql::{BatchRequest, EmptySubscription, MergedObject, Schema};
 use features_api::{FeaturesMutation, FeaturesQuery};
 use files_api::{FilesMutation, FilesQuery};
-use identity_api::IdentityMutation;
+use identity_api::{IdentityMutation, IdentityQuery};
 use jobs_api::{JobsMutation, JobsQuery};
 use kernel::AppError;
 use orders_api::{OrdersMutation, OrdersQuery};
@@ -18,6 +18,7 @@ pub struct Query(
     FilesQuery,
     FeaturesQuery,
     AccessQuery,
+    IdentityQuery,
     JobsQuery,
 );
 
@@ -70,6 +71,7 @@ pub fn build_schema(modules: &Modules) -> AppSchema {
             FilesQuery::new(modules.files.clone()),
             FeaturesQuery::new(modules.features.clone()),
             AccessQuery::new(modules.access.clone()),
+            IdentityQuery::new(modules.identity.clone()),
             JobsQuery::new(modules.jobs.clone()),
         ),
         Mutation(

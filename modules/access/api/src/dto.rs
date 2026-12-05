@@ -1,17 +1,21 @@
 //! The wire types, shared by REST and GraphQL so the two APIs stay identical.
 
-use access_application::{PolicyView, PutPolicyInput, RoleView};
+use access_application::{GroupView, MemberView, PolicyView, PutPolicyInput, RoleView};
 use async_graphql::{InputObject, Json as JsonScalar, SimpleObject};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 /// A policy: statements that allow or deny actions on resources, in the
-/// grammar of AWS IAM. It applies to the roles it is attached to.
+/// grammar of AWS IAM. It applies to the roles, groups and users it is
+/// attached to.
 #[derive(Debug, Clone, Serialize, SimpleObject)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Policy")]
 pub struct PolicyDto {
+    /// Never changes. Routes and policies name the policy, not its id.
+    pub id: Uuid,
     pub name: String,
     pub description: String,
     /// The policy document, in canonical form: `Version` first, then
@@ -27,6 +31,7 @@ pub struct PolicyDto {
 impl From<PolicyView> for PolicyDto {
     fn from(policy: PolicyView) -> Self {
         Self {
+            id: policy.id,
             name: policy.name,
             description: policy.description,
             document: JsonScalar(policy.document),
@@ -43,6 +48,8 @@ impl From<PolicyView> for PolicyDto {
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Role")]
 pub struct RoleDto {
+    /// Never changes. Routes and policies name the role, not its id.
+    pub id: Uuid,
     pub name: String,
     pub description: String,
     /// Ships with the code, and cannot be changed or deleted; its policies
@@ -55,6 +62,7 @@ pub struct RoleDto {
 impl From<RoleView> for RoleDto {
     fn from(role: RoleView) -> Self {
         Self {
+            id: role.id,
             name: role.name,
             description: role.description,
             built_in: role.built_in,
@@ -74,7 +82,7 @@ pub struct PutPolicyRequest {
     #[graphql(default)]
     pub description: String,
     /// The policy document, in the IAM grammar: `{ "Statement": [{ "Effect":
-    /// "Allow", "Action": "orders:GetOrder", "Resource": "orders:order/*" }] }`.
+    /// "Allow", "Action": "orders:GetOrder", "Resource": "urn:bento::orders:order/*" }] }`.
     pub document: JsonScalar<Value>,
 }
 
@@ -93,6 +101,65 @@ impl From<PutPolicyRequest> for PutPolicyInput {
 #[graphql(name = "PutRoleInput")]
 pub struct PutRoleRequest {
     /// What the role is for.
+    #[serde(default)]
+    #[graphql(default)]
+    pub description: String,
+}
+
+/// A group of users. Its members hold the roles given to it, and the
+/// policies attached to it apply to them.
+#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[serde(rename_all = "camelCase")]
+#[graphql(name = "Group")]
+pub struct GroupDto {
+    /// Never changes. Routes and policies name the group, not its id.
+    pub id: Uuid,
+    pub name: String,
+    pub description: String,
+    /// The names of the roles given to it.
+    pub roles: Vec<String>,
+    /// The names of the policies attached to it.
+    pub policies: Vec<String>,
+}
+
+impl From<GroupView> for GroupDto {
+    fn from(group: GroupView) -> Self {
+        Self {
+            id: group.id,
+            name: group.name,
+            description: group.description,
+            roles: group.roles,
+            policies: group.policies,
+        }
+    }
+}
+
+/// A member of a group.
+#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[serde(rename_all = "camelCase")]
+#[graphql(name = "GroupMember")]
+pub struct MemberDto {
+    /// The id of the user or service account.
+    pub id: Uuid,
+    /// When it was added to the group.
+    pub added_at: DateTime<Utc>,
+}
+
+impl From<MemberView> for MemberDto {
+    fn from(member: MemberView) -> Self {
+        Self {
+            id: member.id,
+            added_at: member.added_at,
+        }
+    }
+}
+
+/// Body of `PUT /api/v1/groups/{group}`, input of the `putGroup` mutation.
+#[derive(Debug, Clone, Deserialize, InputObject)]
+#[serde(rename_all = "camelCase")]
+#[graphql(name = "PutGroupInput")]
+pub struct PutGroupRequest {
+    /// What the group is for.
     #[serde(default)]
     #[graphql(default)]
     pub description: String,

@@ -3,10 +3,13 @@ use std::{sync::Arc, time::Duration};
 use async_graphql::http::GraphiQLSource;
 use async_graphql_axum::GraphQLResponse;
 use axum::{
-    Json, Router, extract::State, http::StatusCode, middleware, response::Html, routing::get,
+    Json, Router,
+    extract::State,
+    http::{HeaderValue, StatusCode, header},
+    middleware,
+    response::{Html, IntoResponse},
+    routing::get,
 };
-use kernel::SystemClock;
-use notifications_infrastructure::LogEmailSender;
 use opentelemetry::global;
 use platform::resources::Resources;
 use serde_json::{Value, json};
@@ -41,18 +44,6 @@ pub struct App {
 }
 
 impl App {
-    /// In-memory adapters and the system clock, for demos. Emails are
-    /// written to the log. Tests build their own, to read the emails.
-    pub async fn in_memory() -> Self {
-        Self {
-            modules: Modules::in_memory(Arc::new(LogEmailSender), Arc::new(SystemClock)).await,
-            resources: None,
-            request_timeout: Duration::from_secs(30),
-            client_ip: ClientIp::Peer,
-            max_upload_bytes: 10 * 1024 * 1024,
-        }
-    }
-
     /// The whole HTTP surface:
     ///
     /// - every module's REST routes under `/api/v1/...`
@@ -120,12 +111,18 @@ async fn graphql(
     State(schema): State<AppSchema>,
     CurrentActor(actor): CurrentActor,
     web::Bytes(body): web::Bytes,
-) -> Result<GraphQLResponse, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     let operations = read_operations(&body).await?;
-    Ok(schema
+    let response: GraphQLResponse = schema
         .execute_batch(operations.data(actor).data(CostlyCalls::default()))
         .await
-        .into())
+        .into();
+    // Each answer is the caller's own, and some carry tokens or a new
+    // client secret: no cache may keep one, as over REST.
+    Ok((
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        response,
+    ))
 }
 
 async fn graphiql() -> Html<String> {
