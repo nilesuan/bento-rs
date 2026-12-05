@@ -1,0 +1,655 @@
+//! The packages a change can affect, so that CI checks those and skips the
+//! rest ([ADR 0022](../../docs/adr/0022-check-what-a-change-affects.md)).
+//!
+//! A changed file belongs to the package whose directory holds it, the
+//! deepest one. A change to a package's code, which is anything but its
+//! `tests/`, `benches/` and `examples/`, reaches every package built from
+//! it: those that depend on it, directly or not, through normal or build
+//! dependencies. All of those are affected, and so is each package with a
+//! dev-dependency on one of them, since its tests use it. A change to a
+//! package's tests affects that package alone.
+//!
+//! Files that every build reads, such as `Cargo.lock` or the CI workflow,
+//! affect every package. Files outside every package, such as the docs,
+//! affect none. Whenever a package is affected, so is `xtask`, whose
+//! architecture test reads every package's manifest and migrations.
+//!
+//! The Docker image holds `server`'s binary. It is affected when `server` is
+//! built from changed code, when the Dockerfile or `.dockerignore` changes,
+//! and when everything is.
+
+use std::{
+    collections::BTreeSet,
+    path::{Component, Path, PathBuf},
+    process::Command,
+};
+
+use crate::{
+    agents,
+    metadata::{Metadata, cargo_metadata},
+};
+
+/// Files that every build reads: a change to one affects every package. An
+/// entry that ends in `/` stands for everything in that directory.
+const EVERYTHING: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    ".cargo/",
+    "clippy.toml",
+    ".clippy.toml",
+    "rustfmt.toml",
+    ".rustfmt.toml",
+    ".github/workflows/",
+];
+
+/// Files that the image's build reads, besides the packages.
+const IMAGE_FILES: &[&str] = &["Dockerfile", ".dockerignore"];
+
+/// Instructions for coding agents, which any folder may hold
+/// ([ADR 0031](../../docs/adr/0031-instructions-per-folder.md)). No build
+/// reads them, even inside a package: only the architecture test of
+/// [`TOOLING`] does.
+const AGENT_FILES: &[&str] = &[agents::AGENTS, agents::CLAUDE];
+
+/// The package whose binary the image holds (the Dockerfile builds it).
+const IMAGE_PACKAGE: &str = "server";
+
+/// Affected whenever any package is: its architecture test reads every
+/// package's manifest and migrations.
+const TOOLING: &str = "xtask";
+
+/// A package's directories that only its own tests, benchmarks and examples
+/// use.
+const TEST_DIRS: &[&str] = &["tests", "benches", "examples"];
+
+/// A workspace package, and the workspace packages it depends on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Package {
+    pub name: String,
+    /// Its directory, relative to the workspace root.
+    pub dir: PathBuf,
+    /// Its normal and build dependencies: the code it is built from.
+    pub dependencies: Vec<String>,
+    /// Its dev-dependencies: what only its tests, benchmarks and examples
+    /// use.
+    pub dev_dependencies: Vec<String>,
+}
+
+/// What a changed file belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner<'a> {
+    /// A file that every build reads.
+    Everything,
+    /// A file that only the image's build reads.
+    Image,
+    /// A package's code.
+    Code(&'a str),
+    /// A package's tests, benchmarks or examples.
+    Tests(&'a str),
+    /// No package: documentation, for instance.
+    Nothing,
+}
+
+/// What a change affects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Affected {
+    /// Whether a file that every build reads changed, which affects every
+    /// package.
+    pub everything: bool,
+    /// The affected packages, by name.
+    pub packages: BTreeSet<String>,
+    /// Whether the Docker image must be built again.
+    pub image: bool,
+}
+
+impl Affected {
+    /// Every package and the image, whatever changed.
+    pub fn all(packages: &[Package]) -> Self {
+        Self {
+            everything: true,
+            packages: packages
+                .iter()
+                .map(|package| package.name.clone())
+                .collect(),
+            image: true,
+        }
+    }
+
+    /// The arguments that select the affected packages for `cargo build`,
+    /// `cargo test` or `cargo clippy`: `--workspace` when everything is
+    /// affected, otherwise `-p <name>` for each package, which is nothing
+    /// when none is.
+    pub fn cargo_args(&self) -> Vec<String> {
+        if self.everything {
+            return vec!["--workspace".to_owned()];
+        }
+        self.packages
+            .iter()
+            .flat_map(|name| ["-p".to_owned(), name.clone()])
+            .collect()
+    }
+
+    /// Lines for `$GITHUB_OUTPUT`, which CI's jobs read: `packages`, the
+    /// arguments above, empty when no package is affected; `all`; and
+    /// `image`.
+    pub fn github_output(&self) -> String {
+        format!(
+            "packages={}\nall={}\nimage={}\n",
+            self.cargo_args().join(" "),
+            self.everything,
+            self.image
+        )
+    }
+}
+
+/// What `path`, relative to the workspace root, belongs to.
+/// `path` as one line of a log: a control character, such as a line break,
+/// is escaped. A file's name comes from the change, and CI's log reads
+/// commands from the start of a line.
+pub fn printable(path: &Path) -> String {
+    path.display()
+        .to_string()
+        .chars()
+        .flat_map(|c| {
+            let escaped: Vec<char> = if c.is_control() {
+                c.escape_default().collect()
+            } else {
+                vec![c]
+            };
+            escaped
+        })
+        .collect()
+}
+
+pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
+    if path
+        .file_name()
+        .is_some_and(|name| AGENT_FILES.iter().any(|agent| name == *agent))
+    {
+        return match packages.iter().find(|package| package.name == TOOLING) {
+            Some(tooling) => Owner::Tests(&tooling.name),
+            None => Owner::Nothing,
+        };
+    }
+    if matches_any(path, EVERYTHING) {
+        return Owner::Everything;
+    }
+    if matches_any(path, IMAGE_FILES) {
+        return Owner::Image;
+    }
+    let deepest = packages
+        .iter()
+        .filter(|package| path.starts_with(&package.dir))
+        .max_by_key(|package| package.dir.components().count());
+    let Some(package) = deepest else {
+        return Owner::Nothing;
+    };
+    let inside = path.strip_prefix(&package.dir).unwrap_or(path);
+    let mut components = inside.components();
+    // A file in one of those directories; not a file of that name.
+    let in_test_dir = match components.next() {
+        Some(Component::Normal(dir)) => {
+            TEST_DIRS.iter().any(|test| dir == *test) && components.next().is_some()
+        }
+        _ => false,
+    };
+    if in_test_dir {
+        Owner::Tests(&package.name)
+    } else {
+        Owner::Code(&package.name)
+    }
+}
+
+/// The packages that a change to the files in `changed`, relative to the
+/// workspace root, can affect.
+pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
+    let mut code = BTreeSet::new();
+    let mut tests = BTreeSet::new();
+    let mut image = false;
+    for path in changed {
+        match owner(packages, path) {
+            Owner::Everything => return Affected::all(packages),
+            Owner::Image => image = true,
+            Owner::Code(name) => {
+                code.insert(name);
+            }
+            Owner::Tests(name) => {
+                tests.insert(name);
+            }
+            Owner::Nothing => {}
+        }
+    }
+
+    let built = built_from(packages, code);
+    let mut names: BTreeSet<&str> = built.clone();
+    names.extend(tests);
+    names.extend(
+        packages
+            .iter()
+            .filter(|package| {
+                package
+                    .dev_dependencies
+                    .iter()
+                    .any(|dependency| built.contains(dependency.as_str()))
+            })
+            .map(|package| package.name.as_str()),
+    );
+    if !names.is_empty() && packages.iter().any(|package| package.name == TOOLING) {
+        names.insert(TOOLING);
+    }
+
+    Affected {
+        everything: false,
+        packages: names.into_iter().map(str::to_owned).collect(),
+        image: image || built.contains(IMAGE_PACKAGE),
+    }
+}
+
+/// `changed`, and every package built from one of them: those that depend
+/// on it, directly or not, through normal or build dependencies.
+fn built_from<'a>(packages: &'a [Package], changed: BTreeSet<&'a str>) -> BTreeSet<&'a str> {
+    let mut built = changed;
+    loop {
+        let more: Vec<&str> = packages
+            .iter()
+            .filter(|package| !built.contains(package.name.as_str()))
+            .filter(|package| {
+                package
+                    .dependencies
+                    .iter()
+                    .any(|dependency| built.contains(dependency.as_str()))
+            })
+            .map(|package| package.name.as_str())
+            .collect();
+        if more.is_empty() {
+            return built;
+        }
+        built.extend(more);
+    }
+}
+
+fn matches_any(path: &Path, entries: &[&str]) -> bool {
+    entries.iter().any(|entry| match entry.strip_suffix('/') {
+        Some(dir) => path.starts_with(dir),
+        None => path == Path::new(entry),
+    })
+}
+
+/// The workspace's packages, from `cargo metadata`.
+pub fn load(root: &Path) -> Result<Vec<Package>, String> {
+    Ok(packages_of(&cargo_metadata(root)?))
+}
+
+fn packages_of(metadata: &Metadata) -> Vec<Package> {
+    let names: BTreeSet<&str> = metadata
+        .packages
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
+    metadata
+        .packages
+        .iter()
+        .map(|package| {
+            let dir = package.manifest_path.parent().unwrap_or(Path::new(""));
+            let dir = dir.strip_prefix(&metadata.workspace_root).unwrap_or(dir);
+            let members = |dev: bool| {
+                package
+                    .dependencies
+                    .iter()
+                    .filter(|dependency| (dependency.kind.as_deref() == Some("dev")) == dev)
+                    .filter(|dependency| names.contains(dependency.name.as_str()))
+                    .map(|dependency| dependency.name.clone())
+                    .collect()
+            };
+            Package {
+                name: package.name.clone(),
+                dir: dir.to_path_buf(),
+                dependencies: members(false),
+                dev_dependencies: members(true),
+            }
+        })
+        .collect()
+}
+
+/// The files that differ from `base`, relative to the workspace root: those
+/// that this branch's commits changed since it left `base` (their merge
+/// base), those changed and not committed yet, and new files that git does
+/// not ignore. A file that was moved counts at both places.
+pub fn changed_files(root: &Path, base: &str) -> Result<Vec<PathBuf>, String> {
+    let fork = git(root, &["merge-base", base, "HEAD"])?;
+    // git names files from the top of the repository. This is the
+    // workspace's own place there: empty, unless it is in a subdirectory.
+    let prefix = git(root, &["rev-parse", "--show-prefix"])?;
+    let prefix = prefix.trim_end_matches('\n');
+    let diff = git(
+        root,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            fork.trim(),
+            "--",
+        ],
+    )?;
+    let untracked = git(
+        root,
+        &[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--full-name",
+            "-z",
+        ],
+    )?;
+    let files: BTreeSet<PathBuf> = diff
+        .split('\0')
+        .chain(untracked.split('\0'))
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(path.strip_prefix(prefix).unwrap_or(path)))
+        .collect();
+    Ok(files.into_iter().collect())
+}
+
+pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .map_err(|err| format!("could not run git in {}: {err}", root.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`git {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|err| format!("git printed a name that is not UTF-8: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_name_is_shown_on_one_line() {
+        assert_eq!(
+            printable(Path::new("docs/a\n::error::b.md")),
+            "docs/a\\n::error::b.md"
+        );
+        assert_eq!(printable(Path::new("docs/ok é.md")), "docs/ok é.md");
+    }
+
+    fn package(name: &str, dir: &str, dependencies: &[&str], dev: &[&str]) -> Package {
+        Package {
+            name: name.to_owned(),
+            dir: PathBuf::from(dir),
+            dependencies: dependencies.iter().map(|name| (*name).to_owned()).collect(),
+            dev_dependencies: dev.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    /// This workspace's shape, smaller: two modules that never depend on
+    /// each other, and `server`, which depends on both.
+    fn workspace() -> Vec<Package> {
+        vec![
+            package("kernel", "shared/kernel", &[], &[]),
+            package("platform", "shared/platform", &["kernel"], &[]),
+            package("users-contracts", "modules/users/contracts", &[], &[]),
+            package("users-domain", "modules/users/domain", &["kernel"], &[]),
+            package(
+                "users-application",
+                "modules/users/application",
+                &["kernel", "users-contracts", "users-domain"],
+                &[],
+            ),
+            package(
+                "users-infrastructure",
+                "modules/users/infrastructure",
+                &["platform", "users-domain"],
+                &[],
+            ),
+            package("orders-domain", "modules/orders/domain", &["kernel"], &[]),
+            package(
+                "orders-application",
+                "modules/orders/application",
+                &["kernel", "orders-domain"],
+                &[],
+            ),
+            package(
+                "server",
+                "server",
+                &[
+                    "platform",
+                    "users-application",
+                    "users-infrastructure",
+                    "orders-application",
+                ],
+                &[],
+            ),
+            package("xtask", "xtask", &[], &[]),
+        ]
+    }
+
+    fn names(affected: &Affected) -> Vec<&str> {
+        affected.packages.iter().map(String::as_str).collect()
+    }
+
+    fn changing(paths: &[&str]) -> Affected {
+        let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        affected(&workspace(), &paths)
+    }
+
+    #[test]
+    fn a_change_to_a_module_affects_what_is_built_from_it() {
+        let affected = changing(&["modules/users/domain/src/user.rs"]);
+        assert_eq!(
+            names(&affected),
+            [
+                "server",
+                "users-application",
+                "users-domain",
+                "users-infrastructure",
+                "xtask"
+            ]
+        );
+        assert!(!affected.everything);
+        assert!(affected.image, "server is built from users-domain");
+    }
+
+    #[test]
+    fn a_change_to_a_shared_crate_affects_every_module_that_uses_it() {
+        let affected = changing(&["shared/platform/src/config.rs"]);
+        assert_eq!(
+            names(&affected),
+            ["platform", "server", "users-infrastructure", "xtask"]
+        );
+        assert!(!affected.everything);
+    }
+
+    #[test]
+    fn a_change_to_tests_affects_only_their_package() {
+        let affected = changing(&[
+            "modules/users/infrastructure/tests/contract.rs",
+            "server/tests/api/users.rs",
+        ]);
+        assert_eq!(
+            names(&affected),
+            ["server", "users-infrastructure", "xtask"]
+        );
+        assert!(!affected.image, "the binary did not change");
+    }
+
+    #[test]
+    fn a_dev_dependency_brings_in_the_package_but_not_its_dependents() {
+        let mut packages = workspace();
+        packages.push(package("checks", "tools/checks", &[], &["orders-domain"]));
+        packages.push(package("report", "tools/report", &["checks"], &[]));
+        let affected = affected(
+            &packages,
+            &[PathBuf::from("modules/orders/domain/src/order.rs")],
+        );
+        assert_eq!(
+            names(&affected),
+            [
+                "checks",
+                "orders-application",
+                "orders-domain",
+                "server",
+                "xtask"
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_workspace_packages_from_cargo_metadata() {
+        let metadata: Metadata = serde_json::from_str(
+            r#"{
+                "workspace_root": "/work",
+                "packages": [
+                    {"name": "app", "manifest_path": "/work/app/Cargo.toml", "dependencies": [
+                        {"name": "lib", "kind": null},
+                        {"name": "codegen", "kind": "build"},
+                        {"name": "fixtures", "kind": "dev"},
+                        {"name": "serde", "kind": null}
+                    ]},
+                    {"name": "lib", "manifest_path": "/work/libs/lib/Cargo.toml", "dependencies": []},
+                    {"name": "codegen", "manifest_path": "/work/codegen/Cargo.toml", "dependencies": []},
+                    {"name": "fixtures", "manifest_path": "/work/fixtures/Cargo.toml", "dependencies": []}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let packages = packages_of(&metadata);
+        // A build dependency counts as code; serde is not in the workspace.
+        assert_eq!(
+            packages[0],
+            package("app", "app", &["lib", "codegen"], &["fixtures"])
+        );
+        assert_eq!(packages[1], package("lib", "libs/lib", &[], &[]));
+    }
+
+    #[test]
+    fn files_every_build_reads_affect_everything() {
+        for path in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+            "clippy.toml",
+            ".github/workflows/ci.yml",
+        ] {
+            let affected = changing(&[path]);
+            assert!(affected.everything, "{path}");
+            assert_eq!(affected.packages.len(), workspace().len(), "{path}");
+            assert!(affected.image, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_package_manifest_affects_only_what_is_built_from_it() {
+        let affected = changing(&["modules/orders/domain/Cargo.toml"]);
+        assert!(!affected.everything);
+        assert_eq!(
+            names(&affected),
+            ["orders-application", "orders-domain", "server", "xtask"]
+        );
+    }
+
+    #[test]
+    fn files_outside_every_package_affect_nothing() {
+        let affected = changing(&[
+            "README.md",
+            "docs/testing.md",
+            ".env.example",
+            "docker-compose.yml",
+            "docker/elasticmq.conf",
+            ".github/pull_request_template.md",
+        ]);
+        assert!(affected.packages.is_empty());
+        assert!(!affected.image);
+        assert!(affected.cargo_args().is_empty());
+        assert_eq!(
+            affected.github_output(),
+            "packages=\nall=false\nimage=false\n"
+        );
+    }
+
+    #[test]
+    fn instructions_for_agents_affect_only_the_check_that_reads_them() {
+        let affected = changing(&[
+            "AGENTS.md",
+            "CLAUDE.md",
+            "modules/AGENTS.md",
+            "server/AGENTS.md",
+            "server/CLAUDE.md",
+            "shared/kernel/AGENTS.md",
+            "xtask/AGENTS.md",
+            ".github/AGENTS.md",
+        ]);
+        assert_eq!(names(&affected), ["xtask"]);
+        assert!(!affected.image);
+
+        let code = changing(&["server/src/AGENTS.rs"]);
+        assert_eq!(names(&code), ["server", "xtask"], "only those two names");
+    }
+
+    #[test]
+    fn the_image_has_files_of_its_own() {
+        let affected = changing(&["Dockerfile", "docs/README.md"]);
+        assert!(affected.packages.is_empty());
+        assert!(affected.image);
+    }
+
+    #[test]
+    fn a_file_belongs_to_the_deepest_package_that_holds_it() {
+        let packages = vec![
+            package("outer", "tools", &[], &[]),
+            package("inner", "tools/inner", &[], &[]),
+        ];
+        assert_eq!(
+            owner(&packages, Path::new("tools/inner/src/lib.rs")),
+            Owner::Code("inner")
+        );
+        assert_eq!(
+            owner(&packages, Path::new("tools/src/lib.rs")),
+            Owner::Code("outer")
+        );
+        assert_eq!(
+            owner(&packages, Path::new("tools/inner/tests/it.rs")),
+            Owner::Tests("inner")
+        );
+        // Directories match whole names: toolshed is not in tools.
+        assert_eq!(
+            owner(&packages, Path::new("toolshed/src/lib.rs")),
+            Owner::Nothing
+        );
+        // A file called tests, not a directory of them, is code.
+        assert_eq!(
+            owner(&packages, Path::new("tools/tests")),
+            Owner::Code("outer")
+        );
+    }
+
+    #[test]
+    fn cargo_args_select_the_packages() {
+        let some = changing(&["modules/orders/application/src/lib.rs"]);
+        assert_eq!(
+            some.cargo_args(),
+            ["-p", "orders-application", "-p", "server", "-p", "xtask"]
+        );
+        assert_eq!(
+            some.github_output(),
+            "packages=-p orders-application -p server -p xtask\nall=false\nimage=true\n"
+        );
+        let all = changing(&["Cargo.lock"]);
+        assert_eq!(all.cargo_args(), ["--workspace"]);
+        assert_eq!(
+            all.github_output(),
+            "packages=--workspace\nall=true\nimage=true\n"
+        );
+    }
+}

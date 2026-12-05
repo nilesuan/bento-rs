@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::UserView;
 
-/// Fetches one user. Needs `users:GetUser` on `users:user/<id>`: users
+/// Fetches one user. Needs `users:GetUser` on `urn:bento::users:user/<id>`: users
 /// read themselves through `UsersSelfService`. A user the caller may not
 /// read is `users.not_found`, like one that does not exist.
 #[derive(Clone)]
@@ -51,6 +51,7 @@ mod tests {
         let users = Arc::new(InMemoryUserRepository::default());
         let ada = RegisterUser::new(users.clone(), Arc::new(SystemClock))
             .execute(RegisterUserInput {
+                id: None,
                 email: "ada@example.com".to_owned(),
                 name: "Ada".to_owned(),
             })
@@ -69,7 +70,7 @@ mod tests {
         assert_eq!(user.email, "ada@example.com");
         assert_eq!(
             authorizer.asked(),
-            [GET_USER.on(format!("users:user/{ada}"))]
+            [GET_USER.on(format!("urn:bento::users:user/{ada}"))]
         );
     }
 

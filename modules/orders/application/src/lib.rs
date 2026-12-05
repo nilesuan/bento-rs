@@ -4,11 +4,12 @@ mod cancel_order;
 mod get_order;
 mod list_customer_orders;
 mod place_order;
+mod reorder;
 mod view;
 
 use std::sync::Arc;
 
-use kernel::{Authorizer, Clock};
+use kernel::{Authorizer, Clock, FeatureFlags};
 use orders_domain::{CustomerDirectory, OrderRepository};
 
 pub use cancel_order::CancelOrder;
@@ -17,6 +18,7 @@ pub use list_customer_orders::ListCustomerOrders;
 /// Re-exported so transports can map it without depending on the domain.
 pub use orders_domain::OrderStatus;
 pub use place_order::{PlaceOrder, PlaceOrderInput};
+pub use reorder::Reorder;
 pub use view::OrderView;
 
 /// Every orders use case, cloned into each transport (REST, GraphQL).
@@ -26,25 +28,28 @@ pub struct OrdersUseCases {
     pub get_order: GetOrder,
     pub list_customer_orders: ListCustomerOrders,
     pub cancel_order: CancelOrder,
+    /// Behind the `orders:Reorder` feature.
+    pub reorder: Reorder,
 }
 
 impl OrdersUseCases {
-    /// `authorizer` decides what each caller may do: the access module's,
-    /// in the server.
+    /// `authorizer` decides what each caller may do, and `features` which
+    /// features are on for them: the access and features modules', in the
+    /// server.
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
+        features: Arc<dyn FeatureFlags>,
         orders: Arc<dyn OrderRepository>,
         customers: Arc<dyn CustomerDirectory>,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        let place_order =
+            PlaceOrder::new(authorizer.clone(), orders.clone(), customers, clock.clone());
+        let get_order = GetOrder::new(authorizer.clone(), orders.clone());
         Self {
-            place_order: PlaceOrder::new(
-                authorizer.clone(),
-                orders.clone(),
-                customers,
-                clock.clone(),
-            ),
-            get_order: GetOrder::new(authorizer.clone(), orders.clone()),
+            reorder: Reorder::new(features, get_order.clone(), place_order.clone()),
+            place_order,
+            get_order,
             list_customer_orders: ListCustomerOrders::new(authorizer.clone(), orders.clone()),
             cancel_order: CancelOrder::new(authorizer, orders, clock),
         }

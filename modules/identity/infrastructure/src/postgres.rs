@@ -4,11 +4,12 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use identity_domain::{
-    Credential, CredentialRepository, IdentityError, OneTimeToken, OneTimeTokenRepository,
-    PasswordHash, RefreshToken, RefreshTokenRepository, SessionId, TokenHash, TokenPurpose,
+    Credential, CredentialRepository, ExternalIdentity, ExternalIdentityRepository, IdentityError,
+    OneTimeToken, OneTimeTokenRepository, PasswordHash, RefreshToken, RefreshTokenRepository,
+    SessionId, TokenHash, TokenPurpose,
 };
 use kernel::AppError;
-use sqlx::PgPool;
+use platform::database::Database;
 use uuid::Uuid;
 
 /// A stored hash that is not 32 bytes long: the table's check constraint
@@ -32,12 +33,12 @@ async fn lock_user(tx: &mut sqlx::PgTransaction<'_>, user_id: Uuid) -> Result<()
 /// [`CredentialRepository`] over `identity.credentials`.
 #[derive(Debug, Clone)]
 pub struct PgCredentialRepository {
-    pool: PgPool,
+    db: Database,
 }
 
 impl PgCredentialRepository {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -58,7 +59,7 @@ impl CredentialRepository for PgCredentialRepository {
              FROM identity.credentials WHERE user_id = $1",
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(row.map(|row| {
@@ -77,7 +78,7 @@ impl CredentialRepository for PgCredentialRepository {
             "UPDATE identity.credentials SET updated_at = CASE WHEN email_verified_at IS NULL THEN $2 \
              ELSE updated_at END, email_verified_at = COALESCE(email_verified_at, $2) WHERE user_id=$1",
         )
-            .bind(user_id).bind(at).execute(&self.pool).await.map_err(AppError::internal)?;
+            .bind(user_id).bind(at).execute(self.db.writer()).await.map_err(AppError::internal)?;
         if result.rows_affected() == 0 {
             return Err(IdentityError::InvalidLink.into());
         }
@@ -96,7 +97,7 @@ impl CredentialRepository for PgCredentialRepository {
         .bind(credential.email_verified_at())
         .bind(credential.created_at())
         .bind(credential.updated_at())
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(result.rows_affected() == 1)
@@ -106,12 +107,12 @@ impl CredentialRepository for PgCredentialRepository {
 /// [`RefreshTokenRepository`] over `identity.refresh_tokens`.
 #[derive(Debug, Clone)]
 pub struct PgRefreshTokenRepository {
-    pool: PgPool,
+    db: Database,
 }
 
 impl PgRefreshTokenRepository {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -129,7 +130,7 @@ struct RefreshTokenRow {
 #[async_trait]
 impl RefreshTokenRepository for PgRefreshTokenRepository {
     async fn insert(&self, token: &RefreshToken) -> Result<(), AppError> {
-        let mut tx = self.pool.begin().await.map_err(AppError::internal)?;
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         lock_user(&mut tx, token.user_id()).await?;
         let revoked: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM identity.refresh_tokens WHERE session_id=$1 AND revoked_at IS \
@@ -141,9 +142,11 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         }
         sqlx::query(
             "INSERT INTO identity.refresh_tokens \
-                 (token_hash, session_id, user_id, issued_at, expires_at, used_at, revoked_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                 (id, token_hash, session_id, user_id, issued_at, expires_at, used_at, revoked_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
+        // The row's key; the token is found by its hash (ADR 0028).
+        .bind(Uuid::now_v7())
         .bind(token.hash().as_bytes().as_slice())
         .bind(token.session_id().as_uuid())
         .bind(token.user_id())
@@ -163,7 +166,7 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
              FROM identity.refresh_tokens WHERE token_hash = $1",
         )
         .bind(hash.as_bytes().as_slice())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         row.map(|row| {
@@ -187,7 +190,7 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         )
         .bind(hash.as_bytes().as_slice())
         .bind(at)
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(result.rows_affected() == 1)
@@ -198,7 +201,7 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         session_id: SessionId,
         at: DateTime<Utc>,
     ) -> Result<(), AppError> {
-        let mut tx = self.pool.begin().await.map_err(AppError::internal)?;
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         let owner: Option<Uuid> = sqlx::query_scalar(
             "SELECT user_id FROM identity.refresh_tokens WHERE session_id=$1 LIMIT 1",
         )
@@ -222,8 +225,13 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         tx.commit().await.map_err(AppError::internal)
     }
 
-    async fn revoke_all(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
-        let mut tx = self.pool.begin().await.map_err(AppError::internal)?;
+    async fn revoke_all(
+        &self,
+        user_id: Uuid,
+        at: DateTime<Utc>,
+        issued_since: DateTime<Utc>,
+    ) -> Result<Vec<SessionId>, AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         lock_user(&mut tx, user_id).await?;
         sqlx::query(
             "UPDATE identity.refresh_tokens SET revoked_at = $2 \
@@ -234,19 +242,30 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        tx.commit().await.map_err(AppError::internal)
+        // Revoked before or not: issued_at does not change.
+        let sessions: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT session_id FROM identity.refresh_tokens \
+             WHERE user_id = $1 AND issued_at >= $2",
+        )
+        .bind(user_id)
+        .bind(issued_since)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
+        tx.commit().await.map_err(AppError::internal)?;
+        Ok(sessions.into_iter().map(SessionId::from_uuid).collect())
     }
 }
 
 /// [`OneTimeTokenRepository`] over `identity.one_time_tokens`.
 #[derive(Debug, Clone)]
 pub struct PgOneTimeTokenRepository {
-    pool: PgPool,
+    db: Database,
 }
 
 impl PgOneTimeTokenRepository {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -282,16 +301,18 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
     async fn insert(&self, token: &OneTimeToken) -> Result<(), AppError> {
         sqlx::query(
             "INSERT INTO identity.one_time_tokens \
-                 (token_hash, user_id, purpose, issued_at, expires_at, used_at) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+                 (id, token_hash, user_id, purpose, issued_at, expires_at, used_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
+        // The row's key; the token is found by its hash (ADR 0028).
+        .bind(Uuid::now_v7())
         .bind(token.hash().as_bytes().as_slice())
         .bind(token.user_id())
         .bind(purpose_name(token.purpose()))
         .bind(token.issued_at())
         .bind(token.expires_at())
         .bind(token.used_at())
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(())
@@ -303,7 +324,7 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
              FROM identity.one_time_tokens WHERE token_hash = $1",
         )
         .bind(hash.as_bytes().as_slice())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         row.map(|row| {
@@ -326,7 +347,7 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
         )
         .bind(hash.as_bytes().as_slice())
         .bind(at)
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(result.rows_affected() == 1)
@@ -339,7 +360,7 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
         password: PasswordHash,
         at: DateTime<Utc>,
     ) -> Result<(), AppError> {
-        let mut tx = self.pool.begin().await.map_err(AppError::internal)?;
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         lock_user(&mut tx, user_id).await?;
         let result = sqlx::query(
             "UPDATE identity.one_time_tokens SET used_at=$3 WHERE user_id=$1 AND token_hash=$2 AND \
@@ -387,9 +408,63 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
         .bind(user_id)
         .bind(purpose_name(purpose))
         .bind(at)
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(())
+    }
+}
+
+/// [`ExternalIdentityRepository`] over `identity.external_identities`.
+#[derive(Debug, Clone)]
+pub struct PgExternalIdentityRepository {
+    db: Database,
+}
+
+impl PgExternalIdentityRepository {
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
+    }
+}
+
+#[async_trait]
+impl ExternalIdentityRepository for PgExternalIdentityRepository {
+    // From the writer: a link made a moment ago must be found, or the
+    // account would be made again.
+    async fn find(&self, identity: &ExternalIdentity) -> Result<Option<Uuid>, AppError> {
+        sqlx::query_scalar(
+            "SELECT user_id FROM identity.external_identities \
+             WHERE issuer = $1 AND subject = $2",
+        )
+        .bind(&identity.issuer)
+        .bind(&identity.subject)
+        .fetch_optional(self.db.writer())
+        .await
+        .map_err(AppError::internal)
+    }
+
+    async fn link(
+        &self,
+        identity: &ExternalIdentity,
+        user_id: Uuid,
+        at: DateTime<Utc>,
+    ) -> Result<Uuid, AppError> {
+        // A link that exists stays as it is. The no-op update makes
+        // RETURNING give its account too.
+        sqlx::query_scalar(
+            "INSERT INTO identity.external_identities (id, issuer, subject, user_id, linked_at) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (issuer, subject) DO UPDATE SET issuer = EXCLUDED.issuer \
+             RETURNING user_id",
+        )
+        // The row's key, kept by a link that exists (ADR 0028).
+        .bind(Uuid::now_v7())
+        .bind(&identity.issuer)
+        .bind(&identity.subject)
+        .bind(user_id)
+        .bind(at)
+        .fetch_one(self.db.writer())
+        .await
+        .map_err(AppError::internal)
     }
 }

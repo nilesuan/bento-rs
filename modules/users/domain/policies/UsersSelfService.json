@@ -5,7 +5,7 @@
       "Sid": "ReadYourself",
       "Effect": "Allow",
       "Action": "users:GetUser",
-      "Resource": "users:user/${principal:Id}"
+      "Resource": "urn:bento::users:user/${principal:Id}"
     }
   ]
 }

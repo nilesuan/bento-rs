@@ -11,12 +11,13 @@ publish.workspace = true
 [dependencies]
 kernel.workspace = true
 files-domain.workspace = true
+async-trait.workspace = true
 chrono.workspace = true
+serde.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 kernel = { workspace = true, features = ["testing"] }
 files-infrastructure.workspace = true
 tokio.workspace = true

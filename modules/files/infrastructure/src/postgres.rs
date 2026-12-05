@@ -1,22 +1,23 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use files_domain::{
     BlobKey, ContentType, File, FileError, FileId, FileInsertNotSaved, FileName, FileRepository,
     OwnerId,
 };
-use kernel::{AppError, PageRequest};
-use sqlx::PgPool;
+use kernel::{AppError, Page, PageRequest, TimeAndId};
+use platform::database::{Database, push_page};
+use sqlx::QueryBuilder;
 use uuid::Uuid;
 
 /// [`FileRepository`] backed by the `files.files` table.
 #[derive(Debug, Clone)]
 pub struct PgFileRepository {
-    pool: PgPool,
+    db: Database,
 }
 
 impl PgFileRepository {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -63,7 +64,8 @@ impl FileRepository for PgFileRepository {
     async fn insert(&self, file: &File) -> Result<(), AppError> {
         let size = i64::try_from(file.size_bytes()).map_err(FileInsertNotSaved::app_error)?;
         let mut connection = self
-            .pool
+            .db
+            .writer()
             .acquire()
             .await
             .map_err(FileInsertNotSaved::app_error)?;
@@ -93,39 +95,38 @@ impl FileRepository for PgFileRepository {
             " FROM files.files WHERE id = $1"
         ))
         .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.db.writer())
         .await
         .map_err(AppError::internal)?
         .map(FileRow::into_file)
         .transpose()
     }
 
+    // From the reader: a list may lag a moment behind the writes.
     async fn list_by_owner(
         &self,
         owner_id: OwnerId,
         page: PageRequest,
-    ) -> Result<Vec<File>, AppError> {
-        sqlx::query_as::<_, FileRow>(concat!(
+    ) -> Result<Page<File>, AppError> {
+        let mut query = QueryBuilder::new(concat!(
             "SELECT ",
             columns!(),
-            " FROM files.files WHERE owner_id = $1 \
-             ORDER BY created_at, id LIMIT $2 OFFSET $3"
-        ))
-        .bind(owner_id.as_uuid())
-        .bind(i64::from(page.limit()))
-        .bind(i64::from(page.offset()))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(AppError::internal)?
-        .into_iter()
-        .map(FileRow::into_file)
-        .collect()
+            " FROM files.files WHERE owner_id = "
+        ));
+        query.push_bind(owner_id.as_uuid());
+        push_page(&mut query, &page, ("created_at", "id"), true)?;
+        let files = query
+            .build_query_as::<FileRow>()
+            .fetch_all(self.db.reader())
+            .await
+            .map_err(AppError::internal)?;
+        page.try_page(files, FileRow::into_file, sort_key)
     }
 
     async fn delete(&self, id: FileId) -> Result<(), AppError> {
         let result = sqlx::query("DELETE FROM files.files WHERE id = $1")
             .bind(id.as_uuid())
-            .execute(&self.pool)
+            .execute(self.db.writer())
             .await
             .map_err(AppError::internal)?;
         if result.rows_affected() == 0 {
@@ -133,4 +134,11 @@ impl FileRepository for PgFileRepository {
         }
         Ok(())
     }
+}
+
+/// A file's place in its owner's list: when it was uploaded, then its id.
+pub(crate) fn sort_key(file: &File) -> TimeAndId {
+    // To the microsecond, as Postgres keeps it, so that in memory the list
+    // is in the same order, with the same cursors.
+    TimeAndId::new(file.created_at().trunc_subsecs(6), file.id().as_uuid())
 }

@@ -5,19 +5,19 @@ use notifications_domain::{
     Email, EmailAddress, Message, Notification, NotificationId, NotificationRepository,
     NotificationStatus, Subject,
 };
-use sqlx::PgPool;
+use platform::database::Database;
 use uuid::Uuid;
 
 /// [`NotificationRepository`] backed by the `notifications.notifications`
 /// table.
 #[derive(Debug, Clone)]
 pub struct PgNotificationRepository {
-    pool: PgPool,
+    db: Database,
 }
 
 impl PgNotificationRepository {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -47,14 +47,10 @@ struct NotificationRow {
 
 impl NotificationRow {
     /// Rows are validated on the way in, so a row that no longer parses is
-    /// corrupt: an internal error.
-    fn into_notification(self) -> Result<Notification, AppError> {
-        let corrupt = |field: &str| {
-            AppError::internal(format!(
-                "notifications.notifications row {} has an invalid {field}",
-                self.id
-            ))
-        };
+    /// corrupt, or was written by a later build. The error names the field,
+    /// and holds nothing from the row.
+    fn into_notification(self) -> Result<Notification, String> {
+        let corrupt = |field: &str| format!("invalid {field}");
         let message = match self.channel.as_str() {
             "email" => Message::Email(Email::new(
                 EmailAddress::parse(&self.recipient).map_err(|_| corrupt("recipient"))?,
@@ -114,7 +110,7 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(notification.created_at())
         .bind(notification.next_attempt_at())
         .bind(notification.sent_at())
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(())
@@ -129,12 +125,14 @@ impl NotificationRepository for PgNotificationRepository {
         // SKIP LOCKED: concurrent workers each claim different rows instead
         // of waiting for one another. Moving next_attempt_at is the lease.
         // UPDATE ... RETURNING has no order, so `due` keeps each row's due
-        // time for the final ORDER BY.
-        sqlx::query_as::<_, NotificationRow>(concat!(
+        // time for the final ORDER BY. Only the channels this build can
+        // send: a later one, written by a newer release during a rollout,
+        // waits for it.
+        let rows = sqlx::query_as::<_, NotificationRow>(concat!(
             "WITH due AS ( \
                  SELECT id AS due_id, next_attempt_at AS due_at \
                  FROM notifications.notifications \
-                 WHERE status = 'pending' AND next_attempt_at <= $1 \
+                 WHERE status = 'pending' AND next_attempt_at <= $1 AND channel = 'email' \
                  ORDER BY next_attempt_at, id \
                  LIMIT $3 \
                  FOR UPDATE SKIP LOCKED \
@@ -152,12 +150,42 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(now)
         .bind(lease_until)
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(self.db.writer())
         .await
-        .map_err(AppError::internal)?
-        .into_iter()
-        .map(NotificationRow::into_notification)
-        .collect()
+        .map_err(AppError::internal)?;
+
+        // A row that cannot be read is given up on, with the reason, so
+        // that it neither holds back the rest of the batch nor comes back
+        // each time its lease ends. Only while this claim holds it, as
+        // `update` requires: a worker that stalled past its lease must not
+        // overwrite what another recorded since.
+        let mut claimed = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id = row.id;
+            match row.into_notification() {
+                Ok(notification) => claimed.push(notification),
+                Err(err) => {
+                    tracing::error!(
+                        notification = %id,
+                        error = %err,
+                        "an outbox row cannot be read; it is marked failed"
+                    );
+                    sqlx::query(
+                        "UPDATE notifications.notifications \
+                         SET status = 'failed', last_error = $2, body = '' \
+                         WHERE id = $1 AND status = 'pending' AND next_attempt_at = $3 \
+                           AND next_attempt_at > clock_timestamp()",
+                    )
+                    .bind(id)
+                    .bind(format!("unreadable: {err}"))
+                    .bind(lease_until)
+                    .execute(self.db.writer())
+                    .await
+                    .map_err(AppError::internal)?;
+                }
+            }
+        }
+        Ok(claimed)
     }
 
     async fn update(
@@ -166,10 +194,14 @@ impl NotificationRepository for PgNotificationRepository {
         lease_until: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<bool, AppError> {
+        // The body too: the domain drops it once nothing will send it again.
+        let Message::Email(email) = notification.message();
         let result = sqlx::query(
             "UPDATE notifications.notifications \
-             SET status = $2, attempts = $3, last_error = $4, next_attempt_at = $5, sent_at = $6 \
-             WHERE id = $1 AND status = 'pending' AND next_attempt_at = $7 AND next_attempt_at > GREATEST($8,clock_timestamp())",
+             SET status = $2, attempts = $3, last_error = $4, next_attempt_at = $5, sent_at = $6, \
+                 body = $9 \
+             WHERE id = $1 AND status = 'pending' AND next_attempt_at = $7 \
+               AND next_attempt_at > GREATEST($8, clock_timestamp())",
         )
         .bind(notification.id().as_uuid())
         .bind(status_name(notification.status()))
@@ -177,8 +209,10 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(notification.last_error())
         .bind(notification.next_attempt_at())
         .bind(notification.sent_at())
-        .bind(lease_until).bind(now)
-        .execute(&self.pool)
+        .bind(lease_until)
+        .bind(now)
+        .bind(email.body())
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
         Ok(result.rows_affected() == 1)

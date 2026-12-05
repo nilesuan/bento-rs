@@ -5,15 +5,29 @@
 //! (`NotifierService`) and `server` hands the implementation to the modules
 //! that need it.
 
+use std::fmt;
+
 use async_trait::async_trait;
 use kernel::AppError;
 
 /// A plain-text email.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EmailMessage {
     pub to: String,
     pub subject: String,
     pub body: String,
+}
+
+/// Written by hand so that the body never reaches the logs: it may hold a
+/// link that verifies an address or resets a password.
+impl fmt::Debug for EmailMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmailMessage")
+            .field("to", &self.to)
+            .field("subject", &self.subject)
+            .field("body", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Sends notifications on other modules' behalf.
@@ -26,4 +40,24 @@ pub trait Notifier: Send + Sync {
     /// Queues an email. Fails with `notifications.invalid_recipient` or
     /// `notifications.invalid_subject` if it could never be delivered.
     async fn send_email(&self, message: EmailMessage) -> Result<(), AppError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_leaves_out_the_body() {
+        let message = EmailMessage {
+            to: "ada@example.com".to_owned(),
+            subject: "Reset your password".to_owned(),
+            body: "https://app.example/reset-password?token=s3cr3t".to_owned(),
+        };
+
+        let debug = format!("{message:?}");
+
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(debug.contains("ada@example.com"), "{debug}");
+        assert!(debug.contains("Reset your password"), "{debug}");
+    }
 }

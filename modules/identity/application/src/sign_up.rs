@@ -112,13 +112,10 @@ impl SignUp {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    use identity_domain::{RefreshToken, RefreshTokenRepository, TokenHash};
     use kernel::ErrorKind;
 
     use super::*;
-    use crate::testing::{Harness, PASSWORD};
+    use crate::testing::{Harness, IssuedRefreshTokens, PASSWORD};
 
     #[tokio::test]
     async fn signs_a_user_up_and_in_and_sends_a_verification_link() {
@@ -148,7 +145,7 @@ mod tests {
         let harness = Harness::new();
 
         let err = harness
-            .use_cases
+            .accounts
             .sign_up
             .execute(SignUpInput {
                 email: "ada@example.com".to_owned(),
@@ -160,7 +157,7 @@ mod tests {
 
         assert_eq!(err.code(), "identity.weak_password");
         assert_eq!(err.kind(), ErrorKind::Validation);
-        assert!(harness.accounts.all().is_empty());
+        assert!(harness.users.all().is_empty());
         assert!(
             !format!(
                 "{:?}",
@@ -226,7 +223,7 @@ mod tests {
 
         assert_eq!(err.code(), "identity.account_exists");
         assert_eq!(err.kind(), ErrorKind::Conflict);
-        let account = harness.accounts.all().remove(0);
+        let account = harness.users.all().remove(0);
         let stored = ports.credentials.find(account.id).await.unwrap().unwrap();
         assert_eq!(stored.password_hash().as_str(), "$argon2id$recovered");
     }
@@ -264,48 +261,9 @@ mod tests {
             }
         }
 
-        /// Remembers the refresh tokens it is given.
-        struct Issued(Arc<dyn RefreshTokenRepository>, Mutex<Vec<TokenHash>>);
-
-        #[async_trait::async_trait]
-        impl RefreshTokenRepository for Issued {
-            async fn insert(&self, token: &RefreshToken) -> Result<(), AppError> {
-                self.1.lock().unwrap().push(*token.hash());
-                self.0.insert(token).await
-            }
-
-            async fn find(&self, hash: &TokenHash) -> Result<Option<RefreshToken>, AppError> {
-                self.0.find(hash).await
-            }
-
-            async fn mark_used(
-                &self,
-                hash: &TokenHash,
-                at: chrono::DateTime<chrono::Utc>,
-            ) -> Result<bool, AppError> {
-                self.0.mark_used(hash, at).await
-            }
-
-            async fn revoke_session(
-                &self,
-                session_id: SessionId,
-                at: chrono::DateTime<chrono::Utc>,
-            ) -> Result<(), AppError> {
-                self.0.revoke_session(session_id, at).await
-            }
-
-            async fn revoke_all(
-                &self,
-                user_id: uuid::Uuid,
-                at: chrono::DateTime<chrono::Utc>,
-            ) -> Result<(), AppError> {
-                self.0.revoke_all(user_id, at).await
-            }
-        }
-
         let harness = Harness::new();
         let ports = harness.ports();
-        let issued = Arc::new(Issued(ports.refresh_tokens.clone(), Mutex::default()));
+        let issued = Arc::new(IssuedRefreshTokens::new(ports.refresh_tokens.clone()));
         let sign_up = SignUp::new(
             &IdentityPorts {
                 credentials: Arc::new(ResetLater(ports.credentials.clone())),
@@ -325,8 +283,6 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.code(), "identity.account_exists");
-        let [hash] = issued.1.lock().unwrap().clone().try_into().unwrap();
-        let token = ports.refresh_tokens.find(&hash).await.unwrap().unwrap();
-        assert!(token.revoked_at().is_some(), "the session was revoked");
+        assert!(issued.all_revoked().await, "the session was revoked");
     }
 }

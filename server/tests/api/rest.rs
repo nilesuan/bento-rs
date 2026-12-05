@@ -51,7 +51,13 @@ async fn admins_list_and_read_every_user() {
 
     let users = app.get_as(&admin, "/api/v1/users?limit=10").await;
     assert_eq!(users.status, StatusCode::OK);
-    assert_eq!(users.body.as_array().map(Vec::len), Some(2));
+    assert_eq!(users.body["items"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        users.body["nextCursor"],
+        json!(null),
+        "one page holds them all"
+    );
+    assert_eq!(users.body["previousCursor"], json!(null));
 
     let user = app
         .get_as(&admin, &format!("/api/v1/users/{}", ada.id))
@@ -122,13 +128,76 @@ async fn malformed_requests_get_the_same_error_format() {
     assert_eq!(path.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(path.body["code"], "request.invalid_path");
 
-    let query = app.get_as(&admin, "/api/v1/users?limit=lots").await;
+    let query = app.get_as(&admin, "/api/v1/users?limit=1&limit=2").await;
     assert_eq!(query.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(query.body["code"], "request.invalid_query");
 
     let page = app.get_as(&admin, "/api/v1/users?limit=0").await;
     assert_eq!(page.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(page.body["code"], "page.invalid_limit");
+}
+
+#[tokio::test]
+async fn lists_are_read_a_page_at_a_time() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    for name in ["ada", "bob", "cy"] {
+        app.sign_up(&format!("{name}@example.com")).await;
+    }
+    let emails = |page: &serde_json::Value| -> Vec<String> {
+        let items = page["items"].as_array().expect("items");
+        items
+            .iter()
+            .map(|user| user["email"].as_str().expect("an email").to_owned())
+            .collect()
+    };
+    let all = emails(&app.get_as(&admin, "/api/v1/users").await.body);
+    assert_eq!(all.len(), 4);
+
+    let first = app.get_as(&admin, "/api/v1/users?limit=3").await.body;
+    assert_eq!(emails(&first), all[..3]);
+    assert_eq!(first["previousCursor"], json!(null), "the first page");
+    let next = first["nextCursor"].as_str().expect("a next page");
+
+    let second = app
+        .get_as(&admin, &format!("/api/v1/users?limit=3&after={next}"))
+        .await
+        .body;
+    assert_eq!(emails(&second), all[3..]);
+    assert_eq!(second["nextCursor"], json!(null), "the last page");
+    let previous = second["previousCursor"].as_str().expect("a previous page");
+
+    let back = app
+        .get_as(&admin, &format!("/api/v1/users?limit=3&before={previous}"))
+        .await
+        .body;
+    assert_eq!(back, first, "back where it started, cursors included");
+
+    for (query, code) in [
+        ("after=not-a-cursor", "page.invalid_cursor"),
+        (
+            &*format!("after={next}&before={previous}"),
+            "page.invalid_cursor",
+        ),
+        ("limit=101", "page.invalid_limit"),
+    ] {
+        let refused = app.get_as(&admin, &format!("/api/v1/users?{query}")).await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+        assert_eq!(refused.body["code"], code, "{query}");
+    }
+    for list in ["/api/v1/users", "/api/v1/orders", "/api/v1/files"] {
+        for limit in ["0", "101", "-1", "4294967296", "lots"] {
+            let refused = app.get_as(&admin, &format!("{list}?limit={limit}")).await;
+            assert_eq!(
+                refused.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{list} {limit}"
+            );
+            assert_eq!(refused.body["code"], "page.invalid_limit", "{list} {limit}");
+        }
+        let default = app.get_as(&admin, list).await;
+        assert_eq!(default.status, StatusCode::OK, "{list}: {default:?}");
+    }
 }
 
 #[tokio::test]
@@ -147,7 +216,23 @@ async fn customers_place_list_and_cancel_their_orders() {
 
     let listed = app.get_as(&ada, "/api/v1/orders").await;
     assert_eq!(listed.status, StatusCode::OK);
-    assert_eq!(listed.body.as_array().map(Vec::len), Some(1));
+    assert_eq!(listed.body["items"].as_array().map(Vec::len), Some(1));
+
+    // A field or filter the routes do not know is refused, never ignored.
+    let stale = app
+        .post_as(
+            &ada,
+            "/api/v1/orders",
+            json!({ "customerId": ada.id.as_str(), "totalCents": 4200 }),
+        )
+        .await;
+    assert_eq!(stale.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(stale.body["code"], "request.invalid_body");
+    let misspelt = app
+        .get_as(&ada, &format!("/api/v1/orders?customer_id={}", ada.id))
+        .await;
+    assert_eq!(misspelt.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(misspelt.body["code"], "request.invalid_query");
 
     let cancel = format!("/api/v1/orders/{id}/cancel");
     let cancelled = app.post_empty_as(&ada, &cancel).await;
@@ -207,7 +292,7 @@ async fn support_staff_read_any_order_but_cannot_cancel_it() {
     let list = app
         .get_as(&support, &format!("/api/v1/orders?customerId={}", ada.id))
         .await;
-    assert_eq!(list.body.as_array().map(Vec::len), Some(1));
+    assert_eq!(list.body["items"].as_array().map(Vec::len), Some(1));
 
     let cancel = app
         .post_empty_as(&support, &format!("/api/v1/orders/{id}/cancel"))
@@ -239,4 +324,55 @@ async fn every_response_carries_a_request_id() {
             .unwrap_or_else(|| panic!("no x-request-id on {response:?}"));
         assert!(Uuid::parse_str(request_id).is_ok(), "{request_id}");
     }
+}
+
+#[tokio::test]
+async fn a_nul_in_text_is_refused_before_it_reaches_the_database() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+
+    let sign_up = app
+        .post(
+            "/api/v1/auth/sign-up",
+            json!({ "email": "a\u{0}@b.co", "name": "Ada", "password": PASSWORD }),
+        )
+        .await;
+    let named = app
+        .post(
+            "/api/v1/auth/sign-up",
+            json!({ "email": "ada@example.com", "name": "Ada\u{0}", "password": PASSWORD }),
+        )
+        .await;
+    let sign_in = app.sign_in("a\u{0}@b.co", PASSWORD).await;
+    let reset = app
+        .post(
+            "/api/v1/auth/request-password-reset",
+            json!({ "email": "a\u{0}@b.co" }),
+        )
+        .await;
+    let role = app
+        .put_json_as(
+            &admin,
+            "/api/v1/roles/triage",
+            json!({ "description": "Answers\u{0}tickets" }),
+        )
+        .await;
+
+    assert_eq!(sign_up.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(sign_up.body["code"], "users.invalid_email");
+    assert_eq!(named.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(named.body["code"], "users.invalid_name");
+    assert!(
+        sign_in.status.is_client_error(),
+        "{}: {}",
+        sign_in.status,
+        sign_in.body
+    );
+    assert!(
+        reset.status.is_client_error() || reset.status.is_success(),
+        "{}",
+        reset.status
+    );
+    assert_eq!(role.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(role.body["code"], "access.invalid_description");
 }

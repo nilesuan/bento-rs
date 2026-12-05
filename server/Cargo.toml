@@ -20,16 +20,26 @@ platform.workspace = true
 web.workspace = true
 access-api.workspace = true
 access-application.workspace = true
+access-contracts.workspace = true
 access-domain.workspace = true
 access-infrastructure.workspace = true
+features-api.workspace = true
+features-application.workspace = true
+features-domain.workspace = true
+features-infrastructure.workspace = true
 files-api.workspace = true
 files-application.workspace = true
 files-domain.workspace = true
 files-infrastructure.workspace = true
 identity-api.workspace = true
 identity-application.workspace = true
+identity-contracts.workspace = true
 identity-domain.workspace = true
 identity-infrastructure.workspace = true
+jobs-api.workspace = true
+jobs-application.workspace = true
+jobs-domain.workspace = true
+jobs-infrastructure.workspace = true
 notifications-application.workspace = true
 notifications-contracts.workspace = true
 notifications-domain.workspace = true
@@ -44,21 +54,32 @@ users-contracts.workspace = true
 users-domain.workspace = true
 users-infrastructure.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 async-graphql.workspace = true
 async-graphql-axum.workspace = true
 axum.workspace = true
 chrono.workspace = true
 dotenvy.workspace = true
+opentelemetry.workspace = true
+rustls.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 http-body-util.workspace = true
-uuid.workspace = true
+identity-infrastructure = { workspace = true, features = ["testing"] }
+kernel = { workspace = true, features = ["testing"] }
+tempfile.workspace = true
+# A tracer and a meter that keep what they record.
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+tracing-opentelemetry.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

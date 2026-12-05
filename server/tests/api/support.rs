@@ -1,19 +1,22 @@
 use std::{
+    num::NonZeroU32,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+use access_application::Principal;
 use axum::{
     Router,
     body::Body,
     http::{HeaderMap, HeaderName, Method, Request, StatusCode, header},
 };
 use http_body_util::BodyExt;
-use kernel::{Actor, SystemClock};
+use identity_infrastructure::testing::FakeProvider;
+use kernel::{Actor, NewJob, SystemClock};
 use notifications_domain::Email;
 use notifications_infrastructure::InMemoryMailbox;
 use serde_json::{Value, json};
-use server::{App, ClientIp, Modules};
+use server::{App, ClientIp, Modules, Settings, Worker};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -104,15 +107,38 @@ impl TestUser {
     pub fn uuid(&self) -> Uuid {
         Uuid::parse_str(&self.id).expect("a UUID")
     }
+
+    /// A caller with an identity provider's token, before the server knows
+    /// who it names. `id` is unknown until a call tells.
+    pub fn with_token(email: &str, access_token: String) -> Self {
+        Self {
+            id: String::new(),
+            email: email.to_owned(),
+            access_token,
+            refresh_token: String::new(),
+        }
+    }
 }
 
 impl TestApp {
     pub async fn in_memory() -> Self {
+        Self::with_settings(&Settings::for_tests()).await
+    }
+
+    /// The app, with `provider` keeping the accounts.
+    pub async fn with_provider(provider: &FakeProvider) -> Self {
+        Self::with_settings(&Settings::for_tests().with_provider(provider.settings())).await
+    }
+
+    async fn with_settings(settings: &Settings) -> Self {
         let mailbox = InMemoryMailbox::default();
-        let modules = Modules::in_memory(Arc::new(mailbox.clone()), Arc::new(SystemClock)).await;
+        let modules =
+            Modules::in_memory_with(settings, Arc::new(mailbox.clone()), Arc::new(SystemClock))
+                .await
+                .expect("the modules start");
         let router = App {
             modules: modules.clone(),
-            database: None,
+            resources: None,
             request_timeout: Duration::from_secs(30),
             client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
             max_upload_bytes: MAX_UPLOAD_BYTES,
@@ -222,11 +248,24 @@ impl TestApp {
     /// Runs a GraphQL operation anonymously and returns the whole response
     /// (`{ "data": ..., "errors": [...] }`).
     pub async fn graphql(&self, query: &str, variables: Value) -> Value {
-        self.run_graphql(query, variables, None).await
+        self.run_graphql(query, variables, None).await.body
     }
 
     /// Runs a GraphQL operation as `user`.
     pub async fn graphql_as(&self, user: &TestUser, query: &str, variables: Value) -> Value {
+        self.run_graphql(query, variables, Some(&bearer(user)))
+            .await
+            .body
+    }
+
+    /// Runs a GraphQL operation as `user`, and returns the whole HTTP
+    /// response, headers included.
+    pub async fn graphql_response_as(
+        &self,
+        user: &TestUser,
+        query: &str,
+        variables: Value,
+    ) -> TestResponse {
         self.run_graphql(query, variables, Some(&bearer(user)))
             .await
     }
@@ -236,13 +275,13 @@ impl TestApp {
         query: &str,
         variables: Value,
         authorization: Option<&str>,
-    ) -> Value {
+    ) -> TestResponse {
         let body = json!({ "query": query, "variables": variables }).to_string();
         let response = self
             .send(Method::POST, "/graphql", Some(body), authorization)
             .await;
         assert_eq!(response.status, StatusCode::OK, "{response:?}");
-        response.body
+        response
     }
 
     /// Signs a user up over REST.
@@ -281,13 +320,19 @@ impl TestApp {
     /// does. It applies from their next request.
     pub async fn user_with_role(&self, email: &str, role: &str) -> TestUser {
         let user = self.sign_up(email).await;
+        self.give_role(user.uuid(), role).await;
+        user
+    }
+
+    /// Gives the user `id` the `role`, the way `bento grant-role` does. It
+    /// applies from their next request.
+    pub async fn give_role(&self, id: Uuid, role: &str) {
         self.modules
             .access
             .assign_role
-            .execute(&Actor::system(), user.uuid(), role)
+            .execute(&Actor::system(), Principal::User(id), role)
             .await
             .expect("granting the role");
-        user
     }
 
     pub async fn admin(&self, email: &str) -> TestUser {
@@ -316,6 +361,33 @@ impl TestApp {
             .put_as(admin, &format!("/api/v1/roles/{role}/policies/{policy}"))
             .await;
         assert_eq!(attached.status, StatusCode::NO_CONTENT, "{attached:?}");
+    }
+
+    /// Queues `job` as a module would, and returns its id.
+    pub async fn enqueue(&self, job: NewJob) -> Uuid {
+        self.modules
+            .jobs
+            .enqueue_job
+            .execute(job, None)
+            .await
+            .expect("queuing the job")
+    }
+
+    /// Runs the jobs that are due, and any that they queue, as the server's
+    /// worker does. Returns how many tries ran.
+    pub async fn run_jobs(&self) -> usize {
+        let worker = Worker::new(
+            &self.modules.jobs,
+            self.modules.job_handlers.clone(),
+            NonZeroU32::new(16).expect("not zero"),
+        );
+        let mut ran = 0;
+        loop {
+            match worker.run_due().await {
+                0 => return ran,
+                tries => ran += tries,
+            }
+        }
     }
 
     /// Delivers the queued emails, as the server's worker does, and returns

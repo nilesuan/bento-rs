@@ -10,15 +10,17 @@ publish.workspace = true
 
 [dependencies]
 kernel.workspace = true
+platform.workspace = true
 orders-domain.workspace = true
-users-contracts.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 sqlx.workspace = true
+tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 kernel = { workspace = true, features = ["testing"] }
+platform = { workspace = true, features = ["testing"] }
 tokio.workspace = true
 
 [lints]

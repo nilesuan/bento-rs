@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use kernel::{AppError, PageRequest};
+use kernel::{AppError, Page, PageRequest};
 
 use crate::{BlobKey, File, FileId, OwnerId};
 
@@ -15,12 +15,13 @@ pub trait FileRepository: Send + Sync {
 
     async fn find_by_id(&self, id: FileId) -> Result<Option<File>, AppError>;
 
-    /// An owner's files, oldest first.
+    /// A page of an owner's files, newest first: by when they were
+    /// uploaded, then by id ([`TimeAndId`](kernel::TimeAndId)).
     async fn list_by_owner(
         &self,
         owner_id: OwnerId,
         page: PageRequest,
-    ) -> Result<Vec<File>, AppError>;
+    ) -> Result<Page<File>, AppError>;
 
     /// Deletes a file's record. Fails with
     /// [`FileError::NotFound`](crate::FileError::NotFound) if there is none.
