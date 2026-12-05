@@ -64,7 +64,7 @@ The boundary is the release decision for 0.1.0. The [register](register.md) hold
 | Priority | Blocking question or task | Work permitted while open | Completion evidence | Owner | Due |
 |---|---|---|---|---|---|
 | 1 | Security review of the stack, against the [threat model](threat-model.md) ([register](register.md)) | Everything but the tag | Its findings recorded, and each fixed or accepted | Maintainer | 0.1.0 |
-| 2 | The reviews that requirements rest on: T-08, of FR-19 and FR-20 ([test report](test-report.md)), and those of NFR-08, NFR-11 and NFR-17 ([nonfunctional requirements](nonfunctional-requirements.md)) | Everything but the tag | Each review's result recorded where its requirement is | Maintainer | 0.1.0 |
+| 2 | The reviews that requirements rest on: T-08, of FR-19 and FR-20 ([test report](test-report.md)), and those of NFR-08, NFR-11 and NFR-17 ([nonfunctional requirements](nonfunctional-requirements.md)) | Everything but the tag | Each review passes, recorded where its requirement is; or a failure is accepted in the [boundary decision](#boundary-decision-and-updates), with its date and any restrictions | Maintainer | 0.1.0 |
 | 3 | Decisions on KI-02, KI-04, KI-05 and KI-12 to KI-16, and the PRD's open questions | Review | Decisions recorded in [known issues](known-issues.md#risk-decision) and the [PRD](prd.md#open-questions-and-decision) | Maintainer | 0.1.0 |
 | 4 | Versioning policy and SECURITY.md's response targets | Review | Both written down | Maintainer | 0.1.0 |
 
@@ -72,7 +72,7 @@ Done on 2026-12-05: the stack is merged into `main` (`ce0be9a`), with the fixes 
 
 The next actions, in order:
 1. Run the security review of the stack against the [threat model](threat-model.md), and fix or accept what it finds ([register](register.md)).
-2. Run the reviews that requirements rest on: T-08, of FR-19 and FR-20, and those of NFR-08, NFR-11 and NFR-17, and record their results.
+2. Run the reviews that requirements rest on: T-08, of FR-19 and FR-20, and those of NFR-08, NFR-11 and NFR-17. Each must pass, or its failure be accepted in the boundary decision, before the tag.
 3. Record the decisions.
 4. Write the versioning policy and SECURITY.md's response targets.
 5. Tag 0.1.0 and publish its release notes.
