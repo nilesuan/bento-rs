@@ -18,7 +18,8 @@ pub struct FeatureDto {
     pub rollout: RolloutDto,
     /// When its rollout was last set. Null if it never was: it is off.
     pub updated_at: Option<DateTime<Utc>>,
-    /// Who set it. Null if no one has, or if the system did.
+    /// Who set it: a user's or a service account's id. Null if no one has,
+    /// or if the system did.
     pub updated_by: Option<Uuid>,
 }
 

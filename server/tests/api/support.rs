@@ -1,8 +1,10 @@
 use std::{
+    num::NonZeroU32,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+use access_application::Principal;
 use axum::{
     Router,
     body::Body,
@@ -10,11 +12,11 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use identity_infrastructure::testing::FakeProvider;
-use kernel::{Actor, SystemClock};
+use kernel::{Actor, NewJob, SystemClock};
 use notifications_domain::Email;
 use notifications_infrastructure::InMemoryMailbox;
 use serde_json::{Value, json};
-use server::{App, ClientIp, Modules, Settings};
+use server::{App, ClientIp, Modules, Settings, Worker};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -246,11 +248,24 @@ impl TestApp {
     /// Runs a GraphQL operation anonymously and returns the whole response
     /// (`{ "data": ..., "errors": [...] }`).
     pub async fn graphql(&self, query: &str, variables: Value) -> Value {
-        self.run_graphql(query, variables, None).await
+        self.run_graphql(query, variables, None).await.body
     }
 
     /// Runs a GraphQL operation as `user`.
     pub async fn graphql_as(&self, user: &TestUser, query: &str, variables: Value) -> Value {
+        self.run_graphql(query, variables, Some(&bearer(user)))
+            .await
+            .body
+    }
+
+    /// Runs a GraphQL operation as `user`, and returns the whole HTTP
+    /// response, headers included.
+    pub async fn graphql_response_as(
+        &self,
+        user: &TestUser,
+        query: &str,
+        variables: Value,
+    ) -> TestResponse {
         self.run_graphql(query, variables, Some(&bearer(user)))
             .await
     }
@@ -260,13 +275,13 @@ impl TestApp {
         query: &str,
         variables: Value,
         authorization: Option<&str>,
-    ) -> Value {
+    ) -> TestResponse {
         let body = json!({ "query": query, "variables": variables }).to_string();
         let response = self
             .send(Method::POST, "/graphql", Some(body), authorization)
             .await;
         assert_eq!(response.status, StatusCode::OK, "{response:?}");
-        response.body
+        response
     }
 
     /// Signs a user up over REST.
@@ -315,7 +330,7 @@ impl TestApp {
         self.modules
             .access
             .assign_role
-            .execute(&Actor::system(), id, role)
+            .execute(&Actor::system(), Principal::User(id), role)
             .await
             .expect("granting the role");
     }
@@ -346,6 +361,33 @@ impl TestApp {
             .put_as(admin, &format!("/api/v1/roles/{role}/policies/{policy}"))
             .await;
         assert_eq!(attached.status, StatusCode::NO_CONTENT, "{attached:?}");
+    }
+
+    /// Queues `job` as a module would, and returns its id.
+    pub async fn enqueue(&self, job: NewJob) -> Uuid {
+        self.modules
+            .jobs
+            .enqueue_job
+            .execute(job, None)
+            .await
+            .expect("queuing the job")
+    }
+
+    /// Runs the jobs that are due, and any that they queue, as the server's
+    /// worker does. Returns how many tries ran.
+    pub async fn run_jobs(&self) -> usize {
+        let worker = Worker::new(
+            &self.modules.jobs,
+            self.modules.job_handlers.clone(),
+            NonZeroU32::new(16).expect("not zero"),
+        );
+        let mut ran = 0;
+        loop {
+            match worker.run_due().await {
+                0 => return ran,
+                tries => ran += tries,
+            }
+        }
     }
 
     /// Delivers the queued emails, as the server's worker does, and returns

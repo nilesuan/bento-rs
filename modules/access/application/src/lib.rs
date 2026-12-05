@@ -1,52 +1,90 @@
 //! Access use cases, one file each, and [`PolicyAuthorizer`], the
 //! `kernel::Authorizer` that every module asks.
 
+mod add_group_member;
+mod assign_group_role;
 mod assign_role;
+mod attach_group_policy;
 mod attach_role_policy;
+mod attach_user_policy;
 mod authorizer;
+mod delete_group;
 mod delete_policy;
 mod delete_role;
+mod detach_group_policy;
 mod detach_role_policy;
+mod detach_user_policy;
 mod get_policy;
+mod grants;
 mod install_built_ins;
+mod list_group_members;
+mod list_groups;
 mod list_policies;
 mod list_roles;
+mod list_user_groups;
+mod list_user_policies;
 mod list_user_roles;
 mod lookup;
+mod put_group;
 mod put_policy;
 mod put_role;
+mod remove_group_member;
+mod revoke_group_role;
 mod revoke_role;
 mod view;
 
 use std::sync::Arc;
 
-use access_domain::{Catalog, KnownUsers, PolicyRepository, PolicySource, RoleRepository};
+use access_domain::{
+    Catalog, GroupRepository, KnownPrincipals, PolicyRepository, PolicySource, RoleRepository,
+};
 use kernel::{Authorizer, Clock};
 
+pub use add_group_member::AddGroupMember;
+pub use assign_group_role::AssignGroupRole;
 pub use assign_role::AssignRole;
+pub use attach_group_policy::AttachGroupPolicy;
 pub use attach_role_policy::AttachRolePolicy;
+pub use attach_user_policy::AttachUserPolicy;
 pub use authorizer::PolicyAuthorizer;
+pub use delete_group::DeleteGroup;
 pub use delete_policy::DeletePolicy;
 pub use delete_role::DeleteRole;
+pub use detach_group_policy::DetachGroupPolicy;
 pub use detach_role_policy::DetachRolePolicy;
+pub use detach_user_policy::DetachUserPolicy;
 pub use get_policy::GetPolicy;
+pub use grants::AccessGrantsService;
 pub use install_built_ins::{InstallBuiltIns, InstalledBuiltIns};
+pub use list_group_members::ListGroupMembers;
+pub use list_groups::ListGroups;
 pub use list_policies::ListPolicies;
 pub use list_roles::ListRoles;
+pub use list_user_groups::ListUserGroups;
+pub use list_user_policies::ListUserPolicies;
 pub use list_user_roles::ListUserRoles;
+pub use put_group::PutGroup;
 pub use put_policy::{PutPolicy, PutPolicyInput};
 pub use put_role::PutRole;
+pub use remove_group_member::RemoveGroupMember;
+pub use revoke_group_role::RevokeGroupRole;
 pub use revoke_role::RevokeRole;
-pub use view::{PolicyView, RoleView};
+pub use view::{GroupView, MemberView, PolicyView, RoleView};
+
+/// Who the roles, groups and policies of a request are for: a user or a
+/// service account.
+pub use access_domain::Principal;
 
 /// The ports the access use cases need; `server` picks the adapters.
 #[derive(Clone)]
 pub struct AccessPorts {
     pub policies: Arc<dyn PolicyRepository>,
     pub roles: Arc<dyn RoleRepository>,
+    pub groups: Arc<dyn GroupRepository>,
     /// What the authorizer reads on every request.
     pub source: Arc<dyn PolicySource>,
-    pub users: Arc<dyn KnownUsers>,
+    /// Which users and service accounts exist.
+    pub principals: Arc<dyn KnownPrincipals>,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -69,6 +107,20 @@ pub struct AccessUseCases {
     pub assign_role: AssignRole,
     pub revoke_role: RevokeRole,
     pub list_user_roles: ListUserRoles,
+    pub list_groups: ListGroups,
+    pub put_group: PutGroup,
+    pub delete_group: DeleteGroup,
+    pub list_group_members: ListGroupMembers,
+    pub add_group_member: AddGroupMember,
+    pub remove_group_member: RemoveGroupMember,
+    pub assign_group_role: AssignGroupRole,
+    pub revoke_group_role: RevokeGroupRole,
+    pub attach_group_policy: AttachGroupPolicy,
+    pub detach_group_policy: DetachGroupPolicy,
+    pub list_user_groups: ListUserGroups,
+    pub attach_user_policy: AttachUserPolicy,
+    pub detach_user_policy: DetachUserPolicy,
+    pub list_user_policies: ListUserPolicies,
 }
 
 impl AccessUseCases {
@@ -78,8 +130,9 @@ impl AccessUseCases {
         let AccessPorts {
             policies,
             roles,
+            groups,
             source,
-            users,
+            principals,
             clock,
         } = ports;
         let catalog = Arc::new(catalog);
@@ -110,10 +163,65 @@ impl AccessUseCases {
                 policies.clone(),
                 clock.clone(),
             ),
-            detach_role_policy: DetachRolePolicy::new(authorizer.clone(), roles.clone(), policies),
-            assign_role: AssignRole::new(authorizer.clone(), roles.clone(), users, clock),
+            detach_role_policy: DetachRolePolicy::new(
+                authorizer.clone(),
+                roles.clone(),
+                policies.clone(),
+            ),
+            assign_role: AssignRole::new(
+                authorizer.clone(),
+                roles.clone(),
+                principals.clone(),
+                clock.clone(),
+            ),
             revoke_role: RevokeRole::new(authorizer.clone(), roles.clone()),
-            list_user_roles: ListUserRoles::new(authorizer.clone(), roles),
+            list_user_roles: ListUserRoles::new(
+                authorizer.clone(),
+                roles.clone(),
+                principals.clone(),
+            ),
+            list_groups: ListGroups::new(authorizer.clone(), groups.clone()),
+            put_group: PutGroup::new(authorizer.clone(), groups.clone()),
+            delete_group: DeleteGroup::new(authorizer.clone(), groups.clone()),
+            list_group_members: ListGroupMembers::new(authorizer.clone(), groups.clone()),
+            add_group_member: AddGroupMember::new(
+                authorizer.clone(),
+                groups.clone(),
+                principals.clone(),
+                clock.clone(),
+            ),
+            remove_group_member: RemoveGroupMember::new(authorizer.clone(), groups.clone()),
+            assign_group_role: AssignGroupRole::new(
+                authorizer.clone(),
+                groups.clone(),
+                roles.clone(),
+                clock.clone(),
+            ),
+            revoke_group_role: RevokeGroupRole::new(authorizer.clone(), groups.clone(), roles),
+            attach_group_policy: AttachGroupPolicy::new(
+                authorizer.clone(),
+                groups.clone(),
+                policies.clone(),
+                clock.clone(),
+            ),
+            detach_group_policy: DetachGroupPolicy::new(
+                authorizer.clone(),
+                groups.clone(),
+                policies.clone(),
+            ),
+            list_user_groups: ListUserGroups::new(authorizer.clone(), groups, principals.clone()),
+            attach_user_policy: AttachUserPolicy::new(
+                authorizer.clone(),
+                policies.clone(),
+                principals.clone(),
+                clock,
+            ),
+            detach_user_policy: DetachUserPolicy::new(
+                authorizer.clone(),
+                policies.clone(),
+                principals.clone(),
+            ),
+            list_user_policies: ListUserPolicies::new(authorizer.clone(), policies, principals),
             authorizer,
         }
     }
@@ -125,11 +233,16 @@ impl AccessUseCases {
 mod testing {
     use std::sync::{Arc, Mutex, PoisonError};
 
-    use access_domain::{Catalog, KnownUsers, RoleRepository, authorization::MODULE_ACCESS};
+    use access_domain::{
+        Catalog, KnownPrincipals, PolicySource, Principal, RoleName, RoleRepository,
+        authorization::MODULE_ACCESS,
+    };
     use access_infrastructure::InMemoryAccessStore;
     use async_trait::async_trait;
     use chrono::DateTime;
-    use kernel::{Action, Actor, AppError, ConditionKey, FixedClock, ModuleAccess};
+    use kernel::{
+        AccessRequest, Action, Actor, AppError, ConditionKey, Decision, FixedClock, ModuleAccess,
+    };
     use serde_json::Value;
     use uuid::Uuid;
 
@@ -161,18 +274,29 @@ mod testing {
         Catalog::new([MODULE_ACCESS, USERS, ORDERS, extra]).expect("a valid catalog")
     }
 
-    /// Knows the users it was told about.
+    /// Knows the users and service accounts it was told about.
     #[derive(Default)]
-    pub struct Users(Mutex<Vec<Uuid>>);
+    pub struct Principals(Mutex<Vec<Principal>>);
+
+    impl Principals {
+        fn add(&self, principal: Principal) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(principal);
+        }
+    }
 
     #[async_trait]
-    impl KnownUsers for Users {
-        async fn exists(&self, user_id: Uuid) -> Result<bool, AppError> {
+    impl KnownPrincipals for Principals {
+        async fn find(&self, id: Uuid) -> Result<Option<Principal>, AppError> {
             Ok(self
                 .0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .contains(&user_id))
+                .iter()
+                .copied()
+                .find(|principal| principal.id() == id))
         }
     }
 
@@ -181,21 +305,22 @@ mod testing {
     pub struct Harness {
         pub store: InMemoryAccessStore,
         pub use_cases: AccessUseCases,
-        users: Arc<Users>,
+        principals: Arc<Principals>,
     }
 
     impl Harness {
         pub async fn new() -> Self {
             let store = InMemoryAccessStore::default();
-            let users = Arc::new(Users::default());
+            let principals = Arc::new(Principals::default());
             let now = DateTime::parse_from_rfc3339("2026-12-04T09:00:00Z")
                 .expect("a valid time")
                 .to_utc();
             let ports = AccessPorts {
                 policies: Arc::new(store.clone()),
                 roles: Arc::new(store.clone()),
+                groups: Arc::new(store.clone()),
                 source: Arc::new(store.clone()),
-                users: users.clone(),
+                principals: principals.clone(),
                 clock: Arc::new(FixedClock(now)),
             };
             let catalog = Catalog::new([MODULE_ACCESS, USERS, ORDERS]).expect("a valid catalog");
@@ -208,26 +333,106 @@ mod testing {
             Self {
                 store,
                 use_cases,
-                users,
+                principals,
             }
         }
 
         /// A signed-in user who exists and was given `roles`.
         pub async fn user_with(&self, roles: &[&str]) -> Actor {
             let id = Uuid::now_v7();
-            self.users
-                .0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(id);
+            self.given(Principal::User(id), roles).await;
+            Actor::user(id)
+        }
+
+        /// A service account that exists and was given `roles`.
+        pub async fn service_account_with(&self, roles: &[&str]) -> Actor {
+            let id = Uuid::now_v7();
+            self.given(Principal::ServiceAccount(id), roles).await;
+            Actor::service_account(id)
+        }
+
+        async fn given(&self, principal: Principal, roles: &[&str]) {
+            self.principals.add(principal);
             for role in roles {
                 self.use_cases
                     .assign_role
-                    .execute(&Actor::system(), id, role)
+                    .execute(&Actor::system(), principal, role)
                     .await
                     .expect("assign the role");
             }
-            Actor::user(id)
+        }
+
+        /// A signed-in user who exists and is a member of `groups`.
+        pub async fn member_of(&self, groups: &[&str]) -> Actor {
+            let user = self.user_with(&[]).await;
+            let id = user.user_id().expect("a user");
+            for group in groups {
+                self.use_cases
+                    .add_group_member
+                    .execute(&Actor::system(), group, id)
+                    .await
+                    .expect("add the member");
+            }
+            user
+        }
+
+        /// Creates a group, as the system, with `roles` and `policies`.
+        pub async fn group(&self, name: &str, roles: &[&str], policies: &[&str]) {
+            let system = Actor::system();
+            self.use_cases
+                .put_group
+                .execute(&system, name, "")
+                .await
+                .expect("put the group");
+            for role in roles {
+                self.use_cases
+                    .assign_group_role
+                    .execute(&system, name, role)
+                    .await
+                    .expect("give the group a role");
+            }
+            for policy in policies {
+                self.use_cases
+                    .attach_group_policy
+                    .execute(&system, name, policy)
+                    .await
+                    .expect("attach the policy to the group");
+            }
+        }
+
+        /// Attaches a policy to the user or service account, as the system.
+        pub async fn attach_to_user(&self, actor: &Actor, policy: &str) {
+            let principal = Principal::of(actor).expect("a principal");
+            self.use_cases
+                .attach_user_policy
+                .execute(&Actor::system(), principal, policy)
+                .await
+                .expect("attach the policy");
+        }
+
+        /// Every role the authorizer finds the actor holds, implicit ones
+        /// and those of its groups included, by name.
+        pub async fn roles_of(&self, actor: &Actor) -> Vec<String> {
+            let principal = Principal::of(actor);
+            let implicit = principal.map_or_else(RoleName::anonymous, Principal::implicit_role);
+            self.store
+                .policies_for(principal.map(Principal::id), &implicit)
+                .await
+                .expect("the caller's policies")
+                .roles
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        }
+
+        /// Whether the authorizer allows `request` to `actor`.
+        pub async fn allows(&self, actor: &Actor, request: &AccessRequest) -> bool {
+            self.use_cases
+                .authorizer
+                .decide(actor, request)
+                .await
+                .expect("a decision")
+                == Decision::Allow
         }
 
         /// Creates or replaces a policy, as the system.

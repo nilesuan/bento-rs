@@ -22,10 +22,9 @@ use std::{
     collections::HashMap,
     fmt, fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
-use serde::Deserialize;
+use crate::metadata::cargo_metadata;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Role {
@@ -200,22 +199,35 @@ fn rule(role: &Role) -> &'static str {
 /// domain, application) must not depend on them. If one of these turns out
 /// to be needed in an inner layer, that is an architecture decision: write
 /// an ADR (docs/adr/) before changing this list.
+///
+/// Telemetry's crates are among them: inner layers record what happens
+/// with `tracing` alone, and only `platform::telemetry` decides where it
+/// goes (ADR 0017).
 pub const FRAMEWORK_CRATES: &[&str] = &[
     "actix-web",
     "async-graphql",
     "async-graphql-axum",
+    "aws-config",
+    "aws-sdk-sqs",
     "axum",
     "axum-core",
     "diesel",
     "hyper",
+    "lapin",
     "lettre",
+    "opentelemetry",
+    "opentelemetry-appender-tracing",
+    "opentelemetry-otlp",
+    "opentelemetry_sdk",
     "reqwest",
     "sea-orm",
+    "sentry",
     "sqlx",
     "tokio",
     "tonic",
     "tower",
     "tower-http",
+    "tracing-opentelemetry",
 ];
 
 /// Checks the workspace at `root`. Returns one message per broken rule; each
@@ -276,6 +288,7 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
     }
 
     violations.extend(check_migrations(root)?);
+    violations.extend(crate::agents::check(root));
     Ok(violations)
 }
 
@@ -395,50 +408,6 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-#[derive(Deserialize)]
-struct Metadata {
-    workspace_root: PathBuf,
-    packages: Vec<Package>,
-}
-
-#[derive(Deserialize)]
-struct Package {
-    name: String,
-    manifest_path: PathBuf,
-    dependencies: Vec<Dependency>,
-}
-
-#[derive(Deserialize)]
-struct Dependency {
-    /// The package name, even when the dependency is renamed.
-    name: String,
-    /// `None` for normal dependencies, `"dev"` or `"build"` otherwise.
-    kind: Option<String>,
-}
-
-fn cargo_metadata(root: &Path) -> Result<Metadata, String> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
-    let output = Command::new(&cargo)
-        .args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(root)
-        .output()
-        .map_err(|err| {
-            format!(
-                "could not run `{} metadata` in {}: {err}",
-                Path::new(&cargo).display(),
-                root.display()
-            )
-        })?;
-    if !output.status.success() {
-        return Err(format!(
-            "cargo metadata failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|err| format!("could not parse cargo metadata: {err}"))
 }
 
 #[cfg(test)]

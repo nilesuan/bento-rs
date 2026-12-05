@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use kernel::{AppError, PageRequest};
+use kernel::{AppError, Page, PageRequest};
 
 use crate::{Email, User, UserId};
 
@@ -16,6 +16,7 @@ pub trait UserRepository: Send + Sync {
 
     async fn find_by_email(&self, email: &Email) -> Result<Option<User>, AppError>;
 
-    /// Users in registration order, oldest first.
-    async fn list(&self, page: PageRequest) -> Result<Vec<User>, AppError>;
+    /// A page of users, newest first: by when they registered, then by id
+    /// ([`TimeAndId`](kernel::TimeAndId)).
+    async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError>;
 }

@@ -73,7 +73,10 @@ async fn users_upload_download_list_and_delete_their_own_files() {
 
     let listed = app.get_as(&ada, "/api/v1/files").await;
     assert_eq!(listed.status, StatusCode::OK);
-    assert_eq!(listed.body, json!([uploaded.body]));
+    assert_eq!(
+        listed.body,
+        json!({ "items": [uploaded.body], "nextCursor": null, "previousCursor": null })
+    );
 
     let deleted = app.delete_as(&ada, &format!("/api/v1/files/{id}")).await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT);
@@ -165,7 +168,7 @@ async fn uploads_are_checked() {
     assert_eq!(at_the_limit.status, StatusCode::CREATED);
 
     let listed = app.get_as(&ada, "/api/v1/files").await;
-    assert_eq!(listed.body.as_array().map(Vec::len), Some(2));
+    assert_eq!(listed.body["items"].as_array().map(Vec::len), Some(2));
 }
 
 #[tokio::test]
@@ -189,7 +192,10 @@ async fn files_are_private_to_their_owner() {
         .get_as(&bob, &format!("/api/v1/files?ownerId={}", ada.id))
         .await;
     assert_eq!(theirs.status, StatusCode::FORBIDDEN);
-    assert_eq!(app.get_as(&bob, "/api/v1/files").await.body, json!([]));
+    assert_eq!(
+        app.get_as(&bob, "/api/v1/files").await.body["items"],
+        json!([])
+    );
 
     let anonymous = app.get(&format!("/api/v1/files/{id}")).await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
@@ -229,7 +235,7 @@ async fn readers_of_other_peoples_files_are_told_they_may_not_delete_them() {
     let listed = app
         .get_as(&support, &format!("/api/v1/files?ownerId={}", ada.id))
         .await;
-    assert_eq!(listed.body.as_array().map(Vec::len), Some(1));
+    assert_eq!(listed.body["items"].as_array().map(Vec::len), Some(1));
 
     let deleted = app
         .delete_as(&support, &format!("/api/v1/files/{id}"))
@@ -293,7 +299,7 @@ async fn policies_can_limit_what_may_be_uploaded() {
         .await;
     assert_eq!(text.status, StatusCode::CREATED);
     let listed = app.get_as(&ada, "/api/v1/files").await;
-    assert_eq!(listed.body.as_array().map(Vec::len), Some(1));
+    assert_eq!(listed.body["items"].as_array().map(Vec::len), Some(1));
 }
 
 #[tokio::test]
@@ -304,7 +310,7 @@ async fn files_are_read_and_deleted_over_graphql_too() {
     let id = upload(&app, &ada, "notes.txt", "text/plain", b"hello").await;
     let query = "query($id: UUID!) { \
                  file(id: $id) { id ownerId name contentType sizeBytes } \
-                 files { id } }";
+                 files { nodes { id } } }";
 
     let mine = app.graphql_as(&ada, query, json!({ "id": id })).await;
     assert_eq!(
@@ -317,11 +323,11 @@ async fn files_are_read_and_deleted_over_graphql_too() {
             "sizeBytes": 5,
         })
     );
-    assert_eq!(mine["data"]["files"], json!([{ "id": id }]));
+    assert_eq!(mine["data"]["files"]["nodes"], json!([{ "id": id }]));
 
     let theirs = app.graphql_as(&bob, query, json!({ "id": id })).await;
     assert_eq!(theirs["data"]["file"], Value::Null);
-    assert_eq!(theirs["data"]["files"], json!([]));
+    assert_eq!(theirs["data"]["files"]["nodes"], json!([]));
 
     let delete = "mutation($id: UUID!) { deleteFile(id: $id) }";
     let refused = app.graphql_as(&bob, delete, json!({ "id": id })).await;

@@ -45,10 +45,8 @@ async fn its_users_are_users_like_any_other() {
     let app = TestApp::with_provider(&provider).await;
     let ada = user(&provider, "ada");
 
-    let placed = app
-        .post_as(&ada, "/api/v1/orders", json!({ "totalCents": 4200 }))
-        .await;
-    assert_eq!(placed.status, StatusCode::CREATED, "{placed:?}");
+    // Only the users module, which every project keeps: removing the orders
+    // example leaves this test as it is.
     let listing = app.get_as(&ada, "/api/v1/users").await;
     assert_eq!(listing.status, StatusCode::FORBIDDEN, "{listing:?}");
 
