@@ -14,7 +14,7 @@
 
 ## Run identity and scope
 
-- **Product, release, revision and build:** bento-rs, the candidate for 0.1.0. The candidate is `c615b15`, the head of `feat/jobs-rabbitmq` (#14), which holds every code change in the stack. #16 changes documentation only, and its own CI run is on that pull request.
+- **Product, release, revision and build:** bento-rs, the candidate for 0.1.0. The candidate is `c615b15`, the head of `feat/jobs-rabbitmq` (#14), which holds every code change in the stack. #16 changes documentation only, and its CI run passed ([below](#ci-runs-of-the-stack)). #17 changes the CI workflow, `xtask` and documentation, so it is part of the candidate too: its revision is the head of `ci/test-what-changed`. T-01 to T-14 are results for `c615b15`. T-15, and #17's own CI run, are for #17's head. #18 to #20 change code after `c615b15`: the image's base, the refusal of the example secret and the limits on `/graphql`. The candidate is therefore the head of the stack, and the evidence for those changes is each pull request's own CI run, listed below, pending for #19 and #20. Their new tests were run locally, as their descriptions report.
 - **Environment, tool versions, configuration and data:**
   - CI: GitHub Actions on `ubuntu-latest`, with rustc 1.100.1 (stable) for the lint and test jobs, and rustc 1.94.1 for the minimum-version job.
   - CI's services: Postgres 18 (`postgres:18-alpine`), S3Mock 5 for S3, ElasticMQ 1.7.1 for SQS, RabbitMQ 4.4.1 and Valkey 9 for Redis ([ci.yml](../../.github/workflows/ci.yml)).
@@ -23,7 +23,7 @@
 - **Test dates and operators:**
   - CI ran on 2026-12-04 (UTC), started by pushes to the pull requests.
   - The local runs were on 2026-12-05, by the coding agent ([agent involvement](#agent-involvement-and-evidence-origin)).
-- **Strategy and requirement baseline:** [testing.md](../testing.md); FR-01 to FR-20 in the [PRD](prd.md); NFR-01 to NFR-17 in the [nonfunctional requirements](nonfunctional-requirements.md).
+- **Strategy and requirement baseline:** [testing.md](../testing.md); FR-01 to FR-21 in the [PRD](prd.md); NFR-01 to NFR-17 in the [nonfunctional requirements](nonfunctional-requirements.md).
 
 ## Results
 
@@ -43,12 +43,13 @@
 | T-12 Jobs in RabbitMQ, by hand (FR-12) | RabbitMQ 4.4.1: how each return changes the counts; a 5-second consumer timeout; the guide's policy; the real binary | Every return counts as a try; no second copy after a closed channel; the policy applies | As expected | PASS | The description of #14 |
 | T-13 RabbitMQ contract, repeated | The RabbitMQ set of the queue contract, eight times in a row | No failure, nothing left behind | No failure, about 3 seconds each, no queue left | PASS | The description of #14 |
 | T-14 Links in the documentation (#16) | A script that resolves every relative link and heading anchor in the repository's Markdown files | None broken | 63 files, none broken; the 24 reference-style links in `docs/product` resolve too. External links are not checked | PASS | Run locally on the tree committed as #16, 2026-12-05 |
+| T-15 What CI checks (FR-21) | `cargo test -p xtask`. Its rules run on a model workspace, and on this one for a change to each module's crates. Then a users change's selection is timed against the whole workspace: every workspace file touched, as on a fresh checkout, and the five services running | No other module checked; nothing for docs; fewer tests built and run | The 13 new checks pass. Whole workspace: 55 test binaries built in 14 seconds, then 591 tests in 42. Users selection, 4 of 38 packages: 10 binaries in 9 seconds, then 119 tests in 7 | PASS | Local run on the tree committed as #17, 2026-12-05. CI has not run a partial selection yet: #17 changes the workflow, so its own run checks everything |
 
 T-10 to T-13 were run during the work on each pull request. They were not repeated on the final candidate. The automated tests in T-03 cover the code they touched.
 
 ### CI runs of the stack
 
-| Pull request | Head | Run, 2026-12-04 (UTC) | Result |
+| Pull request | Head | Run (UTC; 2026-12-04 unless dated) | Result |
 |---|---|---|---|
 | #1 identity, access and notifications | `895ffb2` | [47275972130](https://github.com/nilesuan/bento-rs/actions/runs/47275972130), 05:43 | 4 of 4 pass |
 | #2 files | `5ca8037` | [47282837511](https://github.com/nilesuan/bento-rs/actions/runs/47282837511), 06:38 | 4 of 4 pass |
@@ -64,6 +65,22 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | #12 jobs | `f7c46f9` | [47345872060](https://github.com/nilesuan/bento-rs/actions/runs/47345872060), 13:39 | 4 of 4 pass |
 | #13 jobs in SQS | `a629c20` | [47350383996](https://github.com/nilesuan/bento-rs/actions/runs/47350383996), 14:06 | 4 of 4 pass |
 | #14 jobs in RabbitMQ (the candidate) | `c615b15` | [47364609118](https://github.com/nilesuan/bento-rs/actions/runs/47364609118), 15:25 | 4 of 4 pass |
+| #16 documentation | `a05a587` | [47409227449](https://github.com/nilesuan/bento-rs/actions/runs/47409227449), 19:31 | 4 of 4 pass |
+| #17 CI that checks what a change affects | `dacc5a8` | [47415023477](https://github.com/nilesuan/bento-rs/actions/runs/47415023477), 20:05 | 5 of 5 pass, everything checked |
+| #18 the image on Debian 13 | `6ca786f` | [47418463010](https://github.com/nilesuan/bento-rs/actions/runs/47418463010), 20:25 | 2 of 2 pass: What changed, and the image. The others had nothing to check |
+| #19 the example secret refused | `2e03803` | [47419320308](https://github.com/nilesuan/bento-rs/actions/runs/47419320308), 20:30 | 5 of 5 pass, for 4 affected packages |
+| #20 limits on `/graphql` | `4a415fa` | [47420804788](https://github.com/nilesuan/bento-rs/actions/runs/47420804788), 20:39 | 5 of 5 pass, everything checked |
+| #21 the minimum Rust is 1.94.1 | `73af94a` | [47421816857](https://github.com/nilesuan/bento-rs/actions/runs/47421816857), 20:45 | 5 of 5 pass, everything checked, on rustc 1.94.1 |
+| #22 rules for changing the database schema | `ceb1a6e` | [47460876209](https://github.com/nilesuan/bento-rs/actions/runs/47460876209), 2026-12-05 01:22 | 6 of 6 pass, the new Migrations job among them |
+| #23 groups, and policies on groups and users | `44b0e55` | [47461513774](https://github.com/nilesuan/bento-rs/actions/runs/47461513774), 2026-12-05 01:28 | 6 of 6 pass |
+| #24 service accounts | `4dacc35` | [47467134695](https://github.com/nilesuan/bento-rs/actions/runs/47467134695), 2026-12-05 | 6 of 6 pass |
+| #25 revoked access tokens | `83ddca4` | [47479292183](https://github.com/nilesuan/bento-rs/actions/runs/47479292183), 2026-12-05 04:42 | 6 of 6 pass |
+| #26 UUID primary keys | `6b13f87` | [47479310496](https://github.com/nilesuan/bento-rs/actions/runs/47479310496), 2026-12-05 04:40 | 6 of 6 pass, the migration check against `main` among them |
+| #27 resources named by URNs | `a22e68f` | [47479322274](https://github.com/nilesuan/bento-rs/actions/runs/47479322274), 2026-12-05 04:42 | 6 of 6 pass |
+| #28 the image, pinned, scanned and signed | `7863ef4` | [47479528910](https://github.com/nilesuan/bento-rs/actions/runs/47479528910), 2026-12-05 04:46 | 6 of 6 pass. The scan read 455 packages, Debian's and the crates in the binary: 57 matches, none of them with a fix yet |
+| #29 instructions for agents by folder | `2486dd3` | [47482497113](https://github.com/nilesuan/bento-rs/actions/runs/47482497113), 2026-12-05 05:11 | 5 of 5 pass. The Docker image job had nothing to check |
+| #30 serve and work stop when files cannot be written | `d9f56a3` | [47553592143](https://github.com/nilesuan/bento-rs/actions/runs/47553592143), 2026-12-05 18:25 | 5 of 6 pass. The Docker image job's scan failed: the base held `libssl3t64` 3.5.9, fixed by #33 |
+| #32 fixes from the review of #1 | `c57de0e` | [47567243359](https://github.com/nilesuan/bento-rs/actions/runs/47567243359), 2026-12-05 20:45 | 5 of 6 pass. The Docker image job's scan failed as on #30 |
 
 ## Defects and gaps
 
@@ -72,8 +89,8 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | DEF-01 | Three types that hold an email's body derived `Debug`, so any `{:?}` printed the link in it, and with it a working token. Found while building #6 | High | Fix before release | Maintainer | Closed: fixed in #7 | The `debug_output_leaves_out_the_body` tests |
 | DEF-02 | A local image build could ship code compiled from another checkout. The build cache is shared on the machine, and Cargo skips a crate whose files are older than its last build. CI was not affected | Medium | Fix before release | Maintainer | Closed: fixed in #9 | The description of #9 |
 | DEF-03 | A job that RabbitMQ had back after a nack or a consumer timeout was not counted as a try, so it could run without end | High | Fix before release | Maintainer | Closed: fixed in #14 before it was pushed | `every_time_rabbitmq_has_a_job_back_counts_as_a_try` |
-| DEF-04 | The image's runtime base, `gcr.io/distroless/cc-debian12`, is no longer updated by its publisher | High | Fix before release | Maintainer | Open | [Known issues](known-issues.md), KI-01 |
-| DEF-05 | Found by reading the code while writing #16, and not reproduced: `/graphql` reads any body and any batch (KI-10); the example secret is accepted (KI-11); the `log` mail transport logs bodies (KI-12); an absent `email_verified` counts as confirmed (KI-13); rolling back changes access data (KI-14) | High to Medium | Decide before release | Maintainer | Open | [Known issues](known-issues.md) |
+| DEF-04 | The image's runtime base, `gcr.io/distroless/cc-debian12`, is no longer updated by its publisher | High | Fix before release | Maintainer | Fixed by #18 | [Known issues](known-issues.md), KI-01 |
+| DEF-05 | Found by reading the code while writing #16, and not reproduced: `/graphql` read any body and any batch (KI-10, fixed by #20); the example secret was accepted (KI-11, fixed by #19); the `log` mail transport logs bodies (KI-12); an absent `email_verified` counts as confirmed (KI-13); rolling back changes access data (KI-14) | High to Medium | Decide before release | Maintainer | Open | [Known issues](known-issues.md) |
 | DEF-06 | Found the same way: GraphQL's token responses, GraphiQL and suggestions (KI-17); `Debug` details in error logs (KI-18); a race between verifying an address and a password reset (KI-19); two crates without `build.rs` (DEBT-07) | Low | Later | Maintainer | Open | [Known issues](known-issues.md), [technical debt](tech-debt.md) |
 | GAP-01 | AWS is not tested: ElasticMQ stands in for SQS and S3Mock for S3. Differences in limits, permissions and errors would go unseen | Medium | Before a project deploys on AWS | The project | Open | [testing.md](../testing.md) |
 | GAP-02 | The identity providers are tested through a fake OIDC provider, not through Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak | Medium | Before a project uses one | The project | Open | [provider.rs](../../server/tests/api/provider.rs) |
@@ -87,17 +104,17 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 
 - **Performance and capacity:** not tested. There is no target ([NFR-13](nonfunctional-requirements.md)).
 - **Accessibility:** N/A. The template has no user interface.
-- **Security:** the authentication, session and authorization tests pass (T-03), including refresh-token reuse, tokens from another issuer, policies with conditions, and data hidden as 404. No penetration test, fuzzing or scan has been run. The [threat model](threat-model.md) is a design review, not a test.
-- **Compatibility:** builds on Rust 1.94 and the latest stable. Postgres 18 and RabbitMQ 4.4.1 are the versions tested.
+- **Security:** the authentication, session and authorization tests pass (T-03), including refresh-token reuse, tokens from another issuer, policies with conditions, and data hidden as 404. The image is scanned with Grype on each change that can change it (#28, above): that covers Debian's packages and the crates in the binary, and nothing else. No penetration test or fuzzing has been run. The [threat model](threat-model.md) is a design review, not a test.
+- **Compatibility:** builds on the latest stable. Rust 1.94.1, the floor since #21, is unverified for #21's dependencies: T-02 built `c615b15`, before #21 changed them, and #21's minimum-version result is pending. Postgres 18 and RabbitMQ 4.4.1 are the versions tested.
 - **Data integrity:** every Postgres adapter passes its port's contract (T-03). Migrations run from an empty database in every CI run. Upgrading from an earlier release is N/A for the first one.
 - **Observability:** T-10, and `server/tests/telemetry.rs` within T-03, which runs the real binary against a fake OTLP collector.
 - **Migration, rollback and restore:** N/A for the template. Each project tests its own restore ([runbook](runbook.md)).
 
 ## Recommendation
 
-- **Acceptance criteria met:** FR-01 to FR-17 have passing evidence on `c615b15`, and so do the gates NFR-01, NFR-02, NFR-04 to NFR-06, NFR-09 and NFR-12. NFR-07 has passing evidence for `Debug` output only: logs are not tested, and KI-12 and KI-18 are open. FR-18, NFR-03 and NFR-10 have no retained evidence: T-05 and T-09 ran locally, but their output was not kept, and shutdown with work in progress has not been run. FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on review, which has not happened yet.
-- **Remaining risks:** the [known issues](known-issues.md), above all KI-01, the image's base, and KI-10 and KI-11, the limits of `/graphql` and the example secret; the [risks](risks.md).
-- **Recommendation:** ready with conditions. Release 0.1.0 after the maintainer's review, once the image is built on Debian 13 (KI-01), `/graphql` has limits (KI-10), the example secret is refused (KI-11), and the other known issues have decisions.
+- **Acceptance criteria met:** FR-01 to FR-17 have passing evidence on `c615b15`, and so do the gates NFR-01, NFR-02, NFR-04 to NFR-06, NFR-09 and NFR-12. NFR-07 has passing evidence for `Debug` output only: logs are not tested, and KI-12 and KI-18 are open. FR-18, NFR-03 and NFR-10 have no retained evidence: T-05 and T-09 ran locally, but their output was not kept, and shutdown with work in progress has not been run. FR-21's rules pass in #17's own CI run (T-15); its timings ran locally only. FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on review, which has not happened yet.
+- **Remaining risks:** the [known issues](known-issues.md), above all KI-02: nothing limits how often a caller may sign in or ask for an email; the [risks](risks.md).
+- **Recommendation:** ready with conditions. Release 0.1.0 after the maintainer's review, once the other known issues have decisions.
 - **Actual release decision:** pending ([status](status.md)).
 
 ## Review assessment

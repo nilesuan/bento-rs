@@ -5,7 +5,7 @@
       "Sid": "WhatIsOnForYou",
       "Effect": "Allow",
       "Action": "features:ListEnabledFeatures",
-      "Resource": "features:feature/*"
+      "Resource": "urn:bento::features:feature/*"
     }
   ]
 }

@@ -25,11 +25,11 @@ pub const DELETE_DEAD_JOB: Action = Action::new("jobs:DeleteDeadJob");
 pub const KIND: ConditionKey = ConditionKey::new("jobs:Kind");
 
 /// Every dead job: what listing acts on.
-pub const ALL_DEAD_JOBS: &str = "jobs:dead-job/*";
+pub const ALL_DEAD_JOBS: &str = kernel::urn!("jobs", "dead-job", "*");
 
-/// `jobs:dead-job/<id>`.
+/// `urn:bento::jobs:dead-job/<id>`.
 pub fn dead_job(id: JobId) -> String {
-    format!("jobs:dead-job/{id}")
+    kernel::urn("jobs", "dead-job", id)
 }
 
 /// `action` on `job`, with its facts.
@@ -80,7 +80,10 @@ mod tests {
 
         let request = on_dead_job(RETRY_DEAD_JOB, &dead);
 
-        assert_eq!(request.resource(), format!("jobs:dead-job/{}", job.id()));
+        assert_eq!(
+            request.resource(),
+            format!("urn:bento::jobs:dead-job/{}", job.id())
+        );
         assert_eq!(
             request.values(KIND),
             Some(&["files:DeleteContent".to_owned()][..])

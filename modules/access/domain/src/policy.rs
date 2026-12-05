@@ -2,10 +2,12 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 
-use crate::{AccessError, PolicyDocument};
+use crate::{AccessError, PolicyDocument, PolicyId, id::built_in_id};
 
-/// A policy's name: 1 to 128 letters, digits and `+=,.@_-`, as in IAM.
-/// Built-in ones are PascalCase: `OrdersReadOnlyAccess`.
+/// A policy's name: 1 to 128 letters, digits and `+=,.@_-`, as in IAM, but
+/// not dots alone: `.` and `..` are dot segments, which clients resolve in a
+/// URL, so no REST route could reach the policy. Built-in ones are
+/// PascalCase: `OrdersReadOnlyAccess`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PolicyName(String);
 
@@ -14,7 +16,8 @@ impl PolicyName {
         let valid = (1..=128).contains(&raw.len())
             && raw
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"+=,.@_-".contains(&b));
+                .all(|b| b.is_ascii_alphanumeric() || b"+=,.@_-".contains(&b))
+            && !raw.bytes().all(|b| b == b'.');
         if valid {
             Ok(Self(raw.to_owned()))
         } else {
@@ -36,11 +39,14 @@ impl fmt::Display for PolicyName {
 /// The longest description a policy or a role may have, in characters.
 pub const MAX_DESCRIPTION_CHARS: usize = 1_000;
 
+/// At most [`MAX_DESCRIPTION_CHARS`], and no control character but line
+/// breaks and tabs: Postgres cannot store a NUL, and the rest are never text.
 pub(crate) fn check_description(description: &str) -> Result<(), AccessError> {
-    if description.chars().count() <= MAX_DESCRIPTION_CHARS {
+    let allowed = |c: char| !c.is_control() || matches!(c, '\n' | '\r' | '\t');
+    if description.chars().count() <= MAX_DESCRIPTION_CHARS && description.chars().all(allowed) {
         Ok(())
     } else {
-        Err(AccessError::DescriptionTooLong)
+        Err(AccessError::InvalidDescription)
     }
 }
 
@@ -51,6 +57,7 @@ pub(crate) fn check_description(description: &str) -> Result<(), AccessError> {
 /// and refuses to change or delete them. Admins create the others.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
+    id: PolicyId,
     name: PolicyName,
     description: String,
     document: PolicyDocument,
@@ -69,6 +76,7 @@ impl Policy {
     ) -> Result<Self, AccessError> {
         check_description(description)?;
         Ok(Self {
+            id: PolicyId::generate(),
             name,
             description: description.to_owned(),
             document,
@@ -78,7 +86,8 @@ impl Policy {
         })
     }
 
-    /// A policy that ships with the code.
+    /// A policy that ships with the code. Its id comes from its name, so
+    /// that it is the same wherever it is installed.
     pub fn built_in(
         name: PolicyName,
         description: &str,
@@ -86,6 +95,7 @@ impl Policy {
         now: DateTime<Utc>,
     ) -> Result<Self, AccessError> {
         Ok(Self {
+            id: PolicyId::from_uuid(built_in_id("policy", name.as_str())),
             built_in: true,
             ..Self::create(name, description, document, now)?
         })
@@ -93,6 +103,7 @@ impl Policy {
 
     /// Rebuilds a policy from storage. For repository adapters only.
     pub fn restore(
+        id: PolicyId,
         name: PolicyName,
         description: String,
         document: PolicyDocument,
@@ -101,6 +112,7 @@ impl Policy {
         updated_at: DateTime<Utc>,
     ) -> Self {
         Self {
+            id,
             name,
             description,
             document,
@@ -144,6 +156,10 @@ impl Policy {
         self.document = document;
         self.updated_at = now;
         true
+    }
+
+    pub fn id(&self) -> PolicyId {
+        self.id
     }
 
     pub fn name(&self) -> &PolicyName {
@@ -194,11 +210,22 @@ mod tests {
             "OrdersReadOnlyAccess",
             "team-a.read@v2",
             "a",
+            ".hidden",
+            "a..b",
             &"a".repeat(128),
         ] {
             assert!(PolicyName::parse(good).is_ok(), "{good}");
         }
-        for bad in ["", "has space", "slash/no", "ünïcode", &"a".repeat(129)] {
+        for bad in [
+            "",
+            "has space",
+            "slash/no",
+            "ünïcode",
+            ".",
+            "..",
+            "...",
+            &"a".repeat(129),
+        ] {
             assert_eq!(
                 PolicyName::parse(bad),
                 Err(AccessError::InvalidPolicyName),
@@ -232,7 +259,7 @@ mod tests {
 
         assert_eq!(
             Policy::create(PolicyName::parse("P").unwrap(), &long, document("*"), at(0)),
-            Err(AccessError::DescriptionTooLong)
+            Err(AccessError::InvalidDescription)
         );
     }
 }

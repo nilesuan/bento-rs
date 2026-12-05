@@ -22,10 +22,9 @@ use std::{
     collections::HashMap,
     fmt, fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
-use serde::Deserialize;
+use crate::metadata::cargo_metadata;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Role {
@@ -289,6 +288,7 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
     }
 
     violations.extend(check_migrations(root)?);
+    violations.extend(crate::agents::check(root));
     Ok(violations)
 }
 
@@ -408,50 +408,6 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-#[derive(Deserialize)]
-struct Metadata {
-    workspace_root: PathBuf,
-    packages: Vec<Package>,
-}
-
-#[derive(Deserialize)]
-struct Package {
-    name: String,
-    manifest_path: PathBuf,
-    dependencies: Vec<Dependency>,
-}
-
-#[derive(Deserialize)]
-struct Dependency {
-    /// The package name, even when the dependency is renamed.
-    name: String,
-    /// `None` for normal dependencies, `"dev"` or `"build"` otherwise.
-    kind: Option<String>,
-}
-
-fn cargo_metadata(root: &Path) -> Result<Metadata, String> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
-    let output = Command::new(&cargo)
-        .args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(root)
-        .output()
-        .map_err(|err| {
-            format!(
-                "could not run `{} metadata` in {}: {err}",
-                Path::new(&cargo).display(),
-                root.display()
-            )
-        })?;
-    if !output.status.success() {
-        return Err(format!(
-            "cargo metadata failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|err| format!("could not parse cargo metadata: {err}"))
 }
 
 #[cfg(test)]
