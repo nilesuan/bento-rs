@@ -1,67 +1,730 @@
+//! Keyset pagination, also called seek or cursor pagination.
+//!
+//! A page starts next to an item that the client names with a cursor, never
+//! at an offset. Rows added or removed between two requests do not shift the
+//! next page, so no item is skipped or shown twice. A deep page costs what
+//! the first one does, since the database seeks to the cursor in an index
+//! instead of reading and dropping the rows before it.
+//!
+//! A list has one order, with a unique key: usually [`TimeAndId`], when
+//! each item was created and its id. An adapter reads one row more than the
+//! page holds, in the request's [`Direction`], and [`PageRequest::page`]
+//! turns those rows into a [`Page`]. In memory, [`PageRequest::read`] does
+//! both.
+
+use std::{cmp::Ordering, fmt};
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+
 use crate::AppError;
 
-/// A validated `limit` and `offset`. Build it at the edge with
-/// [`PageRequest::new`] so use cases never see a bad page size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which page of a list to read: up to `limit` items, from one end of the
+/// list or next to a cursor. Build it at the edge, with [`PageRequest::new`]
+/// or [`PageRequest::connection`], so that use cases never see a bad size or
+/// a cursor that cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageRequest {
     limit: u32,
-    offset: u32,
+    direction: Direction,
+    cursor: Option<Cursor>,
+}
+
+/// Which way a page reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// From the start of the list, or after the cursor: the next page.
+    Forward,
+    /// From the end of the list, or before the cursor: the previous page.
+    Backward,
 }
 
 impl PageRequest {
     pub const DEFAULT_LIMIT: u32 = 20;
     pub const MAX_LIMIT: u32 = 100;
 
-    /// Fills in the defaults and rejects a limit outside `1..=MAX_LIMIT`.
-    pub fn new(limit: Option<u32>, offset: Option<u32>) -> Result<Self, AppError> {
-        let limit = limit.unwrap_or(Self::DEFAULT_LIMIT);
-        if !(1..=Self::MAX_LIMIT).contains(&limit) {
-            return Err(AppError::validation(
-                "page.invalid_limit",
-                format!("limit must be between 1 and {}", Self::MAX_LIMIT),
+    /// The first `limit` items of the list.
+    pub fn first(limit: u32) -> Result<Self, AppError> {
+        Self::build(limit, Direction::Forward, None)
+    }
+
+    /// The `limit` items after `cursor`.
+    pub fn after(cursor: Cursor, limit: u32) -> Result<Self, AppError> {
+        Self::build(limit, Direction::Forward, Some(cursor))
+    }
+
+    /// The last `limit` items of the list.
+    pub fn last(limit: u32) -> Result<Self, AppError> {
+        Self::build(limit, Direction::Backward, None)
+    }
+
+    /// The `limit` items before `cursor`.
+    pub fn before(cursor: Cursor, limit: u32) -> Result<Self, AppError> {
+        Self::build(limit, Direction::Backward, Some(cursor))
+    }
+
+    /// A page as a REST client asks for one: `limit`, as the query string
+    /// has it, and the cursor that it was given, as `after` for the next
+    /// page or `before` for the previous. A limit that is not a whole
+    /// number from 1 to [`MAX_LIMIT`](Self::MAX_LIMIT), such as `-1`, fails
+    /// with `page.invalid_limit`.
+    pub fn new(
+        limit: Option<&str>,
+        after: Option<&str>,
+        before: Option<&str>,
+    ) -> Result<Self, AppError> {
+        let limit = match limit {
+            None => Self::DEFAULT_LIMIT,
+            Some(limit) => limit.parse().map_err(|_| invalid_limit())?,
+        };
+        match (after, before) {
+            (None, None) => Self::first(limit),
+            (Some(after), None) => Self::after(Cursor::parse(after)?, limit),
+            (None, Some(before)) => Self::before(Cursor::parse(before)?, limit),
+            (Some(_), Some(_)) => Err(invalid_cursor("send `after` or `before`, not both")),
+        }
+    }
+
+    /// A page as a GraphQL connection asks for one: `first` items, after
+    /// `after` if given, or the `last` items, before `before` if given.
+    pub fn connection(
+        first: Option<i32>,
+        after: Option<&str>,
+        last: Option<i32>,
+        before: Option<&str>,
+    ) -> Result<Self, AppError> {
+        let backward = last.is_some() || before.is_some();
+        if backward && (first.is_some() || after.is_some()) {
+            return Err(invalid_cursor(
+                "page forward with `first` and `after`, or back with `last` and `before`, \
+                 not both",
             ));
+        }
+        let limit = match if backward { last } else { first } {
+            None => Self::DEFAULT_LIMIT,
+            Some(limit) => u32::try_from(limit).map_err(|_| invalid_limit())?,
+        };
+        if backward {
+            match before {
+                None => Self::last(limit),
+                Some(before) => Self::before(Cursor::parse(before)?, limit),
+            }
+        } else {
+            match after {
+                None => Self::first(limit),
+                Some(after) => Self::after(Cursor::parse(after)?, limit),
+            }
+        }
+    }
+
+    fn build(limit: u32, direction: Direction, cursor: Option<Cursor>) -> Result<Self, AppError> {
+        if !(1..=Self::MAX_LIMIT).contains(&limit) {
+            return Err(invalid_limit());
         }
         Ok(Self {
             limit,
-            offset: offset.unwrap_or(0),
+            direction,
+            cursor,
         })
     }
 
-    pub fn limit(self) -> u32 {
+    /// How many items the page holds at most.
+    pub fn limit(&self) -> u32 {
         self.limit
     }
 
-    pub fn offset(self) -> u32 {
-        self.offset
+    /// How many rows an adapter reads: one more than the page holds, so
+    /// that the page knows whether another one follows.
+    pub fn fetch(&self) -> u32 {
+        self.limit + 1
+    }
+
+    pub fn direction(&self) -> Direction {
+        self.direction
+    }
+
+    pub fn cursor(&self) -> Option<&Cursor> {
+        self.cursor.as_ref()
+    }
+
+    /// Where the page starts, as the list's key: `None` at an end of the
+    /// list. Fails with `page.invalid_cursor` if the cursor does not hold a
+    /// key of this kind, such as a cursor of a list in another order.
+    pub fn position<K: CursorKey>(&self) -> Result<Option<K>, AppError> {
+        self.cursor.as_ref().map(K::from_cursor).transpose()
+    }
+
+    /// Turns the rows read for this request into its page, in the list's
+    /// order. `rows` are as the adapter read them: at most [`fetch`] of
+    /// them, past the cursor, in the request's direction (ascending keys
+    /// forward, descending backward). `key` gives each item's place in the
+    /// list, from which its cursor is made.
+    ///
+    /// [`fetch`]: Self::fetch
+    pub fn page<T, K: CursorKey>(&self, mut rows: Vec<T>, key: impl Fn(&T) -> K) -> Page<T> {
+        let more = rows.len() > self.limit as usize;
+        rows.truncate(self.limit as usize);
+        self.assemble(rows, more, key)
+    }
+
+    /// As [`page`](Self::page), for rows that `convert` turns into items,
+    /// such as database rows into entities. Only the rows on the page are
+    /// converted: the one read past it only says that another page follows,
+    /// and a row there that cannot be converted fails nothing.
+    pub fn try_page<R, T, K: CursorKey>(
+        &self,
+        mut rows: Vec<R>,
+        convert: impl FnMut(R) -> Result<T, AppError>,
+        key: impl Fn(&T) -> K,
+    ) -> Result<Page<T>, AppError> {
+        let more = rows.len() > self.limit as usize;
+        rows.truncate(self.limit as usize);
+        let items = rows.into_iter().map(convert).collect::<Result<_, _>>()?;
+        Ok(self.assemble(items, more, key))
+    }
+
+    /// `rows`, the page's items in the request's direction, and whether
+    /// more were read past them, as a page in the list's order.
+    fn assemble<T, K: CursorKey>(
+        &self,
+        mut rows: Vec<T>,
+        more: bool,
+        key: impl Fn(&T) -> K,
+    ) -> Page<T> {
+        let from_cursor = self.cursor.is_some();
+        let (has_next, has_previous) = match self.direction {
+            Direction::Forward => (more, from_cursor),
+            Direction::Backward => {
+                rows.reverse();
+                (from_cursor, more)
+            }
+        };
+        Page {
+            cursors: rows.iter().map(|row| key(row).to_cursor()).collect(),
+            items: rows,
+            has_next,
+            has_previous,
+        }
+    }
+
+    /// Reads this page from items held in memory, as a database reads it
+    /// from an index: `key` gives each item's place in the list's order.
+    pub fn read<T, K>(
+        &self,
+        items: impl IntoIterator<Item = T>,
+        key: impl Fn(&T) -> K,
+    ) -> Result<Page<T>, AppError>
+    where
+        K: CursorKey + Ord,
+    {
+        let position = self.position::<K>()?;
+        let past = match self.direction {
+            Direction::Forward => Ordering::Greater,
+            Direction::Backward => Ordering::Less,
+        };
+        let mut rows: Vec<(K, T)> = items
+            .into_iter()
+            .map(|item| (key(&item), item))
+            .filter(|(at, _)| {
+                position
+                    .as_ref()
+                    .is_none_or(|position| at.cmp(position) == past)
+            })
+            .collect();
+        rows.sort_by(|(a, _), (b, _)| a.cmp(b));
+        if self.direction == Direction::Backward {
+            rows.reverse();
+        }
+        rows.truncate(self.fetch() as usize);
+        let rows = rows.into_iter().map(|(_, item)| item).collect();
+        Ok(self.page(rows, key))
     }
 }
 
 impl Default for PageRequest {
+    /// The first [`DEFAULT_LIMIT`](Self::DEFAULT_LIMIT) items.
     fn default() -> Self {
         Self {
             limit: Self::DEFAULT_LIMIT,
-            offset: 0,
+            direction: Direction::Forward,
+            cursor: None,
         }
     }
 }
 
+/// One page of a list, in the list's order, with a cursor for each item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page<T> {
+    items: Vec<T>,
+    cursors: Vec<Cursor>,
+    has_next: bool,
+    has_previous: bool,
+}
+
+impl<T> Page<T> {
+    /// A page with no items and nothing on either side: the only page of
+    /// an empty list, as a fake repository might return it.
+    pub fn empty() -> Self {
+        Self {
+            items: Vec::new(),
+            cursors: Vec::new(),
+            has_next: false,
+            has_previous: false,
+        }
+    }
+
+    pub fn items(&self) -> &[T] {
+        &self.items
+    }
+
+    pub fn into_items(self) -> Vec<T> {
+        self.items
+    }
+
+    /// Each item with its cursor, which reads the items after it or before it.
+    pub fn into_edges(self) -> impl Iterator<Item = (Cursor, T)> {
+        self.cursors.into_iter().zip(self.items)
+    }
+
+    /// Whether items follow this page.
+    pub fn has_next(&self) -> bool {
+        self.has_next
+    }
+
+    /// Whether items come before this page. Paging forward, it is true
+    /// whenever the page was read from a cursor, without a look at what is
+    /// there: if every item before was removed since, the previous page is
+    /// empty. Paging back, [`has_next`](Self::has_next) is the same.
+    pub fn has_previous(&self) -> bool {
+        self.has_previous
+    }
+
+    /// The cursor to send as `after` for the next page: `None` on the last
+    /// page, and on an empty one.
+    pub fn next_cursor(&self) -> Option<&Cursor> {
+        self.cursors.last().filter(|_| self.has_next)
+    }
+
+    /// The cursor to send as `before` for the previous page: `None` on the
+    /// first page, and on an empty one.
+    pub fn previous_cursor(&self) -> Option<&Cursor> {
+        self.cursors.first().filter(|_| self.has_previous)
+    }
+
+    /// The same page, with each item changed by `f`: an entity into its view.
+    pub fn map<U>(self, f: impl FnMut(T) -> U) -> Page<U> {
+        Page {
+            items: self.items.into_iter().map(f).collect(),
+            cursors: self.cursors,
+            has_next: self.has_next,
+            has_previous: self.has_previous,
+        }
+    }
+}
+
+/// A position in a list, which a page gives for each of its items, and
+/// which the client sends back, as `after` or `before`, for the next page
+/// or the previous one.
+///
+/// Opaque: clients must not read or build one, as what it holds may change.
+/// It is not a secret either. It says only where an item is in the list's
+/// order, and every list checks who may see what it returns.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Cursor(String);
+
+impl Cursor {
+    /// The first byte of every cursor: how the rest is laid out.
+    const VERSION: u8 = 1;
+    /// The longest cursor accepted, so that no request makes the server
+    /// decode much.
+    const MAX_LEN: usize = 128;
+    /// The most a key may hold: 128 characters of base64 are 96 bytes,
+    /// less the version and the kind.
+    pub const MAX_PAYLOAD: usize = 94;
+
+    /// Reads a cursor that a client sent. Fails with `page.invalid_cursor`
+    /// if it is malformed, too long or of an unknown version, and the list
+    /// fails the same way when it holds a key of another kind. Whether a
+    /// page gave it is not checked, and need not be: a cursor is only a
+    /// position, and the list checks who may see what it returns.
+    pub fn parse(value: &str) -> Result<Self, AppError> {
+        let not_a_cursor = || invalid_cursor("this is not a cursor that a page gave");
+        if value.is_empty() || value.len() > Self::MAX_LEN {
+            return Err(not_a_cursor());
+        }
+        let bytes = URL_SAFE_NO_PAD.decode(value).map_err(|_| not_a_cursor())?;
+        if bytes.first() != Some(&Self::VERSION) {
+            return Err(not_a_cursor());
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// A cursor for a key of the given `kind`, holding `payload`, at most
+    /// [`MAX_PAYLOAD`](Self::MAX_PAYLOAD) bytes. Each [`CursorKey`] has a
+    /// kind of its own (`TimeAndId` is 1), so that a list refuses the
+    /// cursors of a list in another order.
+    pub fn encode(kind: u8, payload: &[u8]) -> Self {
+        debug_assert!(
+            payload.len() <= Self::MAX_PAYLOAD,
+            "a cursor this long would be refused when it came back"
+        );
+        let mut bytes = Vec::with_capacity(payload.len() + 2);
+        bytes.extend([Self::VERSION, kind]);
+        bytes.extend_from_slice(payload);
+        Self(URL_SAFE_NO_PAD.encode(bytes))
+    }
+
+    /// What a key of the given `kind` put in the cursor. Fails with
+    /// `page.invalid_cursor` if it holds a key of another kind.
+    pub fn payload(&self, kind: u8) -> Result<Vec<u8>, AppError> {
+        let bytes = URL_SAFE_NO_PAD
+            .decode(&self.0)
+            .map_err(|_| invalid_cursor("this is not a cursor that a page gave"))?;
+        match bytes.as_slice() {
+            [Self::VERSION, found, payload @ ..] if *found == kind => Ok(payload.to_vec()),
+            _ => Err(invalid_cursor(
+                "this cursor belongs to a list in another order",
+            )),
+        }
+    }
+}
+
+impl fmt::Display for Cursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A position in a list's order, which a [`Cursor`] can carry. Every item
+/// of a list has a different one, so that a cursor names a single place.
+///
+/// Most lists use [`TimeAndId`]. A list in another order needs a key of its
+/// own, with a kind that no other key uses, and an index in that order:
+///
+/// ```
+/// use kernel::{AppError, Cursor, CursorKey};
+/// use uuid::Uuid;
+///
+/// /// Orders by total, then by id.
+/// #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// struct TotalAndId {
+///     total_cents: i64,
+///     id: Uuid,
+/// }
+///
+/// impl CursorKey for TotalAndId {
+///     fn to_cursor(&self) -> Cursor {
+///         let mut payload = self.total_cents.to_be_bytes().to_vec();
+///         payload.extend_from_slice(self.id.as_bytes());
+///         Cursor::encode(2, &payload)
+///     }
+///
+///     fn from_cursor(cursor: &Cursor) -> Result<Self, AppError> {
+///         let invalid = || AppError::validation("page.invalid_cursor", "not a cursor of this list");
+///         let payload = cursor.payload(2)?;
+///         let (total, id) = payload.split_first_chunk::<8>().ok_or_else(invalid)?;
+///         Ok(Self {
+///             total_cents: i64::from_be_bytes(*total),
+///             id: Uuid::from_slice(id).map_err(|_| invalid())?,
+///         })
+///     }
+/// }
+///
+/// let key = TotalAndId { total_cents: 4_200, id: Uuid::now_v7() };
+/// assert_eq!(TotalAndId::from_cursor(&key.to_cursor())?, key);
+/// # Ok::<(), AppError>(())
+/// ```
+pub trait CursorKey: Sized {
+    fn to_cursor(&self) -> Cursor;
+
+    /// Fails with `page.invalid_cursor` if the cursor holds another kind of key.
+    fn from_cursor(cursor: &Cursor) -> Result<Self, AppError>;
+}
+
+/// The order of most lists: newest first, by when each item was created,
+/// and by id when two were created at the same moment.
+///
+/// It sorts as Postgres sorts `ORDER BY created_at DESC, id DESC`, so the
+/// in-memory adapters and the Postgres ones list in the same order: the
+/// lesser of two keys is the newer, and comes first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TimeAndId {
+    pub time: DateTime<Utc>,
+    pub id: Uuid,
+}
+
+impl TimeAndId {
+    const KIND: u8 = 1;
+
+    pub fn new(time: DateTime<Utc>, id: impl Into<Uuid>) -> Self {
+        Self {
+            time,
+            id: id.into(),
+        }
+    }
+}
+
+impl Ord for TimeAndId {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (other.time, other.id).cmp(&(self.time, self.id))
+    }
+}
+
+impl PartialOrd for TimeAndId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl CursorKey for TimeAndId {
+    fn to_cursor(&self) -> Cursor {
+        let mut payload = Vec::with_capacity(28);
+        payload.extend(self.time.timestamp().to_be_bytes());
+        payload.extend(self.time.timestamp_subsec_nanos().to_be_bytes());
+        payload.extend(self.id.as_bytes());
+        Cursor::encode(Self::KIND, &payload)
+    }
+
+    fn from_cursor(cursor: &Cursor) -> Result<Self, AppError> {
+        let payload = cursor.payload(Self::KIND)?;
+        let not_this_kind = || invalid_cursor("this cursor belongs to a list in another order");
+        let (seconds, rest) = payload.split_first_chunk::<8>().ok_or_else(not_this_kind)?;
+        let (nanos, id) = rest.split_first_chunk::<4>().ok_or_else(not_this_kind)?;
+        let id = Uuid::from_slice(id).map_err(|_| not_this_kind())?;
+        let time =
+            DateTime::from_timestamp(i64::from_be_bytes(*seconds), u32::from_be_bytes(*nanos))
+                .ok_or_else(not_this_kind)?;
+        Ok(Self { time, id })
+    }
+}
+
+fn invalid_limit() -> AppError {
+    AppError::validation(
+        "page.invalid_limit",
+        format!("a page holds from 1 to {} items", PageRequest::MAX_LIMIT),
+    )
+}
+
+fn invalid_cursor(message: &str) -> AppError {
+    AppError::validation("page.invalid_cursor", message)
+}
+
 #[cfg(test)]
 mod tests {
+    use chrono::TimeDelta;
+
     use super::*;
+
+    /// Twelve keys, one a second and two at the newest moment, in the
+    /// list's order: newest first.
+    fn keys() -> Vec<TimeAndId> {
+        // Not a whole microsecond, so that a cursor that kept less would show.
+        let start = DateTime::from_timestamp(1_800_000_000, 123_456_789).unwrap();
+        let mut keys: Vec<TimeAndId> = (0..11u8)
+            .map(|n| {
+                let time = start + TimeDelta::seconds(i64::from(n));
+                TimeAndId::new(time, Uuid::from_u128(u128::from(100 - n)))
+            })
+            .collect();
+        let newest = keys[10].time;
+        keys.push(TimeAndId::new(newest, Uuid::from_u128(200)));
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn lists_newest_first_then_by_id() {
+        let keys = keys();
+
+        assert!(keys.windows(2).all(|pair| pair[0].time >= pair[1].time));
+        assert_eq!(keys[0].time, keys[1].time, "a tie at the newest moment");
+        assert!(
+            keys[0].id > keys[1].id,
+            "broken as Postgres breaks it: id DESC"
+        );
+    }
+
+    fn read(request: &PageRequest, items: &[TimeAndId]) -> Page<TimeAndId> {
+        request.read(items.iter().copied(), |key| *key).unwrap()
+    }
 
     #[test]
     fn fills_in_defaults() {
-        let page = PageRequest::new(None, None).unwrap();
+        let page = PageRequest::new(None, None, None).unwrap();
+
         assert_eq!(page, PageRequest::default());
         assert_eq!(page.limit(), PageRequest::DEFAULT_LIMIT);
-        assert_eq!(page.offset(), 0);
+        assert_eq!(page.direction(), Direction::Forward);
+        assert_eq!(page.cursor(), None);
     }
 
     #[test]
     fn rejects_limits_out_of_range() {
-        for limit in [0, PageRequest::MAX_LIMIT + 1] {
-            let err = PageRequest::new(Some(limit), None).unwrap_err();
-            assert_eq!(err.code(), "page.invalid_limit");
+        for limit in ["0", "101", "-1", "4294967296", "ten", ""] {
+            let err = PageRequest::new(Some(limit), None, None).unwrap_err();
+            assert_eq!(err.code(), "page.invalid_limit", "{limit:?}");
+        }
+        assert_eq!(
+            PageRequest::new(Some("100"), None, None).unwrap().limit(),
+            100
+        );
+        for limit in [-1, 0, 101] {
+            let err = PageRequest::connection(Some(limit), None, None, None).unwrap_err();
+            assert_eq!(err.code(), "page.invalid_limit", "{limit}");
+        }
+    }
+
+    #[test]
+    fn walks_a_list_forward_and_back_without_gaps_or_repeats() {
+        let keys = keys();
+        let mut forward = Vec::new();
+        let mut request = PageRequest::first(5).unwrap();
+        loop {
+            let page = read(&request, &keys);
+            assert!(page.items().len() <= 5);
+            forward.extend_from_slice(page.items());
+            match page.next_cursor() {
+                Some(next) => request = PageRequest::after(next.clone(), 5).unwrap(),
+                None => break,
+            }
+        }
+        assert_eq!(forward, keys, "every key once, in order: ties by id");
+
+        let mut backward = Vec::new();
+        let mut request = PageRequest::last(5).unwrap();
+        loop {
+            let page = read(&request, &keys);
+            backward.splice(0..0, page.items().iter().copied());
+            match page.previous_cursor() {
+                Some(previous) => request = PageRequest::before(previous.clone(), 5).unwrap(),
+                None => break,
+            }
+        }
+        assert_eq!(backward, keys);
+    }
+
+    #[test]
+    fn a_page_says_what_lies_on_either_side() {
+        let keys = keys();
+
+        let first = read(&PageRequest::first(5).unwrap(), &keys);
+        assert!(first.has_next() && !first.has_previous());
+        assert_eq!(first.previous_cursor(), None);
+
+        let middle = read(
+            &PageRequest::after(first.next_cursor().unwrap().clone(), 5).unwrap(),
+            &keys,
+        );
+        assert_eq!(middle.items(), &keys[5..10]);
+        assert!(middle.has_next() && middle.has_previous());
+
+        let back = read(
+            &PageRequest::before(middle.previous_cursor().unwrap().clone(), 5).unwrap(),
+            &keys,
+        );
+        assert_eq!(back.items(), first.items(), "back to where it started");
+        assert!(back.has_next() && !back.has_previous());
+
+        let last = read(&PageRequest::last(5).unwrap(), &keys);
+        assert_eq!(last.items(), &keys[7..]);
+        assert!(!last.has_next() && last.has_previous());
+        assert_eq!(last.next_cursor(), None);
+    }
+
+    #[test]
+    fn rows_added_before_a_cursor_do_not_move_the_next_page() {
+        let mut keys = keys();
+        let first = read(&PageRequest::first(3).unwrap(), &keys);
+        let next = PageRequest::after(first.next_cursor().unwrap().clone(), 3).unwrap();
+        let expected = read(&next, &keys);
+
+        let newer = keys[0].time + TimeDelta::days(1);
+        keys.insert(0, TimeAndId::new(newer, Uuid::from_u128(1)));
+        keys.remove(2);
+
+        assert_eq!(read(&next, &keys), expected);
+    }
+
+    #[test]
+    fn an_empty_list_has_one_empty_page() {
+        let page = read(&PageRequest::default(), &[]);
+
+        assert_eq!(page, Page::empty());
+        assert!(page.items().is_empty());
+        assert!(!page.has_next() && !page.has_previous());
+        assert_eq!((page.next_cursor(), page.previous_cursor()), (None, None));
+    }
+
+    #[test]
+    fn cursors_hold_their_key_to_the_nanosecond() {
+        for key in keys() {
+            let cursor = key.to_cursor();
+            let parsed = Cursor::parse(cursor.as_str()).unwrap();
+
+            assert_eq!(TimeAndId::from_cursor(&parsed).unwrap(), key);
+            assert!(
+                cursor
+                    .as_str()
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte)),
+                "safe in a URL as it is: {cursor}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cursor_that_no_page_gave_is_refused() {
+        let wrong_version = URL_SAFE_NO_PAD.encode([2, 1, 0, 0]);
+        let too_long = "A".repeat(200);
+        for value in [
+            "",
+            "not base64!",
+            "%2F",
+            wrong_version.as_str(),
+            too_long.as_str(),
+        ] {
+            let err = Cursor::parse(value).unwrap_err();
+            assert_eq!(err.code(), "page.invalid_cursor", "{value:?}");
+        }
+
+        let other_kind = Cursor::encode(9, &[0; 28]);
+        let cut_short = Cursor::encode(TimeAndId::KIND, &[0; 5]);
+        for cursor in [other_kind, cut_short] {
+            let request = PageRequest::after(cursor, 5).unwrap();
+            let err = request.position::<TimeAndId>().unwrap_err();
+            assert_eq!(err.code(), "page.invalid_cursor");
+        }
+    }
+
+    #[test]
+    fn rest_and_graphql_ask_for_one_direction_at_a_time() {
+        let cursor = keys()[3].to_cursor();
+        let cursor = cursor.as_str();
+
+        let next = PageRequest::new(Some("5"), Some(cursor), None).unwrap();
+        assert_eq!(next.direction(), Direction::Forward);
+        let previous = PageRequest::new(None, None, Some(cursor)).unwrap();
+        assert_eq!(previous.direction(), Direction::Backward);
+        let last = PageRequest::connection(None, None, Some(5), None).unwrap();
+        assert_eq!(
+            (last.direction(), last.cursor()),
+            (Direction::Backward, None)
+        );
+
+        let both = PageRequest::new(None, Some(cursor), Some(cursor)).unwrap_err();
+        assert_eq!(both.code(), "page.invalid_cursor");
+        for (first, after, last, before) in [
+            (Some(5), None, Some(5), None),
+            (Some(5), None, None, Some(cursor)),
+            (None, Some(cursor), Some(5), None),
+        ] {
+            let err = PageRequest::connection(first, after, last, before).unwrap_err();
+            assert_eq!(err.code(), "page.invalid_cursor");
         }
     }
 }

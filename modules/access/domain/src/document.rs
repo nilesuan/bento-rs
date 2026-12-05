@@ -1,0 +1,557 @@
+//! Policy documents, in the grammar of AWS IAM identity-based policies:
+//!
+//! ```json
+//! {
+//!   "Version": "2012-10-17",
+//!   "Statement": [
+//!     {
+//!       "Sid": "ReadOwnOrders",
+//!       "Effect": "Allow",
+//!       "Action": ["orders:GetOrder", "orders:ListOrders"],
+//!       "Resource": "urn:bento::orders:order/*",
+//!       "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
+//!     }
+//!   ]
+//! }
+//! ```
+//!
+//! A statement applies to a request when its action, its resource and every
+//! condition match. There is no `Principal`: a policy applies to the roles
+//! it is attached to.
+
+use serde_json::{Map, Value};
+
+use crate::{
+    AccessError, Context, condition,
+    condition::Condition,
+    pattern::{Pattern, Syntax},
+};
+
+/// The only `Version` there is: the IAM grammar this one follows.
+pub const VERSION: &str = "2012-10-17";
+
+/// A parsed, structurally valid policy document. Whether the names in it
+/// exist is checked separately, by [`Catalog::validate`](crate::Catalog::validate).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyDocument {
+    statements: Vec<Statement>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    Allow,
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Statement {
+    pub(crate) sid: Option<String>,
+    pub(crate) effect: Effect,
+    pub(crate) actions: Targets,
+    pub(crate) resources: Targets,
+    pub(crate) conditions: Vec<Condition>,
+}
+
+/// `Action` or `NotAction`; `Resource` or `NotResource`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Targets {
+    pub(crate) not: bool,
+    pub(crate) patterns: Vec<Pattern>,
+}
+
+impl PolicyDocument {
+    /// The largest document accepted, in bytes of compact JSON.
+    pub const MAX_BYTES: usize = 16 * 1024;
+
+    /// Parses a document from JSON text.
+    pub fn parse(json: &str) -> Result<Self, AccessError> {
+        let value: Value = serde_json::from_str(json)
+            .map_err(|err| AccessError::InvalidPolicy(format!("not valid JSON: {err}")))?;
+        Self::from_value(&value)
+    }
+
+    /// Parses a document from JSON.
+    pub fn from_value(value: &Value) -> Result<Self, AccessError> {
+        if value.to_string().len() > Self::MAX_BYTES {
+            return Err(AccessError::InvalidPolicy(format!(
+                "the document is larger than {} bytes",
+                Self::MAX_BYTES
+            )));
+        }
+        let document = parse_document(value).map_err(AccessError::InvalidPolicy)?;
+        if document.to_value().to_string().len() > Self::MAX_BYTES {
+            return Err(AccessError::InvalidPolicy(format!(
+                "the canonical document is larger than {} bytes",
+                Self::MAX_BYTES
+            )));
+        }
+        Ok(document)
+    }
+
+    /// The document as JSON, in canonical form: `Version` first, then
+    /// `Statement` as an array.
+    pub fn to_value(&self) -> Value {
+        let mut document = Map::new();
+        document.insert("Version".to_owned(), Value::String(VERSION.to_owned()));
+        document.insert(
+            "Statement".to_owned(),
+            Value::Array(self.statements.iter().map(Statement::to_value).collect()),
+        );
+        Value::Object(document)
+    }
+
+    pub(crate) fn statements(&self) -> &[Statement] {
+        &self.statements
+    }
+}
+
+impl Statement {
+    /// Whether the statement applies to `action` on `resource`. A statement
+    /// whose resource or conditions use a variable the request lacks (such
+    /// as `${principal:Id}` for an anonymous caller) does not apply.
+    pub(crate) fn applies(&self, action: &str, resource: &str, context: &Context) -> bool {
+        self.variables_resolve(context)
+            && self.actions.matches(action, context, true)
+            && self.resources.matches(resource, context, false)
+            && self
+                .conditions
+                .iter()
+                .all(|condition| condition.holds(context))
+    }
+
+    fn variables_resolve(&self, context: &Context) -> bool {
+        self.variables().all(|key| context.single(key).is_some())
+    }
+
+    /// The keys of every variable the statement uses.
+    pub(crate) fn variables(&self) -> impl Iterator<Item = &str> {
+        let in_resources = self.resources.patterns.iter().flat_map(Pattern::variables);
+        let in_conditions = self
+            .conditions
+            .iter()
+            .flat_map(|condition| condition.values().iter().flat_map(Pattern::variables));
+        in_resources.chain(in_conditions)
+    }
+
+    fn to_value(&self) -> Value {
+        let mut statement = Map::new();
+        if let Some(sid) = &self.sid {
+            statement.insert("Sid".to_owned(), Value::String(sid.clone()));
+        }
+        let effect = match self.effect {
+            Effect::Allow => "Allow",
+            Effect::Deny => "Deny",
+        };
+        statement.insert("Effect".to_owned(), Value::String(effect.to_owned()));
+        let (action, resource) = (
+            if self.actions.not {
+                "NotAction"
+            } else {
+                "Action"
+            },
+            if self.resources.not {
+                "NotResource"
+            } else {
+                "Resource"
+            },
+        );
+        statement.insert(action.to_owned(), self.actions.to_value());
+        statement.insert(resource.to_owned(), self.resources.to_value());
+        if !self.conditions.is_empty() {
+            statement.insert(
+                "Condition".to_owned(),
+                condition::to_value(&self.conditions),
+            );
+        }
+        Value::Object(statement)
+    }
+}
+
+impl Targets {
+    fn matches(&self, value: &str, context: &Context, ignore_case: bool) -> bool {
+        let listed = self
+            .patterns
+            .iter()
+            .any(|pattern| pattern.matches(value, context, ignore_case));
+        listed != self.not
+    }
+
+    fn to_value(&self) -> Value {
+        condition::one_or_many(self.patterns.iter().map(Pattern::source))
+    }
+}
+
+fn parse_document(value: &Value) -> Result<PolicyDocument, String> {
+    let document = value
+        .as_object()
+        .ok_or("a policy document is a JSON object with a Statement")?;
+    for key in document.keys() {
+        if !["Version", "Statement"].contains(&key.as_str()) {
+            return Err(format!(
+                "unknown element {key:?} in the document; it has a Version and a Statement"
+            ));
+        }
+    }
+    match document.get("Version") {
+        None => {}
+        Some(Value::String(version)) if version == VERSION => {}
+        Some(other) => return Err(format!("Version must be {VERSION:?}, not {other}")),
+    }
+    let statements = match document.get("Statement") {
+        Some(Value::Array(statements)) if !statements.is_empty() => statements
+            .iter()
+            .enumerate()
+            .map(|(index, statement)| parse_statement(statement, &format!("Statement[{index}]")))
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(statement @ Value::Object(_)) => vec![parse_statement(statement, "Statement")?],
+        _ => {
+            return Err(
+                "Statement must be a statement object or a non-empty array of them".to_owned(),
+            );
+        }
+    };
+    Ok(PolicyDocument { statements })
+}
+
+fn parse_statement(value: &Value, path: &str) -> Result<Statement, String> {
+    let statement = value
+        .as_object()
+        .ok_or_else(|| format!("{path} must be an object"))?;
+    for key in statement.keys() {
+        match key.as_str() {
+            "Sid" | "Effect" | "Action" | "NotAction" | "Resource" | "NotResource"
+            | "Condition" => {}
+            "Principal" | "NotPrincipal" => {
+                return Err(format!(
+                    "{path}: {key} is not supported; a policy applies to the roles it is attached to"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "{path}: unknown element {other:?}; a statement has Sid, Effect, Action or \
+                     NotAction, Resource or NotResource, and Condition"
+                ));
+            }
+        }
+    }
+    let sid = match statement.get("Sid") {
+        None => None,
+        Some(Value::String(sid)) if is_sid(sid) => Some(sid.clone()),
+        Some(_) => {
+            return Err(format!("{path}.Sid must be 1 to 128 letters and digits"));
+        }
+    };
+    let effect = match statement.get("Effect").and_then(Value::as_str) {
+        Some("Allow") => Effect::Allow,
+        Some("Deny") => Effect::Deny,
+        _ => return Err(format!("{path}.Effect must be \"Allow\" or \"Deny\"")),
+    };
+    let actions = targets(statement, path, ["Action", "NotAction"], check_action)?;
+    let resources = targets(statement, path, ["Resource", "NotResource"], check_resource)?;
+    let conditions = match statement.get("Condition") {
+        None => Vec::new(),
+        Some(conditions) => condition::parse(conditions, &format!("{path}.Condition"))?,
+    };
+    Ok(Statement {
+        sid,
+        effect,
+        actions,
+        resources,
+        conditions,
+    })
+}
+
+/// Reads exactly one of `[element, not_element]`.
+fn targets(
+    statement: &Map<String, Value>,
+    path: &str,
+    [element, not_element]: [&str; 2],
+    check: fn(&str) -> Result<Syntax, String>,
+) -> Result<Targets, String> {
+    let (name, not, value) = match (statement.get(element), statement.get(not_element)) {
+        (Some(value), None) => (element, false, value),
+        (None, Some(value)) => (not_element, true, value),
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "{path} has both {element} and {not_element}; keep one"
+            ));
+        }
+        (None, None) => return Err(format!("{path} needs {element} or {not_element}")),
+    };
+    let path = format!("{path}.{name}");
+    let sources: Vec<&str> = match value {
+        Value::String(one) => vec![one.as_str()],
+        Value::Array(many) if !many.is_empty() => many
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .ok_or_else(|| format!("{path} must hold strings"))
+            })
+            .collect::<Result<_, _>>()?,
+        _ => {
+            return Err(format!(
+                "{path} must be a string or a non-empty array of strings"
+            ));
+        }
+    };
+    let patterns = sources
+        .into_iter()
+        .map(|source| {
+            let syntax = check(source).map_err(|reason| format!("{path}: {reason}"))?;
+            Pattern::parse(source, syntax).map_err(|reason| format!("{path}: {reason}"))
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(Targets { not, patterns })
+}
+
+/// `*`, or `<module>:<Operation>` with wildcards in the operation.
+fn check_action(action: &str) -> Result<Syntax, String> {
+    let wildcards = Syntax {
+        wildcards: true,
+        variables: false,
+    };
+    if action == "*" {
+        return Ok(wildcards);
+    }
+    match action.split_once(':') {
+        Some((module, operation))
+            if is_module(module)
+                && !operation.is_empty()
+                && operation
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '*' || c == '?') =>
+        {
+            Ok(wildcards)
+        }
+        _ => Err(format!(
+            "{action:?} is not an action; write `*` or `<module>:<Operation>`, such as \
+             `orders:GetOrder` or `orders:Get*`"
+        )),
+    }
+}
+
+/// `*`, or a resource's name, a URN (`kernel::urn`), with wildcards and
+/// variables. The catalog checks its parts.
+fn check_resource(resource: &str) -> Result<Syntax, String> {
+    let full = Syntax {
+        wildcards: true,
+        variables: true,
+    };
+    match resource.strip_prefix("urn:") {
+        _ if resource == "*" => Ok(full),
+        Some(rest) if !rest.is_empty() => Ok(full),
+        _ => Err(format!(
+            "{resource:?} is not a resource; write `*` or a URN, \
+             `urn:<app>:<tenant>:<module>:<type>/<id>`, such as `urn:bento::orders:order/*`"
+        )),
+    }
+}
+
+/// A module prefix: lower-case letters, digits and underscores, starting
+/// with a letter, like the module's directory.
+pub(crate) fn is_module(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn is_sid(sid: &str) -> bool {
+    !sid.is_empty() && sid.len() <= 128 && sid.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn invalid(document: Value) -> String {
+        match PolicyDocument::from_value(&document) {
+            Err(AccessError::InvalidPolicy(reason)) => reason,
+            other => panic!("expected an invalid policy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_and_writes_back_the_canonical_form() {
+        let document = PolicyDocument::from_value(&json!({
+            "Statement": {
+                "Sid": "ReadOwnOrders",
+                "Effect": "Allow",
+                "Action": ["orders:GetOrder", "orders:ListOrders"],
+                "Resource": "urn:bento::orders:order/*",
+                "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            document.to_value(),
+            json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Sid": "ReadOwnOrders",
+                    "Effect": "Allow",
+                    "Action": ["orders:GetOrder", "orders:ListOrders"],
+                    "Resource": "urn:bento::orders:order/*",
+                    "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
+                }]
+            })
+        );
+        assert_eq!(
+            PolicyDocument::from_value(&document.to_value()).unwrap(),
+            document
+        );
+    }
+
+    #[test]
+    fn statements_apply_by_action_resource_and_condition() {
+        let document = PolicyDocument::parse(
+            r#"{ "Statement": [{
+                "Effect": "Allow",
+                "Action": "orders:Get*",
+                "Resource": "urn:bento::orders:order/*",
+                "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
+            }] }"#,
+        )
+        .unwrap();
+        let statement = &document.statements()[0];
+        let mut context = Context::new();
+        context.set("principal:Id", vec!["ada".to_owned()]);
+        context.set("orders:CustomerId", vec!["ada".to_owned()]);
+
+        assert!(statement.applies("orders:GetOrder", "urn:bento::orders:order/1", &context));
+        assert!(
+            statement.applies("ORDERS:getorder", "urn:bento::orders:order/1", &context),
+            "actions ignore case"
+        );
+        assert!(!statement.applies("orders:CancelOrder", "urn:bento::orders:order/1", &context));
+        assert!(
+            !statement.applies("orders:GetOrder", "ORDERS:order/1", &context),
+            "resources do not"
+        );
+
+        context.set("orders:CustomerId", vec!["bob".to_owned()]);
+        assert!(!statement.applies("orders:GetOrder", "urn:bento::orders:order/1", &context));
+    }
+
+    #[test]
+    fn not_action_and_not_resource_apply_to_everything_else() {
+        let document = PolicyDocument::from_value(&json!({ "Statement": [{
+            "Effect": "Deny",
+            "NotAction": "users:GetUser",
+            "NotResource": "urn:bento::users:user/${principal:Id}"
+        }] }))
+        .unwrap();
+        let statement = &document.statements()[0];
+        let mut context = Context::new();
+        context.set("principal:Id", vec!["ada".to_owned()]);
+
+        assert!(statement.applies("orders:GetOrder", "urn:bento::orders:order/1", &context));
+        assert!(!statement.applies("users:GetUser", "urn:bento::orders:order/1", &context));
+        assert!(!statement.applies("orders:GetOrder", "urn:bento::users:user/ada", &context));
+        assert!(
+            !statement.applies(
+                "orders:GetOrder",
+                "urn:bento::orders:order/1",
+                &Context::new()
+            ),
+            "an unresolved variable switches the statement off"
+        );
+    }
+
+    #[test]
+    fn refuses_what_iam_would_refuse_and_says_why() {
+        for (document, reason) in [
+            (json!([]), "a JSON object"),
+            (json!({ "Statement": [] }), "non-empty array"),
+            (
+                json!({ "Version": "2008-10-17", "Statement": {} }),
+                "Version must be",
+            ),
+            (
+                json!({ "Id": "x", "Statement": {} }),
+                "unknown element \"Id\"",
+            ),
+            (
+                json!({ "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "*", "Principal": "*" }] }),
+                "Principal is not supported",
+            ),
+            (
+                json!({ "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "*", "Condtion": {} }] }),
+                "unknown element \"Condtion\"",
+            ),
+            (
+                json!({ "Statement": [{ "Effect": "allow", "Action": "*", "Resource": "*" }] }),
+                "Statement[0].Effect",
+            ),
+            (
+                json!({ "Statement": [{ "Effect": "Allow", "Resource": "*" }] }),
+                "needs Action or NotAction",
+            ),
+            (
+                json!({ "Statement": [{ "Effect": "Allow", "Action": "*", "NotAction": "*", "Resource": "*" }] }),
+                "both Action and NotAction",
+            ),
+            (
+                json!({ "Statement": [{ "Effect": "Allow", "Action": "*" }] }),
+                "needs Resource or NotResource",
+            ),
+            (
+                json!({ "Statement": [{ "Effect": "Allow", "Action": [], "Resource": "*" }] }),
+                "non-empty array of strings",
+            ),
+            (
+                json!({ "Statement": [{ "Effect": "Allow", "Action": "GetOrder", "Resource": "*" }] }),
+                "is not an action",
+            ),
+            (
+                json!({ "Statement": [{ "Effect": "Allow", "Action": "Orders:GetOrder", "Resource": "*" }] }),
+                "is not an action",
+            ),
+            (
+                json!({ "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "order/1" }] }),
+                "is not a resource",
+            ),
+            (
+                json!({ "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "orders:order/1" }] }),
+                "write `*` or a URN",
+            ),
+            (
+                json!({ "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "urn:" }] }),
+                "is not a resource",
+            ),
+            (
+                json!({ "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "*", "Sid": "no spaces" }] }),
+                "Sid must be",
+            ),
+            (
+                json!({ "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "*", "Condition": { "Nope": { "k:K": "v" } } }] }),
+                "Statement[0].Condition.Nope: unknown operator",
+            ),
+        ] {
+            let reason_given = invalid(document.clone());
+            assert!(reason_given.contains(reason), "{document}: {reason_given}");
+        }
+    }
+
+    #[test]
+    fn refuses_documents_that_are_too_large() {
+        let actions: Vec<String> = (0..2_000).map(|n| format!("orders:Action{n}")).collect();
+
+        let reason = invalid(
+            json!({ "Statement": [{ "Effect": "Allow", "Action": actions, "Resource": "*" }] }),
+        );
+
+        assert!(reason.contains("larger than"), "{reason}");
+    }
+
+    #[test]
+    fn invalid_json_text_is_reported() {
+        assert!(matches!(
+            PolicyDocument::parse("{ nope"),
+            Err(AccessError::InvalidPolicy(reason)) if reason.starts_with("not valid JSON")
+        ));
+    }
+}

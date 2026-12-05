@@ -1,3 +1,5 @@
+use std::error::Error as _;
+
 use async_graphql::ErrorExtensions;
 use axum::{
     http::{HeaderValue, StatusCode, header},
@@ -47,6 +49,12 @@ impl IntoResponse for ApiError {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
+        if status == StatusCode::UNAUTHORIZED {
+            // RFC 6750: a 401 names the scheme that would succeed.
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
         response
     }
 }
@@ -70,6 +78,7 @@ pub fn graphql_error(err: AppError) -> async_graphql::Error {
 fn status_for(kind: ErrorKind) -> StatusCode {
     match kind {
         ErrorKind::Validation => StatusCode::UNPROCESSABLE_ENTITY,
+        ErrorKind::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         ErrorKind::NotFound => StatusCode::NOT_FOUND,
         ErrorKind::Conflict => StatusCode::CONFLICT,
         ErrorKind::Unauthorized => StatusCode::UNAUTHORIZED,
@@ -80,7 +89,7 @@ fn status_for(kind: ErrorKind) -> StatusCode {
 
 fn graphql_code(kind: ErrorKind) -> &'static str {
     match kind {
-        ErrorKind::Validation => "BAD_USER_INPUT",
+        ErrorKind::Validation | ErrorKind::TooLarge => "BAD_USER_INPUT",
         ErrorKind::NotFound => "NOT_FOUND",
         ErrorKind::Conflict => "CONFLICT",
         ErrorKind::Unauthorized => "UNAUTHENTICATED",
@@ -90,9 +99,15 @@ fn graphql_code(kind: ErrorKind) -> &'static str {
 }
 
 /// Internal errors are logged here, at the edge, with their source; the
-/// caller only gets the generic message.
+/// caller only gets the generic message. The source is logged twice: in
+/// `error` as an error, whose type and causes let error trackers such as
+/// Sentry tell one failure from another, and in `details` in full, since
+/// a JSON log keeps only an error's message.
 fn log_if_internal(err: &AppError) {
     if err.kind() == ErrorKind::Internal {
-        tracing::error!(error = ?err, "internal error");
+        match err.source() {
+            Some(source) => tracing::error!(error = source, details = ?source, "internal error"),
+            None => tracing::error!(details = ?err, "internal error"),
+        }
     }
 }

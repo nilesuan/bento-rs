@@ -1,0 +1,22 @@
+[package]
+name = "access-domain"
+description = "Access domain (authorization): IAM-style policies, the roles they are attached to, their evaluation, and the ports they need. No I/O, no frameworks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kernel.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+# Built-in roles' and policies' ids, derived from their names.
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

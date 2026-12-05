@@ -1,10 +1,12 @@
 //! Orders domain: placing and cancelling orders.
 //!
 //! It knows nothing about the users module. A customer is an id that the
-//! [`CustomerDirectory`] port can vouch for; `orders-infrastructure` answers
-//! that port using the users module's public contract.
+//! [`CustomerDirectory`] port can vouch for; in the server, a bridge answers
+//! that port with the users module's contract.
 
+pub mod authorization;
 mod error;
+pub mod features;
 mod order;
 mod ports;
 

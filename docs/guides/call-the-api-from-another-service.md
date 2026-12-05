@@ -1,0 +1,160 @@
+# Call the API from another service
+
+A program that calls the API for itself, rather than for a person, signs in as a **service account**. Examples: another server, a scheduled task, or a partner's system. It trades a client id and a client secret for an access token, with OAuth 2.0's client credentials grant. It then sends that token like any other caller, and rotates its own secrets before they expire ([ADR 0025](../adr/0025-service-accounts.md)).
+
+This needs the server to keep its own accounts. Behind an identity provider (`AUTH_PROVIDER=oidc`), programs cannot call the API yet (see [Behind an identity provider](#behind-an-identity-provider)).
+
+## How it works
+
+```mermaid
+sequenceDiagram
+    participant S as Service
+    participant A as API (bento)
+    S->>A: POST /api/v1/auth/token, Basic <client id>:<client secret>
+    A->>A: hash the secret, find it, check it works
+    A-->>S: access_token, expires_in 900
+    S->>A: GET /api/v1/users, Authorization: Bearer <access token>
+    A-->>S: 200, if its roles, groups or policies allow it
+```
+
+- **A service account is a principal, like a user.** It holds roles, joins groups and has policies attached, and the same policies decide what it may do.
+- **It holds the role `service` without being given it**, as every signed-in user holds `authenticated`. Out of the box, `service` lets it see itself, list, create and revoke its own client secrets, and ask which features are on. Everything else needs a role, a group or a policy that an admin gives it.
+- **Its secret never goes to other routes.** The secret goes only to the token endpoint. Every other request carries an access token that lasts 15 minutes (`AUTH_ACCESS_TOKEN_TTL_SECS`).
+- **Secrets expire**, after 90 days by default and at most 365. A service account has at most two working secrets, so the next one can be made before the current one is revoked.
+- **What belongs to a person stays a person's.** A service account is not a user, so what needs the caller to be one answers 403 `authorization.denied`:
+  - `GET /api/v1/users/me`, and asking for a new verification email;
+  - placing an order or uploading a file, since a user owns each;
+  - listing orders or files without `customerId` or `ownerId`, which name whose.
+- **Feature rollouts reach it only through everyone.** A rollout to named users or a share of users never includes a service account.
+
+## 1. Create the service account
+
+An admin creates it: `identity:CreateServiceAccount`, which `AdministratorAccess` allows.
+
+```sh
+curl -X POST http://localhost:8080/api/v1/service-accounts \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name": "billing-worker", "description": "Sends the invoices."}'
+```
+
+```json
+{ "id": "0193a3c4-…", "name": "billing-worker", "description": "Sends the invoices.", "createdAt": "2026-12-05T10:00:00Z" }
+```
+
+Its `id` is its OAuth client id. A name is unique: a lowercase letter, then up to 62 lowercase letters, digits, `-` and `_`. Over GraphQL the mutation is `createServiceAccount`.
+
+## 2. Give it what it needs
+
+Give the service account as little as it needs, as you would a person. The routes mirror a user's, under `/api/v1/service-accounts/{id}`:
+
+| To | Call |
+| --- | --- |
+| Give it a role | `PUT /api/v1/service-accounts/{id}/roles/{role}` |
+| Attach a policy to it | `PUT /api/v1/service-accounts/{id}/policies/{policy}` |
+| Add it to a group | `PUT /api/v1/groups/{group}/members/{id}` |
+| See what it holds | `GET /api/v1/service-accounts/{id}/roles`, `/groups` and `/policies` |
+
+A policy written for it can name it in a resource, as `urn:bento::identity:service-account/<id>`, or in a condition, as `principal:Id`. Changes apply from its next request, as they do for users. Over GraphQL the fields are `assignServiceAccountRole`, `attachServiceAccountPolicy`, `addGroupMember`, `serviceAccountRoles`, `serviceAccountGroups` and `serviceAccountPolicies`.
+
+## 3. Create its first client secret
+
+```sh
+curl -X POST http://localhost:8080/api/v1/service-accounts/$CLIENT_ID/secrets \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"expiresInDays": 90}'
+```
+
+```json
+{
+  "id": "0193a3c5-…",
+  "clientId": "0193a3c4-…",
+  "clientSecret": "kD9x…",
+  "createdAt": "2026-12-05T10:01:00Z",
+  "expiresAt": "2027-03-05T10:01:00Z"
+}
+```
+
+`clientSecret` is shown this once: only its hash is kept. Put it straight into the service's secret store, such as Vault, AWS Secrets Manager, Google Secret Manager, Azure Key Vault or a Kubernetes secret. Never put it in code, a repository or a log. Send `{}` for the default 90 days, or `expiresInDays` from 1 to 365. Keep the secret's `id` too: rotation revokes by it.
+
+## 4. Get an access token
+
+Send the client id and secret with HTTP Basic, which every OAuth library does for you:
+
+```sh
+curl -X POST http://localhost:8080/api/v1/auth/token \
+  -u "$CLIENT_ID:$CLIENT_SECRET" \
+  -d grant_type=client_credentials
+```
+
+```json
+{ "access_token": "eyJhbGciOi…", "token_type": "Bearer", "expires_in": 900 }
+```
+
+Or send them in the form, for a client that cannot send Basic:
+
+```sh
+curl -X POST http://localhost:8080/api/v1/auth/token \
+  -d grant_type=client_credentials -d client_id="$CLIENT_ID" -d client_secret="$CLIENT_SECRET"
+```
+
+- **Send the credentials one way, not both.** A client id in the form is allowed next to Basic only if the two match.
+- **The endpoint speaks OAuth, not the rest of the API's dialect.** The request is form-encoded, the fields are snake_case, and errors are `{"error", "error_description"}`, not problem details. Point any OAuth 2.0 client library at it, with the token URL `/api/v1/auth/token` and the client credentials grant.
+- **No refresh token and no scopes.** Ask for a new access token shortly before `expires_in` runs out, or when a call answers 401. Policies decide what the token allows, so a `scope` parameter is refused.
+
+| Answer | Means | Do |
+| --- | --- | --- |
+| 200 | The token | Use it until shortly before `expires_in` |
+| 400 `invalid_request` | The form is malformed, repeats a field, lacks `grant_type`, or sends the credentials both ways | Fix the request |
+| 400 `unsupported_grant_type` | Not `client_credentials` | Use the client credentials grant |
+| 400 `invalid_scope` | A `scope` was sent | Leave it out |
+| 401 `invalid_client` | Unknown client id; a wrong, expired or revoked secret; or no credentials. The answer does not say which | Check the secret store; if the secret was rotated away, alert a person |
+| 404 `identity.provider_managed` | The server is behind an identity provider | None yet: see [Behind an identity provider](#behind-an-identity-provider) |
+
+## 5. Call the API
+
+Send the access token as any caller does:
+
+```sh
+curl http://localhost:8080/api/v1/users -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
+GraphQL takes the same header. A 403 `authorization.denied` means its roles, groups and policies do not allow the call: give it what it needs (step 2). Never give it `admin` to make a 403 go away.
+
+## 6. Rotate its secrets
+
+The service rotates its own secrets on a schedule, with its own access token: `IdentitySelfService`, which `service` holds, allows it for itself and no other service account. Rotate well before expiry, such as every 30 days for 90-day secrets. Alert a person when a rotation fails.
+
+The secret store holds two entries: `current`, which every copy of the service uses, and `previous`, which is empty except while a switch is under way. A run that stops part way leaves both set, and the next run finishes the switch before it starts another, so the old secret is never revoked while a copy may still use it.
+
+1. **Get an access token** with `current`, and keep the `id` of `current` and of `previous`, if any.
+2. **List its secrets:** `GET /api/v1/service-accounts/{id}/secrets`. It lists the working secrets, newest first, with when each expires and was last used, but never the secrets themselves.
+3. **Finish an unfinished switch.** If `previous` is set, an earlier run stopped after it stored the new secret. Wait until every copy of the service uses `current` (step 7), then revoke `previous` (`DELETE /api/v1/service-accounts/{id}/secrets/{secret}`; a second revocation answers 204 again) and clear it.
+4. **Revoke every listed secret that is neither `current` nor `previous`.** An earlier run that stopped after creating a secret and before storing it leaves one behind, and only two can work at once.
+5. **Create the next secret:** `POST /api/v1/service-accounts/{id}/secrets`. A third answers 409 `identity.too_many_client_secrets`.
+6. **Store it** as `current`, and the old secret as `previous`, in one write.
+7. **Switch to it.** Get access tokens with the new secret. Wait until every copy of the service has read it from the store.
+8. **Revoke `previous`, then clear it.** It stops working at once, and so do the access tokens bought with it: switch every copy before this step.
+
+If the service stops at any step, the secret that every copy uses still works: before step 6, `current` is the old secret, and from step 6 on, the old one stays until step 3 or 8 of a run finds every copy switched. Over GraphQL the fields are `clientSecrets`, `createClientSecret` and `revokeClientSecret`.
+
+An admin can do the same for any service account: rotate a leaked secret, or revoke them all. To make rotation an admin's job only, detach `IdentitySelfService` from `service`, or attach a policy that denies `identity:CreateClientSecret` on one service account.
+
+## 7. Revoke or delete
+
+- **Revoke a secret** with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`. The secret stops working at once.
+- **Delete the service account** with `DELETE /api/v1/service-accounts/{id}`. That deletes its secrets, and takes away its roles, groups and policies.
+- **Their access tokens stop at once too**, on every instance that shares the list of revoked tokens ([ADR 0026](../adr/0026-revoke-access-tokens.md)): those a revoked secret bought, and all of a deleted service account's.
+
+When a secret may have leaked:
+1. Revoke it.
+2. Check `lastUsedAt` on the listed secrets for use you cannot explain.
+3. Check for a secret that nobody created. A thief with the service account's token can create one, and revoke the owner's.
+4. If in doubt, delete the service account and create a new one.
+
+## Behind an identity provider
+
+With `AUTH_PROVIDER=oidc`, the token endpoint and the service-account routes answer 404 `identity.provider_managed`. A provider's machine-to-machine tokens, such as Auth0's client credentials, Entra ID's app-only tokens or Cognito's client credentials, name no user. So they are refused ([what callers see](use-an-identity-provider.md#what-callers-see)). Making them principals is [not included yet](../architecture.md#not-included-yet).
+
+## Test it
+
+End to end, as `server/tests/api/service_accounts.rs` does: an admin creates the service account and its secret, the test posts the form to `/api/v1/auth/token`, then calls the API with the token it gets.

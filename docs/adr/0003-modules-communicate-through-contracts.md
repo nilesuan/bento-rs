@@ -1,6 +1,6 @@
 # 0003. Modules communicate through contracts and consumer-owned ports
 
-- Status: accepted
+- Status: superseded by [0014](0014-independent-modules.md): adapters between modules moved to the server, and no module depends on another
 - Date: 2026-12-04
 
 ## Context

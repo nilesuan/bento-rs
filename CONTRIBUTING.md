@@ -4,21 +4,22 @@ This repository is AI-first: most changes are expected to be written by coding a
 
 ## Before you start
 
-- Read [AGENTS.md](AGENTS.md): commands, rules, recipes and the definition of done. Agents load it automatically.
+- Read [AGENTS.md](AGENTS.md): commands, rules and the definition of done, and the folders that have instructions of their own, such as [modules/AGENTS.md](modules/AGENTS.md), with the recipes for work in a module. Agents read them too.
 - For anything bigger than a small fix, open an issue with the **Task** template first. It asks for a goal, acceptance criteria and what is out of scope. A good issue is the best prompt you can give an agent.
 
 ## Workflow
 
 1. Branch from `main`: `<type>/<short-description>`, for example `feat/order-refunds`.
-2. Make the change, following the recipes in AGENTS.md.
+2. Make the change, following AGENTS.md and the AGENTS.md of each folder you change.
 3. Run the definition-of-done checks locally:
    ```sh
    cargo fmt --all
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace
    ```
-4. Open a pull request with the template and link the issue.
-5. CI must be green. A person reviews every pull request, including those written by AI.
+4. Add an entry to the Unreleased section of [CHANGELOG.md](CHANGELOG.md) for a notable change. A fix says what a project made from the template must change to get it.
+5. Open a pull request with the template and link the issue.
+6. CI must be green. On a pull request, it checks the packages your change can affect, and builds the image when the binary can change ([testing](docs/testing.md#what-ci-runs)). A push to `main` checks everything. A person reviews every pull request, including those written by AI.
 
 ## Reviewing a pull request
 
@@ -26,16 +27,22 @@ CI already checks formatting, lints, tests, the dependency rule and the GraphQL 
 
 - Does it do what the issue asked, and nothing more?
 - Are the business rules in the domain and the use cases, rather than in handlers, resolvers or adapters?
+- Does every use case that reads or changes data ask the authorizer about its caller (`&Actor`) first, and do the tests try the callers who must be refused: another user, someone no policy allows, nobody signed in? Does a new action have a place in a built-in policy, or a reason not to?
+- Do passwords, tokens and other secrets stay out of logs, `Debug` output and error messages?
 - Do the tests show the behaviour, or do they just execute the code?
 - Is every new dependency needed, and is it in the right layer?
 - Do new error codes follow `<module>.<snake_case>`, with no shipped code changed?
 - Is the `server/schema.graphql` diff intended, and backward compatible?
 - Are migrations only added, never edited?
-- Are the docs and AGENTS.md still true?
+- Are the docs and the AGENTS.md files still true?
 
 ## Commits
 
 [Conventional Commits](https://www.conventionalcommits.org/), scoped to a module or crate where it helps: `feat(orders): add refunds`, `fix(users): trim names`, `docs: explain contracts`. Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`.
+
+## Security
+
+Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes, never in an issue or a pull request.
 
 ## Architecture decisions
 

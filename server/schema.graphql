@@ -1,4 +1,48 @@
 """
+A client secret, as it is known once handed over: when it expires and
+was last used. Never the secret, which is not kept.
+"""
+type ClientSecret {
+	id: UUID!
+	createdAt: DateTime!
+	"""
+	It stops working then: create the next one before.
+	"""
+	expiresAt: DateTime!
+	"""
+	When it was last exchanged for an access token.
+	"""
+	lastUsedAt: DateTime
+}
+
+"""
+Body of `POST /api/v1/service-accounts/{id}/secrets` (`{}` for the
+defaults), input of the `createClientSecret` mutation.
+"""
+input CreateClientSecretInput {
+	"""
+	How many days the secret works: 1 to 365, or 90 when left out.
+	"""
+	expiresInDays: Int
+}
+
+"""
+Body of `POST /api/v1/service-accounts`, input of the
+`createServiceAccount` mutation.
+"""
+input CreateServiceAccountInput {
+	"""
+	1 to 63 characters: a lowercase letter, then lowercase letters,
+	digits, `-` and `_`. Unique.
+	"""
+	name: String!
+	"""
+	What the service account is for.
+	"""
+	description: String! = ""
+}
+
+"""
 Implement the DateTime<Utc> scalar
 
 The input/output is a string in RFC3339 format.
@@ -6,21 +50,440 @@ The input/output is a string in RFC3339 format.
 scalar DateTime
 
 """
+A job that died: it could never succeed, or it ran out of tries. Retry
+it once what killed it is fixed, or delete it.
+"""
+type DeadJob {
+	id: UUID!
+	"""
+	Its kind, such as `files:DeleteContent`.
+	"""
+	kind: String!
+	"""
+	What it carried, as its module wrote it.
+	"""
+	payload: JSON!
+	"""
+	How many times it was tried.
+	"""
+	attempts: Int!
+	enqueuedAt: DateTime!
+	diedAt: DateTime!
+	"""
+	Why it died: the error of its last try, with its causes.
+	"""
+	error: String!
+}
+
+type DeadJobConnection {
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [DeadJobEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [DeadJob!]!
+}
+
+"""
+An edge in a connection.
+"""
+type DeadJobEdge {
+	"""
+	The item at the end of the edge
+	"""
+	node: DeadJob!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
+}
+
+"""
+A feature that is being released, and who it is on for.
+"""
+type Feature {
+	"""
+	`<module>:<Feature>`: `orders:Reorder`.
+	"""
+	name: String!
+	"""
+	What turning it on changes.
+	"""
+	description: String!
+	rollout: Rollout!
+	"""
+	When its rollout was last set. Null if it never was: it is off.
+	"""
+	updatedAt: DateTime
+	"""
+	Who set it: a user's or a service account's id. Null if no one has,
+	or if the system did.
+	"""
+	updatedBy: UUID
+}
+
+"""
+A file's record. Its content is at `GET /api/v1/files/{id}/content`.
+"""
+type File {
+	id: UUID!
+	ownerId: UUID!
+	"""
+	What a download is saved as.
+	"""
+	name: String!
+	"""
+	The media type, with any parameters: `text/plain; charset=utf-8`.
+	"""
+	contentType: String!
+	"""
+	The size of the content, in bytes.
+	"""
+	sizeBytes: Int!
+	createdAt: DateTime!
+}
+
+type FileConnection {
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [FileEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [File!]!
+}
+
+"""
+An edge in a connection.
+"""
+type FileEdge {
+	"""
+	The item at the end of the edge
+	"""
+	node: File!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
+}
+
+"""
+A group of users. Its members hold the roles given to it, and the
+policies attached to it apply to them.
+"""
+type Group {
+	"""
+	Never changes. Routes and policies name the group, not its id.
+	"""
+	id: UUID!
+	name: String!
+	description: String!
+	"""
+	The names of the roles given to it.
+	"""
+	roles: [String!]!
+	"""
+	The names of the policies attached to it.
+	"""
+	policies: [String!]!
+}
+
+"""
+A member of a group.
+"""
+type GroupMember {
+	"""
+	The id of the user or service account.
+	"""
+	id: UUID!
+	"""
+	When it was added to the group.
+	"""
+	addedAt: DateTime!
+}
+
+type GroupMemberConnection {
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [GroupMemberEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [GroupMember!]!
+}
+
+"""
+An edge in a connection.
+"""
+type GroupMemberEdge {
+	"""
+	The item at the end of the edge
+	"""
+	node: GroupMember!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
+}
+
+"""
+A scalar that can represent any JSON value.
+"""
+scalar JSON
+
+"""
 The GraphQL `Mutation` root: each module contributes its own fields.
 """
 type Mutation {
 	"""
-	Registers a user. Fails with `CONFLICT` if the email is taken.
+	Creates an account and signs in. Emails a link to confirm the address.
 	"""
-	registerUser(input: RegisterUserInput!): User!
+	signUp(input: SignUpInput!): Session!
 	"""
-	Places an order for an existing customer.
+	Starts a session.
+	"""
+	signIn(input: SignInInput!): Session!
+	"""
+	Exchanges a refresh token, once, for new tokens.
+	"""
+	refreshSession(refreshToken: String!): Session!
+	"""
+	Ends the session the refresh token belongs to, and stops its access
+	tokens at once. Always true.
+	"""
+	signOut(refreshToken: String!): Boolean!
+	"""
+	Confirms the email address with the token from the emailed link.
+	Always true.
+	"""
+	verifyEmail(token: String!): Boolean!
+	"""
+	Emails the signed-in user a new link to confirm their address.
+	Always true.
+	"""
+	resendEmailVerification: Boolean!
+	"""
+	Emails a password-reset link, if a user has this address. Always
+	true, so that nobody can find out which addresses have accounts.
+	"""
+	requestPasswordReset(email: String!): Boolean!
+	"""
+	Sets a new password with the token from the reset link and signs out
+	every session. Always true.
+	"""
+	resetPassword(input: ResetPasswordInput!): Boolean!
+	"""
+	Creates a service account, which may do nothing yet but what the
+	`service` role allows: give it roles, groups or policies, and a
+	client secret. Needs `identity:CreateServiceAccount`.
+	"""
+	createServiceAccount(input: CreateServiceAccountInput!): ServiceAccount!
+	"""
+	Deletes a service account, its client secrets, and what it was
+	given. Needs `identity:DeleteServiceAccount` on
+	`urn:bento::identity:service-account/<id>`. Always true.
+	"""
+	deleteServiceAccount(id: UUID!): Boolean!
+	"""
+	Creates a client secret for a service account, and returns it this
+	once. A service account has at most two that work. Needs
+	`identity:CreateClientSecret` on `urn:bento::identity:service-account/<id>`,
+	which every service account has on itself.
+	"""
+	createClientSecret(serviceAccountId: UUID!, input: CreateClientSecretInput): NewClientSecret!
+	"""
+	Revokes a client secret: it stops working at once. Needs
+	`identity:RevokeClientSecret` on `urn:bento::identity:service-account/<id>`,
+	which every service account has on itself. Always true.
+	"""
+	revokeClientSecret(serviceAccountId: UUID!, secretId: UUID!): Boolean!
+	"""
+	Places an order for the signed-in user.
 	"""
 	placeOrder(input: PlaceOrderInput!): Order!
 	"""
-	Cancels an order. Fails with `CONFLICT` if it is already cancelled.
+	Cancels one of your orders, or any that a policy lets you cancel
+	(`orders:CancelOrder`). Fails with `CONFLICT` if it is already
+	cancelled.
 	"""
 	cancelOrder(id: UUID!): Order!
+	"""
+	Places the same order again for you: a new order with the total of
+	one you may read (`orders:GetOrder`, then `orders:PlaceOrder`). While
+	the `orders:Reorder` feature is off for you, it fails with
+	`NOT_FOUND`, as if it did not exist.
+	"""
+	reorder(id: UUID!): Order!
+	"""
+	Deletes one of your files, or any that a policy lets you delete
+	(`files:DeleteFile`): its record and its content. Returns true.
+	"""
+	deleteFile(id: UUID!): Boolean!
+	"""
+	Sets who a feature is on for, replacing what it was: an empty
+	rollout turns it off. Needs `features:UpdateFeature`. Applies from
+	the next request.
+	"""
+	updateFeature(name: String!, rollout: RolloutInput!): Feature!
+	"""
+	Creates a policy, or replaces an existing one's description and
+	document. Needs `access:PutPolicy` on `urn:bento::access:policy/<name>`.
+	"""
+	putPolicy(name: String!, input: PutPolicyInput!): Policy!
+	"""
+	Deletes a policy that is attached to no role, group or user. Needs
+	`access:DeletePolicy`. Always true.
+	"""
+	deletePolicy(name: String!): Boolean!
+	"""
+	Creates a role, or changes an existing one's description. Needs
+	`access:PutRole` on `urn:bento::access:role/<name>`.
+	"""
+	putRole(name: String!, input: PutRoleInput!): Role!
+	"""
+	Deletes a role; its holders lose it. Needs `access:DeleteRole`.
+	Always true.
+	"""
+	deleteRole(name: String!): Boolean!
+	"""
+	Attaches a policy to a role. Needs `access:AttachRolePolicy` on
+	`urn:bento::access:role/<role>`. Always true.
+	"""
+	attachRolePolicy(role: String!, policy: String!): Boolean!
+	"""
+	Detaches a policy from a role. Needs `access:DetachRolePolicy` on
+	`urn:bento::access:role/<role>`. Always true.
+	"""
+	detachRolePolicy(role: String!, policy: String!): Boolean!
+	"""
+	Gives a user a role. Needs `access:AssignRole` on
+	`urn:bento::access:role/<role>`. Always true.
+	"""
+	assignRole(userId: UUID!, role: String!): Boolean!
+	"""
+	Takes a role away from a user. Needs `access:RevokeRole` on
+	`urn:bento::access:role/<role>`. Always true.
+	"""
+	revokeRole(userId: UUID!, role: String!): Boolean!
+	"""
+	Attaches a policy to a user. Needs `access:AttachUserPolicy` on
+	`urn:bento::users:user/<id>`. Always true.
+	"""
+	attachUserPolicy(userId: UUID!, policy: String!): Boolean!
+	"""
+	Detaches a policy from a user. Needs `access:DetachUserPolicy` on
+	`urn:bento::users:user/<id>`. Always true.
+	"""
+	detachUserPolicy(userId: UUID!, policy: String!): Boolean!
+	"""
+	Gives a service account a role. Needs `access:AssignRole` on
+	`urn:bento::access:role/<role>`. Always true.
+	"""
+	assignServiceAccountRole(serviceAccountId: UUID!, role: String!): Boolean!
+	"""
+	Takes a role away from a service account. Needs `access:RevokeRole`
+	on `urn:bento::access:role/<role>`. Always true.
+	"""
+	revokeServiceAccountRole(serviceAccountId: UUID!, role: String!): Boolean!
+	"""
+	Attaches a policy to a service account. Needs
+	`access:AttachUserPolicy` on `urn:bento::identity:service-account/<id>`. Always
+	true.
+	"""
+	attachServiceAccountPolicy(serviceAccountId: UUID!, policy: String!): Boolean!
+	"""
+	Detaches a policy from a service account. Needs
+	`access:DetachUserPolicy` on `urn:bento::identity:service-account/<id>`. Always
+	true.
+	"""
+	detachServiceAccountPolicy(serviceAccountId: UUID!, policy: String!): Boolean!
+	"""
+	Creates a group, or changes an existing one's description. Needs
+	`access:PutGroup` on `urn:bento::access:group/<name>`.
+	"""
+	putGroup(name: String!, input: PutGroupInput!): Group!
+	"""
+	Deletes a group; its members lose what it gave them. Needs
+	`access:DeleteGroup`. Always true.
+	"""
+	deleteGroup(name: String!): Boolean!
+	"""
+	Adds a user or a service account, by its id, to a group. Needs
+	`access:AddGroupMember` on `urn:bento::access:group/<group>`. Always true.
+	"""
+	addGroupMember(group: String!, memberId: UUID!): Boolean!
+	"""
+	Takes a user or a service account out of a group. Needs
+	`access:RemoveGroupMember` on `urn:bento::access:group/<group>`. Always true.
+	"""
+	removeGroupMember(group: String!, memberId: UUID!): Boolean!
+	"""
+	Gives a group a role. Needs `access:AssignGroupRole` on
+	`urn:bento::access:role/<role>`. Always true.
+	"""
+	assignGroupRole(group: String!, role: String!): Boolean!
+	"""
+	Takes a role away from a group. Needs `access:RevokeGroupRole` on
+	`urn:bento::access:role/<role>`. Always true.
+	"""
+	revokeGroupRole(group: String!, role: String!): Boolean!
+	"""
+	Attaches a policy to a group. Needs `access:AttachGroupPolicy` on
+	`urn:bento::access:group/<group>`. Always true.
+	"""
+	attachGroupPolicy(group: String!, policy: String!): Boolean!
+	"""
+	Detaches a policy from a group. Needs `access:DetachGroupPolicy` on
+	`urn:bento::access:group/<group>`. Always true.
+	"""
+	detachGroupPolicy(group: String!, policy: String!): Boolean!
+	"""
+	Queues a dead job again, to run as soon as a worker is free, with all
+	its tries ahead of it (`jobs:RetryDeadJob`). Always true.
+	"""
+	retryDeadJob(id: UUID!): Boolean!
+	"""
+	Forgets a dead job without running it (`jobs:DeleteDeadJob`). Always
+	true.
+	"""
+	deleteDeadJob(id: UUID!): Boolean!
+}
+
+"""
+A new client secret, with the secret itself: returned this once, since
+only its hash is kept.
+"""
+type NewClientSecret {
+	"""
+	The secret's id, to revoke it later.
+	"""
+	id: UUID!
+	"""
+	The OAuth client id: the service account's id.
+	"""
+	clientId: UUID!
+	"""
+	The OAuth client secret. Keep it in a secret store.
+	"""
+	clientSecret: String!
+	createdAt: DateTime!
+	expiresAt: DateTime!
 }
 
 """
@@ -38,6 +501,35 @@ type Order {
 	cancelledAt: DateTime
 }
 
+type OrderConnection {
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [OrderEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [Order!]!
+}
+
+"""
+An edge in a connection.
+"""
+type OrderEdge {
+	"""
+	The item at the end of the edge
+	"""
+	node: Order!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
+}
+
 """
 `PLACED` or `CANCELLED`, the same in JSON and GraphQL.
 """
@@ -47,10 +539,34 @@ enum OrderStatus {
 }
 
 """
-Body of `POST /api/v1/orders`, input of the `placeOrder` mutation.
+Information about pagination in a connection
+"""
+type PageInfo {
+	"""
+	When paginating backwards, are there more items?
+	"""
+	hasPreviousPage: Boolean!
+	"""
+	When paginating forwards, are there more items?
+	"""
+	hasNextPage: Boolean!
+	"""
+	When paginating backwards, the cursor to continue.
+	"""
+	startCursor: String
+	"""
+	When paginating forwards, the cursor to continue.
+	"""
+	endCursor: String
+}
+
+"""
+Body of `POST /api/v1/orders`, input of the `placeOrder` mutation. The
+customer is the signed-in user. Unknown fields are refused, as GraphQL
+refuses them: a client that still sends `customerId` learns that it is
+not used, rather than have the order placed for the caller.
 """
 input PlaceOrderInput {
-	customerId: UUID!
 	"""
 	The total, in cents. Must be positive.
 	"""
@@ -58,33 +574,381 @@ input PlaceOrderInput {
 }
 
 """
+A policy: statements that allow or deny actions on resources, in the
+grammar of AWS IAM. It applies to the roles, groups and users it is
+attached to.
+"""
+type Policy {
+	"""
+	Never changes. Routes and policies name the policy, not its id.
+	"""
+	id: UUID!
+	name: String!
+	description: String!
+	"""
+	The policy document, in canonical form: `Version` first, then
+	`Statement` as an array.
+	"""
+	document: JSON!
+	"""
+	Ships with the code: it changes with the code, and cannot be changed
+	or deleted through the API.
+	"""
+	builtIn: Boolean!
+	createdAt: DateTime!
+	updatedAt: DateTime!
+}
+
+"""
+Body of `PUT /api/v1/groups/{group}`, input of the `putGroup` mutation.
+"""
+input PutGroupInput {
+	"""
+	What the group is for.
+	"""
+	description: String! = ""
+}
+
+"""
+Body of `PUT /api/v1/policies/{name}`, input of the `putPolicy`
+mutation.
+"""
+input PutPolicyInput {
+	"""
+	What the policy is for.
+	"""
+	description: String! = ""
+	"""
+	The policy document, in the IAM grammar: `{ "Statement": [{ "Effect":
+	"Allow", "Action": "orders:GetOrder", "Resource": "urn:bento::orders:order/*" }] }`.
+	"""
+	document: JSON!
+}
+
+"""
+Body of `PUT /api/v1/roles/{role}`, input of the `putRole` mutation.
+"""
+input PutRoleInput {
+	"""
+	What the role is for.
+	"""
+	description: String! = ""
+}
+
+"""
 The GraphQL `Query` root: each module contributes its own fields.
 """
 type Query {
 	"""
-	The user with this id, or null if there is none.
+	The signed-in user, or null when signed out.
+	"""
+	me: User
+	"""
+	One user: yourself, or anyone a policy lets you read
+	(`users:GetUser`). Null if there is no such user you may read.
 	"""
 	user(id: UUID!): User
 	"""
-	Users, oldest first.
+	Every user, newest first, a page at a time: the `first` users
+	(20, at most 100), older than the user `after` names, or the `last`
+	ones, newer than the user `before` names. Needs `users:ListUsers`.
 	"""
-	users(limit: Int, offset: Int): [User!]!
+	users(first: Int, after: String, last: Int, before: String): UserConnection!
 	"""
-	The order with this id, or null if there is none.
+	One order: one of yours, or any that a policy lets you read
+	(`orders:GetOrder`). Null if there is no such order you may read.
 	"""
 	order(id: UUID!): Order
 	"""
-	A customer's orders, oldest first.
+	A customer's orders, newest first, a page at a time: yours when
+	`customerId` is left out. Another customer's orders need a policy
+	that allows `orders:ListOrders` for them. Pages hold the `first`
+	orders (20, at most 100), older than the order `after` names, or the
+	`last` ones, newer than the order `before` names.
 	"""
-	orders(customerId: UUID!, limit: Int, offset: Int): [Order!]!
+	orders(customerId: UUID, first: Int, after: String, last: Int, before: String): OrderConnection!
+	"""
+	One file's record: one of yours, or any that a policy lets you read
+	(`files:GetFile`). Null if there is no such file you may read. Its
+	content is at `GET /api/v1/files/{id}/content`.
+	"""
+	file(id: UUID!): File
+	"""
+	An owner's files, newest first, a page at a time: yours when
+	`ownerId` is left out. Someone else's files need a policy that
+	allows `files:ListFiles` for them. Pages hold the `first` files (20,
+	at most 100), older than the file `after` names, or the `last` ones,
+	newer than the file `before` names.
+	"""
+	files(ownerId: UUID, first: Int, after: String, last: Int, before: String): FileConnection!
+	"""
+	Every feature that is being released, by name, and who it is on
+	for. Needs `features:ListFeatures`.
+	"""
+	features: [Feature!]!
+	"""
+	The names of the features that are on for you, by name. Every caller
+	may ask, signed in or not.
+	"""
+	enabledFeatures: [String!]!
+	"""
+	Every policy, by name. Needs `access:ListPolicies`.
+	"""
+	policies: [Policy!]!
+	"""
+	One policy, with its document; null if there is none by that name.
+	Needs `access:GetPolicy` on `urn:bento::access:policy/<name>`.
+	"""
+	policy(name: String!): Policy
+	"""
+	Every role, by name, with its policies. Needs `access:ListRoles`.
+	"""
+	roles: [Role!]!
+	"""
+	The roles a user was given. Everyone may list their own; anyone
+	else's needs `access:ListUserRoles` on `urn:bento::users:user/<id>`.
+	"""
+	userRoles(userId: UUID!): [Role!]!
+	"""
+	The groups a user is a member of. Everyone may list their own;
+	anyone else's needs `access:ListUserGroups` on `urn:bento::users:user/<id>`.
+	"""
+	userGroups(userId: UUID!): [Group!]!
+	"""
+	The policies attached to a user directly, not through a role or a
+	group. Everyone may list their own; anyone else's needs
+	`access:ListUserPolicies` on `urn:bento::users:user/<id>`.
+	"""
+	userPolicies(userId: UUID!): [Policy!]!
+	"""
+	The roles a service account was given, without `service`, which
+	every service account holds. Needs `access:ListUserRoles` on
+	`urn:bento::identity:service-account/<id>`.
+	"""
+	serviceAccountRoles(serviceAccountId: UUID!): [Role!]!
+	"""
+	The groups a service account is a member of. Needs
+	`access:ListUserGroups` on `urn:bento::identity:service-account/<id>`.
+	"""
+	serviceAccountGroups(serviceAccountId: UUID!): [Group!]!
+	"""
+	The policies attached to a service account directly. Needs
+	`access:ListUserPolicies` on `urn:bento::identity:service-account/<id>`.
+	"""
+	serviceAccountPolicies(serviceAccountId: UUID!): [Policy!]!
+	"""
+	Every group, by name, with its roles and policies. Needs
+	`access:ListGroups`.
+	"""
+	groups: [Group!]!
+	"""
+	A group's members, the most recently added first, a page at a time:
+	the `first` members (20, at most 100), added before the member
+	`after` names, or the `last` ones, added after the member `before`
+	names. Needs `access:ListGroupMembers` on `urn:bento::access:group/<group>`.
+	"""
+	groupMembers(group: String!, first: Int, after: String, last: Int, before: String): GroupMemberConnection!
+	"""
+	The service accounts, the newest first, a page at a time: the
+	`first` ones (20, at most 100), created before the one `after`
+	names, or the `last` ones, created after the one `before` names.
+	Needs `identity:ListServiceAccounts`.
+	"""
+	serviceAccounts(first: Int, after: String, last: Int, before: String): ServiceAccountConnection!
+	"""
+	One service account; null if there is none with this id. Needs
+	`identity:GetServiceAccount` on `urn:bento::identity:service-account/<id>`.
+	"""
+	serviceAccount(id: UUID!): ServiceAccount
+	"""
+	The client secrets of a service account that work, the newest
+	first: never the secrets themselves. Needs
+	`identity:ListClientSecrets` on `urn:bento::identity:service-account/<id>`.
+	"""
+	clientSecrets(serviceAccountId: UUID!): [ClientSecret!]!
+	"""
+	Jobs that died, newest first, a page at a time: all of them, or those
+	of one `kind`, such as `files:DeleteContent` (`jobs:ListDeadJobs`).
+	Pages hold the `first` dead jobs (20, at most 100), older than the
+	one `after` names, or the `last` ones, newer than the one `before`
+	names.
+	"""
+	deadJobs(kind: String, first: Int, after: String, last: Int, before: String): DeadJobConnection!
+	"""
+	One dead job (`jobs:GetDeadJob`). Null if there is no such dead job
+	you may read.
+	"""
+	deadJob(id: UUID!): DeadJob
 }
 
 """
-Body of `POST /api/v1/users`, input of the `registerUser` mutation.
+Body of `POST /api/v1/auth/reset-password`, input of the
+`resetPassword` mutation.
 """
-input RegisterUserInput {
+input ResetPasswordInput {
+	"""
+	The token from the link in the reset email.
+	"""
+	token: String!
+	"""
+	The new password: 12 to 128 characters.
+	"""
+	password: String!
+}
+
+"""
+A role: who the policies attached to it apply to. Every signed-in user
+holds `authenticated`, and every anonymous caller `anonymous`.
+"""
+type Role {
+	"""
+	Never changes. Routes and policies name the role, not its id.
+	"""
+	id: UUID!
+	name: String!
+	description: String!
+	"""
+	Ships with the code, and cannot be changed or deleted; its policies
+	can be attached and detached.
+	"""
+	builtIn: Boolean!
+	"""
+	The names of the policies attached to it.
+	"""
+	policies: [String!]!
+}
+
+"""
+Who a feature is on for: anyone that one of these includes. All empty
+means no one, which is where every feature starts.
+"""
+type Rollout {
+	"""
+	Every caller, signed in or not.
+	"""
+	everyone: Boolean!
+	"""
+	This share of signed-in users, from 0 to 100. Each user's place is
+	fixed, so raising it only adds users.
+	"""
+	percent: Int!
+	"""
+	These signed-in users.
+	"""
+	users: [UUID!]!
+}
+
+"""
+Body of `PUT /api/v1/features/{name}`, input of the `updateFeature`
+mutation: who the feature is on for, replacing what it was. Fields left
+out are empty, so `{}` turns the feature off.
+
+Unknown fields are refused: since this replaces the whole rollout, a
+misspelt `everyone` would otherwise turn the feature off.
+"""
+input RolloutInput {
+	"""
+	Every caller, signed in or not.
+	"""
+	everyone: Boolean! = false
+	"""
+	This share of signed-in users, from 0 to 100.
+	"""
+	percent: Int! = 0
+	"""
+	These signed-in users, at most 1000.
+	"""
+	users: [UUID!]! = []
+}
+
+"""
+A service account: a program that calls the API on its own behalf.
+"""
+type ServiceAccount {
+	"""
+	Also its OAuth client id.
+	"""
+	id: UUID!
+	name: String!
+	description: String!
+	createdAt: DateTime!
+}
+
+type ServiceAccountConnection {
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [ServiceAccountEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [ServiceAccount!]!
+}
+
+"""
+An edge in a connection.
+"""
+type ServiceAccountEdge {
+	"""
+	The item at the end of the edge
+	"""
+	node: ServiceAccount!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
+}
+
+"""
+The tokens of a session, returned by sign-up, sign-in and refresh. The
+field names follow OAuth 2.0 token responses, in camelCase.
+"""
+type Session {
+	"""
+	Send it with every request: `Authorization: Bearer <accessToken>`.
+	"""
+	accessToken: String!
+	"""
+	Always `Bearer`.
+	"""
+	tokenType: String!
+	"""
+	Seconds until the access token expires.
+	"""
+	expiresIn: Int!
+	"""
+	Exchange it, once, for new tokens before the access token expires.
+	"""
+	refreshToken: String!
+	userId: UUID!
+	"""
+	Whether the user has confirmed their email address.
+	"""
+	emailVerified: Boolean!
+}
+
+"""
+Body of `POST /api/v1/auth/sign-in`, input of the `signIn` mutation.
+"""
+input SignInInput {
+	email: String!
+	password: String!
+}
+
+"""
+Body of `POST /api/v1/auth/sign-up`, input of the `signUp` mutation.
+"""
+input SignUpInput {
 	email: String!
 	name: String!
+	"""
+	12 to 128 characters.
+	"""
+	password: String!
 }
 
 """
@@ -107,6 +971,35 @@ type User {
 	email: String!
 	name: String!
 	createdAt: DateTime!
+}
+
+type UserConnection {
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [UserEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [User!]!
+}
+
+"""
+An edge in a connection.
+"""
+type UserEdge {
+	"""
+	The item at the end of the edge
+	"""
+	node: User!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
 }
 
 """

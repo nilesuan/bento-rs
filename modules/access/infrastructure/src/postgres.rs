@@ -1,0 +1,963 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use access_domain::{
+    AccessError, CallerPolicies, GrantRepository, Group, GroupId, GroupName, GroupRepository,
+    Member, Policy, PolicyDocument, PolicyId, PolicyName, PolicyRepository, PolicySource, Role,
+    RoleId, RoleName, RoleRepository,
+};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use kernel::{AppError, Page, PageRequest, TimeAndId};
+use platform::database::{Database, push_page};
+use sqlx::{QueryBuilder, postgres::PgDatabaseError};
+use uuid::Uuid;
+
+/// The access ports backed by Postgres: [`PolicyRepository`],
+/// [`RoleRepository`], [`GroupRepository`] and [`PolicySource`] over the
+/// tables of the `access` schema.
+///
+/// Each role, policy and group has a UUID primary key, and the tables that
+/// link them hold those ids (ADR 0028). The ports name them, as admins and
+/// policies do: each statement finds the ids of the names it is given.
+///
+/// Names sort with `COLLATE "C"`, byte by byte, as they do in Rust, so the
+/// order does not depend on the database's locale.
+#[derive(Debug, Clone)]
+pub struct PgAccessStore {
+    db: Database,
+}
+
+impl PgAccessStore {
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct PolicyRow {
+    id: Uuid,
+    name: String,
+    description: String,
+    document: String,
+    built_in: bool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl PolicyRow {
+    fn into_policy(self) -> Result<Policy, AppError> {
+        let name = PolicyName::parse(&self.name).map_err(|_| {
+            corrupt(format!(
+                "access.policies has the invalid name {:?}",
+                self.name
+            ))
+        })?;
+        let document = PolicyDocument::parse(&self.document)
+            .map_err(|err| corrupt(format!("the stored policy {name}: {err}")))?;
+        Ok(Policy::restore(
+            PolicyId::from_uuid(self.id),
+            name,
+            self.description,
+            document,
+            self.built_in,
+            self.created_at,
+            self.updated_at,
+        ))
+    }
+}
+
+/// A policy's columns, as `p`.
+macro_rules! policy_columns {
+    () => {
+        "p.id, p.name, p.description, p.document::text AS document, p.built_in, \
+         p.created_at, p.updated_at"
+    };
+}
+
+#[derive(sqlx::FromRow)]
+struct RoleRow {
+    id: Uuid,
+    name: String,
+    description: String,
+    built_in: bool,
+    policies: Vec<String>,
+}
+
+impl RoleRow {
+    fn into_role(self) -> Result<Role, AppError> {
+        let policies = self
+            .policies
+            .iter()
+            .map(|policy| policy_name(policy))
+            .collect::<Result<_, _>>()?;
+        Ok(Role::restore(
+            RoleId::from_uuid(self.id),
+            role_name(&self.name)?,
+            self.description,
+            self.built_in,
+            policies,
+        ))
+    }
+}
+
+/// A role's columns, as `r`, with the names of its policies, sorted: a
+/// macro, so that `concat!` keeps every query a literal.
+macro_rules! role_columns {
+    () => {
+        "r.id, r.name, r.description, r.built_in, \
+         COALESCE((SELECT array_agg(p.name ORDER BY p.name COLLATE \"C\") \
+             FROM access.role_policies rp JOIN access.policies p ON p.id = rp.policy_id \
+             WHERE rp.role_id = r.id), '{}') AS policies"
+    };
+}
+
+#[derive(sqlx::FromRow)]
+struct GroupRow {
+    id: Uuid,
+    name: String,
+    description: String,
+    roles: Vec<String>,
+    policies: Vec<String>,
+}
+
+impl GroupRow {
+    fn into_group(self) -> Result<Group, AppError> {
+        let name = GroupName::parse(&self.name)
+            .map_err(|_| corrupt(format!("access has the invalid group name {:?}", self.name)))?;
+        let roles = self
+            .roles
+            .iter()
+            .map(|role| role_name(role))
+            .collect::<Result<_, _>>()?;
+        let policies = self
+            .policies
+            .iter()
+            .map(|policy| policy_name(policy))
+            .collect::<Result<_, _>>()?;
+        Ok(Group::restore(
+            GroupId::from_uuid(self.id),
+            name,
+            self.description,
+            roles,
+            policies,
+        ))
+    }
+}
+
+/// A group's columns, as `g`, with the names of its roles and policies,
+/// each sorted. Subqueries rather than joins, which would pair every role
+/// with every policy.
+macro_rules! group_columns {
+    () => {
+        "g.id, g.name, g.description, \
+         COALESCE((SELECT array_agg(r.name ORDER BY r.name COLLATE \"C\") \
+             FROM access.group_roles gr JOIN access.roles r ON r.id = gr.role_id \
+             WHERE gr.group_id = g.id), '{}') AS roles, \
+         COALESCE((SELECT array_agg(p.name ORDER BY p.name COLLATE \"C\") \
+             FROM access.group_policies gp JOIN access.policies p ON p.id = gp.policy_id \
+             WHERE gp.group_id = g.id), '{}') AS policies"
+    };
+}
+
+/// The id of the role, the policy or the group of the name bound as `$n`:
+/// null when there is none, which a `NOT NULL` column refuses.
+macro_rules! role_id {
+    ($n:literal) => {
+        concat!("(SELECT id FROM access.roles WHERE name = $", $n, ")")
+    };
+}
+
+macro_rules! policy_id {
+    ($n:literal) => {
+        concat!("(SELECT id FROM access.policies WHERE name = $", $n, ")")
+    };
+}
+
+macro_rules! group_id {
+    ($n:literal) => {
+        concat!("(SELECT id FROM access.groups WHERE name = $", $n, ")")
+    };
+}
+
+#[derive(sqlx::FromRow)]
+struct MemberRow {
+    principal_id: Uuid,
+    added_at: DateTime<Utc>,
+}
+
+/// A member's place in a group's list: when it was added, then its id.
+pub(crate) fn member_sort_key(member: &Member) -> TimeAndId {
+    TimeAndId::new(member.added_at, member.principal_id)
+}
+
+/// One row per group, role and policy that applies to a caller, told apart
+/// by `kind`; the other columns are null but for policies.
+#[derive(sqlx::FromRow)]
+struct CallerRow {
+    kind: String,
+    name: String,
+    id: Option<Uuid>,
+    description: Option<String>,
+    document: Option<String>,
+    built_in: Option<bool>,
+    created_at: Option<DateTime<Utc>>,
+    updated_at: Option<DateTime<Utc>>,
+}
+
+impl CallerRow {
+    fn policy(self) -> Option<PolicyRow> {
+        Some(PolicyRow {
+            id: self.id?,
+            name: self.name,
+            description: self.description?,
+            document: self.document?,
+            built_in: self.built_in?,
+            created_at: self.created_at?,
+            updated_at: self.updated_at?,
+        })
+    }
+}
+
+fn role_name(name: &str) -> Result<RoleName, AppError> {
+    RoleName::parse(name).map_err(|_| corrupt(format!("access has the invalid role name {name:?}")))
+}
+
+fn policy_name(name: &str) -> Result<PolicyName, AppError> {
+    PolicyName::parse(name)
+        .map_err(|_| corrupt(format!("access has the invalid policy name {name:?}")))
+}
+
+fn corrupt(reason: String) -> AppError {
+    AppError::internal(reason)
+}
+
+/// Postgres's code for a null in a `NOT NULL` column.
+const NOT_NULL_VIOLATION: &str = "23502";
+
+/// Maps the error of a write that links roles, policies, groups and
+/// principals by name to the domain error for the one that is missing. A
+/// name that matches no row leaves its id null, which `NOT NULL` refuses;
+/// a row deleted meanwhile breaks the foreign key, named
+/// `<table>_<column>_fkey`.
+fn unknown(err: sqlx::Error) -> AppError {
+    let column = err.as_database_error().and_then(|db| {
+        if db.is_foreign_key_violation() {
+            db.constraint()
+                .and_then(|constraint| constraint.strip_suffix("_fkey"))
+                .map(ToOwned::to_owned)
+        } else if db.code().as_deref() == Some(NOT_NULL_VIOLATION) {
+            db.try_downcast_ref::<PgDatabaseError>()
+                .and_then(PgDatabaseError::column)
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        }
+    });
+    match column {
+        Some(column) if column.ends_with("role_id") => AccessError::UnknownRole.into(),
+        Some(column) if column.ends_with("policy_id") => AccessError::UnknownPolicy.into(),
+        Some(column) if column.ends_with("group_id") => AccessError::UnknownGroup.into(),
+        _ => AppError::internal(err),
+    }
+}
+
+/// What saving a role, a policy or a group did. A name is unique: when
+/// another id holds it, the upsert updates nothing, as for a request that
+/// lost a race to create it.
+fn saved(rows: u64) -> Result<(), AppError> {
+    if rows == 0 {
+        Err(AccessError::ChangedConcurrently.into())
+    } else {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl PolicyRepository for PgAccessStore {
+    async fn list(&self) -> Result<Vec<Policy>, AppError> {
+        sqlx::query_as::<_, PolicyRow>(concat!(
+            "SELECT ",
+            policy_columns!(),
+            " FROM access.policies p ORDER BY p.name COLLATE \"C\""
+        ))
+        .fetch_all(self.db.writer())
+        .await
+        .map_err(AppError::internal)?
+        .into_iter()
+        .map(PolicyRow::into_policy)
+        .collect()
+    }
+
+    async fn find(&self, name: &PolicyName) -> Result<Option<Policy>, AppError> {
+        sqlx::query_as::<_, PolicyRow>(concat!(
+            "SELECT ",
+            policy_columns!(),
+            " FROM access.policies p WHERE p.name = $1"
+        ))
+        .bind(name.as_str())
+        .fetch_optional(self.db.writer())
+        .await
+        .map_err(AppError::internal)?
+        .map(PolicyRow::into_policy)
+        .transpose()
+    }
+
+    async fn save(&self, policy: &Policy) -> Result<(), AppError> {
+        let saved_rows = sqlx::query(
+            "INSERT INTO access.policies \
+                 (id, name, description, document, built_in, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4::json, $5, $6, $7) \
+             ON CONFLICT (name) DO UPDATE SET \
+                 description = EXCLUDED.description, \
+                 document = EXCLUDED.document, \
+                 built_in = EXCLUDED.built_in, \
+                 updated_at = EXCLUDED.updated_at \
+             WHERE access.policies.id = EXCLUDED.id",
+        )
+        .bind(policy.id().as_uuid())
+        .bind(policy.name().as_str())
+        .bind(policy.description())
+        .bind(policy.document().to_value().to_string())
+        .bind(policy.is_built_in())
+        .bind(policy.created_at())
+        .bind(policy.updated_at())
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?
+        .rows_affected();
+        saved(saved_rows)
+    }
+
+    async fn install(&self, policy: &Policy, roles: &[RoleName]) -> Result<(), AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        sqlx::query(
+            "INSERT INTO access.policies \
+                 (id, name, description, document, built_in, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4::json, $5, $6, $7)",
+        )
+        .bind(policy.id().as_uuid())
+        .bind(policy.name().as_str())
+        .bind(policy.description())
+        .bind(policy.document().to_value().to_string())
+        .bind(policy.is_built_in())
+        .bind(policy.created_at())
+        .bind(policy.updated_at())
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
+        for role in roles {
+            sqlx::query(concat!(
+                "INSERT INTO access.role_policies (role_id, policy_id, attached_at) VALUES (",
+                role_id!(1),
+                ", $2, $3) ON CONFLICT DO NOTHING"
+            ))
+            .bind(role.as_str())
+            .bind(policy.id().as_uuid())
+            .bind(policy.created_at())
+            .execute(&mut *tx)
+            .await
+            .map_err(unknown)?;
+        }
+        tx.commit().await.map_err(AppError::internal)
+    }
+
+    async fn delete(&self, name: &PolicyName) -> Result<(), AppError> {
+        sqlx::query("DELETE FROM access.policies WHERE name = $1")
+            .bind(name.as_str())
+            .execute(self.db.writer())
+            .await
+            .map_err(|err| {
+                // The only foreign keys that can stop it: an attachment.
+                let in_use = err
+                    .as_database_error()
+                    .is_some_and(|db| db.is_foreign_key_violation());
+                if in_use {
+                    AccessError::PolicyInUse.into()
+                } else {
+                    AppError::internal(err)
+                }
+            })?;
+        Ok(())
+    }
+
+    async fn retire(&self, name: &PolicyName) -> Result<(), AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        for statement in [
+            concat!(
+                "DELETE FROM access.role_policies WHERE policy_id = ",
+                policy_id!(1)
+            ),
+            concat!(
+                "DELETE FROM access.group_policies WHERE policy_id = ",
+                policy_id!(1)
+            ),
+            concat!(
+                "DELETE FROM access.principal_policies WHERE policy_id = ",
+                policy_id!(1)
+            ),
+            "DELETE FROM access.policies WHERE name = $1",
+        ] {
+            sqlx::query(statement)
+                .bind(name.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(AppError::internal)?;
+        }
+        tx.commit().await.map_err(AppError::internal)
+    }
+
+    async fn policies_of(&self, principal_id: Uuid) -> Result<Vec<Policy>, AppError> {
+        sqlx::query_as::<_, PolicyRow>(concat!(
+            "SELECT ",
+            policy_columns!(),
+            " FROM access.principal_policies pp \
+             JOIN access.policies p ON p.id = pp.policy_id \
+             WHERE pp.principal_id = $1 \
+             ORDER BY p.name COLLATE \"C\""
+        ))
+        .bind(principal_id)
+        .fetch_all(self.db.writer())
+        .await
+        .map_err(AppError::internal)?
+        .into_iter()
+        .map(PolicyRow::into_policy)
+        .collect()
+    }
+
+    async fn attach_to(
+        &self,
+        principal_id: Uuid,
+        policy: &PolicyName,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        sqlx::query(concat!(
+            "INSERT INTO access.principal_policies (principal_id, policy_id, attached_at) \
+             VALUES ($1, ",
+            policy_id!(2),
+            ", $3) ON CONFLICT DO NOTHING"
+        ))
+        .bind(principal_id)
+        .bind(policy.as_str())
+        .bind(at)
+        .execute(self.db.writer())
+        .await
+        .map_err(unknown)?;
+        Ok(())
+    }
+
+    async fn detach_from(&self, principal_id: Uuid, policy: &PolicyName) -> Result<(), AppError> {
+        sqlx::query(concat!(
+            "DELETE FROM access.principal_policies WHERE principal_id = $1 AND policy_id = ",
+            policy_id!(2)
+        ))
+        .bind(principal_id)
+        .bind(policy.as_str())
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl RoleRepository for PgAccessStore {
+    async fn list(&self) -> Result<Vec<Role>, AppError> {
+        sqlx::query_as::<_, RoleRow>(concat!(
+            "SELECT ",
+            role_columns!(),
+            " FROM access.roles r ORDER BY r.name COLLATE \"C\""
+        ))
+        .fetch_all(self.db.writer())
+        .await
+        .map_err(AppError::internal)?
+        .into_iter()
+        .map(RoleRow::into_role)
+        .collect()
+    }
+
+    async fn find(&self, name: &RoleName) -> Result<Option<Role>, AppError> {
+        sqlx::query_as::<_, RoleRow>(concat!(
+            "SELECT ",
+            role_columns!(),
+            " FROM access.roles r WHERE r.name = $1"
+        ))
+        .bind(name.as_str())
+        .fetch_optional(self.db.writer())
+        .await
+        .map_err(AppError::internal)?
+        .map(RoleRow::into_role)
+        .transpose()
+    }
+
+    async fn save(&self, role: &Role) -> Result<(), AppError> {
+        let saved_rows = sqlx::query(
+            "INSERT INTO access.roles (id, name, description, built_in) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (name) DO UPDATE SET \
+                 description = EXCLUDED.description, built_in = EXCLUDED.built_in \
+             WHERE access.roles.id = EXCLUDED.id",
+        )
+        .bind(role.id().as_uuid())
+        .bind(role.name().as_str())
+        .bind(role.description())
+        .bind(role.is_built_in())
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?
+        .rows_affected();
+        saved(saved_rows)
+    }
+
+    async fn install(
+        &self,
+        role: &Role,
+        policies: &[PolicyName],
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        let saved_rows = sqlx::query(
+            "INSERT INTO access.roles (id, name, description, built_in) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (name) DO UPDATE SET \
+                 description = EXCLUDED.description, built_in = EXCLUDED.built_in \
+             WHERE access.roles.id = EXCLUDED.id",
+        )
+        .bind(role.id().as_uuid())
+        .bind(role.name().as_str())
+        .bind(role.description())
+        .bind(role.is_built_in())
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::internal)?
+        .rows_affected();
+        saved(saved_rows)?;
+        for policy in policies {
+            sqlx::query(concat!(
+                "INSERT INTO access.role_policies (role_id, policy_id, attached_at) VALUES ($1, ",
+                policy_id!(2),
+                ", $3) ON CONFLICT DO NOTHING"
+            ))
+            .bind(role.id().as_uuid())
+            .bind(policy.as_str())
+            .bind(at)
+            .execute(&mut *tx)
+            .await
+            .map_err(unknown)?;
+        }
+        tx.commit().await.map_err(AppError::internal)
+    }
+
+    async fn delete(&self, name: &RoleName) -> Result<(), AppError> {
+        // Attachments and assignments, to principals and groups, go with it
+        // (ON DELETE CASCADE).
+        sqlx::query("DELETE FROM access.roles WHERE name = $1")
+            .bind(name.as_str())
+            .execute(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        Ok(())
+    }
+
+    async fn attach(
+        &self,
+        role: &RoleName,
+        policy: &PolicyName,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        sqlx::query(concat!(
+            "INSERT INTO access.role_policies (role_id, policy_id, attached_at) VALUES (",
+            role_id!(1),
+            ", ",
+            policy_id!(2),
+            ", $3) ON CONFLICT DO NOTHING"
+        ))
+        .bind(role.as_str())
+        .bind(policy.as_str())
+        .bind(at)
+        .execute(self.db.writer())
+        .await
+        .map_err(unknown)?;
+        Ok(())
+    }
+
+    async fn detach(&self, role: &RoleName, policy: &PolicyName) -> Result<(), AppError> {
+        sqlx::query(concat!(
+            "DELETE FROM access.role_policies WHERE role_id = ",
+            role_id!(1),
+            " AND policy_id = ",
+            policy_id!(2)
+        ))
+        .bind(role.as_str())
+        .bind(policy.as_str())
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(())
+    }
+
+    async fn roles_of(&self, principal_id: Uuid) -> Result<Vec<Role>, AppError> {
+        sqlx::query_as::<_, RoleRow>(concat!(
+            "SELECT ",
+            role_columns!(),
+            " FROM access.role_assignments a \
+             JOIN access.roles r ON r.id = a.role_id \
+             WHERE a.principal_id = $1 \
+             ORDER BY r.name COLLATE \"C\""
+        ))
+        .bind(principal_id)
+        .fetch_all(self.db.writer())
+        .await
+        .map_err(AppError::internal)?
+        .into_iter()
+        .map(RoleRow::into_role)
+        .collect()
+    }
+
+    async fn assign(
+        &self,
+        principal_id: Uuid,
+        role: &RoleName,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        sqlx::query(concat!(
+            "INSERT INTO access.role_assignments (principal_id, role_id, assigned_at) \
+             VALUES ($1, ",
+            role_id!(2),
+            ", $3) ON CONFLICT DO NOTHING"
+        ))
+        .bind(principal_id)
+        .bind(role.as_str())
+        .bind(at)
+        .execute(self.db.writer())
+        .await
+        .map_err(unknown)?;
+        Ok(())
+    }
+
+    async fn revoke(&self, principal_id: Uuid, role: &RoleName) -> Result<(), AppError> {
+        sqlx::query(concat!(
+            "DELETE FROM access.role_assignments WHERE principal_id = $1 AND role_id = ",
+            role_id!(2)
+        ))
+        .bind(principal_id)
+        .bind(role.as_str())
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl GroupRepository for PgAccessStore {
+    async fn list(&self) -> Result<Vec<Group>, AppError> {
+        sqlx::query_as::<_, GroupRow>(concat!(
+            "SELECT ",
+            group_columns!(),
+            " FROM access.groups g ORDER BY g.name COLLATE \"C\""
+        ))
+        .fetch_all(self.db.writer())
+        .await
+        .map_err(AppError::internal)?
+        .into_iter()
+        .map(GroupRow::into_group)
+        .collect()
+    }
+
+    async fn find(&self, name: &GroupName) -> Result<Option<Group>, AppError> {
+        sqlx::query_as::<_, GroupRow>(concat!(
+            "SELECT ",
+            group_columns!(),
+            " FROM access.groups g WHERE g.name = $1"
+        ))
+        .bind(name.as_str())
+        .fetch_optional(self.db.writer())
+        .await
+        .map_err(AppError::internal)?
+        .map(GroupRow::into_group)
+        .transpose()
+    }
+
+    async fn save(&self, group: &Group) -> Result<(), AppError> {
+        let saved_rows = sqlx::query(
+            "INSERT INTO access.groups (id, name, description) VALUES ($1, $2, $3) \
+             ON CONFLICT (name) DO UPDATE SET description = EXCLUDED.description \
+             WHERE access.groups.id = EXCLUDED.id",
+        )
+        .bind(group.id().as_uuid())
+        .bind(group.name().as_str())
+        .bind(group.description())
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?
+        .rows_affected();
+        saved(saved_rows)
+    }
+
+    async fn delete(&self, name: &GroupName) -> Result<(), AppError> {
+        // Members, roles and policies go with it (ON DELETE CASCADE).
+        sqlx::query("DELETE FROM access.groups WHERE name = $1")
+            .bind(name.as_str())
+            .execute(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        Ok(())
+    }
+
+    async fn assign_role(
+        &self,
+        group: &GroupName,
+        role: &RoleName,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        sqlx::query(concat!(
+            "INSERT INTO access.group_roles (group_id, role_id, assigned_at) VALUES (",
+            group_id!(1),
+            ", ",
+            role_id!(2),
+            ", $3) ON CONFLICT DO NOTHING"
+        ))
+        .bind(group.as_str())
+        .bind(role.as_str())
+        .bind(at)
+        .execute(self.db.writer())
+        .await
+        .map_err(unknown)?;
+        Ok(())
+    }
+
+    async fn revoke_role(&self, group: &GroupName, role: &RoleName) -> Result<(), AppError> {
+        sqlx::query(concat!(
+            "DELETE FROM access.group_roles WHERE group_id = ",
+            group_id!(1),
+            " AND role_id = ",
+            role_id!(2)
+        ))
+        .bind(group.as_str())
+        .bind(role.as_str())
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(())
+    }
+
+    async fn attach_policy(
+        &self,
+        group: &GroupName,
+        policy: &PolicyName,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        sqlx::query(concat!(
+            "INSERT INTO access.group_policies (group_id, policy_id, attached_at) VALUES (",
+            group_id!(1),
+            ", ",
+            policy_id!(2),
+            ", $3) ON CONFLICT DO NOTHING"
+        ))
+        .bind(group.as_str())
+        .bind(policy.as_str())
+        .bind(at)
+        .execute(self.db.writer())
+        .await
+        .map_err(unknown)?;
+        Ok(())
+    }
+
+    async fn detach_policy(&self, group: &GroupName, policy: &PolicyName) -> Result<(), AppError> {
+        sqlx::query(concat!(
+            "DELETE FROM access.group_policies WHERE group_id = ",
+            group_id!(1),
+            " AND policy_id = ",
+            policy_id!(2)
+        ))
+        .bind(group.as_str())
+        .bind(policy.as_str())
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(())
+    }
+
+    async fn add_member(
+        &self,
+        group: &GroupName,
+        principal_id: Uuid,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        sqlx::query(concat!(
+            "INSERT INTO access.group_members (group_id, principal_id, added_at) VALUES (",
+            group_id!(1),
+            ", $2, $3) ON CONFLICT DO NOTHING"
+        ))
+        .bind(group.as_str())
+        .bind(principal_id)
+        .bind(at)
+        .execute(self.db.writer())
+        .await
+        .map_err(unknown)?;
+        Ok(())
+    }
+
+    async fn remove_member(&self, group: &GroupName, principal_id: Uuid) -> Result<(), AppError> {
+        sqlx::query(concat!(
+            "DELETE FROM access.group_members WHERE group_id = ",
+            group_id!(1),
+            " AND principal_id = $2"
+        ))
+        .bind(group.as_str())
+        .bind(principal_id)
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(())
+    }
+
+    // From the reader: a list may lag a moment behind the writes.
+    async fn members(
+        &self,
+        group: &GroupName,
+        page: PageRequest,
+    ) -> Result<Page<Member>, AppError> {
+        let mut query = QueryBuilder::new(
+            "SELECT principal_id, added_at FROM access.group_members \
+             WHERE group_id = (SELECT id FROM access.groups WHERE name = ",
+        );
+        query.push_bind(group.as_str()).push(")");
+        push_page(&mut query, &page, ("added_at", "principal_id"), true)?;
+        let members = query
+            .build_query_as::<MemberRow>()
+            .fetch_all(self.db.reader())
+            .await
+            .map_err(AppError::internal)?
+            .into_iter()
+            .map(|row| Member {
+                principal_id: row.principal_id,
+                added_at: row.added_at,
+            })
+            .collect();
+        Ok(page.page(members, member_sort_key))
+    }
+
+    async fn groups_of(&self, principal_id: Uuid) -> Result<Vec<Group>, AppError> {
+        sqlx::query_as::<_, GroupRow>(concat!(
+            "SELECT ",
+            group_columns!(),
+            " FROM access.group_members m \
+             JOIN access.groups g ON g.id = m.group_id \
+             WHERE m.principal_id = $1 \
+             ORDER BY g.name COLLATE \"C\""
+        ))
+        .bind(principal_id)
+        .fetch_all(self.db.writer())
+        .await
+        .map_err(AppError::internal)?
+        .into_iter()
+        .map(GroupRow::into_group)
+        .collect()
+    }
+}
+
+#[async_trait]
+impl GrantRepository for PgAccessStore {
+    async fn forget(&self, principal_id: Uuid) -> Result<(), AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        for statement in [
+            "DELETE FROM access.role_assignments WHERE principal_id = $1",
+            "DELETE FROM access.group_members WHERE principal_id = $1",
+            "DELETE FROM access.principal_policies WHERE principal_id = $1",
+        ] {
+            sqlx::query(statement)
+                .bind(principal_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(AppError::internal)?;
+        }
+        tx.commit().await.map_err(AppError::internal)
+    }
+}
+
+#[async_trait]
+impl PolicySource for PgAccessStore {
+    /// One query, since the authorizer runs it on every request.
+    async fn policies_for(
+        &self,
+        principal_id: Option<Uuid>,
+        implicit: &RoleName,
+    ) -> Result<CallerPolicies, AppError> {
+        let rows = sqlx::query_as::<_, CallerRow>(
+            "WITH caller_groups AS ( \
+                 SELECT g.id, g.name FROM access.group_members m \
+                 JOIN access.groups g ON g.id = m.group_id \
+                 WHERE m.principal_id = $1 \
+             ), caller_roles AS ( \
+                 SELECT r.id, r.name FROM access.role_assignments a \
+                 JOIN access.roles r ON r.id = a.role_id \
+                 WHERE a.principal_id = $1 \
+                 UNION \
+                 SELECT r.id, r.name FROM access.group_roles gr \
+                 JOIN caller_groups g ON g.id = gr.group_id \
+                 JOIN access.roles r ON r.id = gr.role_id \
+                 UNION \
+                 SELECT id, name FROM access.roles WHERE name = $2 \
+             ), caller_policies AS ( \
+                 SELECT rp.policy_id FROM access.role_policies rp \
+                 JOIN caller_roles r ON r.id = rp.role_id \
+                 UNION \
+                 SELECT policy_id FROM access.principal_policies WHERE principal_id = $1 \
+                 UNION \
+                 SELECT gp.policy_id FROM access.group_policies gp \
+                 JOIN caller_groups g ON g.id = gp.group_id \
+             ) \
+             SELECT 'group' AS kind, name, NULL::uuid AS id, NULL::text AS description, \
+                 NULL::text AS document, NULL::boolean AS built_in, \
+                 NULL::timestamptz AS created_at, NULL::timestamptz AS updated_at \
+             FROM caller_groups \
+             UNION ALL \
+             SELECT 'role', name, NULL, NULL, NULL, NULL, NULL, NULL FROM caller_roles \
+             UNION ALL \
+             SELECT 'policy', p.name, p.id, p.description, p.document::text, p.built_in, \
+                 p.created_at, p.updated_at \
+             FROM caller_policies c JOIN access.policies p ON p.id = c.policy_id",
+        )
+        .bind(principal_id)
+        .bind(implicit.as_str())
+        .fetch_all(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        let mut groups = BTreeSet::new();
+        // The implicit role applies whether or not it is installed yet.
+        let mut roles = BTreeSet::from([implicit.as_str().to_owned()]);
+        let mut policies = BTreeMap::new();
+        for row in rows {
+            match row.kind.as_str() {
+                "group" => {
+                    groups.insert(row.name);
+                }
+                "role" => {
+                    roles.insert(row.name);
+                }
+                _ => {
+                    if let Some(policy) = row.policy() {
+                        policies.entry(policy.name.clone()).or_insert(policy);
+                    }
+                }
+            }
+        }
+        Ok(CallerPolicies {
+            groups: groups
+                .iter()
+                .map(|group| {
+                    GroupName::parse(group).map_err(|_| {
+                        corrupt(format!("access has the invalid group name {group:?}"))
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+            roles: roles
+                .iter()
+                .map(|role| role_name(role))
+                .collect::<Result<_, _>>()?,
+            policies: policies
+                .into_values()
+                .map(PolicyRow::into_policy)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}

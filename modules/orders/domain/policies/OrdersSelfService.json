@@ -1,0 +1,19 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "YourOwnOrders",
+      "Effect": "Allow",
+      "Action": [
+        "orders:PlaceOrder",
+        "orders:GetOrder",
+        "orders:ListOrders",
+        "orders:CancelOrder"
+      ],
+      "Resource": "urn:bento::orders:order/*",
+      "Condition": {
+        "StringEquals": { "orders:CustomerId": "${principal:Id}" }
+      }
+    }
+  ]
+}

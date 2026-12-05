@@ -3,10 +3,23 @@
 //! Nothing here performs I/O or knows about HTTP, GraphQL or SQL. Keep it
 //! small: a type belongs here only when several modules need the same meaning.
 
+mod actor;
+mod authorization;
 mod clock;
 mod error;
+mod features;
+mod jobs;
 mod page;
+#[cfg(feature = "testing")]
+pub mod testing;
 
+pub use actor::Actor;
+pub use authorization::{
+    APP, AccessRequest, Action, Authorizer, BuiltInPolicy, ConditionKey, Decision, ModuleAccess,
+    denied, urn,
+};
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use error::{AppError, ErrorKind};
-pub use page::PageRequest;
+pub use features::{Feature, FeatureFlags};
+pub use jobs::{Job, JobHandler, JobKind, Jobs, NewJob};
+pub use page::{Cursor, CursorKey, Direction, Page, PageRequest, TimeAndId};

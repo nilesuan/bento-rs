@@ -1,0 +1,347 @@
+# API and event contract
+
+| Field | Value |
+|---|---|
+| Document ID | DOC-12 |
+| Product or service | bento-rs, the Rust API template: its first release (0.1.0) |
+| Owner | Maintainer |
+| Reviewers | Maintainer, in pull request review |
+| Status | Draft |
+| Version | 0.1 |
+| Last reviewed | 2026-12-05 |
+| Review trigger | When a route, a GraphQL field, a wire type, an error code, authentication, a limit or the compatibility policy changes: at least when `server/schema.graphql`, an `api` crate, `server/src/app.rs`, `server/src/auth.rs` or `shared/web` changes |
+| Related work | [Architecture](../architecture.md); ADRs [0008](../adr/0008-identity-module.md), [0009](../adr/0009-access-module.md), [0015](../adr/0015-identity-providers.md), [0025](../adr/0025-service-accounts.md); [PRD](prd.md), [non-functional requirements](nonfunctional-requirements.md), [threat model](threat-model.md), [known issues](known-issues.md), [technical debt](tech-debt.md); [SECURITY.md](../../SECURITY.md) |
+
+## Contract identity
+
+- **API or event name and version:** the bento HTTP API: REST under `/api/v1`, and a GraphQL schema without a version at `/graphql`. The software is 0.1.0 ([Cargo.toml](../../Cargo.toml)); no release is tagged, and no route reports the version.
+- **Producer and consumers:** the `bento` binary ([app.rs](../../server/src/app.rs)), owned by the Maintainer. Consumers: Unknown; no client is in the repository. The identity emails assume a web app at `APP_WEB_URL` whose `/verify-email` and `/reset-password` pages post the token to the API ([mailer.rs](../../modules/identity/infrastructure/src/mailer.rs)).
+- **Authoritative machine-readable schema:** for GraphQL, [`server/schema.graphql`](../../server/schema.graphql), generated and checked by a test. For REST, none ([KI-08](known-issues.md)), so each module's `api/src/rest.rs` and `api/src/dto.rs` are the contract. GraphQL shares the wire types ([ADR 0004](../adr/0004-rest-and-graphql-share-use-cases.md)), and the schema's descriptions name the REST bodies.
+- **Environments and base addresses:** `http://localhost:8080` in development ([README](../../README.md)), and port 8080 in the image ([Dockerfile](../../Dockerfile)). Plain HTTP, so TLS ends in front. No deployed environment is defined ([build and deployment](build-and-deployment.md)).
+- **Compatibility and deprecation policy:** partly defined. Error codes are never changed or reused ([ADR 0006](../adr/0006-one-error-model.md)), and reviewers ask whether a schema diff is "intended, and backward compatible" ([CONTRIBUTING.md](../../CONTRIBUTING.md)). Nothing defines a breaking change, deprecation or `/api/v2`: an [open question](#change-and-verification).
+
+**Each project sets** its document ID, consumers, addresses and compatibility policy, and updates this document for its [configuration](../architecture.md#configuration) (`AUTH_PROVIDER`, `AUTH_JWT_ISSUER` or `AUTH_OIDC_*`, `APP_WEB_URL`, `FILES_MAX_BYTES`, `APP_REQUEST_TIMEOUT_SECS`), built-in policies and modules ([new project](../guides/new-project.md)).
+
+## Operations
+
+[Architecture: HTTP surface](../architecture.md#http-surface) lists the routes; these tables add each one's GraphQL field, default holders and notable errors, which [Errors and recovery](#errors-and-recovery) explains. Module paths are under `/api/v1`, checked against each `rest.rs` at `c615b15`. Where REST answers 404 for one item, the GraphQL lookup returns null, and `me` does where REST answers 401. A mutation whose route answers 202 or 204 returns `Boolean!`, always `true`.
+
+### Authentication on the wire
+
+See [who is calling](../architecture.md#who-is-calling) and [what callers see](../guides/use-an-identity-provider.md#what-callers-see). On the wire:
+
+- `Authorization: Bearer <access token>`, the scheme in any case, for REST and GraphQL. No cookies or API keys ([auth.rs](../../server/src/auth.rs)).
+- Programs get their access token from `POST /api/v1/auth/token`, by OAuth 2.0's client credentials grant, and send it the same way. Its `sub` and `client_id` are the service account's id ([service accounts](#service-accounts)).
+- A refused token makes the caller anonymous. What needs a caller then fails: over REST with a 401 and `WWW-Authenticate: Bearer error="invalid_token"`, over GraphQL with an `UNAUTHENTICATED` error in a 200 response. Every response to a request with a refused token carries that header, GraphQL's included, so a client can tell it from no token. `me` is null.
+- With built-in accounts, the default, access tokens last 900 seconds (`expiresIn`) and sessions end after 30 days unused, unless configured otherwise. Two refreshes at once count as a reuse, which revokes the session. Verification links last 48 hours, reset links 1 hour.
+- With `AUTH_PROVIDER=oidc`, the eight account operations, the token endpoint and the service-account operations answer 404 `identity.provider_managed` once the body is read. A valid token that cannot be given a user ends any request with 403 `identity.email_required` or `identity.email_unverified`, 409 `users.email_taken`, or 500.
+
+### Who may call
+
+The third column is the action that the use case asks for ([what they may do](../architecture.md#what-they-may-do)): refused, an anonymous caller gets 401 `authentication.required`, and a user or a service account 403 `authorization.denied`. **Hidden**: the resource's 404 instead. **Readers 403**: 403 if the caller may read the resource, else 404. In brackets, the default holders: **own** is every signed-in user, for their own data; **self** is every service account, for itself; **support** is that role; **everyone** includes anonymous callers and service accounts. Without brackets, only `admin`. A **page** is a REST list body.
+
+### Identity
+
+[rest.rs](../../modules/identity/api/src/rest.rs). A session is a `SessionDto`, with `Cache-Control: no-store` over REST only.
+
+| Route | GraphQL | Who may call | Success | Notable errors |
+|---|---|---|---|---|
+| `POST /auth/sign-up` | `signUp` | Public | 201 session | 409 `users.email_taken`; 422 `identity.weak_password`, `users.invalid_email`, `users.invalid_name` |
+| `POST /auth/sign-in` | `signIn` | Public | 200 session | 401 `identity.invalid_credentials` |
+| `POST /auth/refresh` | `refreshSession` | Public | 200 session | 401 `identity.invalid_refresh_token` |
+| `POST /auth/sign-out` | `signOut` | Public | 204, even for an unknown token. The session's access tokens stop at once | — |
+| `POST /auth/verify-email` | `verifyEmail` | Public | 204 | 422 `identity.invalid_link` |
+| `POST /auth/resend-verification` | `resendEmailVerification` | Signed in | 204 | — |
+| `POST /auth/request-password-reset` | `requestPasswordReset` | Public | 202, account or not | — |
+| `POST /auth/reset-password` | `resetPassword` | Public | 204; ends the user's sessions | 422 `identity.invalid_link`, `identity.weak_password` |
+
+### Service accounts
+
+[rest.rs](../../modules/identity/api/src/rest.rs) and [oauth.rs](../../modules/identity/api/src/oauth.rs); [ADR 0025](../adr/0025-service-accounts.md); [guide](../guides/call-the-api-from-another-service.md). A service account's id is its OAuth client id.
+
+| Route | GraphQL | Who may call | Success | Notable errors |
+|---|---|---|---|---|
+| `POST /auth/token` | — | A service account, with its id and a client secret | 200 `{access_token, token_type, expires_in}`, with `no-store` | OAuth's, below |
+| `GET /service-accounts` | `serviceAccounts` | `identity:ListServiceAccounts` | 200 page | — |
+| `POST /service-accounts` | `createServiceAccount` | `identity:CreateServiceAccount` | 201 | 409 `identity.service_account_name_taken`; 422 `identity.invalid_service_account_name`, `identity.invalid_description` |
+| `GET /service-accounts/{id}` | `serviceAccount` | `identity:GetServiceAccount` (self) | 200 | 404 `identity.unknown_service_account` |
+| `DELETE /service-accounts/{id}` | `deleteServiceAccount` | `identity:DeleteServiceAccount` | 204; its secrets, roles, groups and policies go too | 404 `identity.unknown_service_account` |
+| `GET /service-accounts/{id}/secrets` | `clientSecrets` | `identity:ListClientSecrets` (self) | 200: those that work, the newest first, never the secrets | 404 `identity.unknown_service_account` |
+| `POST /service-accounts/{id}/secrets` | `createClientSecret` | `identity:CreateClientSecret` (self) | 201, with the secret this once, and `no-store` over REST | 404 `identity.unknown_service_account`; 409 `identity.too_many_client_secrets`; 422 `identity.invalid_secret_lifetime` |
+| `DELETE /service-accounts/{id}/secrets/{secret}` | `revokeClientSecret` | `identity:RevokeClientSecret` (self) | 204, again for a revoked one | 404 `identity.unknown_client_secret` |
+
+**The token endpoint speaks OAuth, not this API's dialect** ([RFC 6749, sections 4.4 and 5](https://www.rfc-editor.org/rfc/rfc6749#section-4.4)), so that OAuth client libraries work unchanged.
+- The request is form-encoded: `grant_type=client_credentials`, with the credentials in HTTP Basic, or as `client_id` and `client_secret` in the form, not both.
+- Fields are snake_case, and there is no refresh token.
+- Errors are `{"error", "error_description"}`, not problem details, with `Cache-Control: no-store`:
+
+| `error` | Status | When |
+|---|---|---|
+| `invalid_request` | 400 | The form is malformed or repeats a field, `grant_type` is missing, or the credentials come both ways |
+| `unsupported_grant_type` | 400 | The grant is not `client_credentials` |
+| `invalid_scope` | 400 | A `scope` was sent: policies decide what the token allows |
+| `invalid_client` | 401, with `WWW-Authenticate: Basic realm="bento"` | No credentials, an unknown client id, or a wrong, expired or revoked secret. The answer does not say which |
+
+### Users
+
+[rest.rs](../../modules/users/api/src/rest.rs).
+
+| Route | GraphQL | Who may call | Success | Notable errors |
+|---|---|---|---|---|
+| `GET /users/me` | `me` | Signed in; `users:GetUser` (own) | 200 | — |
+| `GET /users/{id}` | `user` | `users:GetUser` (own, support); hidden | 200 | 404 `users.not_found` |
+| `GET /users` | `users` | `users:ListUsers` (support) | 200 page | — |
+
+### Access
+
+[rest.rs](../../modules/access/api/src/rest.rs). The routes under `/service-accounts/{id}` act as those under `/users/{id}` do, with the same actions. Listing a service account's roles, groups and policies, and attaching or detaching a policy, act on `urn:bento::identity:service-account/<id>`. Giving and taking a role act on the role, `urn:bento::access:role/<role>`, with `access:AssignRole` and `access:RevokeRole`, for a user and a service account alike. A `/users/{id}` route given a service account's id, or the other way round, answers 404 `access.unknown_user` or `access.unknown_service_account`.
+
+| Route | GraphQL | Who may call | Success | Notable errors |
+|---|---|---|---|---|
+| `GET /policies` | `policies` | `access:ListPolicies` | 200 | — |
+| `GET /policies/{name}` | `policy` | `access:GetPolicy` | 200 | 404 `access.unknown_policy` |
+| `PUT /policies/{name}` | `putPolicy` | `access:PutPolicy` | 200, even on create | 409 `access.built_in_policy`, `access.changed_concurrently`; 422 `access.invalid_policy` |
+| `DELETE /policies/{name}` | `deletePolicy` | `access:DeletePolicy` | 204 | 404 `access.unknown_policy`; 409 `access.policy_in_use`, `access.built_in_policy` |
+| `GET /roles` | `roles` | `access:ListRoles` | 200 | — |
+| `PUT /roles/{role}` | `putRole` | `access:PutRole` | 200 | 409 `access.built_in_role`, `access.changed_concurrently`; 422 `access.invalid_role_name` |
+| `DELETE /roles/{role}` | `deleteRole` | `access:DeleteRole` | 204 | 404 `access.unknown_role`; 409 `access.built_in_role` |
+| `PUT /roles/{role}/policies/{policy}` | `attachRolePolicy` | `access:AttachRolePolicy` | 204 | 404 `access.unknown_role`, `access.unknown_policy` |
+| `DELETE /roles/{role}/policies/{policy}` | `detachRolePolicy` | `access:DetachRolePolicy` | 204 | — |
+| `GET /users/{id}/roles` | `userRoles` | `access:ListUserRoles` (own) | 200, without `authenticated` | — |
+| `PUT /users/{id}/roles/{role}` | `assignRole` | `access:AssignRole` | 204 | 404 `access.unknown_user`, `access.unknown_role`; 422 `access.implicit_role` |
+| `DELETE /users/{id}/roles/{role}` | `revokeRole` | `access:RevokeRole` | 204 | 422 `access.implicit_role` |
+| `GET /users/{id}/groups` | `userGroups` | `access:ListUserGroups` (own) | 200 | — |
+| `GET /users/{id}/policies` | `userPolicies` | `access:ListUserPolicies` (own) | 200: those attached to the user, not through a role or a group | — |
+| `PUT /users/{id}/policies/{policy}` | `attachUserPolicy` | `access:AttachUserPolicy` | 204 | 404 `access.unknown_user`, `access.unknown_policy` |
+| `DELETE /users/{id}/policies/{policy}` | `detachUserPolicy` | `access:DetachUserPolicy` | 204 | 404 `access.unknown_policy` |
+| `GET /service-accounts/{id}/roles` | `serviceAccountRoles` | `access:ListUserRoles` | 200, without `service` | — |
+| `PUT /service-accounts/{id}/roles/{role}` | `assignServiceAccountRole` | `access:AssignRole` | 204 | 404 `access.unknown_service_account`, `access.unknown_role`; 422 `access.implicit_role` |
+| `DELETE /service-accounts/{id}/roles/{role}` | `revokeServiceAccountRole` | `access:RevokeRole` | 204 | 422 `access.implicit_role` |
+| `GET /service-accounts/{id}/groups` | `serviceAccountGroups` | `access:ListUserGroups` | 200 | — |
+| `GET /service-accounts/{id}/policies` | `serviceAccountPolicies` | `access:ListUserPolicies` | 200: those attached to it, not through a role or a group | — |
+| `PUT /service-accounts/{id}/policies/{policy}` | `attachServiceAccountPolicy` | `access:AttachUserPolicy` | 204 | 404 `access.unknown_service_account`, `access.unknown_policy` |
+| `DELETE /service-accounts/{id}/policies/{policy}` | `detachServiceAccountPolicy` | `access:DetachUserPolicy` | 204 | 404 `access.unknown_policy` |
+| `GET /groups` | `groups` | `access:ListGroups` | 200 | — |
+| `PUT /groups/{group}` | `putGroup` | `access:PutGroup` | 200, even on create | 409 `access.changed_concurrently`; 422 `access.invalid_group_name` |
+| `DELETE /groups/{group}` | `deleteGroup` | `access:DeleteGroup` | 204 | 404 `access.unknown_group` |
+| `GET /groups/{group}/members` | `groupMembers` | `access:ListGroupMembers` | 200, a page | 404 `access.unknown_group` |
+| `PUT /groups/{group}/members/{id}` | `addGroupMember` | `access:AddGroupMember`; the id is a user's or a service account's | 204 | 404 `access.unknown_group`, `access.unknown_principal` |
+| `DELETE /groups/{group}/members/{id}` | `removeGroupMember` | `access:RemoveGroupMember` | 204 | 404 `access.unknown_group` |
+| `PUT /groups/{group}/roles/{role}` | `assignGroupRole` | `access:AssignGroupRole`, with `access:GroupName` | 204 | 404 `access.unknown_group`, `access.unknown_role`; 422 `access.implicit_role` |
+| `DELETE /groups/{group}/roles/{role}` | `revokeGroupRole` | `access:RevokeGroupRole`, with `access:GroupName` | 204 | 404 `access.unknown_group`, `access.unknown_role`; 422 `access.implicit_role` |
+| `PUT /groups/{group}/policies/{policy}` | `attachGroupPolicy` | `access:AttachGroupPolicy` | 204 | 404 `access.unknown_group`, `access.unknown_policy` |
+| `DELETE /groups/{group}/policies/{policy}` | `detachGroupPolicy` | `access:DetachGroupPolicy` | 204 | 404 `access.unknown_group`, `access.unknown_policy` |
+
+### Orders
+
+[rest.rs](../../modules/orders/api/src/rest.rs), an example module.
+
+| Route | GraphQL | Who may call | Success | Notable errors |
+|---|---|---|---|---|
+| `POST /orders` | `placeOrder` | Signed in; `orders:PlaceOrder` (own) | 201 | 422 `orders.invalid_total`, `orders.unknown_customer` |
+| `GET /orders?customerId` | `orders` | `orders:ListOrders` (own, support) | 200 page | — |
+| `GET /orders/{id}` | `order` | `orders:GetOrder` (own, support); hidden | 200 | 404 `orders.not_found` |
+| `POST /orders/{id}/cancel` | `cancelOrder` | `orders:CancelOrder` (own); readers 403 | 200 | 404 `orders.not_found`; 409 `orders.already_cancelled` |
+| `POST /orders/{id}/reorder` | `reorder` | Feature `orders:Reorder`; `orders:GetOrder`, `orders:PlaceOrder` (own) | 201 | 404 `feature.unavailable` while it is off |
+
+### Files
+
+[rest.rs](../../modules/files/api/src/rest.rs) ([files](../architecture.md#files)). An upload's `Content-Type` defaults to `application/octet-stream`.
+
+| Route | GraphQL | Who may call | Success | Notable errors |
+|---|---|---|---|---|
+| `POST /files?name` | None | Signed in; `files:UploadFile` (own) | 201 | 413 `request.too_large`; 422 `files.invalid_name`, `files.invalid_content_type` |
+| `GET /files?ownerId` | `files` | `files:ListFiles` (own) | 200 page | — |
+| `GET /files/{id}` | `file` | `files:GetFile` (own); hidden | 200 | 404 `files.not_found` |
+| `GET /files/{id}/content` | None | `files:GetFile` (own); hidden | 200 attachment | 404 `files.not_found` |
+| `DELETE /files/{id}` | `deleteFile` | `files:DeleteFile` (own); readers 403 | 204 | 404 `files.not_found` |
+
+### Features
+
+[rest.rs](../../modules/features/api/src/rest.rs) ([feature flags](../architecture.md#feature-flags)).
+
+| Route | GraphQL | Who may call | Success | Notable errors |
+|---|---|---|---|---|
+| `GET /features` | `features` | `features:ListFeatures` (support) | 200 | — |
+| `PUT /features/{name}` | `updateFeature` | `features:UpdateFeature` | 200 | 404 `features.unknown_feature`; 422 `features.invalid_percent`, `features.too_many_users` |
+| `GET /features/enabled` | `enabledFeatures` | `features:ListEnabledFeatures` (everyone) | 200, the names on for the caller | An error, not an empty list, if the store fails |
+
+### Jobs
+
+[rest.rs](../../modules/jobs/api/src/rest.rs) ([background jobs](../architecture.md#background-jobs)).
+
+| Route | GraphQL | Who may call | Success | Notable errors |
+|---|---|---|---|---|
+| `GET /jobs/dead?kind` | `deadJobs` | `jobs:ListDeadJobs` | 200 page | — |
+| `GET /jobs/dead/{id}` | `deadJob` | `jobs:GetDeadJob`; hidden | 200 | 404 `jobs.not_found` |
+| `POST /jobs/dead/{id}/retry` | `retryDeadJob` | `jobs:RetryDeadJob`; readers 403 | 202 | 404 `jobs.not_found` |
+| `DELETE /jobs/dead/{id}` | `deleteDeadJob` | `jobs:DeleteDeadJob`; readers 403 | 204 | 404 `jobs.not_found` |
+
+### Operational endpoints
+
+[app.rs](../../server/src/app.rs), behind the same middleware.
+
+| Route | Who may call | Success | Notable errors |
+|---|---|---|---|
+| `POST /graphql` | Each field as its row | 200 `application/graphql-response+json`, errors included | 413 `request.too_large` over 2 MB, or `graphql.batch_too_long` over 10 operations; 422 `request.invalid_body` if the body is not a GraphQL request |
+| `GET /graphql` | Public | 200 GraphiQL, with scripts from unpkg.com | — |
+| `GET /health/live` | Public | 200 `{"status":"ok"}` | — |
+| `GET /health/ready` | Public | 200 `{"status":"ok"}` if every database answers (not caches) | 503 `{"status":"unavailable"}` |
+
+A batch is a JSON array of operations, run concurrently and answered in order, so none may depend on another. A body that is not `multipart/form-data` is read as JSON, whatever its `Content-Type`. GraphiQL and introspection are always on ([KI-17](known-issues.md)).
+
+### Events and webhooks
+
+N/A: no events, webhooks or GraphQL subscriptions (`EmptySubscription` in [graphql.rs](../../server/src/graphql.rs)); integration events are [not included yet](../architecture.md#not-included-yet).
+
+## Behaviour and constraints
+
+### Requests and fields
+
+- **A route that takes JSON needs a body**, `{}` at least, with `Content-Type: application/json`, or it answers 422 `request.invalid_body`. Unknown fields are ignored, except by a rollout and the orders routes, whose body and query refuse them with 422 so that a stale `customerId` or a misspelt filter fails rather than act for the caller ([extract.rs](../../shared/web/src/extract.rs)).
+- **REST reads the input before authorizing**: a malformed request gets 422 even from a caller who would be refused, and a path id that is not a UUID gets 422 `request.invalid_path`, not 404.
+- **Units and names:** times are RFC 3339, in UTC. `totalCents` is a positive whole number of cents, in a currency that each project defines; `sizeBytes` is in bytes, `expiresIn` in seconds, `percent` 0 to 100. Names are camelCase, and enum values upper case (`PLACED`), except at the token endpoint, which speaks OAuth: snake_case (`expires_in`).
+- **Email addresses are trimmed and lowercased**, so two that differ only in case are one account.
+- **Defaults and nulls:** a left-out `description` is `""`, and a left-out rollout field empty. A feature's `updatedAt` is null if its rollout was never set.
+
+### Pagination and ordering
+
+[Architecture: lists](../architecture.md#lists), [conventions](../conventions.md#lists) and [ADR 0018](../adr/0018-keyset-pagination.md) describe paging. Beyond them: a cursor is at most 128 characters, and one that holds another kind of key gets `page.invalid_cursor` ([page.rs](../../shared/kernel/src/page.rs)); a `limit` that is not a number gets `request.invalid_query`. Lists are newest first, then by id: users, files and service accounts by creation, orders by placement, dead jobs by death. A service account's client secrets come whole, the newest first.
+
+### Limits
+
+| Limit | Value | Over it |
+|---|---|---|
+| REST body | JSON: 2,097,152 bytes, axum's default. Uploads: `FILES_MAX_BYTES`, 10 MiB by default, held in memory ([KI-06](known-issues.md)) | 413 `request.too_large` |
+| GraphQL body and batch | JSON, up to 2,097,152 bytes, axum's default; a batch of up to 10 operations ([graphql.rs](../../server/src/graphql.rs)) | 413 `request.too_large` or `graphql.batch_too_long` |
+| GraphQL costly fields | One per HTTP request, across aliases and a batch's operations: `signUp`, `signIn`, `resendEmailVerification`, `requestPasswordReset` and `resetPassword` | A field error, `BAD_USER_INPUT`, reason `graphql.too_many_costly_fields` |
+| GraphQL depth and complexity | 10 and 1,000 per operation, introspection included ([graphql.rs](../../server/src/graphql.rs)) | An error without extensions |
+| Request time | `APP_REQUEST_TIMEOUT_SECS`, 30 seconds by default | 503, empty body |
+| Input, in each module's `domain` crate | Email address up to 254 bytes. User name 1 to 100 characters, password 12 to 128, file name 1 to 255, media type up to 255, role name 1 to 63, service account name 1 to 63, policy name 1 to 128, description up to 1,000, a client secret's life 1 to 365 days (90 by default), two working client secrets per service account; the crates set the characters allowed. No text takes a control character, and so no NUL, except that a description may hold line breaks and tabs; an email address also refuses `<>"(),;:[]\`, which could give it a display name or a second address. Policy document 16,384 bytes ([document.rs](../../modules/access/domain/src/document.rs)); rollout 1,000 users ([rollout.rs](../../modules/features/domain/src/rollout.rs)) | 422, the module's code |
+
+No rate limits ([KI-02](known-issues.md)) and no CORS headers ([KI-03](known-issues.md)): both are [not included yet](../architecture.md#not-included-yet).
+
+### Idempotency and retries
+
+No route reads an `Idempotency-Key` header.
+
+- **Safe to repeat:** every `GET` and GraphQL query; `PUT` of a policy, role or rollout; attach, detach, assign, revoke, revoking a client secret, and sign-out (204 again); sign-in (another session), and the token endpoint (another access token); resending verification and requesting a password reset (maybe another email).
+- **Safe, with another answer:** a second delete of a policy, role, file, service account or dead job, or retry of a dead job, gets 404, a second creation of a service account 409 `identity.service_account_name_taken`, and a second cancel 409 `orders.already_cancelled`. Either means it was done.
+- **Not safe:** verifying an email or resetting a password (422 `identity.invalid_link`: sign in to find out; a reset saves the password and ends every session in one transaction, so if the new password signs in, the reset is complete); refreshing (a reuse revokes the session: refresh once at a time); sign-up (409: sign in instead); placing an order, reordering and uploading; creating a client secret (another secret: list first, and revoke the one that was not stored). Lists may lag behind writes, so an item missing from one does not prove that the write failed: list again once longer than the replicas lag has passed, and only then send the write again.
+- After a 500 or the timeout's 503, a write may have taken effect: the timeout does not undo what was committed.
+
+### Consistency
+
+- Lists may lag behind writes when they read from a replica ([databases](../architecture.md#databases-and-caches-per-module)).
+- Access tokens this server signs stop at once when their session ends, at sign-out, a password reset or a reused refresh token, when the client secret that bought them is revoked, and when their service account is deleted. A revoked token gets the 401 of an expired one ([ADR 0026](../adr/0026-revoke-access-tokens.md)). There are two exceptions. A token without `sid`, signed by an instance of an earlier release during the rollout, stops only when it expires or its principal is deleted. And with more than one instance, a token stops at once everywhere only when they share a cache server; without one, only on the instance that revoked it ([KI-20](known-issues.md)). A provider's tokens work until they expire ([tokens are not revoked](../guides/use-an-identity-provider.md#tokens-are-not-revoked)).
+- A request with an access token that this server signed, unexpired, fails with 500 while the list of revoked tokens cannot be read, rather than let a revoked token in. A token that is forged, expired, or claims a life over an hour gets its 401 without asking the list, and a provider's token never asks it. Requests without a token, signing in and refreshing among them, are not affected, except a refresh with a token revoked in the last hour, which lists its session again and fails with 500 too.
+- After a restart of an instance that keeps the list in memory, or once its Redis has lost its data, every access token issued before gets one 401, and the client refreshes.
+- Sign-up is not one transaction: if it fails after creating the user, a repeat gets 409, and a password reset repairs the account ([sign_up.rs](../../modules/identity/application/src/sign_up.rs)).
+- Role, policy and rollout changes apply from the next request. Emails may arrive twice ([notifications](../architecture.md#notifications)).
+
+## Errors and recovery
+
+[Architecture: errors](../architecture.md#errors) gives the formats, and how kinds map to statuses and GraphQL codes ([ADR 0006](../adr/0006-one-error-model.md), [error.rs](../../shared/web/src/error.rs)). For a client:
+
+- Branch on `code` or `extensions.reason`, never on the message, which may change.
+- GraphQL errors come in a 200 response, without `WWW-Authenticate`. Those raised before any resolver runs (parsing, validation, depth, complexity) have no extensions.
+- Not problem details: an unknown path (404), a wrong method (405) and the timeout's 503, all with empty bodies ([open question](prd.md#open-questions-and-decision)). Since #20, a `POST /graphql` body that is not a GraphQL request gets a 422 problem.
+- Correlation: the `x-request-id` of every response ([telemetry](../architecture.md#telemetry)).
+
+| Error or failure | Meaning | Client action | Retry conditions |
+|---|---|---|---|
+| 422 `request.invalid_*`; `identity.weak_password`; the other modules' `invalid_*`; `access.implicit_role`, `orders.unknown_customer`, `features.too_many_users` | Unreadable, or a module's validation failed; `detail` says why. `notifications` codes come only from operations that send email | Fix the request | Never unchanged |
+| 422 `page.invalid_cursor`, `page.invalid_limit` | A bad cursor, both directions, or a size out of range | Start from the first page, or fix the size | Never unchanged |
+| 422 `identity.invalid_link` | The emailed token is unknown, expired or used | Ask for a new link | Never with that token |
+| 413 `request.too_large` | The body is over the limit | Send less | Never unchanged |
+| 401 `authentication.required` | No token, or a refused one | Refresh, or get a new token from the provider, and repeat once; then sign in | With a new token |
+| 401 `identity.invalid_credentials`, `identity.invalid_refresh_token` | A wrong address or password; a refresh token unknown, expired, revoked or used | Ask the user again; for a refresh token, sign in | With other input |
+| 403 `authorization.denied` | No policy allows it, or one denies it; `detail` names the action and resource | Do not repeat; an admin can change the caller's roles | After that |
+| 403 `identity.email_required`, `identity.email_unverified` | The provider's token has no address, or an unconfirmed one | Confirm it at the provider; get a new token | With a new token |
+| 404 `<module>.not_found`, `access.unknown_*`, `features.unknown_feature` | Absent, or hidden from the caller | Treat it as absent | After it is created |
+| 404 `feature.unavailable` | Off for the caller | Hide what needs it; `GET /api/v1/features/enabled` lists what is on | After an admin turns it on |
+| 404 `identity.provider_managed` | A provider keeps the accounts | Use the provider | Never |
+| 409 `users.email_taken` | Another user has the address | Sign in, or reset the password | Never unchanged |
+| 409 `identity.service_account_name_taken` | Another service account has the name | Choose another name, or use that one | Never unchanged |
+| 409 `identity.too_many_client_secrets` | Two secrets already work | Revoke one that is not in use, then create the next | After a revocation |
+| 400 or 401 from `/auth/token`: `invalid_request`, `unsupported_grant_type`, `invalid_scope`, `invalid_client` | OAuth's errors ([service accounts](#service-accounts)) | Fix the request; for `invalid_client`, check the stored secret and alert a person | Never unchanged |
+| 409 `orders.already_cancelled`, `access.built_in_*`, `access.policy_in_use` | The state forbids the change | Read it. Detach a policy before deleting it; built-ins cannot change | After the state changes |
+| 409 `access.changed_concurrently` | Another request created a role, a policy or a group of the same name at the same moment | Try again: the `PUT` then updates it | At once |
+| 500 `internal`; 503 with an empty body | A bug or an outage, logged with its cause; or the timeout | Repeat a read with backoff; check before repeating a write | With backoff |
+
+`identity.invalid_token` (401) never reaches clients, and nor does `identity.invalid_client`: the token endpoint answers OAuth's `invalid_client` in its place.
+
+## Examples
+
+Values in angle brackets stand for real ones; other headers are left out. [Requests and fields](#requests-and-fields) covers optional and nullable fields.
+
+**A REST success: `POST /api/v1/auth/sign-in` with an email address and a password.**
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+x-request-id: <UUID>
+
+{ "accessToken": "<JWT>", "tokenType": "Bearer", "expiresIn": 900,
+  "refreshToken": "<refresh token>", "userId": "<UUID>", "emailVerified": true }
+```
+
+**A problem-details error: `GET /api/v1/users/me` with an expired access token.**
+
+```http
+HTTP/1.1 401 Unauthorized
+Content-Type: application/problem+json
+WWW-Authenticate: Bearer error="invalid_token"
+
+{ "type": "about:blank", "title": "Unauthorized", "status": 401,
+  "detail": "sign in to do this", "code": "authentication.required" }
+```
+
+**An OAuth error: `POST /api/v1/auth/token` with a revoked client secret.**
+
+```http
+HTTP/1.1 401 Unauthorized
+Content-Type: application/json
+Cache-Control: no-store
+WWW-Authenticate: Basic realm="bento"
+
+{ "error": "invalid_client",
+  "error_description": "the client id or the client secret is wrong, or the secret has expired or was revoked" }
+```
+
+**A GraphQL error: `mutation($id: UUID!) { cancelOrder(id: $id) { id status } }` on a cancelled order.**
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/graphql-response+json
+
+{ "data": null,
+  "errors": [{ "message": "order is already cancelled", "locations": [{ "line": 1, "column": 24 }],
+    "path": ["cancelOrder"], "extensions": { "code": "CONFLICT", "reason": "orders.already_cancelled" } }] }
+```
+
+## Change and verification
+
+- **Breaking changes and migration steps:** none defined. Commits `fa6fde5`, `895ffb2`, `c1d90b4` and `d82afe6` were marked as breaking; all but `895ffb2` explain the change in a `BREAKING CHANGE:` footer. REST stayed at `/api/v1`. Open question for the maintainer, in the [PRD](prd.md#open-questions-and-decision): what counts as breaking, what a breaking change needs (`/api/v2`, a deprecation period or a release note), and whether 0.x releases may break without notice.
+- **Consumer notification and acceptance:** none recorded beyond pull requests and commit messages. Open question for the maintainer, in the same PRD question: whether [CHANGELOG.md](../../CHANGELOG.md) will carry API changes. Each project records its consumers and how they accept a change.
+- **Contract testing and compatibility checks:** a snapshot test ([schema.rs](../../server/tests/api/schema.rs)) fails when the generated SDL differs from `server/schema.graphql`, and reviewers judge compatibility ([testing](../testing.md)). The 60 API tests ([server/tests/api/](../../server/tests/api/)) drive the real router with in-memory adapters. Nothing checks REST against a schema; there are no consumer-driven contract tests. Evidence: CI run 47364609118 passed all four jobs on `c615b15`, on 2026-12-04, with 60 of 60 API tests, the snapshot test among them ([test report](test-report.md)). Runs for this document: NOT RUN.
+- **Monitoring and ownership:** each request is a span named after its route, timed in `http.server.request.duration` ([observability.rs](../../server/src/observability.rs)); GraphQL failures answer 200, so they are not error statuses there. Internal errors are logged at `ERROR`, and sent to Sentry when `SENTRY_DSN` is set. No alert ships with the template ([observability plan](observability-plan.md)). The Maintainer owns this contract, and each project its deployments ([runbook](runbook.md)).
+
+### Findings
+
+Checked against `c615b15`:
+
+- `POST /graphql` had no body or batch limit ([KI-10](known-issues.md)). #20 fixes it.
+- GraphQL sessions lack the `no-store` that REST's `tokens` sets ([rest.rs](../../modules/identity/api/src/rest.rs#L51)): see `sign_up`, `sign_in` and `refresh_session` ([graphql.rs](../../modules/identity/api/src/graphql.rs), lines 27, 38 and 49; [KI-17](known-issues.md)). #24 fixes it: every `/graphql` answer is `no-store`.
+- [actor.rs](../../shared/web/src/actor.rs#L13-L14) says that an invalid token gets a 401; [auth.rs](../../server/src/auth.rs) makes the caller anonymous ([DEBT-09](tech-debt.md)).
+- [architecture.md](../architecture.md) line 348 left the download's `Cache-Control` out. Lines 430 and 492 promised problem details for malformed requests and `no-store` on token responses, both true over REST only. #16 corrects all three.
+- The invalid role name message ([error.rs](../../modules/access/domain/src/error.rs#L6)) omits the limit of 63 that [role.rs](../../modules/access/domain/src/role.rs#L17) enforces ([DEBT-09](tech-debt.md)).
+- [ADR 0006](../adr/0006-one-error-model.md) lists six error kinds (line 13); the [kernel's error.rs](../../shared/kernel/src/error.rs) has seven, with `TooLarge` ([DEBT-09](tech-debt.md)).
+- `totalCents`, `expiresIn` (`i64`) and `sizeBytes` (`u64`) are GraphQL `Int`, 32 bits by the specification ([orders](../../modules/orders/api/src/dto.rs#L35), [files](../../modules/files/api/src/dto.rs#L21), [identity](../../modules/identity/api/src/dto.rs#L104) `dto.rs`). Open question for the maintainer, in the [PRD](prd.md#open-questions-and-decision): keep `Int`, or use a 64-bit scalar.
+
+## Completion check
+
+- [x] Schema and prose agree, with an identified authoritative contract: `server/schema.graphql` for GraphQL; for REST, the routers and wire types, at `c615b15`.
+- [ ] Authorization, errors, retries, and compatibility are documented. All but the compatibility policy, an open question.
+- [ ] Consumer impacts and contract verification are recorded. Verification is; the consumers are unknown.

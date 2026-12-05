@@ -4,6 +4,7 @@
 //! world is a trait here ([`UserRepository`]), implemented in
 //! `users-infrastructure`.
 
+pub mod authorization;
 mod email;
 mod error;
 mod name;

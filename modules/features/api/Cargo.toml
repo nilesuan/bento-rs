@@ -1,0 +1,21 @@
+[package]
+name = "features-api"
+description = "Features transport adapters: REST routes and GraphQL fields to see and set rollouts, and to ask which features are on."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+features-application.workspace = true
+web.workspace = true
+async-graphql.workspace = true
+axum.workspace = true
+chrono.workspace = true
+serde.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

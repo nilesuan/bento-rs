@@ -1,0 +1,297 @@
+//! Signing up, signing in, sessions, email links and access tokens.
+
+use axum::http::{Method, StatusCode, header};
+use serde_json::json;
+
+use crate::support::{PASSWORD, TestApp, TestUser};
+
+#[tokio::test]
+async fn signing_up_returns_a_session_that_is_never_cached() {
+    let app = TestApp::in_memory().await;
+
+    let response = app
+        .post(
+            "/api/v1/auth/sign-up",
+            json!({ "email": "ada@example.com", "name": "Ada Lovelace", "password": PASSWORD }),
+        )
+        .await;
+
+    assert_eq!(response.status, StatusCode::CREATED, "{response:?}");
+    assert_eq!(response.headers["cache-control"], "no-store");
+    assert_eq!(response.body["tokenType"], "Bearer");
+    assert_eq!(response.body["expiresIn"], 900);
+    assert_eq!(response.body["emailVerified"], false);
+    let access_token = response.body["accessToken"].as_str().expect("a token");
+    assert_eq!(access_token.split('.').count(), 3, "a JWT");
+    assert!(response.body["refreshToken"].is_string());
+}
+
+#[tokio::test]
+async fn weak_passwords_are_refused() {
+    let app = TestApp::in_memory().await;
+
+    let response = app
+        .post(
+            "/api/v1/auth/sign-up",
+            json!({ "email": "ada@example.com", "name": "Ada", "password": "short" }),
+        )
+        .await;
+
+    assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(response.body["code"], "identity.weak_password");
+}
+
+#[tokio::test]
+async fn signing_in_needs_the_right_password() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+
+    let signed_in = app.sign_in("ADA@example.com", PASSWORD).await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{signed_in:?}");
+    assert_eq!(signed_in.body["userId"], ada.id.as_str());
+
+    let wrong = app
+        .sign_in("ada@example.com", "not the password at all")
+        .await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(wrong.body["code"], "identity.invalid_credentials");
+
+    let unknown = app.sign_in("bob@example.com", PASSWORD).await;
+    assert_eq!(
+        unknown.body, wrong.body,
+        "unknown emails look like wrong passwords"
+    );
+}
+
+#[tokio::test]
+async fn refresh_tokens_rotate_and_a_reused_one_ends_the_session() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+
+    let refreshed = app.refresh(&ada).await;
+    assert_ne!(refreshed.refresh_token, ada.refresh_token);
+    let me = app.get_as(&refreshed, "/api/v1/users/me").await;
+    assert_eq!(me.status, StatusCode::OK);
+
+    let reused = app
+        .post(
+            "/api/v1/auth/refresh",
+            json!({ "refreshToken": ada.refresh_token }),
+        )
+        .await;
+    assert_eq!(reused.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reused.body["code"], "identity.invalid_refresh_token");
+
+    let after = app
+        .post(
+            "/api/v1/auth/refresh",
+            json!({ "refreshToken": refreshed.refresh_token }),
+        )
+        .await;
+    assert_eq!(
+        after.status,
+        StatusCode::UNAUTHORIZED,
+        "the session was revoked"
+    );
+    let me = app.get_as(&refreshed, "/api/v1/users/me").await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED, "its access tokens too");
+}
+
+#[tokio::test]
+async fn signing_out_ends_the_session_and_its_access_tokens_at_once() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let elsewhere = app.sign_in("ada@example.com", PASSWORD).await;
+    assert_eq!(elsewhere.status, StatusCode::OK);
+    let elsewhere = elsewhere.body["accessToken"].as_str().expect("a token");
+    let body = json!({ "refreshToken": ada.refresh_token });
+    assert_eq!(
+        app.get_as(&ada, "/api/v1/users/me").await.status,
+        StatusCode::OK
+    );
+
+    let signed_out = app.post("/api/v1/auth/sign-out", body.clone()).await;
+    assert_eq!(signed_out.status, StatusCode::NO_CONTENT);
+    let again = app.post("/api/v1/auth/sign-out", body.clone()).await;
+    assert_eq!(again.status, StatusCode::NO_CONTENT);
+
+    let refreshed = app.post("/api/v1/auth/refresh", body).await;
+    assert_eq!(refreshed.status, StatusCode::UNAUTHORIZED);
+    let me = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED, "{me:?}");
+    assert_eq!(
+        me.headers[header::WWW_AUTHENTICATE],
+        r#"Bearer error="invalid_token""#
+    );
+    let other_session = TestUser::with_token("ada@example.com", elsewhere.to_owned());
+    assert_eq!(
+        app.get_as(&other_session, "/api/v1/users/me").await.status,
+        StatusCode::OK,
+        "another session goes on"
+    );
+}
+
+#[tokio::test]
+async fn the_emailed_link_verifies_the_address_once() {
+    let app = TestApp::in_memory().await;
+    app.sign_up("ada@example.com").await;
+
+    let token = app.emailed_token("ada@example.com", "verify-email").await;
+    let email = app.emails().await.remove(0);
+    assert_eq!(email.subject().as_str(), "Confirm your email address");
+    assert!(
+        email
+            .body()
+            .contains("http://localhost:3000/verify-email?token="),
+        "{}",
+        email.body()
+    );
+
+    let verified = app
+        .post("/api/v1/auth/verify-email", json!({ "token": token }))
+        .await;
+    assert_eq!(verified.status, StatusCode::NO_CONTENT, "{verified:?}");
+    let signed_in = app.sign_in("ada@example.com", PASSWORD).await;
+    assert_eq!(signed_in.body["emailVerified"], true);
+
+    let again = app
+        .post("/api/v1/auth/verify-email", json!({ "token": token }))
+        .await;
+    assert_eq!(again.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(again.body["code"], "identity.invalid_link");
+}
+
+#[tokio::test]
+async fn signed_in_users_can_ask_for_a_new_verification_link() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let first = app.emailed_token("ada@example.com", "verify-email").await;
+
+    let resent = app
+        .post_empty_as(&ada, "/api/v1/auth/resend-verification")
+        .await;
+    assert_eq!(resent.status, StatusCode::NO_CONTENT);
+    let second = app.emailed_token("ada@example.com", "verify-email").await;
+    assert_ne!(second, first);
+
+    let anonymous = app.post_empty("/api/v1/auth/resend-verification").await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn passwords_are_reset_through_the_emailed_link() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let new_password = "a brand new passphrase";
+
+    for email in ["ada@example.com", "nobody@example.com"] {
+        let requested = app
+            .post(
+                "/api/v1/auth/request-password-reset",
+                json!({ "email": email }),
+            )
+            .await;
+        assert_eq!(
+            requested.status,
+            StatusCode::ACCEPTED,
+            "the same for {email}"
+        );
+    }
+    let token = app.emailed_token("ada@example.com", "reset-password").await;
+    assert!(
+        app.emails()
+            .await
+            .iter()
+            .all(|email| email.to().as_str() != "nobody@example.com")
+    );
+
+    let reset = app
+        .post(
+            "/api/v1/auth/reset-password",
+            json!({ "token": token, "password": new_password }),
+        )
+        .await;
+    assert_eq!(reset.status, StatusCode::NO_CONTENT, "{reset:?}");
+
+    assert_eq!(
+        app.sign_in("ada@example.com", PASSWORD).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.sign_in("ada@example.com", new_password).await.status,
+        StatusCode::OK
+    );
+    let old_session = app
+        .post(
+            "/api/v1/auth/refresh",
+            json!({ "refreshToken": ada.refresh_token }),
+        )
+        .await;
+    assert_eq!(
+        old_session.status,
+        StatusCode::UNAUTHORIZED,
+        "signed out everywhere"
+    );
+    assert_eq!(
+        app.get_as(&ada, "/api/v1/users/me").await.status,
+        StatusCode::UNAUTHORIZED,
+        "access tokens included"
+    );
+}
+
+#[tokio::test]
+async fn a_bad_access_token_makes_the_caller_anonymous() {
+    let app = TestApp::in_memory().await;
+    app.sign_up("ada@example.com").await;
+    let sign_in = json!({ "email": "ada@example.com", "password": PASSWORD }).to_string();
+
+    // Public operations still work, so a client holding a stale token can
+    // sign in or refresh.
+    let signed_in = app
+        .send(
+            Method::POST,
+            "/api/v1/auth/sign-in",
+            Some(sign_in),
+            Some("Bearer stale.or.forged"),
+        )
+        .await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{signed_in:?}");
+
+    for authorization in ["Bearer stale.or.forged", "Basic dXNlcjpwYXNz"] {
+        let me = app
+            .send(Method::GET, "/api/v1/users/me", None, Some(authorization))
+            .await;
+        assert_eq!(me.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(me.body["code"], "authentication.required");
+        assert_eq!(
+            me.headers["www-authenticate"],
+            r#"Bearer error="invalid_token""#
+        );
+    }
+
+    // GraphQL answers 200, and says the same: the client can tell a refused
+    // token from none, and sign in again.
+    let graphql = app
+        .send(
+            Method::POST,
+            "/graphql",
+            Some(json!({ "query": "{ me { email } }" }).to_string()),
+            Some("Bearer stale.or.forged"),
+        )
+        .await;
+    assert_eq!(graphql.status, StatusCode::OK);
+    assert!(graphql.body["data"]["me"].is_null(), "{graphql:?}");
+    assert_eq!(
+        graphql.headers["www-authenticate"],
+        r#"Bearer error="invalid_token""#
+    );
+    let without = app
+        .send(
+            Method::POST,
+            "/graphql",
+            Some(json!({ "query": "{ me { email } }" }).to_string()),
+            None,
+        )
+        .await;
+    assert!(without.headers.get("www-authenticate").is_none());
+}

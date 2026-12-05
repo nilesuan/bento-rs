@@ -1,0 +1,54 @@
+//! The workspace's packages and their dependencies, as `cargo metadata`
+//! describes them: what [`crate::architecture`] checks and
+//! [`crate::affected`] follows.
+
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+pub(crate) struct Metadata {
+    pub workspace_root: PathBuf,
+    pub packages: Vec<Package>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Package {
+    pub name: String,
+    pub manifest_path: PathBuf,
+    pub dependencies: Vec<Dependency>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Dependency {
+    /// The package name, even when the dependency is renamed.
+    pub name: String,
+    /// `None` for normal dependencies, `"dev"` or `"build"` otherwise.
+    pub kind: Option<String>,
+}
+
+pub(crate) fn cargo_metadata(root: &Path) -> Result<Metadata, String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+    let output = Command::new(&cargo)
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(root)
+        .output()
+        .map_err(|err| {
+            format!(
+                "could not run `{} metadata` in {}: {err}",
+                Path::new(&cargo).display(),
+                root.display()
+            )
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo metadata failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|err| format!("could not parse cargo metadata: {err}"))
+}

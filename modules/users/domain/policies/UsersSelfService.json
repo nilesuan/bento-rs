@@ -1,0 +1,11 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadYourself",
+      "Effect": "Allow",
+      "Action": "users:GetUser",
+      "Resource": "urn:bento::users:user/${principal:Id}"
+    }
+  ]
+}

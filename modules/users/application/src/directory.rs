@@ -2,12 +2,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use kernel::AppError;
-use users_contracts::{UserDirectory, UserSummary};
-use users_domain::{UserId, UserRepository};
+use users_contracts::{UserDirectory, UserRegistry, UserSummary};
+use users_domain::{Email, User, UserId, UserRepository};
 use uuid::Uuid;
 
-/// The users module's implementation of its public contract,
-/// [`UserDirectory`]. `server` passes it to the modules that need it.
+use crate::{RegisterUser, RegisterUserInput};
+
+/// The users module's implementation of [`UserDirectory`], part of its
+/// public contract. `server` passes it to the modules that need it.
 #[derive(Clone)]
 pub struct UserDirectoryService {
     users: Arc<dyn UserRepository>,
@@ -23,10 +25,132 @@ impl UserDirectoryService {
 impl UserDirectory for UserDirectoryService {
     async fn find_user(&self, id: Uuid) -> Result<Option<UserSummary>, AppError> {
         let user = self.users.find_by_id(UserId::from_uuid(id)).await?;
-        Ok(user.map(|user| UserSummary {
-            id: user.id().as_uuid(),
-            email: user.email().as_str().to_owned(),
-            name: user.name().as_str().to_owned(),
-        }))
+        Ok(user.as_ref().map(summary))
+    }
+
+    async fn find_user_by_email(&self, email: &str) -> Result<Option<UserSummary>, AppError> {
+        // An address that is not valid cannot belong to anyone.
+        let Ok(email) = Email::parse(email) else {
+            return Ok(None);
+        };
+        let user = self.users.find_by_email(&email).await?;
+        Ok(user.as_ref().map(summary))
+    }
+}
+
+/// The users module's implementation of [`UserRegistry`], part of its
+/// public contract: registration, for the identity module.
+#[derive(Clone)]
+pub struct UserRegistryService {
+    register_user: RegisterUser,
+}
+
+impl UserRegistryService {
+    pub fn new(register_user: RegisterUser) -> Self {
+        Self { register_user }
+    }
+}
+
+#[async_trait]
+impl UserRegistry for UserRegistryService {
+    async fn register_user(&self, email: &str, name: &str) -> Result<UserSummary, AppError> {
+        self.register(None, email, name).await
+    }
+
+    async fn register_user_with_id(
+        &self,
+        id: Uuid,
+        email: &str,
+        name: &str,
+    ) -> Result<UserSummary, AppError> {
+        self.register(Some(id), email, name).await
+    }
+}
+
+impl UserRegistryService {
+    async fn register(
+        &self,
+        id: Option<Uuid>,
+        email: &str,
+        name: &str,
+    ) -> Result<UserSummary, AppError> {
+        let user = self
+            .register_user
+            .execute(RegisterUserInput {
+                id,
+                email: email.to_owned(),
+                name: name.to_owned(),
+            })
+            .await?;
+        Ok(UserSummary {
+            id: user.id,
+            email: user.email,
+            name: user.name,
+        })
+    }
+}
+
+fn summary(user: &User) -> UserSummary {
+    UserSummary {
+        id: user.id().as_uuid(),
+        email: user.email().as_str().to_owned(),
+        name: user.name().as_str().to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kernel::SystemClock;
+    use users_infrastructure::InMemoryUserRepository;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn registered_users_can_be_found_by_id_and_email() {
+        let users = Arc::new(InMemoryUserRepository::default());
+        let registry =
+            UserRegistryService::new(RegisterUser::new(users.clone(), Arc::new(SystemClock)));
+        let directory = UserDirectoryService::new(users);
+
+        let ada = registry
+            .register_user("Ada@Example.com", "Ada Lovelace")
+            .await
+            .unwrap();
+
+        assert_eq!(ada.email, "ada@example.com");
+        assert_eq!(
+            directory.find_user(ada.id).await.unwrap(),
+            Some(ada.clone())
+        );
+        assert_eq!(
+            directory
+                .find_user_by_email("ADA@example.com")
+                .await
+                .unwrap(),
+            Some(ada)
+        );
+        assert_eq!(
+            directory.find_user_by_email("not an email").await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_user_registered_under_an_id_is_registered_once() {
+        let users = Arc::new(InMemoryUserRepository::default());
+        let registry = UserRegistryService::new(RegisterUser::new(users, Arc::new(SystemClock)));
+        let id = Uuid::now_v7();
+
+        let ada = registry
+            .register_user_with_id(id, "ada@example.com", "Ada Lovelace")
+            .await
+            .unwrap();
+        let again = registry
+            .register_user_with_id(id, "ada@example.com", "Ada Lovelace")
+            .await
+            .unwrap();
+
+        assert_eq!(ada.id, id);
+        assert_eq!(again, ada);
     }
 }

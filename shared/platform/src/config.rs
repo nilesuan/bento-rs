@@ -2,8 +2,11 @@
 //! `.env.example` lists every variable and its default.
 
 use std::{
+    collections::BTreeMap,
     fmt,
     net::{IpAddr, SocketAddr},
+    num::NonZeroU32,
+    path::PathBuf,
     str::FromStr,
     time::Duration,
 };
@@ -12,7 +15,78 @@ use std::{
 pub struct Config {
     pub http: HttpConfig,
     pub database: DatabaseConfig,
+    /// The central cache server (`CACHE_URL`, and `CACHE_READ_URL` for a
+    /// replica), if there is one.
+    pub cache: Option<Endpoints>,
+    /// Where each module keeps its data and its cache, by module name: the
+    /// central database and cache, unless the module has its own.
+    pub modules: BTreeMap<String, ModuleConfig>,
     pub log: LogConfig,
+    pub telemetry: TelemetryConfig,
+    pub auth: AuthConfig,
+    pub mail: MailConfig,
+    pub files: FilesConfig,
+    pub jobs: JobsConfig,
+    pub workers: WorkersConfig,
+}
+
+/// The jobs module: where jobs wait for a worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobsConfig {
+    pub queue: JobQueueConfig,
+}
+
+/// Where jobs wait for a worker: `JOBS_QUEUE`. Dead jobs stay in the jobs
+/// module's database, whatever the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobQueueConfig {
+    /// In the jobs module's database (`postgres`, the default).
+    Postgres,
+    /// In an SQS standard queue, or one of another service with its API,
+    /// such as ElasticMQ or LocalStack (`sqs`). Credentials, the region and
+    /// an endpoint other than AWS's (`AWS_ENDPOINT_URL_SQS`) are read as
+    /// every AWS SDK reads them.
+    Sqs { queue_url: String },
+    /// In a quorum queue on RabbitMQ 4.4 or later (`rabbitmq`): `queue`
+    /// (`JOBS_RABBITMQ_QUEUE`, `bento-jobs` by default) on the broker at
+    /// `broker` (`JOBS_RABBITMQ_URL`, `amqp://` or `amqps://`). The server
+    /// declares the queue if it does not exist.
+    RabbitMq { broker: Endpoint, queue: String },
+}
+
+/// The values `JOBS_QUEUE` takes.
+#[derive(Debug, Clone, Copy)]
+enum QueueKind {
+    Postgres,
+    Sqs,
+    RabbitMq,
+}
+
+impl FromStr for QueueKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "postgres" => Ok(Self::Postgres),
+            "sqs" => Ok(Self::Sqs),
+            "rabbitmq" => Ok(Self::RabbitMq),
+            _ => Err("expected `postgres`, `sqs` or `rabbitmq`".to_owned()),
+        }
+    }
+}
+
+/// The background workers: the one that runs the jobs the modules queue,
+/// and the one that delivers the notification outbox. `bento work` runs
+/// them, and so does `bento serve` unless told not to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkersConfig {
+    /// Whether `bento serve` runs them beside the API (`APP_RUN_WORKERS`,
+    /// `true` by default). Turn it off where `bento work` runs them apart,
+    /// so that each can be scaled on its own.
+    pub with_server: bool,
+    /// How many jobs each instance runs at once (`JOBS_CONCURRENCY`, 8 by
+    /// default).
+    pub job_concurrency: NonZeroU32,
 }
 
 #[derive(Debug, Clone)]
@@ -21,6 +95,15 @@ pub struct HttpConfig {
     pub port: u16,
     /// Requests running longer than this get a 503.
     pub request_timeout: Duration,
+    /// The address of the web app. Links in emails point there, and the
+    /// web app posts their tokens to the API.
+    pub web_url: String,
+    /// The header in which a trusted reverse proxy passes the client's
+    /// address, such as `X-Forwarded-For`; the server reads the rightmost
+    /// address, the one the proxy added. Unset, the client is the TCP peer,
+    /// which is right only when nothing sits in front of the server.
+    /// Policies test the result as `request:SourceIp`.
+    pub client_ip_header: Option<String>,
 }
 
 impl HttpConfig {
@@ -29,24 +112,92 @@ impl HttpConfig {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct DatabaseConfig {
-    pub url: String,
+    /// The central database (`DATABASE_URL`), and its replica
+    /// (`DATABASE_READ_URL`) if it has one. Every module keeps its data
+    /// there unless it has its own.
+    pub central: Endpoints,
+    /// The size of each pool. There is one pool per distinct URL, so a
+    /// module with its own database adds one, and a replica another.
     pub max_connections: u32,
     /// Apply pending migrations when the server starts.
     pub run_migrations: bool,
 }
 
+/// The address of a database or cache server, and the variable that set it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub url: String,
+    /// Names the endpoint in errors and logs, which never show the URL:
+    /// `FILES_DATABASE_URL`.
+    pub variable: String,
+}
+
+impl Endpoint {
+    fn new(variable: impl Into<String>, url: String) -> Self {
+        Self {
+            url,
+            variable: variable.into(),
+        }
+    }
+}
+
 /// Written by hand so the URL, which usually holds a password, never reaches
 /// the logs.
-impl fmt::Debug for DatabaseConfig {
+impl fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DatabaseConfig")
-            .field("url", &"<redacted>")
-            .field("max_connections", &self.max_connections)
-            .field("run_migrations", &self.run_migrations)
-            .finish()
+        write!(f, "{} (<redacted>)", self.variable)
     }
+}
+
+/// A server to write to, and one to read from that may lag behind it: a
+/// replica. Without a replica, both are the writer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoints {
+    pub writer: Endpoint,
+    pub reader: Endpoint,
+}
+
+impl Endpoints {
+    fn new(writer: Endpoint, reader: Option<Endpoint>) -> Self {
+        Self {
+            reader: reader.unwrap_or_else(|| writer.clone()),
+            writer,
+        }
+    }
+
+    /// A module's endpoints: its own writer, with its own reader or else
+    /// that writer; or the central writer, with the module's own reader or
+    /// else the central reader. `Err` holds a reader of the module's that
+    /// has no writer to go with it.
+    fn resolve(
+        own_writer: Option<Endpoint>,
+        own_reader: Option<Endpoint>,
+        central: Option<&Self>,
+    ) -> Result<Option<Self>, Endpoint> {
+        match (own_writer, own_reader, central) {
+            (Some(writer), reader, _) => Ok(Some(Self::new(writer, reader))),
+            (None, Some(reader), Some(central)) => Ok(Some(Self {
+                writer: central.writer.clone(),
+                reader,
+            })),
+            (None, Some(reader), None) => Err(reader),
+            (None, None, central) => Ok(central.cloned()),
+        }
+    }
+}
+
+/// Where one module keeps its data and its cache. Each comes from the
+/// module's own variables, named after it (`FILES_DATABASE_URL`,
+/// `FILES_DATABASE_READ_URL`, `FILES_CACHE_URL`, `FILES_CACHE_READ_URL`),
+/// or else from the central ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleConfig {
+    pub database: Endpoints,
+    /// `None` when there is no cache server: the module then caches in this
+    /// process's memory.
+    pub cache: Option<Endpoints>,
 }
 
 /// Used when `RUST_LOG` is not set. Postgres notices such as "schema already
@@ -80,46 +231,534 @@ impl FromStr for LogFormat {
     }
 }
 
+/// Where traces, metrics, logs and errors go, besides the log on stdout
+/// ([`LogConfig`]). Nothing leaves the process until it is configured.
+/// docs/guides/observability.md has each backend's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetryConfig {
+    /// OpenTelemetry, which exports over OTLP/HTTP to a collector, an agent
+    /// or any backend that takes OTLP. `None` while no signal is exported.
+    pub otel: Option<OtelConfig>,
+    /// Sentry, for errors and panics. `None` unless `SENTRY_DSN` is set.
+    pub sentry: Option<SentryConfig>,
+}
+
+/// What OpenTelemetry exports, read from its standard variables.
+///
+/// A signal is exported once an endpoint is set for it, the shared
+/// `OTEL_EXPORTER_OTLP_ENDPOINT` or its own
+/// `OTEL_EXPORTER_OTLP_<SIGNAL>_ENDPOINT`, or once `OTEL_<SIGNAL>_EXPORTER`
+/// is `otlp`, which without an endpoint means a collector on
+/// `http://localhost:4318`. `OTEL_<SIGNAL>_EXPORTER=none` turns a signal
+/// off, and `OTEL_SDK_DISABLED=true` all of them.
+///
+/// The OpenTelemetry SDK reads the rest itself: the endpoints, headers,
+/// timeouts and compression, `OTEL_RESOURCE_ATTRIBUTES`, the sampler
+/// (`OTEL_TRACES_SAMPLER`) and the batching and export intervals. The
+/// server checks at startup the values that the SDK would otherwise ignore
+/// or drop without a word: see [`OTLP_CHECKS`]. It checks the sampler too,
+/// since the SDK would keep every trace in place of one it cannot read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtelConfig {
+    /// `OTEL_SERVICE_NAME`; unset, the binary's name.
+    pub service_name: Option<String>,
+    /// A span for each request, and for anything else the code traces.
+    pub traces: bool,
+    pub metrics: bool,
+    /// The log's events, which also go to stdout.
+    pub logs: bool,
+    /// `OTEL_PROPAGATORS`: how a request names the trace it belongs to.
+    pub propagators: Propagators,
+}
+
+/// The headers that carry a caller's trace into a request (`OTEL_PROPAGATORS`,
+/// `tracecontext,baggage` by default). With `none`, every request starts
+/// a trace of its own, whatever its caller sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Propagators {
+    /// W3C Trace Context: `traceparent` and `tracestate`.
+    pub trace_context: bool,
+    /// W3C Baggage: `baggage`.
+    pub baggage: bool,
+}
+
+/// Sentry: errors logged at `ERROR`, and panics, become Sentry issues, with
+/// the warnings and information logged before them as breadcrumbs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SentryConfig {
+    /// `SENTRY_DSN`: the project that events go to.
+    pub dsn: String,
+    /// `SENTRY_ENVIRONMENT`, such as `production` or `staging`.
+    pub environment: Option<String>,
+    /// `SENTRY_RELEASE`; unset, `<binary>@<version>`.
+    pub release: Option<String>,
+}
+
+/// Written by hand so the DSN, which lets anyone send events to the
+/// project, never reaches the logs.
+impl fmt::Debug for SentryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SentryConfig")
+            .field("dsn", &"<redacted>")
+            .field("environment", &self.environment)
+            .field("release", &self.release)
+            .finish()
+    }
+}
+
+/// The OTLP settings that the server checks at startup, each with its
+/// per-signal forms, because the SDK would otherwise ignore a bad value,
+/// drop it, or fail only when it first exports.
+pub const OTLP_CHECKS: &[(&str, OtlpCheck)] = &[
+    ("OTEL_EXPORTER_OTLP_PROTOCOL", OtlpCheck::Protocol),
+    ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", OtlpCheck::Protocol),
+    ("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", OtlpCheck::Protocol),
+    ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", OtlpCheck::Protocol),
+    ("OTEL_EXPORTER_OTLP_HEADERS", OtlpCheck::Headers),
+    ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", OtlpCheck::Headers),
+    ("OTEL_EXPORTER_OTLP_METRICS_HEADERS", OtlpCheck::Headers),
+    ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", OtlpCheck::Headers),
+    ("OTEL_EXPORTER_OTLP_COMPRESSION", OtlpCheck::Compression),
+    (
+        "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION",
+        OtlpCheck::Compression,
+    ),
+    (
+        "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION",
+        OtlpCheck::Compression,
+    ),
+    (
+        "OTEL_EXPORTER_OTLP_LOGS_COMPRESSION",
+        OtlpCheck::Compression,
+    ),
+    ("OTEL_EXPORTER_OTLP_TIMEOUT", OtlpCheck::Timeout),
+    ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", OtlpCheck::Timeout),
+    ("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", OtlpCheck::Timeout),
+    ("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", OtlpCheck::Timeout),
+    (
+        "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+        OtlpCheck::Temporality,
+    ),
+];
+
+/// What an OTLP setting must be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtlpCheck {
+    /// `http/protobuf`, the only protocol built in.
+    Protocol,
+    /// `name=value` pairs, separated by commas, with percent-encoded values,
+    /// as the SDK reads them. May hold a secret, so a bad value is not
+    /// repeated.
+    Headers,
+    /// `gzip` or `none`.
+    Compression,
+    /// Milliseconds.
+    Timeout,
+    /// `cumulative`, `delta` or `lowmemory`.
+    Temporality,
+}
+
+/// Who keeps the accounts, and signs the tokens that callers send
+/// (`AUTH_PROVIDER`).
+#[derive(Debug, Clone)]
+pub enum AuthConfig {
+    /// This server (`builtin`, the default): people sign up and in with a
+    /// password, and it signs their access tokens.
+    Builtin(BuiltinAuthConfig),
+    /// An OpenID Connect identity provider (`oidc`): Firebase, Auth0,
+    /// Amazon Cognito, Microsoft Entra ID, Okta, Keycloak and others.
+    Oidc(OidcConfig),
+}
+
+#[derive(Clone)]
+pub struct BuiltinAuthConfig {
+    /// Signs access tokens: at least 32 bytes, secret, and the same on
+    /// every instance. Changing it signs everyone out of their current
+    /// access token (refresh tokens keep working). Every command but
+    /// `migrate` needs it, and checks it when it wires the modules, so
+    /// that a migration job needs only the database.
+    pub jwt_secret: Option<String>,
+    /// The `iss` claim of access tokens.
+    pub jwt_issuer: String,
+    pub access_token_ttl: Duration,
+    /// How long a session lasts without being used.
+    pub refresh_token_ttl: Duration,
+}
+
+/// Written by hand so the secret never reaches the logs.
+impl fmt::Debug for BuiltinAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BuiltinAuthConfig")
+            .field("jwt_secret", &"<redacted>")
+            .field("jwt_issuer", &self.jwt_issuer)
+            .field("access_token_ttl", &self.access_token_ttl)
+            .field("refresh_token_ttl", &self.refresh_token_ttl)
+            .finish()
+    }
+}
+
+/// The identity provider, and which claims of its tokens to read. Nothing
+/// here is secret: the provider's keys are public.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcConfig {
+    /// The provider, exactly as its tokens' `iss` says (`AUTH_OIDC_ISSUER`).
+    pub issuer: String,
+    /// This API, as the provider knows it: what a token's audience must
+    /// hold (`AUTH_OIDC_AUDIENCE`).
+    pub audience: String,
+    /// `AUTH_OIDC_AUDIENCE_CLAIM`: `aud`, or `client_id` for Cognito's
+    /// access tokens.
+    pub audience_claim: String,
+    /// `AUTH_OIDC_SUBJECT_CLAIM`: `sub`, or `uid` (Okta), `oid` (Entra ID).
+    pub subject_claim: String,
+    /// `AUTH_OIDC_EMAIL_CLAIM`: `email`.
+    pub email_claim: String,
+    /// `AUTH_OIDC_EMAIL_VERIFIED_CLAIM`: `email_verified`.
+    pub email_verified_claim: String,
+    /// `AUTH_OIDC_NAME_CLAIM`: `name`.
+    pub name_claim: String,
+    /// Where the provider's keys are (`AUTH_OIDC_JWKS_URL`), for one without
+    /// a discovery document.
+    pub jwks_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AuthProvider {
+    Builtin,
+    Oidc,
+}
+
+impl FromStr for AuthProvider {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "builtin" => Ok(Self::Builtin),
+            "oidc" => Ok(Self::Oidc),
+            _ => Err("expected `builtin` or `oidc`".to_owned()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MailConfig {
+    /// How email leaves the server (`MAIL_TRANSPORT`).
+    pub transport: MailTransport,
+    /// The sender, such as `Shop <no-reply@shop.example>` (`MAIL_FROM`).
+    pub from: String,
+}
+
+/// How email leaves the server (`MAIL_TRANSPORT`).
+#[derive(Clone, PartialEq, Eq)]
+pub enum MailTransport {
+    /// Through an SMTP server (`smtp`, the default): Mailpit in
+    /// development, or any provider's relay.
+    Smtp {
+        /// `MAIL_SMTP_URL`: `smtp://host:port` for a local server such as
+        /// Mailpit; `smtps://user:password@host:465` or
+        /// `smtp://user:password@host:587?tls=required` for a provider.
+        url: String,
+    },
+    /// Through an email provider's HTTP API: `mailgun`, `mailchimp`,
+    /// `sendgrid`, `postmark` or `resend`.
+    Api(MailApiConfig),
+    /// Not sent: the log gets each email's recipient and subject, never its
+    /// body (`log`). Development only.
+    Log,
+}
+
+/// Written by hand so the SMTP URL, which may hold a password, never
+/// reaches the logs.
+impl fmt::Debug for MailTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Smtp { .. } => f.debug_struct("Smtp").field("url", &"<redacted>").finish(),
+            Self::Api(api) => f.debug_tuple("Api").field(api).finish(),
+            Self::Log => f.write_str("Log"),
+        }
+    }
+}
+
+/// An email provider's HTTP API, and how to call it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MailApiConfig {
+    pub provider: MailProvider,
+    /// `MAIL_API_KEY`: the provider's API key, or Postmark's server token.
+    pub api_key: String,
+    /// `MAIL_API_URL`: where the API is, if not at its usual address: a
+    /// region, such as `https://api.eu.mailgun.net`, or a server for tests.
+    pub api_url: Option<String>,
+}
+
+/// Written by hand so neither the API key nor the URL reaches the logs.
+impl fmt::Debug for MailApiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailApiConfig")
+            .field("provider", &self.provider)
+            .field("api_key", &"<redacted>")
+            .field("api_url", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The email providers whose HTTP API the server can call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MailProvider {
+    /// Mailgun, sending from `MAIL_MAILGUN_DOMAIN`.
+    Mailgun {
+        domain: String,
+    },
+    /// Mailchimp Transactional, formerly Mandrill.
+    Mailchimp,
+    SendGrid,
+    /// Postmark, through the message stream `MAIL_POSTMARK_STREAM`
+    /// (`outbound`, the transactional stream, by default).
+    Postmark {
+        message_stream: String,
+    },
+    Resend,
+}
+
+/// What `MAIL_TRANSPORT` names.
+#[derive(Debug, Clone, Copy)]
+enum TransportKind {
+    Smtp,
+    Mailgun,
+    Mailchimp,
+    SendGrid,
+    Postmark,
+    Resend,
+    Log,
+}
+
+impl FromStr for TransportKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "smtp" => Ok(Self::Smtp),
+            "mailgun" => Ok(Self::Mailgun),
+            "mailchimp" => Ok(Self::Mailchimp),
+            "sendgrid" => Ok(Self::SendGrid),
+            "postmark" => Ok(Self::Postmark),
+            "resend" => Ok(Self::Resend),
+            "log" => Ok(Self::Log),
+            _ => Err(
+                "expected `smtp`, `mailgun`, `mailchimp`, `sendgrid`, `postmark`, `resend` \
+                 or `log`"
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
+/// The files module: where uploads are kept, and how large they may be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesConfig {
+    pub storage: FileStorage,
+    /// The largest upload accepted, in bytes. An upload is held in memory
+    /// while it is stored.
+    pub max_bytes: usize,
+}
+
+/// Where uploaded files are kept: `FILES_STORAGE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileStorage {
+    /// In a directory on this machine (`local`). With more than one
+    /// instance, it must be a directory they all share.
+    Local { dir: PathBuf },
+    /// In an S3 bucket, or one of another service with the same API (`s3`).
+    S3(S3Config),
+}
+
+/// Credentials and the region are not here: they come from the standard
+/// AWS environment variables, or from the instance, task or pod role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3Config {
+    pub bucket: String,
+    /// Put in front of every key, such as `uploads/`. Empty by default.
+    pub prefix: String,
+    /// A service other than AWS, such as S3Mock, MinIO, Garage or R2:
+    /// `http://localhost:9090`. Unset for AWS itself.
+    pub endpoint: Option<String>,
+}
+
+/// The values `FILES_STORAGE` takes.
+#[derive(Debug, Clone, Copy)]
+enum StorageKind {
+    Local,
+    S3,
+}
+
+impl FromStr for StorageKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "local" => Ok(Self::Local),
+            "s3" => Ok(Self::S3),
+            _ => Err("expected `local` or `s3`".to_owned()),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("missing required environment variable {0}")]
     Missing(&'static str),
+    #[error("{reader} is set, but not {writer}: a cache's replica needs the cache it copies")]
+    ReaderWithoutWriter { reader: String, writer: String },
     #[error("invalid value {value:?} for {name}: {reason}")]
     Invalid {
         name: &'static str,
         value: String,
         reason: String,
     },
+    /// An invalid value that may hold a secret, so it is not repeated.
+    #[error("invalid value for {name} (not shown, as it may hold a secret): {reason}")]
+    InvalidSecret { name: &'static str, reason: String },
 }
 
 impl Config {
-    /// Reads the configuration from the process environment.
-    pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_lookup(|name| std::env::var(name).ok())
+    /// Reads the configuration from the process environment, with the
+    /// database and cache of each of `modules`, which are module names
+    /// such as `files`.
+    pub fn from_env(modules: &[&str]) -> Result<Self, ConfigError> {
+        Self::from_lookup(modules, |name| std::env::var(name).ok())
     }
 
     /// Reads the configuration through `lookup`, which returns the value of
     /// a variable if it is set. Lets tests avoid touching the real environment.
-    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+    pub fn from_lookup(
+        modules: &[&str],
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
         let env = Env(lookup);
-        Ok(Self {
+        let database = Endpoints::new(
+            Endpoint::new("DATABASE_URL", env.required("DATABASE_URL")?),
+            env.endpoint("DATABASE_READ_URL"),
+        );
+        let cache = Endpoints::resolve(
+            env.endpoint("CACHE_URL"),
+            env.endpoint("CACHE_READ_URL"),
+            None,
+        )
+        .map_err(|reader| ConfigError::ReaderWithoutWriter {
+            reader: reader.variable,
+            writer: "CACHE_URL".to_owned(),
+        })?;
+        let modules = modules
+            .iter()
+            .map(|module| {
+                let config = env.module(module, &database, cache.as_ref())?;
+                Ok(((*module).to_owned(), config))
+            })
+            .collect::<Result<_, ConfigError>>()?;
+        let config = Self {
             http: HttpConfig {
                 host: env.parse_or("APP_HOST", "127.0.0.1")?,
                 port: env.parse_or("APP_PORT", "8080")?,
                 request_timeout: Duration::from_secs(
                     env.parse_or("APP_REQUEST_TIMEOUT_SECS", "30")?,
                 ),
+                web_url: env.parse_or("APP_WEB_URL", "http://localhost:3000")?,
+                client_ip_header: env.optional("APP_CLIENT_IP_HEADER"),
             },
             database: DatabaseConfig {
-                url: env.required("DATABASE_URL")?,
+                central: database,
                 max_connections: env.parse_or("DATABASE_MAX_CONNECTIONS", "10")?,
                 run_migrations: env.parse_or("DATABASE_RUN_MIGRATIONS", "true")?,
             },
+            cache,
+            modules,
             log: LogConfig {
                 filter: env.parse_or("RUST_LOG", DEFAULT_LOG_FILTER)?,
                 format: env.parse_or("LOG_FORMAT", "pretty")?,
             },
-        })
+            telemetry: TelemetryConfig {
+                otel: env.otel()?,
+                sentry: match env.optional("SENTRY_DSN") {
+                    None => None,
+                    Some(dsn) => Some(SentryConfig {
+                        dsn: sentry_dsn(dsn)?,
+                        environment: env.optional("SENTRY_ENVIRONMENT"),
+                        release: env.optional("SENTRY_RELEASE"),
+                    }),
+                },
+            },
+            auth: match env.parse_or("AUTH_PROVIDER", "builtin")? {
+                AuthProvider::Builtin => AuthConfig::Builtin(BuiltinAuthConfig {
+                    jwt_secret: env.optional("AUTH_JWT_SECRET"),
+                    jwt_issuer: env.parse_or("AUTH_JWT_ISSUER", "bento")?,
+                    access_token_ttl: Duration::from_secs(
+                        env.parse_or("AUTH_ACCESS_TOKEN_TTL_SECS", "900")?,
+                    ),
+                    refresh_token_ttl: Duration::from_secs(
+                        env.parse_or("AUTH_REFRESH_TOKEN_TTL_SECS", "2592000")?,
+                    ),
+                }),
+                AuthProvider::Oidc => AuthConfig::Oidc(OidcConfig {
+                    issuer: env.non_blank("AUTH_OIDC_ISSUER")?,
+                    audience: env.non_blank("AUTH_OIDC_AUDIENCE")?,
+                    audience_claim: env.optional_or("AUTH_OIDC_AUDIENCE_CLAIM", "aud"),
+                    subject_claim: env.optional_or("AUTH_OIDC_SUBJECT_CLAIM", "sub"),
+                    email_claim: env.optional_or("AUTH_OIDC_EMAIL_CLAIM", "email"),
+                    email_verified_claim: env
+                        .optional_or("AUTH_OIDC_EMAIL_VERIFIED_CLAIM", "email_verified"),
+                    name_claim: env.optional_or("AUTH_OIDC_NAME_CLAIM", "name"),
+                    jwks_url: env.optional("AUTH_OIDC_JWKS_URL"),
+                }),
+            },
+            mail: MailConfig {
+                transport: match env.parse_or("MAIL_TRANSPORT", "smtp")? {
+                    TransportKind::Smtp => MailTransport::Smtp {
+                        url: env.parse_or("MAIL_SMTP_URL", "smtp://localhost:1025")?,
+                    },
+                    TransportKind::Mailgun => env.mail_api(MailProvider::Mailgun {
+                        domain: env.non_blank("MAIL_MAILGUN_DOMAIN")?,
+                    })?,
+                    TransportKind::Mailchimp => env.mail_api(MailProvider::Mailchimp)?,
+                    TransportKind::SendGrid => env.mail_api(MailProvider::SendGrid)?,
+                    TransportKind::Postmark => env.mail_api(MailProvider::Postmark {
+                        message_stream: env.optional_or("MAIL_POSTMARK_STREAM", "outbound"),
+                    })?,
+                    TransportKind::Resend => env.mail_api(MailProvider::Resend)?,
+                    TransportKind::Log => MailTransport::Log,
+                },
+                from: env.parse_or("MAIL_FROM", "no-reply@example.com")?,
+            },
+            files: FilesConfig {
+                storage: match env.parse_or("FILES_STORAGE", "local")? {
+                    StorageKind::Local => FileStorage::Local {
+                        dir: env.parse_or("FILES_LOCAL_DIR", "data/files")?,
+                    },
+                    StorageKind::S3 => FileStorage::S3(S3Config {
+                        bucket: env.required("FILES_S3_BUCKET")?,
+                        prefix: env.optional("FILES_S3_PREFIX").unwrap_or_default(),
+                        endpoint: env.optional("FILES_S3_ENDPOINT"),
+                    }),
+                },
+                // 10 MiB.
+                max_bytes: env.parse_or("FILES_MAX_BYTES", "10485760")?,
+            },
+            jobs: JobsConfig {
+                queue: match env.parse_or("JOBS_QUEUE", "postgres")? {
+                    QueueKind::Postgres => JobQueueConfig::Postgres,
+                    QueueKind::Sqs => JobQueueConfig::Sqs {
+                        queue_url: env.sqs_queue_url()?,
+                    },
+                    QueueKind::RabbitMq => JobQueueConfig::RabbitMq {
+                        broker: env.rabbitmq_url()?,
+                        queue: env.optional_or("JOBS_RABBITMQ_QUEUE", "bento-jobs"),
+                    },
+                },
+            },
+            workers: WorkersConfig {
+                with_server: env.parse_or("APP_RUN_WORKERS", "true")?,
+                job_concurrency: env.parse_or("JOBS_CONCURRENCY", "8")?,
+            },
+        };
+        Ok(config)
     }
 }
 
@@ -128,6 +767,285 @@ struct Env<F>(F);
 impl<F: Fn(&str) -> Option<String>> Env<F> {
     fn required(&self, name: &'static str) -> Result<String, ConfigError> {
         (self.0)(name).ok_or(ConfigError::Missing(name))
+    }
+
+    /// The value, unless the variable is unset or blank.
+    fn optional(&self, name: &str) -> Option<String> {
+        (self.0)(name).filter(|value| !value.trim().is_empty())
+    }
+
+    /// The value; a variable that is unset or blank is missing.
+    fn non_blank(&self, name: &'static str) -> Result<String, ConfigError> {
+        self.optional(name).ok_or(ConfigError::Missing(name))
+    }
+
+    /// The value, or `default` if the variable is unset or blank.
+    fn optional_or(&self, name: &str, default: &str) -> String {
+        self.optional(name).unwrap_or_else(|| default.to_owned())
+    }
+
+    /// What OpenTelemetry exports, if anything: see [`OtelConfig`].
+    fn otel(&self) -> Result<Option<OtelConfig>, ConfigError> {
+        if self.flag("OTEL_SDK_DISABLED")? {
+            return Ok(None);
+        }
+        let traces = self.signal("OTEL_TRACES_EXPORTER", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")?;
+        let metrics = self.signal(
+            "OTEL_METRICS_EXPORTER",
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+        )?;
+        let logs = self.signal("OTEL_LOGS_EXPORTER", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")?;
+        if !(traces || metrics || logs) {
+            return Ok(None);
+        }
+        for &(name, check) in OTLP_CHECKS {
+            if let Some(value) = self.optional(name) {
+                check_otlp(name, check, value)?;
+            }
+        }
+        for (enabled, endpoint, headers) in [
+            (
+                traces,
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            ),
+            (
+                metrics,
+                "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+            ),
+            (
+                logs,
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+            ),
+        ] {
+            if enabled {
+                self.check_otlp_transport(endpoint, headers)?;
+            }
+        }
+        if traces {
+            self.check_sampler()?;
+        }
+        Ok(Some(OtelConfig {
+            service_name: self.optional("OTEL_SERVICE_NAME"),
+            traces,
+            metrics,
+            logs,
+            propagators: self.propagators()?,
+        }))
+    }
+
+    /// Refuses to send credentials in clear: a signal whose requests carry
+    /// headers, or a user name in the URL, to an `http://` endpoint off
+    /// this machine. The endpoint and headers are found as the SDK finds
+    /// them: the signal's own variable, else the shared one (any value of
+    /// the signal's headers, even empty, replaces the shared ones). A
+    /// collector on this machine, or one that takes no key, may use http.
+    fn check_otlp_transport(
+        &self,
+        endpoint: &'static str,
+        headers: &'static str,
+    ) -> Result<(), ConfigError> {
+        let (name, url) = match (self.0)(endpoint).filter(|url| !url.is_empty()) {
+            Some(url) => (endpoint, url),
+            None => match (self.0)("OTEL_EXPORTER_OTLP_ENDPOINT").filter(|url| !url.is_empty()) {
+                Some(url) => ("OTEL_EXPORTER_OTLP_ENDPOINT", url),
+                // The SDK's default, on this machine.
+                None => return Ok(()),
+            },
+        };
+        let headers = (self.0)(headers).or_else(|| (self.0)("OTEL_EXPORTER_OTLP_HEADERS"));
+        let has_headers = headers.is_some_and(|headers| !headers.trim().is_empty());
+        let Ok(url) = reqwest::Url::parse(url.trim()) else {
+            return Err(ConfigError::InvalidSecret {
+                name,
+                reason: "it is not a URL, such as https://otlp.example.com".to_owned(),
+            });
+        };
+        let has_user = !url.username().is_empty() || url.password().is_some();
+        let off_machine = !url.host_str().is_some_and(is_loopback);
+        if url.scheme() == "http" && off_machine && (has_headers || has_user) {
+            return Err(ConfigError::InvalidSecret {
+                name,
+                reason: "it is http, off this machine, and its requests carry credentials, \
+                         which would cross the network in clear: use https"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether a signal is exported: as its `OTEL_<SIGNAL>_EXPORTER` says,
+    /// `otlp` or `none`, and when that is unset, once it has an endpoint.
+    fn signal(&self, exporter: &'static str, endpoint: &str) -> Result<bool, ConfigError> {
+        let Some(value) = self.optional(exporter) else {
+            return Ok(self.optional(endpoint).is_some()
+                || self.optional("OTEL_EXPORTER_OTLP_ENDPOINT").is_some());
+        };
+        match value.trim().to_ascii_lowercase().as_str() {
+            "otlp" => Ok(true),
+            "none" => Ok(false),
+            _ => Err(ConfigError::Invalid {
+                name: exporter,
+                value,
+                reason: "expected `otlp` or `none`".to_owned(),
+            }),
+        }
+    }
+
+    /// `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG`, which the SDK
+    /// reads exactly as written. It would keep every trace instead of a
+    /// sampler it does not know, or a ratio it cannot read.
+    fn check_sampler(&self) -> Result<(), ConfigError> {
+        let name = "OTEL_TRACES_SAMPLER";
+        let Some(sampler) = self.optional(name) else {
+            return Ok(());
+        };
+        match sampler.as_str() {
+            "always_on" | "always_off" | "parentbased_always_on" | "parentbased_always_off" => {
+                Ok(())
+            }
+            "traceidratio" | "parentbased_traceidratio" => {
+                let name = "OTEL_TRACES_SAMPLER_ARG";
+                let value = (self.0)(name).unwrap_or_default();
+                match value.parse::<f64>() {
+                    Ok(ratio) if (0.0..=1.0).contains(&ratio) => Ok(()),
+                    _ => Err(ConfigError::Invalid {
+                        name,
+                        value,
+                        reason: format!(
+                            "`{sampler}` needs the share of traces to keep, from `0` to `1`, \
+                             such as `0.1`"
+                        ),
+                    }),
+                }
+            }
+            _ => Err(ConfigError::Invalid {
+                name,
+                value: sampler,
+                reason: "expected `parentbased_traceidratio` (with OTEL_TRACES_SAMPLER_ARG), \
+                         `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, \
+                         `always_on` or `always_off`"
+                    .to_owned(),
+            }),
+        }
+    }
+
+    /// `OTEL_PROPAGATORS`: a comma-separated list.
+    fn propagators(&self) -> Result<Propagators, ConfigError> {
+        let name = "OTEL_PROPAGATORS";
+        let Some(value) = self.optional(name) else {
+            return Ok(Propagators {
+                trace_context: true,
+                baggage: true,
+            });
+        };
+        let mut propagators = Propagators {
+            trace_context: false,
+            baggage: false,
+        };
+        for propagator in value.split(',').map(str::trim) {
+            match propagator.to_ascii_lowercase().as_str() {
+                "tracecontext" => propagators.trace_context = true,
+                "baggage" => propagators.baggage = true,
+                "none" | "" => {}
+                _ => {
+                    return Err(ConfigError::Invalid {
+                        name,
+                        value: value.clone(),
+                        reason: format!(
+                            "{propagator:?} is not built in: use `tracecontext`, `baggage` or \
+                             `none`; a collector can translate others"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(propagators)
+    }
+
+    /// A boolean as OpenTelemetry writes them: `true` or `false`, in any
+    /// case. Unset or blank is false.
+    fn flag(&self, name: &'static str) -> Result<bool, ConfigError> {
+        match self.optional(name) {
+            None => Ok(false),
+            Some(value) if value.trim().eq_ignore_ascii_case("true") => Ok(true),
+            Some(value) if value.trim().eq_ignore_ascii_case("false") => Ok(false),
+            Some(value) => Err(ConfigError::Invalid {
+                name,
+                value,
+                reason: "expected `true` or `false`".to_owned(),
+            }),
+        }
+    }
+
+    /// `JOBS_SQS_QUEUE_URL`, the URL of a standard queue: a FIFO queue
+    /// cannot delay one message.
+    fn sqs_queue_url(&self) -> Result<String, ConfigError> {
+        let url = self.non_blank("JOBS_SQS_QUEUE_URL")?;
+        if url.trim_end_matches('/').ends_with(".fifo") {
+            return Err(ConfigError::Invalid {
+                name: "JOBS_SQS_QUEUE_URL",
+                value: url,
+                reason: "a FIFO queue cannot delay one message: use a standard queue".to_owned(),
+            });
+        }
+        Ok(url)
+    }
+
+    /// `JOBS_RABBITMQ_URL`, the broker's `amqp://` or `amqps://` URL. It
+    /// usually holds a password, so no error repeats it.
+    fn rabbitmq_url(&self) -> Result<Endpoint, ConfigError> {
+        let name = "JOBS_RABBITMQ_URL";
+        let url = self.non_blank(name)?;
+        if !(url.starts_with("amqp://") || url.starts_with("amqps://")) {
+            return Err(ConfigError::InvalidSecret {
+                name,
+                reason: "expected an `amqp://` or `amqps://` URL".to_owned(),
+            });
+        }
+        Ok(Endpoint::new(name, url))
+    }
+
+    /// Email through `provider`'s HTTP API, with `MAIL_API_KEY`.
+    fn mail_api(&self, provider: MailProvider) -> Result<MailTransport, ConfigError> {
+        Ok(MailTransport::Api(MailApiConfig {
+            provider,
+            api_key: self.non_blank("MAIL_API_KEY")?,
+            api_url: self.optional("MAIL_API_URL"),
+        }))
+    }
+
+    fn endpoint(&self, name: &str) -> Option<Endpoint> {
+        self.optional(name).map(|url| Endpoint::new(name, url))
+    }
+
+    /// `module`'s database and cache: its own, or else the central ones.
+    fn module(
+        &self,
+        module: &str,
+        database: &Endpoints,
+        cache: Option<&Endpoints>,
+    ) -> Result<ModuleConfig, ConfigError> {
+        let prefix = module.to_ascii_uppercase();
+        let own = |name: &str| self.endpoint(&format!("{prefix}_{name}"));
+        // With the central database to fall back on, there always is one.
+        let database = Endpoints::resolve(
+            own("DATABASE_URL"),
+            own("DATABASE_READ_URL"),
+            Some(database),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| database.clone());
+        let cache = Endpoints::resolve(own("CACHE_URL"), own("CACHE_READ_URL"), cache).map_err(
+            |reader| ConfigError::ReaderWithoutWriter {
+                reader: reader.variable,
+                writer: format!("{prefix}_CACHE_URL or CACHE_URL"),
+            },
+        )?;
+        Ok(ModuleConfig { database, cache })
     }
 
     fn parse_or<T>(&self, name: &'static str, default: &str) -> Result<T, ConfigError>
@@ -144,6 +1062,132 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
     }
 }
 
+/// Checks one of [`OTLP_CHECKS`].
+/// Values are checked as the SDK reads them, which is without trimming:
+/// it would not apply `" 5000 "` or `" gzip "`.
+fn check_otlp(name: &'static str, check: OtlpCheck, value: String) -> Result<(), ConfigError> {
+    let normalized = value.to_ascii_lowercase();
+    let reason = match check {
+        OtlpCheck::Headers => {
+            return check_headers(&value)
+                .map_err(|reason| ConfigError::InvalidSecret { name, reason });
+        }
+        OtlpCheck::Protocol if normalized == "http/protobuf" => return Ok(()),
+        OtlpCheck::Protocol => {
+            "only `http/protobuf` is built in: use the OTLP/HTTP endpoint, port 4318 on a collector"
+        }
+        OtlpCheck::Compression if matches!(normalized.as_str(), "gzip" | "none") => return Ok(()),
+        OtlpCheck::Compression => "expected `gzip` or `none`",
+        OtlpCheck::Timeout if normalized.parse::<u64>().is_ok() => return Ok(()),
+        OtlpCheck::Timeout => "expected a number of milliseconds, such as `10000`",
+        OtlpCheck::Temporality
+            if matches!(normalized.as_str(), "cumulative" | "delta" | "lowmemory") =>
+        {
+            return Ok(());
+        }
+        OtlpCheck::Temporality => "expected `cumulative`, `delta` or `lowmemory`",
+    };
+    Err(ConfigError::Invalid {
+        name,
+        value,
+        reason: reason.to_owned(),
+    })
+}
+
+/// Checks headers written as OpenTelemetry's variables take them:
+/// `name=value` pairs, separated by commas, with values percent-encoded,
+/// such as `Authorization=Basic%20dXNlcjpwYXNz`.
+fn check_headers(value: &str) -> Result<(), String> {
+    for (index, pair) in value.split(',').map(str::trim).enumerate() {
+        let place = index + 1;
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = pair.split_once('=') else {
+            return Err(format!(
+                "header {place} has no `=`: write each as `name=value`, separated by commas"
+            ));
+        };
+        let name = name.trim();
+        if name.is_empty() || !name.bytes().all(is_token_byte) {
+            return Err(format!("header {place} has no valid name before its `=`"));
+        }
+        let decoded = percent_decode(value.trim()).ok_or_else(|| {
+            format!("header {place}'s value has a `%` not followed by two hex digits")
+        })?;
+        // The SDK drops these without a word, and the backend answers 401.
+        if decoded.is_empty() {
+            return Err(format!("header {place} has no value after its `=`"));
+        }
+        if decoded
+            .iter()
+            .any(|&byte| byte != b'\t' && !(b' '..=b'~').contains(&byte))
+        {
+            return Err(format!(
+                "header {place}'s value has a character that headers cannot carry, such as a \
+                 line break or a letter outside ASCII"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A character allowed in a header's name (RFC 9110's `tchar`).
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
+/// `%XX` sequences turned into their bytes; `None` for a broken one.
+fn percent_decode(value: &str) -> Option<Vec<u8>> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            at += 3;
+        } else {
+            decoded.push(bytes[at]);
+            at += 1;
+        }
+    }
+    Some(decoded)
+}
+
+/// Whether `host`, as a URL writes it, names this machine.
+fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// `SENTRY_DSN`, if Sentry can use it. The reason given never repeats it.
+/// It must be https, unless Sentry runs on this machine: the DSN's key
+/// goes with every event.
+fn sentry_dsn(dsn: String) -> Result<String, ConfigError> {
+    match dsn.trim().parse::<sentry::types::Dsn>() {
+        Ok(parsed)
+            if parsed.scheme() == sentry::types::Scheme::Http && !is_loopback(parsed.host()) =>
+        {
+            Err(ConfigError::InvalidSecret {
+                name: "SENTRY_DSN",
+                reason: "it is http, so its key and every event would cross the network in \
+                         clear: use the https DSN that Sentry gives"
+                    .to_owned(),
+            })
+        }
+        Ok(_) => Ok(dsn.trim().to_owned()),
+        Err(err) => Err(ConfigError::InvalidSecret {
+            name: "SENTRY_DSN",
+            reason: format!("{err}; it looks like https://<public key>@<host>/<project id>"),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,37 +1198,929 @@ mod tests {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect();
-        Config::from_lookup(|name| vars.get(name).cloned())
+        Config::from_lookup(&["orders", "files"], |name| vars.get(name).cloned())
+    }
+
+    const SECRET: (&str, &str) = ("AUTH_JWT_SECRET", "a-secret-of-at-least-thirty-two-bytes");
+    const DATABASE: (&str, &str) = ("DATABASE_URL", "postgres://central/app");
+
+    fn endpoint(variable: &str, url: &str) -> Endpoint {
+        Endpoint::new(variable, url.to_owned())
+    }
+
+    fn endpoints(writer: Endpoint, reader: Endpoint) -> Endpoints {
+        Endpoints { writer, reader }
+    }
+
+    fn module<'a>(config: &'a Config, name: &str) -> &'a ModuleConfig {
+        &config.modules[name]
     }
 
     #[test]
-    fn only_the_database_url_is_required() {
-        let config = config(&[("DATABASE_URL", "postgres://localhost/app")]).unwrap();
+    fn the_defaults_given_a_database_url_and_a_jwt_secret() {
+        let config = config(&[("DATABASE_URL", "postgres://localhost/app"), SECRET]).unwrap();
 
         assert_eq!(config.http.addr().to_string(), "127.0.0.1:8080");
         assert_eq!(config.http.request_timeout, Duration::from_secs(30));
+        assert_eq!(config.http.web_url, "http://localhost:3000");
+        assert_eq!(config.http.client_ip_header, None);
         assert_eq!(config.database.max_connections, 10);
         assert!(config.database.run_migrations);
+        assert_eq!(config.cache, None);
         assert_eq!(config.log.format, LogFormat::Pretty);
+        let AuthConfig::Builtin(auth) = &config.auth else {
+            panic!("this server keeps the accounts by default");
+        };
+        assert_eq!(auth.jwt_issuer, "bento");
+        assert_eq!(auth.access_token_ttl, Duration::from_secs(15 * 60));
+        assert_eq!(auth.refresh_token_ttl, Duration::from_secs(30 * 24 * 3600));
+        assert_eq!(
+            config.mail.transport,
+            MailTransport::Smtp {
+                url: "smtp://localhost:1025".to_owned()
+            }
+        );
+        assert_eq!(config.mail.from, "no-reply@example.com");
+        assert_eq!(
+            config.files,
+            FilesConfig {
+                storage: FileStorage::Local {
+                    dir: PathBuf::from("data/files")
+                },
+                max_bytes: 10 * 1024 * 1024,
+            }
+        );
+        assert_eq!(config.jobs.queue, JobQueueConfig::Postgres);
+        assert_eq!(
+            config.workers,
+            WorkersConfig {
+                with_server: true,
+                job_concurrency: NonZeroU32::new(8).unwrap(),
+            }
+        );
     }
 
     #[test]
-    fn a_missing_database_url_is_an_error() {
+    fn jobs_can_wait_in_an_sqs_standard_queue() {
+        let sqs = [DATABASE, SECRET, ("JOBS_QUEUE", "sqs")];
+        let url = "https://sqs.eu-west-1.amazonaws.com/123456789012/bento-jobs";
+
         assert!(matches!(
-            config(&[]),
+            config(&sqs),
+            Err(ConfigError::Missing("JOBS_SQS_QUEUE_URL"))
+        ));
+        assert_eq!(
+            config(&[sqs[0], sqs[1], sqs[2], ("JOBS_SQS_QUEUE_URL", url)])
+                .unwrap()
+                .jobs
+                .queue,
+            JobQueueConfig::Sqs {
+                queue_url: url.to_owned()
+            }
+        );
+        let fifo = config(&[
+            sqs[0],
+            sqs[1],
+            sqs[2],
+            (
+                "JOBS_SQS_QUEUE_URL",
+                "https://sqs.eu-west-1.amazonaws.com/1/jobs.fifo",
+            ),
+        ])
+        .unwrap_err();
+        assert!(fifo.to_string().contains("use a standard queue"), "{fifo}");
+    }
+
+    #[test]
+    fn jobs_can_wait_in_a_rabbitmq_quorum_queue() {
+        let rabbitmq = [DATABASE, SECRET, ("JOBS_QUEUE", "rabbitmq")];
+        let url = "amqps://bento:s3cret@rabbitmq.example.com/jobs";
+        let broker = ("JOBS_RABBITMQ_URL", url);
+
+        assert!(matches!(
+            config(&rabbitmq),
+            Err(ConfigError::Missing("JOBS_RABBITMQ_URL"))
+        ));
+        assert_eq!(
+            config(&[rabbitmq[0], rabbitmq[1], rabbitmq[2], broker])
+                .unwrap()
+                .jobs
+                .queue,
+            JobQueueConfig::RabbitMq {
+                broker: endpoint("JOBS_RABBITMQ_URL", url),
+                queue: "bento-jobs".to_owned(),
+            }
+        );
+        let named = config(&[
+            rabbitmq[0],
+            rabbitmq[1],
+            rabbitmq[2],
+            broker,
+            ("JOBS_RABBITMQ_QUEUE", "orders-jobs"),
+        ])
+        .unwrap();
+        assert_eq!(
+            named.jobs.queue,
+            JobQueueConfig::RabbitMq {
+                broker: endpoint("JOBS_RABBITMQ_URL", url),
+                queue: "orders-jobs".to_owned(),
+            }
+        );
+        let shown = format!("{:?}", named.jobs);
+        assert!(!shown.contains("s3cret"), "{shown}");
+        let http = config(&[
+            rabbitmq[0],
+            rabbitmq[1],
+            rabbitmq[2],
+            (
+                "JOBS_RABBITMQ_URL",
+                "http://bento:s3cret@rabbitmq.example.com",
+            ),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(http.contains("amqp://"), "{http}");
+        assert!(!http.contains("s3cret"), "{http}");
+    }
+
+    #[test]
+    fn workers_can_run_apart_from_the_server_and_run_at_least_one_job() {
+        let apart = config(&[
+            DATABASE,
+            SECRET,
+            ("APP_RUN_WORKERS", "false"),
+            ("JOBS_CONCURRENCY", "32"),
+        ])
+        .unwrap()
+        .workers;
+        let none = config(&[DATABASE, SECRET, ("JOBS_CONCURRENCY", "0")]).unwrap_err();
+
+        assert_eq!(
+            (apart.with_server, apart.job_concurrency.get()),
+            (false, 32)
+        );
+        assert!(
+            none.to_string()
+                .starts_with("invalid value \"0\" for JOBS_CONCURRENCY"),
+            "{none}"
+        );
+    }
+
+    #[test]
+    fn every_module_uses_the_central_database_and_no_cache_by_default() {
+        let config = config(&[DATABASE, SECRET]).unwrap();
+
+        let central = endpoint("DATABASE_URL", "postgres://central/app");
+        assert_eq!(
+            config.database.central,
+            endpoints(central.clone(), central.clone())
+        );
+        for name in ["orders", "files"] {
+            assert_eq!(
+                *module(&config, name),
+                ModuleConfig {
+                    database: endpoints(central.clone(), central.clone()),
+                    cache: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn modules_read_from_the_central_replica_unless_they_have_their_own_database() {
+        let config = config(&[
+            DATABASE,
+            SECRET,
+            ("DATABASE_READ_URL", "postgres://replica/app"),
+            ("FILES_DATABASE_URL", "postgres://files/app"),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            module(&config, "orders").database,
+            endpoints(
+                endpoint("DATABASE_URL", "postgres://central/app"),
+                endpoint("DATABASE_READ_URL", "postgres://replica/app"),
+            )
+        );
+        // The central replica copies the central database, not this one.
+        let files = endpoint("FILES_DATABASE_URL", "postgres://files/app");
+        assert_eq!(
+            module(&config, "files").database,
+            endpoints(files.clone(), files)
+        );
+    }
+
+    #[test]
+    fn a_module_may_have_its_own_replica_of_either_database() {
+        let config = config(&[
+            DATABASE,
+            SECRET,
+            ("ORDERS_DATABASE_READ_URL", "postgres://orders-replica/app"),
+            ("FILES_DATABASE_URL", "postgres://files/app"),
+            ("FILES_DATABASE_READ_URL", "postgres://files-replica/app"),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            module(&config, "orders").database,
+            endpoints(
+                endpoint("DATABASE_URL", "postgres://central/app"),
+                endpoint("ORDERS_DATABASE_READ_URL", "postgres://orders-replica/app"),
+            )
+        );
+        assert_eq!(
+            module(&config, "files").database,
+            endpoints(
+                endpoint("FILES_DATABASE_URL", "postgres://files/app"),
+                endpoint("FILES_DATABASE_READ_URL", "postgres://files-replica/app"),
+            )
+        );
+    }
+
+    #[test]
+    fn modules_use_the_central_cache_unless_they_have_their_own() {
+        let config = config(&[
+            DATABASE,
+            SECRET,
+            ("CACHE_URL", "redis://central:6379"),
+            ("CACHE_READ_URL", "redis://replica:6379"),
+            ("FILES_CACHE_URL", "redis://files:6379"),
+        ])
+        .unwrap();
+
+        let central = endpoints(
+            endpoint("CACHE_URL", "redis://central:6379"),
+            endpoint("CACHE_READ_URL", "redis://replica:6379"),
+        );
+        assert_eq!(config.cache, Some(central.clone()));
+        assert_eq!(module(&config, "orders").cache, Some(central));
+        let files = endpoint("FILES_CACHE_URL", "redis://files:6379");
+        assert_eq!(
+            module(&config, "files").cache,
+            Some(endpoints(files.clone(), files))
+        );
+    }
+
+    #[test]
+    fn a_cache_replica_needs_a_cache() {
+        let err = config(&[DATABASE, SECRET, ("CACHE_READ_URL", "redis://replica")]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "CACHE_READ_URL is set, but not CACHE_URL: a cache's replica needs the cache it copies"
+        );
+
+        let err = config(&[
+            DATABASE,
+            SECRET,
+            ("FILES_CACHE_READ_URL", "redis://replica"),
+        ])
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("FILES_CACHE_READ_URL is set, but not FILES_CACHE_URL or CACHE_URL"),
+            "{err}"
+        );
+
+        let config = config(&[
+            DATABASE,
+            SECRET,
+            ("CACHE_URL", "redis://central"),
+            ("FILES_CACHE_READ_URL", "redis://replica"),
+        ])
+        .unwrap();
+        assert_eq!(
+            module(&config, "files").cache,
+            Some(endpoints(
+                endpoint("CACHE_URL", "redis://central"),
+                endpoint("FILES_CACHE_READ_URL", "redis://replica"),
+            ))
+        );
+    }
+
+    #[test]
+    fn s3_storage_needs_a_bucket() {
+        let s3 = [
+            ("DATABASE_URL", "postgres://x"),
+            SECRET,
+            ("FILES_STORAGE", "s3"),
+        ];
+        assert!(matches!(
+            config(&s3),
+            Err(ConfigError::Missing("FILES_S3_BUCKET"))
+        ));
+
+        let config = config(&[
+            s3[0],
+            s3[1],
+            s3[2],
+            ("FILES_S3_BUCKET", "uploads"),
+            ("FILES_S3_ENDPOINT", "http://localhost:9090"),
+        ])
+        .unwrap();
+        assert_eq!(
+            config.files.storage,
+            FileStorage::S3(S3Config {
+                bucket: "uploads".to_owned(),
+                prefix: String::new(),
+                endpoint: Some("http://localhost:9090".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn missing_required_variables_are_errors() {
+        assert!(matches!(
+            config(&[SECRET]),
             Err(ConfigError::Missing("DATABASE_URL"))
         ));
+        // Not missing here: `migrate` needs no secret, and the commands
+        // that do check it when they wire the modules.
+        let without_secret = config(&[("DATABASE_URL", "postgres://x")]).unwrap();
+        let AuthConfig::Builtin(auth) = without_secret.auth else {
+            panic!("this server keeps the accounts by default");
+        };
+        assert_eq!(auth.jwt_secret, None);
+    }
+
+    #[test]
+    fn an_identity_provider_needs_its_issuer_and_audience_and_no_secret() {
+        const PROVIDER: (&str, &str) = ("AUTH_PROVIDER", "oidc");
+        const ISSUER: (&str, &str) = ("AUTH_OIDC_ISSUER", "https://issuer.example/");
+        const AUDIENCE: (&str, &str) = ("AUTH_OIDC_AUDIENCE", "https://api.example");
+        assert!(matches!(
+            config(&[DATABASE, PROVIDER, AUDIENCE]),
+            Err(ConfigError::Missing("AUTH_OIDC_ISSUER"))
+        ));
+        assert!(matches!(
+            config(&[DATABASE, PROVIDER, ISSUER]),
+            Err(ConfigError::Missing("AUTH_OIDC_AUDIENCE"))
+        ));
+        assert!(matches!(
+            config(&[DATABASE, PROVIDER, ISSUER, ("AUTH_OIDC_AUDIENCE", " ")]),
+            Err(ConfigError::Missing("AUTH_OIDC_AUDIENCE"))
+        ));
+
+        // A blank claim is unset: it has its default.
+        let config = config(&[
+            DATABASE,
+            PROVIDER,
+            ISSUER,
+            AUDIENCE,
+            ("AUTH_OIDC_NAME_CLAIM", ""),
+        ])
+        .unwrap();
+
+        let AuthConfig::Oidc(oidc) = config.auth else {
+            panic!("an identity provider keeps the accounts");
+        };
+        assert_eq!(
+            oidc,
+            OidcConfig {
+                issuer: "https://issuer.example/".to_owned(),
+                audience: "https://api.example".to_owned(),
+                audience_claim: "aud".to_owned(),
+                subject_claim: "sub".to_owned(),
+                email_claim: "email".to_owned(),
+                email_verified_claim: "email_verified".to_owned(),
+                name_claim: "name".to_owned(),
+                jwks_url: None,
+            }
+        );
+    }
+
+    #[test]
+    fn the_claims_of_a_providers_tokens_can_be_named() {
+        let config = config(&[
+            DATABASE,
+            ("AUTH_PROVIDER", "OIDC"),
+            (
+                "AUTH_OIDC_ISSUER",
+                "https://cognito-idp.eu-west-1.amazonaws.com/pool",
+            ),
+            ("AUTH_OIDC_AUDIENCE", "client"),
+            ("AUTH_OIDC_AUDIENCE_CLAIM", "client_id"),
+            ("AUTH_OIDC_SUBJECT_CLAIM", "uid"),
+            ("AUTH_OIDC_EMAIL_CLAIM", "https://example.com/email"),
+            (
+                "AUTH_OIDC_EMAIL_VERIFIED_CLAIM",
+                "https://example.com/email_verified",
+            ),
+            ("AUTH_OIDC_NAME_CLAIM", "nickname"),
+            ("AUTH_OIDC_JWKS_URL", "https://keys.example/jwks"),
+        ])
+        .unwrap();
+
+        let AuthConfig::Oidc(oidc) = config.auth else {
+            panic!("an identity provider keeps the accounts");
+        };
+        assert_eq!(oidc.audience_claim, "client_id");
+        assert_eq!(oidc.subject_claim, "uid");
+        assert_eq!(oidc.email_claim, "https://example.com/email");
+        assert_eq!(
+            oidc.email_verified_claim,
+            "https://example.com/email_verified"
+        );
+        assert_eq!(oidc.name_claim, "nickname");
+        assert_eq!(oidc.jwks_url.as_deref(), Some("https://keys.example/jwks"));
+    }
+
+    #[test]
+    fn an_email_provider_needs_an_api_key() {
+        const KEY: (&str, &str) = ("MAIL_API_KEY", "key-123");
+        for transport in ["mailchimp", "sendgrid", "postmark", "resend", "mailgun"] {
+            let err = config(&[
+                DATABASE,
+                SECRET,
+                ("MAIL_TRANSPORT", transport),
+                ("MAIL_MAILGUN_DOMAIN", "mg.example.com"),
+            ])
+            .unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Missing("MAIL_API_KEY")),
+                "{transport}: {err}"
+            );
+        }
+        assert!(matches!(
+            config(&[DATABASE, SECRET, ("MAIL_TRANSPORT", "mailgun"), KEY]),
+            Err(ConfigError::Missing("MAIL_MAILGUN_DOMAIN"))
+        ));
+
+        let api = |vars: &[(&str, &str)]| {
+            let mut all = vec![DATABASE, SECRET, KEY];
+            all.extend_from_slice(vars);
+            match config(&all).unwrap().mail.transport {
+                MailTransport::Api(api) => api,
+                other => panic!("not an API: {other:?}"),
+            }
+        };
+        assert_eq!(
+            api(&[
+                ("MAIL_TRANSPORT", "Mailgun"),
+                ("MAIL_MAILGUN_DOMAIN", "mg.example.com"),
+                ("MAIL_API_URL", "https://api.eu.mailgun.net"),
+            ]),
+            MailApiConfig {
+                provider: MailProvider::Mailgun {
+                    domain: "mg.example.com".to_owned()
+                },
+                api_key: "key-123".to_owned(),
+                api_url: Some("https://api.eu.mailgun.net".to_owned()),
+            }
+        );
+        assert_eq!(
+            api(&[("MAIL_TRANSPORT", "postmark")]).provider,
+            MailProvider::Postmark {
+                message_stream: "outbound".to_owned()
+            }
+        );
+        assert_eq!(
+            api(&[
+                ("MAIL_TRANSPORT", "postmark"),
+                ("MAIL_POSTMARK_STREAM", "notices")
+            ])
+            .provider,
+            MailProvider::Postmark {
+                message_stream: "notices".to_owned()
+            }
+        );
+        assert_eq!(
+            api(&[("MAIL_TRANSPORT", "sendgrid")]).api_url,
+            None,
+            "each API has a usual address"
+        );
+    }
+
+    const OTLP: (&str, &str) = ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318");
+
+    #[test]
+    fn nothing_is_exported_until_an_endpoint_is_set() {
+        let config = config(&[DATABASE, SECRET]).unwrap();
+
+        assert_eq!(
+            config.telemetry,
+            TelemetryConfig {
+                otel: None,
+                sentry: None,
+            }
+        );
+        let config = self::config(&[DATABASE, SECRET, ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")]);
+        assert!(config.is_ok(), "unused, its settings do not matter");
+    }
+
+    #[test]
+    fn an_endpoint_exports_every_signal() {
+        let config = config(&[DATABASE, SECRET, OTLP]).unwrap();
+
+        assert_eq!(
+            config.telemetry.otel,
+            Some(OtelConfig {
+                service_name: None,
+                traces: true,
+                metrics: true,
+                logs: true,
+                propagators: Propagators {
+                    trace_context: true,
+                    baggage: true,
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn each_signal_can_be_exported_or_not_on_its_own() {
+        let signals = |vars: &[(&str, &str)]| {
+            let mut all = vec![DATABASE, SECRET];
+            all.extend_from_slice(vars);
+            config(&all)
+                .unwrap()
+                .telemetry
+                .otel
+                .map(|otel| (otel.traces, otel.metrics, otel.logs))
+        };
+
+        assert_eq!(
+            signals(&[(
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                "https://otlp.example.com/v1/traces"
+            )]),
+            Some((true, false, false))
+        );
+        assert_eq!(
+            signals(&[("OTEL_METRICS_EXPORTER", "otlp")]),
+            Some((false, true, false)),
+            "`otlp` exports to the default endpoint"
+        );
+        assert_eq!(
+            signals(&[
+                OTLP,
+                ("OTEL_METRICS_EXPORTER", "none"),
+                ("OTEL_LOGS_EXPORTER", "NONE")
+            ]),
+            Some((true, false, false))
+        );
+        assert_eq!(
+            signals(&[
+                OTLP,
+                ("OTEL_TRACES_EXPORTER", "none"),
+                ("OTEL_METRICS_EXPORTER", "none"),
+                ("OTEL_LOGS_EXPORTER", "none"),
+            ]),
+            None
+        );
+        for value in ["true", "TRUE", " True "] {
+            assert_eq!(
+                signals(&[OTLP, ("OTEL_SDK_DISABLED", value)]),
+                None,
+                "{value}"
+            );
+        }
+        for value in ["false", "", "  "] {
+            assert!(
+                signals(&[OTLP, ("OTEL_SDK_DISABLED", value)]).is_some(),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opentelemetry_reads_the_service_name_and_the_propagators() {
+        let otel = |vars: &[(&str, &str)]| {
+            let mut all = vec![DATABASE, SECRET, OTLP];
+            all.extend_from_slice(vars);
+            config(&all).unwrap().telemetry.otel.unwrap()
+        };
+
+        assert_eq!(
+            otel(&[("OTEL_SERVICE_NAME", "orders-eu")])
+                .service_name
+                .as_deref(),
+            Some("orders-eu")
+        );
+        for (value, trace_context, baggage) in [
+            ("tracecontext", true, false),
+            ("baggage, TraceContext", true, true),
+            ("none", false, false),
+        ] {
+            assert_eq!(
+                otel(&[("OTEL_PROPAGATORS", value)]).propagators,
+                Propagators {
+                    trace_context,
+                    baggage
+                },
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn samplers_are_checked_as_the_sdk_reads_them() {
+        let with = |vars: &[(&str, &str)]| {
+            let mut all = vec![DATABASE, SECRET, OTLP];
+            all.extend_from_slice(vars);
+            config(&all)
+        };
+
+        for vars in [
+            &[
+                ("OTEL_TRACES_SAMPLER", "parentbased_traceidratio"),
+                ("OTEL_TRACES_SAMPLER_ARG", "0.1"),
+            ][..],
+            &[
+                ("OTEL_TRACES_SAMPLER", "traceidratio"),
+                ("OTEL_TRACES_SAMPLER_ARG", "1"),
+            ],
+            &[("OTEL_TRACES_SAMPLER", "always_off")],
+            // Without traces, nothing reads the sampler.
+            &[
+                ("OTEL_TRACES_EXPORTER", "none"),
+                ("OTEL_TRACES_SAMPLER", "sometimes"),
+            ],
+        ] {
+            assert!(with(vars).is_ok(), "{vars:?}");
+        }
+        for arg in [None, Some("10%"), Some("1.5"), Some("-0.1"), Some(" 0.1")] {
+            let mut vars = vec![("OTEL_TRACES_SAMPLER", "parentbased_traceidratio")];
+            vars.extend(arg.map(|arg| ("OTEL_TRACES_SAMPLER_ARG", arg)));
+
+            let err = with(&vars).unwrap_err();
+
+            assert!(
+                matches!(&err, ConfigError::Invalid { name, .. } if *name == "OTEL_TRACES_SAMPLER_ARG"),
+                "{arg:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn otlp_settings_that_cannot_work_stop_the_server() {
+        let refused = |vars: &[(&str, &str)]| {
+            let mut all = vec![DATABASE, SECRET, OTLP];
+            all.extend_from_slice(vars);
+            config(&all).unwrap_err()
+        };
+
+        for (name, value) in [
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
+            ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/json"),
+            ("OTEL_EXPORTER_OTLP_COMPRESSION", "zstd"),
+            ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "10s"),
+            // The SDK reads them untrimmed, and would ignore these.
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", " 5000 "),
+            ("OTEL_EXPORTER_OTLP_COMPRESSION", " gzip "),
+            (
+                "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+                "deltas",
+            ),
+            ("OTEL_TRACES_EXPORTER", "zipkin"),
+            ("OTEL_PROPAGATORS", "tracecontext,b3"),
+            ("OTEL_SDK_DISABLED", "yes"),
+            ("OTEL_TRACES_SAMPLER", "ParentBased_TraceIdRatio"),
+            ("OTEL_TRACES_SAMPLER", "xray"),
+        ] {
+            let err = refused(&[(name, value)]);
+            assert!(
+                matches!(&err, ConfigError::Invalid { name: n, .. } if *n == name),
+                "{name}={value}: {err}"
+            );
+        }
+        for (name, value, reason) in [
+            ("OTEL_EXPORTER_OTLP_HEADERS", "api-key:s3cr3t", "has no `=`"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "a=1,=s3cr3t", "no valid name"),
+            (
+                "OTEL_EXPORTER_OTLP_HEADERS",
+                "bad name=s3cr3t",
+                "no valid name",
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+                "x=s3cr3t%2",
+                "two hex digits",
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+                "x=s3cr3t%0A",
+                "cannot carry",
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+                "x=s3cr3t\u{e9}",
+                "cannot carry",
+            ),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "api-key=", "no value"),
+        ] {
+            let err = refused(&[(name, value)]);
+            assert!(
+                matches!(&err, ConfigError::InvalidSecret { name: n, reason: r } if *n == name && r.contains(reason)),
+                "{name}={value}: {err}"
+            );
+            assert!(!err.to_string().contains("s3cr3t"), "{err}");
+        }
+        for (name, value) in [
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+            ("OTEL_EXPORTER_OTLP_COMPRESSION", "GZIP"),
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", "5000"),
+            ("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "Delta"),
+        ] {
+            let mut all = vec![DATABASE, SECRET, OTLP];
+            all.push((name, value));
+            assert!(config(&all).is_ok(), "{name}={value}");
+        }
+
+        let off = config(&[
+            DATABASE,
+            SECRET,
+            OTLP,
+            ("OTEL_SDK_DISABLED", "true"),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
+        ]);
+        assert!(off.is_ok(), "turned off, its settings do not matter");
+    }
+
+    #[test]
+    fn credentials_go_over_http_only_on_this_machine() {
+        let otlp = |vars: &[(&str, &str)]| {
+            let mut all = vec![DATABASE, SECRET];
+            all.extend_from_slice(vars);
+            config(&all)
+        };
+        let key = ("OTEL_EXPORTER_OTLP_HEADERS", "x-honeycomb-team=s3cr3t");
+
+        let err = otlp(&[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otlp.example.com"),
+            key,
+        ])
+        .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ConfigError::InvalidSecret {
+                    name: "OTEL_EXPORTER_OTLP_ENDPOINT",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("s3cr3t"), "{err}");
+        assert!(
+            otlp(&[(
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+                "http://user:s3cr3t@otlp.example.com/v1/logs"
+            )])
+            .is_err(),
+            "a password in the URL"
+        );
+        assert!(
+            otlp(&[
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otlp.example.com"),
+                (
+                    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+                    "http://otlp.example.com/v1/metrics"
+                ),
+                key,
+            ])
+            .is_err(),
+            "a signal's own endpoint"
+        );
+
+        for vars in [
+            vec![
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otlp.example.com"),
+                key,
+            ],
+            vec![
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318"),
+                key,
+            ],
+            vec![
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318"),
+                key,
+            ],
+            vec![("OTEL_EXPORTER_OTLP_ENDPOINT", "http://[::1]:4318"), key],
+            // A collector that takes no key, such as a sidecar.
+            vec![("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318")],
+            // The signal's own headers, here none, replace the shared ones.
+            vec![
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+                key,
+                ("OTEL_METRICS_EXPORTER", "none"),
+                ("OTEL_LOGS_EXPORTER", "none"),
+                ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", ""),
+            ],
+        ] {
+            assert!(otlp(&vars).is_ok(), "{vars:?}");
+        }
+    }
+
+    #[test]
+    fn otlp_headers_are_written_as_opentelemetry_reads_them() {
+        for headers in [
+            "api-key=abc123",
+            "x-honeycomb-team=abc, x-honeycomb-dataset=bento",
+            "Authorization=Basic%20dXNlcjpwYXNz",
+            "Authorization=Api-Token%20dt0c01.ABC.DEF,",
+            "dd-api-key=abc,dd-otlp-source=datadog",
+            "x-sentry-auth=sentry%20sentry_key=abc",
+        ] {
+            assert_eq!(check_headers(headers), Ok(()), "{headers}");
+        }
+    }
+
+    #[test]
+    fn sentry_is_on_with_a_dsn() {
+        let config = config(&[
+            DATABASE,
+            SECRET,
+            ("SENTRY_DSN", "https://abc123@o1.ingest.sentry.io/42"),
+            ("SENTRY_ENVIRONMENT", "staging"),
+        ])
+        .unwrap();
+
+        let sentry = config.telemetry.sentry.unwrap();
+        assert_eq!(sentry.dsn, "https://abc123@o1.ingest.sentry.io/42");
+        assert_eq!(sentry.environment.as_deref(), Some("staging"));
+        assert_eq!(sentry.release, None);
+
+        let err =
+            self::config(&[DATABASE, SECRET, ("SENTRY_DSN", "abc123-not-a-dsn")]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidSecret {
+                    name: "SENTRY_DSN",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("abc123"), "{err}");
+
+        let insecure = |dsn| self::config(&[DATABASE, SECRET, ("SENTRY_DSN", dsn)]);
+        let err = insecure("http://abc123@sentry.example.com/42").unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::InvalidSecret { name: "SENTRY_DSN", reason } if reason.contains("https")),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("abc123"), "{err}");
+        assert!(
+            insecure("http://abc123@localhost:9000/42").is_ok(),
+            "on this machine"
+        );
     }
 
     #[test]
     fn invalid_values_name_the_variable() {
-        let err = config(&[("DATABASE_URL", "postgres://x"), ("APP_PORT", "eighty")]).unwrap_err();
-        assert!(err.to_string().contains("APP_PORT"), "{err}");
+        for (name, value) in [
+            ("APP_PORT", "eighty"),
+            ("AUTH_PROVIDER", "ldap"),
+            ("MAIL_TRANSPORT", "pigeon"),
+            ("FILES_STORAGE", "floppy"),
+            ("FILES_MAX_BYTES", "-1"),
+            ("JOBS_QUEUE", "carrier-pigeon"),
+        ] {
+            let err =
+                config(&[("DATABASE_URL", "postgres://x"), SECRET, (name, value)]).unwrap_err();
+            assert!(err.to_string().contains(name), "{err}");
+        }
     }
 
     #[test]
-    fn debug_output_redacts_the_database_url() {
-        let config = config(&[("DATABASE_URL", "postgres://user:secret@db/app")]).unwrap();
-        assert!(!format!("{config:?}").contains("secret"));
+    fn debug_output_redacts_secrets() {
+        let config = config(&[
+            ("DATABASE_URL", "postgres://user:hunter2@db/app"),
+            ("DATABASE_READ_URL", "postgres://user:hunter2@replica/app"),
+            ("FILES_DATABASE_URL", "postgres://user:hunter2@files/app"),
+            ("CACHE_URL", "rediss://user:hunter2@cache:6379"),
+            ("AUTH_JWT_SECRET", "hunter2-hunter2-hunter2-hunter2-hunter2"),
+            ("MAIL_SMTP_URL", "smtps://user:hunter2@mail.example.com"),
+        ])
+        .unwrap();
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(debug.contains("FILES_DATABASE_URL (<redacted>)"), "{debug}");
+
+        let resend = self::config(&[
+            DATABASE,
+            SECRET,
+            ("MAIL_TRANSPORT", "resend"),
+            ("MAIL_API_KEY", "re_hunter2"),
+            ("MAIL_API_URL", "https://url-user:url-secret@example.com"),
+        ])
+        .unwrap();
+        let debug = format!("{resend:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("url-user"), "{debug}");
+        assert!(!debug.contains("url-secret"), "{debug}");
+        assert!(debug.contains("Resend"), "{debug}");
+
+        let sentry = self::config(&[
+            DATABASE,
+            SECRET,
+            ("SENTRY_DSN", "https://hunter2@o1.ingest.sentry.io/42"),
+        ])
+        .unwrap();
+        let debug = format!("{sentry:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(debug.contains("SentryConfig"), "{debug}");
     }
 }

@@ -1,0 +1,49 @@
+use async_trait::async_trait;
+use kernel::{AppError, Page, PageRequest};
+
+use crate::{BlobKey, File, FileId, OwnerId};
+
+/// Where file records are kept. Implemented in `files-infrastructure`.
+#[async_trait]
+pub trait FileRepository: Send + Sync {
+    /// Inserts a file record. Use
+    /// [`FileInsertNotSaved::app_error`](crate::FileInsertNotSaved::app_error)
+    /// only when the adapter can guarantee the insert did not save the record.
+    /// Other errors leave the outcome unknown; the caller must keep the
+    /// blob because a saved record may already reference it.
+    async fn insert(&self, file: &File) -> Result<(), AppError>;
+
+    async fn find_by_id(&self, id: FileId) -> Result<Option<File>, AppError>;
+
+    /// A page of an owner's files, newest first: by when they were
+    /// uploaded, then by id ([`TimeAndId`](kernel::TimeAndId)).
+    async fn list_by_owner(
+        &self,
+        owner_id: OwnerId,
+        page: PageRequest,
+    ) -> Result<Page<File>, AppError>;
+
+    /// Deletes a file's record. Fails with
+    /// [`FileError::NotFound`](crate::FileError::NotFound) if there is none.
+    async fn delete(&self, id: FileId) -> Result<(), AppError>;
+}
+
+/// Where file contents are kept: in a directory, in an S3 bucket, or in
+/// memory. Implemented in `files-infrastructure`; `server` picks one, from
+/// `FILES_STORAGE`.
+///
+/// Every implementation passes the same contract
+/// (`files-infrastructure/tests/contract.rs`), so any of them can replace
+/// another.
+#[async_trait]
+pub trait BlobStore: Send + Sync {
+    /// Stores `content` under `key`, replacing what was there. Readers see
+    /// the old content or the new, never part of either.
+    async fn put(&self, key: &BlobKey, content: Vec<u8>) -> Result<(), AppError>;
+
+    /// What is stored under `key`, if anything.
+    async fn get(&self, key: &BlobKey) -> Result<Option<Vec<u8>>, AppError>;
+
+    /// Removes what is stored under `key`. Removing a missing key succeeds.
+    async fn delete(&self, key: &BlobKey) -> Result<(), AppError>;
+}

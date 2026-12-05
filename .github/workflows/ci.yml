@@ -4,29 +4,118 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Run workflow, on any branch, checks everything, as a push to main does.
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Every job reads the code and nothing more. The release workflow asks for
+# what publishing needs.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
+# Actions are pinned by commit, which a tag cannot move, and Dependabot
+# proposes new ones (ADR 0030). dtolnay/rust-toolchain publishes no
+# versions, only a branch per toolchain, so it is named by branch: it runs
+# with this read-only token, in jobs that build nothing that ships.
+
 jobs:
+  # A pull request checks only the packages its change can affect, and
+  # builds the image only when the binary or its recipe changes (ADR 0022).
+  # A change to the users module checks the users crates built from it,
+  # server, which links every module, and xtask; a change to the docs checks
+  # nothing. Anything else, a push to main included, checks everything.
+  #
+  # The other jobs are skipped when they have nothing to check, and a
+  # skipped job counts as passed. Require this job too, so that a pull
+  # request cannot merge when it fails.
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    outputs:
+      packages: ${{ steps.affected.outputs.packages }}
+      all: ${{ steps.affected.outputs.all }}
+      image: ${{ steps.affected.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A pull request is checked out as its merge into the base branch,
+          # whose first parent is the base: those two commits hold the change.
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Prints `packages` (`--workspace`, or `-p <package>` for each
+      # affected one, or nothing), `all` and `image`, and explains them in
+      # the log.
+      - name: Find what the change can affect
+        id: affected
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            cargo --locked xtask affected --base HEAD^1 --github >> "$GITHUB_OUTPUT"
+          else
+            cargo --locked xtask affected --all --github >> "$GITHUB_OUTPUT"
+          fi
+
   lint:
     name: Format and lint
+    needs: changes
+    if: needs.changes.outputs.packages != ''
     runs-on: ubuntu-latest
+    env:
+      PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only a run that builds everything saves the cache: the first
+          # save for a lockfile is the one kept, and a run that builds a few
+          # packages would leave the rest out of it.
+          save-if: ${{ needs.changes.outputs.all == 'true' }}
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # $PACKAGES is unquoted so that the shell splits it into arguments.
+      - run: cargo clippy $PACKAGES --all-targets --locked -- -D warnings
+
+  # Migrations on the default branch never change, and new ones must keep
+  # the running release working: docs/guides/change-the-database-schema.md.
+  # A job of its own, so that a problem here hides no other result.
+  migrations:
+    name: Migrations
+    needs: changes
+    if: needs.changes.outputs.packages != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Every branch and its history: a pull request's migrations are
+          # compared with where it left the default branch, even when it
+          # is stacked on another pull request (ADR 0027).
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ needs.changes.outputs.all == 'true' }}
+      - name: Check the migrations
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            cargo --locked xtask migrations --base "origin/$DEFAULT_BRANCH"
+          else
+            cargo --locked xtask migrations --all
+          fi
 
   test:
-    name: Test (with Postgres)
+    name: Test (with Postgres, S3, SQS, RabbitMQ and Redis)
+    needs: changes
+    if: needs.changes.outputs.packages != ''
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -42,35 +131,131 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      # An S3 API for the S3 contract tests, which use the bucket bento-test.
+      s3mock:
+        image: adobe/s3mock:5
+        env:
+          COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: bento-test
+        ports:
+          - 9090:9090
+      # An SQS API for the SQS contract tests, which make queues of their own.
+      elasticmq:
+        image: softwaremill/elasticmq-native:1.7.1
+        ports:
+          - 9324:9324
+      # An AMQP broker for the RabbitMQ contract tests, which make queues of
+      # their own. Jobs that wait need RabbitMQ 4.4 or later.
+      rabbitmq:
+        image: rabbitmq:4.4.1-management-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: bento
+          RABBITMQ_DEFAULT_PASS: bento
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q check_port_connectivity"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 20
+      # A cache with the Redis protocol, for the cache contract tests.
+      valkey:
+        image: valkey/valkey:9-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
       DATABASE_URL: postgres://bento:bento@localhost:5432/bento
+      PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # Every test, including the Postgres ones that are ignored by default,
-      # the architecture check and the GraphQL schema snapshot.
-      - run: cargo test --workspace --locked -- --include-ignored
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ needs.changes.outputs.all == 'true' }}
+      # The image has no health check the runner can use, so wait for its API.
+      - name: Wait for S3Mock
+        run: timeout 60 bash -c 'until curl -sf http://localhost:9090/ > /dev/null; do sleep 1; done'
+      - name: Wait for ElasticMQ
+        run: timeout 60 bash -c 'until curl -sf "http://localhost:9324/?Action=ListQueues" > /dev/null; do sleep 1; done'
+      # Every test of the affected packages, including the Postgres, S3,
+      # SQS, RabbitMQ and Redis ones that are ignored by default, the
+      # architecture check (xtask) and the GraphQL schema snapshot (server).
+      - run: cargo test $PACKAGES --locked -- --include-ignored
 
+  # The name leaves the version out, so that raising it does not rename a
+  # required check.
   msrv:
-    name: Minimum Rust version (1.94)
+    name: Minimum Rust version
+    needs: changes
+    if: needs.changes.outputs.packages != ''
     runs-on: ubuntu-latest
+    env:
+      PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.94
-      - uses: Swatinem/rust-cache@v2
-      # `+1.94` beats rust-toolchain.toml, which asks for latest stable.
-      - run: cargo +1.94 check --workspace --all-targets --locked
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The `rust-version` of Cargo.toml, exactly (ADR 0023). A minor version
+      # alone, such as `1.94`, would install its newest patch release.
+      - id: msrv
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      # Pinned to a reviewed commit of its master branch, which takes any
+      # toolchain: the compiler comes from Cargo.toml, the installer from here.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ needs.changes.outputs.all == 'true' }}
+      # `+<version>` beats rust-toolchain.toml, which asks for latest stable.
+      - run: cargo +"$MSRV" check $PACKAGES --all-targets --locked
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
 
+  # The image holds one binary, with every module in it (ADR 0001): a change
+  # to any module builds it again, and a change to tests or docs does not.
   docker:
     name: Docker image
+    needs: changes
+    if: needs.changes.outputs.image == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          push: false
+          load: true
+          tags: bento:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # The run stage holds only the libraries the binary is known to need
+      # (ADR 0035). When one is missing, the loader stops the binary before
+      # it runs, with exit code 127; when all are there, the binary answers
+      # an unknown command with its own error.
+      - name: Start the binary
+        run: |
+          if out=$(docker run --rm bento:ci no-such-command 2>&1); then
+            echo "expected an error for an unknown command"; exit 1
+          fi
+          echo "$out"
+          grep -q 'unknown command' <<< "$out"
+      # Fails on a known vulnerability, high or critical, that has a fix: in
+      # Debian's packages, or in a crate compiled into the binary, which
+      # cargo-auditable lists inside it. A vulnerability with no fix yet is
+      # not counted: nothing in a pull request could remove it.
+      - name: Scan the image
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: bento:ci
+          fail-build: true
+          severity-cutoff: high
+          only-fixed: true
+          output-format: table

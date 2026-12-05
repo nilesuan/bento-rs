@@ -1,0 +1,113 @@
+use kernel::AppError;
+
+use crate::Password;
+
+/// Everything that can go wrong in the identity domain.
+///
+/// The messages say as little as possible on purpose: a failed sign-in
+/// does not say whether the email or the password was wrong.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum IdentityError {
+    #[error("passwords must be {min} to {max} characters long", min = Password::MIN_CHARS, max = Password::MAX_CHARS)]
+    WeakPassword,
+    #[error("the email or the password is wrong")]
+    InvalidCredentials,
+    #[error("the access token is invalid or has expired; refresh it or sign in again")]
+    InvalidToken,
+    #[error("the refresh token is invalid, has expired or was already used; sign in again")]
+    InvalidRefreshToken,
+    #[error("this link is invalid, has expired or was already used")]
+    InvalidLink,
+    #[error(
+        "accounts are kept by the identity provider: sign up, sign in and reset passwords there, \
+         and send its token as `Authorization: Bearer <token>`"
+    )]
+    ProviderManaged,
+    #[error("the identity provider sent no email address, and an account here needs one")]
+    EmailRequired,
+    #[error("confirm your email address with the identity provider first")]
+    EmailUnverified,
+    #[error(
+        "a service account's name is 1 to 63 characters: a lowercase letter, then lowercase \
+         letters, digits, `-` and `_`"
+    )]
+    InvalidServiceAccountName,
+    #[error(
+        "descriptions are at most 1000 characters, with no control character but line breaks and tabs"
+    )]
+    InvalidDescription,
+    #[error("another service account has this name")]
+    ServiceAccountNameTaken,
+    #[error("there is no service account with this id")]
+    UnknownServiceAccount,
+    #[error("the service account has no client secret with this id")]
+    UnknownClientSecret,
+    #[error(
+        "a service account has at most 2 client secrets that work: revoke one before you \
+         create another"
+    )]
+    TooManyClientSecrets,
+    #[error("a client secret works for 1 to 365 days")]
+    InvalidSecretLifetime,
+    #[error(
+        "the client id or the client secret is wrong, or the secret has expired or was revoked"
+    )]
+    InvalidClient,
+    #[error("this account has a password already; sign in, or reset the password")]
+    AccountExists,
+}
+
+/// Where the module's error codes are defined. Codes are part of the API:
+/// never change one that has shipped.
+impl From<IdentityError> for AppError {
+    fn from(err: IdentityError) -> Self {
+        let message = err.to_string();
+        match err {
+            IdentityError::WeakPassword => AppError::validation("identity.weak_password", message),
+            IdentityError::InvalidCredentials => {
+                AppError::unauthorized("identity.invalid_credentials", message)
+            }
+            IdentityError::InvalidToken => {
+                AppError::unauthorized("identity.invalid_token", message)
+            }
+            IdentityError::InvalidRefreshToken => {
+                AppError::unauthorized("identity.invalid_refresh_token", message)
+            }
+            IdentityError::InvalidLink => AppError::validation("identity.invalid_link", message),
+            // The account flows do not exist on a server whose accounts an
+            // identity provider keeps.
+            IdentityError::ProviderManaged => {
+                AppError::not_found("identity.provider_managed", message)
+            }
+            IdentityError::EmailRequired => AppError::forbidden("identity.email_required", message),
+            IdentityError::EmailUnverified => {
+                AppError::forbidden("identity.email_unverified", message)
+            }
+            IdentityError::InvalidServiceAccountName => {
+                AppError::validation("identity.invalid_service_account_name", message)
+            }
+            IdentityError::InvalidDescription => {
+                AppError::validation("identity.invalid_description", message)
+            }
+            IdentityError::ServiceAccountNameTaken => {
+                AppError::conflict("identity.service_account_name_taken", message)
+            }
+            IdentityError::UnknownServiceAccount => {
+                AppError::not_found("identity.unknown_service_account", message)
+            }
+            IdentityError::UnknownClientSecret => {
+                AppError::not_found("identity.unknown_client_secret", message)
+            }
+            IdentityError::TooManyClientSecrets => {
+                AppError::conflict("identity.too_many_client_secrets", message)
+            }
+            IdentityError::InvalidSecretLifetime => {
+                AppError::validation("identity.invalid_secret_lifetime", message)
+            }
+            IdentityError::InvalidClient => {
+                AppError::unauthorized("identity.invalid_client", message)
+            }
+            IdentityError::AccountExists => AppError::conflict("identity.account_exists", message),
+        }
+    }
+}

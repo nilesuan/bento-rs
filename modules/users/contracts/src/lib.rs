@@ -2,8 +2,13 @@
 //!
 //! Other modules may depend on this crate and on nothing else from `users`.
 //! Keep it small and stable: plain data and traits, no domain types. The
-//! users application layer implements it (`UserDirectoryService`) and
-//! `server` hands the implementation to whoever needs it.
+//! users application layer implements it (`UserDirectoryService`,
+//! `UserRegistryService`) and `server` hands the implementations to the
+//! modules that need them.
+//!
+//! These are calls between modules inside one process, so they carry no
+//! actor: the calling module has already decided that its caller may do
+//! what it is doing.
 
 use async_trait::async_trait;
 use kernel::AppError;
@@ -22,4 +27,29 @@ pub struct UserSummary {
 pub trait UserDirectory: Send + Sync {
     /// The user with this id, or `None` if there is none.
     async fn find_user(&self, id: Uuid) -> Result<Option<UserSummary>, AppError>;
+
+    /// The user with this email, in any letter case, or `None` if there is
+    /// none or the address is not valid.
+    async fn find_user_by_email(&self, email: &str) -> Result<Option<UserSummary>, AppError>;
+}
+
+/// Lets other modules create users. The identity module signs people up
+/// through it, and creates the users that an identity provider signs in.
+#[async_trait]
+pub trait UserRegistry: Send + Sync {
+    /// Registers a user. Fails with `users.invalid_email`,
+    /// `users.invalid_name` or `users.email_taken`.
+    async fn register_user(&self, email: &str, name: &str) -> Result<UserSummary, AppError>;
+
+    /// Registers a user under an id the caller chose, such as one derived
+    /// from an identity provider's user. If a user has the id already, it
+    /// returns that user, unchanged: the call can be repeated, and two calls
+    /// racing under one id get the same user. Otherwise it fails like
+    /// [`register_user`](Self::register_user).
+    async fn register_user_with_id(
+        &self,
+        id: Uuid,
+        email: &str,
+        name: &str,
+    ) -> Result<UserSummary, AppError>;
 }

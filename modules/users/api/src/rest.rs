@@ -1,51 +1,62 @@
-use axum::{Router, extract::State, http::StatusCode, routing::get};
+use axum::{Router, extract::State, routing::get};
 use kernel::PageRequest;
 use serde::Deserialize;
 use users_application::UsersUseCases;
 use uuid::Uuid;
-use web::{ApiResult, Json, Path, Query};
+use web::{ApiResult, CurrentActor, Json, PageDto, Path, Query};
 
-use crate::dto::{RegisterUserRequest, UserDto};
+use crate::dto::UserDto;
 
-/// The users REST routes, mounted by `server`.
+/// The users REST routes, mounted by `server`. People sign up through the
+/// identity module (`POST /api/v1/auth/sign-up`).
 ///
-/// - `POST /api/v1/users` registers a user (201)
-/// - `GET  /api/v1/users?limit&offset` lists users, oldest first
-/// - `GET  /api/v1/users/{id}` fetches one user
+/// - `GET /api/v1/users/me` the signed-in user
+/// - `GET /api/v1/users/{id}` one user: yourself, or anyone a policy lets you read (`users:GetUser`)
+/// - `GET /api/v1/users?limit&after&before` a page of users, newest first (`users:ListUsers`)
 pub fn router(use_cases: UsersUseCases) -> Router {
     Router::new()
-        .route("/api/v1/users", get(list_users).post(register_user))
+        .route("/api/v1/users", get(list_users))
+        .route("/api/v1/users/me", get(get_me))
         .route("/api/v1/users/{id}", get(get_user))
         .with_state(use_cases)
 }
 
-async fn register_user(
+async fn get_me(
     State(use_cases): State<UsersUseCases>,
-    Json(request): Json<RegisterUserRequest>,
-) -> ApiResult<(StatusCode, Json<UserDto>)> {
-    let user = use_cases.register_user.execute(request.into()).await?;
-    Ok((StatusCode::CREATED, Json(user.into())))
+    CurrentActor(actor): CurrentActor,
+) -> ApiResult<Json<UserDto>> {
+    let id = actor.require_user()?;
+    let user = use_cases.get_user.execute(&actor, id).await?;
+    Ok(Json(user.into()))
 }
 
 async fn get_user(
     State(use_cases): State<UsersUseCases>,
+    CurrentActor(actor): CurrentActor,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<UserDto>> {
-    let user = use_cases.get_user.execute(id).await?;
+    let user = use_cases.get_user.execute(&actor, id).await?;
     Ok(Json(user.into()))
 }
 
 #[derive(Debug, Deserialize)]
 struct ListUsersParams {
-    limit: Option<u32>,
-    offset: Option<u32>,
+    /// As sent, so that any value out of range is `page.invalid_limit`.
+    limit: Option<String>,
+    after: Option<String>,
+    before: Option<String>,
 }
 
 async fn list_users(
     State(use_cases): State<UsersUseCases>,
+    CurrentActor(actor): CurrentActor,
     Query(params): Query<ListUsersParams>,
-) -> ApiResult<Json<Vec<UserDto>>> {
-    let page = PageRequest::new(params.limit, params.offset)?;
-    let users = use_cases.list_users.execute(page).await?;
-    Ok(Json(users.into_iter().map(UserDto::from).collect()))
+) -> ApiResult<Json<PageDto<UserDto>>> {
+    let page = PageRequest::new(
+        params.limit.as_deref(),
+        params.after.as_deref(),
+        params.before.as_deref(),
+    )?;
+    let users = use_cases.list_users.execute(&actor, page).await?;
+    Ok(Json(PageDto::new(users)))
 }

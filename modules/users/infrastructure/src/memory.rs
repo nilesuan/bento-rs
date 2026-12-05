@@ -1,7 +1,7 @@
 use std::sync::{Arc, PoisonError, RwLock};
 
 use async_trait::async_trait;
-use kernel::{AppError, PageRequest};
+use kernel::{AppError, Page, PageRequest};
 use users_domain::{Email, User, UserError, UserId, UserRepository};
 
 /// [`UserRepository`] kept in memory, for tests and for running the server
@@ -15,6 +15,12 @@ pub struct InMemoryUserRepository {
 impl UserRepository for InMemoryUserRepository {
     async fn insert(&self, user: &User) -> Result<(), AppError> {
         let mut users = self.users.write().unwrap_or_else(PoisonError::into_inner);
+        if users.iter().any(|existing| existing.id() == user.id()) {
+            return Err(AppError::internal(format!(
+                "a user with id {} exists",
+                user.id()
+            )));
+        }
         if users
             .iter()
             .any(|existing| existing.email() == user.email())
@@ -35,13 +41,12 @@ impl UserRepository for InMemoryUserRepository {
         Ok(users.iter().find(|user| user.email() == email).cloned())
     }
 
-    async fn list(&self, page: PageRequest) -> Result<Vec<User>, AppError> {
+    async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError> {
         let users = self.users.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(users
-            .iter()
-            .skip(page.offset() as usize)
-            .take(page.limit() as usize)
-            .cloned()
-            .collect())
+        // Newest first, in Postgres's order. Only the page's users are
+        // copied.
+        Ok(page
+            .read(users.iter(), |user| crate::postgres::sort_key(user))?
+            .map(User::clone))
     }
 }

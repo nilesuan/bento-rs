@@ -1,15 +1,43 @@
+use std::{
+    num::NonZeroU32,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use access_application::Principal;
 use axum::{
     Router,
     body::Body,
-    http::{HeaderMap, Method, Request, StatusCode, header},
+    http::{HeaderMap, HeaderName, Method, Request, StatusCode, header},
 };
 use http_body_util::BodyExt;
+use identity_infrastructure::testing::FakeProvider;
+use kernel::{Actor, NewJob, SystemClock};
+use notifications_domain::Email;
+use notifications_infrastructure::InMemoryMailbox;
 use serde_json::{Value, json};
+use server::{App, ClientIp, Modules, Settings, Worker};
 use tower::ServiceExt;
+use uuid::Uuid;
+
+/// The password every test user signs up with.
+pub const PASSWORD: &str = "correct horse battery staple";
+
+/// Where the test app reads the caller's address, as it would behind a
+/// proxy: requests sent in-process have no TCP peer.
+pub const CLIENT_IP_HEADER: &str = "x-forwarded-for";
+
+/// The largest upload the test app accepts, kept small so that a test can
+/// go over it cheaply.
+pub const MAX_UPLOAD_BYTES: usize = 64 * 1024;
 
 /// The app, driven in-process through `tower::ServiceExt::oneshot`.
 pub struct TestApp {
     router: Router,
+    modules: Modules,
+    mailbox: InMemoryMailbox,
+    /// Every email delivered so far, oldest first.
+    sent: Mutex<Vec<Email>>,
 }
 
 /// A response with its body parsed as JSON (`Value::Null` when empty).
@@ -21,53 +49,426 @@ pub struct TestResponse {
     pub body: Value,
 }
 
-impl TestApp {
-    pub fn in_memory() -> Self {
+/// A response whose body is not JSON, such as a download.
+#[derive(Debug)]
+pub struct RawResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+impl RawResponse {
+    /// The response with its body parsed as JSON.
+    pub fn json(self) -> TestResponse {
+        let content_type = self
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = if self.body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&self.body).expect("JSON body")
+        };
+        TestResponse {
+            status: self.status,
+            content_type,
+            headers: self.headers,
+            body,
+        }
+    }
+}
+
+/// A signed-in user and their tokens.
+#[derive(Debug, Clone)]
+pub struct TestUser {
+    pub id: String,
+    pub email: String,
+    pub access_token: String,
+    pub refresh_token: String,
+}
+
+impl TestUser {
+    fn from_session(email: &str, session: &Value) -> Self {
+        let field = |name: &str| {
+            session[name]
+                .as_str()
+                .unwrap_or_else(|| panic!("no {name} in {session}"))
+                .to_owned()
+        };
         Self {
-            router: server::App::in_memory().router(),
+            id: field("userId"),
+            email: email.to_owned(),
+            access_token: field("accessToken"),
+            refresh_token: field("refreshToken"),
+        }
+    }
+
+    pub fn uuid(&self) -> Uuid {
+        Uuid::parse_str(&self.id).expect("a UUID")
+    }
+
+    /// A caller with an identity provider's token, before the server knows
+    /// who it names. `id` is unknown until a call tells.
+    pub fn with_token(email: &str, access_token: String) -> Self {
+        Self {
+            id: String::new(),
+            email: email.to_owned(),
+            access_token,
+            refresh_token: String::new(),
+        }
+    }
+}
+
+impl TestApp {
+    pub async fn in_memory() -> Self {
+        Self::with_settings(&Settings::for_tests()).await
+    }
+
+    /// The app, with `provider` keeping the accounts.
+    pub async fn with_provider(provider: &FakeProvider) -> Self {
+        Self::with_settings(&Settings::for_tests().with_provider(provider.settings())).await
+    }
+
+    async fn with_settings(settings: &Settings) -> Self {
+        let mailbox = InMemoryMailbox::default();
+        let modules =
+            Modules::in_memory_with(settings, Arc::new(mailbox.clone()), Arc::new(SystemClock))
+                .await
+                .expect("the modules start");
+        let router = App {
+            modules: modules.clone(),
+            resources: None,
+            request_timeout: Duration::from_secs(30),
+            client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
+            max_upload_bytes: MAX_UPLOAD_BYTES,
+        }
+        .router();
+        Self {
+            router,
+            modules,
+            mailbox,
+            sent: Mutex::default(),
         }
     }
 
     pub async fn get(&self, uri: &str) -> TestResponse {
-        self.send(Method::GET, uri, None).await
+        self.send(Method::GET, uri, None, None).await
+    }
+
+    pub async fn get_as(&self, user: &TestUser, uri: &str) -> TestResponse {
+        self.send(Method::GET, uri, None, Some(&bearer(user))).await
+    }
+
+    /// GET as `user`, calling from the address `ip`.
+    pub async fn get_as_from(&self, user: &TestUser, uri: &str, ip: &str) -> TestResponse {
+        let headers = [
+            (header::AUTHORIZATION, bearer(user)),
+            (HeaderName::from_static(CLIENT_IP_HEADER), ip.to_owned()),
+        ];
+        self.send_with(Method::GET, uri, None, &headers).await
     }
 
     pub async fn post(&self, uri: &str, body: Value) -> TestResponse {
-        self.send(Method::POST, uri, Some(body.to_string())).await
+        self.send(Method::POST, uri, Some(body.to_string()), None)
+            .await
+    }
+
+    pub async fn post_as(&self, user: &TestUser, uri: &str, body: Value) -> TestResponse {
+        self.send(
+            Method::POST,
+            uri,
+            Some(body.to_string()),
+            Some(&bearer(user)),
+        )
+        .await
     }
 
     /// POST without a body.
     pub async fn post_empty(&self, uri: &str) -> TestResponse {
-        self.send(Method::POST, uri, None).await
+        self.send(Method::POST, uri, None, None).await
+    }
+
+    pub async fn post_empty_as(&self, user: &TestUser, uri: &str) -> TestResponse {
+        self.send(Method::POST, uri, None, Some(&bearer(user)))
+            .await
     }
 
     /// POST a raw (possibly invalid) JSON body.
     pub async fn post_raw(&self, uri: &str, body: &str) -> TestResponse {
-        self.send(Method::POST, uri, Some(body.to_owned())).await
+        self.send(Method::POST, uri, Some(body.to_owned()), None)
+            .await
     }
 
-    /// Runs a GraphQL operation and returns the whole response
+    pub async fn put_as(&self, user: &TestUser, uri: &str) -> TestResponse {
+        self.send(Method::PUT, uri, None, Some(&bearer(user))).await
+    }
+
+    /// PUT a JSON body as `user`.
+    pub async fn put_json_as(&self, user: &TestUser, uri: &str, body: Value) -> TestResponse {
+        self.send(
+            Method::PUT,
+            uri,
+            Some(body.to_string()),
+            Some(&bearer(user)),
+        )
+        .await
+    }
+
+    pub async fn delete_as(&self, user: &TestUser, uri: &str) -> TestResponse {
+        self.send(Method::DELETE, uri, None, Some(&bearer(user)))
+            .await
+    }
+
+    /// POSTs `content` as the raw body, as `user`, with `content_type` as
+    /// its `Content-Type` if given.
+    pub async fn upload_as(
+        &self,
+        user: &TestUser,
+        uri: &str,
+        content_type: Option<&str>,
+        content: &[u8],
+    ) -> TestResponse {
+        let mut headers = vec![(header::AUTHORIZATION, bearer(user))];
+        if let Some(content_type) = content_type {
+            headers.push((header::CONTENT_TYPE, content_type.to_owned()));
+        }
+        self.send_raw(Method::POST, uri, Body::from(content.to_vec()), &headers)
+            .await
+            .json()
+    }
+
+    /// GETs a body that is not JSON, such as a file's content, as `user`.
+    pub async fn download_as(&self, user: &TestUser, uri: &str) -> RawResponse {
+        let headers = [(header::AUTHORIZATION, bearer(user))];
+        self.send_raw(Method::GET, uri, Body::empty(), &headers)
+            .await
+    }
+
+    /// Runs a GraphQL operation anonymously and returns the whole response
     /// (`{ "data": ..., "errors": [...] }`).
     pub async fn graphql(&self, query: &str, variables: Value) -> Value {
+        self.run_graphql(query, variables, None).await.body
+    }
+
+    /// Runs a GraphQL operation as `user`.
+    pub async fn graphql_as(&self, user: &TestUser, query: &str, variables: Value) -> Value {
+        self.run_graphql(query, variables, Some(&bearer(user)))
+            .await
+            .body
+    }
+
+    /// Runs a GraphQL operation as `user`, and returns the whole HTTP
+    /// response, headers included.
+    pub async fn graphql_response_as(
+        &self,
+        user: &TestUser,
+        query: &str,
+        variables: Value,
+    ) -> TestResponse {
+        self.run_graphql(query, variables, Some(&bearer(user)))
+            .await
+    }
+
+    async fn run_graphql(
+        &self,
+        query: &str,
+        variables: Value,
+        authorization: Option<&str>,
+    ) -> TestResponse {
+        let body = json!({ "query": query, "variables": variables }).to_string();
+        let response = self
+            .send(Method::POST, "/graphql", Some(body), authorization)
+            .await;
+        assert_eq!(response.status, StatusCode::OK, "{response:?}");
+        response
+    }
+
+    /// Signs a user up over REST.
+    pub async fn sign_up(&self, email: &str) -> TestUser {
         let response = self
             .post(
-                "/graphql",
-                json!({ "query": query, "variables": variables }),
+                "/api/v1/auth/sign-up",
+                json!({ "email": email, "name": "Ada Lovelace", "password": PASSWORD }),
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::CREATED, "{response:?}");
+        TestUser::from_session(email, &response.body)
+    }
+
+    pub async fn sign_in(&self, email: &str, password: &str) -> TestResponse {
+        self.post(
+            "/api/v1/auth/sign-in",
+            json!({ "email": email, "password": password }),
+        )
+        .await
+    }
+
+    /// Exchanges the user's refresh token for new tokens.
+    pub async fn refresh(&self, user: &TestUser) -> TestUser {
+        let response = self
+            .post(
+                "/api/v1/auth/refresh",
+                json!({ "refreshToken": user.refresh_token }),
             )
             .await;
         assert_eq!(response.status, StatusCode::OK, "{response:?}");
-        response.body
+        TestUser::from_session(&user.email, &response.body)
     }
 
-    async fn send(&self, method: Method, uri: &str, body: Option<String>) -> TestResponse {
-        let mut request = Request::builder().method(method).uri(uri);
+    /// Signs a user up and gives them `role` the way `bento grant-role`
+    /// does. It applies from their next request.
+    pub async fn user_with_role(&self, email: &str, role: &str) -> TestUser {
+        let user = self.sign_up(email).await;
+        self.give_role(user.uuid(), role).await;
+        user
+    }
+
+    /// Gives the user `id` the `role`, the way `bento grant-role` does. It
+    /// applies from their next request.
+    pub async fn give_role(&self, id: Uuid, role: &str) {
+        self.modules
+            .access
+            .assign_role
+            .execute(&Actor::system(), Principal::User(id), role)
+            .await
+            .expect("granting the role");
+    }
+
+    pub async fn admin(&self, email: &str) -> TestUser {
+        self.user_with_role(email, "admin").await
+    }
+
+    /// Creates a policy as `admin` and attaches it to `role`, creating the
+    /// role if needed. It applies from its holders' next request.
+    pub async fn grant(&self, admin: &TestUser, role: &str, policy: &str, document: Value) {
+        let put = self
+            .put_json_as(
+                admin,
+                &format!("/api/v1/policies/{policy}"),
+                json!({ "description": "Test policy.", "document": document }),
+            )
+            .await;
+        assert_eq!(put.status, StatusCode::OK, "{put:?}");
+        let roles = self.get_as(admin, "/api/v1/roles").await;
+        if !names(&roles.body).contains(&role) {
+            let created = self
+                .put_json_as(admin, &format!("/api/v1/roles/{role}"), json!({}))
+                .await;
+            assert_eq!(created.status, StatusCode::OK, "{created:?}");
+        }
+        let attached = self
+            .put_as(admin, &format!("/api/v1/roles/{role}/policies/{policy}"))
+            .await;
+        assert_eq!(attached.status, StatusCode::NO_CONTENT, "{attached:?}");
+    }
+
+    /// Queues `job` as a module would, and returns its id.
+    pub async fn enqueue(&self, job: NewJob) -> Uuid {
+        self.modules
+            .jobs
+            .enqueue_job
+            .execute(job, None)
+            .await
+            .expect("queuing the job")
+    }
+
+    /// Runs the jobs that are due, and any that they queue, as the server's
+    /// worker does. Returns how many tries ran.
+    pub async fn run_jobs(&self) -> usize {
+        let worker = Worker::new(
+            &self.modules.jobs,
+            self.modules.job_handlers.clone(),
+            NonZeroU32::new(16).expect("not zero"),
+        );
+        let mut ran = 0;
+        loop {
+            match worker.run_due().await {
+                0 => return ran,
+                tries => ran += tries,
+            }
+        }
+    }
+
+    /// Delivers the queued emails, as the server's worker does, and returns
+    /// every email delivered so far.
+    pub async fn emails(&self) -> Vec<Email> {
+        self.modules
+            .notifications
+            .deliver_due
+            .execute()
+            .await
+            .expect("delivering emails");
+        let mut sent = self.sent.lock().expect("not poisoned");
+        sent.extend(self.mailbox.take());
+        sent.clone()
+    }
+
+    /// The token in the last `page` link (`verify-email`, `reset-password`)
+    /// emailed to `to`.
+    pub async fn emailed_token(&self, to: &str, page: &str) -> String {
+        let marker = format!("/{page}?token=");
+        self.emails()
+            .await
+            .iter()
+            .rev()
+            .filter(|email| email.to().as_str() == to)
+            .find_map(|email| {
+                let start = email.body().find(&marker)? + marker.len();
+                email.body()[start..]
+                    .split_whitespace()
+                    .next()
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| panic!("no {page} link was emailed to {to}"))
+    }
+
+    /// Sends any request. `authorization` is the whole header value.
+    pub async fn send(
+        &self,
+        method: Method,
+        uri: &str,
+        body: Option<String>,
+        authorization: Option<&str>,
+    ) -> TestResponse {
+        let headers: Vec<(HeaderName, String)> = authorization
+            .map(|value| (header::AUTHORIZATION, value.to_owned()))
+            .into_iter()
+            .collect();
+        self.send_with(method, uri, body, &headers).await
+    }
+
+    /// Sends any request, with these headers and a JSON body if given.
+    pub async fn send_with(
+        &self,
+        method: Method,
+        uri: &str,
+        body: Option<String>,
+        headers: &[(HeaderName, String)],
+    ) -> TestResponse {
+        let mut headers = headers.to_vec();
         let body = match body {
             Some(body) => {
-                request = request.header(header::CONTENT_TYPE, "application/json");
+                headers.push((header::CONTENT_TYPE, "application/json".to_owned()));
                 Body::from(body)
             }
             None => Body::empty(),
         };
+        self.send_raw(method, uri, body, &headers).await.json()
+    }
+
+    /// Sends any request, with these headers, and returns the body as it is.
+    pub async fn send_raw(
+        &self,
+        method: Method,
+        uri: &str,
+        body: Body,
+        headers: &[(HeaderName, String)],
+    ) -> RawResponse {
+        let mut request = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
         let response = self
             .router
             .clone()
@@ -77,39 +478,30 @@ impl TestApp {
 
         let status = response.status();
         let headers = response.headers().clone();
-        let content_type = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let bytes = response
+        let body = response
             .into_body()
             .collect()
             .await
             .expect("readable body")
-            .to_bytes();
-        let body = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes).expect("JSON body")
-        };
-        TestResponse {
+            .to_bytes()
+            .to_vec();
+        RawResponse {
             status,
-            content_type,
             headers,
             body,
         }
     }
 }
 
-/// Registers a user over REST and returns its id.
-pub async fn register_user(app: &TestApp, email: &str) -> String {
-    let response = app
-        .post(
-            "/api/v1/users",
-            json!({ "email": email, "name": "Ada Lovelace" }),
-        )
-        .await;
-    assert_eq!(response.status, StatusCode::CREATED, "{response:?}");
-    response.body["id"].as_str().expect("an id").to_owned()
+fn bearer(user: &TestUser) -> String {
+    format!("Bearer {}", user.access_token)
+}
+
+/// The `name` of each item of a JSON list, such as roles or policies.
+pub fn names(list: &Value) -> Vec<&str> {
+    list.as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .collect()
 }

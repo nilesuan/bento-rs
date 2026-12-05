@@ -1,0 +1,15 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SeeWhatYouHold",
+      "Effect": "Allow",
+      "Action": [
+        "access:ListUserRoles",
+        "access:ListUserGroups",
+        "access:ListUserPolicies"
+      ],
+      "Resource": "urn:bento::users:user/${principal:Id}"
+    }
+  ]
+}

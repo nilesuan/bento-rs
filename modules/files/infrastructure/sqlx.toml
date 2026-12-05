@@ -1,0 +1,6 @@
+# The files module owns the `files` Postgres schema, including its own
+# migration history. Never change these once migrations have run anywhere:
+# sqlx would lose track of what has been applied.
+[migrate]
+create-schemas = ["files"]
+table-name = "files._sqlx_migrations"
