@@ -31,5 +31,5 @@ The options were to:
 
 - The image holds no OpenSSL, so OpenSSL's fixes no longer wait on distroless, and the image has one less library to attack.
 - libgcc is updated with the build stage's digest, which Dependabot proposes like the base's.
-- A dependency that links OpenSSL, libstdc++ or another library `base-nossl` lacks would stop the binary before it runs. CI's image job now starts the binary once, so such a change fails there. Copy that library in the same way, or return to `cc`, with an ADR.
+- A dependency that links OpenSSL, libstdc++ or another library `base-nossl` lacks would stop the binary before it runs. CI's image job now starts the binary once, so such a change fails there, and a release starts the very image it built before it scans, signs or tags it. Copy that library in the same way, or return to `cc`, with an ADR.
 - glibc's fixes still wait on distroless.
