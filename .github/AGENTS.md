@@ -4,7 +4,7 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 
 | File | When it runs | What it does |
 | --- | --- | --- |
-| `workflows/ci.yml` | On every pull request, on a push to `main`, and from Run workflow | Asks `cargo xtask affected` what a change can affect. Then it runs format, lint, the tests with Postgres, S3, SQS, RabbitMQ and Redis, the migration check, the minimum Rust version, and the image's build and scan ([what CI runs](../docs/testing.md#what-ci-runs)) |
+| `workflows/ci.yml` | On every pull request, on a push to `main`, and from Run workflow | Asks `cargo xtask affected` what a change can affect. Then it runs format, lint, the tests with Postgres, S3, SQS, RabbitMQ and Redis, the migration check, the minimum Rust version, and the image's build, a start of its binary, and its scan ([what CI runs](../docs/testing.md#what-ci-runs)) |
 | `workflows/release.yml` | On a `v*` tag | Publishes the image to the GitHub Container Registry, scanned and signed, with an SBOM and provenance ([run the image](../docs/guides/run-the-image.md)) |
 | `dependabot.yml` | Weekly | Proposes new digests for the base images, and new commits for the actions |
 

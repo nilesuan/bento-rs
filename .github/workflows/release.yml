@@ -98,6 +98,18 @@ jobs:
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           sbom: true
           provenance: mode=max
+      # As in CI: the run stage holds only the libraries the binary is known
+      # to need (ADR 0035). An image whose binary cannot start is never
+      # tagged.
+      - name: Start the binary
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          if out=$(docker run --rm "$IMAGE@$DIGEST" no-such-command 2>&1); then
+            echo "expected an error for an unknown command"; exit 1
+          fi
+          echo "$out"
+          grep -q 'unknown command' <<< "$out"
       # An image with a known vulnerability, high or critical, that has a
       # fix is never tagged.
       - name: Scan

@@ -37,12 +37,21 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # Where file contents go with FILES_STORAGE=local. The runtime image has no
 # shell to make it, so it is made here and copied with its owner set.
 RUN mkdir -p /data/files
+# The run stage's base has no libgcc, which the binary needs to unwind a
+# panic. It is copied from this stage, with the package's record, so that a
+# scanner and the SBOM see it as they see the base's own packages.
+RUN mkdir -p /runtime/var/lib/dpkg/status.d \
+    && dpkg -L libgcc-s1 | grep '\.so' | xargs cp --parents --no-dereference -t /runtime \
+    && dpkg-query --status libgcc-s1 > /runtime/var/lib/dpkg/status.d/libgcc-s1
 
 # ---- run ----
-# distroless/cc: glibc and libgcc only, no shell, runs as a non-root user.
-# Distroless updates only its Debian 13 images. How to run it locked down:
+# distroless/base-nossl: glibc, CA certificates and time zones, no OpenSSL,
+# no shell, runs as a non-root user. bento speaks TLS with rustls, so
+# OpenSSL would only be something to patch (ADR 0035). Distroless updates
+# only its Debian 13 images. How to run it locked down:
 # docs/guides/run-the-image.md.
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
+FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:4006ac92504be607b70de01d1f64f38288c69fcd8faa820f6d3aed266ea32ac5
+COPY --from=build /runtime/ /
 COPY --from=build /usr/local/bin/bento /usr/local/bin/bento
 # Owned by the nonroot user (65532), so a volume mounted on /data/files
 # starts out writable: `docker run -v bento-files:/data/files …`.
