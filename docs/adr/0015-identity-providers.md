@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-04
 - Amends [0008](0008-identity-module.md)
+- Amended by [0043](0043-only-confirmed-provider-addresses.md): a token that says nothing about whether its address is confirmed is refused, as one that says no is, unless `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true` says the provider confirms every address it sends
 
 ## Context
 

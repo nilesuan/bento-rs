@@ -15,7 +15,7 @@ use files_domain::{BlobStore, FileRepository};
 use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepository};
 use identity_application::{
     IdentityPorts, IdentityUseCases, MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, ProviderPorts,
-    ServiceAccountDirectoryService, SessionSettings,
+    ProviderSettings, ServiceAccountDirectoryService, SessionSettings,
 };
 use identity_domain::{
     ClientSecretRepository, CredentialRepository, ExternalIdentityRepository,
@@ -150,7 +150,12 @@ pub enum Authentication {
         jwt_issuer: String,
     },
     /// An identity provider, whose tokens are checked over OpenID Connect.
-    Provider(OidcSettings),
+    Provider {
+        /// Which provider, and which claims of its tokens to read.
+        tokens: OidcSettings,
+        /// What its tokens are trusted to say.
+        sign_in: ProviderSettings,
+    },
 }
 
 /// `AUTH_ACCESS_TOKEN_TTL_SECS`, at most [`MAX_ACCESS_TOKEN_TTL`]: a token
@@ -196,16 +201,21 @@ impl Settings {
                 )?,
                 jwt_issuer: auth.jwt_issuer.clone(),
             },
-            AuthConfig::Oidc(oidc) => Authentication::Provider(OidcSettings {
-                issuer: oidc.issuer.clone(),
-                audience: oidc.audience.clone(),
-                audience_claim: oidc.audience_claim.clone(),
-                subject_claim: oidc.subject_claim.clone(),
-                email_claim: oidc.email_claim.clone(),
-                email_verified_claim: oidc.email_verified_claim.clone(),
-                name_claim: oidc.name_claim.clone(),
-                jwks_url: oidc.jwks_url.clone(),
-            }),
+            AuthConfig::Oidc(oidc) => Authentication::Provider {
+                tokens: OidcSettings {
+                    issuer: oidc.issuer.clone(),
+                    audience: oidc.audience.clone(),
+                    audience_claim: oidc.audience_claim.clone(),
+                    subject_claim: oidc.subject_claim.clone(),
+                    email_claim: oidc.email_claim.clone(),
+                    email_verified_claim: oidc.email_verified_claim.clone(),
+                    name_claim: oidc.name_claim.clone(),
+                    jwks_url: oidc.jwks_url.clone(),
+                },
+                sign_in: ProviderSettings {
+                    email_always_verified: oidc.email_always_verified,
+                },
+            },
         };
         Ok(Self {
             authentication,
@@ -227,10 +237,20 @@ impl Settings {
         }
     }
 
-    /// The same settings, with `provider` keeping the accounts.
+    /// The same settings, with `provider` keeping the accounts, and
+    /// trusted for an address only when its token says it has confirmed it.
     pub fn with_provider(self, provider: OidcSettings) -> Self {
+        self.with_provider_trusted(provider, ProviderSettings::default())
+    }
+
+    /// The same settings, with `provider` keeping the accounts, and its
+    /// tokens trusted as `sign_in` says.
+    pub fn with_provider_trusted(self, provider: OidcSettings, sign_in: ProviderSettings) -> Self {
         Self {
-            authentication: Authentication::Provider(provider),
+            authentication: Authentication::Provider {
+                tokens: provider,
+                sign_in,
+            },
             ..self
         }
     }
@@ -524,7 +544,10 @@ impl Modules {
                     *sessions,
                 )
             }
-            Authentication::Provider(provider) => {
+            Authentication::Provider {
+                tokens: provider,
+                sign_in,
+            } => {
                 let tokens = OidcTokens::discover(provider.clone())
                     .await
                     .with_context(|| {
@@ -537,12 +560,15 @@ impl Modules {
                     issuer = %provider.issuer,
                     "the identity provider keeps the accounts"
                 );
-                IdentityUseCases::with_provider(&ProviderPorts {
-                    tokens: Arc::new(tokens),
-                    identities: adapters.external_identities,
-                    accounts,
-                    clock,
-                })
+                IdentityUseCases::with_provider(
+                    &ProviderPorts {
+                        tokens: Arc::new(tokens),
+                        identities: adapters.external_identities,
+                        accounts,
+                        clock,
+                    },
+                    *sign_in,
+                )
             }
         };
 

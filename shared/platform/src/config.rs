@@ -415,6 +415,11 @@ pub struct OidcConfig {
     pub email_claim: String,
     /// `AUTH_OIDC_EMAIL_VERIFIED_CLAIM`: `email_verified`.
     pub email_verified_claim: String,
+    /// `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED`: `false`. `true` says that the
+    /// provider confirms every address it puts in a token, so a token
+    /// without the email verified claim counts as confirmed. By default
+    /// such a token is refused, as one whose claim is `false` always is.
+    pub email_always_verified: bool,
     /// `AUTH_OIDC_NAME_CLAIM`: `name`.
     pub name_claim: String,
     /// Where the provider's keys are (`AUTH_OIDC_JWKS_URL`), for one without
@@ -705,6 +710,7 @@ impl Config {
                     email_claim: env.optional_or("AUTH_OIDC_EMAIL_CLAIM", "email"),
                     email_verified_claim: env
                         .optional_or("AUTH_OIDC_EMAIL_VERIFIED_CLAIM", "email_verified"),
+                    email_always_verified: env.flag("AUTH_OIDC_EMAIL_ALWAYS_VERIFIED")?,
                     name_claim: env.optional_or("AUTH_OIDC_NAME_CLAIM", "name"),
                     jwks_url: env.optional("AUTH_OIDC_JWKS_URL"),
                 }),
@@ -1583,6 +1589,7 @@ mod tests {
                 subject_claim: "sub".to_owned(),
                 email_claim: "email".to_owned(),
                 email_verified_claim: "email_verified".to_owned(),
+                email_always_verified: false,
                 name_claim: "name".to_owned(),
                 jwks_url: None,
             }
@@ -1606,6 +1613,7 @@ mod tests {
                 "AUTH_OIDC_EMAIL_VERIFIED_CLAIM",
                 "https://example.com/email_verified",
             ),
+            ("AUTH_OIDC_EMAIL_ALWAYS_VERIFIED", "TRUE"),
             ("AUTH_OIDC_NAME_CLAIM", "nickname"),
             ("AUTH_OIDC_JWKS_URL", "https://keys.example/jwks"),
         ])
@@ -1621,8 +1629,37 @@ mod tests {
             oidc.email_verified_claim,
             "https://example.com/email_verified"
         );
+        assert!(oidc.email_always_verified);
         assert_eq!(oidc.name_claim, "nickname");
         assert_eq!(oidc.jwks_url.as_deref(), Some("https://keys.example/jwks"));
+    }
+
+    #[test]
+    fn whether_a_provider_confirms_every_address_is_true_or_false() {
+        let read = |value: &'static str| {
+            config(&[
+                DATABASE,
+                ("AUTH_PROVIDER", "oidc"),
+                ("AUTH_OIDC_ISSUER", "https://issuer.example/"),
+                ("AUTH_OIDC_AUDIENCE", "https://api.example"),
+                ("AUTH_OIDC_EMAIL_ALWAYS_VERIFIED", value),
+            ])
+            .map(|config| match config.auth {
+                AuthConfig::Oidc(oidc) => oidc.email_always_verified,
+                AuthConfig::Builtin(_) => panic!("an identity provider keeps the accounts"),
+            })
+        };
+
+        assert!(read("true").unwrap());
+        assert!(!read("false").unwrap());
+        assert!(!read(" ").unwrap(), "blank is unset: off");
+        assert!(matches!(
+            read("yes"),
+            Err(ConfigError::Invalid {
+                name: "AUTH_OIDC_EMAIL_ALWAYS_VERIFIED",
+                ..
+            })
+        ));
     }
 
     #[test]

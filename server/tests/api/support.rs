@@ -11,6 +11,7 @@ use axum::{
     http::{HeaderMap, HeaderName, Method, Request, StatusCode, header},
 };
 use http_body_util::BodyExt;
+use identity_application::ProviderSettings;
 use identity_infrastructure::testing::FakeProvider;
 use kernel::{Actor, NewJob, SystemClock};
 use notifications_domain::Email;
@@ -128,6 +129,15 @@ impl TestApp {
     /// The app, with `provider` keeping the accounts.
     pub async fn with_provider(provider: &FakeProvider) -> Self {
         Self::with_settings(&Settings::for_tests().with_provider(provider.settings())).await
+    }
+
+    /// The app, with `provider` keeping the accounts, and its tokens
+    /// trusted as `sign_in` says.
+    pub async fn with_provider_trusted(provider: &FakeProvider, sign_in: ProviderSettings) -> Self {
+        Self::with_settings(
+            &Settings::for_tests().with_provider_trusted(provider.settings(), sign_in),
+        )
+        .await
     }
 
     async fn with_settings(settings: &Settings) -> Self {
