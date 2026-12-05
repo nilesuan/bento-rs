@@ -33,7 +33,7 @@ The local commands are in the [README](../../README.md) and [testing](../testing
 |---|---|---|---|
 | What changed | Always | `cargo xtask affected --base HEAD^1` on a pull request, `--all` otherwise | Sets `$PACKAGES`, and whether the image is affected |
 | Format and lint | A package is affected | `cargo fmt --all --check`, then `cargo clippy $PACKAGES --all-targets --locked -- -D warnings` | No format change and no warning |
-| Test | A package is affected | `cargo test $PACKAGES --locked -- --include-ignored`, with Postgres 18, S3Mock, ElasticMQ, RabbitMQ and Valkey as services | Every test, with each port's contract against every adapter, and the binary against Postgres |
+| Test | A package is affected | `cargo test $PACKAGES --locked -- --include-ignored`, with Postgres 18, S3Mock, ElasticMQ, RabbitMQ and Valkey as services | Every test of the selected packages, the ignored ones included. A change to a module's code selects `server` too, which runs the binary against Postgres; a change only to a package's tests selects that package and `xtask`. Only a full run, on `main` or with `--all`, runs every test in the workspace |
 | Minimum Rust version (1.94) | A package is affected | `cargo +1.94 check $PACKAGES --all-targets --locked` | It builds on the floor |
 | Docker image | The image is affected | `docker/build-push-action`, with `push: false` | The image builds. Nothing runs, scans or pushes it |
 

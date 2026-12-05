@@ -73,7 +73,7 @@ Sources: "request" is the maintainer's request in the conversation that commissi
 | FR-18 | `cargo test --workspace` needs no database, broker or network | Must: fast feedback for agents | Initial template | The default test run passes with no services running ([testing](../testing.md)) |
 | FR-19 | Agents have one instruction file, decision records, guides, and checks that say how to fix what they catch | Must: AI-first | Request; initial template | [AGENTS.md](../../AGENTS.md) and [ADRs](../adr/README.md) exist and match the code |
 | FR-20 | The product's documentation follows the maintainer's handbook | Should: requested | Request; #16 | The [document register](register.md) lists an owner and a location for every applicable subject |
-| FR-21 | A pull request is checked only for the packages its change can affect | Should: requested | Request; #17 | A change to one module checks the crates built from it, `server` and `xtask`, and no other module; a change to the docs checks nothing; `main` checks everything ([test](../../xtask/tests/affected.rs), [ADR 0022](../adr/0022-check-what-a-change-affects.md)) |
+| FR-21 | A pull request is checked only for the packages its change can affect | Should: requested | Request; #17 | A change to one module's code checks the crates built from it, `server` and `xtask`, and no other module; a change only under a package's `tests/`, `benches/` or `examples/` checks that package and `xtask`; a change to the docs checks nothing; `main` checks everything ([test](../../xtask/tests/affected.rs), [ADR 0022](../adr/0022-check-what-a-change-affects.md)) |
 
 ## Business rules and edge cases
 

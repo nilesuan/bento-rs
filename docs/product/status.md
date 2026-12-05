@@ -68,7 +68,7 @@ The boundary is the release decision for 0.1.0. The [register](register.md) hold
 | 2 | Review of #1 to #14, #16 and #17 | Fixes on the stack; the decisions below | Each pull request approved | Maintainer | 0.1.0 |
 | 3 | Decisions on KI-02, KI-04, KI-05 and KI-12 to KI-16, and the PRD's open questions | Review | Decisions recorded in [known issues](known-issues.md#risk-decision) and the [PRD](prd.md#open-questions-and-decision) | Maintainer | 0.1.0 |
 | 4 | Versioning policy and SECURITY.md's response targets | Review | Both written down | Maintainer | 0.1.0 |
-| 5 | Branch protection on `main` ([RISK-09](risks.md)) | Everything | The five checks required, What changed included | Maintainer | Before the first merge |
+| 5 | Branch protection on `main` ([RISK-09](risks.md)) | Everything | The four existing checks required before the first merge. What changed, which #17 adds, required from #17's merge on: until then no pull request below it reports it | Maintainer | Before the first merge, and again at #17's |
 
 The next actions, in order:
 1. Fix KI-01, KI-10 and KI-11, each in a pull request of its own, stacked on #16: #18, #20 and #19. None depends on the review.
