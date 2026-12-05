@@ -24,9 +24,12 @@ pub enum AccessTokenSetupError {
 /// the authorizer decides on every request.
 #[derive(Serialize, Deserialize)]
 struct Claims {
-    sub: Uuid,
-    /// Only in a token issued to a service account, which is the OAuth
-    /// client itself: the same id as `sub` (RFC 9068, section 2.2).
+    /// A user's id, or `service-account:<id>` for a service account, the
+    /// OAuth client itself (RFC 9068, section 2.2). Releases before service
+    /// accounts read `sub` as a user's id, and refuse a token whose `sub` is
+    /// not one: a service account's token must never pass there for a user's.
+    sub: String,
+    /// Only in a service account's token: its id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_id: Option<Uuid>,
     iss: String,
@@ -84,8 +87,8 @@ impl JwtAccessTokens {
 impl AccessTokens for JwtAccessTokens {
     fn sign(&self, claims: &AccessClaims) -> Result<String, AppError> {
         let (sub, client_id) = match claims.subject {
-            Subject::User(id) => (id, None),
-            Subject::ServiceAccount(id) => (id, Some(id)),
+            Subject::User(id) => (id.to_string(), None),
+            Subject::ServiceAccount(id) => (service_account_subject(id), Some(id)),
         };
         let claims = Claims {
             sub,
@@ -103,8 +106,10 @@ impl AccessTokens for JwtAccessTokens {
             .ok()?
             .claims;
         let subject = match claims.client_id {
-            None => Subject::User(claims.sub),
-            Some(client) if client == claims.sub => Subject::ServiceAccount(client),
+            None => Subject::User(Uuid::parse_str(&claims.sub).ok()?),
+            Some(client) if claims.sub == service_account_subject(client) => {
+                Subject::ServiceAccount(client)
+            }
             // Never issued here: a token for a user, through a client.
             Some(_) => return None,
         };
@@ -114,6 +119,11 @@ impl AccessTokens for JwtAccessTokens {
             expires_at: DateTime::from_timestamp(claims.exp, 0)?,
         })
     }
+}
+
+/// The `sub` of a service account's token.
+fn service_account_subject(id: Uuid) -> String {
+    format!("service-account:{id}")
 }
 
 #[cfg(test)]
@@ -167,14 +177,15 @@ mod tests {
         );
         let user = payload(&tokens.sign(&claims_of(Subject::User(id))).unwrap());
 
-        assert_eq!(service["sub"], id.to_string());
+        assert_eq!(service["sub"], format!("service-account:{id}"));
         assert_eq!(service["client_id"], id.to_string());
+        assert_eq!(user["sub"], id.to_string());
         assert_eq!(user.get("client_id"), None);
 
         // A token naming a user through another client was never issued
         // here, and is refused.
         let mut other = Claims {
-            sub: id,
+            sub: id.to_string(),
             client_id: Some(Uuid::now_v7()),
             iss: "bento".to_owned(),
             iat: Utc::now().timestamp(),
@@ -184,8 +195,43 @@ mod tests {
         let forged = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &other, &key).unwrap();
         assert_eq!(tokens.read(&forged), None);
         other.client_id = Some(id);
+        let as_user = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &other, &key).unwrap();
+        assert_eq!(
+            tokens.read(&as_user),
+            None,
+            "a client's token names no user"
+        );
+        other.sub = format!("service-account:{id}");
         let issued = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &other, &key).unwrap();
         assert!(tokens.read(&issued).is_some());
+    }
+
+    /// A release from before service accounts reads `sub` as a user's id,
+    /// with the same key and issuer, during a rollout or after a rollback.
+    /// It must refuse a service account's token, not take it for a user's.
+    #[test]
+    fn a_release_before_service_accounts_refuses_their_tokens() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)] // Read only to see whether the token decodes.
+        struct EarlierClaims {
+            sub: Uuid,
+            iss: String,
+            iat: i64,
+            exp: i64,
+        }
+        let tokens = JwtAccessTokens::new(SECRET, "bento").unwrap();
+        let read_earlier = |token: &str| {
+            jsonwebtoken::decode::<EarlierClaims>(token, &tokens.decoding, &tokens.validation)
+                .is_ok()
+        };
+
+        let user = tokens.sign(&claims()).unwrap();
+        let service = tokens
+            .sign(&claims_of(Subject::ServiceAccount(Uuid::now_v7())))
+            .unwrap();
+
+        assert!(read_earlier(&user));
+        assert!(!read_earlier(&service));
     }
 
     #[test]
