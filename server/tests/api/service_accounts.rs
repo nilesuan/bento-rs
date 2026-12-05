@@ -359,8 +359,8 @@ async fn service_accounts_are_managed_over_graphql_too() {
         .await;
     assert!(created.get("errors").is_none(), "{created}");
     let id = created["data"]["createServiceAccount"]["id"].clone();
-    let written = app
-        .graphql_as(
+    let response = app
+        .graphql_response_as(
             &admin,
             r#"mutation($id: UUID!) {
                 createClientSecret(serviceAccountId: $id, input: { expiresInDays: 30 }) {
@@ -372,6 +372,9 @@ async fn service_accounts_are_managed_over_graphql_too() {
             json!({ "id": id }),
         )
         .await;
+    // It carries a client secret: no cache may keep it, as over REST.
+    assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+    let written = response.body;
     assert!(written.get("errors").is_none(), "{written}");
     let secret = &written["data"]["createClientSecret"];
     assert_eq!(secret["clientId"], id);

@@ -15,7 +15,7 @@ cosign verify "$IMAGE@$DIGEST" \
   && echo "$IMAGE@$DIGEST"
 ```
 
-The identity says that this repository's release workflow built the image, from a version tag. A project that signs with a key, as a private one does, checks with `cosign verify --key cosign.pub "$IMAGE@$DIGEST"` instead.
+The identity says that this repository's release workflow built the image, from a version tag. A project that signs with a key, as a private one does, checks with `cosign verify --key cosign.pub -a ref=refs/tags/v0.1.0 "$IMAGE@$DIGEST"` instead. The key signs branch runs too, so the `ref` says that a version release signed this digest, and which one.
 
 What is in the image, and how it was built, both covered by that signature:
 
@@ -35,9 +35,11 @@ docker run --read-only --cap-drop ALL --security-opt no-new-privileges:true \
   "$IMAGE@sha256:<digest>"
 ```
 
+The volume goes where the files are kept, `FILES_LOCAL_DIR`, which is `/data/files` unless `prod.env` names another directory: then mount it there, such as `-v bento-files:/var/bento-files`. With `FILES_STORAGE=s3`, leave the volume out.
+
 | Setting | Why |
 |---|---|
-| `--read-only` | Nothing in the image can change, so code that an attacker runs cannot leave files behind. The binary writes only to `FILES_LOCAL_DIR`, `/data/files`, when `FILES_STORAGE=local`: mount a volume there, or keep files in S3 (`FILES_STORAGE=s3`), which needs no writable path. |
+| `--read-only` | Nothing in the container's root filesystem can change, so code that an attacker runs cannot alter the image's files or leave files beside them. A mounted volume stays writable, and keeps what is written to it: with `FILES_STORAGE=local`, such code can leave files in `FILES_LOCAL_DIR`, where the binary writes uploads. Files in S3 (`FILES_STORAGE=s3`) need no writable path at all. |
 | `--cap-drop ALL` | The binary needs no Linux capability: it listens on 8080, not below 1024, and changes no file's owner. |
 | `--security-opt no-new-privileges:true` | Nothing in the container can gain rights through a setuid binary or file capabilities. The image has neither, and this keeps it so. |
 | User 65532 | The image's `nonroot` user. `--user 65532:65532` says it again. Never run the image as root. |

@@ -12,7 +12,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use kernel::{AppError, Clock, PageRequest, SystemClock, TimeAndId};
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
-use users_domain::{Email, User, UserError, UserName, UserRepository};
+use users_domain::{Email, User, UserError, UserId, UserName, UserRepository};
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
 
 kernel::contract_tests! {
@@ -23,6 +23,7 @@ kernel::contract_tests! {
         lists_users_newest_first,
         pages_through_users_both_ways,
         a_new_user_does_not_move_the_next_page,
+        users_registered_in_one_microsecond_are_listed_by_id,
     ];
 
     #[tokio::test]
@@ -126,12 +127,13 @@ async fn lists_users_newest_first(users: &dyn UserRepository) {
     assert!(!listed.has_next() && !listed.has_previous());
 }
 
-/// Five users, the newest two registered at the same moment, as the list
-/// orders them: newest first, then by id.
+/// Five users, as the list orders them: newest first, then by id. The
+/// second and third registered at the same moment, so that a page of two
+/// ends between them, and only a cursor that holds the id finds the third.
 async fn five_users(users: &dyn UserRepository) -> Vec<User> {
     let now = SystemClock.now();
     let mut all = Vec::new();
-    for (n, minutes_ago) in [4, 3, 2, 0, 0].into_iter().enumerate() {
+    for (n, minutes_ago) in [3, 2, 1, 1, 0].into_iter().enumerate() {
         let user = user_at(
             &format!("user{n}@example.com"),
             now - TimeDelta::minutes(minutes_ago),
@@ -164,8 +166,9 @@ async fn pages_through_users_both_ways(users: &dyn UserRepository) {
     ))
     .await;
 
+    assert_eq!(all[1].created_at(), all[2].created_at());
     assert_eq!(first.items(), &all[..2]);
-    assert_eq!(second.items(), &all[2..4], "ties broken by id");
+    assert_eq!(second.items(), &all[2..4], "past a tie, by id");
     assert_eq!(third.items(), &all[4..]);
     assert_eq!(third.next_cursor(), None, "the last page");
 
@@ -175,9 +178,44 @@ async fn pages_through_users_both_ways(users: &dyn UserRepository) {
     ))
     .await;
     assert_eq!(back, second, "the same page, cursors included");
+    let across = page(PageRequest::after(
+        first.next_cursor().expect("more").clone(),
+        1,
+    ))
+    .await;
+    assert_eq!(across.items(), &all[2..3], "on past a tie, by id");
+    let tie = page(PageRequest::before(
+        second.previous_cursor().expect("before").clone(),
+        1,
+    ))
+    .await;
+    assert_eq!(tie.items(), &all[1..2], "back before a tie, by id");
     let last = page(PageRequest::last(2)).await;
     assert_eq!(last.items(), &all[3..]);
     assert!(last.has_previous() && !last.has_next());
+}
+
+/// Postgres keeps time to the microsecond, so users registered within one
+/// are listed by id alone; in memory too, or the adapters would disagree.
+async fn users_registered_in_one_microsecond_are_listed_by_id(users: &dyn UserRepository) {
+    let at = DateTime::from_timestamp(1_800_000_000, 0).expect("a time");
+    let user = |id: u128, nanos: i64| {
+        User::restore(
+            UserId::from_uuid(uuid::Uuid::from_u128(id)),
+            Email::parse(&format!("user{id}@example.com")).expect("valid email"),
+            UserName::parse("Ada Lovelace").expect("valid name"),
+            at + TimeDelta::nanoseconds(nanos),
+        )
+    };
+    // By their nanoseconds the first is newer; by id, the second is first.
+    let (first, second) = (user(1, 200), user(2, 100));
+    users.insert(&first).await.expect("insert");
+    users.insert(&second).await.expect("insert");
+
+    let listed = users.list(PageRequest::default()).await.expect("list");
+
+    let ids: Vec<_> = listed.items().iter().map(User::id).collect();
+    assert_eq!(ids, [second.id(), first.id()]);
 }
 
 async fn a_new_user_does_not_move_the_next_page(users: &dyn UserRepository) {
@@ -200,4 +238,31 @@ async fn a_new_user_does_not_move_the_next_page(users: &dyn UserRepository) {
         &all[2..4],
         "an offset would have shown all[1] again"
     );
+}
+
+/// The row read past a page only says that more follow: a corrupt one
+/// there fails nothing, until a page holds it.
+#[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn a_corrupt_row_past_the_page_fails_only_the_page_that_holds_it(pool: PgPool) {
+    let users = PgUserRepository::new(with_read_only_reader(pool.clone()));
+    let all = five_users(&users).await;
+    sqlx::query("UPDATE users.users SET email = 'not an email' WHERE id = $1")
+        .bind(all[2].id().as_uuid())
+        .execute(&pool)
+        .await
+        .expect("corrupt a row");
+
+    let first = users
+        .list(PageRequest::first(2).expect("valid"))
+        .await
+        .expect("the corrupt row is past the page");
+    assert_eq!(first.items(), &all[..2]);
+    assert!(first.has_next());
+
+    let err = users
+        .list(PageRequest::first(3).expect("valid"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "internal");
 }

@@ -38,7 +38,7 @@ sequenceDiagram
 
 `AUTH_JWT_SECRET`, `AUTH_JWT_ISSUER` and the token lifetimes are not used: the provider decides how long its tokens last.
 
-The server reads the discovery document and the keys at startup. It does not start if it cannot, or if the document names an issuer other than `AUTH_OIDC_ISSUER`. The provider's URLs must use `https`; plain `http` is accepted only for `localhost`, such as a Keycloak in `docker compose`.
+The server reads the discovery document and the keys at startup. It does not start if it cannot, or if the document names an issuer other than `AUTH_OIDC_ISSUER`. With `AUTH_OIDC_JWKS_URL` set, it reads no discovery document, so nothing checks the issuer at startup: a wrong one starts, then refuses every token. The provider's URLs must use `https`; plain `http` is accepted only for `localhost`, such as a Keycloak in `docker compose`.
 
 ## Providers
 
@@ -155,7 +155,7 @@ Every `bento` command but `migrate` starts the modules, so it reads the provider
 
 ## Bring existing users along
 
-Users who already exist, from `AUTH_PROVIDER=builtin` or from another provider, have no link to their new identity: their first call would be refused with `users.email_taken`. Import them into the provider first, then link each identity to its user before switching:
+Users who already exist, from `AUTH_PROVIDER=builtin` or from another provider, have no link to their new identity: their first call would be refused with `users.email_taken`. First run the new release's `bento migrate`, still with the old `AUTH_PROVIDER`, so that `identity.external_identities` exists. Import the users into the provider, then link each identity to its user before switching:
 
 ```sql
 INSERT INTO identity.external_identities (id, issuer, subject, user_id, linked_at)
@@ -164,7 +164,7 @@ VALUES (uuidv7(), 'https://securetoken.google.com/my-project', '<their subject a
 
 `uuidv7()` is Postgres 18's: the link's own key ([ADR 0028](../adr/0028-uuid-primary-keys.md)). Most providers can import users in bulk and report the subject that each one gets. Some let you choose it: in Firebase, the UID can be the user's ID here. Passwords are stored as Argon2id hashes in `identity.credentials`. Whether a provider can import them varies; if it cannot, users set a new password at the provider.
 
-Going back to `builtin` works the other way round: the users are still here, and those without a password set one with a password reset (`POST /api/v1/auth/request-password-reset`).
+Going back to `builtin` works the other way round: the users are still here, and those without a password set one with a password reset (`POST /api/v1/auth/request-password-reset`). Correct their addresses before you switch. An address is copied from the provider once, when the user is created, so one that changed at the provider is stale here, and whoever holds the old address could set the account's password with a reset. Compare `users.users` with the provider's export, and update each address that differs.
 
 ## Tokens are not revoked
 
@@ -173,7 +173,7 @@ The API checks a provider's token by itself, so the token keeps working until it
 ## Keys and outages
 
 - The keys are refetched when they are an hour old, and when a token names a key the API has not seen, at most once a minute, so the provider can rotate its keys without warning. A key that the provider withdraws stops working once the keys are refetched.
-- If the provider cannot be reached, the API keeps the keys it has. It does not start without them, though.
+- If the provider cannot be reached, the API keeps the keys it has. It does not start without them, though. A token signed with a key it does not have then gets a 500, not a 401: the provider may have rotated to that key. A provider that publishes an empty key set has withdrawn every key, and every token is refused until it publishes one.
 - The server needs outbound HTTPS to the provider. The Docker image has the CA certificates.
 - Expiry is checked against the server's clock: keep it in sync.
 
@@ -182,8 +182,9 @@ The API checks a provider's token by itself, so the token keeps working until it
 | Response | When |
 | --- | --- |
 | The caller is anonymous; a route that needs a user answers 401 with `WWW-Authenticate: Bearer error="invalid_token"` | The token's signature, issuer, audience or expiry is wrong, or it names no user |
-| 403 `identity.email_required` | A new user's token has no email address |
-| 403 `identity.email_unverified` | The provider says the address is not confirmed |
+| 403 `identity.email_required` | A new user's token is good but has no email address. The caller is not made anonymous: the request is refused whatever its route, account flows included |
+| 403 `identity.email_unverified` | The provider says the address is not confirmed. As above, whatever the route |
+| 500 `internal` | The token names a key the API does not have, and the provider's keys cannot be fetched: an outage at the provider, not a bad token |
 | 409 `users.email_taken` | Another user has the address |
 | 404 `identity.provider_managed` | An account flow: sign-up, sign-in, refresh, sign-out, email verification, password reset |
 
@@ -194,5 +195,5 @@ End-to-end tests start the app against `identity_infrastructure::testing::FakePr
 ## Not included
 
 - More than one provider at a time, or a provider and passwords together. One provider can bring many: Firebase, Auth0, Cognito and Okta sign people in with Google, Apple, GitHub or SAML themselves.
-- Tokens that name no user, such as machine-to-machine (client credentials) tokens: they carry no email address and are refused. This server's own service accounts are unavailable behind a provider too, so programs cannot call the API yet ([call the API from another service](call-the-api-from-another-service.md#behind-an-identity-provider)).
+- Tokens that name no user, such as machine-to-machine (client credentials) tokens. They are refused only because they carry no email address: the API cannot tell them from a user's token otherwise. Don't add an email claim to them at the provider (with a mapper, a hook or an action), or each client becomes a user. This server's own service accounts are unavailable behind a provider too, so programs cannot call the API yet ([call the API from another service](call-the-api-from-another-service.md#behind-an-identity-provider)).
 - Copying profile changes from the provider, and removing users whom the provider deleted.

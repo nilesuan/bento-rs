@@ -42,9 +42,11 @@ impl OrderRepository for InMemoryOrderRepository {
         let orders = self.orders.read().unwrap_or_else(PoisonError::into_inner);
         let mine = orders
             .iter()
-            .filter(|order| order.customer_id() == customer_id)
-            .cloned();
-        // Newest first, in Postgres's order.
-        page.read(mine, crate::postgres::sort_key)
+            .filter(|order| order.customer_id() == customer_id);
+        // Newest first, in Postgres's order. Only the page's orders are
+        // copied.
+        Ok(page
+            .read(mine, |order| crate::postgres::sort_key(order))?
+            .map(Order::clone))
     }
 }

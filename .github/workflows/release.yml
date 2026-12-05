@@ -72,52 +72,48 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,format=long
-
-      # Built from nothing: the release reads no cache, so nothing that a CI
-      # run left behind reaches the image it signs. The second build below
-      # reuses this one's layers, on the same builder.
-      - name: Build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64
-          load: true
-          tags: bento:release
-          labels: ${{ steps.meta.outputs.labels }}
-      # An image with a known vulnerability, high or critical, that has a
-      # fix is never published.
-      - name: Scan
-        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
-        with:
-          image: bento:release
-          fail-build: true
-          severity-cutoff: high
-          only-fixed: true
-          output-format: table
-
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Built from nothing: the release reads no cache, so nothing that a CI
+      # run left behind reaches the image it signs. Pushed by digest, with
+      # no tag, so nothing names it until it has been scanned and signed:
+      # the scan, the signature and the tags all name this one digest. One
+      # that fails is left in the registry untagged.
+      #
       # The SBOM lists Debian's packages and the binary's crates, in SPDX;
       # the provenance says how, where and from which commit it was built
       # (SLSA). Both are attestations in the image's index, so the
       # signature of the index covers them.
-      - name: Publish
+      - name: Build and push by digest
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           sbom: true
           provenance: mode=max
+      # An image with a known vulnerability, high or critical, that has a
+      # fix is never tagged.
+      - name: Scan
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+          fail-build: true
+          severity-cutoff: high
+          only-fixed: true
+          output-format: table
 
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-      # By digest, never by tag: a tag can be moved to another image.
+      # By digest, never by tag: a tag can be moved to another image. A key
+      # signs branch runs and version releases alike, so its signature
+      # records the ref, which a check can ask for; a keyless certificate
+      # records it anyway.
       - name: Sign
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
@@ -126,7 +122,7 @@ jobs:
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
         run: |
           if [ "$WITH" = key ]; then
-            cosign sign --yes --key env://COSIGN_PRIVATE_KEY "$IMAGE@$DIGEST"
+            cosign sign --yes --key env://COSIGN_PRIVATE_KEY -a "ref=$GITHUB_REF" "$IMAGE@$DIGEST"
           else
             cosign sign --yes "$IMAGE@$DIGEST"
           fi
@@ -138,20 +134,59 @@ jobs:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
           WORKFLOW: ${{ github.workflow_ref }}
-          TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           if [ "$WITH" = key ]; then
             cosign public-key --key env://COSIGN_PRIVATE_KEY > cosign.pub
-            cosign verify --key cosign.pub "$IMAGE@$DIGEST" > /dev/null
+            cosign verify --key cosign.pub -a "ref=$GITHUB_REF" "$IMAGE@$DIGEST" > /dev/null
           else
             cosign verify "$IMAGE@$DIGEST" \
               --certificate-identity "https://github.com/$WORKFLOW" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
           fi
+
+      # Only now does a tag name the image. The major and minor tag moves
+      # only to the newest patch of its line, read from the repository's
+      # tags as they are now, so a patch to an older line that publishes
+      # late does not take it back.
+      - name: Tag
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          line=""
+          if [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+            line="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+            newest=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$line." \
+              --jq '.[].ref | ltrimstr("refs/tags/v")' \
+              | { grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1)
+          fi
+          published=()
+          for tag in $TAGS; do
+            if [ -n "$line" ] && [ "${tag##*:}" = "$line" ] && [ "$newest" != "$VERSION" ]; then
+              echo "::notice::$tag stays where it is: v$newest is the newest of $line"
+              continue
+            fi
+            published+=("$tag")
+          done
+          args=()
+          for tag in "${published[@]}"; do
+            args+=(--tag "$tag")
+          done
+          docker buildx imagetools create "${args[@]}" "$IMAGE@$DIGEST"
+          for tag in "${published[@]}"; do
+            named=$(docker buildx imagetools inspect "$tag" | awk '$1 == "Digest:" { print $2; exit }')
+            if [ "$named" != "$DIGEST" ]; then
+              echo "::error::$tag names $named, not the signed $DIGEST"
+              exit 1
+            fi
+          done
           {
             echo "### Published"
             echo
-            echo "\`$IMAGE@$DIGEST\`, signed, with an SBOM and provenance."
+            echo "\`$IMAGE@$DIGEST\`, scanned and signed, with an SBOM and provenance."
             echo
-            echo "Tags: $(echo "$TAGS" | tr '\n' ' ')"
+            echo "Tags: ${published[*]}"
           } >> "$GITHUB_STEP_SUMMARY"

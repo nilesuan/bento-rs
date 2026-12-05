@@ -38,7 +38,7 @@ Alternatives:
 - **The token endpoint** is `POST /api/v1/auth/token`, and takes `grant_type=client_credentials`.
   - The client id and secret come in HTTP Basic or in the form ([section 2.3.1](https://www.rfc-editor.org/rfc/rfc6749#section-2.3.1)).
   - It returns a bearer access token of the kind users get: an HS256 JWT that lasts `AUTH_ACCESS_TOKEN_TTL_SECS`.
-  - The token's `sub` and `client_id` both name the service account ([RFC 9068](https://www.rfc-editor.org/rfc/rfc9068#section-2.2)).
+  - The token's `sub` and `client_id` both name the service account ([RFC 9068](https://www.rfc-editor.org/rfc/rfc9068#section-2.2)): `client_id` is its id, and `sub` is `service-account:<id>`, not a bare id. A release from before service accounts reads `sub` as a user's id, with the same key and issuer, during a rollout or after a rollback. It refuses a `sub` that is not a UUID, so a service account's token never acts there as a user who holds `authenticated`.
   - There is no refresh token ([section 4.4.3](https://www.rfc-editor.org/rfc/rfc6749#section-4.4.3)): the program asks again.
   - There are no scopes: policies decide what the program may do, so `scope` is refused (`invalid_scope`).
 - **The endpoint speaks OAuth**, so that OAuth client libraries work unchanged. It is the API's one exception to camelCase and problem details ([ADR 0006](0006-one-error-model.md)).
@@ -60,10 +60,11 @@ Alternatives:
 
 - Any OAuth client library can sign a program in. [Call the API from another service](../guides/call-the-api-from-another-service.md) shows how, and how to rotate secrets.
 - The secret crosses the network only at the token endpoint, once per access token rather than on every request. Other requests read no more from the database than a user's do.
-- A revoked secret stops working at once. Access tokens already issued keep working until they expire, 15 minutes by default, as after a user signs out. So do a deleted service account's tokens, but they carry only `service`'s policies, since its grants are gone.
+- A revoked secret stops working at once. Access tokens already issued keep working until they expire, after `AUTH_ACCESS_TOKEN_TTL_SECS`, 15 minutes by default, as after a user signs out. So do a deleted service account's tokens, but they carry only `service`'s policies, since its grants are gone.
+- Deleting a service account takes its grants away in one transaction, but a grant that a concurrent request checked the account for before the deletion may land just after it. Grants are kept by id, so that one applies to the deleted account's tokens until they expire. No new token can follow, since the account's secrets are gone, and ids are never reused, so the row does nothing more.
 - A leaked secret works until it expires or is revoked. A thief with the service account's own token can also create a secret and revoke the owner's. That keeps the thief in and locks the owner out.
   - The owner sees `invalid_client` at its next exchange.
-  - An admin then deletes the service account, or revokes the thief's secret.
+  - An admin then deletes the service account, which ends its secrets for good. Or the admin first denies `identity:CreateClientSecret` to it, with a policy attached to the service account. The thief's access token works until it expires, and could otherwise create another secret after the revocation. Then the admin revokes the thief's secret, and lists the secrets again once the tokens issued before the deny have expired.
   - A project that wants admins to rotate secrets detaches `IdentitySelfService` from `service`, or denies `identity:CreateClientSecret` to one service account.
 - Checking a secret costs a SHA-256 hash, an indexed read and an update of when it was last used, not an Argon2 verification. 256 random bits cannot be guessed, so the token endpoint needs no `Costly` guard, and it is REST only. It still belongs behind the rate limit that the other auth routes need ([KI-02](../product/known-issues.md)).
 - The access tables that held user ids now hold any principal's id, so no table was added. `access.role_assignments.user_id` keeps its name, since a rename would break the running release ([rule 10](../../AGENTS.md#rules)).
