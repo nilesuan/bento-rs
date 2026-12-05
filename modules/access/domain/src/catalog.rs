@@ -114,8 +114,10 @@ impl Catalog {
         let module = self.module_of(source)?;
         let rest = source.split_once(':').map_or("", |(_, rest)| rest);
         let resource_type = rest.split('/').next().unwrap_or_default();
-        let literal = !resource_type.contains(['*', '?', '$']);
-        if literal && !module.resource_types.contains(&resource_type) {
+        if !module.resource_types.iter().any(|ty| {
+            let name = format!("{}:{ty}", module.module);
+            pattern.could_match(&name, false) || pattern.could_match(&format!("{name}/"), true)
+        }) {
             return Err(format!(
                 "the resource {source:?} has no type {resource_type:?}. {} has {}",
                 module.module,
@@ -208,7 +210,7 @@ mod tests {
         check(json!({
             "Effect": "Allow",
             "Action": ["orders:GetOrder", "orders:*", "orders:*Order", "*"],
-            "Resource": ["orders:order/*", "orders:*", "*"],
+            "Resource": ["orders:order/*", "orders:order?*", "orders:order/exact-id", "orders:*", "*"],
             "Condition": {
                 "StringEquals": { "orders:customerid": "${principal:Id}" },
                 "IpAddress": { "request:SourceIp": "10.0.0.0/8" }
@@ -231,6 +233,10 @@ mod tests {
             (
                 json!({ "Effect": "Deny", "Action": "order:GetOrder", "Resource": "*" }),
                 "module \"order\", which does not exist",
+            ),
+            (
+                json!({ "Effect": "Deny", "Action": "*", "Resource": "orders:item*/*" }),
+                "has no type",
             ),
             (
                 json!({ "Effect": "Deny", "Action": "*", "Resource": "orders:ordr/*" }),

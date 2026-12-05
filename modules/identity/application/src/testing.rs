@@ -168,10 +168,12 @@ impl Harness {
         let now = SystemClock.now();
         let users = Arc::new(Accounts::default());
         let mailer = Arc::new(Mailer::default());
+        let credentials = InMemoryCredentialRepository::default();
+        let refresh = InMemoryRefreshTokenRepository::default();
         let ports = IdentityPorts {
-            credentials: Arc::new(InMemoryCredentialRepository::default()),
-            refresh_tokens: Arc::new(InMemoryRefreshTokenRepository::default()),
-            one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::default()),
+            credentials: Arc::new(credentials.clone()),
+            refresh_tokens: Arc::new(refresh.clone()),
+            one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::new(credentials, refresh)),
             passwords: Arc::new(Argon2PasswordHasher::insecure_fast()),
             access_tokens: Arc::new(
                 JwtAccessTokens::new(b"a test secret, at least 32 bytes long", "test").unwrap(),
@@ -188,6 +190,11 @@ impl Harness {
             ports,
             now,
         }
+    }
+
+    /// The ports the use cases run on.
+    pub fn ports(&self) -> IdentityPorts {
+        self.ports.clone()
     }
 
     /// The same use cases and stores, `later` than the harness's clock.

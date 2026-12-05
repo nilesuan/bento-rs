@@ -188,7 +188,7 @@ Proposals only: the window, the SLO and the owner of each are the project's.
 | SLI-02 API latency | below 500 within a threshold at a bucket boundary | as SLI-01 | the histogram's buckets |
 | SLI-03 Sign-in | below 500 within a threshold; a refused password counts as good | the sign-in and refresh routes (404 with an identity provider) | the same histogram |
 | SLI-04 Email delivery | sent within a threshold of being queued | emails past the threshold; `pending` or `failed` is bad | `notifications.notifications`: `status`, `created_at`, `sent_at` |
-| SLI-05 Background jobs | a job that ends done | jobs that ended in the window | `jobs.try.duration` `done`; dead from `jobs.dead_jobs` by `died_at`, deaths at claim time included |
+| SLI-05 Background jobs | a try that ends done | tries that ended in the window | `jobs.try.duration` by `outcome`. Not from `jobs.dead_jobs`: retrying or deleting a dead job removes its row, which would take its death out of past windows. A job that dies when it is claimed, its tries spent, records no try, so it is not counted until such deaths are recorded as events |
 | SLI-06 File transfer | below 500 | `POST /api/v1/files`, `GET /api/v1/files/{id}/content` | the same histogram |
 
 Probes and `GET /graphql` are left out; a failed GraphQL operation answers 200 and counts as good; an empty window is Unknown. Allowed bad events = eligible × (1 − target); burn rate = observed bad fraction ÷ allowed bad fraction.
