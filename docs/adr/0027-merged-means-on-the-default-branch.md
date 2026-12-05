@@ -18,7 +18,7 @@ That happened when every primary key became a UUID ([ADR 0028](0028-uuid-primary
 
 - **A migration is merged once it is on the default branch, `main`, which releases are built from.** From then on it never changes, and is never renamed or deleted.
 - **Until then it may change**, in the pull request that adds it or in one stacked on that one. Any database that ran an earlier version, such as a developer's, must have that module's schema reset, since a server refuses a migration that changed after it ran.
-- **CI compares each pull request with where it left the default branch**, as the check does locally: `cargo xtask migrations --base origin/<default branch>`, with the whole history fetched. A migration that a pull request lower in the stack adds counts as new, so the rules for new migrations apply to it.
+- **CI compares each pull request with where it left the default branch**, as the check does locally: `cargo xtask migrations --base origin/<default branch>`, with the whole history fetched. A migration that a pull request lower in the stack adds counts as new, so the rules for new migrations apply to it. The check also reads the default branch as it is now: a migration that a lower pull request brought there after this one left it, squashed or rebased, so that the fork predates it, is merged. A copy that differs from it is refused as an edit, and the same copy is no change.
 - **A stack whose pull requests rewrite each other's migrations is merged together.** Either merge from the top down, each into the one below it and the last into `main`, or merge them all at once. Once the lowest is on `main`, its migrations are merged, and the check refuses changes to them in the pull requests above it.
 
 ## Consequences

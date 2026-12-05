@@ -16,8 +16,13 @@ use crate::{
 pub trait CredentialRepository: Send + Sync {
     async fn find(&self, user_id: Uuid) -> Result<Option<Credential>, AppError>;
 
-    /// Inserts the credential, or replaces the user's existing one.
-    async fn save(&self, credential: &Credential) -> Result<(), AppError>;
+    /// Confirms the current credential without replacing its password.
+    async fn verify_email(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError>;
+
+    /// Stores the user's first credential. Returns `false`, and changes
+    /// nothing, if the user has one already: a password reset may have set
+    /// it while sign-up was still running, and it must not be replaced.
+    async fn insert(&self, credential: &Credential) -> Result<bool, AppError>;
 }
 
 /// Where refresh tokens are kept (Postgres and in-memory).
@@ -62,6 +67,15 @@ pub trait OneTimeTokenRepository: Send + Sync {
     /// Marks the token used if it is not yet, atomically. Returns whether
     /// this call did.
     async fn mark_used(&self, hash: &TokenHash, at: DateTime<Utc>) -> Result<bool, AppError>;
+
+    /// Consumes a valid link, sets the verified credential, invalidates reset links and revokes sessions atomically.
+    async fn reset_password(
+        &self,
+        user_id: Uuid,
+        hash: &TokenHash,
+        password: PasswordHash,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError>;
 
     /// Marks every unused token of the user for `purpose` used, so that
     /// older links stop working.
@@ -138,6 +152,11 @@ pub trait AccessTokens: Send + Sync {
 /// rather than answer when it cannot tell: a forgotten entry lets a
 /// revoked token back in. Every instance of the server must share it:
 /// `RedisRevokedTokens` does; `InMemoryRevokedTokens` is for one instance.
+///
+/// A list knows when it began, and refuses every token issued before then,
+/// since it cannot tell which of them were revoked: a list in memory begins
+/// when its process starts, and a list in Redis when it finds that the
+/// server lost its data. The client gets a 401, and refreshes.
 #[async_trait]
 pub trait RevokedTokens: Send + Sync {
     /// Refuses the access tokens of each of `sessions` for `ttl`.
@@ -147,13 +166,16 @@ pub trait RevokedTokens: Send + Sync {
     /// Refuses every access token that names `principal` for `ttl`.
     async fn revoke_principal(&self, principal: Uuid, ttl: TimeDelta) -> Result<(), AppError>;
 
-    /// Whether a token that names `principal`, of `session`, is refused.
-    /// Fails when the answer cannot be had, and the token must then be
-    /// refused too.
+    /// Whether a token that names `principal`, of `session`, issued at
+    /// `issued_at`, is refused: it is listed, or it was issued before the
+    /// list began. `issued_at` has whole seconds, as `iat` does, so a token
+    /// of the second the list began is refused too. Fails when the answer
+    /// cannot be had, and the token must then be refused too.
     async fn is_revoked(
         &self,
         principal: Uuid,
         session: Option<SessionId>,
+        issued_at: DateTime<Utc>,
     ) -> Result<bool, AppError>;
 }
 
@@ -163,7 +185,9 @@ pub trait RevokedTokens: Send + Sync {
 pub trait ExternalTokens: Send + Sync {
     /// The claims of a token that the provider signed for this server, or
     /// `None` for any other string. Does not check expiry: use cases do,
-    /// with their clock. Fails only when the provider's keys cannot be had.
+    /// with their clock. Fails only when the token names a key that the
+    /// provider's keys could not be fetched to find, as when it has rotated
+    /// to a new key while it cannot be reached: an outage, not a bad token.
     async fn verify(&self, token: &str) -> Result<Option<ExternalClaims>, AppError>;
 }
 
@@ -232,7 +256,9 @@ pub trait ClientSecretRepository: Send + Sync {
         at: DateTime<Utc>,
     ) -> Result<bool, AppError>;
 
-    /// Records that the secret was exchanged for an access token at `at`.
+    /// Records that the secret was exchanged for an access token at `at`,
+    /// unless it records a later use already: overlapping exchanges may
+    /// record out of order.
     async fn record_use(&self, secret_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError>;
 }
 

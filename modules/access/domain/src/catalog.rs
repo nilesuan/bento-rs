@@ -271,7 +271,7 @@ mod tests {
         check(json!({
             "Effect": "Allow",
             "Action": ["orders:GetOrder", "orders:*", "orders:*Order", "*"],
-            "Resource": ["urn:bento::orders:order/*", "urn:bento::orders:*", "*"],
+            "Resource": ["urn:bento::orders:order/*", "urn:bento::orders:order?*", "urn:bento::orders:order/exact-id", "urn:bento::orders:*", "*"],
             "Condition": {
                 "StringEquals": { "orders:customerid": "${principal:Id}" },
                 "IpAddress": { "request:SourceIp": "10.0.0.0/8" }
@@ -294,6 +294,10 @@ mod tests {
             (
                 json!({ "Effect": "Deny", "Action": "order:GetOrder", "Resource": "*" }),
                 "module \"order\", which does not exist",
+            ),
+            (
+                json!({ "Effect": "Deny", "Action": "*", "Resource": "urn:bento::orders:item*/*" }),
+                "matches no resource",
             ),
             (
                 json!({ "Effect": "Deny", "Action": "*", "Resource": "urn:bento::orders:ordr/*" }),

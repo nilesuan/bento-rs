@@ -59,7 +59,13 @@ impl JobsUseCases {
             finish_job: FinishJob::new(queue.clone(), dead.clone(), clock.clone()),
             list_dead_jobs: ListDeadJobs::new(authorizer.clone(), dead.clone()),
             get_dead_job: GetDeadJob::new(authorizer.clone(), dead.clone()),
-            retry_dead_job: RetryDeadJob::new(authorizer.clone(), queue, dead.clone(), clock),
+            retry_dead_job: RetryDeadJob::new(
+                authorizer.clone(),
+                queue,
+                dead.clone(),
+                catalog.clone(),
+                clock,
+            ),
             delete_dead_job: DeleteDeadJob::new(authorizer, dead),
             catalog,
         }

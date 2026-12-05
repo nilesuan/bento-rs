@@ -41,7 +41,7 @@ OpenTelemetry's settings are [its standard variables](https://opentelemetry.io/d
 | `OTEL_PROPAGATORS` | `tracecontext,baggage` | The headers that carry a caller's trace into a request; `none` to ignore them |
 | `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | How often metrics are sent, in milliseconds |
 | `OTEL_BSP_SCHEDULE_DELAY`, `OTEL_BLRP_SCHEDULE_DELAY` | `5000`, `1000` | How long spans and log records wait to be sent in a batch, in milliseconds |
-| `SENTRY_DSN` | unset: Sentry is off | The Sentry project to report to. Keep it in your secret store, as it lets anyone send events to the project; it never reaches the logs |
+| `SENTRY_DSN` | unset: Sentry is off | The Sentry project to report to. Keep it in your secret store, as it lets anyone send events to the project; it never reaches the logs. It must be `https://`, unless Sentry runs on this machine |
 | `SENTRY_ENVIRONMENT` | `production` (`development` in debug builds) | Such as `production` or `staging` |
 | `SENTRY_RELEASE` | `bento@<version>` | The release that issues are attributed to |
 | `RUST_LOG` | `info,sqlx::postgres::notice=warn` | What is logged, and so what stdout, OpenTelemetry and Sentry get |
@@ -96,7 +96,7 @@ OTEL_EXPORTER_OTLP_HEADERS=x-honeycomb-team=<ingest API key>
 OTEL_SERVICE_NAME=shop-api
 ```
 
-The service name is the dataset that traces and logs go to. Metrics need nothing more, except in a Honeycomb Classic environment, which wants a dataset for them: add `OTEL_EXPORTER_OTLP_METRICS_HEADERS=x-honeycomb-team=<key>,x-honeycomb-dataset=shop-api-metrics`. See [Send data with OpenTelemetry](https://docs.honeycomb.io/send-data/opentelemetry/).
+The service name is the dataset that traces and logs go to, and metrics need nothing more. A Honeycomb Classic environment is different: the service name does not choose a dataset, and traces need the `x-honeycomb-dataset` header. Put it in the shared headers, `OTEL_EXPORTER_OTLP_HEADERS=x-honeycomb-team=<key>,x-honeycomb-dataset=shop-api`, and give metrics a dataset of their own with `OTEL_EXPORTER_OTLP_METRICS_HEADERS=x-honeycomb-team=<key>,x-honeycomb-dataset=shop-api-metrics`. See [Send data with OpenTelemetry](https://docs.honeycomb.io/send-data/opentelemetry/).
 
 ### New Relic
 
@@ -228,4 +228,6 @@ Give a metric attributes of few values, such as an outcome, a route or a status,
 - **No metrics in Dynatrace or Datadog**: set `delta`.
 - **Each request is a trace of its own**, although the caller sends one: check `OTEL_PROPAGATORS`, and that every proxy in between forwards `traceparent`.
 - **No Sentry issue**: only `ERROR` events and panics become issues, and `RUST_LOG` must let them through.
-- **`MAIL_TRANSPORT=log`** writes whole emails to the log, links included, and so to every backend that gets logs. Use it in development only.
+- **`MAIL_TRANSPORT=log`** writes whole emails to stdout, links included. Use it in development only. Those events are never exported: their target ends in `::local_only` (`platform::telemetry::LOCAL_ONLY`), which keeps any event from OpenTelemetry and Sentry. Use it for any event of your own that holds a secret.
+- **Keys never cross the network in clear.** The server refuses to start when a signal whose requests carry headers, or a user name in the URL, goes to an `http://` endpoint other than this machine, and when `SENTRY_DSN` is `http://` other than to this machine. A collector that takes no key, such as a sidecar, may use plain HTTP.
+- **Redirects are not followed.** A collector or Sentry that answers with a redirect gets an error, not the request again: the ingest key would go with it.

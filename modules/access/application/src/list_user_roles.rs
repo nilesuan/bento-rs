@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use access_domain::{Principal, RoleRepository, authorization::LIST_USER_ROLES};
+use access_domain::{KnownPrincipals, Principal, RoleRepository, authorization::LIST_USER_ROLES};
 use kernel::{Actor, AppError, Authorizer};
 
 use crate::RoleView;
+use crate::lookup::known_principal;
 
 /// The roles a user or a service account was given, by name, without the
 /// implicit ones. Needs `access:ListUserRoles` on the principal,
@@ -13,11 +14,20 @@ use crate::RoleView;
 pub struct ListUserRoles {
     authorizer: Arc<dyn Authorizer>,
     roles: Arc<dyn RoleRepository>,
+    principals: Arc<dyn KnownPrincipals>,
 }
 
 impl ListUserRoles {
-    pub fn new(authorizer: Arc<dyn Authorizer>, roles: Arc<dyn RoleRepository>) -> Self {
-        Self { authorizer, roles }
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        roles: Arc<dyn RoleRepository>,
+        principals: Arc<dyn KnownPrincipals>,
+    ) -> Self {
+        Self {
+            authorizer,
+            roles,
+            principals,
+        }
     }
 
     pub async fn execute(
@@ -28,6 +38,7 @@ impl ListUserRoles {
         self.authorizer
             .authorize(actor, &LIST_USER_ROLES.on(principal.resource()))
             .await?;
+        known_principal(self.principals.as_ref(), principal).await?;
         let roles = self.roles.roles_of(principal.id()).await?;
         Ok(roles.iter().map(RoleView::from).collect())
     }

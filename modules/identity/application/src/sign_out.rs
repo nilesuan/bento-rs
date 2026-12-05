@@ -3,26 +3,29 @@ use std::sync::Arc;
 use identity_domain::{RefreshTokenRepository, RevokedTokens, TokenHash};
 use kernel::{AppError, Clock};
 
-use crate::{IdentityPorts, SessionSettings};
+use crate::{IdentityPorts, sessions::REVOCATION_TTL};
 
 /// Ends the session a refresh token belongs to: its refresh tokens, and
 /// its access tokens, which stop working at once (ADR 0026). Unknown tokens
 /// are ignored, so signing out twice is fine.
+///
+/// The refresh tokens first, which need only the database: while the list
+/// of revoked tokens cannot answer, the session can no longer refresh, the
+/// client is told to try again (500), and signing out again, with any of
+/// the session's refresh tokens, lists its access tokens.
 #[derive(Clone)]
 pub struct SignOut {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
     revoked: Arc<dyn RevokedTokens>,
     clock: Arc<dyn Clock>,
-    settings: SessionSettings,
 }
 
 impl SignOut {
-    pub fn new(ports: &IdentityPorts, settings: SessionSettings) -> Self {
+    pub fn new(ports: &IdentityPorts) -> Self {
         Self {
             refresh_tokens: ports.refresh_tokens.clone(),
             revoked: ports.revoked_tokens.clone(),
             clock: ports.clock.clone(),
-            settings,
         }
     }
 
@@ -32,13 +35,11 @@ impl SignOut {
             .find(&TokenHash::of(refresh_token))
             .await?
         {
-            // The access tokens first: if that fails, nothing has changed,
-            // and signing out again does it all.
-            self.revoked
-                .revoke_sessions(&[token.session_id()], self.settings.revocation_ttl())
-                .await?;
             self.refresh_tokens
                 .revoke_session(token.session_id(), self.clock.now())
+                .await?;
+            self.revoked
+                .revoke_sessions(&[token.session_id()], REVOCATION_TTL)
                 .await?;
         }
         Ok(())
@@ -87,24 +88,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signing_out_while_the_list_cannot_answer_changes_nothing() {
+    async fn signing_out_while_the_list_cannot_answer_ends_the_session_and_can_be_finished() {
         let harness = Harness::new();
         let session = harness.sign_up("ada@example.com").await;
 
-        let failed = harness
-            .with_revocations_unreachable()
-            .accounts()
-            .unwrap()
-            .sign_out
-            .execute(&session.refresh_token)
-            .await;
+        let unreachable = harness.with_revocations_unreachable();
+        let outage = unreachable.accounts().unwrap();
+
+        let failed = outage.sign_out.execute(&session.refresh_token).await;
 
         assert!(failed.is_err(), "the client is told to try again");
+        assert!(
+            outage
+                .refresh_session
+                .execute(&session.refresh_token)
+                .await
+                .is_err(),
+            "the session no longer refreshes"
+        );
+        assert!(harness.works(&session.access_token).await, "not listed yet");
+
         harness
             .accounts
-            .refresh_session
+            .sign_out
             .execute(&session.refresh_token)
             .await
-            .expect("the session was left as it was");
+            .unwrap();
+        assert!(!harness.works(&session.access_token).await);
     }
 }

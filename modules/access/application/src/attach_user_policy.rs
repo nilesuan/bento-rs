@@ -6,7 +6,7 @@ use access_domain::{
 };
 use kernel::{Actor, AppError, Authorizer, Clock};
 
-use crate::lookup::existing_policy;
+use crate::lookup::{existing_policy, known_principal};
 
 /// Attaches a policy to one user or service account: it applies to that
 /// principal from its next request, besides what its roles and groups
@@ -52,9 +52,7 @@ impl AttachUserPolicy {
         self.authorizer.authorize(actor, &request).await?;
         let policy = PolicyName::parse(policy)?;
         existing_policy(self.policies.as_ref(), &policy).await?;
-        if self.principals.find(principal.id()).await? != Some(principal) {
-            return Err(principal.unknown().into());
-        }
+        known_principal(self.principals.as_ref(), principal).await?;
         self.policies
             .attach_to(principal.id(), &policy, self.clock.now())
             .await

@@ -22,7 +22,7 @@ mod tests {
     use super::super::{
         EmailApi,
         fake::FakeApi,
-        tests::{FROM, email, sender},
+        tests::{FROM, email, later, sender},
     };
 
     #[tokio::test]
@@ -31,7 +31,7 @@ mod tests {
         api.answer(200, r#"{"id": "49a3999c-0ce1-4ea6-ab68-afcd6dc2e794"}"#);
 
         sender(EmailApi::Resend, api.url(), FROM)
-            .send(&email())
+            .send(&email(), later())
             .await
             .unwrap();
 
