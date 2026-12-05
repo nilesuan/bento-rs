@@ -105,9 +105,39 @@ fn source_ip(client_ip: &ClientIp, request: &Request) -> Option<IpAddr> {
             .map(|ConnectInfo(peer)| peer.ip()),
         ClientIp::Header(name) => {
             let last = request.headers().get_all(name).iter().next_back()?;
-            last.to_str().ok()?.rsplit(',').next()?.trim().parse().ok()
+            let ip = last
+                .to_str()
+                .ok()
+                .and_then(|value| value.rsplit(',').next())
+                .and_then(|entry| parse_address(entry.trim()));
+            if ip.is_none() {
+                // Not the value: it is whatever the client or proxy sent.
+                tracing::warn!(
+                    header = %name,
+                    "the client address header holds no address; request:SourceIp is unset"
+                );
+            }
+            ip
         }
     }
+}
+
+/// An address as proxies write it: `203.0.113.7`, `2001:db8::1`, or with a
+/// port, `203.0.113.7:51234` or `[2001:db8::1]:51234`, or bracketed alone,
+/// `[2001:db8::1]`.
+fn parse_address(entry: &str) -> Option<IpAddr> {
+    entry
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| entry.parse::<SocketAddr>().ok().map(|socket| socket.ip()))
+        .or_else(|| {
+            entry
+                .strip_prefix('[')?
+                .strip_suffix(']')?
+                .parse::<std::net::Ipv6Addr>()
+                .ok()
+                .map(IpAddr::V6)
+        })
 }
 
 /// The token in `Bearer <token>`. The scheme is case-insensitive (RFC 9110).
@@ -144,6 +174,13 @@ mod tests {
             ip(&["198.51.100.1", "2001:db8::1"]).as_deref(),
             Some("2001:db8::1")
         );
+        assert_eq!(
+            ip(&["198.51.100.1, 203.0.113.7:51234"]).as_deref(),
+            Some("203.0.113.7")
+        );
+        assert_eq!(ip(&["[2001:db8::1]:51234"]).as_deref(), Some("2001:db8::1"));
+        assert_eq!(ip(&["[2001:db8::1]"]).as_deref(), Some("2001:db8::1"));
+        assert_eq!(ip(&["[203.0.113.7]"]), None);
         assert_eq!(ip(&["unknown"]), None);
         assert_eq!(ip(&[]), None);
         assert_eq!(source_ip(&ClientIp::Peer, &request(&["203.0.113.7"])), None);

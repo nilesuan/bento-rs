@@ -125,6 +125,8 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 - **The orders routes refuse fields they do not know** (#32): `POST /api/v1/orders` with a `customerId`, which it ignored before placing the order for the caller, and `GET /api/v1/orders` with a misspelt filter such as `customer_id`, which listed the caller's own orders, now answer 422 `request.invalid_body` and `request.invalid_query`, as GraphQL already refused them. A project made from an earlier commit adds `deny_unknown_fields` to `PlaceOrderRequest` in `modules/orders/api/src/dto.rs` and `ListOrdersParams` in `rest.rs`, and to the request types of its own modules where a stale field could act for the caller.
 
+- **A proxy's address with a port is read** (#32): with `APP_CLIENT_IP_HEADER` set, an entry such as `203.0.113.7:51234` or `[2001:db8::1]:51234` gives `request:SourceIp`, where it left it unset and policies that test it refused the caller. A header with no address logs a WARN, without its value. A project made from an earlier commit copies `source_ip` and `parse_address` in `server/src/auth.rs`.
+
 ### Required action
 
 None: this is the first release. To start a project, create a repository from the template and follow the [new project guide](docs/guides/new-project.md).
