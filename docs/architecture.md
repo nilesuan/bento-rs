@@ -234,6 +234,7 @@ The first four are global: the authorizer sets them, and a use case cannot forge
 
 - **Built-ins come from the code.** At startup, `InstallBuiltIns` creates the built-in roles and policies that are new, updates those the code changed, and detaches and deletes policies the code dropped. The API cannot change or delete them. Admins create their own roles and policies, and attach any policy to any role, through `/api/v1/policies` and `/api/v1/roles` or GraphQL.
 - **Changes apply at once.** The authorizer reads the caller's roles and policies on each request, so giving or taking a role, or changing a policy, applies from the caller's next request.
+- **Whoever may write a policy decides what its roles allow.** A role follows the current document of each policy attached to it, as in AWS IAM, and `PutPolicy` checks who may write the policy's name, not what its new statements grant. Give `access:PutPolicy` on a policy that is attached to a role only to someone you would let attach any policy to that role.
 - **The first admin** is made from the command line: `bento grant-role <email> admin` (`cargo run -p server -- grant-role …` in development). If admins lock themselves out, `bento attach-policy admin AdministratorAccess` or `bento detach-policy admin <policy>` is the way back.
 
 ## Notifications
@@ -352,7 +353,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `APP_PORT` | `8080` | Bind port |
 | `APP_REQUEST_TIMEOUT_SECS` | `30` | Per-request timeout |
 | `APP_WEB_URL` | `http://localhost:3000` | The web app that links in emails point to (`/verify-email?token=…`, `/reset-password?token=…`) |
-| `APP_CLIENT_IP_HEADER` | unset | Behind a reverse proxy, the header it puts the client's address in (`X-Forwarded-For`); the rightmost address is used. Unset, the caller is the TCP peer. Policies test it as `request:SourceIp` |
+| `APP_CLIENT_IP_HEADER` | unset | Behind a reverse proxy, the header it puts the client's address in (`X-Forwarded-For`); the rightmost address is used. Unset, the caller is the TCP peer. Policies test it as `request:SourceIp`. Set it only when the server can be reached through that proxy alone, and the proxy always sets or appends the header: the server does not check who sent it |
 | `AUTH_JWT_SECRET` | required | Signs access tokens: at least 32 bytes, secret, the same on every instance (`openssl rand -base64 48`) |
 | `AUTH_JWT_ISSUER` | `bento` | The `iss` claim of access tokens |
 | `AUTH_ACCESS_TOKEN_TTL_SECS` | `900` | Access-token lifetime, and so how long a token keeps working after its session is signed out |

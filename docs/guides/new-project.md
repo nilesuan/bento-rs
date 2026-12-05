@@ -40,7 +40,7 @@ Then add your own modules: [add-a-module.md](add-a-module.md).
 - **`MAIL_SMTP_URL` and `MAIL_FROM`**: your email provider's SMTP relay (`smtps://user:password@smtp.example.com:465`) and a sender address on a domain set up for it (SPF and DKIM).
 - **Rate limiting**: put it in front of `/api/v1/auth/*` (at a proxy or gateway, or as a tower layer) before real users arrive. It is not included.
 - **The first admin**: sign up, then run `my-api grant-role you@example.com admin` against the database (`cargo run -p server -- grant-role …` in development). If admins ever lock themselves out, run `my-api attach-policy admin AdministratorAccess`. An explicit deny takes precedence: detach each denying policy from the affected role with `my-api detach-policy <role> <policy>`.
-- **Behind a reverse proxy**, set `APP_CLIENT_IP_HEADER` to the header that carries the client's address (`X-Forwarded-For`), so that policies see it as `request:SourceIp`. Only do so when the proxy always sets that header.
+- **Behind a reverse proxy**, set `APP_CLIENT_IP_HEADER` to the header that carries the client's address (`X-Forwarded-For`), so that policies see it as `request:SourceIp`. Only do so when the proxy always sets that header, and the server cannot be reached except through it: the server trusts the header from whoever sends it.
 
 See [Configuration](../architecture.md#configuration) for every variable.
 

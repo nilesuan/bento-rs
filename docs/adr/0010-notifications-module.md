@@ -21,4 +21,5 @@ The identity module sends email: address verification and password resets. SMS a
 - The outbox is not in the same transaction as the sender's own writes, which belong to another module. If the process dies between the two, that one email is lost; the user can ask for another link.
 - Each instance polls every 5 seconds. A backlog can delay delivery beyond one poll, and a temporary failure delays the first retry by at least one minute.
 - Delivered and failed rows are kept until a retention job is added.
+- The lease is checked against both the worker's clock and the database's. Keep the servers' and the database's clocks in sync (NTP): if the database runs ahead by a whole lease, each outcome is refused and the email is sent again on every claim.
 - SMS or push means a new `Message` variant, a sender port and adapter, a migration that widens the `channel` check, and a method on `Notifier`.
