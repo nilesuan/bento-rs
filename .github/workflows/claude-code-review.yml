@@ -8,8 +8,7 @@ on:
 
 jobs:
   # Whether this run's head and base are still the pull request's, and not
-  # yet reviewed. It takes no place in the review's queue, so a re-run of an
-  # old event, which it skips, cannot push out a review that is waiting.
+  # yet reviewed. Skip old events before they take a place in the review queue.
   check:
     if: ${{ !github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base) }}
     runs-on: ubuntu-latest
@@ -50,13 +49,13 @@ jobs:
   claude-review:
     needs: check
     if: ${{ needs.check.outputs.needed == 'true' }}
-    # One review per pull request at a time. Only a push cancels the review
-    # in progress, which is of the head it replaces and could otherwise post
-    # on a commit that is gone. A reopen, a ready-for-review or a new base
-    # waits instead.
+    # A delayed job can enter the group after a newer one. Serialize reviews
+    # without cancelling the active job or replacing one that is waiting.
+    # Stale jobs skip at startup, and running reviews recheck before posting.
     concurrency:
       group: claude-review-${{ github.event.pull_request.number }}
-      cancel-in-progress: ${{ github.event.action == 'synchronize' && github.run_attempt == 1 }}
+      queue: max
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -117,9 +116,11 @@ jobs:
             comments that an earlier, unfinished review of this head already posted:
             do not post those findings again.
 
-            Before posting, confirm the PR is open, is not a draft, its headRefOid
-            still equals ${{ github.event.pull_request.head.sha }}, and its baseRefName
-            still equals ${{ github.event.pull_request.base.ref }}. Otherwise stop.
+            Immediately before each inline comment and again before posting the
+            summary, use gh pr view to confirm the PR is open, is not a draft,
+            its headRefOid still equals ${{ github.event.pull_request.head.sha }},
+            and its baseRefName still equals ${{ github.event.pull_request.base.ref }}.
+            If any check fails or the current PR state cannot be read, stop posting.
             Post one confirmed inline comment per issue with the affected file and line.
             After posting the findings, or if there are none, use gh pr comment to post
             a brief review summary. Include this exact marker on its own line:
