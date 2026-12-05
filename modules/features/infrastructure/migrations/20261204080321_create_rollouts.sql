@@ -2,8 +2,11 @@
 -- without a row here is off: a row is written only when an admin sets who
 -- the feature is on for.
 CREATE TABLE features.rollouts (
+    -- Made by the adapter when it writes the feature's first rollout, a
+    -- version 7 UUID (ADR 0028); the rollout is looked up by its feature.
+    id         UUID PRIMARY KEY,
     -- The feature's name, as its module declares it: orders:Reorder.
-    feature    TEXT PRIMARY KEY CHECK (char_length(feature) BETWEEN 3 AND 128),
+    feature    TEXT NOT NULL UNIQUE CHECK (char_length(feature) BETWEEN 3 AND 128),
     -- On for every caller, signed in or not.
     everyone   BOOLEAN NOT NULL,
     -- On for this share of signed-in users (features_domain::bucket).

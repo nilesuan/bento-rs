@@ -3,7 +3,11 @@
 //! `Debug`, so they cannot end up in a log.
 
 use async_graphql::{InputObject, SimpleObject};
-use identity_application::{ResetPasswordInput, Session, SignInInput, SignUpInput};
+use chrono::{DateTime, Utc};
+use identity_application::{
+    ClientSecretView, NewClientSecret, ResetPasswordInput, ServiceAccountView, Session,
+    SignInInput, SignUpInput,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -120,4 +124,106 @@ impl From<Session> for SessionDto {
             email_verified: session.email_verified,
         }
     }
+}
+
+/// A service account: a program that calls the API on its own behalf.
+#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[serde(rename_all = "camelCase")]
+#[graphql(name = "ServiceAccount")]
+pub struct ServiceAccountDto {
+    /// Also its OAuth client id.
+    pub id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<ServiceAccountView> for ServiceAccountDto {
+    fn from(account: ServiceAccountView) -> Self {
+        Self {
+            id: account.id,
+            name: account.name,
+            description: account.description,
+            created_at: account.created_at,
+        }
+    }
+}
+
+/// Body of `POST /api/v1/service-accounts`, input of the
+/// `createServiceAccount` mutation.
+#[derive(Debug, Clone, Deserialize, InputObject)]
+#[serde(rename_all = "camelCase")]
+#[graphql(name = "CreateServiceAccountInput")]
+pub struct CreateServiceAccountRequest {
+    /// 1 to 63 characters: a lowercase letter, then lowercase letters,
+    /// digits, `-` and `_`. Unique.
+    pub name: String,
+    /// What the service account is for.
+    #[serde(default)]
+    #[graphql(default)]
+    pub description: String,
+}
+
+/// A client secret, as it is known once handed over: when it expires and
+/// was last used. Never the secret, which is not kept.
+#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[serde(rename_all = "camelCase")]
+#[graphql(name = "ClientSecret")]
+pub struct ClientSecretDto {
+    pub id: Uuid,
+    pub created_at: DateTime<Utc>,
+    /// It stops working then: create the next one before.
+    pub expires_at: DateTime<Utc>,
+    /// When it was last exchanged for an access token.
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+impl From<ClientSecretView> for ClientSecretDto {
+    fn from(secret: ClientSecretView) -> Self {
+        Self {
+            id: secret.id,
+            created_at: secret.created_at,
+            expires_at: secret.expires_at,
+            last_used_at: secret.last_used_at,
+        }
+    }
+}
+
+/// A new client secret, with the secret itself: returned this once, since
+/// only its hash is kept.
+// Not `Debug`, so that the secret cannot end up in a log.
+#[derive(Clone, Serialize, SimpleObject)]
+#[serde(rename_all = "camelCase")]
+#[graphql(name = "NewClientSecret")]
+pub struct NewClientSecretDto {
+    /// The secret's id, to revoke it later.
+    pub id: Uuid,
+    /// The OAuth client id: the service account's id.
+    pub client_id: Uuid,
+    /// The OAuth client secret. Keep it in a secret store.
+    pub client_secret: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+impl From<NewClientSecret> for NewClientSecretDto {
+    fn from(new: NewClientSecret) -> Self {
+        Self {
+            id: new.secret.id,
+            client_id: new.service_account_id,
+            client_secret: new.value,
+            created_at: new.secret.created_at,
+            expires_at: new.secret.expires_at,
+        }
+    }
+}
+
+/// Body of `POST /api/v1/service-accounts/{id}/secrets` (`{}` for the
+/// defaults), input of the `createClientSecret` mutation.
+#[derive(Debug, Clone, Default, Deserialize, InputObject)]
+#[serde(rename_all = "camelCase")]
+#[graphql(name = "CreateClientSecretInput")]
+pub struct CreateClientSecretRequest {
+    /// How many days the secret works: 1 to 365, or 90 when left out.
+    pub expires_in_days: Option<u32>,
 }

@@ -8,7 +8,7 @@ use kernel::{Actor, AppError, Authorizer};
 
 /// The names of the features that are on for the caller, by name: what a
 /// client shows or hides. Needs `features:ListEnabledFeatures` on
-/// `features:feature/*`, which every caller has through
+/// `urn:bento::features:feature/*`, which every caller has through
 /// `FeaturesSelfService`.
 ///
 /// Unlike `FeatureFlags`, a store that fails is an error here: a client

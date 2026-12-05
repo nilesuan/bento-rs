@@ -9,7 +9,7 @@ use kernel::{Actor, AppError, Authorizer};
 use crate::{PolicyView, lookup::existing_policy};
 
 /// One policy, with its document. Needs `access:GetPolicy` on
-/// `access:policy/<name>`.
+/// `urn:bento::access:policy/<name>`.
 #[derive(Clone)]
 pub struct GetPolicy {
     authorizer: Arc<dyn Authorizer>,
@@ -47,7 +47,7 @@ mod tests {
         harness
             .put_policy(
                 "TeamPolicies",
-                json!({ "Statement": { "Effect": "Allow", "Action": "access:GetPolicy", "Resource": "access:policy/Team*" } }),
+                json!({ "Statement": { "Effect": "Allow", "Action": "access:GetPolicy", "Resource": "urn:bento::access:policy/Team*" } }),
             )
             .await;
         harness

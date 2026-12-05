@@ -1,0 +1,14 @@
+# The notifications module
+
+These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGENTS.md](../../AGENTS.md), whose rules apply here too. Notifications sends email through an outbox: a module posts an email, and the worker delivers it ([architecture](../../docs/architecture.md#notifications)).
+
+- **Never send from a use case.** Post to the outbox, through the module's own port and a bridge, as identity does. The worker tries each email up to 5 times, waiting longer each time.
+- **A sender says whether a failure is final**, with `DeliveryError::permanent` or `DeliveryError::temporary`, the one exception to rule 6 ([ADR 0034](../../docs/adr/0034-delivery-errors.md)):
+  - a refusal, such as an address the provider rejects, fails the email at once;
+  - an outage, a timeout or a rate limit is tried again;
+  - over an API, a 4xx answer is final, except 408, 420, 425 and 429.
+
+  Keep that rule the same for every sender.
+- **Another provider's API** is a variant of `EmailApi`, and a file in `infrastructure/src/api/`. Test it against `FakeApi` for each answer it can give, as the others are ([send email](../../docs/guides/send-email.md)).
+- **An email's body is a secret** (rule 14), since it may carry a link with a token in it. `Email`'s `Debug` redacts it, and the outbox drops it once the email is sent or given up on. Never log it, not even from the `log` transport, which logs the recipient and the subject.
+- **Each outbox row is read on its own.** A row that cannot be read is marked failed, with its reason, and the rest of the batch goes on; the outbox claims only the channels this build sends.
