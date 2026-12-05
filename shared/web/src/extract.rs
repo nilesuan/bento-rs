@@ -2,9 +2,10 @@
 
 use axum::{
     extract::{
-        FromRequest, FromRequestParts,
-        rejection::{JsonRejection, PathRejection, QueryRejection},
+        FromRequest, FromRequestParts, Request,
+        rejection::{BytesRejection, JsonRejection, PathRejection, QueryRejection},
     },
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use kernel::AppError;
@@ -24,6 +25,24 @@ impl<T: Serialize> IntoResponse for Json<T> {
     }
 }
 
+/// The raw body, as `axum::body::Bytes`, but a body over the route's limit
+/// becomes a 413 problem response (`request.too_large`). Set the limit on
+/// the route with `axum::extract::DefaultBodyLimit::max`; it is 2 MB if
+/// not set.
+#[derive(Debug, Clone, Default)]
+pub struct Bytes(pub axum::body::Bytes);
+
+impl<S: Send + Sync> FromRequest<S> for Bytes {
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        axum::body::Bytes::from_request(request, state)
+            .await
+            .map(Self)
+            .map_err(ApiError::from)
+    }
+}
+
 /// `axum::extract::Path`, but a malformed segment becomes a 422 problem response.
 #[derive(Debug, Clone, Copy, Default, FromRequestParts)]
 #[from_request(via(axum::extract::Path), rejection(ApiError))]
@@ -36,10 +55,23 @@ pub struct Query<T>(pub T);
 
 impl From<JsonRejection> for ApiError {
     fn from(rejection: JsonRejection) -> Self {
-        Self(AppError::validation(
-            "request.invalid_body",
-            rejection.body_text(),
-        ))
+        Self(body_error(rejection.status(), rejection.body_text()))
+    }
+}
+
+impl From<BytesRejection> for ApiError {
+    fn from(rejection: BytesRejection) -> Self {
+        Self(body_error(rejection.status(), rejection.body_text()))
+    }
+}
+
+/// A body over the limit is `request.too_large` (413); any other problem
+/// with it is `request.invalid_body` (422).
+fn body_error(status: StatusCode, text: String) -> AppError {
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        AppError::too_large("request.too_large", "the request body is too large")
+    } else {
+        AppError::validation("request.invalid_body", text)
     }
 }
 

@@ -10,14 +10,16 @@ publish.workspace = true
 
 [dependencies]
 kernel.workspace = true
+platform.workspace = true
 access-domain.workspace = true
-users-contracts.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 sqlx.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+kernel = { workspace = true, features = ["testing"] }
+platform = { workspace = true, features = ["testing"] }
 serde_json.workspace = true
 tokio.workspace = true
 

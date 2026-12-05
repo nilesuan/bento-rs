@@ -22,6 +22,18 @@ body:
         - Who may do it: the customer, or staff whose policies allow `orders:CancelOrder`; anyone else gets 404
     validations:
       required: true
+  - type: dropdown
+    id: release
+    attributes:
+      label: Release
+      description: How users get it once it is deployed. Behind a feature, it is off until an admin turns it on (AGENTS.md, rule 15).
+      options:
+        - Behind a feature, off until an admin turns it on
+        - For everyone, as soon as it is deployed
+        - Nothing users can see changes
+      default: 0
+    validations:
+      required: true
   - type: textarea
     id: context
     attributes:

@@ -1,33 +1,66 @@
 use std::sync::Arc;
 
-use access_application::{AccessPorts, AccessUseCases};
-use access_domain::{Catalog, PolicyRepository, PolicySource, RoleRepository};
-use access_infrastructure::{InMemoryAccessStore, PgAccessStore, UsersKnownUsers};
+use access_application::{AccessGrantsService, AccessPorts, AccessUseCases};
+use access_domain::{
+    Catalog, GrantRepository, GroupRepository, PolicyRepository, PolicySource, RoleRepository,
+};
+use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
 use anyhow::Context;
 use chrono::TimeDelta;
-use identity_application::{IdentityPorts, IdentityUseCases, SessionSettings};
+use features_application::FeaturesUseCases;
+use features_domain::{FeatureCatalog, FeatureStore};
+use features_infrastructure::{InMemoryFeatureStore, PgFeatureStore};
+use files_application::FilesUseCases;
+use files_domain::{BlobStore, FileRepository};
+use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepository};
+use identity_application::{
+    IdentityPorts, IdentityUseCases, MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, ProviderPorts,
+    ServiceAccountDirectoryService, SessionSettings,
+};
 use identity_domain::{
-    CredentialRepository, OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository,
+    ClientSecretRepository, CredentialRepository, ExternalIdentityRepository,
+    OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository, RevokedTokens,
+    ServiceAccountRepository,
 };
 use identity_infrastructure::{
-    Argon2PasswordHasher, InMemoryCredentialRepository, InMemoryOneTimeTokenRepository,
-    InMemoryRefreshTokenRepository, JwtAccessTokens, NotificationsIdentityMailer,
-    PgCredentialRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository, UsersAccounts,
+    Argon2PasswordHasher, EmailIdentityMailer, InMemoryCredentialRepository,
+    InMemoryExternalIdentityRepository, InMemoryOneTimeTokenRepository,
+    InMemoryRefreshTokenRepository, InMemoryRevokedTokens, InMemoryServiceAccountStore,
+    JwtAccessTokens, OidcSettings, OidcTokens, PgCredentialRepository,
+    PgExternalIdentityRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository,
+    PgServiceAccountStore, RedisRevokedTokens,
 };
-use kernel::Clock;
+use jobs_application::JobsUseCases;
+use jobs_domain::{DeadJobRepository, JobCatalog, JobQueue};
+use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue, PgDeadJobRepository};
+use kernel::{Clock, FeatureFlags, Jobs};
 use notifications_application::{NotificationsUseCases, NotifierService};
 use notifications_contracts::Notifier;
 use notifications_domain::{EmailSender, NotificationRepository};
 use notifications_infrastructure::{InMemoryNotificationRepository, PgNotificationRepository};
 use orders_application::OrdersUseCases;
 use orders_domain::{CustomerDirectory, OrderRepository};
-use orders_infrastructure::{InMemoryOrderRepository, PgOrderRepository, UsersCustomerDirectory};
-use platform::config::Config;
-use sqlx::{PgPool, migrate::Migrator};
+use orders_infrastructure::{CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository};
+use platform::{
+    cache::{Cache, MemoryCache, RedisCache},
+    config::{AuthConfig, Config},
+    database::Database,
+    resources::Resources,
+};
+use sqlx::migrate::Migrator;
 use users_application::{UserDirectoryService, UserRegistryService, UsersUseCases};
 use users_contracts::{UserDirectory, UserRegistry};
 use users_domain::UserRepository;
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
+
+use crate::{
+    bridges::{
+        access::UsersAndServiceAccounts,
+        identity::{AccessPrincipalGrants, NotificationsEmailOutbox, UsersAccounts},
+        orders::UsersCustomerDirectory,
+    },
+    jobs::{Handlers, TracedJobs},
+};
 
 /// Every module's use cases, wired to concrete adapters.
 ///
@@ -37,9 +70,14 @@ use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
 pub struct Modules {
     pub users: UsersUseCases,
     pub orders: OrdersUseCases,
+    pub files: FilesUseCases,
+    pub features: FeaturesUseCases,
     pub notifications: NotificationsUseCases,
     pub access: AccessUseCases,
     pub identity: IdentityUseCases,
+    pub jobs: JobsUseCases,
+    /// The handler of each kind of job, for the worker.
+    pub job_handlers: Handlers,
     /// The users module's contract, for the command line (`bento grant-role`).
     pub user_directory: Arc<dyn UserDirectory>,
 }
@@ -51,121 +89,279 @@ pub struct Modules {
 pub fn catalog() -> anyhow::Result<Catalog> {
     Catalog::new([
         access_domain::authorization::MODULE_ACCESS,
+        identity_domain::authorization::MODULE_ACCESS,
         users_domain::authorization::MODULE_ACCESS,
         orders_domain::authorization::MODULE_ACCESS,
+        files_domain::authorization::MODULE_ACCESS,
+        features_domain::authorization::MODULE_ACCESS,
+        jobs_domain::authorization::MODULE_ACCESS,
     ])
+    .and_then(|catalog| catalog.retiring(RETIRED_BUILT_IN_POLICIES))
     .map_err(anyhow::Error::msg)
     .context("the modules' authorization declarations are inconsistent")
 }
 
-/// What the modules take from the configuration. Not `Debug`: it holds
+/// The built-in policies that the code no longer ships, by name, never to
+/// be reused. The next start detaches each from every role, group and
+/// principal, and deletes it. A built-in policy that is in neither the
+/// modules nor this list is left as it is, since a newer release may have
+/// installed it. Removing a module, or a policy from one: list its built-in
+/// policies here.
+pub const RETIRED_BUILT_IN_POLICIES: &[&str] = &[];
+
+/// Every feature that the modules are releasing, each off until an admin
+/// turns it on. Adding a module with features: add its `features::FEATURES`
+/// here.
+pub fn feature_catalog() -> anyhow::Result<FeatureCatalog> {
+    FeatureCatalog::new(orders_domain::features::FEATURES.iter().copied())
+        .map_err(anyhow::Error::msg)
+        .context("the modules' feature declarations are inconsistent")
+}
+
+/// Every kind of job that the modules run in the background. Adding a
+/// module with jobs: add its `jobs::JOBS` here, and its `job_handlers()` in
+/// `Modules::wire`.
+pub fn job_catalog() -> anyhow::Result<JobCatalog> {
+    JobCatalog::new(files_domain::jobs::JOBS.iter().copied())
+        .map_err(anyhow::Error::msg)
+        .context("the modules' job declarations are inconsistent")
+}
+
+/// What the modules take from the configuration. Not `Debug`: it may hold
 /// the JWT secret.
 #[derive(Clone)]
 pub struct Settings {
-    pub sessions: SessionSettings,
-    /// Signs access tokens. At least 32 bytes.
-    pub jwt_secret: String,
-    pub jwt_issuer: String,
+    /// Who keeps the accounts.
+    pub authentication: Authentication,
     /// The web app that links in emails point to.
     pub web_url: String,
 }
 
+/// Who keeps the accounts, and signs the tokens that callers send
+/// (`AUTH_PROVIDER`).
+#[derive(Clone)]
+pub enum Authentication {
+    /// This server: people sign up and in with a password, and it signs
+    /// their access tokens.
+    Builtin {
+        sessions: SessionSettings,
+        /// Signs access tokens. At least 32 bytes.
+        jwt_secret: String,
+        jwt_issuer: String,
+    },
+    /// An identity provider, whose tokens are checked over OpenID Connect.
+    Provider(OidcSettings),
+}
+
+/// `AUTH_ACCESS_TOKEN_TTL_SECS`, at most [`MAX_ACCESS_TOKEN_TTL`]: a token
+/// that lived longer would outlast its revocation (ADR 0026).
+fn access_token_ttl(duration: std::time::Duration) -> anyhow::Result<TimeDelta> {
+    let ttl = TimeDelta::from_std(duration)
+        .ok()
+        .filter(|ttl| *ttl <= MAX_ACCESS_TOKEN_TTL);
+    ttl.with_context(|| {
+        format!(
+            "AUTH_ACCESS_TOKEN_TTL_SECS may be at most {}: a revoked access token is refused \
+             for that long, and no longer",
+            MAX_ACCESS_TOKEN_TTL.num_seconds()
+        )
+    })
+}
+
+/// `AUTH_REFRESH_TOKEN_TTL_SECS`, at most [`MAX_REFRESH_TOKEN_TTL`], so
+/// that the expiry of a new session's token is always a date.
+fn refresh_token_ttl(duration: std::time::Duration) -> anyhow::Result<TimeDelta> {
+    let ttl = TimeDelta::from_std(duration)
+        .ok()
+        .filter(|ttl| *ttl <= MAX_REFRESH_TOKEN_TTL);
+    ttl.with_context(|| {
+        format!(
+            "AUTH_REFRESH_TOKEN_TTL_SECS may be at most {} (ten years)",
+            MAX_REFRESH_TOKEN_TTL.num_seconds()
+        )
+    })
+}
+
 impl Settings {
     pub fn from_config(config: &Config) -> anyhow::Result<Self> {
-        let ttl = |duration, name| {
-            TimeDelta::from_std(duration).with_context(|| format!("{name} is too large"))
+        let authentication = match &config.auth {
+            AuthConfig::Builtin(auth) => Authentication::Builtin {
+                sessions: SessionSettings {
+                    access_token_ttl: access_token_ttl(auth.access_token_ttl)?,
+                    refresh_token_ttl: refresh_token_ttl(auth.refresh_token_ttl)?,
+                },
+                jwt_secret: auth.jwt_secret.clone().context(
+                    "missing required environment variable AUTH_JWT_SECRET: every command but \
+                     `migrate` signs or checks access tokens",
+                )?,
+                jwt_issuer: auth.jwt_issuer.clone(),
+            },
+            AuthConfig::Oidc(oidc) => Authentication::Provider(OidcSettings {
+                issuer: oidc.issuer.clone(),
+                audience: oidc.audience.clone(),
+                audience_claim: oidc.audience_claim.clone(),
+                subject_claim: oidc.subject_claim.clone(),
+                email_claim: oidc.email_claim.clone(),
+                email_verified_claim: oidc.email_verified_claim.clone(),
+                name_claim: oidc.name_claim.clone(),
+                jwks_url: oidc.jwks_url.clone(),
+            }),
         };
         Ok(Self {
-            sessions: SessionSettings {
-                access_token_ttl: ttl(config.auth.access_token_ttl, "AUTH_ACCESS_TOKEN_TTL_SECS")?,
-                refresh_token_ttl: ttl(
-                    config.auth.refresh_token_ttl,
-                    "AUTH_REFRESH_TOKEN_TTL_SECS",
-                )?,
-            },
-            jwt_secret: config.auth.jwt_secret.clone(),
-            jwt_issuer: config.auth.jwt_issuer.clone(),
+            authentication,
             web_url: config.http.web_url.clone(),
         })
     }
 
-    /// For tests and demos. The secret is public: never use it to serve
-    /// real users.
+    /// For tests and demos: this server keeps the accounts, and signs
+    /// tokens with a secret that is public. Never use it to serve real
+    /// users.
     pub fn for_tests() -> Self {
         Self {
-            sessions: SessionSettings::default(),
-            jwt_secret: "a public secret, for tests and demos only".to_owned(),
-            jwt_issuer: "bento".to_owned(),
+            authentication: Authentication::Builtin {
+                sessions: SessionSettings::default(),
+                jwt_secret: "a public secret, for tests and demos only".to_owned(),
+                jwt_issuer: "bento".to_owned(),
+            },
             web_url: "http://localhost:3000".to_owned(),
+        }
+    }
+
+    /// The same settings, with `provider` keeping the accounts.
+    pub fn with_provider(self, provider: OidcSettings) -> Self {
+        Self {
+            authentication: Authentication::Provider(provider),
+            ..self
         }
     }
 }
 
-/// The adapters behind the ports that have more than one implementation.
+/// The adapters behind the ports that have more than one implementation,
+/// and the caches of the modules that use one.
 struct Adapters {
     users: Arc<dyn UserRepository>,
     orders: Arc<dyn OrderRepository>,
+    orders_cache: Arc<dyn Cache>,
+    files: Arc<dyn FileRepository>,
+    blobs: Arc<dyn BlobStore>,
+    features: Arc<dyn FeatureStore>,
     notifications: Arc<dyn NotificationRepository>,
     email: Arc<dyn EmailSender>,
     policies: Arc<dyn PolicyRepository>,
     roles: Arc<dyn RoleRepository>,
+    groups: Arc<dyn GroupRepository>,
+    grants: Arc<dyn GrantRepository>,
     policy_source: Arc<dyn PolicySource>,
     credentials: Arc<dyn CredentialRepository>,
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
     passwords: Arc<dyn PasswordHasher>,
+    external_identities: Arc<dyn ExternalIdentityRepository>,
+    service_accounts: Arc<dyn ServiceAccountRepository>,
+    client_secrets: Arc<dyn ClientSecretRepository>,
+    revoked_tokens: Arc<dyn RevokedTokens>,
+    job_queue: Arc<dyn JobQueue>,
+    dead_jobs: Arc<dyn DeadJobRepository>,
 }
 
 impl Modules {
-    /// Production wiring: Postgres stores, Argon2 with the recommended
-    /// settings, and `email` to send email. Installs the built-in roles and
+    /// Production wiring: each module's Postgres stores on its database,
+    /// and its cache, from `resources`; revoked access tokens on the
+    /// identity module's cache server, or in memory without one; Argon2
+    /// with the recommended settings, `email` to send email, `blobs` to
+    /// keep file contents and `job_queue` for jobs to wait in (dead jobs
+    /// stay in the jobs module's database). Installs the built-in roles and
     /// policies, so the migrations must have run.
     pub async fn postgres(
-        pool: PgPool,
+        resources: &Resources,
         email: Arc<dyn EmailSender>,
+        blobs: Arc<dyn BlobStore>,
+        job_queue: Arc<dyn JobQueue>,
         settings: &Settings,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
-        let access = PgAccessStore::new(pool.clone());
+        let database =
+            |module: &str| -> anyhow::Result<Database> { Ok(resources.module(module)?.database) };
+        let access = PgAccessStore::new(database("access")?);
+        let identity = database("identity")?;
+        let service_accounts = PgServiceAccountStore::new(identity.clone());
         let adapters = Adapters {
-            users: Arc::new(PgUserRepository::new(pool.clone())),
-            orders: Arc::new(PgOrderRepository::new(pool.clone())),
-            notifications: Arc::new(PgNotificationRepository::new(pool.clone())),
+            users: Arc::new(PgUserRepository::new(database("users")?)),
+            orders: Arc::new(PgOrderRepository::new(database("orders")?)),
+            orders_cache: resources.module("orders")?.cache,
+            files: Arc::new(PgFileRepository::new(database("files")?)),
+            blobs,
+            features: Arc::new(PgFeatureStore::new(database("features")?)),
+            notifications: Arc::new(PgNotificationRepository::new(database("notifications")?)),
             email,
             policies: Arc::new(access.clone()),
             roles: Arc::new(access.clone()),
+            groups: Arc::new(access.clone()),
+            grants: Arc::new(access.clone()),
             policy_source: Arc::new(access),
-            credentials: Arc::new(PgCredentialRepository::new(pool.clone())),
-            refresh_tokens: Arc::new(PgRefreshTokenRepository::new(pool.clone())),
-            one_time_tokens: Arc::new(PgOneTimeTokenRepository::new(pool)),
+            credentials: Arc::new(PgCredentialRepository::new(identity.clone())),
+            refresh_tokens: Arc::new(PgRefreshTokenRepository::new(identity.clone())),
+            one_time_tokens: Arc::new(PgOneTimeTokenRepository::new(identity.clone())),
             passwords: Arc::new(Argon2PasswordHasher::recommended()),
+            external_identities: Arc::new(PgExternalIdentityRepository::new(identity)),
+            service_accounts: Arc::new(service_accounts.clone()),
+            client_secrets: Arc::new(service_accounts),
+            revoked_tokens: revoked_tokens(resources.module("identity")?.cache_server, &*clock)
+                .await,
+            job_queue,
+            dead_jobs: Arc::new(PgDeadJobRepository::new(database("jobs")?)),
         };
         Self::wire(adapters, settings, clock).await
     }
 
-    /// Everything in memory, with [`Settings::for_tests`] and the cheapest
-    /// password hashing: for tests, and for trying the API without a
-    /// database. Every email goes to `email` once delivered.
+    /// Everything in memory, file contents included, with
+    /// [`Settings::for_tests`] and the cheapest password hashing: for tests,
+    /// and for trying the API without a database. Every email goes to
+    /// `email` once delivered.
     pub async fn in_memory(email: Arc<dyn EmailSender>, clock: Arc<dyn Clock>) -> Self {
+        Self::in_memory_with(&Settings::for_tests(), email, clock)
+            .await
+            .expect("the in-memory modules start")
+    }
+
+    /// Everything in memory, as [`Modules::in_memory`], with `settings`,
+    /// such as an identity provider's. Fails if the provider cannot be
+    /// reached.
+    pub async fn in_memory_with(
+        settings: &Settings,
+        email: Arc<dyn EmailSender>,
+        clock: Arc<dyn Clock>,
+    ) -> anyhow::Result<Self> {
         let access = InMemoryAccessStore::default();
+        let service_accounts = InMemoryServiceAccountStore::default();
         let credentials = InMemoryCredentialRepository::default();
         let refresh = InMemoryRefreshTokenRepository::default();
         let adapters = Adapters {
             users: Arc::new(InMemoryUserRepository::default()),
             orders: Arc::new(InMemoryOrderRepository::default()),
+            orders_cache: Arc::new(MemoryCache::default()),
+            files: Arc::new(InMemoryFileRepository::default()),
+            blobs: Arc::new(InMemoryBlobStore::default()),
+            features: Arc::new(InMemoryFeatureStore::default()),
             notifications: Arc::new(InMemoryNotificationRepository::default()),
             email,
             policies: Arc::new(access.clone()),
             roles: Arc::new(access.clone()),
+            groups: Arc::new(access.clone()),
+            grants: Arc::new(access.clone()),
             policy_source: Arc::new(access),
             credentials: Arc::new(credentials.clone()),
             refresh_tokens: Arc::new(refresh.clone()),
             one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::new(credentials, refresh)),
             passwords: Arc::new(Argon2PasswordHasher::insecure_fast()),
+            external_identities: Arc::new(InMemoryExternalIdentityRepository::default()),
+            service_accounts: Arc::new(service_accounts.clone()),
+            client_secrets: Arc::new(service_accounts),
+            revoked_tokens: Arc::new(InMemoryRevokedTokens::default()),
+            job_queue: Arc::new(InMemoryJobQueue::default()),
+            dead_jobs: Arc::new(InMemoryDeadJobRepository::default()),
         };
-        Self::wire(adapters, &Settings::for_tests(), clock)
-            .await
-            .expect("the in-memory modules start")
+        Self::wire(adapters, settings, clock).await
     }
 
     async fn wire(
@@ -173,7 +369,11 @@ impl Modules {
         settings: &Settings,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
-        // notifications: other modules queue messages through its contract.
+        // Modules never depend on each other: where one needs another, a
+        // bridge (crate::bridges) answers its port with the other's contract.
+
+        // notifications: bridges queue other modules' messages through its
+        // contract.
         let notifications =
             NotificationsUseCases::new(adapters.notifications, adapters.email, clock.clone());
         let notifier: Arc<dyn Notifier> =
@@ -183,13 +383,21 @@ impl Modules {
             Arc::new(UserDirectoryService::new(adapters.users.clone()));
 
         // access: its authorizer decides what callers may do, in every
-        // module. It checks that users exist through the users contract.
+        // module. Roles, groups and policies go to the users module's users
+        // and the identity module's service accounts, through a bridge.
+        let service_account_directory = Arc::new(ServiceAccountDirectoryService::new(
+            adapters.service_accounts.clone(),
+        ));
         let access = AccessUseCases::new(
             AccessPorts {
                 policies: adapters.policies,
                 roles: adapters.roles,
+                groups: adapters.groups,
                 source: adapters.policy_source,
-                users: Arc::new(UsersKnownUsers::new(user_directory.clone())),
+                principals: Arc::new(UsersAndServiceAccounts::new(
+                    user_directory.clone(),
+                    service_account_directory,
+                )),
                 clock: clock.clone(),
             },
             catalog()?,
@@ -207,58 +415,238 @@ impl Modules {
                 "built-in roles and policies brought in step with the code"
             );
         }
+        if !installed.unknown.is_empty() {
+            tracing::warn!(
+                unknown = ?installed.unknown,
+                "built-in roles and policies that this build does not know are left as they \
+                 are: a newer build made them. If the code dropped them, retire them by name \
+                 (RETIRED_BUILT_IN_POLICIES, access_domain::authorization::RETIRED_ROLES)"
+            );
+        }
+        if !installed.stale.is_empty() {
+            tracing::warn!(
+                stale = ?installed.stale,
+                "stored policies name actions, resources or keys that no module declares any \
+                 more, so a statement in them may never apply: fix or delete them"
+            );
+        }
         let authorizer = access.authorizer.clone();
+
+        // jobs: modules queue work through kernel::Jobs, which this module
+        // implements; the server's worker runs each job with the handler
+        // its module gives.
+        let jobs = JobsUseCases::new(
+            authorizer.clone(),
+            adapters.job_queue,
+            adapters.dead_jobs,
+            job_catalog()?,
+            clock.clone(),
+        );
+        let queue: Arc<dyn Jobs> = Arc::new(TracedJobs::new(jobs.enqueue_job.clone()));
+
+        // features: who each feature is on for. Modules ask through
+        // kernel::FeatureFlags, so none of them depends on this one.
+        let features = FeaturesUseCases::new(
+            authorizer.clone(),
+            adapters.features,
+            feature_catalog()?,
+            clock.clone(),
+        );
+        let flags: Arc<dyn FeatureFlags> = features.flags.clone();
 
         // users
         let users = UsersUseCases::new(authorizer.clone(), adapters.users, clock.clone());
         let user_registry: Arc<dyn UserRegistry> =
             Arc::new(UserRegistryService::new(users.register_user.clone()));
 
-        // orders: its CustomerDirectory port is answered through the users contract.
-        let customers: Arc<dyn CustomerDirectory> =
-            Arc::new(UsersCustomerDirectory::new(user_directory.clone()));
-        let orders = OrdersUseCases::new(authorizer, adapters.orders, customers, clock.clone());
-
-        // identity: users and notifications, each through its contract.
-        let access_tokens =
-            JwtAccessTokens::new(settings.jwt_secret.as_bytes(), &settings.jwt_issuer)
-                .context("invalid AUTH_JWT_SECRET")?;
-        let identity = IdentityUseCases::new(
-            &IdentityPorts {
-                credentials: adapters.credentials,
-                refresh_tokens: adapters.refresh_tokens,
-                one_time_tokens: adapters.one_time_tokens,
-                passwords: adapters.passwords,
-                access_tokens: Arc::new(access_tokens),
-                accounts: Arc::new(UsersAccounts::new(user_directory.clone(), user_registry)),
-                mailer: Arc::new(NotificationsIdentityMailer::new(
-                    notifier,
-                    &settings.web_url,
-                )),
-                clock,
-            },
-            settings.sessions,
+        // orders: its customers are the users module's users, through a
+        // bridge, and the ones it finds are remembered in its cache.
+        let customers: Arc<dyn CustomerDirectory> = Arc::new(CachedCustomerDirectory::new(
+            Arc::new(UsersCustomerDirectory::new(user_directory.clone())),
+            adapters.orders_cache,
+        ));
+        let orders = OrdersUseCases::new(
+            authorizer.clone(),
+            flags,
+            adapters.orders,
+            customers,
+            clock.clone(),
         );
+
+        // files: records and contents, each behind its own port; contents
+        // are removed by a job.
+        let files = FilesUseCases::new(
+            authorizer.clone(),
+            adapters.files,
+            adapters.blobs,
+            queue,
+            clock.clone(),
+        );
+        let mut job_handlers = Handlers::default();
+        job_handlers.add(files.job_handlers())?;
+        job_handlers.check(&jobs.catalog)?;
+
+        // identity: its accounts are the users module's users, its emails
+        // go to the notifications module's outbox, and a deleted service
+        // account's grants are taken away by the access module, through
+        // bridges. It keeps the accounts, or an identity provider does.
+        let grants = Arc::new(AccessPrincipalGrants::new(Arc::new(
+            AccessGrantsService::new(adapters.grants),
+        )));
+        let accounts = Arc::new(UsersAccounts::new(user_directory.clone(), user_registry));
+        let identity = match &settings.authentication {
+            Authentication::Builtin {
+                sessions,
+                jwt_secret,
+                jwt_issuer,
+            } => {
+                let access_tokens = JwtAccessTokens::new(jwt_secret.as_bytes(), jwt_issuer)
+                    .context("invalid AUTH_JWT_SECRET")?;
+                IdentityUseCases::new(
+                    &IdentityPorts {
+                        credentials: adapters.credentials,
+                        refresh_tokens: adapters.refresh_tokens,
+                        one_time_tokens: adapters.one_time_tokens,
+                        passwords: adapters.passwords,
+                        access_tokens: Arc::new(access_tokens),
+                        accounts,
+                        mailer: Arc::new(EmailIdentityMailer::new(
+                            Arc::new(NotificationsEmailOutbox::new(notifier)),
+                            &settings.web_url,
+                        )),
+                        authorizer,
+                        service_accounts: adapters.service_accounts,
+                        client_secrets: adapters.client_secrets,
+                        grants,
+                        revoked_tokens: adapters.revoked_tokens,
+                        clock,
+                    },
+                    *sessions,
+                )
+            }
+            Authentication::Provider(provider) => {
+                let tokens = OidcTokens::discover(provider.clone())
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "setting up the identity provider {} (AUTH_OIDC_ISSUER)",
+                            provider.issuer
+                        )
+                    })?;
+                tracing::info!(
+                    issuer = %provider.issuer,
+                    "the identity provider keeps the accounts"
+                );
+                IdentityUseCases::with_provider(&ProviderPorts {
+                    tokens: Arc::new(tokens),
+                    identities: adapters.external_identities,
+                    accounts,
+                    clock,
+                })
+            }
+        };
 
         Ok(Self {
             users,
             orders,
+            files,
+            features,
             notifications,
             access,
             identity,
+            jobs,
+            job_handlers,
             user_directory,
         })
     }
 }
 
-/// Every module's migrations, in the order they run. Modules share no
-/// tables, so the order does not matter.
-pub fn migrators() -> [&'static Migrator; 5] {
+/// The list of revoked access tokens (ADR 0026): on the identity module's
+/// cache server, which every instance shares, or in this process's memory
+/// when there is none, which begins as the process starts. Warns when the
+/// server may evict entries, which would let revoked tokens back in.
+async fn revoked_tokens(
+    cache_server: Option<RedisCache>,
+    clock: &dyn Clock,
+) -> Arc<dyn RevokedTokens> {
+    let Some(server) = cache_server else {
+        tracing::info!(
+            "revoked access tokens are kept in this process: with more than one instance, \
+             set CACHE_URL or IDENTITY_CACHE_URL so that every instance refuses them"
+        );
+        return Arc::new(InMemoryRevokedTokens::starting_at(clock.now()));
+    };
+    match server.eviction_policy().await.as_deref() {
+        None | Some("noeviction") => {}
+        Some(policy) => tracing::warn!(
+            policy,
+            "the identity module's cache server may evict keys when it runs out of memory, \
+             and a revoked access token whose entry is evicted works again until it expires: \
+             set maxmemory-policy to noeviction, or give the module a server of its own \
+             (IDENTITY_CACHE_URL)"
+        ),
+    }
+    Arc::new(RedisRevokedTokens::new(server))
+}
+
+/// Every module, by name, with its migrations, in the order they run.
+/// Modules share no tables, so the order does not matter.
+///
+/// A module's name is its schema, and what its own settings start with:
+/// `FILES_DATABASE_URL`, `FILES_CACHE_URL`. Adding a module: add it here.
+pub fn migrations() -> [(&'static str, &'static Migrator); 8] {
     [
-        &users_infrastructure::MIGRATOR,
-        &orders_infrastructure::MIGRATOR,
-        &notifications_infrastructure::MIGRATOR,
-        &access_infrastructure::MIGRATOR,
-        &identity_infrastructure::MIGRATOR,
+        ("users", &users_infrastructure::MIGRATOR),
+        ("orders", &orders_infrastructure::MIGRATOR),
+        ("files", &files_infrastructure::MIGRATOR),
+        ("features", &features_infrastructure::MIGRATOR),
+        ("notifications", &notifications_infrastructure::MIGRATOR),
+        ("access", &access_infrastructure::MIGRATOR),
+        ("identity", &identity_infrastructure::MIGRATOR),
+        ("jobs", &jobs_infrastructure::MIGRATOR),
     ]
+}
+
+/// The name of every module, for the configuration to find each one's
+/// database and cache. A `Vec`, so that only `migrations()` says how many
+/// modules there are.
+pub fn module_names() -> Vec<&'static str> {
+    migrations().iter().map(|(name, _)| *name).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn an_access_token_may_live_an_hour_at_most() {
+        assert_eq!(
+            access_token_ttl(Duration::from_secs(900)).unwrap(),
+            TimeDelta::minutes(15)
+        );
+        assert_eq!(
+            access_token_ttl(Duration::from_secs(3600)).unwrap(),
+            MAX_ACCESS_TOKEN_TTL
+        );
+        let err = access_token_ttl(Duration::from_secs(3601)).unwrap_err();
+        assert!(err.to_string().contains("at most 3600"), "{err}");
+    }
+
+    #[test]
+    fn a_session_may_last_ten_years_at_most() {
+        assert_eq!(
+            refresh_token_ttl(Duration::from_secs(2_592_000)).unwrap(),
+            TimeDelta::days(30)
+        );
+        assert_eq!(
+            refresh_token_ttl(MAX_REFRESH_TOKEN_TTL.to_std().unwrap()).unwrap(),
+            MAX_REFRESH_TOKEN_TTL
+        );
+        for secs in [315_360_001, 9_999_999_999_999, u64::MAX] {
+            let err = refresh_token_ttl(Duration::from_secs(secs)).unwrap_err();
+            assert!(err.to_string().contains("at most 315360000"), "{err}");
+        }
+    }
 }

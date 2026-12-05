@@ -1,8 +1,8 @@
-use async_graphql::{Context, Object, Result};
-use kernel::{ErrorKind, PageRequest};
+use async_graphql::{Context, Object, Result, connection::Connection};
+use kernel::ErrorKind;
 use orders_application::OrdersUseCases;
 use uuid::Uuid;
-use web::{graphql_actor, graphql_error};
+use web::{connection, graphql_actor, graphql_error, graphql_page};
 
 use crate::dto::{OrderDto, PlaceOrderRequest};
 
@@ -34,24 +34,28 @@ impl OrdersQuery {
         }
     }
 
-    /// A customer's orders, oldest first: yours when `customerId` is left
-    /// out. Another customer's orders need a policy that allows
-    /// `orders:ListOrders` for them.
+    /// A customer's orders, newest first, a page at a time: yours when
+    /// `customerId` is left out. Another customer's orders need a policy
+    /// that allows `orders:ListOrders` for them. Pages hold the `first`
+    /// orders (20, at most 100), older than the order `after` names, or the
+    /// `last` ones, newer than the order `before` names.
     async fn orders(
         &self,
         ctx: &Context<'_>,
         customer_id: Option<Uuid>,
-        limit: Option<u32>,
-        offset: Option<u32>,
-    ) -> Result<Vec<OrderDto>> {
-        let page = PageRequest::new(limit, offset).map_err(graphql_error)?;
+        first: Option<i32>,
+        after: Option<String>,
+        last: Option<i32>,
+        before: Option<String>,
+    ) -> Result<Connection<String, OrderDto>> {
+        let page = graphql_page(first, after, last, before)?;
         let orders = self
             .use_cases
             .list_customer_orders
             .execute(graphql_actor(ctx), customer_id, page)
             .await
             .map_err(graphql_error)?;
-        Ok(orders.into_iter().map(OrderDto::from).collect())
+        Ok(connection(orders))
     }
 }
 
@@ -86,6 +90,20 @@ impl OrdersMutation {
         let order = self
             .use_cases
             .cancel_order
+            .execute(graphql_actor(ctx), id)
+            .await
+            .map_err(graphql_error)?;
+        Ok(order.into())
+    }
+
+    /// Places the same order again for you: a new order with the total of
+    /// one you may read (`orders:GetOrder`, then `orders:PlaceOrder`). While
+    /// the `orders:Reorder` feature is off for you, it fails with
+    /// `NOT_FOUND`, as if it did not exist.
+    async fn reorder(&self, ctx: &Context<'_>, id: Uuid) -> Result<OrderDto> {
+        let order = self
+            .use_cases
+            .reorder
             .execute(graphql_actor(ctx), id)
             .await
             .map_err(graphql_error)?;

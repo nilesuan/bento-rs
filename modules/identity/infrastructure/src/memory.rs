@@ -9,8 +9,9 @@ use std::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use identity_domain::{
-    Credential, CredentialRepository, IdentityError, OneTimeToken, OneTimeTokenRepository,
-    PasswordHash, RefreshToken, RefreshTokenRepository, SessionId, TokenHash, TokenPurpose,
+    Credential, CredentialRepository, ExternalIdentity, ExternalIdentityRepository, IdentityError,
+    OneTimeToken, OneTimeTokenRepository, PasswordHash, RefreshToken, RefreshTokenRepository,
+    SessionId, TokenHash, TokenPurpose,
 };
 use kernel::AppError;
 use uuid::Uuid;
@@ -96,12 +97,24 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
         Ok(())
     }
 
-    async fn revoke_all(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
-        lock(&self.tokens)
+    async fn revoke_all(
+        &self,
+        user_id: Uuid,
+        at: DateTime<Utc>,
+        issued_since: DateTime<Utc>,
+    ) -> Result<Vec<SessionId>, AppError> {
+        let mut sessions = Vec::new();
+        let mut tokens = lock(&self.tokens);
+        for token in tokens
             .values_mut()
             .filter(|token| token.user_id() == user_id)
-            .for_each(|token| token.revoke(at));
-        Ok(())
+        {
+            token.revoke(at);
+            if token.issued_at() >= issued_since && !sessions.contains(&token.session_id()) {
+                sessions.push(token.session_id());
+            }
+        }
+        Ok(sessions)
     }
 }
 
@@ -199,5 +212,27 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
                 token.mark_used(at);
             });
         Ok(())
+    }
+}
+
+/// [`ExternalIdentityRepository`] kept in memory.
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryExternalIdentityRepository {
+    links: Shared<ExternalIdentity, Uuid>,
+}
+
+#[async_trait]
+impl ExternalIdentityRepository for InMemoryExternalIdentityRepository {
+    async fn find(&self, identity: &ExternalIdentity) -> Result<Option<Uuid>, AppError> {
+        Ok(lock(&self.links).get(identity).copied())
+    }
+
+    async fn link(
+        &self,
+        identity: &ExternalIdentity,
+        user_id: Uuid,
+        _at: DateTime<Utc>,
+    ) -> Result<Uuid, AppError> {
+        Ok(*lock(&self.links).entry(identity.clone()).or_insert(user_id))
     }
 }

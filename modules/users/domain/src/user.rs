@@ -44,8 +44,14 @@ pub struct User {
 
 impl User {
     pub fn register(email: Email, name: UserName, now: DateTime<Utc>) -> Self {
+        Self::register_with_id(UserId::generate(), email, name, now)
+    }
+
+    /// Registers a user under an id the caller chose, such as one derived
+    /// from an identity provider's user, instead of a new one.
+    pub fn register_with_id(id: UserId, email: Email, name: UserName, now: DateTime<Utc>) -> Self {
         Self {
-            id: UserId::generate(),
+            id,
             email,
             name,
             created_at: now,

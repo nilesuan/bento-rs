@@ -2,6 +2,9 @@
 
 - Status: accepted
 - Date: 2026-12-04
+- Extended by [0012](0012-module-resources.md): a module may have a database of its own, and reads may go to a replica
+- Amended by [0027](0027-merged-means-on-the-default-branch.md): a migration is append-only once it is on the default branch
+- Amended by [0028](0028-uuid-primary-keys.md): every table's primary key is made of UUIDs
 
 ## Context
 

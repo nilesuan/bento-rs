@@ -1,0 +1,630 @@
+//! The contracts of the identity stores, each run against both of its
+//! adapters: the in-memory one, and the Postgres one against a real
+//! database (ignored by default; see
+//! `modules/users/infrastructure/tests/contract.rs`).
+
+use chrono::TimeDelta;
+use identity_domain::{
+    ClientSecret, ClientSecretRepository, Credential, CredentialRepository, ExternalIdentity,
+    ExternalIdentityRepository, OneTimeToken, OneTimeTokenRepository, PasswordHash, RefreshToken,
+    RefreshTokenRepository, RefreshTokenState, SecretToken, ServiceAccount,
+    ServiceAccountRepository, SessionId, TokenPurpose,
+};
+use identity_infrastructure::{
+    InMemoryCredentialRepository, InMemoryExternalIdentityRepository,
+    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, InMemoryServiceAccountStore,
+    PgCredentialRepository, PgExternalIdentityRepository, PgOneTimeTokenRepository,
+    PgRefreshTokenRepository, PgServiceAccountStore,
+};
+use kernel::{Clock, PageRequest, SystemClock};
+use platform::testing::with_read_only_reader;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+async fn credentials_round_trip(store: &dyn CredentialRepository) {
+    let now = SystemClock.now();
+    let user_id = Uuid::now_v7();
+    let mut credential = Credential::new(user_id, PasswordHash::from_phc("$argon2id$one"), now);
+    assert!(store.insert(&credential).await.expect("insert"));
+
+    let mut late = credential.clone();
+    late.change_password(PasswordHash::from_phc("$argon2id$two"), now);
+    assert!(
+        !store.insert(&late).await.expect("insert again"),
+        "a second insert must not replace the stored credential"
+    );
+    store
+        .verify_email(user_id, now)
+        .await
+        .expect("verify current password");
+    credential.verify_email(now);
+
+    assert_eq!(store.find(user_id).await.expect("find"), Some(credential));
+    assert_eq!(store.find(Uuid::now_v7()).await.expect("find"), None);
+}
+
+async fn refresh_tokens_rotate_and_revoke(store: &dyn RefreshTokenRepository) {
+    let now = SystemClock.now();
+    let user_id = Uuid::now_v7();
+    let session = SessionId::new();
+    let issue = |session| {
+        RefreshToken::issue(
+            SecretToken::generate().hash(),
+            session,
+            user_id,
+            now,
+            TimeDelta::days(30),
+        )
+    };
+    let first = issue(session);
+    let second = issue(session);
+    let other_session = issue(SessionId::new());
+    for token in [&first, &second, &other_session] {
+        store.insert(token).await.expect("insert");
+    }
+    assert!(store.insert(&first).await.is_err(), "hashes are unique");
+
+    assert_eq!(
+        store.find(first.hash()).await.expect("find"),
+        Some(first.clone())
+    );
+    assert!(store.mark_used(first.hash(), now).await.expect("mark used"));
+    assert!(
+        !store
+            .mark_used(first.hash(), now)
+            .await
+            .expect("mark used again")
+    );
+    let used = store
+        .find(first.hash())
+        .await
+        .expect("find")
+        .expect("stored");
+    assert_eq!(used.state(now), RefreshTokenState::Used);
+
+    store
+        .revoke_session(session, now)
+        .await
+        .expect("revoke session");
+    assert!(store.insert(&issue(session)).await.is_err());
+    let revoked = store
+        .find(second.hash())
+        .await
+        .expect("find")
+        .expect("stored");
+    assert_eq!(revoked.state(now), RefreshTokenState::Revoked);
+    assert!(
+        !store
+            .mark_used(second.hash(), now)
+            .await
+            .expect("mark revoked")
+    );
+    let untouched = store
+        .find(other_session.hash())
+        .await
+        .expect("find")
+        .expect("stored");
+    assert_eq!(untouched.state(now), RefreshTokenState::Active);
+
+    // Both sessions issued tokens at `now`, so the access tokens of both
+    // may still work: the one revoked before is named again.
+    let by_id = |mut sessions: Vec<SessionId>| {
+        sessions.sort_by_key(|session| session.as_uuid());
+        sessions
+    };
+    let sessions = store
+        .revoke_all(user_id, now, now)
+        .await
+        .expect("revoke all");
+    assert_eq!(
+        by_id(sessions),
+        by_id(vec![session, other_session.session_id()])
+    );
+    let everywhere = store
+        .find(other_session.hash())
+        .await
+        .expect("find")
+        .expect("stored");
+    assert_eq!(everywhere.state(now), RefreshTokenState::Revoked);
+    let later = now + TimeDelta::seconds(1);
+    assert_eq!(
+        store
+            .revoke_all(user_id, later, later)
+            .await
+            .expect("revoke all again"),
+        [],
+        "no session issued a token since"
+    );
+    assert_eq!(
+        store
+            .revoke_all(Uuid::now_v7(), now, now)
+            .await
+            .expect("revoke a stranger's"),
+        []
+    );
+}
+
+async fn one_time_tokens_work_once(store: &dyn OneTimeTokenRepository) {
+    let now = SystemClock.now();
+    let user_id = Uuid::now_v7();
+    let issue =
+        |purpose| OneTimeToken::issue(SecretToken::generate().hash(), user_id, purpose, now);
+    let verify = issue(TokenPurpose::VerifyEmail);
+    let reset = issue(TokenPurpose::ResetPassword);
+    let older_reset = issue(TokenPurpose::ResetPassword);
+    for token in [&verify, &reset, &older_reset] {
+        store.insert(token).await.expect("insert");
+    }
+
+    assert_eq!(
+        store.find(verify.hash()).await.expect("find"),
+        Some(verify.clone())
+    );
+    assert!(store.mark_used(reset.hash(), now).await.expect("mark used"));
+    assert!(
+        !store
+            .mark_used(reset.hash(), now)
+            .await
+            .expect("mark used again")
+    );
+
+    store
+        .invalidate_all(user_id, TokenPurpose::ResetPassword, now)
+        .await
+        .expect("invalidate");
+    let older = store
+        .find(older_reset.hash())
+        .await
+        .expect("find")
+        .expect("stored");
+    assert!(!older.is_usable_for(TokenPurpose::ResetPassword, now));
+    let other_purpose = store
+        .find(verify.hash())
+        .await
+        .expect("find")
+        .expect("stored");
+    assert!(other_purpose.is_usable_for(TokenPurpose::VerifyEmail, now));
+}
+
+async fn identities_are_linked_once(store: &dyn ExternalIdentityRepository) {
+    let now = SystemClock.now();
+    let identity = |issuer: &str, subject: &str| ExternalIdentity {
+        issuer: issuer.to_owned(),
+        subject: subject.to_owned(),
+    };
+    let ada = identity("https://issuer.example", "ada");
+    let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+    assert_eq!(store.find(&ada).await.expect("find"), None);
+
+    assert_eq!(store.link(&ada, first, now).await.expect("link"), first);
+    assert_eq!(
+        store.link(&ada, second, now).await.expect("link again"),
+        first,
+        "a link stays as it was made"
+    );
+
+    assert_eq!(store.find(&ada).await.expect("find"), Some(first));
+    for other in [
+        identity("https://issuer.example", "bob"),
+        identity("https://other.example", "ada"),
+        identity("https://issuer.example", "ADA"),
+    ] {
+        assert_eq!(store.find(&other).await.expect("find"), None, "{other:?}");
+    }
+}
+
+/// The two ports of the service-account store, which both adapters
+/// implement on one store.
+trait ServiceAccountStore: ServiceAccountRepository + ClientSecretRepository {}
+impl<T: ServiceAccountRepository + ClientSecretRepository> ServiceAccountStore for T {}
+
+async fn service_accounts_are_kept_listed_and_deleted(store: &dyn ServiceAccountStore) {
+    let now = SystemClock.now();
+    let account = |name: &str, seconds| {
+        ServiceAccount::create(
+            name,
+            "Runs the nightly export.",
+            now + TimeDelta::seconds(seconds),
+        )
+        .expect("a valid account")
+    };
+    let (oldest, middle, newest) = (
+        account("etl", 0),
+        account("billing-worker", 1),
+        account("crm_sync", 2),
+    );
+    for created in [&oldest, &middle, &newest] {
+        ServiceAccountRepository::insert(store, created)
+            .await
+            .expect("insert");
+    }
+    let taken = ServiceAccountRepository::insert(store, &account("etl", 3)).await;
+    assert_eq!(
+        taken.expect_err("the name is taken").code(),
+        "identity.service_account_name_taken"
+    );
+
+    assert_eq!(
+        store.find(middle.id()).await.expect("find"),
+        Some(middle.clone())
+    );
+    assert_eq!(store.find(Uuid::now_v7()).await.expect("find"), None);
+
+    let first = store
+        .list(PageRequest::first(2).expect("a valid page"))
+        .await
+        .expect("list");
+    assert_eq!(
+        first.items(),
+        [newest.clone(), middle.clone()],
+        "newest first"
+    );
+    let next = PageRequest::after(first.next_cursor().expect("more").clone(), 2);
+    let rest = store.list(next.expect("a valid page")).await.expect("list");
+    assert_eq!(rest.items(), [oldest]);
+    assert!(!rest.has_next());
+
+    assert!(store.delete(middle.id()).await.expect("delete"));
+    assert!(!store.delete(middle.id()).await.expect("delete again"));
+    assert_eq!(store.find(middle.id()).await.expect("find"), None);
+}
+
+async fn client_secrets_work_until_revoked_two_at_a_time(store: &dyn ServiceAccountStore) {
+    let now = SystemClock.now();
+    let account = ServiceAccount::create("billing-worker", "", now).expect("a valid account");
+    let other = ServiceAccount::create("crm-sync", "", now).expect("a valid account");
+    for created in [&account, &other] {
+        ServiceAccountRepository::insert(store, created)
+            .await
+            .expect("insert the account");
+    }
+    let issue = |days, at| {
+        ClientSecret::issue(account.id(), days, at)
+            .expect("a valid secret")
+            .0
+    };
+    let add = |secret| async move { ClientSecretRepository::insert(store, &secret, now).await };
+
+    // An expired secret neither works nor counts.
+    let expired = issue(Some(1), now - TimeDelta::days(2));
+    add(expired.clone()).await.expect("insert the expired one");
+    let first = issue(None, now);
+    let second = issue(None, now + TimeDelta::seconds(1));
+    let third = issue(None, now + TimeDelta::seconds(2));
+    add(first.clone()).await.expect("insert the first");
+    add(second.clone()).await.expect("insert the second");
+    let refused = add(third.clone()).await.expect_err("two work already");
+    assert_eq!(refused.code(), "identity.too_many_client_secrets");
+
+    let working = store.list_working(account.id(), now).await.expect("list");
+    assert_eq!(working, [second.clone(), first.clone()], "newest first");
+    assert_eq!(
+        store.find_by_hash(first.hash()).await.expect("find"),
+        Some(first.clone())
+    );
+    let unknown = SecretToken::generate().hash();
+    assert_eq!(store.find_by_hash(&unknown).await.expect("find"), None);
+
+    // Only the account's own secrets are revoked, and the first revocation
+    // stands.
+    let revoke = |owner, secret, at| store.revoke(owner, secret, at);
+    assert!(
+        !revoke(other.id(), first.id(), now)
+            .await
+            .expect("revoke another's")
+    );
+    assert!(
+        !revoke(account.id(), Uuid::now_v7(), now)
+            .await
+            .expect("revoke none")
+    );
+    assert!(revoke(account.id(), first.id(), now).await.expect("revoke"));
+    let later = now + TimeDelta::hours(1);
+    assert!(
+        revoke(account.id(), first.id(), later)
+            .await
+            .expect("revoke again")
+    );
+    let revoked = store.find_by_hash(first.hash()).await.expect("find");
+    assert_eq!(revoked.expect("kept").revoked_at(), Some(now));
+    let working = store.list_working(account.id(), now).await.expect("list");
+    assert_eq!(working, std::slice::from_ref(&second));
+    add(third.clone()).await.expect("room for one more");
+
+    let used_at = now + TimeDelta::minutes(5);
+    store
+        .record_use(second.id(), used_at)
+        .await
+        .expect("record use");
+    let used = store.find_by_hash(second.hash()).await.expect("find");
+    assert_eq!(used.expect("kept").last_used_at(), Some(used_at));
+    // An exchange that started earlier and records later keeps the latest.
+    store
+        .record_use(second.id(), used_at - TimeDelta::seconds(1))
+        .await
+        .expect("record an older use");
+    let used = store.find_by_hash(second.hash()).await.expect("find");
+    assert_eq!(used.expect("kept").last_used_at(), Some(used_at));
+
+    let orphan = ClientSecret::issue(Uuid::now_v7(), None, now)
+        .expect("a valid secret")
+        .0;
+    let refused = ClientSecretRepository::insert(store, &orphan, now).await;
+    assert_eq!(
+        refused.expect_err("no such account").code(),
+        "identity.unknown_service_account"
+    );
+
+    store
+        .delete(account.id())
+        .await
+        .expect("delete the account");
+    assert_eq!(
+        store.find_by_hash(second.hash()).await.expect("find"),
+        None,
+        "its secrets go with it"
+    );
+}
+
+mod credentials {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [credentials_round_trip];
+
+        #[tokio::test]
+        in_memory() => InMemoryCredentialRepository::default();
+
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PgCredentialRepository::new(with_read_only_reader(pool));
+    }
+}
+
+mod refresh_tokens {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [refresh_tokens_rotate_and_revoke];
+
+        #[tokio::test]
+        in_memory() => InMemoryRefreshTokenRepository::default();
+
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PgRefreshTokenRepository::new(with_read_only_reader(pool));
+    }
+}
+
+mod one_time_tokens {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [one_time_tokens_work_once];
+
+        #[tokio::test]
+        in_memory() => InMemoryOneTimeTokenRepository::default();
+
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PgOneTimeTokenRepository::new(with_read_only_reader(pool));
+    }
+}
+
+mod external_identities {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [identities_are_linked_once];
+
+        #[tokio::test]
+        in_memory() => InMemoryExternalIdentityRepository::default();
+
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PgExternalIdentityRepository::new(with_read_only_reader(pool));
+    }
+}
+
+mod service_accounts {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [
+            service_accounts_are_kept_listed_and_deleted,
+            client_secrets_work_until_revoked_two_at_a_time,
+        ];
+
+        #[tokio::test]
+        in_memory() => InMemoryServiceAccountStore::default();
+
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PgServiceAccountStore::new(with_read_only_reader(pool));
+    }
+}
+
+mod revoked_tokens {
+    use std::time::Duration;
+
+    use chrono::{TimeDelta, Utc};
+    use identity_domain::{RevokedTokens, SessionId};
+    use identity_infrastructure::{InMemoryRevokedTokens, RedisRevokedTokens};
+    use platform::cache::{RedisCache, redis_connection};
+    use uuid::Uuid;
+
+    // Each check gets a list that begins as it starts.
+    kernel::contract_tests! {
+        checks: [
+            a_revoked_session_is_refused_and_no_other,
+            a_revoked_principal_is_refused_in_every_session_and_in_none,
+            entries_last_their_time_to_live_and_no_longer,
+            several_sessions_or_none_can_be_revoked_at_once,
+            a_token_issued_before_the_list_began_is_refused,
+        ];
+
+        #[tokio::test]
+        in_memory() => InMemoryRevokedTokens::starting_at(Utc::now());
+
+        #[tokio::test]
+        #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+        redis() => redis();
+    }
+
+    /// The Valkey of `docker-compose.yml`, on the writer alone, as
+    /// `server` gives it, with keys of the check's own: a server that has
+    /// no list yet, as one that lost its data.
+    fn redis() -> RedisRevokedTokens {
+        let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
+        RedisRevokedTokens::with_prefix(
+            RedisCache::new(
+                "the Valkey of docker-compose.yml",
+                connection.clone(),
+                connection,
+            ),
+            format!("test:revoked:{}", Uuid::now_v7()),
+        )
+    }
+
+    /// Entries are kept a minute at most, so a shared server forgets them.
+    const MINUTE: TimeDelta = TimeDelta::minutes(1);
+
+    /// Whether a token issued after the list began is refused.
+    async fn revoked(
+        list: &dyn RevokedTokens,
+        principal: Uuid,
+        session: Option<SessionId>,
+    ) -> bool {
+        let issued_at = Utc::now() + TimeDelta::hours(1);
+        list.is_revoked(principal, session, issued_at)
+            .await
+            .expect("ask")
+    }
+
+    async fn a_token_issued_before_the_list_began_is_refused(list: &dyn RevokedTokens) {
+        let (user, session) = (Uuid::now_v7(), SessionId::new());
+        let before = Utc::now() - MINUTE;
+
+        for _ in 0..2 {
+            assert!(
+                list.is_revoked(user, Some(session), before)
+                    .await
+                    .expect("ask"),
+                "it may have been revoked before"
+            );
+            assert!(
+                !revoked(list, user, Some(session)).await,
+                "the list began once"
+            );
+        }
+    }
+
+    async fn a_revoked_session_is_refused_and_no_other(list: &dyn RevokedTokens) {
+        let (user, session, other) = (Uuid::now_v7(), SessionId::new(), SessionId::new());
+        assert!(!revoked(list, user, Some(session)).await);
+
+        list.revoke_sessions(&[session], MINUTE)
+            .await
+            .expect("revoke");
+
+        assert!(revoked(list, user, Some(session)).await);
+        assert!(!revoked(list, user, Some(other)).await);
+        assert!(!revoked(list, user, None).await);
+    }
+
+    async fn a_revoked_principal_is_refused_in_every_session_and_in_none(list: &dyn RevokedTokens) {
+        let (principal, other) = (Uuid::now_v7(), Uuid::now_v7());
+
+        list.revoke_principal(principal, MINUTE)
+            .await
+            .expect("revoke");
+
+        assert!(revoked(list, principal, Some(SessionId::new())).await);
+        assert!(revoked(list, principal, None).await);
+        assert!(!revoked(list, other, Some(SessionId::new())).await);
+        assert!(!revoked(list, other, None).await);
+    }
+
+    async fn entries_last_their_time_to_live_and_no_longer(list: &dyn RevokedTokens) {
+        let (principal, session) = (Uuid::now_v7(), SessionId::new());
+        let ttl = TimeDelta::milliseconds(300);
+        list.revoke_sessions(&[session], ttl).await.expect("revoke");
+        list.revoke_principal(principal, ttl).await.expect("revoke");
+        assert!(revoked(list, Uuid::now_v7(), Some(session)).await);
+        assert!(revoked(list, principal, None).await);
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        assert!(!revoked(list, Uuid::now_v7(), Some(session)).await);
+        assert!(!revoked(list, principal, None).await);
+    }
+
+    async fn several_sessions_or_none_can_be_revoked_at_once(list: &dyn RevokedTokens) {
+        list.revoke_sessions(&[], MINUTE)
+            .await
+            .expect("revoke none");
+        let sessions = [SessionId::new(), SessionId::new()];
+
+        list.revoke_sessions(&sessions, MINUTE)
+            .await
+            .expect("revoke two");
+
+        for session in sessions {
+            assert!(revoked(list, Uuid::now_v7(), Some(session)).await);
+        }
+    }
+}
+
+#[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+async fn reset_link_survives_a_failed_credential_write(pool: PgPool) {
+    let links = PgOneTimeTokenRepository::new(pool.clone());
+    let credentials = PgCredentialRepository::new(pool.clone());
+    let now = SystemClock.now();
+    let user = Uuid::now_v7();
+    let link = OneTimeToken::issue(
+        SecretToken::generate().hash(),
+        user,
+        TokenPurpose::ResetPassword,
+        now,
+    );
+    links.insert(&link).await.expect("insert reset link");
+    sqlx::query("ALTER TABLE identity.credentials ADD CHECK (password_hash <> 'rejected')")
+        .execute(&pool)
+        .await
+        .expect("install failure fixture");
+    assert!(
+        links
+            .reset_password(user, link.hash(), PasswordHash::from_phc("rejected"), now)
+            .await
+            .is_err()
+    );
+    assert!(
+        links
+            .find(link.hash())
+            .await
+            .expect("read link after rollback")
+            .expect("link still exists")
+            .is_usable_for(TokenPurpose::ResetPassword, now)
+    );
+    links
+        .reset_password(user, link.hash(), PasswordHash::from_phc("accepted"), now)
+        .await
+        .expect("retry reset");
+    assert!(
+        credentials
+            .find(user)
+            .await
+            .expect("read credential")
+            .expect("credential exists")
+            .is_email_verified()
+    );
+    assert!(
+        !links
+            .find(link.hash())
+            .await
+            .expect("read consumed link")
+            .expect("link exists")
+            .is_usable_for(TokenPurpose::ResetPassword, now)
+    );
+}

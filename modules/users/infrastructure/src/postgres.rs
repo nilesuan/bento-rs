@@ -1,19 +1,20 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use kernel::{AppError, PageRequest};
-use sqlx::PgPool;
+use chrono::{DateTime, SubsecRound, Utc};
+use kernel::{AppError, Page, PageRequest, TimeAndId};
+use platform::database::{Database, push_page};
+use sqlx::QueryBuilder;
 use users_domain::{Email, User, UserError, UserId, UserName, UserRepository};
 use uuid::Uuid;
 
 /// [`UserRepository`] backed by the `users.users` table.
 #[derive(Debug, Clone)]
 pub struct PgUserRepository {
-    pool: PgPool,
+    db: Database,
 }
 
 impl PgUserRepository {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
     }
 }
 
@@ -56,14 +57,12 @@ impl UserRepository for PgUserRepository {
         .bind(user.email().as_str())
         .bind(user.name().as_str())
         .bind(user.created_at())
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
-        .map_err(|err| {
-            if is_unique_violation(&err) {
-                UserError::EmailTaken.into()
-            } else {
-                AppError::internal(err)
-            }
+        .map_err(|err| match unique_violation(&err) {
+            // The other unique constraint is the email's.
+            Some(constraint) if constraint != "users_pkey" => UserError::EmailTaken.into(),
+            _ => AppError::internal(err),
         })?;
         Ok(())
     }
@@ -73,7 +72,7 @@ impl UserRepository for PgUserRepository {
             "SELECT id, email, name, created_at FROM users.users WHERE id = $1",
         )
         .bind(id.as_uuid())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.db.writer())
         .await
         .map_err(AppError::internal)?
         .map(UserRow::into_user)
@@ -85,30 +84,36 @@ impl UserRepository for PgUserRepository {
             "SELECT id, email, name, created_at FROM users.users WHERE email = $1",
         )
         .bind(email.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.db.writer())
         .await
         .map_err(AppError::internal)?
         .map(UserRow::into_user)
         .transpose()
     }
 
-    async fn list(&self, page: PageRequest) -> Result<Vec<User>, AppError> {
-        sqlx::query_as::<_, UserRow>(
-            "SELECT id, email, name, created_at FROM users.users \
-             ORDER BY created_at, id LIMIT $1 OFFSET $2",
-        )
-        .bind(i64::from(page.limit()))
-        .bind(i64::from(page.offset()))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(AppError::internal)?
-        .into_iter()
-        .map(UserRow::into_user)
-        .collect()
+    // From the reader: a list may lag a moment behind the writes.
+    async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError> {
+        let mut query = QueryBuilder::new("SELECT id, email, name, created_at FROM users.users");
+        push_page(&mut query, &page, ("created_at", "id"), false)?;
+        let users = query
+            .build_query_as::<UserRow>()
+            .fetch_all(self.db.reader())
+            .await
+            .map_err(AppError::internal)?;
+        page.try_page(users, UserRow::into_user, sort_key)
     }
 }
 
-fn is_unique_violation(err: &sqlx::Error) -> bool {
-    err.as_database_error()
-        .is_some_and(|db| db.is_unique_violation())
+/// A user's place in the list: when they registered, then their id.
+pub(crate) fn sort_key(user: &User) -> TimeAndId {
+    // To the microsecond, as Postgres keeps it, so that in memory the list
+    // is in the same order, with the same cursors.
+    TimeAndId::new(user.created_at().trunc_subsecs(6), user.id().as_uuid())
+}
+
+/// The constraint that `err` violates, if it is a unique violation.
+fn unique_violation(err: &sqlx::Error) -> Option<&str> {
+    let db = err.as_database_error()?;
+    db.is_unique_violation()
+        .then(|| db.constraint().unwrap_or_default())
 }

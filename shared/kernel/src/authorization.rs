@@ -2,8 +2,9 @@
 //!
 //! A use case describes what its caller is trying to do as an
 //! [`AccessRequest`]: an [`Action`] (`orders:CancelOrder`), the resource it
-//! acts on (`orders:order/0193…`), and facts that policies may test, under
-//! [`ConditionKey`]s (`orders:CustomerId`). The [`Authorizer`] answers.
+//! acts on, named by a URN ([`urn()`]: `urn:bento::orders:order/0193…`), and
+//! facts that policies may test, under [`ConditionKey`]s
+//! (`orders:CustomerId`). The [`Authorizer`] answers.
 //!
 //! The access module implements the port with policies in the grammar of
 //! AWS IAM, attached to roles, and denies whatever no policy allows. Each
@@ -63,12 +64,42 @@ impl fmt::Display for ConditionKey {
     }
 }
 
+/// The application's name, the second part of every resource's name: the
+/// project's name, which `cargo xtask rename` sets.
+pub const APP: &str = "bento";
+
+/// The name of a resource, a URN: `urn:<app>:<tenant>:<module>:<type>/<id>`,
+/// such as `urn:bento::orders:order/0193…` (ADR 0029).
+///
+/// - `<app>` is [`APP`], so that names from two applications never meet.
+/// - `<tenant>` is empty: no resource belongs to a tenant yet. The slot is
+///   kept so that one can, without renaming every resource.
+/// - `<module>` and `<type>` are a module's prefix and one of the resource
+///   types it declares in its [`ModuleAccess`].
+/// - `<id>` is the resource's id or name, or `*` for every resource of the
+///   type: what listing and creating act on.
+///
+/// Policies match these names with `*` and `?` wildcards anywhere:
+/// `urn:bento::orders:order/*`, `urn:bento::orders:*`.
+pub fn urn(module: &str, kind: &str, id: impl fmt::Display) -> String {
+    format!("urn:{APP}::{module}:{kind}/{id}")
+}
+
+/// [`urn()`] as a `&'static str`, for a name known when the code is
+/// written: `kernel::urn!("orders", "order", "*")`.
+#[macro_export]
+macro_rules! urn {
+    ($module:literal, $kind:literal, $id:literal) => {
+        concat!("urn:bento::", $module, ":", $kind, "/", $id)
+    };
+}
+
 /// What a use case asks the [`Authorizer`]: may the actor perform `action`
 /// on `resource`, given these facts?
 ///
-/// Resources are named `<module>:<type>/<id>`, such as
-/// `orders:order/0193…`. An action on no particular resource (listing,
-/// creating) names the collection: `orders:order/*`.
+/// Resources are named by [`urn()`], such as
+/// `urn:bento::orders:order/0193…`. An action on no particular resource
+/// (listing, creating) names the collection: `urn:bento::orders:order/*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessRequest {
     action: Action,
@@ -173,6 +204,37 @@ pub trait Authorizer: Send + Sync {
             }
         })
     }
+
+    /// For changing someone's data. Like
+    /// [`authorize_or_hide`](Self::authorize_or_hide), except that a caller
+    /// who may make `read` (reading the same resource) is told they may not
+    /// make `request` (403) instead of getting `hidden`: they can already
+    /// see that it exists. Pass `None` for `read` when the resource does not
+    /// exist.
+    ///
+    /// Support staff who may read an order but not cancel it get a 403; to
+    /// other customers the order does not exist.
+    async fn authorize_or_hide_unless_readable(
+        &self,
+        actor: &Actor,
+        request: &AccessRequest,
+        read: Option<&AccessRequest>,
+        hidden: AppError,
+    ) -> Result<(), AppError> {
+        let decision = self.decide(actor, request).await?;
+        if decision.is_allowed() {
+            return Ok(());
+        }
+        let may_read = match read {
+            Some(read) => self.decide(actor, read).await?.is_allowed(),
+            None => false,
+        };
+        Err(if may_read || actor.is_anonymous() {
+            denied(actor, request, decision)
+        } else {
+            hidden
+        })
+    }
 }
 
 /// The error for a request that was not allowed: `authentication.required`
@@ -215,10 +277,11 @@ pub struct BuiltInPolicy {
 /// names, so a typo is an error rather than a silently useless statement.
 #[derive(Debug, Clone, Copy)]
 pub struct ModuleAccess {
-    /// The prefix of its actions, keys and resources: `orders`.
+    /// The prefix of its actions and keys, and the `<module>` in its
+    /// resources' names: `orders`.
     pub module: &'static str,
     pub actions: &'static [Action],
-    /// The `<type>` in `<module>:<type>/<id>`: `order`.
+    /// The `<type>` in its resources' names ([`urn()`]): `order`.
     pub resource_types: &'static [&'static str],
     pub condition_keys: &'static [ConditionKey],
     pub policies: &'static [BuiltInPolicy],
@@ -232,6 +295,21 @@ mod tests {
 
     const CANCEL_ORDER: Action = Action::new("orders:CancelOrder");
     const CUSTOMER_ID: ConditionKey = ConditionKey::new("orders:CustomerId");
+
+    #[test]
+    fn resources_are_named_by_urns_in_the_app_without_a_tenant() {
+        let id = Uuid::nil();
+
+        assert_eq!(
+            urn("orders", "order", id),
+            "urn:bento::orders:order/00000000-0000-0000-0000-000000000000"
+        );
+        assert_eq!(
+            crate::urn!("orders", "order", "*"),
+            urn("orders", "order", "*"),
+            "the macro spells the app as APP does: a rename changes both"
+        );
+    }
 
     struct Answer(Decision);
 
@@ -249,12 +327,12 @@ mod tests {
     #[test]
     fn requests_collect_facts_by_key() {
         let request = CANCEL_ORDER
-            .on("orders:order/1")
+            .on("urn:bento::orders:order/1")
             .with(CUSTOMER_ID, "a")
             .with(CUSTOMER_ID, "b");
 
         assert_eq!(request.action(), CANCEL_ORDER);
-        assert_eq!(request.resource(), "orders:order/1");
+        assert_eq!(request.resource(), "urn:bento::orders:order/1");
         assert_eq!(
             request.values(CUSTOMER_ID),
             Some(&["a".to_owned(), "b".to_owned()][..])
@@ -264,7 +342,7 @@ mod tests {
 
     #[tokio::test]
     async fn anonymous_callers_must_sign_in_and_users_are_denied() {
-        let request = CANCEL_ORDER.on("orders:order/1");
+        let request = CANCEL_ORDER.on("urn:bento::orders:order/1");
         let user = Actor::user(Uuid::now_v7());
 
         let anonymous = Answer(Decision::ImplicitDeny)
@@ -295,9 +373,63 @@ mod tests {
         );
     }
 
+    /// Allows reading orders and nothing else.
+    struct ReadOnly;
+
+    #[async_trait]
+    impl Authorizer for ReadOnly {
+        async fn decide(&self, _: &Actor, request: &AccessRequest) -> Result<Decision, AppError> {
+            Ok(if request.action() == GET_ORDER {
+                Decision::Allow
+            } else {
+                Decision::ImplicitDeny
+            })
+        }
+    }
+
+    const GET_ORDER: Action = Action::new("orders:GetOrder");
+
+    #[tokio::test]
+    async fn readers_are_told_no_and_everyone_else_gets_the_hidden_error() {
+        let cancel = CANCEL_ORDER.on("urn:bento::orders:order/1");
+        let read = GET_ORDER.on("urn:bento::orders:order/1");
+        let user = Actor::user(Uuid::now_v7());
+
+        let reader = ReadOnly
+            .authorize_or_hide_unless_readable(&user, &cancel, Some(&read), not_found())
+            .await
+            .unwrap_err();
+        assert_eq!(reader.code(), "authorization.denied");
+
+        let stranger = Answer(Decision::ImplicitDeny)
+            .authorize_or_hide_unless_readable(&user, &cancel, Some(&read), not_found())
+            .await
+            .unwrap_err();
+        assert_eq!(stranger.code(), "orders.not_found");
+
+        let missing = ReadOnly
+            .authorize_or_hide_unless_readable(&user, &cancel, None, not_found())
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code(), "orders.not_found");
+
+        let anonymous = Answer(Decision::ImplicitDeny)
+            .authorize_or_hide_unless_readable(&Actor::anonymous(), &cancel, None, not_found())
+            .await
+            .unwrap_err();
+        assert_eq!(anonymous.code(), "authentication.required");
+
+        assert!(
+            Answer(Decision::Allow)
+                .authorize_or_hide_unless_readable(&user, &cancel, None, not_found())
+                .await
+                .is_ok()
+        );
+    }
+
     #[tokio::test]
     async fn hiding_turns_a_403_into_the_given_error_but_keeps_a_401() {
-        let request = CANCEL_ORDER.on("orders:order/1");
+        let request = CANCEL_ORDER.on("urn:bento::orders:order/1");
         let deny = Answer(Decision::ImplicitDeny);
 
         let user = deny

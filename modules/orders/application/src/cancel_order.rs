@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use kernel::{Actor, AppError, Authorizer, Clock, denied};
+use kernel::{Actor, AppError, Authorizer, Clock};
 use orders_domain::{
     OrderError, OrderId, OrderRepository,
     authorization::{self, CANCEL_ORDER, GET_ORDER, on_order},
@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::OrderView;
 
-/// Cancels an order. Needs `orders:CancelOrder` on `orders:order/<id>`,
+/// Cancels an order. Needs `orders:CancelOrder` on `urn:bento::orders:order/<id>`,
 /// with the order's facts: customers cancel their own through
 /// `OrdersSelfService`. Fails with `orders.already_cancelled` the second
 /// time.
@@ -44,22 +44,15 @@ impl CancelOrder {
             Some(order) => on_order(CANCEL_ORDER, order),
             None => CANCEL_ORDER.on(authorization::order(id)),
         };
-        let decision = self.authorizer.decide(actor, &request).await?;
-        if !decision.is_allowed() {
-            let may_read = match &order {
-                Some(order) => self
-                    .authorizer
-                    .decide(actor, &on_order(GET_ORDER, order))
-                    .await?
-                    .is_allowed(),
-                None => false,
-            };
-            return Err(if may_read || actor.is_anonymous() {
-                denied(actor, &request, decision)
-            } else {
-                OrderError::NotFound.into()
-            });
-        }
+        let read = order.as_ref().map(|order| on_order(GET_ORDER, order));
+        self.authorizer
+            .authorize_or_hide_unless_readable(
+                actor,
+                &request,
+                read.as_ref(),
+                OrderError::NotFound.into(),
+            )
+            .await?;
         let mut order = order.ok_or(OrderError::NotFound)?;
         order.cancel(self.clock.now())?;
         self.orders.update(&order).await?;

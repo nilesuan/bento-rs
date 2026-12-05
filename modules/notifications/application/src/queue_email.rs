@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use kernel::{AppError, Clock};
 use notifications_domain::{
@@ -7,11 +7,23 @@ use notifications_domain::{
 use uuid::Uuid;
 
 /// Input of [`QueueEmail`]. Raw strings: validating them is the domain's job.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct QueueEmailInput {
     pub to: String,
     pub subject: String,
     pub body: String,
+}
+
+/// Written by hand so that the body never reaches the logs: it may hold a
+/// link that verifies an address or resets a password.
+impl fmt::Debug for QueueEmailInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueueEmailInput")
+            .field("to", &self.to)
+            .field("subject", &self.subject)
+            .field("body", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Puts an email in the outbox; [`DeliverDueNotifications`](crate::DeliverDueNotifications)
@@ -67,5 +79,19 @@ mod tests {
 
         assert_eq!(outbox.all().len(), 1);
         assert_eq!(err.code(), "notifications.invalid_recipient");
+    }
+
+    #[test]
+    fn debug_output_leaves_out_the_body() {
+        let input = QueueEmailInput {
+            to: "ada@example.com".to_owned(),
+            subject: "Reset your password".to_owned(),
+            body: "https://app.example/reset-password?token=s3cr3t".to_owned(),
+        };
+
+        let debug = format!("{input:?}");
+
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(debug.contains("ada@example.com"), "{debug}");
     }
 }

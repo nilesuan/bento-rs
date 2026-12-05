@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use kernel::{Actor, AppError, Authorizer, PageRequest};
+use kernel::{Actor, AppError, Authorizer, Page, PageRequest};
 use orders_domain::{
     CustomerId, OrderRepository,
     authorization::{ALL_ORDERS, CUSTOMER_ID, LIST_ORDERS},
@@ -9,8 +9,9 @@ use uuid::Uuid;
 
 use crate::OrderView;
 
-/// Lists a customer's orders, oldest first: the signed-in user's own when
-/// no customer is given. Needs `orders:ListOrders` on `orders:order/*`,
+/// Lists a customer's orders, a page at a time, newest first: the signed-in
+/// user's own when
+/// no customer is given. Needs `orders:ListOrders` on `urn:bento::orders:order/*`,
 /// with the customer as `orders:CustomerId`.
 #[derive(Clone)]
 pub struct ListCustomerOrders {
@@ -28,7 +29,7 @@ impl ListCustomerOrders {
         actor: &Actor,
         customer_id: Option<Uuid>,
         page: PageRequest,
-    ) -> Result<Vec<OrderView>, AppError> {
+    ) -> Result<Page<OrderView>, AppError> {
         let customer_id = customer_id.or(actor.user_id());
         let mut request = LIST_ORDERS.on(ALL_ORDERS);
         if let Some(id) = customer_id {
@@ -43,7 +44,7 @@ impl ListCustomerOrders {
             .orders
             .list_by_customer(CustomerId::from_uuid(customer_id), page)
             .await?;
-        Ok(orders.iter().map(OrderView::from).collect())
+        Ok(orders.map(|order| OrderView::from(&order)))
     }
 }
 
@@ -68,8 +69,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].customer_id, ada);
+        assert_eq!(listed.items().len(), 1);
+        assert_eq!(listed.items()[0].customer_id, ada);
         assert_eq!(
             authorizer.asked(),
             [LIST_ORDERS.on(ALL_ORDERS).with(CUSTOMER_ID, ada)]

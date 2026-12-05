@@ -6,6 +6,9 @@ use std::{error::Error as StdError, fmt};
 pub enum ErrorKind {
     /// The input is invalid. HTTP 422, GraphQL `BAD_USER_INPUT`.
     Validation,
+    /// The input is larger than allowed, such as an upload over the limit.
+    /// HTTP 413, GraphQL `BAD_USER_INPUT`.
+    TooLarge,
     /// The thing asked for does not exist. HTTP 404, GraphQL `NOT_FOUND`.
     NotFound,
     /// The request clashes with the current state. HTTP 409, GraphQL `CONFLICT`.
@@ -45,6 +48,10 @@ impl AppError {
 
     pub fn validation(code: &'static str, message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Validation, code, message)
+    }
+
+    pub fn too_large(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::TooLarge, code, message)
     }
 
     pub fn not_found(code: &'static str, message: impl Into<String>) -> Self {
@@ -123,6 +130,7 @@ mod tests {
     #[test]
     fn constructors_set_the_kind() {
         assert_eq!(AppError::validation("x", "m").kind(), ErrorKind::Validation);
+        assert_eq!(AppError::too_large("x", "m").kind(), ErrorKind::TooLarge);
         assert_eq!(AppError::not_found("x", "m").kind(), ErrorKind::NotFound);
         assert_eq!(AppError::conflict("x", "m").kind(), ErrorKind::Conflict);
         assert_eq!(

@@ -52,9 +52,11 @@ impl From<OrderView> for OrderDto {
 }
 
 /// Body of `POST /api/v1/orders`, input of the `placeOrder` mutation. The
-/// customer is the signed-in user.
+/// customer is the signed-in user. Unknown fields are refused, as GraphQL
+/// refuses them: a client that still sends `customerId` learns that it is
+/// not used, rather than have the order placed for the caller.
 #[derive(Debug, Clone, Deserialize, InputObject)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[graphql(name = "PlaceOrderInput")]
 pub struct PlaceOrderRequest {
     /// The total, in cents. Must be positive.

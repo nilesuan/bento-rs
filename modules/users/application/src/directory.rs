@@ -39,7 +39,7 @@ impl UserDirectory for UserDirectoryService {
 }
 
 /// The users module's implementation of [`UserRegistry`], part of its
-/// public contract: registration, for the identity module's sign-up.
+/// public contract: registration, for the identity module.
 #[derive(Clone)]
 pub struct UserRegistryService {
     register_user: RegisterUser,
@@ -54,9 +54,30 @@ impl UserRegistryService {
 #[async_trait]
 impl UserRegistry for UserRegistryService {
     async fn register_user(&self, email: &str, name: &str) -> Result<UserSummary, AppError> {
+        self.register(None, email, name).await
+    }
+
+    async fn register_user_with_id(
+        &self,
+        id: Uuid,
+        email: &str,
+        name: &str,
+    ) -> Result<UserSummary, AppError> {
+        self.register(Some(id), email, name).await
+    }
+}
+
+impl UserRegistryService {
+    async fn register(
+        &self,
+        id: Option<Uuid>,
+        email: &str,
+        name: &str,
+    ) -> Result<UserSummary, AppError> {
         let user = self
             .register_user
             .execute(RegisterUserInput {
+                id,
                 email: email.to_owned(),
                 name: name.to_owned(),
             })
@@ -112,5 +133,24 @@ mod tests {
             directory.find_user_by_email("not an email").await.unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn a_user_registered_under_an_id_is_registered_once() {
+        let users = Arc::new(InMemoryUserRepository::default());
+        let registry = UserRegistryService::new(RegisterUser::new(users, Arc::new(SystemClock)));
+        let id = Uuid::now_v7();
+
+        let ada = registry
+            .register_user_with_id(id, "ada@example.com", "Ada Lovelace")
+            .await
+            .unwrap();
+        let again = registry
+            .register_user_with_id(id, "ada@example.com", "Ada Lovelace")
+            .await
+            .unwrap();
+
+        assert_eq!(ada.id, id);
+        assert_eq!(again, ada);
     }
 }
