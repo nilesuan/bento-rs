@@ -47,7 +47,7 @@ Each pull request is based on the one before it, so each holds every change belo
 | 13 | #13 jobs in SQS | Maintainer | #12 | Done; in review | CI on the pull request |
 | 14 | #14 jobs in RabbitMQ | Maintainer | #13 | Done; in review | CI on the pull request |
 | 15 | #16 this documentation set | Maintainer | #14 | Done; in review | CI on the pull request |
-| 16 | Merge #1 to #14 and #16 in order onto `main` | Maintainer | Every review | Unknown: depends on review | CI passes on `main` after each merge |
+| 16 | Merge the stack in order onto `main`: #1 to #14, #16, and the pull requests stacked on it, which fix KI-01 (#18), KI-11 (#19) and KI-10 (#20) | Maintainer | Every review | Unknown: depends on review | CI passes on `main` after each merge |
 | 17 | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Step 16 | Unknown | The tag and the release on GitHub |
 | 18 | The first project made from 0.1.0 | Maintainer | Step 17 | Unknown | The project builds and passes CI after `cargo xtask rename` |
 
@@ -55,7 +55,7 @@ Each pull request is based on the one before it, so each holds every change belo
 
 **Merging the stack.** Merge from the bottom (#1) up.
 - **With a merge commit,** `main` gains the pull request's own commits, so the next pull request needs only its base changed to `main`. GitHub does that when the merged branch is deleted. The repository does not delete merged branches by itself, so delete each one, or turn on "Automatically delete head branches".
-- **With a squash or a rebase,** `main` gains new commits, and the next branch still holds the old ones. Rebase it onto `main` first, with `git rebase --onto main <merged branch> <next branch>`, then push it.
+- **With a squash or a rebase,** `main` gains new commits, and the next branch still holds the old ones. Before merging each pull request, record its branch's tip: `git rev-parse <merged branch>`. Then rebase the next branch onto `main` from that tip, so that only its own commits are replayed: `git rebase --onto main <recorded tip> <next branch>`, and push it with `git push --force-with-lease`.
 
 ## Milestones and decisions
 
@@ -83,9 +83,10 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
   - the commit follows Conventional Commits;
   - the pull request description records the evidence.
 - **Done for a release:**
-  - every pull request is merged;
+  - every pull request is merged, the fixes for KI-01, KI-10 and KI-11 included (#18, #20 and #19), and the release commit holds all three;
+  - the stack's security review is done ([register](register.md));
   - the release gates pass on `main`;
-  - the [known issues](known-issues.md) have a decision;
+  - the other [known issues](known-issues.md) have a decision;
   - the [changelog](../../CHANGELOG.md) has the release's section;
   - [status](status.md) records the release.
 
