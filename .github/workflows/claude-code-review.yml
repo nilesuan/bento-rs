@@ -101,6 +101,8 @@ jobs:
         uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Post inline findings at the tool call, immediately after the PR check.
+          classify_inline_comments: 'false'
           prompt: |
             Review pull request ${{ github.repository }}/pull/${{ github.event.pull_request.number }}
             at head commit ${{ github.event.pull_request.head.sha }}, against its base branch
@@ -121,7 +123,8 @@ jobs:
             its headRefOid still equals ${{ github.event.pull_request.head.sha }},
             and its baseRefName still equals ${{ github.event.pull_request.base.ref }}.
             If any check fails or the current PR state cannot be read, stop posting.
-            Post one confirmed inline comment per issue with the affected file and line.
+            Post one inline comment with confirmed=true per issue with the affected
+            file and line. Do not call the inline comment tool for tests or probes.
             After posting the findings, or if there are none, use gh pr comment to post
             a brief review summary. Include this exact marker on its own line:
             <!-- claude-code-review:${{ github.event.pull_request.head.sha }}:${{ github.event.pull_request.base.ref }} -->
