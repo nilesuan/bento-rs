@@ -99,7 +99,7 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 - Drop, rename or retype a column or table in the release whose code stops using it, or write `-- safe:` in a migration to quiet the check.
 - Put business logic in handlers, resolvers or adapters.
 - Commit `.env` or any secret.
-- Name a base image or an action by a tag alone: pin it by digest or commit ([ADR 0030](docs/adr/0030-pin-scan-and-sign-the-image.md)). Never lower the image scan's cutoff to pass CI.
+- Name a base image or an action by a tag alone: pin it by digest or commit ([ADR 0030](docs/adr/0030-pin-scan-and-sign-the-image.md)). The one exception is `dtolnay/rust-toolchain`, which has branches, not versions: `@stable` in jobs that ship nothing. Never lower the image scan's cutoff to pass CI.
 - Decide who may do something in a handler or resolver, or trust a user id sent in a request to say who is acting.
 - Build `Actor::system()` from anything a request sent.
 - Make a long-lived access token, or an API key that skips the token endpoint, for a program. It signs in as a service account, with a client secret that expires and that it rotates. Never give a service account `admin` to make a 403 go away.

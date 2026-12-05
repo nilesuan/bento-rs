@@ -9,7 +9,7 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 | `dependabot.yml` | Weekly | Proposes new digests for the base images, and new commits for the actions |
 
 - **Never push a tag, or run the release workflow, unless the maintainer asks.** What it publishes is public, and its signature stays in Sigstore's public log for good.
-- **Pin every action by commit**, with its version in a comment: `uses: actions/checkout@<sha> # v7.0.1`. dtolnay/rust-toolchain is the one exception, since it has branches, not versions ([ADR 0030](../docs/adr/0030-pin-scan-and-sign-the-image.md)).
+- **Pin every action by commit**, with its version in a comment: `uses: actions/checkout@<sha> # v7.0.1`. `dtolnay/rust-toolchain` is the one exception, as the root's AGENTS.md says: it has branches, not versions, so it is named `@stable` in jobs that ship nothing, or by commit where a job needs one toolchain ([ADR 0030](../docs/adr/0030-pin-scan-and-sign-the-image.md)).
 - **Give each token the least it needs.**
   - The workflow's token can only read (`permissions: contents: read`). A job that needs more asks for it in its own `permissions`.
   - A job that builds what ships checks out with `persist-credentials: false`, so that the token is not on disk while it builds.
