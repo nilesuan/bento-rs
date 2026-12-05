@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-05 |
+| Last reviewed | 2026-12-06 |
 | Review trigger | At each boundary below, when the stack changes, and when evidence or ownership changes |
 | Related work | [Register](register.md), [delivery plan](delivery-plan.md), [test report](test-report.md), [known issues](known-issues.md), [open pull requests](https://github.com/nilesuan/bento-rs/pulls) |
 
@@ -16,13 +16,13 @@
 
 | Field | Current value |
 |---|---|
-| Tracked scope and baseline | Release 0.1.0: `main` at `ce0be9a`, which holds the whole stack of the [delivery plan](delivery-plan.md#ordered-work) since 2026-12-05; the candidate is `main` |
+| Tracked scope and baseline | Release 0.1.0: `main`, which holds the whole stack of the [delivery plan](delivery-plan.md#ordered-work) since 2026-12-05 (`ce0be9a`), and was at `c6ca27e` on 2026-12-06; the candidate is `main` once the fixes decided on 2026-12-06 merge |
 | Parent product operating state | Not live: nothing has been released, and no project has been made from the template |
-| Current delivery stage | S5 Build, closed on 2026-12-05: the stack is merged into `main`, and CI passes there. S6 Verification is under way |
-| Active parallel work | S6: the [test report](test-report.md) and [known issues](known-issues.md); S8: the [maintenance plan](maintenance-plan.md), for after the release. #15 and #31, the Claude Code workflows, are merged |
+| Current delivery stage | S5 Build: the stack was merged into `main` on 2026-12-05, and CI passes there. Reopened on 2026-12-06 for the fixes decided that day ([below](#blockers-and-next-actions)). S6 Verification is under way |
+| Active parallel work | S5: the fixes decided on 2026-12-06, each in a pull request of its own. S6: the [test report](test-report.md) and [known issues](known-issues.md); S8: the [maintenance plan](maintenance-plan.md), for after the release. #15 and #31, the Claude Code workflows, are merged |
 | Last completed boundary | S1 to S3 for 0.1.0, on 2026-12-04: the maintainer asked for each capability, and the order is the stack ([delivery plan](delivery-plan.md)) |
-| Next boundary and target scope | The release decision for 0.1.0: the security review, the requirements' reviews, the decisions and the versioning policy, then tag and release |
-| Assessment | Not ready: the security review, the requirements' reviews, the decisions and the versioning policy are open (below) |
+| Next boundary and target scope | The release decision for 0.1.0: the fixes decided on 2026-12-06, the security review and the requirements' reviews, then tag and release |
+| Assessment | Not ready: the fixes, the security review, the requirements' reviews and SECURITY.md's response targets are open (below). The decisions and the versioning policy are recorded, on 2026-12-06 |
 | Next review and coordinator | When the maintainer has reviewed the stack; Maintainer |
 
 ## Stage position
@@ -30,11 +30,11 @@
 | Stage | State | Scope and evidence | Remaining action |
 |---|---|---|---|
 | S1 Discovery | Complete for 0.1.0 | [Product brief](product-brief.md) and [assumptions](assumptions.md). The evidence is the maintainer's own need | Test ASM-07 and ASM-08 with the first project |
-| S2 Requirements | Complete for 0.1.0 | [PRD](prd.md) and [nonfunctional requirements](nonfunctional-requirements.md) | Decide the PRD's open questions |
+| S2 Requirements | Complete for 0.1.0 | [PRD](prd.md) and [nonfunctional requirements](nonfunctional-requirements.md). The open questions were decided on 2026-12-06 | None |
 | S3 Planning | Complete for 0.1.0 | [Roadmap](roadmap.md), [delivery plan](delivery-plan.md) and [risks](risks.md) | Agree the release gates and the maintenance schedule |
-| S4 Design and build readiness | Complete for 0.1.0 | Each step's design was recorded before or with its build, in [ADRs](../adr/README.md) 0001 to 0031 and [architecture](../architecture.md). The [C4 views](c4.md), [data model](data-model.md), [API contract](api-contract.md) and [threat model](threat-model.md) were written afterwards, in #16 | Review the threat model against the code |
-| S5 Build | Active | The stack, each pull request with its own CI run ([delivery plan](delivery-plan.md#ordered-work)) | The maintainer's review of each pull request |
-| S6 Verification and operational readiness | Active | [Test report](test-report.md): passing on `c615b15`, with gaps; [known issues](known-issues.md) | Decide KI-02, KI-04, KI-05 and KI-12 to KI-16; review the security of the stack |
+| S4 Design and build readiness | Complete for 0.1.0 | Each step's design was recorded before or with its build, in the [ADRs](../adr/README.md) and [architecture](../architecture.md). The [C4 views](c4.md), [data model](data-model.md), [API contract](api-contract.md) and [threat model](threat-model.md) were written afterwards, in #16 | Review the threat model against the code |
+| S5 Build | Active | The stack, each pull request with its own CI run, merged on 2026-12-05 ([delivery plan](delivery-plan.md#ordered-work)). Since 2026-12-06, the fixes decided that day | Merge each fix once its CI and review pass |
+| S6 Verification and operational readiness | Active | [Test report](test-report.md): passing on `c615b15`, with gaps, and not yet run again on `main`; [known issues](known-issues.md), each decided on 2026-12-06 | Run the test report again on the candidate once the fixes merge; review the security of the stack |
 | S7 Launch | Not started | The release is a merge, a tag and a GitHub release ([delivery plan](delivery-plan.md#milestones-and-decisions)) | After S6 |
 | S8 Operations | Not started | The [maintenance plan](maintenance-plan.md) is ready to use | After the release |
 | S9 Improvement | Not started | The first project's experience ([assumptions](assumptions.md#validation-plan)) | After the first project |
@@ -46,15 +46,15 @@ The boundary is the release decision for 0.1.0. The [register](register.md) hold
 
 | Need and authoritative link | Timing or trigger | Action | Readiness | Gap and owner | Due before |
 |---|---|---|---|---|---|
-| Scope and acceptance: [PRD](prd.md) | Now | Create | In review | Open questions undecided; Maintainer | 0.1.0 |
+| Scope and acceptance: [PRD](prd.md) | Now | Create | In review | None: the open questions were decided on 2026-12-06 | 0.1.0 |
 | Quality gates: [nonfunctional requirements](nonfunctional-requirements.md) | Now | Create | In review | NFR-08, NFR-11 and NFR-17 rest on review; Maintainer | 0.1.0 |
 | Verification evidence: [test report](test-report.md) | Now | Create | In review | T-08, the review of FR-19 and FR-20, not run; Maintainer | 0.1.0 |
-| Known issues and decisions: [known issues](known-issues.md) | Now | Create | In review | No decision recorded; Maintainer | 0.1.0 |
+| Known issues and decisions: [known issues](known-issues.md) | Now | Create | In review | Decisions recorded on 2026-12-06; the fixes are in progress; Maintainer | 0.1.0 |
 | Risks: [risks](risks.md) | Now | Create | In review | No risk accepted yet; Maintainer | 0.1.0 |
 | Design: [architecture](../architecture.md), [ADRs](../adr/README.md) | Now | Reuse | Sufficient | None | None |
 | Security: [threat model](threat-model.md), [SECURITY.md](../../SECURITY.md) | Now | Create | In review | No security review of the stack, and no response targets; Maintainer | 0.1.0 |
 | Release notes: [changelog](../../CHANGELOG.md) | Now | Create | In progress | The release's date and section; Maintainer | 0.1.0 |
-| Versioning and release policy | Now | Create | Missing | Undecided ([register](register.md#gaps-and-actions)); Maintainer | 0.1.0 |
+| Versioning and release policy: [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md), [ADR 0037](../adr/0037-what-the-api-promises-its-clients.md) | Now | Create | Sufficient | None | None |
 | Operations: [build and deployment](build-and-deployment.md), [runbook](runbook.md), [observability plan](observability-plan.md) | Now | Create | In review | None for the template; each project completes its own; Maintainer | 0.1.0 |
 | Maintenance: [maintenance plan](maintenance-plan.md) | Later, after the release | Create | In review | The schedule is not agreed; Maintainer | The first maintenance cycle |
 | Production readiness, SLOs, incident response, backups | Conditional: a project deploys | N/A for the template | N/A | Each project | That project's launch |
@@ -65,16 +65,18 @@ The boundary is the release decision for 0.1.0. The [register](register.md) hold
 |---|---|---|---|---|---|
 | 1 | Security review of the stack, against the [threat model](threat-model.md) ([register](register.md)) | Everything but the tag | Its findings recorded, and each fixed or accepted | Maintainer | 0.1.0 |
 | 2 | The reviews that requirements rest on: T-08, of FR-19 and FR-20 ([test report](test-report.md)), and those of NFR-08, NFR-11 and NFR-17 ([nonfunctional requirements](nonfunctional-requirements.md)) | Everything but the tag | Each review passes, recorded where its requirement is; or a failure is accepted in the [boundary decision](#boundary-decision-and-updates), with its date and any restrictions | Maintainer | 0.1.0 |
-| 3 | Decisions on KI-02, KI-04, KI-05 and KI-12 to KI-16, and the PRD's open questions | Review | Decisions recorded in [known issues](known-issues.md#risk-decision) and the [PRD](prd.md#open-questions-and-decision) | Maintainer | 0.1.0 |
-| 4 | Versioning policy and SECURITY.md's response targets | Review | Both written down | Maintainer | 0.1.0 |
+| 3 | The fixes decided on 2026-12-06: KI-02, KI-03, KI-05 and KI-13 to KI-16, and the PRD's questions decided for 0.1.0 ([known issues](known-issues.md#risk-decision), [PRD](prd.md#open-questions-and-decision)) | Review | Each merged, with its CI run recorded in the [known issues' closure evidence](known-issues.md#closure-evidence) | Maintainer | 0.1.0 |
+| 4 | SECURITY.md's response targets. The versioning policy is done: [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md) | Review | Written down | Maintainer | 0.1.0 |
 
 Done on 2026-12-05: the stack is merged into `main` (`ce0be9a`), with the fixes for KI-01 (#18), KI-11 (#19), KI-10 (#20), KI-21 (#30), KI-04 and KI-12 (#32), and an image whose scan passes (#33); `main` requires CI's six checks ([RISK-09](risks.md)). No pull request carries an approving review on GitHub: the maintainer merged after the review of #1 and its fixes.
 
+Done on 2026-12-06: the maintainer decided every open known issue and every open question of the PRD: fix before 0.1.0, except moving the email outbox onto the jobs module and the new telemetry, deferred to 0.2.0 ([known issues](known-issues.md#risk-decision), [PRD](prd.md#open-questions-and-decision)). The versioning policy is [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md), and what the API promises its clients [ADR 0037](../adr/0037-what-the-api-promises-its-clients.md).
+
 The next actions, in order:
-1. Run the security review of the stack against the [threat model](threat-model.md), and fix or accept what it finds ([register](register.md)).
-2. Run the reviews that requirements rest on: T-08, of FR-19 and FR-20, and those of NFR-08, NFR-11 and NFR-17. Each must pass, or its failure be accepted in the boundary decision, before the tag.
-3. Record the decisions.
-4. Write the versioning policy and SECURITY.md's response targets.
+1. Merge the fixes decided on 2026-12-06, each in a pull request of its own.
+2. Run the security review of the stack against the [threat model](threat-model.md), fixes included, and fix or accept what it finds ([register](register.md)).
+3. Run the reviews that requirements rest on: T-08, of FR-19 and FR-20, and those of NFR-08, NFR-11 and NFR-17, and run the test report again on the candidate. Each must pass, or its failure be accepted in the boundary decision, before the tag.
+4. Write SECURITY.md's response targets.
 5. Tag 0.1.0 and publish its release notes.
 
 DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are at their newest releases ([ADR 0023](../adr/0023-minimum-rust-1-94-1.md)).
@@ -93,7 +95,7 @@ This record is maintained by hand. Update it when evidence, ownership, requireme
 | Task, context and implementation baseline | The maintainer's requests; [AGENTS.md](../../AGENTS.md); the stack's pull requests |
 | Accountable owner and action authority | Maintainer. The standing authority and its gaps are in [AI-assisted delivery](ai-assisted-delivery.md) |
 | Applicable control and evaluation evidence | CI on every pull request; no control stops a merge ([AI-assisted delivery](ai-assisted-delivery.md#enforcement-design)) |
-| Latest run, review and handoff | #17, CI that checks only what a change can affect; review pending |
+| Latest run, review and handoff | The fixes decided on 2026-12-06, written by coding agents in parallel, each in a pull request of its own with its CI run and review |
 | Next agent-specific action | A separate identity for agents, if "never merge" must be enforced; Maintainer; no date |
 
 ## AI evaluation progress
@@ -108,9 +110,9 @@ The telemetry is defined and was exercised by hand in #10 ([observability plan](
 
 - **Assets and controls:** the [threat model](threat-model.md).
 - **Vulnerabilities:** no report has come in. Dependabot shows no alert on `main` ([maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop)).
-- **Exposure:** KI-02 and KI-13 are open, with no exception granted. KI-04 and KI-12 are fixed by #32.
+- **Exposure:** KI-02 and KI-13 are open, with no exception granted; both are decided, to be fixed before 0.1.0. KI-04 and KI-12 are fixed by #32.
 - **Assessment:** no security assessment has been run.
-- **Intake:** private vulnerability reporting is on. [SECURITY.md](../../SECURITY.md) is published once #16 merges.
+- **Intake:** private vulnerability reporting is on. [SECURITY.md](../../SECURITY.md) is published on `main` since #16 merged, on 2026-12-05; it promises no response time yet.
 - **Incidents:** none, and no incident is active.
 
 ## Acquisition checkpoint

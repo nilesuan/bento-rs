@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-05 |
+| Last reviewed | 2026-12-06 |
 | Review trigger | At the release decision, when an issue is fixed or found, and when a decision below expires |
 | Related work | [Test report](test-report.md), [risks](risks.md), [threat model](threat-model.md), [privacy](privacy.md), [not included](../architecture.md#not-included-yet) |
 
@@ -78,9 +78,9 @@ The issues below were found in the candidate for 0.1.0, `c615b15` with #16 and #
   - Failed sign-ins show as 401 answers on the sign-in route, in the request metrics and traces; they are not logged as events of their own.
   - Sessions end when a refresh token is reused.
 - **Proposed decision:** decide in an ADR whether the template ships a limit on the auth endpoints, before the first project faces the internet.
-- **Actual authorized decision and date:** pending.
-- **Review or expiry:** before the first project faces the internet.
-- **Resolution owner and due date:** Maintainer.
+- **Actual authorized decision and date:** the template ships a limit, before 0.1.0, as the maintainer asked on 2026-12-06 ([PRD](prd.md#open-questions-and-decision)). In progress, in a pull request of its own with its ADR.
+- **Review or expiry:** when that pull request merges.
+- **Resolution owner and due date:** Maintainer, 0.1.0.
 
 ### KI-04 and KI-05, kept rows
 
@@ -94,9 +94,9 @@ KI-04 is fixed by #32: sent and failed emails keep no body. What follows is abou
   - leave both to each project.
 - **Mitigation and monitoring:** database access control. Reset links last an hour, and verification links 48 hours.
 - **Proposed decision:** a retention job in the next release. Until then, each project deletes rows on a schedule.
-- **Actual authorized decision and date:** pending.
-- **Review or expiry:** the next release.
-- **Resolution owner and due date:** Maintainer, next release.
+- **Actual authorized decision and date:** the template deletes old rows on a schedule, before 0.1.0 rather than in the next release, as the maintainer asked on 2026-12-06 ([PRD](prd.md#open-questions-and-decision)). In progress, in a pull request of its own.
+- **Review or expiry:** when that pull request merges.
+- **Resolution owner and due date:** Maintainer, 0.1.0.
 
 ### KI-10 and KI-11, abuse of the API and a published secret
 
@@ -141,9 +141,28 @@ Three behaviours to plan for in operations ([runbook](runbook.md)):
 
 The defects fixed within the stack are in the [test report](test-report.md#defects-and-gaps).
 
+### KI-03 and KI-13 to KI-16
+
+- **Consequence and affected scope:**
+  - KI-03: a web app on another origin cannot call the API from a browser.
+  - KI-13: with an identity provider that leaves `email_verified` out, someone can take an address that is not theirs.
+  - KI-14: a rollback, or two versions running at once, kills newer jobs and puts back older built-in permissions for a while.
+  - KI-15: changes to who may do what leave no record of who made them.
+  - KI-16: erasing a person's data takes SQL in every module's schema.
+- **Evidence and uncertainty:** the rows above. None was reproduced against a deployment. KI-13 depends on what each provider sends.
+- **Options considered:**
+  - fix each in the template before 0.1.0;
+  - leave each to the projects, with its workaround;
+  - fix KI-13 before 0.1.0, and the rest in later releases, as the targets in the table had it.
+- **Mitigation and monitoring:** the workarounds in the table, until each fix merges.
+- **Proposed decision:** the targets in the table: KI-13 in the next release, KI-14 before the first project deploys, KI-15 and KI-16 later, KI-03 when a browser app on another origin needs it.
+- **Actual authorized decision and date:** fix all five before 0.1.0, as the maintainer asked on 2026-12-06 ([PRD](prd.md#open-questions-and-decision)). Each is in progress, in a pull request of its own; CORS stays off until a setting lists the allowed origins.
+- **Review or expiry:** when each pull request merges.
+- **Resolution owner and due date:** Maintainer, 0.1.0.
+
 ## Security exceptions and remaining exposure
 
-No security exception has been granted. KI-02 and KI-13 stay open and visible until they are fixed or a decision is recorded above. No vulnerability has been reported, so there is no vulnerability register yet ([maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop)).
+No security exception has been granted. KI-02 and KI-13 stay open and visible until their fixes merge; both are decided above, to be fixed before 0.1.0. No vulnerability has been reported, so there is no vulnerability register yet ([maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop)).
 
 ## Completion check
 

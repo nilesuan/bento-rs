@@ -1,6 +1,6 @@
 # Changelog
 
-Notable changes to bento-rs, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). A version is a tag of this repository. What a version number promises for a template is still to be decided ([PRD](docs/product/prd.md#open-questions-and-decision)).
+Notable changes to bento-rs, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). A version is a tag of this repository. Its number says what taking the release costs a project made from an earlier one: a patch only fixes, and security fixes come as patches; a minor adds; a major changes what a project's modules are built on, and before 1.0.0 a minor may too ([ADR 0036](docs/adr/0036-version-numbers-say-what-porting-costs.md)). Every change to the HTTP surface is listed, breaking ones marked ([ADR 0037](docs/adr/0037-what-the-api-promises-its-clients.md)).
 
 Projects copy the template rather than depend on it, so they receive no change by themselves. Each fix below says what a project made from an earlier release must change to get it.
 

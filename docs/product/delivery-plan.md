@@ -101,7 +101,7 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
   - the stack's security review is done ([register](register.md));
   - the release gates pass on `main`;
   - the other [known issues](known-issues.md) have a decision;
-  - the [changelog](../../CHANGELOG.md) has the release's section;
+  - the [changelog](../../CHANGELOG.md) has the release's section, and its number follows [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md): a patch only fixes, a minor adds, and a major, or a minor before 1.0.0, changes what a project's modules are built on;
   - [status](status.md) records the release.
 
 **Release gates.** The CI checks on the release commit, from a run that checks everything, as each push to `main` does ([ADR 0022](../adr/0022-check-what-a-change-affects.md)):
