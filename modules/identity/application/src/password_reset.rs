@@ -1,8 +1,8 @@
 use std::{fmt, sync::Arc};
 
 use identity_domain::{
-    Credential, CredentialRepository, IdentityError, IdentityMailer, OneTimeTokenRepository,
-    Password, PasswordHasher, RefreshTokenRepository, TokenHash, TokenPurpose, UserAccounts,
+    IdentityError, IdentityMailer, OneTimeTokenRepository, Password, PasswordHasher, TokenHash,
+    TokenPurpose, UserAccounts,
 };
 use kernel::{AppError, Clock};
 
@@ -71,8 +71,6 @@ impl fmt::Debug for ResetPasswordInput {
 #[derive(Clone)]
 pub struct ResetPassword {
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
-    credentials: Arc<dyn CredentialRepository>,
-    refresh_tokens: Arc<dyn RefreshTokenRepository>,
     passwords: Arc<dyn PasswordHasher>,
     clock: Arc<dyn Clock>,
 }
@@ -81,8 +79,6 @@ impl ResetPassword {
     pub fn new(ports: &IdentityPorts) -> Self {
         Self {
             one_time_tokens: ports.one_time_tokens.clone(),
-            credentials: ports.credentials.clone(),
-            refresh_tokens: ports.refresh_tokens.clone(),
             passwords: ports.passwords.clone(),
             clock: ports.clock.clone(),
         }
@@ -99,25 +95,9 @@ impl ResetPassword {
             .filter(|token| token.is_usable_for(TokenPurpose::ResetPassword, now))
             .ok_or(IdentityError::InvalidLink)?;
         let password_hash = self.passwords.hash(&password).await?;
-        if !self.one_time_tokens.mark_used(&hash, now).await? {
-            return Err(IdentityError::InvalidLink.into());
-        }
-
-        let user_id = token.user_id();
-        let mut credential = match self.credentials.find(user_id).await? {
-            Some(mut credential) => {
-                credential.change_password(password_hash, now);
-                credential
-            }
-            None => Credential::new(user_id, password_hash, now),
-        };
-        credential.verify_email(now);
-        self.credentials.save(&credential).await?;
-
         self.one_time_tokens
-            .invalidate_all(user_id, TokenPurpose::ResetPassword, now)
-            .await?;
-        self.refresh_tokens.revoke_all(user_id, now).await
+            .reset_password(token.user_id(), &hash, password_hash, self.clock.now())
+            .await
     }
 }
 

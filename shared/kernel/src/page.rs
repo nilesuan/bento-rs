@@ -64,14 +64,20 @@ impl PageRequest {
         Self::build(limit, Direction::Backward, Some(cursor))
     }
 
-    /// A page as a REST client asks for one: `limit`, and the cursor that it
-    /// was given, as `after` for the next page or `before` for the previous.
+    /// A page as a REST client asks for one: `limit`, as the query string
+    /// has it, and the cursor that it was given, as `after` for the next
+    /// page or `before` for the previous. A limit that is not a whole
+    /// number from 1 to [`MAX_LIMIT`](Self::MAX_LIMIT), such as `-1`, fails
+    /// with `page.invalid_limit`.
     pub fn new(
-        limit: Option<u32>,
+        limit: Option<&str>,
         after: Option<&str>,
         before: Option<&str>,
     ) -> Result<Self, AppError> {
-        let limit = limit.unwrap_or(Self::DEFAULT_LIMIT);
+        let limit = match limit {
+            None => Self::DEFAULT_LIMIT,
+            Some(limit) => limit.parse().map_err(|_| invalid_limit())?,
+        };
         match (after, before) {
             (None, None) => Self::first(limit),
             (Some(after), None) => Self::after(Cursor::parse(after)?, limit),
@@ -157,9 +163,35 @@ impl PageRequest {
     ///
     /// [`fetch`]: Self::fetch
     pub fn page<T, K: CursorKey>(&self, mut rows: Vec<T>, key: impl Fn(&T) -> K) -> Page<T> {
-        let limit = self.limit as usize;
-        let more = rows.len() > limit;
-        rows.truncate(limit);
+        let more = rows.len() > self.limit as usize;
+        rows.truncate(self.limit as usize);
+        self.assemble(rows, more, key)
+    }
+
+    /// As [`page`](Self::page), for rows that `convert` turns into items,
+    /// such as database rows into entities. Only the rows on the page are
+    /// converted: the one read past it only says that another page follows,
+    /// and a row there that cannot be converted fails nothing.
+    pub fn try_page<R, T, K: CursorKey>(
+        &self,
+        mut rows: Vec<R>,
+        convert: impl FnMut(R) -> Result<T, AppError>,
+        key: impl Fn(&T) -> K,
+    ) -> Result<Page<T>, AppError> {
+        let more = rows.len() > self.limit as usize;
+        rows.truncate(self.limit as usize);
+        let items = rows.into_iter().map(convert).collect::<Result<_, _>>()?;
+        Ok(self.assemble(items, more, key))
+    }
+
+    /// `rows`, the page's items in the request's direction, and whether
+    /// more were read past them, as a page in the list's order.
+    fn assemble<T, K: CursorKey>(
+        &self,
+        mut rows: Vec<T>,
+        more: bool,
+        key: impl Fn(&T) -> K,
+    ) -> Page<T> {
         let from_cursor = self.cursor.is_some();
         let (has_next, has_previous) = match self.direction {
             Direction::Forward => (more, from_cursor),
@@ -261,7 +293,9 @@ impl<T> Page<T> {
     }
 
     /// Whether items come before this page. Paging forward, it is true
-    /// whenever the page was read from a cursor.
+    /// whenever the page was read from a cursor, without a look at what is
+    /// there: if every item before was removed since, the previous page is
+    /// empty. Paging back, [`has_next`](Self::has_next) is the same.
     pub fn has_previous(&self) -> bool {
         self.has_previous
     }
@@ -310,7 +344,10 @@ impl Cursor {
     pub const MAX_PAYLOAD: usize = 94;
 
     /// Reads a cursor that a client sent. Fails with `page.invalid_cursor`
-    /// if it is not one that a page gave.
+    /// if it is malformed, too long or of an unknown version, and the list
+    /// fails the same way when it holds a key of another kind. Whether a
+    /// page gave it is not checked, and need not be: a cursor is only a
+    /// position, and the list checks who may see what it returns.
     pub fn parse(value: &str) -> Result<Self, AppError> {
         let not_a_cursor = || invalid_cursor("this is not a cursor that a page gave");
         if value.is_empty() || value.len() > Self::MAX_LEN {
@@ -486,7 +523,8 @@ mod tests {
     /// Twelve keys, one a second and two at the newest moment, in the
     /// list's order: newest first.
     fn keys() -> Vec<TimeAndId> {
-        let start = DateTime::from_timestamp(1_800_000_000, 123_456_000).unwrap();
+        // Not a whole microsecond, so that a cursor that kept less would show.
+        let start = DateTime::from_timestamp(1_800_000_000, 123_456_789).unwrap();
         let mut keys: Vec<TimeAndId> = (0..11u8)
             .map(|n| {
                 let time = start + TimeDelta::seconds(i64::from(n));
@@ -527,10 +565,14 @@ mod tests {
 
     #[test]
     fn rejects_limits_out_of_range() {
-        for limit in [0, PageRequest::MAX_LIMIT + 1] {
+        for limit in ["0", "101", "-1", "4294967296", "ten", ""] {
             let err = PageRequest::new(Some(limit), None, None).unwrap_err();
-            assert_eq!(err.code(), "page.invalid_limit");
+            assert_eq!(err.code(), "page.invalid_limit", "{limit:?}");
         }
+        assert_eq!(
+            PageRequest::new(Some("100"), None, None).unwrap().limit(),
+            100
+        );
         for limit in [-1, 0, 101] {
             let err = PageRequest::connection(Some(limit), None, None, None).unwrap_err();
             assert_eq!(err.code(), "page.invalid_limit", "{limit}");
@@ -664,7 +706,7 @@ mod tests {
         let cursor = keys()[3].to_cursor();
         let cursor = cursor.as_str();
 
-        let next = PageRequest::new(Some(5), Some(cursor), None).unwrap();
+        let next = PageRequest::new(Some("5"), Some(cursor), None).unwrap();
         assert_eq!(next.direction(), Direction::Forward);
         let previous = PageRequest::new(None, None, Some(cursor)).unwrap();
         assert_eq!(previous.direction(), Direction::Backward);

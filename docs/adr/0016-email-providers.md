@@ -39,7 +39,7 @@ Alternatives:
   - The key is never part of a reason or of `Debug` output, and a URL with a user name or password in it is refused.
 - **One rule sorts failures, for SMTP and HTTP alike.** A refusal is permanent, so the email fails at once.
   - Over SMTP, a refusal is a 5xx reply, as lettre reads it.
-  - Over HTTP, it is a 4xx other than 408, 420 (Mailgun's rate limit), 425 and 429, or a recipient that Mailchimp's 200 rejects (`rejected` or `invalid`).
+  - Over HTTP, it is a 4xx other than 408, 420 (Mailgun's rate limit), 425 and 429, or a recipient marked `rejected` or `invalid` in a parseable Mailchimp 200 response. If the body is cut short and cannot be parsed, the adapter treats it as an empty result and the outbox records the email as sent.
   - Everything else is temporary, and retried as ADR 0010 says: the provider could not be reached, took too long, asked to be asked later, or failed (5xx).
   - This is how SMTP replies already work, and it is what HTTP clients usually do: a 4xx means the same request would be refused again.
 - **The status of an answer stands**, even when its body is cut short. An email that the provider took is not sent again.
@@ -50,7 +50,7 @@ Alternatives:
 ## Consequences
 
 - Moving between these providers, or between a provider's API and its SMTP relay, is configuration.
-- A wrong or revoked key, an unverified sender or an exhausted plan fails emails at once, as a refused password does over SMTP. They are not sent later, once the cause is fixed. The reason is in `notifications.notifications.last_error`.
+- A wrong or revoked key, an unverified sender or an exhausted plan fails emails at once, as a refused password does over SMTP. They are not sent later, once the cause is fixed. The reason for a recorded failure is in `notifications.notifications.last_error`. A Mailchimp rejection lost in an unparseable 200 response is not recorded there.
 - Emails are still plain text, to one recipient. Tags, tracking, templates and the providers' other features are not used.
 - Only the answer at sending time is recorded. A bounce that the provider reports later, through its webhooks, is not seen.
 - Amazon SES, Brevo and others go through SMTP. SES's own API would be a separate adapter, since it needs AWS request signing.

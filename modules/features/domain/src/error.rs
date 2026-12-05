@@ -32,3 +32,42 @@ impl From<FeatureError> for AppError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use kernel::ErrorKind;
+
+    use super::*;
+
+    #[test]
+    fn feature_errors_keep_their_api_kind_code_and_message() {
+        let cases = [
+            (
+                FeatureError::UnknownFeature,
+                ErrorKind::NotFound,
+                "features.unknown_feature",
+                "no feature has that name",
+            ),
+            (
+                FeatureError::InvalidPercent,
+                ErrorKind::Validation,
+                "features.invalid_percent",
+                "percent must be from 0 to 100",
+            ),
+            (
+                FeatureError::TooManyUsers,
+                ErrorKind::Validation,
+                "features.too_many_users",
+                "a rollout can name at most 1000 users; for more, use a percentage",
+            ),
+        ];
+
+        for (error, kind, code, message) in cases {
+            let app_error = AppError::from(error);
+
+            assert_eq!(app_error.kind(), kind, "{code}");
+            assert_eq!(app_error.code(), code);
+            assert_eq!(app_error.message(), message, "{code}");
+        }
+    }
+}

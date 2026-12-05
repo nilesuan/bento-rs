@@ -36,7 +36,7 @@ Alternatives:
 - Moving contents between a directory and S3, MinIO, Garage or R2 is a change of configuration, not of code. The contents already stored have to be copied across, under the same keys. Another store is one adapter, plus one line in the contract.
 - Contents pass through the server and are held whole in memory, so each upload can take up to `FILES_MAX_BYTES` of memory. Uploads also count against the request timeout. Large files will need streaming, or presigned URLs.
 - The body is read before the use case runs, so a caller without a token can send up to `FILES_MAX_BYTES` before getting its 401. Rate limiting is still to come.
-- A failure between the content and the record leaves content that no record points to. It is logged, and nothing removes it yet.
+- A failed upload attempts to remove content only when the insert definitely did not save the record. If the insert outcome is unknown, it logs the key and keeps the content so a saved record cannot point to a missing blob. That can leave an orphaned blob if the record was never saved.
 - The binary gains reqwest and a second crypto provider, aws-lc-rs, next to the ring used by sqlx and lettre. Each library names the provider it uses, so nothing needs installing at startup. Building aws-lc-sys needs a C compiler, which the Docker build image has.
 - On AWS, the role needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on the prefix, and `s3:ListBucket` on the bucket. Without `ListBucket`, S3 answers 403 rather than 404 for a missing key.
 - Local storage on several instances needs a directory they all share; otherwise use S3. In the Docker image, contents are in `/data/files`, which belongs to the image's user, so a volume mounted there is writable.

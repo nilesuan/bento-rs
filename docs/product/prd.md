@@ -73,12 +73,12 @@ Sources: "request" is the maintainer's request in the conversation that commissi
 | FR-18 | `cargo test --workspace` needs no database, broker or network | Must: fast feedback for agents | Initial template | The default test run passes with no services running ([testing](../testing.md)) |
 | FR-19 | Agents have one instruction file, decision records, guides, and checks that say how to fix what they catch | Must: AI-first | Request; initial template | [AGENTS.md](../../AGENTS.md) and [ADRs](../adr/README.md) exist and match the code |
 | FR-20 | The product's documentation follows the maintainer's handbook | Should: requested | Request; #16 | The [document register](register.md) lists an owner and a location for every applicable subject |
-| FR-21 | A pull request is checked only for the packages its change can affect | Should: requested | Request; #17 | A change to one module checks the crates built from it, `server` and `xtask`, and no other module; a change to the docs checks nothing; `main` checks everything ([test](../../xtask/tests/affected.rs), [ADR 0022](../adr/0022-check-what-a-change-affects.md)) |
+| FR-21 | A pull request is checked only for the packages its change can affect | Should: requested | Request; #17 | A change to one module's code checks the crates built from it, `server` and `xtask`, and no other module; a change only under a package's `tests/`, `benches/` or `examples/` checks that package and `xtask`; a change to the docs checks nothing; `main` checks everything ([test](../../xtask/tests/affected.rs), [ADR 0022](../adr/0022-check-what-a-change-affects.md)) |
 
 ## Business rules and edge cases
 
 - **Authorization:** denied unless a policy allows it, and an explicit deny wins. Reading someone else's data answers 404, so its existence is not revealed. A caller without a token is anonymous, and only the `anonymous` role's policies apply to it ([architecture](../architecture.md#security)).
-- **Validation:** invalid input answers 422 with the field's problem, and a malformed request gets the same error format.
+- **Validation:** invalid input answers 422 with the field's problem, and a malformed REST request gets the same error format. A malformed `POST /graphql` body answers 400 in plain text (see the open questions).
 - **Duplicates:** an email address can belong to one account only. A refresh token works once, and using it again ends its session.
 - **Features:** a feature that is off, or whose state cannot be read, behaves as if it does not exist.
 - **Jobs:**
@@ -87,7 +87,7 @@ Sources: "request" is the maintainer's request in the conversation that commissi
   - a payload holds at most 64 KiB and never a secret;
   - only `Internal` errors are retried; any other error kills the job at once ([background jobs](../architecture.md#background-jobs)).
 - **Files:** the configured maximum size applies to every upload, and a download cannot run as a page in the browser.
-- **Partial failure:** email waits in an outbox in Postgres, and jobs in their queue, until a worker delivers them. When the mail provider or the blob store fails, that work waits and is tried again, and what was queued is not lost. Saving a change and queueing its job are two steps, not one transaction, so a failure between them leaves the change saved. Most use cases then return the error. Deleting a file returns success instead, since its record is gone, and logs that its content is left behind. No sweeper removes such contents yet ([not included](../architecture.md#not-included-yet)).
+- **Partial failure:** email waits in an outbox in Postgres, and jobs in their queue, until a worker delivers them. When the mail provider or the blob store fails, queued work waits and is tried again, within limits. An email is tried five times, and is then `failed`, as is one the provider refuses: it is never sent again, even once the provider recovers, and the user asks again ([runbook](runbook.md), RB-06). A job is tried as often as its kind allows, then kept as a dead job for an admin. An upload is not queued: when the blob store fails, it answers the error, and the caller sends it again. Saving a change and queueing its job are two steps, not one transaction, so a failure between them leaves the change saved. Most use cases then return the error. Deleting a file returns success instead, since its record is gone, and logs that its content is left behind. No sweeper removes such contents yet ([not included](../architecture.md#not-included-yet)).
 
 Shared terms are defined in [architecture.md](../architecture.md) and [conventions.md](../conventions.md).
 
