@@ -17,6 +17,7 @@ src/worker.rs          background delivery of queued notifications
 schema.graphql         GraphQL schema snapshot (generated, committed)
 tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
+tests/commands.rs      serve and work stop at start where they cannot store files; the one-off commands still run
 ```
 
 ## Commands
@@ -35,6 +36,7 @@ tests/telemetry.rs     the binary exports over OTLP, configured as a deployment 
 - **A bridge translates and delegates, nothing more.** It is tested in its own file, against the module it calls.
 - **A new module, feature, kind of job or migration** is registered here: follow "Add a module" in [modules/AGENTS.md](../modules/AGENTS.md#add-a-module). The server does not start while a kind of job has no handler.
 - **An adapter that configuration chooses** is built in `main.rs`, from a setting in `platform::config` ([shared/AGENTS.md](../shared/AGENTS.md)).
+- **`serve` and `work` check at start what they cannot work without**, such as writing in `FILES_LOCAL_DIR` (`check_file_storage`), and stop with an error that says how to fix it, rather than fail at each request. The one-off commands (`migrate`, `grant-role` and the policy commands) also run in a read-only container without a volume: never make them check, create or write what they do not use, and keep constructors such as `LocalBlobStore::new` from touching it.
 - **End-to-end tests** run the whole application with in-memory adapters:
   - start with `TestApp::in_memory()`;
   - then use `sign_up`, `admin`, `grant`, `get_as`, `post_as`, `graphql_as`, `run_jobs` and `emails`.

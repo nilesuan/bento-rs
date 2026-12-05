@@ -268,4 +268,30 @@ async fn a_bad_access_token_makes_the_caller_anonymous() {
             r#"Bearer error="invalid_token""#
         );
     }
+
+    // GraphQL answers 200, and says the same: the client can tell a refused
+    // token from none, and sign in again.
+    let graphql = app
+        .send(
+            Method::POST,
+            "/graphql",
+            Some(json!({ "query": "{ me { email } }" }).to_string()),
+            Some("Bearer stale.or.forged"),
+        )
+        .await;
+    assert_eq!(graphql.status, StatusCode::OK);
+    assert!(graphql.body["data"]["me"].is_null(), "{graphql:?}");
+    assert_eq!(
+        graphql.headers["www-authenticate"],
+        r#"Bearer error="invalid_token""#
+    );
+    let without = app
+        .send(
+            Method::POST,
+            "/graphql",
+            Some(json!({ "query": "{ me { email } }" }).to_string()),
+            None,
+        )
+        .await;
+    assert!(without.headers.get("www-authenticate").is_none());
 }

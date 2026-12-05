@@ -136,7 +136,10 @@ mod tests {
             .await
             .unwrap_err();
 
+        // A signed-in caller whose user is gone: their request cannot be
+        // met as sent, so 422, not 401, which would invite signing in again.
         assert_eq!(err.code(), "orders.unknown_customer");
+        assert_eq!(err.kind(), kernel::ErrorKind::Validation);
     }
 
     #[tokio::test]
