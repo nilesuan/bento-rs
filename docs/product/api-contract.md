@@ -178,7 +178,7 @@ No route reads an `Idempotency-Key` header.
 
 - **Safe to repeat:** every `GET` and GraphQL query; `PUT` of a policy, role or rollout; attach, detach, assign, revoke and sign-out (204 again); sign-in (another session); resending verification and requesting a password reset (maybe another email).
 - **Safe, with another answer:** a second delete of a policy, role, file or dead job, or retry of a dead job, gets 404, and a second cancel 409 `orders.already_cancelled`. Either means it was done.
-- **Not safe:** verifying an email or resetting a password (422 `identity.invalid_link`: sign in to find out); refreshing (a reuse revokes the session: refresh once at a time); sign-up (409: sign in instead); placing an order, reordering and uploading (list first).
+- **Not safe:** verifying an email or resetting a password (422 `identity.invalid_link`: sign in to find out; a reset saves the password and ends every session in one transaction, so if the new password signs in, the reset is complete); refreshing (a reuse revokes the session: refresh once at a time); sign-up (409: sign in instead); placing an order, reordering and uploading. Lists may lag behind writes, so an item missing from one does not prove that the write failed: list again once longer than the replicas lag has passed, and only then send the write again.
 - After a 500 or the timeout's 503, a write may have taken effect: the timeout does not undo what was committed.
 
 ### Consistency

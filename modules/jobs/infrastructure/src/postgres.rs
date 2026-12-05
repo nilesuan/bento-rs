@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use jobs_domain::{
     ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease, QueuedJob,
 };
@@ -119,14 +119,14 @@ impl JobQueue for PgJobQueue {
             .collect()
     }
 
-    async fn complete(&self, job: &ClaimedJob) -> Result<(), AppError> {
-        sqlx::query("DELETE FROM jobs.jobs WHERE id = $1 AND lease = $2")
+    async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError> {
+        let removed = sqlx::query("DELETE FROM jobs.jobs WHERE id = $1 AND lease = $2")
             .bind(job.job().id().as_uuid())
             .bind(lease(job)?)
             .execute(self.db.writer())
             .await
             .map_err(AppError::internal)?;
-        Ok(())
+        Ok(removed.rows_affected() == 1)
     }
 
     async fn retry(
@@ -246,11 +246,8 @@ impl DeadJobRepository for PgDeadJobRepository {
             .build_query_as::<DeadRow>()
             .fetch_all(self.db.reader())
             .await
-            .map_err(AppError::internal)?
-            .into_iter()
-            .map(DeadRow::into_dead)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(page.page(jobs, sort_key))
+            .map_err(AppError::internal)?;
+        page.try_page(jobs, DeadRow::into_dead, sort_key)
     }
 
     async fn delete(&self, id: JobId) -> Result<(), AppError> {
@@ -264,11 +261,25 @@ impl DeadJobRepository for PgDeadJobRepository {
         }
         Ok(())
     }
+
+    async fn forget(&self, job: &DeadJob) -> Result<bool, AppError> {
+        // When it died says which death it is: a job that died again since
+        // was kept with a later time, in place of this one.
+        let deleted = sqlx::query("DELETE FROM jobs.dead_jobs WHERE id = $1 AND died_at = $2")
+            .bind(job.id().as_uuid())
+            .bind(job.died_at())
+            .execute(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        Ok(deleted.rows_affected() == 1)
+    }
 }
 
 /// A dead job's place in the list: when it died, then its id.
 pub(crate) fn sort_key(job: &DeadJob) -> TimeAndId {
-    TimeAndId::new(job.died_at(), job.id().as_uuid())
+    // To the microsecond, as Postgres keeps it, so that in memory the list
+    // is in the same order, with the same cursors.
+    TimeAndId::new(job.died_at().trunc_subsecs(6), job.id().as_uuid())
 }
 
 /// The lease a claim of this queue made.

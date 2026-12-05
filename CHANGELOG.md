@@ -33,7 +33,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 - **The image's base** (#18): both stages are Debian 13, `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot`, since distroless no longer updates its Debian 12 images ([KI-01](docs/product/known-issues.md)). A project made from an earlier commit changes the two `FROM` lines of its Dockerfile.
 
-- **The example `AUTH_JWT_SECRET` is refused** (#19): the server does not start with the secret `.env.example` used to hold, since anyone could sign tokens with it, and `.env.example` now holds none ([KI-11](docs/product/known-issues.md)). The quick start writes a generated secret to `.env`. A project that still uses the old example sets its own: the server says how.
+- **The example `AUTH_JWT_SECRET` is refused** (#19): the server does not start with the secret `.env.example` used to hold, since anyone could sign tokens with it, and `.env.example` now holds none ([KI-11](docs/product/known-issues.md)). The quick start writes a generated secret to `.env`. Projects copied from an earlier template must port the validation from [`JwtAccessTokens::new`](modules/identity/infrastructure/src/jwt.rs) to their JWT constructor so it rejects the published example at startup even if their configuration changes later. Replace the example with a generated secret wherever it is still configured.
 
 - **Limits on `/graphql`** (#20) ([KI-10](docs/product/known-issues.md)):
   - it reads a JSON body of up to 2 MB, and a batch of up to 10 operations; past either it answers 413, and a body that is not a GraphQL request gets a 422, all as problem details, as over REST;

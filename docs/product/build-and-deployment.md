@@ -33,7 +33,7 @@ The local commands are in the [README](../../README.md) and [testing](../testing
 |---|---|---|---|
 | What changed | Always | `cargo xtask affected --base HEAD^1` on a pull request, `--all` otherwise | Sets `$PACKAGES`, and whether the image is affected |
 | Format and lint | A package is affected | `cargo fmt --all --check`, then `cargo clippy $PACKAGES --all-targets --locked -- -D warnings` | No format change and no warning |
-| Test | A package is affected | `cargo test $PACKAGES --locked -- --include-ignored`, with Postgres 18, S3Mock, ElasticMQ, RabbitMQ and Valkey as services | Every test, with each port's contract against every adapter, and the binary against Postgres |
+| Test | A package is affected | `cargo test $PACKAGES --locked -- --include-ignored`, with Postgres 18, S3Mock, ElasticMQ, RabbitMQ and Valkey as services | Every test of the selected packages, the ignored ones included. A change to a module's code selects `server` too, which runs the binary against Postgres; a change only to a package's tests selects that package and `xtask`. Only a full run, on `main` or with `--all`, runs every test in the workspace |
 | Minimum Rust version (1.94) | A package is affected | `cargo +1.94 check $PACKAGES --all-targets --locked` | It builds on the floor |
 | Docker image | The image is affected | `docker/build-push-action`, with `push: false` | The image builds. Nothing runs, scans or pushes it |
 
@@ -67,14 +67,14 @@ To scale the workers apart, set `APP_RUN_WORKERS=false` on C-SERVE, and run C-WO
 | 1. Qualify | On a commit that passed CI, read the changelog, and run `git diff --name-status <deployed>..<new> -- 'modules/*/infrastructure/migrations/*'` | Only `A` lines | An `M` or `D` line, or a migration that the running release cannot work with |
 | 2. Build | `docker build -t <image> .`, with `<image>` named after the commit, and push it | Record the digest | |
 | 3. Configure | Set the [configuration](#configuration-and-data-changes) | | |
-| 4. Back up | Take a backup, or note a restore point | | Migrations, and no restore point |
+| 4. Back up | Take a backup, or note a restore point, of every database the migrations change: `DATABASE_URL`'s, and each module's own (`<MODULE>_DATABASE_URL`) | | Migrations, and a database with no restore point |
 | 5. Migrate | `docker run --rm --env-file <env file> <image> migrate` | "migrations applied", and exit status 0 | Exit status 1: the error names the module |
 | 6. Roll out C-SERVE | With `DATABASE_RUN_MIGRATIONS=false` | "listening", and 200 from `/health/ready` | An instance exits or stays unready: keep the old ones |
 | 7. Roll out C-WORK | Where `APP_RUN_WORKERS=false`, with the command `work` | "running background jobs" | One exits |
 | 8. First admin | Once: `docker run --rm --env-file <env file> <image> grant-role admin@example.com admin` | "admin@example.com has the admin role, from their next request." | "no user has the email" (RB-02) |
 | 9. Verify | RB-03 | No new errors, dead jobs or failed emails | Roll back or fix forward |
 
-Where processes migrate at start, leave out step 5: the first instance migrates, and the others wait for its lock.
+Where processes migrate at start, leave out step 5, and roll out step 6 with `DATABASE_RUN_MIGRATIONS=true` instead: the first instance migrates, and the others wait for its lock. RB-01 checks the versions afterwards.
 
 ## Configuration and data changes
 
@@ -89,6 +89,7 @@ Secrets belong in the secret store: the database URLs, the cache and SMTP URLs t
 **Mixed versions** share the database during a rollout:
 - A migration must leave the running release working. Only review checks this.
 - Each start but `migrate` brings the built-in roles and policies in step with its code ([`install_built_ins.rs`](../../modules/access/application/src/install_built_ins.rs)), deleting retired built-in policies with their attachments. The last instance to start decides. A stored role or policy with a name that has become built in stops the start.
+- So once an instance of the new release has started, no instance of the older one may start, not even one the platform restarts by itself: it would demote the newer built-in roles, and the new release would then refuse to start ([KI-14](known-issues.md)). Nothing in the code prevents it. Keep the old instances running, unrestarted, until the new ones replace them, and roll forward rather than back.
 - An older worker kills the jobs of a kind it does not declare: "no module declares the job kind <kind> any more". Retry them once only new workers run (RB-05).
 
 The template takes no backups. Applying a migration, deleting a dead job or a file's content, and sending an email cannot be undone.
@@ -109,7 +110,7 @@ Roll back by running the previous image with the previous configuration:
 | Change | Undone? | What to do |
 |---|---|---|
 | Code, configuration | Yes | Redeploy, and restart every process |
-| A migration | No: the previous binary refuses a newer history when it migrates at start | Fix forward. If the migrations only added things, run the previous image with `DATABASE_RUN_MIGRATIONS=false`. As a last resort, restore the backup from step 4, which loses later writes |
+| A migration | No: the previous binary refuses a newer history when it migrates at start | Fix forward. If the migrations only added things, run the previous image with `DATABASE_RUN_MIGRATIONS=false`. As a last resort, restore the backups from step 4, every database together, which loses later writes |
 | Built-in policies | Partly: the previous image restores its own documents, and deletes newer policies with their attachments | Rolling forward recreates them. Attach them to other roles again by hand |
 | Built-in roles | No: a newer role stays as an ordinary role, and its holders keep it | **Hazard:** rolling forward again stops at start, since an ordinary role holds a built-in name ([`install_built_ins.rs`](../../modules/access/application/src/install_built_ins.rs#L82)). Deleting the role lets it start, but takes the role from its holders |
 | Jobs of a newer kind | No: the older workers kill them | Retry them after rolling forward (RB-05) |
