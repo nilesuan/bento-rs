@@ -69,6 +69,8 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | #17 CI that checks what a change affects | `dacc5a8` | [47415023477](https://github.com/nilesuan/bento-rs/actions/runs/47415023477), 20:05 | 5 of 5 pass, everything checked |
 | #18 the image on Debian 13 | `6ca786f` | [47418463010](https://github.com/nilesuan/bento-rs/actions/runs/47418463010), 20:25 | 2 of 2 pass: What changed, and the image. The others had nothing to check |
 | #19 the example secret refused | `2e03803` | [47419320308](https://github.com/nilesuan/bento-rs/actions/runs/47419320308), 20:30 | 5 of 5 pass, for 4 affected packages |
+| #20 limits on `/graphql` | `4a415fa` | [47420804788](https://github.com/nilesuan/bento-rs/actions/runs/47420804788), 20:39 | 5 of 5 pass, everything checked |
+| #21 the minimum Rust is 1.94.1 | `73af94a` | [47421816857](https://github.com/nilesuan/bento-rs/actions/runs/47421816857), 20:45 | 5 of 5 pass, everything checked, on rustc 1.94.1 |
 
 ## Defects and gaps
 

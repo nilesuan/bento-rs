@@ -317,7 +317,7 @@ pub fn changed_files(root: &Path, base: &str) -> Result<Vec<PathBuf>, String> {
     Ok(files.into_iter().collect())
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
         .args(args)
         .current_dir(root)

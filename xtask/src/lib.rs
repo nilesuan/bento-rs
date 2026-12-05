@@ -3,6 +3,7 @@
 pub mod affected;
 pub mod architecture;
 mod metadata;
+pub mod migrations;
 pub mod rename;
 
 use std::path::{Path, PathBuf};

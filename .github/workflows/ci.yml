@@ -73,6 +73,31 @@ jobs:
       # $PACKAGES is unquoted so that the shell splits it into arguments.
       - run: cargo clippy $PACKAGES --all-targets --locked -- -D warnings
 
+  # Merged migrations never change, and new ones must keep the running
+  # release working: docs/guides/change-the-database-schema.md. A job of its
+  # own, so that a problem here hides no other result.
+  migrations:
+    name: Migrations
+    needs: changes
+    if: needs.changes.outputs.packages != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # As in What changed: the merge commit and its base.
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ needs.changes.outputs.all == 'true' }}
+      - name: Check the migrations
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            cargo --locked xtask migrations --base HEAD^1
+          else
+            cargo --locked xtask migrations --all
+          fi
+
   test:
     name: Test (with Postgres, S3, SQS, RabbitMQ and Redis)
     needs: changes

@@ -106,6 +106,7 @@ Add end-to-end tests for the new routes, for example `server/tests/api/billing.r
 
 ```sh
 cargo xtask architecture                                  # layer rules, migration names, sqlx.toml
+cargo xtask migrations                                    # the new migrations keep a running release working
 UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema # accept the new GraphQL fields
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings

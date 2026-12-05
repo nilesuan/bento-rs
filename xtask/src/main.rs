@@ -16,6 +16,13 @@ commands:
     --github        print `packages`, `all` and `image` for $GITHUB_OUTPUT
   architecture    check crate dependencies and migrations against the rules
                   in docs/architecture.md (also runs as part of `cargo test`)
+  migrations      check that merged migrations are unchanged, and that new
+                  ones keep the running release working
+                  (docs/guides/change-the-database-schema.md)
+    --base <ref>    new and edited migrations are those that differ from
+                    <ref>, from where this branch left it (default:
+                    origin/main)
+    --all           check every migration against the rules, without git
   rename <name>   rename the project: binary, database, URLs and docs";
 
 fn main() -> ExitCode {
@@ -25,6 +32,7 @@ fn main() -> ExitCode {
 
     match args.as_slice() {
         ["affected", options @ ..] => affected(&root, options),
+        ["migrations", options @ ..] => migrations(&root, options),
         ["architecture"] => match xtask::architecture::check(&root) {
             Ok(violations) if violations.is_empty() => {
                 println!("architecture: ok");
@@ -71,6 +79,81 @@ fn main() -> ExitCode {
 fn usage() -> ExitCode {
     eprintln!("{USAGE}");
     ExitCode::FAILURE
+}
+
+fn migrations(root: &Path, options: &[&str]) -> ExitCode {
+    let mut base = "origin/main";
+    let mut all = false;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        match *option {
+            "--base" => match options.next() {
+                Some(value) => base = value,
+                None => return usage(),
+            },
+            "--all" => all = true,
+            _ => return usage(),
+        }
+    }
+    let checked = if all {
+        xtask::migrations::all(root).map(|added| xtask::migrations::Changes {
+            added,
+            edited: Vec::new(),
+        })
+    } else {
+        xtask::migrations::changes(root, base)
+    };
+    let (changes, modules) = match checked
+        .and_then(|changes| xtask::migrations::modules(root).map(|modules| (changes, modules)))
+    {
+        Ok(found) => found,
+        Err(err) => {
+            eprintln!(
+                "error: {err}\nPass --base <ref>, the branch the change will be merged into, or --all."
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut problems = 0;
+    for path in &changes.edited {
+        problems += 1;
+        eprintln!(
+            "- {}: this migration is merged already, and merged migrations never change: \
+             a server whose database ran the old one refuses to start, and one that did not \
+             runs something else. Restore it from {base}, and make the change in a new \
+             migration.\n",
+            path.display()
+        );
+    }
+    for migration in &changes.added {
+        let sql = match std::fs::read_to_string(root.join(&migration.path)) {
+            Ok(sql) => sql,
+            Err(err) => {
+                eprintln!("error: {}: {err}", migration.path.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        for finding in xtask::migrations::lint(&migration.module, &modules, &sql) {
+            problems += 1;
+            eprintln!(
+                "- {}:{}: {}\n",
+                migration.path.display(),
+                finding.line,
+                finding.message
+            );
+        }
+    }
+    if problems == 0 {
+        println!("migrations: ok ({} checked)", changes.added.len());
+        ExitCode::SUCCESS
+    } else {
+        eprintln!(
+            "{problems} migration problem(s). The rules and their reasons: \
+             docs/guides/change-the-database-schema.md"
+        );
+        ExitCode::FAILURE
+    }
 }
 
 fn affected(root: &Path, options: &[&str]) -> ExitCode {

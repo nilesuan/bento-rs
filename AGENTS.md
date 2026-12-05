@@ -24,6 +24,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Lint, exactly as CI does on `main` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Format | `cargo fmt --all` |
 | Architecture check (also part of `cargo test`) | `cargo xtask architecture` |
+| Check new migrations against the rules, as CI does | `cargo xtask migrations` (`--base <branch>` if it does not merge into `main`) |
 | Update the GraphQL schema snapshot | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` |
 | Make `.env`, once | `cp .env.example .env && echo "AUTH_JWT_SECRET=$(openssl rand -base64 48)" >> .env` |
 | Run the server | `docker compose up -d && cargo run -p server` |
@@ -74,14 +75,14 @@ modules/<module>/
   infrastructure/        port implementations (Postgres, in-memory, others), migrations/, sqlx.toml,
                          tests/contract.rs: the checks every adapter of a port must pass
   api/                   REST routes (rest.rs), GraphQL resolvers (graphql.rs), wire types (dto.rs)
-xtask/                   `cargo xtask affected | architecture | rename`; the rules are in src/architecture.rs, and what CI checks in src/affected.rs
+xtask/                   `cargo xtask affected | architecture | migrations | rename`; the rules are in src/architecture.rs and src/migrations.rs, and what CI checks in src/affected.rs
 docs/                    architecture, conventions, testing, guides, decision records (ADRs)
 docs/product/            the product's documents: status, requirements, plans, risks, test report, operations (register.md lists them)
 ```
 
 ## Rules
 
-The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), clippy and the schema snapshot enforce these. A failing check says how to fix the problem: fix the code, don't weaken the check. Changing a rule is an architecture decision and needs an ADR.
+The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), `cargo xtask migrations`, clippy and the schema snapshot enforce these. A failing check says how to fix the problem: fix the code, don't weaken the check. Changing a rule is an architecture decision and needs an ADR.
 
 1. **Dependencies point inward.** Inside a module: `api → application → domain ← infrastructure`, and `application` may use its own `contracts`. The full table is in [docs/architecture.md](docs/architecture.md#the-dependency-rule).
 2. **Inner layers stay pure.** `shared/kernel`, `contracts`, `domain` and `application` must not depend on axum, async-graphql, sqlx, tokio, tower or any other I/O crate. If you need I/O, define a trait (a port) in `domain` and implement it in `infrastructure`.
@@ -92,7 +93,7 @@ The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), cli
 7. **Handlers are thin.** REST handlers and GraphQL resolvers parse the input, call one use case and map the result. Business rules live in the domain and the use cases.
 8. **Use `web::{Json, Path, Query, Bytes}`**, never axum's own extractors, so bad input gets the standard problem-details response. In resolvers, convert errors with `.map_err(graphql_error)`.
 9. **REST and GraphQL stay in step.** Both use the same wire types from `api/src/dto.rs`, camelCase in both. A new use case usually gets a REST route and a GraphQL field. Uploads are the exception: a GraphQL request is JSON, so file contents go over REST only (`POST /api/v1/files`). A field that hashes or checks a password, or sends an email, takes `#[graphql(guard = "Costly")]` from `web`: an HTTP request runs one such field, as a REST request makes one call.
-10. **Migrations are append-only.** Never edit a migration that has been merged. Add a new one named `<UTC timestamp>_<description>.sql` (`date -u +%Y%m%d%H%M%S`).
+10. **Migrations are append-only, and keep the running release working.** Never edit, rename or delete a migration that has been merged. Add a new one named `<UTC timestamp>_<description>.sql` (`date -u +%Y%m%d%H%M%S`). A migration runs while the previous release still serves, so it only adds, takes its locks with a timeout, and leaves removing things to a later release: follow "Change the database schema" below. `cargo xtask migrations` checks this, and CI runs it.
 11. **No `unwrap()` outside tests** (clippy enforces this). Use `?`, or `expect("why this cannot fail")` for real invariants.
 12. **Every implementation of a port behaves the same.** When you change a port, update every adapter, and add checks to the port's contract (`infrastructure/tests/contract.rs`), which `kernel::contract_tests!` runs against each of them. A bridge is tested next to it, in `server/src/bridges/`, against the module it calls.
 13. **Use cases authorize.** A use case that reads or changes data takes `actor: &Actor` as its first argument and asks its `Authorizer` before anything else but a feature check (rule 15): `self.authorizer.authorize(actor, &ACTION.on(resource)).await?`, or `authorize_or_hide(actor, &request, NotFound)` for someone's data, so that callers who may not see it get its 404. Take the acting user from the actor, never from a request field. Handlers pass `CurrentActor`, resolvers pass `graphql_actor(ctx)`. Actions, resource types and condition keys are declared in the module's `domain/src/authorization.rs` (`MODULE_ACCESS`). Who may do what is decided by policies, never by code that checks roles. See [docs/architecture.md](docs/architecture.md#security).
@@ -111,6 +112,19 @@ The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), cli
 6. If the GraphQL schema changed, run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` and commit `server/schema.graphql`.
 
 Walkthrough with code: [docs/guides/add-a-use-case.md](docs/guides/add-a-use-case.md).
+
+### Change the database schema
+
+A migration runs while the previous release is still serving, and that release must keep working: during the rollout, and after a rollback. The reasons, and the steps for each common change, are in [docs/guides/change-the-database-schema.md](docs/guides/change-the-database-schema.md).
+
+1. **Add a migration**, never edit one: `modules/<module>/infrastructure/migrations/<date -u +%Y%m%d%H%M%S>_<description>.sql`. It changes only its module's schema, and names tables `<module>.<table>`.
+2. **Expand now, contract later.** Add tables, nullable columns, columns with a constant default, indexes, and constraints `NOT VALID`. Dropping, renaming, retyping or `SET NOT NULL` on what the previous release uses is a later pull request's migration. That migration ships only after the release whose code stopped using the old shape runs everywhere. A rename is a new column that the code writes alongside the old one, never `RENAME`.
+3. **Lock with a timeout.** A migration that changes an existing table starts with `SET LOCAL lock_timeout = '5s';`. Never a plain `SET`.
+4. **Index concurrently.** On an existing table: `CREATE INDEX CONCURRENTLY`, without `IF NOT EXISTS`, alone in a migration whose very first line is `-- no-transaction`. Such a migration holds exactly one statement.
+5. **Validate later.** Add a `CHECK` or foreign key to an existing table `NOT VALID`, and `VALIDATE CONSTRAINT` in a later migration.
+6. **Change many rows from a job**, in batches, never with an `UPDATE` or `DELETE` in a migration.
+7. **Run `cargo xtask migrations`**, and fix what it reports. A `-- safe: <reason>` comment above a statement overrides a rule. Write one only with a reason that the person you work for has confirmed, such as which release stopped using a column, and never just to pass the check.
+8. **Deploying.** In deployment configuration that you write, run `bento migrate` as its own step before the rollout, and run the instances with `DATABASE_RUN_MIGRATIONS=false`. Never write a down migration, or undo one by hand: roll back the code, and fix the schema forward with a new migration.
 
 ### Page a list
 
@@ -171,7 +185,7 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 
 ## Definition of done
 
-- `cargo fmt --all`, clippy with `-D warnings` and `cargo test --workspace` pass. If you touched SQL, the Postgres tests pass too.
+- `cargo fmt --all`, clippy with `-D warnings` and `cargo test --workspace` pass. If you touched SQL, the Postgres tests pass too, and so does `cargo xtask migrations`.
 - New behaviour has tests at the lowest level that can show it ([docs/testing.md](docs/testing.md)).
 - `server/schema.graphql` is regenerated and committed if the GraphQL schema changed.
 - Docs are updated when commands, rules, layout or behaviour change, including this file.
@@ -185,6 +199,7 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 - Add a dependency to an inner layer to make something compile.
 - Silence a lint with `#[allow(…)]` without a comment saying why.
 - Edit `server/schema.graphql` by hand, or a migration that has been merged.
+- Drop, rename or retype a column or table in the release whose code stops using it, or write `-- safe:` in a migration to quiet the check.
 - Put business logic in handlers, resolvers or adapters.
 - Commit `.env` or any secret.
 - Decide who may do something in a handler or resolver, or trust a user id sent in a request to say who is acting.

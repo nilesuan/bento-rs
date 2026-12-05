@@ -33,13 +33,14 @@ The local commands are in the [README](../../README.md) and [testing](../testing
 |---|---|---|---|
 | What changed | Always | `cargo xtask affected --base HEAD^1` on a pull request, `--all` otherwise | Sets `$PACKAGES`, and whether the image is affected |
 | Format and lint | A package is affected | `cargo fmt --all --check`, then `cargo clippy $PACKAGES --all-targets --locked -- -D warnings` | No format change and no warning |
+| Migrations | A package is affected | `cargo xtask migrations --base HEAD^1` on a pull request, `--all` otherwise | No merged migration changes, and each new one follows the [rules](../guides/change-the-database-schema.md) |
 | Test | A package is affected | `cargo test $PACKAGES --locked -- --include-ignored`, with Postgres 18, S3Mock, ElasticMQ, RabbitMQ and Valkey as services | Every test, with each port's contract against every adapter, and the binary against Postgres |
 | Minimum Rust version | A package is affected | `cargo +$MSRV check $PACKAGES --all-targets --locked`, where `MSRV` is the `rust-version` of `Cargo.toml` | It builds on the floor |
 | Docker image | The image is affected | `docker/build-push-action`, with `push: false` | The image builds. Nothing runs, scans or pushes it |
 
 - With `--locked`, CI fails if `Cargo.lock` would change. The toolchain and the base images are not pinned, and actions are named by major version.
 - CI has no dependency audit, image scan, SBOM or signature.
-- On 2026-12-05, `main` had no branch protection and no rulesets, so merging does not require the jobs. A skipped job counts as passed, so protection, once set, must require What changed along with the four others ([RISK-09](risks.md)).
+- On 2026-12-05, `main` had no branch protection and no rulesets, so merging does not require the jobs. A skipped job counts as passed, so protection, once set, must require What changed along with the five others ([RISK-09](risks.md)).
 - The release's evidence comes from a run that checks everything: the push to `main`, or Run workflow on the candidate.
 
 **The image** has two Debian 13 stages (since #18; Debian 12 until [KI-01](known-issues.md) was fixed). The build stage, on `rust:1-slim-trixie`, runs `cargo build --release --locked --package server`. The run stage, on `gcr.io/distroless/cc-debian13:nonroot`, has no shell, runs as user 65532, and holds the binary and an empty `/data/files`. The image sets `APP_HOST=0.0.0.0`, `APP_PORT=8080`, `LOG_FORMAT=json` and `FILES_LOCAL_DIR=/data/files`. Its entrypoint is the binary, in exec form, with no arguments: it serves by default, and receives SIGTERM as PID 1. It holds no `.env` and no secret, and declares no `HEALTHCHECK`. Its size is Not measured.
@@ -87,7 +88,7 @@ Secrets belong in the secret store: the database URLs, the cache and SMTP URLs t
 **Migrations** are embedded in the binary, and each module keeps its history in `<module>._sqlx_migrations`. They run in the order of `migrations()` in [`modules.rs`](../../server/src/modules.rs), at each start or with `bento migrate`, under an advisory lock, each in a transaction with its record. The first start creates each module's schema, so the database role must be allowed to. Only PostgreSQL 18 is tested. Migrations are append-only ([AGENTS.md](../../AGENTS.md), rule 10), and have no down scripts. A changed migration stops every start, and an older binary that migrates at start refuses a newer history.
 
 **Mixed versions** share the database during a rollout:
-- A migration must leave the running release working. Only review checks this.
+- A migration must leave the running release working. Since #22, `cargo xtask migrations` fails on the statements that would break or block it, and review checks the rest ([rules](../guides/change-the-database-schema.md)).
 - Each start but `migrate` brings the built-in roles and policies in step with its code ([`install_built_ins.rs`](../../modules/access/application/src/install_built_ins.rs)), deleting retired built-in policies with their attachments. The last instance to start decides. A stored role or policy with a name that has become built in stops the start.
 - An older worker kills the jobs of a kind it does not declare: "no module declares the job kind <kind> any more". Retry them once only new workers run (RB-05).
 

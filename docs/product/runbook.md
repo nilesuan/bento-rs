@@ -73,7 +73,7 @@ The token lasts 15 minutes by default. With `AUTH_PROVIDER=oidc`, it comes from 
 
 1. `git diff --name-status <deployed>..<new> -- 'modules/*/infrastructure/migrations/*'` shows only `A` lines. On `M` or `D`, do not deploy. A first deployment leaves out steps 1 and 2.
 2. For each module that gains a migration, such as `files`, `psql "$DATABASE_URL" -c "SELECT version, success FROM files._sqlx_migrations ORDER BY version DESC LIMIT 3;"` shows `success` true, and no version that the release lacks.
-3. `docker run --rm --env-file <env file> <image> migrate` logs "migrations applied", and exits 0. On exit status 1, the error names the module whose migration rolled back. Escalate, and fix forward. Where processes migrate at start, leave out this step.
+3. `docker run --rm --env-file <env file> <image> migrate` logs "migrations applied", and exits 0. On exit status 1, the error names the module and the migration that rolled back. After "canceling statement due to lock timeout", run it again once the long transactions end. After a failed `CREATE INDEX CONCURRENTLY`, drop the invalid index first ([guide](../guides/change-the-database-schema.md#when-a-migration-fails)). Otherwise escalate, and fix forward. Where processes migrate at start, leave out this step.
 4. Step 2's query shows the new versions.
 5. Roll out C-SERVE, then C-WORK, with `DATABASE_RUN_MIGRATIONS=false`. If a new instance exits or stays unready, stop, and keep the old ones.
 

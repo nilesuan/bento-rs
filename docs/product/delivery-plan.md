@@ -52,6 +52,7 @@ Each pull request is based on the one before it, so each holds every change belo
 | 18 | #19 fix: the example `AUTH_JWT_SECRET` refused (KI-11) | Maintainer | #18 | Done; in review | CI on the pull request |
 | 19 | #20 fix: limits on `/graphql` (KI-10) | Maintainer | #19 | Done; in review | CI on the pull request |
 | 20 | #21 the minimum Rust is 1.94.1, and the AWS SDK crates are current (DEBT-02) | Maintainer | #20 | Done; in review | CI on the pull request |
+| 21 | #22 rules for changing the database schema, for people and agents, and `cargo xtask migrations` in CI | Maintainer | #21 | Done; in review | CI on the pull request |
 | Merge | Merge the stack in order onto `main`, from #1 up | Maintainer | Every review | Unknown: depends on review | CI passes on `main` after each merge |
 | Release | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Merge | Unknown | The tag and the release on GitHub |
 | First project | The first project made from 0.1.0 | Maintainer | Release | Unknown | The project builds and passes CI after `cargo xtask rename` |
@@ -97,6 +98,7 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
 **Release gates.** The CI checks on the release commit, from a run that checks everything, as each push to `main` does ([ADR 0022](../adr/0022-check-what-a-change-affects.md)):
 - What changed;
 - Format and lint;
+- Migrations;
 - Minimum Rust version;
 - Test (with Postgres, S3, SQS, RabbitMQ and Redis);
 - Docker image.

@@ -131,7 +131,7 @@ kernel::contract_tests! {
     // ...
 ```
 
-No migration is needed because the `name` column exists. A schema change would be a new file, `modules/users/infrastructure/migrations/<date -u +%Y%m%d%H%M%S>_<description>.sql`.
+No migration is needed because the `name` column exists. A schema change would be a new file, `modules/users/infrastructure/migrations/<date -u +%Y%m%d%H%M%S>_<description>.sql`, written as [Change the database schema](change-the-database-schema.md) says.
 
 ## 4. Application: the use case
 

@@ -85,7 +85,7 @@ The migrations hold every type, null rule, check and index: [users](../../module
 
 - **Where and when.** In each module's `infrastructure/migrations/`, named as rule 10 of [AGENTS.md](../../AGENTS.md#rules) says, and embedded in the binary by `sqlx::migrate!`. With `DATABASE_RUN_MIGRATIONS=true`, the default, every `bento` command migrates as it starts; `bento migrate` migrates and exits ([`main.rs`](../../server/src/main.rs)). Every database, replicas included, must answer first; then each module migrates through its own writer.
 - **How (sqlx 0.9.1).** An advisory lock makes instances take turns. The schema and history table are created if missing, so the login needs the right to create schemas. An applied migration that changed or is missing from the binary stops the run. Each migration runs in its own transaction.
-- **A merged migration is never edited** ([NFR-11](nonfunctional-requirements.md)): an edit fails every later run with a checksum error.
+- **A merged migration is never edited** ([NFR-11](nonfunctional-requirements.md)): an edit fails every later run with a checksum error. Since #22, CI's Migrations job fails a pull request that edits one, and checks each new one against the [rules for changing the schema](../guides/change-the-database-schema.md).
 - **Existing and proposed versions.** The nine migrations above create tables and indexes only. None is proposed for 0.1.0.
 - **Expand, backfill, cutover and removal:** N/A: no migration has changed existing data yet, and no rule exists. Removing a module leaves its schema in place.
 - **Mixed versions:** no rule; [finding 3](#findings-from-reading-the-code) says what the code does.

@@ -14,6 +14,7 @@
 | Schema snapshot | `server/tests/api/schema.rs` | GraphQL contract changes are deliberate | nothing |
 | Binary | `server/tests/telemetry.rs` | the binary exports traces, metrics and logs over OTLP, as its environment says | `DATABASE_URL` |
 | Architecture | `xtask/tests/architecture.rs` | the dependency rule and the migration layout | nothing |
+| Migrations | `xtask/tests/migrations.rs`, and `cargo xtask migrations` for a branch | each migration keeps the running release working; a branch changes no merged migration | nothing |
 
 Test each behaviour at the lowest level that can show it. A validation rule, or what a policy allows, is a domain test. "A caller who may not read an order gets its 404" is a use-case test, with actors built by hand (`Actor::user(id)`) and a fake authorizer. "Sign-up with a taken email is a 409 with code `users.email_taken`" is an API test.
 
@@ -47,6 +48,8 @@ CI runs the tests with Postgres, S3, SQS, RabbitMQ and Redis, the ignored tests 
 | The docs, or any other file outside every crate | Nothing | Skipped |
 
 `server` links every module, so it is checked whenever any module changes, and so is `xtask`, whose architecture test reads every crate's manifest. A push to `main` checks everything, and so does Run workflow (Actions, then CI) on any branch.
+
+CI's Migrations job runs `cargo xtask migrations` against the base of the pull request, whatever the change affects ([guide](guides/change-the-database-schema.md#the-check)).
 
 To see what CI will choose for your branch, run `cargo xtask affected --base <the branch it merges into>`. The default base is `origin/main`. It counts what you have not committed yet, and explains each file on stderr.
 

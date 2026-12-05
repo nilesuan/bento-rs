@@ -28,6 +28,12 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 - **CI that checks what a change can affect** (#17):
   - a pull request lints, tests and checks only the packages its change can affect, and builds the image only when the binary can change;
   - `cargo xtask affected` lists those packages, and a push to `main` checks everything ([ADR 0022](docs/adr/0022-check-what-a-change-affects.md)).
+- **Rules for changing the database schema, and a check** (#22):
+  - a [guide](docs/guides/change-the-database-schema.md) to changing tables while the previous release serves: expand, then contract; lock timeouts; indexes built concurrently; constraints validated later; and how to release and recover;
+  - the same rules for agents, in AGENTS.md;
+  - `cargo xtask migrations`, which fails on an edited merged migration, and on a new one that would break or block the running release. CI runs it in a new job, Migrations.
+
+  A project made from an earlier commit copies `xtask/src/migrations.rs`, `xtask/tests/migrations.rs`, the `migrations` command in `xtask/src/main.rs`, and the Migrations job of `.github/workflows/ci.yml`. Its branch protection then requires that job too.
 
 ### Changed
 
