@@ -45,7 +45,7 @@ Standing authorization covers the routine work. Anything beyond it needs a new d
 | Commit | Feature branches only; Conventional Commits | The local Git configuration | Standing | The history |
 | Push, and open pull requests | Feature branches, each stacked on the one before | The GitHub CLI's credentials | Standing; each pull request says what it is stacked on | Every pull request of the stack |
 | Look things up outside | Public documentation and registries, with generic clients and no personal details | Instruction only | Standing | Sources cited in ADRs and pull requests |
-| Merge, push to `main`, or delete a branch | Not allowed | Instruction only: the credentials allow it, and `main` has no protection | The maintainer, alone | None |
+| Merge, push to `main`, or delete a branch | Not allowed | Instruction only: the credentials allow it. Since 2026-12-06, `main` requires CI's checks, so a failing change merges only with `--admin` | The maintainer, alone | None |
 | Change the repository's settings | Not allowed | Instruction only | The maintainer, alone | None |
 | Publish outside the repository, or send personal details anywhere | Not allowed unless the maintainer asks | Instruction only | The maintainer, explicitly | None |
 | Deploy | N/A: nothing is deployed | None | None | None |
@@ -60,7 +60,8 @@ Shell commands, scripts and subagents are alternate routes to every action above
   - GitHub's secret scanning and push protection refuse pushes that hold a secret of a known pattern.
   - The agent tool's permission mode decides which commands run without asking.
 - **Advisory only:** the AGENTS.md rules that no check covers, not merging, not pushing to `main`, and the privacy rules. An instruction file is not an access-control boundary.
-- **The gap:** the credentials the agent on the maintainer's machine uses can merge and push to `main`, and only instruction stops it. Branch protection with required checks ([RISK-09](risks.md)) would stop a failing change. Only a separate identity makes "never merge" enforceable, since a required review cannot tell the agent from the maintainer while they share credentials. The Claude GitHub App of #15 is such an identity for agents in GitHub Actions; agents on the maintainer's machine have none yet.
+- **Paused by the maintainer:** since 2026-12-06 the review workflow of #15 is turned off, and only the maintainer starts Claude in GitHub, until the maintainer turns it on again.
+- **The gap:** the credentials the agent on the maintainer's machine uses can merge and push to `main`, and only instruction stops it. Since 2026-12-06, branch protection's required checks ([RISK-09](risks.md)) stop a failing change, unless an admin passes them deliberately with `--admin`. Only a separate identity makes "never merge" enforceable, since a required review cannot tell the agent from the maintainer while they share credentials. The Claude GitHub App of #15 is such an identity for agents in GitHub Actions; agents on the maintainer's machine have none yet.
 
 ## Data and resource limits
 

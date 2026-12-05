@@ -32,45 +32,44 @@ Each pull request is based on the one before it, so each holds every change belo
 | Step | Deliverable | Owner | Dependency | Estimate and confidence | Acceptance evidence |
 |---|---|---|---|---|---|
 | 0 | Initial template: modules, layers, REST and GraphQL, users and orders, AGENTS.md (`main`, `0b2231d`) | Maintainer | None | Done | On `main` |
-| 1 | #1 identity, access and notifications | Maintainer | Step 0 | Done; in review | CI on the pull request |
-| 2 | #2 files, local or S3 | Maintainer | #1 | Done; in review | CI on the pull request |
-| 3 | #3 a database and cache per module, when needed | Maintainer | #2 | Done; in review | CI on the pull request |
-| 4 | #4 feature flags, off by default | Maintainer | #3 | Done; in review | CI on the pull request |
-| 5 | #5 modules that never depend on each other | Maintainer | #4 | Done; in review | CI on the pull request |
-| 6 | #6 identity providers over OIDC | Maintainer | #5 | Done; in review | CI on the pull request |
-| 7 | #7 fix: email bodies kept out of Debug output | Maintainer | #6 | Done; in review | CI on the pull request |
-| 8 | #8 email through providers' APIs | Maintainer | #7 | Done; in review | CI on the pull request |
-| 9 | #9 fix: the Docker build cache | Maintainer | #8 | Done; in review | CI on the pull request |
-| 10 | #10 observability: OpenTelemetry and Sentry | Maintainer | #9 | Done; in review | CI on the pull request |
-| 11 | #11 pagination by cursor | Maintainer | #10 | Done; in review | CI on the pull request |
-| 12 | #12 background jobs, in Postgres | Maintainer | #11 | Done; in review | CI on the pull request |
-| 13 | #13 jobs in SQS | Maintainer | #12 | Done; in review | CI on the pull request |
-| 14 | #14 jobs in RabbitMQ | Maintainer | #13 | Done; in review | CI on the pull request |
-| 15 | #16 this documentation set | Maintainer | #14 | Done; in review | CI on the pull request |
-| 16 | #17 CI that checks only what a change can affect | Maintainer | #16 | Done; in review | CI on the pull request |
-| 17 | #18 fix: the image on Debian 13 (KI-01) | Maintainer | #17 | Done; in review | CI on the pull request |
-| 18 | #19 fix: the example `AUTH_JWT_SECRET` refused (KI-11) | Maintainer | #18 | Done; in review | CI on the pull request |
-| 19 | #20 fix: limits on `/graphql` (KI-10) | Maintainer | #19 | Done; in review | CI on the pull request |
-| 20 | #21 the minimum Rust is 1.94.1, and the AWS SDK crates are current (DEBT-02) | Maintainer | #20 | Done; in review | CI on the pull request |
-| 21 | #22 rules for changing the database schema, for people and agents, and `cargo xtask migrations` in CI | Maintainer | #21 | Done; in review | CI on the pull request |
-| 22 | #23 groups, and policies attached to groups and users | Maintainer | #22 | Done; in review | CI on the pull request |
-| 23 | #24 service accounts: OAuth's client credentials grant, client secrets that expire and that programs rotate, and roles, groups and policies for them | Maintainer | #23 | Done; in review | CI on the pull request |
-| 24 | #25 signing out stops access tokens at once: a list of revoked tokens in Redis, shared by every instance | Maintainer | #24 | Done; in review | CI on the pull request |
-| 25 | #26 every primary key is made of UUIDs, and a migration is merged once it is on `main`: the access, identity and features migrations rewritten | Maintainer | #25 | Done; in review | CI on the pull request |
-| 26 | #27 resources are named by URNs, `urn:bento::orders:order/<id>`, with an empty slot for a tenant, and policies match them with wildcards in any part | Maintainer | #26 | Done; in review | CI on the pull request |
-| 27 | #28 the image: pinned by digest and commit, scanned in CI, published signed with an SBOM and provenance from a version tag, and run read-only | Maintainer | #27 | Done; in review | CI on the pull request; the release workflow at the first tag |
-| 28 | #29 instructions for agents by folder: an AGENTS.md in each folder with rules of its own, imported by a CLAUDE.md, and a check that keeps the files paired, linked, and within Codex's 32 KiB | Maintainer | #28 | Done; in review | CI on the pull request |
-| 29 | #30 the server stops at start when it cannot write in `FILES_LOCAL_DIR`, rather than fail each upload ([KI-21](known-issues.md)) | Maintainer | #29 | Done; in review | CI on the pull request |
-| 30 | #32 fixes from the review of #1: sent emails keep no link (KI-04) and the `log` transport logs no body (KI-12); refused control characters; an older build leaves a newer one's built-ins (ADR 0032, part of KI-14); sign-in, session lifetime, `migrate` without the JWT secret; the exceptions to rules 6 and 13 (ADRs 0033, 0034) | Maintainer | #30 | Done; in review | CI on the pull request |
-| Merge | Merge the stack from the top down, with merge commits: each pull request into the one below it, then #1, which then holds the whole stack with the fixes for KI-01 (#18), KI-11 (#19), KI-10 (#20), KI-21 (#30), and KI-04 and KI-12 (#32), into `main`. #26 rewrites migrations that #1 to #25 add, so they reach `main` together ([ADR 0027](../adr/0027-merged-means-on-the-default-branch.md)): merging #1 first would put the old migrations on `main`, and the check would then refuse #26 | Maintainer | Every review | Unknown: depends on review | CI passes on each pull request as it is merged, and on `main` after #1 |
+| 1 | #1 identity, access and notifications | Maintainer | Step 0 | Merged, 2026-12-05 | CI on the pull request |
+| 2 | #2 files, local or S3 | Maintainer | #1 | Merged, 2026-12-05 | CI on the pull request |
+| 3 | #3 a database and cache per module, when needed | Maintainer | #2 | Merged, 2026-12-05 | CI on the pull request |
+| 4 | #4 feature flags, off by default | Maintainer | #3 | Merged, 2026-12-05 | CI on the pull request |
+| 5 | #5 modules that never depend on each other | Maintainer | #4 | Merged, 2026-12-05 | CI on the pull request |
+| 6 | #6 identity providers over OIDC | Maintainer | #5 | Merged, 2026-12-05 | CI on the pull request |
+| 7 | #7 fix: email bodies kept out of Debug output | Maintainer | #6 | Merged, 2026-12-05 | CI on the pull request |
+| 8 | #8 email through providers' APIs | Maintainer | #7 | Merged, 2026-12-05 | CI on the pull request |
+| 9 | #9 fix: the Docker build cache | Maintainer | #8 | Merged, 2026-12-05 | CI on the pull request |
+| 10 | #10 observability: OpenTelemetry and Sentry | Maintainer | #9 | Merged, 2026-12-05 | CI on the pull request |
+| 11 | #11 pagination by cursor | Maintainer | #10 | Merged, 2026-12-05 | CI on the pull request |
+| 12 | #12 background jobs, in Postgres | Maintainer | #11 | Merged, 2026-12-05 | CI on the pull request |
+| 13 | #13 jobs in SQS | Maintainer | #12 | Merged, 2026-12-05 | CI on the pull request |
+| 14 | #14 jobs in RabbitMQ | Maintainer | #13 | Merged, 2026-12-05 | CI on the pull request |
+| 15 | #16 this documentation set | Maintainer | #14 | Merged, 2026-12-05 | CI on the pull request |
+| 16 | #17 CI that checks only what a change can affect | Maintainer | #16 | Merged, 2026-12-05 | CI on the pull request |
+| 17 | #18 fix: the image on Debian 13 (KI-01) | Maintainer | #17 | Merged, 2026-12-05 | CI on the pull request |
+| 18 | #19 fix: the example `AUTH_JWT_SECRET` refused (KI-11) | Maintainer | #18 | Merged, 2026-12-05 | CI on the pull request |
+| 19 | #20 fix: limits on `/graphql` (KI-10) | Maintainer | #19 | Merged, 2026-12-05 | CI on the pull request |
+| 20 | #21 the minimum Rust is 1.94.1, and the AWS SDK crates are current (DEBT-02) | Maintainer | #20 | Merged, 2026-12-05 | CI on the pull request |
+| 21 | #22 rules for changing the database schema, for people and agents, and `cargo xtask migrations` in CI | Maintainer | #21 | Merged, 2026-12-05 | CI on the pull request |
+| 22 | #23 groups, and policies attached to groups and users | Maintainer | #22 | Merged, 2026-12-05 | CI on the pull request |
+| 23 | #24 service accounts: OAuth's client credentials grant, client secrets that expire and that programs rotate, and roles, groups and policies for them | Maintainer | #23 | Merged, 2026-12-05 | CI on the pull request |
+| 24 | #25 signing out stops access tokens at once: a list of revoked tokens in Redis, shared by every instance | Maintainer | #24 | Merged, 2026-12-05 | CI on the pull request |
+| 25 | #26 every primary key is made of UUIDs, and a migration is merged once it is on `main`: the access, identity and features migrations rewritten | Maintainer | #25 | Merged, 2026-12-05 | CI on the pull request |
+| 26 | #27 resources are named by URNs, `urn:bento::orders:order/<id>`, with an empty slot for a tenant, and policies match them with wildcards in any part | Maintainer | #26 | Merged, 2026-12-05 | CI on the pull request |
+| 27 | #28 the image: pinned by digest and commit, scanned in CI, published signed with an SBOM and provenance from a version tag, and run read-only | Maintainer | #27 | Merged, 2026-12-05 | CI on the pull request; the release workflow at the first tag |
+| 28 | #29 instructions for agents by folder: an AGENTS.md in each folder with rules of its own, imported by a CLAUDE.md, and a check that keeps the files paired, linked, and within Codex's 32 KiB | Maintainer | #28 | Merged, 2026-12-05 | CI on the pull request |
+| 29 | #30 the server stops at start when it cannot write in `FILES_LOCAL_DIR`, rather than fail each upload ([KI-21](known-issues.md)) | Maintainer | #29 | Merged, 2026-12-05 | CI on the pull request |
+| 30 | #32 fixes from the review of #1: sent emails keep no link (KI-04) and the `log` transport logs no body (KI-12); refused control characters; an older build leaves a newer one's built-ins (ADR 0032, part of KI-14); sign-in, session lifetime, `migrate` without the JWT secret; the exceptions to rules 6 and 13 (ADRs 0033, 0034) | Maintainer | #30 | Merged, 2026-12-05 | CI on the pull request |
+| 31 | #33 the image runs on distroless without OpenSSL, which bento never used, and CI and a release start its binary (ADR 0035) | Maintainer | #32 | Merged, 2026-12-05 | CI on the pull request |
+| Merge | Merge the stack from the top down, with merge commits: each pull request into the one below it, then #1, which then holds the whole stack with the fixes for KI-01 (#18), KI-11 (#19), KI-10 (#20), KI-21 (#30), and KI-04 and KI-12 (#32), and the image's scan passing again (#33), into `main`. #26 rewrites migrations that #1 to #25 add, so they reach `main` together ([ADR 0027](../adr/0027-merged-means-on-the-default-branch.md)): merging #1 first would put the old migrations on `main`, and the check would then refuse #26 | Maintainer | Every review | Done on 2026-12-05, 22:01 UTC: `main` is `ce0be9a` | CI passes on each pull request as it is merged, and on `main` after #1 ([test report](test-report.md)) |
 | Release | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Merge | Unknown | The tag and the release on GitHub |
 | First project | The first project made from 0.1.0 | Maintainer | Release | Unknown | The project builds and passes CI after `cargo xtask rename` |
 
-**#15 is not part of the stack.** The maintainer opened it to add the Claude Code GitHub workflows: a review of each pull request, and `@claude` mentions answered in GitHub Actions. It is based on `main`, touches only `.github/workflows/`, and can merge before or after the stack.
+**#15 and #31 were not part of the stack.** #15 added the Claude Code GitHub workflows, and #31 made the review check a pull request's head and base before it queues. Both were squash-merged into `main` on 2026-12-05, before the stack. Since 2026-12-06 the review workflow is turned off, and only the maintainer starts Claude in GitHub, until the maintainer decides otherwise ([AI-assisted delivery](ai-assisted-delivery.md#enforcement-design)).
 
-**Merging the stack.** Merge from the bottom (#1) up.
-- **With a merge commit,** `main` gains the pull request's own commits, so the next pull request needs only its base changed to `main`. GitHub does that when the merged branch is deleted. The repository does not delete merged branches by itself, so delete each one, or turn on "Automatically delete head branches".
-- **With a squash or a rebase,** `main` gains new commits, and the next branch still holds the old ones. Before merging each pull request, record its branch's tip: `git rev-parse <merged branch>`. Then rebase the next branch onto `main` from that tip, so that only its own commits are replayed: `git rebase --onto main <recorded tip> <next branch>`, and push it with `git push --force-with-lease`.
+**How the stack merged.** On 2026-12-05 the maintainer merged it from the top down, with merge commits: #33 into #32, each pull request into the one below it, then #1 into `main`. Each branch already held the one below it, so every merge carried the code that #33's CI had tested; #1's CI passed on it with `main`'s own commits, #15 and #31. No pull request carries an approving review on GitHub: the maintainer merged after the review of #1 and its fixes (#32). The merged branches were then deleted.
 
 ## Milestones and decisions
 
@@ -113,7 +112,7 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
 - Test (with Postgres, S3, SQS, RabbitMQ and Redis);
 - Docker image.
 
-`main` has no branch protection, so nothing enforces them before a merge but review. Requiring them, What changed included, is an open action ([risks](risks.md), RISK-09): on a pull request, a skipped check counts as passed.
+Since 2026-12-06, branch protection on `main` requires them, What changed included, since on a pull request a skipped check counts as passed ([risks](risks.md), RISK-09). It asks for no approving review, since one maintainer cannot approve their own pull request, and an admin can pass it only deliberately, with `gh pr merge --admin`.
 
 ## Verification and change handling
 
