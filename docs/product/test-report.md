@@ -49,7 +49,7 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 
 ### CI runs of the stack
 
-| Pull request | Head | Run, 2026-12-04 (UTC) | Result |
+| Pull request | Head | Run (UTC; 2026-12-04 unless dated) | Result |
 |---|---|---|---|
 | #1 identity, access and notifications | `895ffb2` | [47275972130](https://github.com/nilesuan/bento-rs/actions/runs/47275972130), 05:43 | 4 of 4 pass |
 | #2 files | `5ca8037` | [47282837511](https://github.com/nilesuan/bento-rs/actions/runs/47282837511), 06:38 | 4 of 4 pass |
@@ -68,8 +68,19 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | #16 documentation | `a05a587` | [47409227449](https://github.com/nilesuan/bento-rs/actions/runs/47409227449), 19:31 | 4 of 4 pass |
 | #17 CI that checks what a change affects | `dacc5a8` | [47415023477](https://github.com/nilesuan/bento-rs/actions/runs/47415023477), 20:05 | 5 of 5 pass, everything checked |
 | #18 the image on Debian 13 | `6ca786f` | [47418463010](https://github.com/nilesuan/bento-rs/actions/runs/47418463010), 20:25 | 2 of 2 pass: What changed, and the image. The others had nothing to check |
-| #19 the example secret refused | The pull request's head | Pending | Pending |
-| #20 limits on `/graphql` | The pull request's head | Pending | Pending |
+| #19 the example secret refused | `2e03803` | [47419320308](https://github.com/nilesuan/bento-rs/actions/runs/47419320308), 20:30 | 5 of 5 pass, for 4 affected packages |
+| #20 limits on `/graphql` | `4a415fa` | [47420804788](https://github.com/nilesuan/bento-rs/actions/runs/47420804788), 20:39 | 5 of 5 pass, everything checked |
+| #21 the minimum Rust is 1.94.1 | `73af94a` | [47421816857](https://github.com/nilesuan/bento-rs/actions/runs/47421816857), 20:45 | 5 of 5 pass, everything checked, on rustc 1.94.1 |
+| #22 rules for changing the database schema | `ceb1a6e` | [47460876209](https://github.com/nilesuan/bento-rs/actions/runs/47460876209), 2026-12-05 01:22 | 6 of 6 pass, the new Migrations job among them |
+| #23 groups, and policies on groups and users | `44b0e55` | [47461513774](https://github.com/nilesuan/bento-rs/actions/runs/47461513774), 2026-12-05 01:28 | 6 of 6 pass |
+| #24 service accounts | `4dacc35` | [47467134695](https://github.com/nilesuan/bento-rs/actions/runs/47467134695), 2026-12-05 | 6 of 6 pass |
+| #25 revoked access tokens | `83ddca4` | [47479292183](https://github.com/nilesuan/bento-rs/actions/runs/47479292183), 2026-12-05 04:42 | 6 of 6 pass |
+| #26 UUID primary keys | `6b13f87` | [47479310496](https://github.com/nilesuan/bento-rs/actions/runs/47479310496), 2026-12-05 04:40 | 6 of 6 pass, the migration check against `main` among them |
+| #27 resources named by URNs | `a22e68f` | [47479322274](https://github.com/nilesuan/bento-rs/actions/runs/47479322274), 2026-12-05 04:42 | 6 of 6 pass |
+| #28 the image, pinned, scanned and signed | `7863ef4` | [47479528910](https://github.com/nilesuan/bento-rs/actions/runs/47479528910), 2026-12-05 04:46 | 6 of 6 pass. The scan read 455 packages, Debian's and the crates in the binary: 57 matches, none of them with a fix yet |
+| #29 instructions for agents by folder | `2486dd3` | [47482497113](https://github.com/nilesuan/bento-rs/actions/runs/47482497113), 2026-12-05 05:11 | 5 of 5 pass. The Docker image job had nothing to check |
+| #30 serve and work stop when files cannot be written | `d9f56a3` | [47553592143](https://github.com/nilesuan/bento-rs/actions/runs/47553592143), 2026-12-05 18:25 | 5 of 6 pass. The Docker image job's scan failed: the base held `libssl3t64` 3.5.9, fixed by #33 |
+| #32 fixes from the review of #1 | `c57de0e` | [47567243359](https://github.com/nilesuan/bento-rs/actions/runs/47567243359), 2026-12-05 20:45 | 5 of 6 pass. The Docker image job's scan failed as on #30 |
 
 ## Defects and gaps
 
@@ -93,8 +104,8 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 
 - **Performance and capacity:** not tested. There is no target ([NFR-13](nonfunctional-requirements.md)).
 - **Accessibility:** N/A. The template has no user interface.
-- **Security:** the authentication, session and authorization tests pass (T-03), including refresh-token reuse, tokens from another issuer, policies with conditions, and data hidden as 404. No penetration test, fuzzing or scan has been run. The [threat model](threat-model.md) is a design review, not a test.
-- **Compatibility:** builds on Rust 1.94 and the latest stable. Postgres 18 and RabbitMQ 4.4.1 are the versions tested.
+- **Security:** the authentication, session and authorization tests pass (T-03), including refresh-token reuse, tokens from another issuer, policies with conditions, and data hidden as 404. The image is scanned with Grype on each change that can change it (#28, above): that covers Debian's packages and the crates in the binary, and nothing else. No penetration test or fuzzing has been run. The [threat model](threat-model.md) is a design review, not a test.
+- **Compatibility:** builds on the latest stable. Rust 1.94.1, the floor since #21, is unverified for #21's dependencies: T-02 built `c615b15`, before #21 changed them, and #21's minimum-version result is pending. Postgres 18 and RabbitMQ 4.4.1 are the versions tested.
 - **Data integrity:** every Postgres adapter passes its port's contract (T-03). Migrations run from an empty database in every CI run. Upgrading from an earlier release is N/A for the first one.
 - **Observability:** T-10, and `server/tests/telemetry.rs` within T-03, which runs the real binary against a fake OTLP collector.
 - **Migration, rollback and restore:** N/A for the template. Each project tests its own restore ([runbook](runbook.md)).

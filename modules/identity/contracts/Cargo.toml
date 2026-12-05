@@ -1,0 +1,17 @@
+[package]
+name = "identity-contracts"
+description = "The identity module's public interface: the only identity crate other modules may depend on."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kernel.workspace = true
+async-trait.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

@@ -12,13 +12,19 @@
 //! users in, the server checks its tokens ([`ExternalTokens`]), and each of
 //! its users gets an account here the first time they call, linked to their
 //! [`ExternalIdentity`].
+//!
+//! Programs call the API too: a [`ServiceAccount`] exchanges one of its
+//! [`ClientSecret`]s for a short-lived access token, and may rotate its own
+//! secrets.
 
+pub mod authorization;
 mod credential;
 mod error;
 mod external;
 mod one_time;
 mod password;
 mod ports;
+mod service_account;
 mod session;
 mod token;
 
@@ -28,9 +34,11 @@ pub use external::{ExternalClaims, ExternalIdentity};
 pub use one_time::{OneTimeToken, TokenPurpose};
 pub use password::{Password, PasswordHash};
 pub use ports::{
-    AccessClaims, AccessTokens, Account, CredentialRepository, EmailOutbox,
+    AccessClaims, AccessTokens, Account, ClientSecretRepository, CredentialRepository, EmailOutbox,
     ExternalIdentityRepository, ExternalTokens, IdentityMailer, OneTimeTokenRepository,
-    OutgoingEmail, PasswordHasher, RefreshTokenRepository, UserAccounts,
+    OutgoingEmail, PasswordHasher, PrincipalGrants, RefreshTokenRepository, RevokedTokens,
+    ServiceAccountRepository, Subject, UserAccounts,
 };
+pub use service_account::{ClientSecret, ServiceAccount};
 pub use session::{RefreshToken, RefreshTokenState, SessionId};
 pub use token::{SecretToken, TokenHash};
