@@ -79,6 +79,8 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | #27 resources named by URNs | `a22e68f` | [47479322274](https://github.com/nilesuan/bento-rs/actions/runs/47479322274), 2026-12-05 04:42 | 6 of 6 pass |
 | #28 the image, pinned, scanned and signed | `7863ef4` | [47479528910](https://github.com/nilesuan/bento-rs/actions/runs/47479528910), 2026-12-05 04:46 | 6 of 6 pass. The scan read 455 packages, Debian's and the crates in the binary: 57 matches, none of them with a fix yet |
 | #29 instructions for agents by folder | `2486dd3` | [47482497113](https://github.com/nilesuan/bento-rs/actions/runs/47482497113), 2026-12-05 05:11 | 5 of 5 pass. The Docker image job had nothing to check |
+| #30 serve and work stop when files cannot be written | `d9f56a3` | [47553592143](https://github.com/nilesuan/bento-rs/actions/runs/47553592143), 2026-12-05 18:25 | 5 of 6 pass. The Docker image job's scan failed: the base held `libssl3t64` 3.5.9, fixed by #33 |
+| #32 fixes from the review of #1 | `c57de0e` | [47567243359](https://github.com/nilesuan/bento-rs/actions/runs/47567243359), 2026-12-05 20:45 | 5 of 6 pass. The Docker image job's scan failed as on #30 |
 
 ## Defects and gaps
 

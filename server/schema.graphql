@@ -562,7 +562,9 @@ type PageInfo {
 
 """
 Body of `POST /api/v1/orders`, input of the `placeOrder` mutation. The
-customer is the signed-in user.
+customer is the signed-in user. Unknown fields are refused, as GraphQL
+refuses them: a client that still sends `customerId` learns that it is
+not used, rather than have the order placed for the caller.
 """
 input PlaceOrderInput {
 	"""

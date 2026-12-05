@@ -35,6 +35,16 @@ pub enum Message {
     Email(Email),
 }
 
+impl Message {
+    /// Drops what the message says, keeping where it goes: an email's body
+    /// may carry a link that signs someone in or resets a password.
+    fn forget_contents(&mut self) {
+        match self {
+            Self::Email(email) => email.forget_body(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationStatus {
     /// Waiting for its first or next delivery attempt.
@@ -100,22 +110,26 @@ impl Notification {
         }
     }
 
-    /// Records a successful delivery.
+    /// Records a successful delivery. The message's contents are dropped:
+    /// nothing sends it again, and an email's body may hold a working link.
     pub fn record_delivery(&mut self, now: DateTime<Utc>) {
         self.attempts += 1;
         self.status = NotificationStatus::Sent;
         self.last_error = None;
         self.sent_at = Some(now);
+        self.message.forget_contents();
     }
 
     /// Records a failed delivery. A temporary failure is retried after 1,
     /// 2, 4 and 8 minutes; after [`Self::MAX_ATTEMPTS`] attempts, or at the
-    /// first permanent failure, the notification is given up on.
+    /// first permanent failure, the notification is given up on, and its
+    /// contents are dropped as after a delivery.
     pub fn record_failure(&mut self, error: &DeliveryError, now: DateTime<Utc>) {
         self.attempts += 1;
         self.last_error = Some(error.reason.clone());
         if error.permanent || self.attempts >= Self::MAX_ATTEMPTS {
             self.status = NotificationStatus::Failed;
+            self.message.forget_contents();
         } else {
             self.next_attempt_at = now + Self::retry_delay(self.attempts);
         }
@@ -210,6 +224,26 @@ mod tests {
             "Hi Ada",
         );
         Notification::new(Message::Email(email), now())
+    }
+
+    fn body(notification: &Notification) -> &str {
+        let Message::Email(email) = notification.message();
+        email.body()
+    }
+
+    #[test]
+    fn the_body_is_kept_only_while_it_may_be_sent() {
+        let mut sent = notification();
+        sent.record_delivery(now());
+        assert_eq!(body(&sent), "", "a delivered email keeps no body");
+
+        let mut retried = notification();
+        retried.record_failure(&DeliveryError::temporary("busy"), now());
+        assert_eq!(body(&retried), "Hi Ada", "a retry still needs the body");
+
+        let mut refused = notification();
+        refused.record_failure(&DeliveryError::permanent("no such mailbox"), now());
+        assert_eq!(body(&refused), "", "an email given up on keeps no body");
     }
 
     #[test]

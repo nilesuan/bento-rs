@@ -55,7 +55,7 @@ Database readers see every table; "No API" means only they do.
 | A session | It can be ended, not deleted: by sign-out, by a used token coming back, or, for all of them, by a password reset. The rows stay; its access tokens stop at once |
 | An email-link token | It is used or it expires; it is never deleted. A successful reset voids the user's other reset links |
 | A file | Yes, by its owner or an admin, over REST (`DELETE /api/v1/files/{id}`) or GraphQL: the record at once, the content by a `files:DeleteContent` job (up to 10 tries, growing waits). Content stays if the job cannot be queued (logged, with the key) or dies (it waits as a dead job), or if an upload fails after storing it and its clean-up fails too. Nothing sweeps it ([KI-07](known-issues.md)) |
-| A notification | No. Pending, sent and failed emails stay, bodies and links included ([KI-04](known-issues.md)) |
+| A notification | No. Pending, sent and failed emails stay, with their addresses ([KI-05](known-issues.md)). Since #32 only a pending email keeps its body and its link ([KI-04](known-issues.md)) |
 | A dead job | Yes, by an admin, with `DELETE /api/v1/jobs/dead/{id}` or over GraphQL. Retrying one queues it again and deletes the row |
 | An order | No. It can be cancelled |
 | A role assignment | Yes. An admin revokes it, or it goes with its role |
@@ -79,7 +79,7 @@ Database readers see every table; "No API" means only they do.
 | Laws and roles; legal basis; processor agreements and transfers ([email guide](../guides/send-email.md) lists EU endpoints); notice and choices; breaches; special categories and children's data | The project's legal advice | The project | Pending | Its records, agreements, notice, procedures |
 | Retention for each table and backend | The [roadmap](roadmap.md) | The project; the Maintainer for a template job | Pending: no scheduled deletion ([KI-05](known-issues.md)) | Tested jobs |
 | Requests from people: access, correction, export, deletion | Legal advice | The project; the Maintainer for tooling | Pending: none exists ([KI-16](known-issues.md)) | A tested procedure |
-| Whether sent emails keep their bodies | [THR-06](threat-model.md), [KI-04](known-issues.md) | Maintainer | Pending | A test |
+| Whether sent emails keep their bodies | [THR-06](threat-model.md), [KI-04](known-issues.md) | Maintainer | Decided by #32: they do not | `a_body_is_kept_only_until_the_email_is_sent_or_given_up` |
 | Email tracking, which routes link tokens through the provider | Provider settings | The project | Pending | Those settings |
 
 ## Verification and exceptions

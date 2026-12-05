@@ -108,7 +108,7 @@ A job that died because "no module declares the job kind … any more" ran on an
 
 ### RB-06 Email that is not delivered
 
-**Use** when a user gets no verification or reset email. Never select `body` ([KI-04](known-issues.md)). NOT RUN.
+**Use** when a user gets no verification or reset email. Never select `body`: a pending email's holds a working link ([KI-04](known-issues.md)). NOT RUN.
 
 1. A worker runs: "running background jobs" is in the log. If not, start `bento work`, or set `APP_RUN_WORKERS=true`.
 2. `psql "$DATABASE_URL" -c "SELECT status, attempts, last_error, next_attempt_at, sent_at FROM notifications.notifications WHERE recipient = 'user@example.com' ORDER BY created_at DESC LIMIT 5;"`, with the address in lower case. No row: nothing was queued, and a reset for an unknown address sends nothing. `sent`: the provider took it, or, with `MAIL_TRANSPORT=log`, it was only logged; bounces are not recorded. `pending` with attempts: retried after 1, 2, 4 and 8 minutes (RB-07). `pending` with none, and a past `next_attempt_at`: no worker claims it (step 1). `failed`: refused, or five attempts failed, as `last_error` says; it is never sent again.
@@ -142,7 +142,7 @@ Do not restart or add instances while Postgres, RabbitMQ or the identity provide
 |---|---|---|
 | Database URLs | Every process | With a second role, if the database allows it |
 | Cache URL passwords | `serve`: the list of revoked tokens, and the orders example | Depends on the server; while instances disagree, a sign-out may not reach them all |
-| `AUTH_JWT_SECRET` | `serve`, and any command with built-in accounts | No: new instances refuse old tokens |
+| `AUTH_JWT_SECRET` | With built-in accounts, every command but `migrate` | No: new instances refuse old tokens |
 | `MAIL_API_KEY`, `MAIL_SMTP_URL` passwords | The workers | Depends on the provider |
 | `AWS_*` keys | Every process, with `s3` or `sqs` | Depends on the account |
 | `JOBS_RABBITMQ_URL` | All but `migrate` | Yes, with a second user |
@@ -153,7 +153,7 @@ The `AUTH_OIDC_*` settings are not secret. Passwords, refresh tokens, email-link
 
 1. List every consumer: C-SERVE, C-WORK, the one-off commands, and anything outside that shares the credential.
 2. Issue the new credential, with the same scope: `openssl rand -base64 48` for `AUTH_JWT_SECRET`.
-3. Store it, and restart the consumers one by one. If one fails to start, give it the old value back, and stop. The exception is an `AUTH_JWT_SECRET` that is the example `.env.example` once held: the server refuses it for every command, `grant-role`, `attach-policy` and `work` included, so recover forward with the new secret, and never give an older binary the example to bring it back.
+3. Store it, and restart the consumers one by one. If one fails to start, give it the old value back, and stop. The exception is an `AUTH_JWT_SECRET` that is the example `.env.example` once held: the server refuses it for every command that reads it, `grant-role`, `attach-policy` and `work` included, so recover forward with the new secret, and never give an older binary the example to bring it back.
 4. Check through the service: readiness, an email sent, a download, a job done, telemetry arriving, or RB-03 step 8.
 5. Revoke the old credential.
 6. Check that it is refused, and that RB-03 passes. A failure now means step 1 missed a consumer.
@@ -225,7 +225,7 @@ N/A: the service uses no AI quality scores or prompt delivery.
 ## Telemetry and AI security recovery
 
 - **Telemetry:** an export failure never fails a request. A batch is sent again up to 3 times, then dropped with a warning and an error on stdout, which stay the record ([when nothing arrives](../guides/observability.md#when-nothing-arrives)).
-- **Emails in the log:** `MAIL_TRANSPORT=log` logs whole emails, links included. Outside development, that is a disclosure ([threat model](threat-model.md)): change the transport, restart, and purge the log stores. Reset links last 1 hour, and verification links 48.
+- **Emails in the log:** `MAIL_TRANSPORT=log` sends nothing, and logs each email's recipient and subject. Outside development, change the transport and restart. A release before #32 logged whole emails, links included: with one, also purge the log stores. Reset links last 1 hour, and verification links 48.
 - **AI boundary:** N/A: the service has no AI component.
 
 ## Cybersecurity procedure selection

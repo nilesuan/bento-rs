@@ -3193,6 +3193,7 @@ dependencies = [
  "notifications-domain",
  "notifications-infrastructure",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
