@@ -23,13 +23,34 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0002](0002-layers-as-crates.md) | Clean-architecture layers are crates, and a test enforces the rule | accepted |
 | [0003](0003-modules-communicate-through-contracts.md) | Modules communicate through contracts and consumer-owned ports | superseded by 0014 |
 | [0004](0004-rest-and-graphql-share-use-cases.md) | REST and GraphQL are thin adapters over the same use cases | accepted |
-| [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted |
-| [0006](0006-one-error-model.md) | One error model with stable codes | accepted |
-| [0007](0007-ai-first-repository.md) | An AI-first repository | accepted |
-| [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted |
-| [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted |
+| [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted; amended by 0027 and 0028 |
+| [0006](0006-one-error-model.md) | One error model with stable codes | accepted; extended by 0011, amended by 0034 |
+| [0007](0007-ai-first-repository.md) | An AI-first repository | accepted; amended by 0031 |
+| [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0026 |
+| [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029, 0032 and 0033 |
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted |
 | [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted |
 | [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted |
 | [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted |
 | [0014](0014-independent-modules.md) | Keep modules independent: only the server connects them | accepted |
+| [0015](0015-identity-providers.md) | Let an identity provider keep the accounts, over OpenID Connect | accepted |
+| [0016](0016-email-providers.md) | Send email through a provider's HTTP API, or over SMTP | accepted |
+| [0017](0017-observability.md) | Record with `tracing`, export over OpenTelemetry, and report errors to Sentry | accepted |
+| [0018](0018-keyset-pagination.md) | Page lists by keyset, with opaque cursors | accepted |
+| [0019](0019-background-jobs.md) | Run background jobs from a queue behind a port, with retries and dead jobs | accepted; narrowed by 0020 |
+| [0020](0020-jobs-on-sqs.md) | Let jobs wait in SQS, and have every queue promise only what all of them keep | accepted |
+| [0021](0021-jobs-on-rabbitmq.md) | Let jobs wait in RabbitMQ 4.4 or later, in a quorum queue | accepted |
+| [0022](0022-check-what-a-change-affects.md) | Check only what a change can affect | accepted |
+| [0023](0023-minimum-rust-1-94-1.md) | Raise the minimum Rust version to 1.94.1, and check exactly that | accepted |
+| [0024](0024-groups-and-policies-on-users.md) | Let groups hold users, and attach policies to groups and to users | accepted; widened by 0025, amended by 0028 |
+| [0025](0025-service-accounts.md) | Let programs sign in as service accounts, with client secrets that expire, over OAuth's client credentials grant | accepted; amended by 0026 and 0028 |
+| [0026](0026-revoke-access-tokens.md) | Refuse revoked access tokens through a list in Redis that keeps each entry until the tokens it stops expire | accepted |
+| [0027](0027-merged-means-on-the-default-branch.md) | A migration is merged once it is on the default branch: until then, a pull request may rewrite it | accepted |
+| [0028](0028-uuid-primary-keys.md) | Every table's primary key is made of UUIDs | accepted |
+| [0029](0029-urn-resource-names.md) | Name resources with URNs | accepted |
+| [0030](0030-pin-scan-and-sign-the-image.md) | Pin what builds the image, scan it, describe it and sign it | accepted; amended by 0035 |
+| [0031](0031-instructions-per-folder.md) | Give each folder with rules of its own an AGENTS.md | accepted |
+| [0032](0032-retire-built-ins-by-name.md) | Retire built-in roles and policies by name, and leave the ones a build does not know | accepted |
+| [0033](0033-who-authorizes.md) | Authorize before returning or changing anything, and let identity's own flows prove who is calling instead | accepted |
+| [0034](0034-delivery-errors.md) | Let email senders report a failure as permanent or temporary, outside the one error type | accepted |
+| [0035](0035-image-without-openssl.md) | Run the image on distroless without OpenSSL, with libgcc from the build stage | accepted |

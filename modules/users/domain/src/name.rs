@@ -1,6 +1,7 @@
 use crate::UserError;
 
-/// A display name: trimmed, 1 to [`UserName::MAX_CHARS`] characters.
+/// A display name: trimmed, 1 to [`UserName::MAX_CHARS`] characters, with no
+/// control character, line breaks included.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserName(String);
 
@@ -9,7 +10,9 @@ impl UserName {
 
     pub fn parse(raw: &str) -> Result<Self, UserError> {
         let name = raw.trim();
-        if (1..=Self::MAX_CHARS).contains(&name.chars().count()) {
+        if (1..=Self::MAX_CHARS).contains(&name.chars().count())
+            && !name.chars().any(char::is_control)
+        {
             Ok(Self(name.to_owned()))
         } else {
             Err(UserError::InvalidName)
@@ -35,5 +38,21 @@ mod tests {
         assert_eq!(UserName::parse("   "), Err(UserError::InvalidName));
         let long = "x".repeat(UserName::MAX_CHARS + 1);
         assert_eq!(UserName::parse(&long), Err(UserError::InvalidName));
+    }
+
+    #[test]
+    fn rejects_control_characters() {
+        for raw in [
+            "Ada\u{0}",
+            "Ada\nYour account is suspended",
+            "Ada\tLovelace",
+            "Ada\u{1b}[31m",
+        ] {
+            assert_eq!(UserName::parse(raw), Err(UserError::InvalidName), "{raw:?}");
+        }
+        assert_eq!(
+            UserName::parse("Adá Lovelace").unwrap().as_str(),
+            "Adá Lovelace"
+        );
     }
 }

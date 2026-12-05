@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
+use access_contracts::AccessGrants;
 use async_trait::async_trait;
-use identity_domain::{Account, EmailOutbox, OutgoingEmail, UserAccounts};
+use identity_domain::{Account, EmailOutbox, OutgoingEmail, PrincipalGrants, UserAccounts};
 use kernel::AppError;
 use notifications_contracts::{EmailMessage, Notifier};
 use users_contracts::{UserDirectory, UserRegistry, UserSummary};
@@ -40,6 +41,18 @@ impl UserAccounts for UsersAccounts {
         self.registry.register_user(email, name).await.map(account)
     }
 
+    async fn register_with_id(
+        &self,
+        id: Uuid,
+        email: &str,
+        name: &str,
+    ) -> Result<Account, AppError> {
+        self.registry
+            .register_user_with_id(id, email, name)
+            .await
+            .map(account)
+    }
+
     async fn find(&self, id: Uuid) -> Result<Option<Account>, AppError> {
         Ok(self.directory.find_user(id).await?.map(account))
     }
@@ -71,6 +84,26 @@ impl EmailOutbox for NotificationsEmailOutbox {
                 body: email.body,
             })
             .await
+    }
+}
+
+/// Identity's [`PrincipalGrants`], answered by the access module: a
+/// deleted service account loses the roles, groups and policies it was
+/// given there.
+pub struct AccessPrincipalGrants {
+    grants: Arc<dyn AccessGrants>,
+}
+
+impl AccessPrincipalGrants {
+    pub fn new(grants: Arc<dyn AccessGrants>) -> Self {
+        Self { grants }
+    }
+}
+
+#[async_trait]
+impl PrincipalGrants for AccessPrincipalGrants {
+    async fn forget(&self, id: Uuid) -> Result<(), AppError> {
+        self.grants.forget_principal(id).await
     }
 }
 
@@ -125,6 +158,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_account_made_under_an_id_is_made_once() {
+        let users = Users::default();
+        let accounts = UsersAccounts::new(users.directory.clone(), users.registry.clone());
+        let id = Uuid::now_v7();
+
+        let ada = accounts
+            .register_with_id(id, "ada@example.com", "Ada Lovelace")
+            .await
+            .unwrap();
+        let again = accounts
+            .register_with_id(id, "ada@example.com", "Ada Lovelace")
+            .await
+            .unwrap();
+        let taken = accounts
+            .register_with_id(Uuid::now_v7(), "ada@example.com", "Ada")
+            .await
+            .unwrap_err();
+
+        assert_eq!(ada.id, id);
+        assert_eq!(again, ada);
+        assert_eq!(accounts.find(id).await.unwrap(), Some(ada));
+        assert_eq!(taken.code(), "users.email_taken");
+    }
+
+    #[tokio::test]
     async fn an_email_is_queued_as_identity_wrote_it() {
         let notifications = Arc::new(InMemoryNotificationRepository::default());
         let queue_email = QueueEmail::new(notifications.clone(), Arc::new(SystemClock));
@@ -146,5 +204,30 @@ mod tests {
         assert_eq!(email.to().as_str(), "ada@example.com");
         assert_eq!(email.subject().as_str(), "Confirm your email address");
         assert_eq!(email.body(), "Hi Ada");
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_service_account_loses_its_roles() {
+        use access_application::AccessGrantsService;
+        use access_domain::{Role, RoleName, RoleRepository};
+        use access_infrastructure::InMemoryAccessStore;
+        use kernel::{Clock, SystemClock};
+
+        let store = InMemoryAccessStore::default();
+        let support = RoleName::parse("support").unwrap();
+        RoleRepository::save(&store, &Role::create(support.clone(), "").unwrap())
+            .await
+            .unwrap();
+        let (gone, kept) = (Uuid::now_v7(), Uuid::now_v7());
+        for id in [gone, kept] {
+            store.assign(id, &support, SystemClock.now()).await.unwrap();
+        }
+        let grants =
+            AccessPrincipalGrants::new(Arc::new(AccessGrantsService::new(Arc::new(store.clone()))));
+
+        grants.forget(gone).await.unwrap();
+
+        assert!(store.roles_of(gone).await.unwrap().is_empty());
+        assert_eq!(store.roles_of(kept).await.unwrap().len(), 1);
     }
 }

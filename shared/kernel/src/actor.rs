@@ -20,6 +20,7 @@ pub struct Actor {
 enum Principal {
     Anonymous,
     User(Uuid),
+    ServiceAccount(Uuid),
     System,
 }
 
@@ -36,6 +37,16 @@ impl Actor {
     pub const fn user(id: Uuid) -> Self {
         Self {
             principal: Principal::User(id),
+            source_ip: None,
+        }
+    }
+
+    /// A service account: another program, calling with an access token
+    /// that it got for its client secret. It is not a user: `user_id` is
+    /// `None`, so what only a user can do stays closed to it.
+    pub const fn service_account(id: Uuid) -> Self {
+        Self {
+            principal: Principal::ServiceAccount(id),
             source_ip: None,
         }
     }
@@ -62,8 +73,23 @@ impl Actor {
     pub fn user_id(&self) -> Option<Uuid> {
         match self.principal {
             Principal::User(id) => Some(id),
-            Principal::Anonymous | Principal::System => None,
+            Principal::Anonymous | Principal::ServiceAccount(_) | Principal::System => None,
         }
+    }
+
+    /// The service account's id, if the actor is a service account.
+    pub fn service_account_id(&self) -> Option<Uuid> {
+        match self.principal {
+            Principal::ServiceAccount(id) => Some(id),
+            Principal::Anonymous | Principal::User(_) | Principal::System => None,
+        }
+    }
+
+    /// The id of the caller that roles, groups and policies apply to: a
+    /// user or a service account. `None` for anonymous callers and the
+    /// system.
+    pub fn principal_id(&self) -> Option<Uuid> {
+        self.user_id().or(self.service_account_id())
     }
 
     /// Whether the actor is the user `id`.
@@ -84,11 +110,22 @@ impl Actor {
         self.source_ip
     }
 
-    /// The signed-in user's id. Anyone else gets `authentication.required`
-    /// (401). Use it for what only a user can do, such as placing an order
-    /// for themselves, after the [`Authorizer`](crate::Authorizer) has said yes.
+    /// The signed-in user's id. Use it for what only a user can do, such as
+    /// placing an order for themselves, after the
+    /// [`Authorizer`](crate::Authorizer) has said yes.
+    ///
+    /// A service account gets `authorization.denied` (403): its token is
+    /// good, and a new one would not help. Anyone else gets
+    /// `authentication.required` (401).
     pub fn require_user(&self) -> Result<Uuid, AppError> {
-        self.user_id().ok_or_else(authentication_required)
+        match self.principal {
+            Principal::User(id) => Ok(id),
+            Principal::ServiceAccount(_) => Err(AppError::forbidden(
+                "authorization.denied",
+                "only a user can do this, not a service account",
+            )),
+            Principal::Anonymous | Principal::System => Err(authentication_required()),
+        }
     }
 }
 
@@ -122,6 +159,26 @@ mod tests {
         assert!(Actor::system().is_system());
         assert!(!Actor::user(Uuid::now_v7()).is_anonymous());
         assert!(!Actor::user(Uuid::now_v7()).is_system());
+        assert!(!Actor::service_account(Uuid::now_v7()).is_anonymous());
+        assert!(!Actor::service_account(Uuid::now_v7()).is_system());
+    }
+
+    #[test]
+    fn a_service_account_is_a_principal_but_not_a_user() {
+        let (user, service) = (Uuid::now_v7(), Uuid::now_v7());
+        let robot = Actor::service_account(service);
+
+        assert_eq!(robot.user_id(), None);
+        assert!(!robot.is(service));
+        assert_eq!(robot.service_account_id(), Some(service));
+        assert_eq!(robot.principal_id(), Some(service));
+        let refused = robot.require_user().unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Forbidden);
+        assert_eq!(refused.code(), "authorization.denied");
+        assert_eq!(Actor::user(user).principal_id(), Some(user));
+        assert_eq!(Actor::user(user).service_account_id(), None);
+        assert_eq!(Actor::anonymous().principal_id(), None);
+        assert_eq!(Actor::system().principal_id(), None);
     }
 
     #[test]

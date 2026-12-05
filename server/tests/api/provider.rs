@@ -1,0 +1,162 @@
+//! An identity provider keeping the accounts: the app checks its tokens
+//! over OpenID Connect, against a provider served on 127.0.0.1.
+
+use axum::http::StatusCode;
+use identity_infrastructure::testing::FakeProvider;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::support::{TestApp, TestUser};
+
+/// A user of `provider`, as a client holding its token sees them.
+fn user(provider: &FakeProvider, subject: &str) -> TestUser {
+    TestUser::with_token(&format!("{subject}@example.com"), provider.token(subject))
+}
+
+#[tokio::test]
+async fn a_user_of_the_provider_calls_the_api_with_its_token() {
+    let provider = FakeProvider::start().await;
+    let app = TestApp::with_provider(&provider).await;
+    let ada = user(&provider, "ada");
+
+    let me = app.get_as(&ada, "/api/v1/users/me").await;
+
+    assert_eq!(me.status, StatusCode::OK, "{me:?}");
+    assert_eq!(me.body["email"], "ada@example.com");
+    assert_eq!(me.body["name"], "Ada Lovelace");
+    let id = me.body["id"].as_str().expect("an id").to_owned();
+    let again = app
+        .get_as(&user(&provider, "ada"), "/api/v1/users/me")
+        .await;
+    assert_eq!(
+        again.body["id"],
+        id.as_str(),
+        "the same account, with a new token"
+    );
+    let bob = app
+        .get_as(&user(&provider, "bob"), "/api/v1/users/me")
+        .await;
+    assert_ne!(bob.body["id"], id.as_str());
+}
+
+#[tokio::test]
+async fn its_users_are_users_like_any_other() {
+    let provider = FakeProvider::start().await;
+    let app = TestApp::with_provider(&provider).await;
+    let ada = user(&provider, "ada");
+
+    // Only the users module, which every project keeps: removing the orders
+    // example leaves this test as it is.
+    let listing = app.get_as(&ada, "/api/v1/users").await;
+    assert_eq!(listing.status, StatusCode::FORBIDDEN, "{listing:?}");
+
+    let me = app.get_as(&ada, "/api/v1/users/me").await;
+    let id = Uuid::parse_str(me.body["id"].as_str().expect("an id")).expect("a UUID");
+    app.give_role(id, "admin").await;
+
+    let listing = app.get_as(&ada, "/api/v1/users").await;
+    assert_eq!(listing.status, StatusCode::OK, "roles apply to them too");
+}
+
+#[tokio::test]
+async fn the_account_flows_are_the_providers() {
+    let provider = FakeProvider::start().await;
+    let app = TestApp::with_provider(&provider).await;
+
+    for (uri, body) in [
+        (
+            "/api/v1/auth/sign-up",
+            json!({ "email": "ada@example.com", "name": "Ada", "password": "correct horse battery staple" }),
+        ),
+        (
+            "/api/v1/auth/sign-in",
+            json!({ "email": "ada@example.com", "password": "correct horse battery staple" }),
+        ),
+        ("/api/v1/auth/refresh", json!({ "refreshToken": "made up" })),
+        (
+            "/api/v1/auth/request-password-reset",
+            json!({ "email": "ada@example.com" }),
+        ),
+    ] {
+        let response = app.post(uri, body).await;
+
+        assert_eq!(
+            response.status,
+            StatusCode::NOT_FOUND,
+            "{uri}: {response:?}"
+        );
+        assert_eq!(response.body["code"], "identity.provider_managed", "{uri}");
+    }
+    let response = app
+        .graphql(
+            "mutation { signIn(input: { email: \"ada@example.com\", password: \"x\" }) { accessToken } }",
+            json!({}),
+        )
+        .await;
+    let error = &response["errors"][0];
+    assert_eq!(error["extensions"]["code"], "NOT_FOUND", "{response}");
+    assert_eq!(error["extensions"]["reason"], "identity.provider_managed");
+}
+
+#[tokio::test]
+async fn tokens_it_did_not_sign_for_this_api_are_refused() {
+    let provider = FakeProvider::start().await;
+    let app = TestApp::with_provider(&provider).await;
+    let mut claims = provider.claims("ada");
+    claims["aud"] = json!("another-api");
+    let other_api = TestUser::with_token("ada@example.com", provider.sign(&claims));
+    let other_provider = FakeProvider::start().await;
+
+    for caller in [other_api, user(&other_provider, "ada")] {
+        let me = app.get_as(&caller, "/api/v1/users/me").await;
+
+        assert_eq!(me.status, StatusCode::UNAUTHORIZED, "{me:?}");
+        assert_eq!(
+            me.headers["www-authenticate"],
+            r#"Bearer error="invalid_token""#
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_account_needs_a_confirmed_email_address() {
+    let provider = FakeProvider::start().await;
+    let app = TestApp::with_provider(&provider).await;
+    let mut claims = provider.claims("ada");
+    claims["email"] = serde_json::Value::Null;
+    let without = TestUser::with_token("ada@example.com", provider.sign(&claims));
+    let mut claims = provider.claims("bob");
+    claims["email_verified"] = json!(false);
+    let unconfirmed = TestUser::with_token("bob@example.com", provider.sign(&claims));
+
+    for (caller, code) in [
+        (without, "identity.email_required"),
+        (unconfirmed, "identity.email_unverified"),
+    ] {
+        let me = app.get_as(&caller, "/api/v1/users/me").await;
+
+        assert_eq!(me.status, StatusCode::FORBIDDEN, "{me:?}");
+        assert_eq!(me.body["code"], code);
+    }
+}
+
+#[tokio::test]
+async fn the_app_does_not_start_when_the_provider_cannot_be_reached() {
+    let provider = FakeProvider::start().await;
+    let settings = provider.settings();
+    drop(provider);
+
+    let err = server::Modules::in_memory_with(
+        &server::Settings::for_tests().with_provider(settings),
+        std::sync::Arc::new(notifications_infrastructure::LogEmailSender),
+        std::sync::Arc::new(kernel::SystemClock),
+    )
+    .await
+    .err()
+    .expect("refused to start");
+
+    assert!(
+        format!("{err:#}").contains("setting up the identity provider"),
+        "{err:#}"
+    );
+}

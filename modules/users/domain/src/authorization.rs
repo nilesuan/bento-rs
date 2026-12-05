@@ -12,11 +12,11 @@ pub const GET_USER: Action = Action::new("users:GetUser");
 pub const LIST_USERS: Action = Action::new("users:ListUsers");
 
 /// Every user: what listing acts on.
-pub const ALL_USERS: &str = "users:user/*";
+pub const ALL_USERS: &str = kernel::urn!("users", "user", "*");
 
-/// `users:user/<id>`. `users:user/${principal:Id}` in a policy is the caller.
+/// `urn:bento::users:user/<id>`. `urn:bento::users:user/${principal:Id}` in a policy is the caller.
 pub fn user(id: Uuid) -> String {
-    format!("users:user/{id}")
+    kernel::urn("users", "user", id)
 }
 
 pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {

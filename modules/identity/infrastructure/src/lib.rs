@@ -1,27 +1,44 @@
 //! Adapters for the identity domain's ports.
 //!
 //! - Passwords: [`Argon2PasswordHasher`]. Access tokens: [`JwtAccessTokens`].
-//! - Stores: `Pg*Repository` (Postgres) and `InMemory*Repository`.
+//! - An identity provider's tokens: [`OidcTokens`] (OpenID Connect).
+//! - Stores: `Pg*Repository` (Postgres) and `InMemory*Repository`; service
+//!   accounts and their client secrets in one store,
+//!   [`PgServiceAccountStore`] or [`InMemoryServiceAccountStore`].
+//! - Revoked access tokens: [`RedisRevokedTokens`], shared by every
+//!   instance, or [`InMemoryRevokedTokens`].
 //! - Emails: [`EmailIdentityMailer`] writes them and posts them to the
 //!   `EmailOutbox` port.
 //!
-//! The ports that other modules answer (`UserAccounts`, `EmailOutbox`) are
-//! implemented in `server`, which bridges modules: this crate depends on no
-//! other module.
+//! The ports that other modules answer (`UserAccounts`, `EmailOutbox`,
+//! `PrincipalGrants`) are implemented in `server`, which bridges modules:
+//! this crate depends on no other module.
 
 mod jwt;
 mod mailer;
 mod memory;
+mod oidc;
 mod passwords;
 mod postgres;
+mod revoked_tokens;
+mod service_accounts;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 pub use jwt::{AccessTokenSetupError, JwtAccessTokens};
 pub use mailer::EmailIdentityMailer;
 pub use memory::{
-    InMemoryCredentialRepository, InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository,
+    InMemoryCredentialRepository, InMemoryExternalIdentityRepository,
+    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository,
 };
+pub use oidc::{OidcSettings, OidcSetupError, OidcTokens};
 pub use passwords::Argon2PasswordHasher;
-pub use postgres::{PgCredentialRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository};
+pub use postgres::{
+    PgCredentialRepository, PgExternalIdentityRepository, PgOneTimeTokenRepository,
+    PgRefreshTokenRepository,
+};
+pub use revoked_tokens::{InMemoryRevokedTokens, RedisRevokedTokens};
+pub use service_accounts::{InMemoryServiceAccountStore, PgServiceAccountStore};
 
 use sqlx::migrate::Migrator;
 

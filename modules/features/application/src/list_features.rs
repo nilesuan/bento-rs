@@ -10,7 +10,7 @@ use crate::FeatureView;
 
 /// Every feature the modules declare, by name, with who it is on for: off
 /// for those whose rollout was never set. Needs `features:ListFeatures` on
-/// `features:feature/*`.
+/// `urn:bento::features:feature/*`.
 #[derive(Clone)]
 pub struct ListFeatures {
     authorizer: Arc<dyn Authorizer>,

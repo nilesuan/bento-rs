@@ -1,8 +1,9 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use kernel::{AppError, PageRequest};
+use chrono::{DateTime, SubsecRound, Utc};
+use kernel::{AppError, Page, PageRequest, TimeAndId};
 use orders_domain::{CustomerId, Order, OrderError, OrderId, OrderRepository, OrderStatus};
-use platform::database::Database;
+use platform::database::{Database, push_page};
+use sqlx::QueryBuilder;
 use uuid::Uuid;
 
 /// [`OrderRepository`] backed by the `orders.orders` table.
@@ -111,20 +112,25 @@ impl OrderRepository for PgOrderRepository {
         &self,
         customer_id: CustomerId,
         page: PageRequest,
-    ) -> Result<Vec<Order>, AppError> {
-        sqlx::query_as::<_, OrderRow>(
+    ) -> Result<Page<Order>, AppError> {
+        let mut query = QueryBuilder::new(
             "SELECT id, customer_id, total_cents, status, placed_at, cancelled_at \
-             FROM orders.orders WHERE customer_id = $1 \
-             ORDER BY placed_at, id LIMIT $2 OFFSET $3",
-        )
-        .bind(customer_id.as_uuid())
-        .bind(i64::from(page.limit()))
-        .bind(i64::from(page.offset()))
-        .fetch_all(self.db.reader())
-        .await
-        .map_err(AppError::internal)?
-        .into_iter()
-        .map(OrderRow::into_order)
-        .collect()
+             FROM orders.orders WHERE customer_id = ",
+        );
+        query.push_bind(customer_id.as_uuid());
+        push_page(&mut query, &page, ("placed_at", "id"), true)?;
+        let orders = query
+            .build_query_as::<OrderRow>()
+            .fetch_all(self.db.reader())
+            .await
+            .map_err(AppError::internal)?;
+        page.try_page(orders, OrderRow::into_order, sort_key)
     }
+}
+
+/// An order's place in a customer's list: when it was placed, then its id.
+pub(crate) fn sort_key(order: &Order) -> TimeAndId {
+    // To the microsecond, as Postgres keeps it, so that in memory the list
+    // is in the same order, with the same cursors.
+    TimeAndId::new(order.placed_at().trunc_subsecs(6), order.id().as_uuid())
 }

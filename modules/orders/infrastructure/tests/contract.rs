@@ -12,7 +12,7 @@ use std::{
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
-use kernel::{AppError, Clock, PageRequest, SystemClock};
+use kernel::{AppError, Clock, PageRequest, SystemClock, TimeAndId};
 use orders_domain::{CustomerDirectory, CustomerId, Order, OrderRepository, OrderStatus};
 use orders_infrastructure::{CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository};
 use platform::{cache::MemoryCache, testing::with_read_only_reader};
@@ -26,8 +26,9 @@ mod orders {
     kernel::contract_tests! {
         checks: [
             stores_finds_and_updates_orders,
-            lists_only_the_customers_orders_oldest_first,
-            pages_through_a_customers_orders,
+            lists_only_the_customers_orders_newest_first,
+            pages_through_a_customers_orders_both_ways,
+            a_new_order_does_not_move_the_next_page,
             updating_a_missing_order_is_not_found,
         ];
 
@@ -72,13 +73,13 @@ mod orders {
         assert_eq!(stored, placed);
     }
 
-    async fn lists_only_the_customers_orders_oldest_first(orders: &dyn OrderRepository) {
+    async fn lists_only_the_customers_orders_newest_first(orders: &dyn OrderRepository) {
         let ada = customer();
         let now = SystemClock.now();
-        let newer = order_at(ada, now);
         let older = order_at(ada, now - TimeDelta::hours(1));
-        orders.insert(&newer).await.expect("insert newer");
+        let newer = order_at(ada, now);
         orders.insert(&older).await.expect("insert older");
+        orders.insert(&newer).await.expect("insert newer");
         orders
             .insert(&order(customer()))
             .await
@@ -89,22 +90,95 @@ mod orders {
             .await
             .expect("list");
 
-        assert_eq!(listed, vec![older, newer]);
+        assert_eq!(listed.items(), [newer, older]);
     }
 
-    async fn pages_through_a_customers_orders(orders: &dyn OrderRepository) {
-        let ada = customer();
-        let first = order(ada);
-        let second = order(ada);
-        orders.insert(&first).await.expect("insert first");
-        orders.insert(&second).await.expect("insert second");
+    /// Five orders of one customer, as the list orders them, the second and
+    /// third placed at the same moment, so that a page of two ends between
+    /// them; and another customer's order at that moment too.
+    async fn five_orders(orders: &dyn OrderRepository, ada: CustomerId) -> Vec<Order> {
+        let now = SystemClock.now();
+        let mut all = Vec::new();
+        for minutes_ago in [3, 2, 1, 1, 0] {
+            let order = order_at(ada, now - TimeDelta::minutes(minutes_ago));
+            orders.insert(&order).await.expect("insert");
+            all.push(order);
+        }
+        let other = order_at(customer(), now - TimeDelta::minutes(1));
+        orders.insert(&other).await.expect("insert other");
+        all.sort_by_key(|order| TimeAndId::new(order.placed_at(), order.id().as_uuid()));
+        all
+    }
 
-        let page = PageRequest::new(Some(1), Some(1)).expect("valid page");
+    async fn pages_through_a_customers_orders_both_ways(orders: &dyn OrderRepository) {
+        let ada = customer();
+        let all = five_orders(orders, ada).await;
+        let page = |request: Result<PageRequest, AppError>| async move {
+            orders
+                .list_by_customer(ada, request.expect("a valid page"))
+                .await
+                .expect("list")
+        };
+
+        let first = page(PageRequest::first(2)).await;
+        let second = page(PageRequest::after(
+            first.next_cursor().expect("more").clone(),
+            2,
+        ))
+        .await;
+        let third = page(PageRequest::after(
+            second.next_cursor().expect("more").clone(),
+            2,
+        ))
+        .await;
 
         assert_eq!(
-            orders.list_by_customer(ada, page).await.expect("list"),
-            vec![second]
+            all[1].placed_at(),
+            all[2].placed_at(),
+            "a tie between pages"
         );
+        assert_eq!(first.items(), &all[..2]);
+        assert_eq!(second.items(), &all[2..4], "past a tie, by id");
+        assert_eq!(third.items(), &all[4..], "only this customer's");
+        assert_eq!(third.next_cursor(), None);
+
+        let back = page(PageRequest::before(
+            third.previous_cursor().expect("before").clone(),
+            2,
+        ))
+        .await;
+        assert_eq!(back, second, "the same page, cursors included");
+        let across = page(PageRequest::after(
+            first.next_cursor().expect("more").clone(),
+            1,
+        ))
+        .await;
+        assert_eq!(across.items(), &all[2..3], "on past a tie, by id");
+        let tie = page(PageRequest::before(
+            second.previous_cursor().expect("before").clone(),
+            1,
+        ))
+        .await;
+        assert_eq!(tie.items(), &all[1..2], "back before a tie, by id");
+        let last = page(PageRequest::last(2)).await;
+        assert_eq!(last.items(), &all[3..]);
+    }
+
+    async fn a_new_order_does_not_move_the_next_page(orders: &dyn OrderRepository) {
+        let ada = customer();
+        let all = five_orders(orders, ada).await;
+        let first = orders
+            .list_by_customer(ada, PageRequest::first(2).expect("valid"))
+            .await
+            .expect("list");
+        let next =
+            PageRequest::after(first.next_cursor().expect("more").clone(), 2).expect("valid");
+
+        let newest = order_at(ada, all[0].placed_at() + TimeDelta::minutes(1));
+        orders.insert(&newest).await.expect("insert");
+
+        let second = orders.list_by_customer(ada, next).await.expect("list");
+        assert_eq!(second.items(), &all[2..4]);
     }
 
     async fn updating_a_missing_order_is_not_found(orders: &dyn OrderRepository) {
