@@ -27,6 +27,7 @@ kernel::contract_tests! {
         pages_through_group_members_both_ways,
         policies_attached_to_a_principal,
         a_retired_policy_leaves_every_attachment,
+        a_role_is_installed_with_its_policies_or_not_at_all,
         what_groups_and_principal_policies_give_a_caller,
         forgetting_a_principal_takes_away_what_it_was_given,
     ];
@@ -79,16 +80,19 @@ async fn save_policies(store: &dyn PolicyRepository, names: &[&str]) {
     }
 }
 
+/// A policy whose operators and keys are out of the order JSONB would keep
+/// (shorter first), so that a round trip shows the column keeps them as
+/// written.
 fn policy(name: &str, action: &str) -> Policy {
     let document = PolicyDocument::from_value(&json!({
         "Statement": [{
             "Sid": "Only",
             "Effect": "Allow",
             "Action": action,
-            "Resource": ["orders:order/*", "users:user/${principal:Id}"],
+            "Resource": ["urn:bento::orders:order/*", "urn:bento::users:user/${principal:Id}"],
             "Condition": {
-                "StringEquals": { "orders:Status": "placed", "orders:CustomerId": ["a", "b"] },
-                "ForAnyValue:StringLike": { "principal:Role": "sup*" }
+                "ForAnyValue:StringLike": { "principal:Role": "sup*" },
+                "StringEquals": { "orders:CustomerId": ["a", "b"], "orders:Status": "placed" }
             }
         }]
     }))
@@ -117,7 +121,7 @@ async fn save_roles(store: &dyn RoleRepository, names: &[&str]) {
 }
 
 async fn policies_round_trip(store: &dyn AccessStore) {
-    let make = |padding: usize| json!({"Statement":{"Effect":"Allow","Action":"*","Resource":format!("orders:order/{}", "a".repeat(padding))}});
+    let make = |padding: usize| json!({"Statement":{"Effect":"Allow","Action":"*","Resource":format!("urn:bento::orders:order/{}", "a".repeat(padding))}});
     let overhead = PolicyDocument::from_value(&make(0))
         .expect("valid policy")
         .to_value()
@@ -148,8 +152,7 @@ async fn policies_round_trip(store: &dyn AccessStore) {
     let initial = policy("Atomic", "orders:*");
     let role = role_name("initial");
     assert!(
-        store
-            .install(&initial, std::slice::from_ref(&role))
+        PolicyRepository::install(store, &initial, std::slice::from_ref(&role))
             .await
             .is_err()
     );
@@ -160,8 +163,7 @@ async fn policies_round_trip(store: &dyn AccessStore) {
             .is_none()
     );
     save_roles(store, &["initial"]).await;
-    store
-        .install(&initial, std::slice::from_ref(&role))
+    PolicyRepository::install(store, &initial, std::slice::from_ref(&role))
         .await
         .expect("retry install");
     assert!(
@@ -948,4 +950,44 @@ async fn forgetting_a_principal_takes_away_what_it_was_given(store: &dyn AccessS
     assert_eq!(other.groups, [group_name("ops")], "the others keep theirs");
     assert_eq!(other.roles.len(), 2);
     assert_eq!(other.policies.len(), 1);
+}
+
+async fn a_role_is_installed_with_its_policies_or_not_at_all(store: &dyn AccessStore) {
+    save_policies(store, &["Read", "Write"]).await;
+    let (read, write, missing) = (
+        policy_name("Read"),
+        policy_name("Write"),
+        policy_name("Missing"),
+    );
+    let now = SystemClock.now();
+
+    let broken = Role::built_in(role_name("auditor"), "Reads everything.");
+    assert_eq!(
+        RoleRepository::install(store, &broken, &[read.clone(), missing], now)
+            .await
+            .expect_err("a policy that does not exist")
+            .code(),
+        "access.unknown_policy"
+    );
+    assert!(
+        RoleRepository::find(store, broken.name())
+            .await
+            .expect("find")
+            .is_none(),
+        "nothing is left of a failed install"
+    );
+
+    let auditor = Role::built_in(role_name("auditor"), "Reads everything.");
+    RoleRepository::install(store, &auditor, &[read.clone(), write.clone()], now)
+        .await
+        .expect("install");
+    RoleRepository::install(store, &auditor, std::slice::from_ref(&read), now)
+        .await
+        .expect("a second instance installs it too");
+    let stored = RoleRepository::find(store, auditor.name())
+        .await
+        .expect("find")
+        .expect("installed");
+    assert!(stored.is_built_in());
+    assert_eq!(stored.policies(), [read, write]);
 }

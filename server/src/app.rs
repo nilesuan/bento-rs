@@ -10,8 +10,6 @@ use axum::{
     response::{Html, IntoResponse},
     routing::get,
 };
-use kernel::SystemClock;
-use notifications_infrastructure::LogEmailSender;
 use opentelemetry::global;
 use platform::resources::Resources;
 use serde_json::{Value, json};
@@ -46,18 +44,6 @@ pub struct App {
 }
 
 impl App {
-    /// In-memory adapters and the system clock, for demos. Emails are
-    /// written to the log. Tests build their own, to read the emails.
-    pub async fn in_memory() -> Self {
-        Self {
-            modules: Modules::in_memory(Arc::new(LogEmailSender), Arc::new(SystemClock)).await,
-            resources: None,
-            request_timeout: Duration::from_secs(30),
-            client_ip: ClientIp::Peer,
-            max_upload_bytes: 10 * 1024 * 1024,
-        }
-    }
-
     /// The whole HTTP surface:
     ///
     /// - every module's REST routes under `/api/v1/...`

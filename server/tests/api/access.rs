@@ -183,7 +183,7 @@ async fn policies_admins_write_apply_at_once_and_a_deny_wins() {
         &admin,
         "auditor",
         "ListEveryone",
-        json!({ "Statement": { "Effect": "Allow", "Action": "users:ListUsers", "Resource": "users:user/*" } }),
+        json!({ "Statement": { "Effect": "Allow", "Action": "users:ListUsers", "Resource": "urn:bento::users:user/*" } }),
     )
     .await;
     let assigned = app
@@ -207,7 +207,7 @@ async fn policies_admins_write_apply_at_once_and_a_deny_wins() {
     assert_eq!(denied.status, StatusCode::FORBIDDEN);
     assert_eq!(
         denied.body["detail"],
-        "you may not perform users:ListUsers on users:user/*: a policy denies it"
+        "you may not perform users:ListUsers on urn:bento::users:user/*: a policy denies it"
     );
 }
 

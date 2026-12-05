@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use crate::{Effect, Policy};
 
 /// The id of the signed-in user making the request. Missing for anonymous
-/// callers. `users:user/${principal:Id}` is the caller's own user.
+/// callers. `urn:bento::users:user/${principal:Id}` is the caller's own user.
 pub const PRINCIPAL_ID: &str = "principal:Id";
 /// Every role the caller holds, the implicit `authenticated` or
 /// `anonymous` included, and those of its groups. Multivalued.
@@ -139,7 +139,7 @@ mod tests {
                 "Sid": "Own",
                 "Effect": "Allow",
                 "Action": "orders:*",
-                "Resource": "orders:order/*",
+                "Resource": "urn:bento::orders:order/*",
                 "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
             }] }),
         )
@@ -155,14 +155,19 @@ mod tests {
     #[test]
     fn everything_is_denied_unless_allowed() {
         assert_eq!(
-            evaluate(&[], "orders:GetOrder", "orders:order/1", &context("ada")),
+            evaluate(
+                &[],
+                "orders:GetOrder",
+                "urn:bento::orders:order/1",
+                &context("ada")
+            ),
             Verdict::NotAllowed
         );
         assert_eq!(
             evaluate(
                 &[own_orders()],
                 "orders:GetOrder",
-                "orders:order/1",
+                "urn:bento::orders:order/1",
                 &context("bob")
             ),
             Verdict::NotAllowed
@@ -171,7 +176,7 @@ mod tests {
             evaluate(
                 &[own_orders()],
                 "orders:GetOrder",
-                "orders:order/1",
+                "urn:bento::orders:order/1",
                 &context("ada")
             ),
             Verdict::Allowed {
@@ -194,14 +199,14 @@ mod tests {
         let policies = [everything, own_orders(), no_cancelling];
 
         assert!(matches!(
-            evaluate(&policies, "orders:GetOrder", "orders:order/1", &context("ada")),
+            evaluate(&policies, "orders:GetOrder", "urn:bento::orders:order/1", &context("ada")),
             Verdict::Allowed { policy, .. } if policy == "Everything"
         ));
         assert_eq!(
             evaluate(
                 &policies,
                 "orders:CancelOrder",
-                "orders:order/1",
+                "urn:bento::orders:order/1",
                 &context("ada")
             ),
             Verdict::Denied {

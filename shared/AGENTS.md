@@ -1,0 +1,19 @@
+# The shared crates
+
+These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules apply here too. Every module uses these crates, so a change to one can affect them all: run the whole workspace's tests.
+
+- **`kernel`** holds what every module needs, with no I/O, framework or async runtime (rule 2):
+  - `Actor`, `AppError`, `Clock`, pages, and `kernel::urn`;
+  - the ports `Authorizer`, `FeatureFlags` and `Jobs`.
+
+  Each of those ports has a fake in `kernel::testing` (`FakeAuthorizer`, `FakeFeatures`, `FakeJobs`) for use-case tests: change the fake with the port. What only two modules share is a contract and a bridge instead (rule 3).
+- **`platform`** holds what touches the outside world: configuration, telemetry, databases and caches.
+  - A new setting is a field of `Config`, read once at startup. Give it a line and its default in `.env.example`, and a row in the [configuration table](../docs/architecture.md#configuration).
+  - A setting that holds a secret shows `<redacted>` in `Debug` (rule 14).
+  - Only `platform::telemetry` knows the vendors, OpenTelemetry and Sentry.
+- **`web`** holds what every module's API shares (rules 8 and 9):
+  - the extractors `Json`, `Path`, `Query` and `Bytes`;
+  - problem details, and GraphQL's errors;
+  - `CurrentActor`;
+  - `PageDto` and GraphQL connections;
+  - the `Costly` guard.

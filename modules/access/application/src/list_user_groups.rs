@@ -8,7 +8,7 @@ use crate::lookup::known_principal;
 
 /// The groups a user or a service account is a member of, by name, with
 /// their roles and policies. Needs `access:ListUserGroups` on the principal,
-/// `users:user/<id>` or `identity:service-account/<id>`: the built-in
+/// `urn:bento::users:user/<id>` or `urn:bento::identity:service-account/<id>`: the built-in
 /// `AccessSelfService` policy lets every user list their own.
 #[derive(Clone)]
 pub struct ListUserGroups {

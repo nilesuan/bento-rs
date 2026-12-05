@@ -11,6 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "support/database.rs"]
+mod database;
+
+use database::Database;
+
 /// An export the collector received.
 #[derive(Debug, Clone)]
 struct Export {
@@ -101,63 +106,6 @@ impl Drop for Server {
     }
 }
 
-/// A database of the test's own, next to `DATABASE_URL`'s and dropped
-/// when the test ends: the server applies its migrations there, not to a
-/// database that someone may be using.
-struct Database {
-    admin: String,
-    name: String,
-    url: String,
-}
-
-impl Database {
-    fn create(admin: &str) -> Self {
-        let name = format!("bento_telemetry_test_{}", std::process::id());
-        let (base, query) = admin.split_once('?').unwrap_or((admin, ""));
-        let (server, _) = base
-            .rsplit_once('/')
-            .expect("a database URL ends in its name");
-        let url = match query {
-            "" => format!("{server}/{name}"),
-            query => format!("{server}/{name}?{query}"),
-        };
-        let database = Self {
-            admin: admin.to_owned(),
-            name,
-            url,
-        };
-        database.execute(&format!("DROP DATABASE IF EXISTS {}", database.name));
-        database.execute(&format!("CREATE DATABASE {}", database.name));
-        database
-    }
-
-    fn execute(&self, statement: &str) {
-        use sqlx::{Connection, Executor};
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("a runtime")
-            .block_on(async {
-                let mut connection = sqlx::PgConnection::connect(&self.admin).await?;
-                // Built from the test's own names, not from input.
-                connection
-                    .execute(sqlx::AssertSqlSafe(statement.to_owned()))
-                    .await?;
-                connection.close().await
-            })
-            .unwrap_or_else(|err| panic!("{statement}: {err}"));
-    }
-}
-
-impl Drop for Database {
-    fn drop(&mut self) {
-        self.execute(&format!(
-            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
-            self.name
-        ));
-    }
-}
-
 fn free_port() -> u16 {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .and_then(|listener| listener.local_addr())
@@ -194,7 +142,10 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
 #[test]
 #[ignore = "needs DATABASE_URL; run with --include-ignored"]
 fn the_binary_exports_traces_metrics_and_logs_over_otlp() {
-    let database = Database::create(&std::env::var("DATABASE_URL").expect("DATABASE_URL is set"));
+    let database = Database::create(
+        "telemetry",
+        &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+    );
     let collector = Collector::start();
     let port = free_port();
     let files = std::env::temp_dir().join(format!("bento-telemetry-test-{port}"));

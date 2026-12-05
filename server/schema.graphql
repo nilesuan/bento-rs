@@ -297,19 +297,19 @@ type Mutation {
 	"""
 	Deletes a service account, its client secrets, and what it was
 	given. Needs `identity:DeleteServiceAccount` on
-	`identity:service-account/<id>`. Always true.
+	`urn:bento::identity:service-account/<id>`. Always true.
 	"""
 	deleteServiceAccount(id: UUID!): Boolean!
 	"""
 	Creates a client secret for a service account, and returns it this
 	once. A service account has at most two that work. Needs
-	`identity:CreateClientSecret` on `identity:service-account/<id>`,
+	`identity:CreateClientSecret` on `urn:bento::identity:service-account/<id>`,
 	which every service account has on itself.
 	"""
 	createClientSecret(serviceAccountId: UUID!, input: CreateClientSecretInput): NewClientSecret!
 	"""
 	Revokes a client secret: it stops working at once. Needs
-	`identity:RevokeClientSecret` on `identity:service-account/<id>`,
+	`identity:RevokeClientSecret` on `urn:bento::identity:service-account/<id>`,
 	which every service account has on itself. Always true.
 	"""
 	revokeClientSecret(serviceAccountId: UUID!, secretId: UUID!): Boolean!
@@ -343,7 +343,7 @@ type Mutation {
 	updateFeature(name: String!, rollout: RolloutInput!): Feature!
 	"""
 	Creates a policy, or replaces an existing one's description and
-	document. Needs `access:PutPolicy` on `access:policy/<name>`.
+	document. Needs `access:PutPolicy` on `urn:bento::access:policy/<name>`.
 	"""
 	putPolicy(name: String!, input: PutPolicyInput!): Policy!
 	"""
@@ -353,7 +353,7 @@ type Mutation {
 	deletePolicy(name: String!): Boolean!
 	"""
 	Creates a role, or changes an existing one's description. Needs
-	`access:PutRole` on `access:role/<name>`.
+	`access:PutRole` on `urn:bento::access:role/<name>`.
 	"""
 	putRole(name: String!, input: PutRoleInput!): Role!
 	"""
@@ -363,59 +363,59 @@ type Mutation {
 	deleteRole(name: String!): Boolean!
 	"""
 	Attaches a policy to a role. Needs `access:AttachRolePolicy` on
-	`access:role/<role>`. Always true.
+	`urn:bento::access:role/<role>`. Always true.
 	"""
 	attachRolePolicy(role: String!, policy: String!): Boolean!
 	"""
 	Detaches a policy from a role. Needs `access:DetachRolePolicy` on
-	`access:role/<role>`. Always true.
+	`urn:bento::access:role/<role>`. Always true.
 	"""
 	detachRolePolicy(role: String!, policy: String!): Boolean!
 	"""
 	Gives a user a role. Needs `access:AssignRole` on
-	`access:role/<role>`. Always true.
+	`urn:bento::access:role/<role>`. Always true.
 	"""
 	assignRole(userId: UUID!, role: String!): Boolean!
 	"""
 	Takes a role away from a user. Needs `access:RevokeRole` on
-	`access:role/<role>`. Always true.
+	`urn:bento::access:role/<role>`. Always true.
 	"""
 	revokeRole(userId: UUID!, role: String!): Boolean!
 	"""
 	Attaches a policy to a user. Needs `access:AttachUserPolicy` on
-	`users:user/<id>`. Always true.
+	`urn:bento::users:user/<id>`. Always true.
 	"""
 	attachUserPolicy(userId: UUID!, policy: String!): Boolean!
 	"""
 	Detaches a policy from a user. Needs `access:DetachUserPolicy` on
-	`users:user/<id>`. Always true.
+	`urn:bento::users:user/<id>`. Always true.
 	"""
 	detachUserPolicy(userId: UUID!, policy: String!): Boolean!
 	"""
 	Gives a service account a role. Needs `access:AssignRole` on
-	`access:role/<role>`. Always true.
+	`urn:bento::access:role/<role>`. Always true.
 	"""
 	assignServiceAccountRole(serviceAccountId: UUID!, role: String!): Boolean!
 	"""
 	Takes a role away from a service account. Needs `access:RevokeRole`
-	on `access:role/<role>`. Always true.
+	on `urn:bento::access:role/<role>`. Always true.
 	"""
 	revokeServiceAccountRole(serviceAccountId: UUID!, role: String!): Boolean!
 	"""
 	Attaches a policy to a service account. Needs
-	`access:AttachUserPolicy` on `identity:service-account/<id>`. Always
+	`access:AttachUserPolicy` on `urn:bento::identity:service-account/<id>`. Always
 	true.
 	"""
 	attachServiceAccountPolicy(serviceAccountId: UUID!, policy: String!): Boolean!
 	"""
 	Detaches a policy from a service account. Needs
-	`access:DetachUserPolicy` on `identity:service-account/<id>`. Always
+	`access:DetachUserPolicy` on `urn:bento::identity:service-account/<id>`. Always
 	true.
 	"""
 	detachServiceAccountPolicy(serviceAccountId: UUID!, policy: String!): Boolean!
 	"""
 	Creates a group, or changes an existing one's description. Needs
-	`access:PutGroup` on `access:group/<name>`.
+	`access:PutGroup` on `urn:bento::access:group/<name>`.
 	"""
 	putGroup(name: String!, input: PutGroupInput!): Group!
 	"""
@@ -425,32 +425,32 @@ type Mutation {
 	deleteGroup(name: String!): Boolean!
 	"""
 	Adds a user or a service account, by its id, to a group. Needs
-	`access:AddGroupMember` on `access:group/<group>`. Always true.
+	`access:AddGroupMember` on `urn:bento::access:group/<group>`. Always true.
 	"""
 	addGroupMember(group: String!, memberId: UUID!): Boolean!
 	"""
 	Takes a user or a service account out of a group. Needs
-	`access:RemoveGroupMember` on `access:group/<group>`. Always true.
+	`access:RemoveGroupMember` on `urn:bento::access:group/<group>`. Always true.
 	"""
 	removeGroupMember(group: String!, memberId: UUID!): Boolean!
 	"""
 	Gives a group a role. Needs `access:AssignGroupRole` on
-	`access:role/<role>`. Always true.
+	`urn:bento::access:role/<role>`. Always true.
 	"""
 	assignGroupRole(group: String!, role: String!): Boolean!
 	"""
 	Takes a role away from a group. Needs `access:RevokeGroupRole` on
-	`access:role/<role>`. Always true.
+	`urn:bento::access:role/<role>`. Always true.
 	"""
 	revokeGroupRole(group: String!, role: String!): Boolean!
 	"""
 	Attaches a policy to a group. Needs `access:AttachGroupPolicy` on
-	`access:group/<group>`. Always true.
+	`urn:bento::access:group/<group>`. Always true.
 	"""
 	attachGroupPolicy(group: String!, policy: String!): Boolean!
 	"""
 	Detaches a policy from a group. Needs `access:DetachGroupPolicy` on
-	`access:group/<group>`. Always true.
+	`urn:bento::access:group/<group>`. Always true.
 	"""
 	detachGroupPolicy(group: String!, policy: String!): Boolean!
 	"""
@@ -562,7 +562,9 @@ type PageInfo {
 
 """
 Body of `POST /api/v1/orders`, input of the `placeOrder` mutation. The
-customer is the signed-in user.
+customer is the signed-in user. Unknown fields are refused, as GraphQL
+refuses them: a client that still sends `customerId` learns that it is
+not used, rather than have the order placed for the caller.
 """
 input PlaceOrderInput {
 	"""
@@ -618,7 +620,7 @@ input PutPolicyInput {
 	description: String! = ""
 	"""
 	The policy document, in the IAM grammar: `{ "Statement": [{ "Effect":
-	"Allow", "Action": "orders:GetOrder", "Resource": "orders:order/*" }] }`.
+	"Allow", "Action": "orders:GetOrder", "Resource": "urn:bento::orders:order/*" }] }`.
 	"""
 	document: JSON!
 }
@@ -695,7 +697,7 @@ type Query {
 	policies: [Policy!]!
 	"""
 	One policy, with its document; null if there is none by that name.
-	Needs `access:GetPolicy` on `access:policy/<name>`.
+	Needs `access:GetPolicy` on `urn:bento::access:policy/<name>`.
 	"""
 	policy(name: String!): Policy
 	"""
@@ -704,34 +706,34 @@ type Query {
 	roles: [Role!]!
 	"""
 	The roles a user was given. Everyone may list their own; anyone
-	else's needs `access:ListUserRoles` on `users:user/<id>`.
+	else's needs `access:ListUserRoles` on `urn:bento::users:user/<id>`.
 	"""
 	userRoles(userId: UUID!): [Role!]!
 	"""
 	The groups a user is a member of. Everyone may list their own;
-	anyone else's needs `access:ListUserGroups` on `users:user/<id>`.
+	anyone else's needs `access:ListUserGroups` on `urn:bento::users:user/<id>`.
 	"""
 	userGroups(userId: UUID!): [Group!]!
 	"""
 	The policies attached to a user directly, not through a role or a
 	group. Everyone may list their own; anyone else's needs
-	`access:ListUserPolicies` on `users:user/<id>`.
+	`access:ListUserPolicies` on `urn:bento::users:user/<id>`.
 	"""
 	userPolicies(userId: UUID!): [Policy!]!
 	"""
 	The roles a service account was given, without `service`, which
 	every service account holds. Needs `access:ListUserRoles` on
-	`identity:service-account/<id>`.
+	`urn:bento::identity:service-account/<id>`.
 	"""
 	serviceAccountRoles(serviceAccountId: UUID!): [Role!]!
 	"""
 	The groups a service account is a member of. Needs
-	`access:ListUserGroups` on `identity:service-account/<id>`.
+	`access:ListUserGroups` on `urn:bento::identity:service-account/<id>`.
 	"""
 	serviceAccountGroups(serviceAccountId: UUID!): [Group!]!
 	"""
 	The policies attached to a service account directly. Needs
-	`access:ListUserPolicies` on `identity:service-account/<id>`.
+	`access:ListUserPolicies` on `urn:bento::identity:service-account/<id>`.
 	"""
 	serviceAccountPolicies(serviceAccountId: UUID!): [Policy!]!
 	"""
@@ -743,7 +745,7 @@ type Query {
 	A group's members, the most recently added first, a page at a time:
 	the `first` members (20, at most 100), added before the member
 	`after` names, or the `last` ones, added after the member `before`
-	names. Needs `access:ListGroupMembers` on `access:group/<group>`.
+	names. Needs `access:ListGroupMembers` on `urn:bento::access:group/<group>`.
 	"""
 	groupMembers(group: String!, first: Int, after: String, last: Int, before: String): GroupMemberConnection!
 	"""
@@ -755,13 +757,13 @@ type Query {
 	serviceAccounts(first: Int, after: String, last: Int, before: String): ServiceAccountConnection!
 	"""
 	One service account; null if there is none with this id. Needs
-	`identity:GetServiceAccount` on `identity:service-account/<id>`.
+	`identity:GetServiceAccount` on `urn:bento::identity:service-account/<id>`.
 	"""
 	serviceAccount(id: UUID!): ServiceAccount
 	"""
 	The client secrets of a service account that work, the newest
 	first: never the secrets themselves. Needs
-	`identity:ListClientSecrets` on `identity:service-account/<id>`.
+	`identity:ListClientSecrets` on `urn:bento::identity:service-account/<id>`.
 	"""
 	clientSecrets(serviceAccountId: UUID!): [ClientSecret!]!
 	"""

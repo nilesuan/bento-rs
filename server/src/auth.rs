@@ -37,21 +37,25 @@ pub struct Auth {
 /// A request without the header is anonymous. So is one whose token is
 /// invalid or expired, instead of failing outright: public operations such
 /// as signing in or refreshing must keep working when a client sends a
-/// stale token. Such a request that ends in a 401 asking for a bearer token
-/// says why, in the `WWW-Authenticate` header (RFC 6750). One that asks for
-/// other credentials keeps its challenge: the OAuth token endpoint asks for
-/// HTTP Basic.
+/// stale token. The response to such a request says why, in the
+/// `WWW-Authenticate` header (RFC 6750): a 401, and any other answer too,
+/// as RFC 9110 allows, since GraphQL answers 200 with an `UNAUTHENTICATED`
+/// error and a client must still tell a refused token from none. Other
+/// credentials, such as the HTTP Basic that the OAuth token endpoint reads,
+/// are reported only on a 401, since that endpoint accepts them; and a 401
+/// that asks for other credentials keeps its challenge.
 ///
 /// A good token that cannot be given an account, such as an identity
 /// provider's without an email address (`identity.email_required`, 403),
 /// ends the request with that error, as an internal error does.
 pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next: Next) -> Response {
     let mut token_refused = false;
+    let mut other_credentials = false;
     let actor = match request.headers().get(header::AUTHORIZATION) {
         None => Actor::anonymous(),
         Some(value) => match bearer_token(value) {
             None => {
-                token_refused = true;
+                other_credentials = true;
                 Actor::anonymous()
             }
             Some(token) => match auth.authenticate.execute(token).await {
@@ -87,7 +91,9 @@ pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next:
         .headers()
         .get(header::WWW_AUTHENTICATE)
         .is_none_or(|challenge| challenge.as_bytes().starts_with(b"Bearer"));
-    if token_refused && response.status() == StatusCode::UNAUTHORIZED && asks_for_bearer {
+    let refused =
+        token_refused || (other_credentials && response.status() == StatusCode::UNAUTHORIZED);
+    if refused && asks_for_bearer {
         response.headers_mut().insert(
             header::WWW_AUTHENTICATE,
             HeaderValue::from_static(r#"Bearer error="invalid_token""#),
@@ -105,9 +111,39 @@ fn source_ip(client_ip: &ClientIp, request: &Request) -> Option<IpAddr> {
             .map(|ConnectInfo(peer)| peer.ip()),
         ClientIp::Header(name) => {
             let last = request.headers().get_all(name).iter().next_back()?;
-            last.to_str().ok()?.rsplit(',').next()?.trim().parse().ok()
+            let ip = last
+                .to_str()
+                .ok()
+                .and_then(|value| value.rsplit(',').next())
+                .and_then(|entry| parse_address(entry.trim()));
+            if ip.is_none() {
+                // Not the value: it is whatever the client or proxy sent.
+                tracing::warn!(
+                    header = %name,
+                    "the client address header holds no address; request:SourceIp is unset"
+                );
+            }
+            ip
         }
     }
+}
+
+/// An address as proxies write it: `203.0.113.7`, `2001:db8::1`, or with a
+/// port, `203.0.113.7:51234` or `[2001:db8::1]:51234`, or bracketed alone,
+/// `[2001:db8::1]`.
+fn parse_address(entry: &str) -> Option<IpAddr> {
+    entry
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| entry.parse::<SocketAddr>().ok().map(|socket| socket.ip()))
+        .or_else(|| {
+            entry
+                .strip_prefix('[')?
+                .strip_suffix(']')?
+                .parse::<std::net::Ipv6Addr>()
+                .ok()
+                .map(IpAddr::V6)
+        })
 }
 
 /// The token in `Bearer <token>`. The scheme is case-insensitive (RFC 9110).
@@ -144,6 +180,13 @@ mod tests {
             ip(&["198.51.100.1", "2001:db8::1"]).as_deref(),
             Some("2001:db8::1")
         );
+        assert_eq!(
+            ip(&["198.51.100.1, 203.0.113.7:51234"]).as_deref(),
+            Some("203.0.113.7")
+        );
+        assert_eq!(ip(&["[2001:db8::1]:51234"]).as_deref(), Some("2001:db8::1"));
+        assert_eq!(ip(&["[2001:db8::1]"]).as_deref(), Some("2001:db8::1"));
+        assert_eq!(ip(&["[203.0.113.7]"]), None);
         assert_eq!(ip(&["unknown"]), None);
         assert_eq!(ip(&[]), None);
         assert_eq!(source_ip(&ClientIp::Peer, &request(&["203.0.113.7"])), None);

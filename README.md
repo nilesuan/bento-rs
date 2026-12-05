@@ -19,7 +19,7 @@ One box, separate compartments: every module owns its code and its data, and no 
 - **Accounts and sign-in.** Sign-up, sign-in, email verification and password reset. Passwords are hashed with Argon2id; sessions are 15-minute JWT access tokens and refresh tokens that rotate on every use, and a stolen refresh token that gets used twice ends the session. Signing out stops the session's access tokens at once: on every instance when they share a Redis (`CACHE_URL`), and only on the one that took it when they do not.
 - **Service accounts for other programs.** A program trades a client secret for a 15-minute access token, with OAuth's client credentials grant, so any OAuth library can sign it in. Secrets expire, and the program rotates its own. Like users, service accounts hold roles, join groups and have policies attached, and an admin can take a secret back at once, with the access tokens it bought.
 - **Or your identity provider.** Let Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak keep the accounts instead, with a few environment variables (`AUTH_PROVIDER=oidc`) and no code. The API checks their tokens against the provider's published keys, and creates each user on their first call.
-- **IAM-style policies.** Who may do what to which resources, under which conditions, in the JSON grammar of AWS IAM, and everything else denied. Every use case asks before it acts, so REST and GraphQL enforce the same rules. Admins write policies and attach them to roles, groups, users and service accounts at run time, changes apply from the next request, and other people's data looks like it does not exist (404).
+- **IAM-style policies.** Who may do what to which resources, under which conditions, in the JSON grammar of AWS IAM, and everything else denied. Resources are named by URNs, such as `urn:bento::orders:order/<id>`, and a policy may put wildcards in any part. Every use case asks before it acts, except the sign-in and account flows that prove who is calling, so REST and GraphQL enforce the same rules. Admins write policies and attach them to roles, groups, users and service accounts at run time, changes apply from the next request, and other people's data looks like it does not exist (404).
 - **Feature flags, off by default.** Merge a feature before it is ready, then release it from the API, to named users, a share of users or everyone, and turn it off again without a deploy. A feature that is off does not exist for the caller, and one whose state cannot be read is off.
 - **Email that gets delivered.** Messages go into an outbox in Postgres, and a background worker sends them and retries failures. They go over SMTP, or through the API of Mailgun, Mailchimp Transactional, SendGrid, Postmark or Resend, chosen by one environment variable. Mailpit catches them in development. SMS and push have a place to plug in.
 - **Background jobs that survive failures.** Modules queue work as jobs, and a worker runs them with a timeout, tries them again after longer and longer waits, with jitter, and keeps the jobs that die for an admin to retry or delete. Jobs wait in Postgres, SQS or RabbitMQ, chosen by one environment variable, and `bento work` runs the workers apart from the API.
@@ -27,7 +27,7 @@ One box, separate compartments: every module owns its code and its data, and no 
 - **Pagination by cursor.** Lists come a page at a time, read by keyset: pages hold still while rows are added and removed, and the thousandth page costs what the first does. REST returns the items with the cursors of the pages on either side; GraphQL returns Relay connections.
 - **One error model.** Stable error codes, [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details over REST, and the same codes in GraphQL `extensions`.
 - **Observability, wherever you send it.** Traces, metrics and logs over OpenTelemetry, to a collector or straight to Grafana, Honeycomb, New Relic, Dynatrace, Datadog or any backend that takes OTLP, and errors and panics to Sentry, chosen by environment variables. Each request is a trace named after its route, which continues its caller's, and its duration is measured. Nothing is exported until it is configured.
-- **Production basics.** Configuration from the environment, structured logs (pretty or JSON), request IDs, timeouts, health probes, graceful shutdown, and a distroless Docker image of about 100 MB.
+- **Production basics.** Configuration from the environment, structured logs (pretty or JSON), request IDs, timeouts, health probes, graceful shutdown, and a distroless Docker image of about 100 MB, built from pinned images, scanned in CI, and published signed, with an SBOM, from a version tag ([run the image](docs/guides/run-the-image.md)).
 - **Fast tests.** In-memory adapters, an in-memory mailbox and cheap password hashing in tests mean `cargo test` needs no database or mail server and finishes in seconds. CI also runs the Postgres, S3, SQS, RabbitMQ and Redis tests.
 - **AI-first.** [AGENTS.md](AGENTS.md), decision records, step-by-step guides, issue templates that double as prompts, and checks that say how to fix what they catch.
 
@@ -77,7 +77,7 @@ Errors carry a stable code. Listing every user needs a policy that allows `users
 ```sh
 curl -s localhost:8080/api/v1/users -H "authorization: Bearer $TOKEN"
 # HTTP 403, application/problem+json
-# {"type":"about:blank","title":"Forbidden","status":403,"detail":"you may not perform users:ListUsers on users:user/*: no policy allows it","code":"authorization.denied"}
+# {"type":"about:blank","title":"Forbidden","status":403,"detail":"you may not perform users:ListUsers on urn:bento::users:user/*: no policy allows it","code":"authorization.denied"}
 ```
 
 Give Ada the `admin` role from the command line. It applies from Ada's next request, with the same access token:
@@ -93,7 +93,7 @@ Now `GET /api/v1/users` answers, and Ada can manage access. This policy lets sup
 curl -s -X PUT localhost:8080/api/v1/policies/CancelSmallOrders -H "authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' -d '{
     "description": "Cancel orders under $50.",
-    "document": {"Statement": {"Effect": "Allow", "Action": "orders:CancelOrder", "Resource": "orders:order/*",
+    "document": {"Statement": {"Effect": "Allow", "Action": "orders:CancelOrder", "Resource": "urn:bento::orders:order/*",
                                "Condition": {"NumericLessThan": {"orders:TotalCents": 5000}}}}}'
 curl -s -X PUT localhost:8080/api/v1/roles/support/policies/CancelSmallOrders -H "authorization: Bearer $TOKEN"
 ```
@@ -222,7 +222,7 @@ The full steps are in [docs/guides/new-project.md](docs/guides/new-project.md).
 
 This repository is built to be changed by coding agents and reviewed by people:
 
-- **[AGENTS.md](AGENTS.md)** holds the commands, rules, recipes and definition of done. Codex, Cursor, Copilot, Gemini and others read it directly; Claude Code reads it through [CLAUDE.md](CLAUDE.md).
+- **[AGENTS.md](AGENTS.md)** holds the commands, rules and definition of done. Each folder with rules of its own has an AGENTS.md too, such as [modules/AGENTS.md](modules/AGENTS.md), with the recipes for work in a module. Codex, Cursor, Copilot, Gemini and others read them directly; Claude Code reads each through the CLAUDE.md beside it.
 - **Rules are executable.** Layer dependencies, framework-free inner layers, migration names, migrations that would break or block the running release, `unwrap` outside tests and changes to the GraphQL schema are all checked by `cargo test`, `cargo xtask`, clippy and CI, with messages that explain the fix.
 - **Feedback is fast.** The test suite runs in seconds without a database, so agents can run it after every change.
 - **There are patterns to copy.** Eight complete modules, and guides for [adding a use case](docs/guides/add-a-use-case.md), [adding a module](docs/guides/add-a-module.md) and [running work in the background](docs/guides/run-work-in-the-background.md) whose code has been compiled and tested.
@@ -234,7 +234,7 @@ To hand work to an agent, open an issue with the **Task** template (goal, accept
 
 | | |
 | --- | --- |
-| [AGENTS.md](AGENTS.md) | Commands, rules, recipes and definition of done |
+| [AGENTS.md](AGENTS.md) | Commands, rules and definition of done, and the folders that have instructions of their own |
 | [docs/architecture.md](docs/architecture.md) | Modules, layers, the dependency rule, swapping adapters, security, notifications, files, data, databases and caches per module, errors, HTTP surface, configuration |
 | [docs/conventions.md](docs/conventions.md) | Naming, modelling, authorization, errors, logging, dependencies, git |
 | [docs/testing.md](docs/testing.md) | What to test where, and how to run it |

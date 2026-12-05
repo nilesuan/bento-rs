@@ -32,7 +32,7 @@ See [who is calling](../architecture.md#who-is-calling) and [what callers see](.
 
 - `Authorization: Bearer <access token>`, the scheme in any case, for REST and GraphQL. No cookies or API keys ([auth.rs](../../server/src/auth.rs)).
 - Programs get their access token from `POST /api/v1/auth/token`, by OAuth 2.0's client credentials grant, and send it the same way. Its `sub` and `client_id` are the service account's id ([service accounts](#service-accounts)).
-- A refused token makes the caller anonymous. What needs a caller then fails: over REST with a 401 and `WWW-Authenticate: Bearer error="invalid_token"`, over GraphQL with an `UNAUTHENTICATED` error in a 200 response, without the header. `me` is null.
+- A refused token makes the caller anonymous. What needs a caller then fails: over REST with a 401 and `WWW-Authenticate: Bearer error="invalid_token"`, over GraphQL with an `UNAUTHENTICATED` error in a 200 response. Every response to a request with a refused token carries that header, GraphQL's included, so a client can tell it from no token. `me` is null.
 - With built-in accounts, the default, access tokens last 900 seconds (`expiresIn`) and sessions end after 30 days unused, unless configured otherwise. Two refreshes at once count as a reuse, which revokes the session. Verification links last 48 hours, reset links 1 hour.
 - With `AUTH_PROVIDER=oidc`, the eight account operations, the token endpoint and the service-account operations answer 404 `identity.provider_managed` once the body is read. A valid token that cannot be given a user ends any request with 403 `identity.email_required` or `identity.email_unverified`, 409 `users.email_taken`, or 500.
 
@@ -94,7 +94,7 @@ The third column is the action that the use case asks for ([what they may do](..
 
 ### Access
 
-[rest.rs](../../modules/access/api/src/rest.rs). The routes under `/service-accounts/{id}` act as those under `/users/{id}` do, with the same actions. Listing a service account's roles, groups and policies, and attaching or detaching a policy, act on `identity:service-account/<id>`. Giving and taking a role act on the role, `access:role/<role>`, with `access:AssignRole` and `access:RevokeRole`, for a user and a service account alike. A `/users/{id}` route given a service account's id, or the other way round, answers 404 `access.unknown_user` or `access.unknown_service_account`.
+[rest.rs](../../modules/access/api/src/rest.rs). The routes under `/service-accounts/{id}` act as those under `/users/{id}` do, with the same actions. Listing a service account's roles, groups and policies, and attaching or detaching a policy, act on `urn:bento::identity:service-account/<id>`. Giving and taking a role act on the role, `urn:bento::access:role/<role>`, with `access:AssignRole` and `access:RevokeRole`, for a user and a service account alike. A `/users/{id}` route given a service account's id, or the other way round, answers 404 `access.unknown_user` or `access.unknown_service_account`.
 
 | Route | GraphQL | Who may call | Success | Notable errors |
 |---|---|---|---|---|
@@ -198,7 +198,7 @@ N/A: no events, webhooks or GraphQL subscriptions (`EmptySubscription` in [graph
 
 ### Requests and fields
 
-- **A route that takes JSON needs a body**, `{}` at least, with `Content-Type: application/json`, or it answers 422 `request.invalid_body`. Unknown fields are ignored, except by a rollout ([extract.rs](../../shared/web/src/extract.rs)).
+- **A route that takes JSON needs a body**, `{}` at least, with `Content-Type: application/json`, or it answers 422 `request.invalid_body`. Unknown fields are ignored, except by a rollout and the orders routes, whose body and query refuse them with 422 so that a stale `customerId` or a misspelt filter fails rather than act for the caller ([extract.rs](../../shared/web/src/extract.rs)).
 - **REST reads the input before authorizing**: a malformed request gets 422 even from a caller who would be refused, and a path id that is not a UUID gets 422 `request.invalid_path`, not 404.
 - **Units and names:** times are RFC 3339, in UTC. `totalCents` is a positive whole number of cents, in a currency that each project defines; `sizeBytes` is in bytes, `expiresIn` in seconds, `percent` 0 to 100. Names are camelCase, and enum values upper case (`PLACED`), except at the token endpoint, which speaks OAuth: snake_case (`expires_in`).
 - **Email addresses are trimmed and lowercased**, so two that differ only in case are one account.
@@ -217,7 +217,7 @@ N/A: no events, webhooks or GraphQL subscriptions (`EmptySubscription` in [graph
 | GraphQL costly fields | One per HTTP request, across aliases and a batch's operations: `signUp`, `signIn`, `resendEmailVerification`, `requestPasswordReset` and `resetPassword` | A field error, `BAD_USER_INPUT`, reason `graphql.too_many_costly_fields` |
 | GraphQL depth and complexity | 10 and 1,000 per operation, introspection included ([graphql.rs](../../server/src/graphql.rs)) | An error without extensions |
 | Request time | `APP_REQUEST_TIMEOUT_SECS`, 30 seconds by default | 503, empty body |
-| Input, in each module's `domain` crate | Email address up to 254 bytes. User name 1 to 100 characters, password 12 to 128, file name 1 to 255, media type up to 255, role name 1 to 63, service account name 1 to 63, policy name 1 to 128, description up to 1,000, a client secret's life 1 to 365 days (90 by default), two working client secrets per service account; the crates set the characters allowed. Policy document 16,384 bytes ([document.rs](../../modules/access/domain/src/document.rs)); rollout 1,000 users ([rollout.rs](../../modules/features/domain/src/rollout.rs)) | 422, the module's code |
+| Input, in each module's `domain` crate | Email address up to 254 bytes. User name 1 to 100 characters, password 12 to 128, file name 1 to 255, media type up to 255, role name 1 to 63, service account name 1 to 63, policy name 1 to 128, description up to 1,000, a client secret's life 1 to 365 days (90 by default), two working client secrets per service account; the crates set the characters allowed. No text takes a control character, and so no NUL, except that a description may hold line breaks and tabs; an email address also refuses `<>"(),;:[]\`, which could give it a display name or a second address. Policy document 16,384 bytes ([document.rs](../../modules/access/domain/src/document.rs)); rollout 1,000 users ([rollout.rs](../../modules/features/domain/src/rollout.rs)) | 422, the module's code |
 
 No rate limits ([KI-02](known-issues.md)) and no CORS headers ([KI-03](known-issues.md)): both are [not included yet](../architecture.md#not-included-yet).
 
@@ -333,7 +333,7 @@ Content-Type: application/graphql-response+json
 Checked against `c615b15`:
 
 - `POST /graphql` had no body or batch limit ([KI-10](known-issues.md)). #20 fixes it.
-- GraphQL sessions lack the `no-store` that REST's `tokens` sets ([rest.rs](../../modules/identity/api/src/rest.rs#L51)): see `sign_up`, `sign_in` and `refresh_session` ([graphql.rs](../../modules/identity/api/src/graphql.rs), lines 27, 38 and 49; [KI-17](known-issues.md)).
+- GraphQL sessions lack the `no-store` that REST's `tokens` sets ([rest.rs](../../modules/identity/api/src/rest.rs#L51)): see `sign_up`, `sign_in` and `refresh_session` ([graphql.rs](../../modules/identity/api/src/graphql.rs), lines 27, 38 and 49; [KI-17](known-issues.md)). #24 fixes it: every `/graphql` answer is `no-store`.
 - [actor.rs](../../shared/web/src/actor.rs#L13-L14) says that an invalid token gets a 401; [auth.rs](../../server/src/auth.rs) makes the caller anonymous ([DEBT-09](tech-debt.md)).
 - [architecture.md](../architecture.md) line 348 left the download's `Cache-Control` out. Lines 430 and 492 promised problem details for malformed requests and `no-store` on token responses, both true over REST only. #16 corrects all three.
 - The invalid role name message ([error.rs](../../modules/access/domain/src/error.rs#L6)) omits the limit of 63 that [role.rs](../../modules/access/domain/src/role.rs#L17) enforces ([DEBT-09](tech-debt.md)).

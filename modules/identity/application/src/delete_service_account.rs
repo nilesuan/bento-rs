@@ -12,7 +12,7 @@ use crate::{IdentityPorts, sessions::REVOCATION_TTL};
 /// Deletes a service account, its client secrets, and the roles, groups
 /// and policies it was given. Its secrets and its access tokens stop
 /// working at once (ADR 0026). Needs `identity:DeleteServiceAccount` on
-/// `identity:service-account/<id>`.
+/// `urn:bento::identity:service-account/<id>`.
 #[derive(Clone)]
 pub struct DeleteServiceAccount {
     authorizer: Arc<dyn Authorizer>,

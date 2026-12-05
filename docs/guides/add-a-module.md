@@ -93,7 +93,7 @@ Admins may do everything already, through `AdministratorAccess`. Everyone else m
       "Sid": "YourOwnInvoices",
       "Effect": "Allow",
       "Action": ["billing:GetInvoice", "billing:ListInvoices"],
-      "Resource": "billing:invoice/*",
+      "Resource": "urn:bento::billing:invoice/*",
       "Condition": {
         "StringEquals": { "billing:CustomerId": "${principal:Id}" }
       }

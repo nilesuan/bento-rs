@@ -507,6 +507,44 @@ impl RoleRepository for PgAccessStore {
         saved(saved_rows)
     }
 
+    async fn install(
+        &self,
+        role: &Role,
+        policies: &[PolicyName],
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        let saved_rows = sqlx::query(
+            "INSERT INTO access.roles (id, name, description, built_in) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (name) DO UPDATE SET \
+                 description = EXCLUDED.description, built_in = EXCLUDED.built_in \
+             WHERE access.roles.id = EXCLUDED.id",
+        )
+        .bind(role.id().as_uuid())
+        .bind(role.name().as_str())
+        .bind(role.description())
+        .bind(role.is_built_in())
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::internal)?
+        .rows_affected();
+        saved(saved_rows)?;
+        for policy in policies {
+            sqlx::query(concat!(
+                "INSERT INTO access.role_policies (role_id, policy_id, attached_at) VALUES ($1, ",
+                policy_id!(2),
+                ", $3) ON CONFLICT DO NOTHING"
+            ))
+            .bind(role.id().as_uuid())
+            .bind(policy.as_str())
+            .bind(at)
+            .execute(&mut *tx)
+            .await
+            .map_err(unknown)?;
+        }
+        tx.commit().await.map_err(AppError::internal)
+    }
+
     async fn delete(&self, name: &RoleName) -> Result<(), AppError> {
         // Attachments and assignments, to principals and groups, go with it
         // (ON DELETE CASCADE).

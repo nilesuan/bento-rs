@@ -3,7 +3,7 @@
 //!
 //! - A **policy** is a JSON document of statements, in the grammar of AWS
 //!   IAM: each statement allows or denies **actions** (`orders:CancelOrder`)
-//!   on **resources** (`orders:order/*`), optionally under **conditions**
+//!   on **resources** (`urn:bento::orders:order/*`), optionally under **conditions**
 //!   (`StringEquals orders:CustomerId ${principal:Id}`).
 //! - A **role** is who policies apply to. Users are given roles; every
 //!   signed-in user also holds `authenticated`, every anonymous caller

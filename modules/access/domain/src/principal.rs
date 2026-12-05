@@ -77,11 +77,11 @@ mod tests {
 
         assert_eq!(
             Principal::User(id).resource(),
-            "users:user/00000000-0000-0000-0000-000000000000"
+            "urn:bento::users:user/00000000-0000-0000-0000-000000000000"
         );
         assert_eq!(
             Principal::ServiceAccount(id).resource(),
-            "identity:service-account/00000000-0000-0000-0000-000000000000"
+            "urn:bento::identity:service-account/00000000-0000-0000-0000-000000000000"
         );
         assert_eq!(
             Principal::User(id).implicit_role(),

@@ -12,7 +12,7 @@ use crate::lookup::existing_role;
 /// nothing. What the role's policies allow applies from the principal's next
 /// request.
 ///
-/// Needs `access:AssignRole` on `access:role/<role>`, so a policy can let
+/// Needs `access:AssignRole` on `urn:bento::access:role/<role>`, so a policy can let
 /// someone hand out some roles but not others. Whoever may give `admin`
 /// may make themselves an admin: keep that to admins.
 #[derive(Clone)]
@@ -103,7 +103,7 @@ mod tests {
         harness
             .put_policy(
                 "SupportLead",
-                json!({ "Statement": { "Effect": "Allow", "Action": "access:AssignRole", "Resource": "access:role/support" } }),
+                json!({ "Statement": { "Effect": "Allow", "Action": "access:AssignRole", "Resource": "urn:bento::access:role/support" } }),
             )
             .await;
         harness

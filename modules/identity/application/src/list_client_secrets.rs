@@ -11,7 +11,7 @@ use crate::{ClientSecretView, IdentityPorts};
 
 /// The client secrets of a service account that work, the newest first:
 /// when each expires and was last used, never the secret. Needs
-/// `identity:ListClientSecrets` on `identity:service-account/<id>`: the
+/// `identity:ListClientSecrets` on `urn:bento::identity:service-account/<id>`: the
 /// built-in `IdentitySelfService` policy lets every service account list
 /// its own.
 #[derive(Clone)]
