@@ -338,7 +338,7 @@ Checked against `c615b15`:
 - [architecture.md](../architecture.md) line 348 left the download's `Cache-Control` out. Lines 430 and 492 promised problem details for malformed requests and `no-store` on token responses, both true over REST only. #16 corrects all three.
 - The invalid role name message ([error.rs](../../modules/access/domain/src/error.rs#L6)) omits the limit of 63 that [role.rs](../../modules/access/domain/src/role.rs#L17) enforces ([DEBT-09](tech-debt.md)).
 - [ADR 0006](../adr/0006-one-error-model.md) lists six error kinds (line 13); the [kernel's error.rs](../../shared/kernel/src/error.rs) has seven, with `TooLarge` ([DEBT-09](tech-debt.md)).
-- `totalCents`, `expiresIn` (`i64`) and `sizeBytes` (`u64`) are GraphQL `Int`, 32 bits by the specification ([orders](../../modules/orders/api/src/dto.rs#L35), [files](../../modules/files/api/src/dto.rs#L21), [identity](../../modules/identity/api/src/dto.rs#L104) `dto.rs`). Decided on 2026-12-06, in the [PRD](prd.md#open-questions-and-decision): keep `Int`, and never send a value it cannot hold.
+- `totalCents`, `expiresIn` (`i64`) and `sizeBytes` (`u64`) are GraphQL `Int`, 32 bits by the specification ([orders](../../modules/orders/api/src/dto.rs#L35), [files](../../modules/files/api/src/dto.rs#L21), [identity](../../modules/identity/api/src/dto.rs#L104) `dto.rs`). Decided on 2026-12-06, in the [PRD](prd.md#open-questions-and-decision): keep `Int`, and never send a value it cannot hold. #39 makes it so, and until it merges, a `FILES_MAX_BYTES` over 2 GiB is not refused at startup.
 
 ## Completion check
 

@@ -19,7 +19,7 @@ The number also travels further than the template. The workspace's `version` in 
 
 - **A release is a tag `vMAJOR.MINOR.PATCH` on `main`**, with a dated section in the changelog and the same number in the workspace's `version`.
 - **The number says what a project made from an earlier release must do to take it:**
-  - **Patch** (0.1.1): fixes only, each saying what to change. A vulnerability's fix ships as a patch of the latest release, under "Security", so that watching patches is enough to stay safe. A patch adds no feature and changes no rule.
+  - **Patch** (0.1.1): fixes only, each saying what to change. A vulnerability's fix ships as a patch of the latest release, under "Security", so that watching patches is enough to stay safe. A patch adds no feature and changes no rule. It does not break the API's clients either, unless a vulnerability can only be fixed that way, such as by tightening a limit; then the fix is marked as breaking ([ADR 0037](0037-what-the-api-promises-its-clients.md)).
   - **Minor** (0.2.0): new modules, adapters, settings and capabilities, and rules that only add. A project's code keeps working as it is, and taking the additions is optional.
   - **Major** (2.0.0): a change to what a project's own code is built on: the rules in [AGENTS.md](../../AGENTS.md), the layers and crate layout, the kernel's types and ports (`Actor`, `AppError`, `Authorizer`, `FeatureFlags`, `Jobs`), the `platform` and `web` APIs that modules call, or how migrations are kept. Taking anything after it means reworking the project's modules.
 - **Before 1.0.0**, a minor release may also carry changes that make a project rework its code; the changelog lists each under "Changed" and says what to rework. A patch never does.
