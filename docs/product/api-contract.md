@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-05 |
+| Last reviewed | 2026-12-06 |
 | Review trigger | When a route, a GraphQL field, a wire type, an error code, authentication, a limit or the compatibility policy changes: at least when `server/schema.graphql`, an `api` crate, `server/src/app.rs`, `server/src/auth.rs` or `shared/web` changes |
 | Related work | [Architecture](../architecture.md); ADRs [0008](../adr/0008-identity-module.md), [0009](../adr/0009-access-module.md), [0015](../adr/0015-identity-providers.md), [0025](../adr/0025-service-accounts.md); [PRD](prd.md), [non-functional requirements](nonfunctional-requirements.md), [threat model](threat-model.md), [known issues](known-issues.md), [technical debt](tech-debt.md); [SECURITY.md](../../SECURITY.md) |
 
@@ -18,7 +18,7 @@
 - **Producer and consumers:** the `bento` binary ([app.rs](../../server/src/app.rs)), owned by the Maintainer. Consumers: Unknown; no client is in the repository. The identity emails assume a web app at `APP_WEB_URL` whose `/verify-email` and `/reset-password` pages post the token to the API ([mailer.rs](../../modules/identity/infrastructure/src/mailer.rs)).
 - **Authoritative machine-readable schema:** for GraphQL, [`server/schema.graphql`](../../server/schema.graphql), generated and checked by a test. For REST, none ([KI-08](known-issues.md)), so each module's `api/src/rest.rs` and `api/src/dto.rs` are the contract. GraphQL shares the wire types ([ADR 0004](../adr/0004-rest-and-graphql-share-use-cases.md)), and the schema's descriptions name the REST bodies.
 - **Environments and base addresses:** `http://localhost:8080` in development ([README](../../README.md)), and port 8080 in the image ([Dockerfile](../../Dockerfile)). Plain HTTP, so TLS ends in front. No deployed environment is defined ([build and deployment](build-and-deployment.md)).
-- **Compatibility and deprecation policy:** partly defined. Error codes are never changed or reused ([ADR 0006](../adr/0006-one-error-model.md)), and reviewers ask whether a schema diff is "intended, and backward compatible" ([CONTRIBUTING.md](../../CONTRIBUTING.md)). Nothing defines a breaking change, deprecation or `/api/v2`: an [open question](#change-and-verification).
+- **Compatibility and deprecation policy:** [ADR 0037](../adr/0037-what-the-api-promises-its-clients.md), since 2026-12-06. It defines a breaking change; a field or route is deprecated for at least one release before it goes (`@deprecated` in GraphQL; `Deprecation` and `Sunset` headers over REST); GraphQL has no versions, and `/api/v2` is only for a change that adding routes cannot make; before the template's 1.0.0, a minor release may break the example API, never without notice in the changelog. Error codes are never changed or reused ([ADR 0006](../adr/0006-one-error-model.md)).
 
 **Each project sets** its document ID, consumers, addresses and compatibility policy, and updates this document for its [configuration](../architecture.md#configuration) (`AUTH_PROVIDER`, `AUTH_JWT_ISSUER` or `AUTH_OIDC_*`, `APP_WEB_URL`, `APP_CORS_ALLOWED_ORIGINS`, `FILES_MAX_BYTES`, `APP_REQUEST_TIMEOUT_SECS`), built-in policies and modules ([new project](../guides/new-project.md)).
 
@@ -199,6 +199,7 @@ N/A: no events, webhooks or GraphQL subscriptions (`EmptySubscription` in [graph
 ### Requests and fields
 
 - **A route that takes JSON needs a body**, `{}` at least, with `Content-Type: application/json`, or it answers 422 `request.invalid_body`. Unknown fields are ignored, except by a rollout and the orders routes, whose body and query refuse them with 422 so that a stale `customerId` or a misspelt filter fails rather than act for the caller ([extract.rs](../../shared/web/src/extract.rs)).
+- **Clients ignore what they do not know** in a response: a field, a header, a type, and a value of an enum whose description says that new values may come. The API adds those without notice ([ADR 0037](../adr/0037-what-the-api-promises-its-clients.md)).
 - **REST reads the input before authorizing**: a malformed request gets 422 even from a caller who would be refused, and a path id that is not a UUID gets 422 `request.invalid_path`, not 404.
 - **Units and names:** times are RFC 3339, in UTC. `totalCents` is a positive whole number of cents, in a currency that each project defines; `sizeBytes` is in bytes, `expiresIn` in seconds, `percent` 0 to 100. Names are camelCase, and enum values upper case (`PLACED`), except at the token endpoint, which speaks OAuth: snake_case (`expires_in`).
 - **Email addresses are trimmed and lowercased**, so two that differ only in case are one account.
@@ -332,8 +333,8 @@ Content-Type: application/graphql-response+json
 
 ## Change and verification
 
-- **Breaking changes and migration steps:** none defined. Commits `fa6fde5`, `895ffb2`, `c1d90b4` and `d82afe6` were marked as breaking; all but `895ffb2` explain the change in a `BREAKING CHANGE:` footer. REST stayed at `/api/v1`. Open question for the maintainer, in the [PRD](prd.md#open-questions-and-decision): what counts as breaking, what a breaking change needs (`/api/v2`, a deprecation period or a release note), and whether 0.x releases may break without notice.
-- **Consumer notification and acceptance:** none recorded beyond pull requests and commit messages. Open question for the maintainer, in the same PRD question: whether [CHANGELOG.md](../../CHANGELOG.md) will carry API changes. Each project records its consumers and how they accept a change.
+- **Breaking changes and migration steps:** defined by [ADR 0037](../adr/0037-what-the-api-promises-its-clients.md) since 2026-12-06. Before it, commits `fa6fde5`, `895ffb2`, `c1d90b4` and `d82afe6` were marked as breaking; all but `895ffb2` explain the change in a `BREAKING CHANGE:` footer. REST stayed at `/api/v1`. None of them reached a client: nothing had been released.
+- **Consumer notification and acceptance:** [CHANGELOG.md](../../CHANGELOG.md) lists every change to the HTTP surface, breaking ones marked, with the replacement named ([ADR 0037](../adr/0037-what-the-api-promises-its-clients.md)). Each project records its consumers and how they accept a change.
 - **Contract testing and compatibility checks:** a snapshot test ([schema.rs](../../server/tests/api/schema.rs)) fails when the generated SDL differs from `server/schema.graphql`, and reviewers judge compatibility ([testing](../testing.md)). The 60 API tests ([server/tests/api/](../../server/tests/api/)) drive the real router with in-memory adapters. Nothing checks REST against a schema; there are no consumer-driven contract tests. Evidence: CI run 47364609118 passed all four jobs on `c615b15`, on 2026-12-04, with 60 of 60 API tests, the snapshot test among them ([test report](test-report.md)). Runs for this document: NOT RUN.
 - **Monitoring and ownership:** each request is a span named after its route, timed in `http.server.request.duration` ([observability.rs](../../server/src/observability.rs)); GraphQL failures answer 200, so they are not error statuses there. Internal errors are logged at `ERROR`, and sent to Sentry when `SENTRY_DSN` is set. No alert ships with the template ([observability plan](observability-plan.md)). The Maintainer owns this contract, and each project its deployments ([runbook](runbook.md)).
 
@@ -347,10 +348,10 @@ Checked against `c615b15`:
 - [architecture.md](../architecture.md) line 348 left the download's `Cache-Control` out. Lines 430 and 492 promised problem details for malformed requests and `no-store` on token responses, both true over REST only. #16 corrects all three.
 - The invalid role name message ([error.rs](../../modules/access/domain/src/error.rs#L6)) omits the limit of 63 that [role.rs](../../modules/access/domain/src/role.rs#L17) enforces ([DEBT-09](tech-debt.md)).
 - [ADR 0006](../adr/0006-one-error-model.md) lists six error kinds (line 13); the [kernel's error.rs](../../shared/kernel/src/error.rs) has seven, with `TooLarge` ([DEBT-09](tech-debt.md)).
-- `totalCents`, `expiresIn` (`i64`) and `sizeBytes` (`u64`) are GraphQL `Int`, 32 bits by the specification ([orders](../../modules/orders/api/src/dto.rs#L35), [files](../../modules/files/api/src/dto.rs#L21), [identity](../../modules/identity/api/src/dto.rs#L104) `dto.rs`). Open question for the maintainer, in the [PRD](prd.md#open-questions-and-decision): keep `Int`, or use a 64-bit scalar.
+- `totalCents`, `expiresIn` (`i64`) and `sizeBytes` (`u64`) are GraphQL `Int`, 32 bits by the specification ([orders](../../modules/orders/api/src/dto.rs#L35), [files](../../modules/files/api/src/dto.rs#L21), [identity](../../modules/identity/api/src/dto.rs#L104) `dto.rs`). Decided on 2026-12-06, in the [PRD](prd.md#open-questions-and-decision): keep `Int`, and never send a value it cannot hold. #39 makes it so, and until it merges, a `FILES_MAX_BYTES` over 2 GiB is not refused at startup.
 
 ## Completion check
 
 - [x] Schema and prose agree, with an identified authoritative contract: `server/schema.graphql` for GraphQL; for REST, the routers and wire types, at `c615b15`.
-- [ ] Authorization, errors, retries, and compatibility are documented. All but the compatibility policy, an open question.
+- [x] Authorization, errors, retries, and compatibility are documented. The compatibility policy is [ADR 0037](../adr/0037-what-the-api-promises-its-clients.md).
 - [ ] Consumer impacts and contract verification are recorded. Verification is; the consumers are unknown.
