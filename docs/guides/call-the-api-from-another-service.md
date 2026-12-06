@@ -139,18 +139,26 @@ If the service stops at any step, the secret that every copy uses still works: b
 
 An admin can do the same for any service account: rotate a leaked secret, or revoke them all. To make rotation an admin's job only, detach `IdentitySelfService` from `service`, or attach a policy that denies `identity:CreateClientSecret` on one service account.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c1a329e377078c180397cca812fa36b1f96cef980bb019bc5a8fb8238ee4f720 -->
+
 ## 7. Revoke or delete
 
 - **Revoke a secret** with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`. The secret stops working at once.
 - **Delete the service account** with `DELETE /api/v1/service-accounts/{id}`. That deletes its secrets, and takes away its roles, groups and policies.
 - **Their access tokens stop at once too**, on every instance that shares the list of revoked tokens ([ADR 0026](../adr/0026-revoke-access-tokens.md)): those a revoked secret bought, and all of a deleted service account's.
-- **Each is recorded**, with who did it and when, as are creating a service account and its secrets ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). An admin reads the records with `GET /api/v1/identity/changes?principal=<id>`, the newest first. `GET /api/v1/access/changes?principal=<id>` lists what was given to the service account itself, or taken from it: roles, group memberships and its own policies. A change to a group or a role it holds, or to a policy, names that group, role or policy, not the service account. So list what it holds with `GET /api/v1/service-accounts/{id}/groups`, `/roles` and `/policies`, then read the changes to each, and to the roles and policies of its groups, with `GET /api/v1/access/changes?resource=<URN>`, such as `urn:bento::access:group/robots`.
+- **Each is recorded**, with who did it and when, as are creating a service account and its secrets ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). An admin reads the records with `GET /api/v1/identity/changes?principal=<id>`, the newest first. `GET /api/v1/access/changes?principal=<id>` lists what was given to the service account itself, or taken from it: roles, group memberships and its own policies. A change to a group or a role it holds, or to a policy, names that group, role or policy, not the service account.
+
+To investigate inherited access, page through the account's principal-filtered access history and collect the `resource` group URNs from `access:AddGroupMember` and `access:RemoveGroupMember` records. Query `GET /api/v1/access/changes?resource=<URN>` for each group, using the URL-encoded URN and paging with `nextCursor` as `after`. Use the same resource filter to read changes to the group's roles and policies. If the account still exists, `GET /api/v1/service-accounts/{id}/groups`, `/roles` and `/policies` can supplement the history with current grants. The roster does not show former memberships and is unavailable after deletion. Memberships from before audit recording began may have no record.
 
 When a secret may have leaked:
 1. Revoke it.
 2. Check `lastUsedAt` on the listed secrets for use you cannot explain.
 3. Check for a secret that nobody created, or a revocation nobody made. A thief with the service account's token can create one, and revoke the owner's. `GET /api/v1/identity/changes?principal=<id>` lists each creation and revocation of its secrets, with the user or service account that made it (`actorKind`, `actorId`) and the secret (`related`). A page holds 20 records, or up to 100 with `limit=100`. Read the next page with the same query and `after=<nextCursor>`, until the records reach back to before the secret could have leaked.
 4. If in doubt, delete the service account and create a new one.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Behind an identity provider
 
