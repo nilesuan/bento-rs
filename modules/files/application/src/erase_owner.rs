@@ -16,10 +16,12 @@ const BATCH: u32 = 100;
 /// It deletes 100 files at a time, so that an owner of many holds up no
 /// other module. If there are more, it queues a `files:EraseOwnerFiles`
 /// job, which it runs too: that job deletes the next 100, and queues itself
-/// again while any are left. Each file's content job is queued before its
-/// record goes, so that a failure leaves the record for the next try to
-/// find, never content that nothing names. A try that stops partway leaves
-/// the files it deleted deleted.
+/// again while any are left. The erasure gives the module only a few
+/// seconds of each try, so there the job is queued before the first 100
+/// go: a batch cut short still leaves the rest to it. Each file's content
+/// job is queued before its record goes, so that a failure leaves the
+/// record for the next try to find, never content that nothing names. A
+/// try that stops partway leaves the files it deleted deleted.
 #[derive(Clone)]
 pub struct EraseOwnerFiles {
     files: Arc<dyn FileRepository>,
@@ -35,7 +37,7 @@ impl EraseOwnerFiles {
 #[async_trait]
 impl UserEraser for EraseOwnerFiles {
     async fn erase_user(&self, user: &ErasedUser) -> Result<(), AppError> {
-        self.batch(OwnerId::from_uuid(user.id)).await
+        self.batch(OwnerId::from_uuid(user.id), Rest::First).await
     }
 }
 
@@ -43,15 +45,31 @@ impl UserEraser for EraseOwnerFiles {
 #[async_trait]
 impl JobHandler for EraseOwnerFiles {
     async fn handle(&self, job: &Job) -> Result<(), AppError> {
-        self.batch(OwnerId::from_uuid(job.payload()?)).await
+        self.batch(OwnerId::from_uuid(job.payload()?), Rest::Last)
+            .await
     }
+}
+
+/// When a batch queues the job that deletes the rest of the owner's files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rest {
+    /// Before the batch: in the erasure, whose few seconds may run out
+    /// before the batch is done. The job may then start on the same files:
+    /// deleting one twice does no harm.
+    First,
+    /// Once the batch is done: in a job of its own, which has a minute, so
+    /// that the next job does not delete the same files at the same time.
+    Last,
 }
 
 impl EraseOwnerFiles {
     /// Deletes the owner's next files, and queues a job for the rest.
-    async fn batch(&self, owner: OwnerId) -> Result<(), AppError> {
+    async fn batch(&self, owner: OwnerId, rest: Rest) -> Result<(), AppError> {
         let files = self.files.some_of_owner(owner, BATCH + 1).await?;
         let more = files.len() > BATCH as usize;
+        if more && rest == Rest::First {
+            self.queue_the_rest(owner).await?;
+        }
         for file in files.into_iter().take(BATCH as usize) {
             self.jobs.enqueue(removal_of(&file)?).await?;
             match self.files.delete(file.id()).await {
@@ -61,20 +79,25 @@ impl EraseOwnerFiles {
                 Err(err) => return Err(err),
             }
         }
-        if more {
-            self.jobs
-                .enqueue(NewJob::new(ERASE_OWNER_FILES, &owner.as_uuid())?)
-                .await?;
+        if more && rest == Rest::Last {
+            self.queue_the_rest(owner).await?;
         }
+        Ok(())
+    }
+
+    async fn queue_the_rest(&self, owner: OwnerId) -> Result<(), AppError> {
+        self.jobs
+            .enqueue(NewJob::new(ERASE_OWNER_FILES, &owner.as_uuid())?)
+            .await?;
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use files_domain::{BlobStore, jobs::DELETE_CONTENT};
+    use files_domain::{BlobStore, File, FileId, jobs::DELETE_CONTENT};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
-    use kernel::testing::FakeJobs;
+    use kernel::{Page, PageRequest, testing::FakeJobs};
     use uuid::Uuid;
 
     use super::*;
@@ -103,9 +126,11 @@ mod tests {
 
         eraser.erase_user(&erased(ada)).await.unwrap();
 
-        let batch = jobs.enqueued();
-        let continuation = batch.last().unwrap();
-        assert_eq!(continuation.kind(), files_domain::jobs::ERASE_OWNER_FILES);
+        let continuation = jobs
+            .enqueued()
+            .into_iter()
+            .find(|job| job.kind() == ERASE_OWNER_FILES)
+            .expect("a job for the rest");
         assert_eq!(
             files
                 .some_of_owner(OwnerId::from_uuid(ada), BATCH)
@@ -144,6 +169,122 @@ mod tests {
 
         eraser.erase_user(&erased(ada)).await.unwrap();
         assert_eq!(jobs.enqueued().len(), hers.len() + 1, "nothing more to do");
+    }
+
+    /// The files, whose store fails once `deletes` of them have gone: a
+    /// batch cut short.
+    struct FailsPartway {
+        inner: Arc<InMemoryFileRepository>,
+        deletes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl FileRepository for FailsPartway {
+        async fn insert(&self, file: &File) -> Result<(), AppError> {
+            self.inner.insert(file).await
+        }
+
+        async fn find_by_id(&self, id: FileId) -> Result<Option<File>, AppError> {
+            self.inner.find_by_id(id).await
+        }
+
+        async fn list_by_owner(
+            &self,
+            owner_id: OwnerId,
+            page: PageRequest,
+        ) -> Result<Page<File>, AppError> {
+            self.inner.list_by_owner(owner_id, page).await
+        }
+
+        async fn delete(&self, id: FileId) -> Result<(), AppError> {
+            let left = self.deletes.load(std::sync::atomic::Ordering::SeqCst);
+            if left == 0 {
+                return Err(AppError::internal("the store stopped answering"));
+            }
+            self.deletes
+                .store(left - 1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.delete(id).await
+        }
+
+        async fn some_of_owner(
+            &self,
+            owner_id: OwnerId,
+            limit: u32,
+        ) -> Result<Vec<File>, AppError> {
+            self.inner.some_of_owner(owner_id, limit).await
+        }
+    }
+
+    #[tokio::test]
+    async fn in_the_erasure_the_rest_is_left_to_a_job_before_the_batch_can_be_cut_short() {
+        let files = Arc::new(InMemoryFileRepository::default());
+        let blobs = InMemoryBlobStore::default();
+        let jobs = Arc::new(FakeJobs::new());
+        let ada = Uuid::now_v7();
+        for _ in 0..(BATCH + 5) {
+            stored_file(&files, &blobs, ada).await;
+        }
+        let eraser = EraseOwnerFiles::new(
+            Arc::new(FailsPartway {
+                inner: files.clone(),
+                deletes: std::sync::atomic::AtomicUsize::new(3),
+            }),
+            jobs.clone(),
+        );
+
+        let err = eraser.erase_user(&erased(ada)).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal, "the try fails");
+        let rest: Vec<_> = jobs
+            .enqueued()
+            .into_iter()
+            .filter(|job| job.kind() == ERASE_OWNER_FILES)
+            .collect();
+        assert_eq!(rest.len(), 1, "the rest is a job's already");
+        assert_eq!(rest[0].payload(), format!(r#""{ada}""#));
+    }
+
+    #[tokio::test]
+    async fn a_job_of_its_own_queues_the_next_only_once_its_batch_is_done() {
+        let files = Arc::new(InMemoryFileRepository::default());
+        let blobs = InMemoryBlobStore::default();
+        let jobs = Arc::new(FakeJobs::new());
+        let ada = Uuid::now_v7();
+        for _ in 0..(BATCH + 5) {
+            stored_file(&files, &blobs, ada).await;
+        }
+        let cut_short = EraseOwnerFiles::new(
+            Arc::new(FailsPartway {
+                inner: files.clone(),
+                deletes: std::sync::atomic::AtomicUsize::new(3),
+            }),
+            jobs.clone(),
+        );
+        let job = kernel::Job::new(
+            Uuid::now_v7(),
+            ERASE_OWNER_FILES,
+            format!(r#""{ada}""#),
+            1,
+            chrono::Utc::now(),
+        );
+        let next = || {
+            jobs.enqueued()
+                .into_iter()
+                .filter(|job| job.kind() == ERASE_OWNER_FILES)
+                .count()
+        };
+
+        let err = kernel::JobHandler::handle(&cut_short, &job)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal, "tried again");
+        assert_eq!(next(), 0, "no second job deletes the same files meanwhile");
+
+        let whole = EraseOwnerFiles::new(files.clone(), jobs.clone());
+        kernel::JobHandler::handle(&whole, &job).await.unwrap();
+
+        assert_eq!(next(), 1, "the next job, once this one's 100 are gone");
     }
 
     #[tokio::test]
