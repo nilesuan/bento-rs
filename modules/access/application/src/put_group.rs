@@ -4,7 +4,7 @@ use access_domain::{
     Group, GroupName, GroupRepository,
     authorization::{self, PUT_GROUP},
 };
-use kernel::{Actor, AppError, Authorizer};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 
 use crate::GroupView;
 
@@ -15,11 +15,20 @@ use crate::GroupView;
 pub struct PutGroup {
     authorizer: Arc<dyn Authorizer>,
     groups: Arc<dyn GroupRepository>,
+    clock: Arc<dyn Clock>,
 }
 
 impl PutGroup {
-    pub fn new(authorizer: Arc<dyn Authorizer>, groups: Arc<dyn GroupRepository>) -> Self {
-        Self { authorizer, groups }
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        groups: Arc<dyn GroupRepository>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            authorizer,
+            groups,
+            clock,
+        }
     }
 
     pub async fn execute(
@@ -37,9 +46,16 @@ impl PutGroup {
                 group.describe(description)?;
                 group
             }
-            None => Group::create(name, description)?,
+            None => Group::create(name.clone(), description)?,
         };
-        self.groups.save(&group).await?;
+        let change = Change::new(
+            actor,
+            PUT_GROUP,
+            authorization::group(name.as_str()),
+            self.clock.now(),
+        );
+        self.groups.save(&group, &change).await?;
+        change.trace();
         Ok(GroupView::from(&group))
     }
 }

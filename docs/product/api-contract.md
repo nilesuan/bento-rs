@@ -34,7 +34,7 @@ See [who is calling](../architecture.md#who-is-calling) and [what callers see](.
 - Programs get their access token from `POST /api/v1/auth/token`, by OAuth 2.0's client credentials grant, and send it the same way. Its `sub` and `client_id` are the service account's id ([service accounts](#service-accounts)).
 - A refused token makes the caller anonymous. What needs a caller then fails: over REST with a 401 and `WWW-Authenticate: Bearer error="invalid_token"`, over GraphQL with an `UNAUTHENTICATED` error in a 200 response. Every response to a request with a refused token carries that header, GraphQL's included, so a client can tell it from no token. `me` is null.
 - With built-in accounts, the default, access tokens last 900 seconds (`expiresIn`) and sessions end after 30 days unused, unless configured otherwise. Two refreshes at once count as a reuse, which revokes the session. Verification links last 48 hours, reset links 1 hour.
-- With `AUTH_PROVIDER=oidc`, the eight account operations, the token endpoint and the service-account operations answer 404 `identity.provider_managed` once the body is read. A valid token that cannot be given a user ends any request with 403 `identity.email_required` or `identity.email_unverified`, 409 `users.email_taken`, or 500.
+- With `AUTH_PROVIDER=oidc`, the eight account operations, the token endpoint and the service-account operations, the list of identity's changes included, answer 404 `identity.provider_managed` once the body is read. A valid token that cannot be given a user ends any request with 403 `identity.email_required` or `identity.email_unverified`, 409 `users.email_taken`, or 500.
 
 ### Who may call
 
@@ -69,6 +69,9 @@ The third column is the action that the use case asks for ([what they may do](..
 | `GET /service-accounts/{id}/secrets` | `clientSecrets` | `identity:ListClientSecrets` (self) | 200: those that work, the newest first, never the secrets | 404 `identity.unknown_service_account` |
 | `POST /service-accounts/{id}/secrets` | `createClientSecret` | `identity:CreateClientSecret` (self) | 201, with the secret this once, and `no-store` over REST | 404 `identity.unknown_service_account`; 409 `identity.too_many_client_secrets`; 422 `identity.invalid_secret_lifetime` |
 | `DELETE /service-accounts/{id}/secrets/{secret}` | `revokeClientSecret` | `identity:RevokeClientSecret` (self) | 204, again for a revoked one | 404 `identity.unknown_client_secret` |
+| `GET /identity/changes` | `identityChanges` | `identity:ListChanges` | 200 page of records, the newest first | 422 `request.invalid_query` |
+
+Creating and deleting a service account, and creating and revoking a client secret, each save a record of who did it and when, in the same transaction ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). A revocation that finds the secret revoked already records nothing. `GET /identity/changes` lists the records, narrowed by `actor`, `principal` (the service account) and `resource` (a service account's URN, or a client secret's, `urn:bento::identity:client-secret/<id>`), as [records of changes](#records-of-changes) describes.
 
 **The token endpoint speaks OAuth, not this API's dialect** ([RFC 6749, sections 4.4 and 5](https://www.rfc-editor.org/rfc/rfc6749#section-4.4)), so that OAuth client libraries work unchanged.
 - The request is form-encoded: `grant_type=client_credentials`, with the credentials in HTTP Basic, or as `client_id` and `client_secret` in the form, not both.
@@ -135,6 +138,26 @@ The third column is the action that the use case asks for ([what they may do](..
 | `DELETE /groups/{group}/roles/{role}` | `revokeGroupRole` | `access:RevokeGroupRole`, with `access:GroupName` | 204 | 404 `access.unknown_group`, `access.unknown_role`; 422 `access.implicit_role` |
 | `PUT /groups/{group}/policies/{policy}` | `attachGroupPolicy` | `access:AttachGroupPolicy` | 204 | 404 `access.unknown_group`, `access.unknown_policy` |
 | `DELETE /groups/{group}/policies/{policy}` | `detachGroupPolicy` | `access:DetachGroupPolicy` | 204 | 404 `access.unknown_group`, `access.unknown_policy` |
+| `GET /access/changes` | `accessChanges` | `access:ListChanges` | 200 page of records, the newest first | 422 `request.invalid_query` |
+
+Every `PUT` and `DELETE` above that changes something saves a record of who did it and when, in the same transaction; one that changes nothing, such as attaching a policy twice, records nothing ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). Installing the built-ins at startup, and `bento grant-role`, `attach-policy` and `detach-policy`, record the system as the actor. Deleting a service account takes away what it was given, and that is recorded here as well as in identity: one record, with identity's action, `identity:DeleteServiceAccount`, the service account's URN as `resource` and its id as `principalId`.
+
+#### Records of changes
+
+`GET /access/changes` and `GET /identity/changes`, and the GraphQL fields `accessChanges` and `identityChanges`, return the same record, a `Change`:
+
+| Field | Meaning |
+|---|---|
+| `id` | The record's id, a UUIDv7 |
+| `changedAt` | When the change was made |
+| `actorKind` | `USER`, `SERVICE_ACCOUNT`, `SYSTEM` (startup, or a `bento` command) or `ANONYMOUS` |
+| `actorId` | The user's or service account's id; null for `SYSTEM` and `ANONYMOUS` |
+| `action` | The action the use case asked for, such as `access:AssignRole` |
+| `resource` | What it acted on, by URN, such as `urn:bento::access:role/support`; a role given to a group is the role, a policy attached to a user is the user, and what a deleted service account held, taken away, is the service account. The URNs of policies, roles and groups hold their names |
+| `related` | The other resource it linked or unlinked, or the client secret, by URN; or null |
+| `principalId` | The user or service account it gave something to or took it from, or the service account concerned; or null |
+
+The query takes `actor` (a UUID), `principal` (a UUID) and `resource` (a URN, matched against `resource` and `related`), each narrowing the list, and `limit`, `after` and `before` as every page does; GraphQL takes the same filters with `first`, `after`, `last` and `before`. Only `AdministratorAccess` allows `access:ListChanges` and `identity:ListChanges` out of the box. Records are never changed or deleted. With `AUTH_PROVIDER=oidc`, `GET /identity/changes` answers 404 `identity.provider_managed`, as the other service-account operations do.
 
 ### Orders
 
@@ -211,7 +234,7 @@ N/A: no events, webhooks or GraphQL subscriptions (`EmptySubscription` in [graph
 
 ### Pagination and ordering
 
-[Architecture: lists](../architecture.md#lists), [conventions](../conventions.md#lists) and [ADR 0018](../adr/0018-keyset-pagination.md) describe paging. Beyond them: a cursor is at most 128 characters, and one that holds another kind of key gets `page.invalid_cursor` ([page.rs](../../shared/kernel/src/page.rs)); a `limit` that is not a number gets `request.invalid_query`. Lists are newest first, then by id: users, files and service accounts by creation, orders by placement, dead jobs by death. A service account's client secrets come whole, the newest first.
+[Architecture: lists](../architecture.md#lists), [conventions](../conventions.md#lists) and [ADR 0018](../adr/0018-keyset-pagination.md) describe paging. Beyond them: a cursor is at most 128 characters, and one that holds another kind of key gets `page.invalid_cursor` ([page.rs](../../shared/kernel/src/page.rs)); a `limit` that is not a number gets `request.invalid_query`. Lists are newest first, then by id: users, files and service accounts by creation, orders by placement, dead jobs by death, records of changes by when the change was made. A service account's client secrets come whole, the newest first.
 
 ### Limits
 
@@ -231,7 +254,7 @@ No rate limits beyond the attempts above, which fixed [KI-02](known-issues.md). 
 
 No route reads an `Idempotency-Key` header.
 
-- **Safe to repeat:** every `GET` and GraphQL query; `PUT` of a policy, role or rollout; attach, detach, assign, revoke, revoking a client secret, and sign-out (204 again); sign-in (another session), and the token endpoint (another access token); resending verification and requesting a password reset (maybe another email). Each repeat of these four counts against their [limits](#limits), as a repeated sign-up does.
+- **Safe to repeat:** every `GET` and GraphQL query; `PUT` of a policy, role or rollout; attach, detach, assign, revoke, revoking a client secret, and sign-out (204 again; a repeated access change or revocation records nothing, but a repeated `PUT` of a policy, role or group records each time); sign-in (another session), and the token endpoint (another access token); resending verification and requesting a password reset (maybe another email). Each repeat of these four counts against their [limits](#limits), as a repeated sign-up does.
 - **Safe, with another answer:** a second delete of a policy, role, file, service account or dead job, or retry of a dead job, gets 404, a second creation of a service account 409 `identity.service_account_name_taken`, and a second cancel 409 `orders.already_cancelled`. Either means it was done.
 - **Not safe:** verifying an email or resetting a password (422 `identity.invalid_link`: sign in to find out; a reset saves the password and ends every session in one transaction, so if the new password signs in, the reset is complete); refreshing (a reuse revokes the session: refresh once at a time); sign-up (409: sign in instead); placing an order, reordering and uploading; creating a client secret (another secret: list first, and revoke the one that was not stored). Lists may lag behind writes, so an item missing from one does not prove that the write failed: list again once longer than the replicas lag has passed, and only then send the write again.
 - After a 500 or the timeout's 503, a write may have taken effect: the timeout does not undo what was committed.

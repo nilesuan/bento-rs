@@ -4,6 +4,7 @@
 
 mod access;
 mod attempts;
+mod changes;
 mod cors;
 mod features;
 mod files;

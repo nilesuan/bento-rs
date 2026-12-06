@@ -517,6 +517,7 @@ async fn behind_an_identity_provider_there_are_no_service_accounts() {
         )
         .await,
         app.get("/api/v1/service-accounts").await,
+        app.get("/api/v1/identity/changes").await,
     ] {
         assert_eq!(response.status, StatusCode::NOT_FOUND, "{response:?}");
         assert_eq!(response.body["code"], "identity.provider_managed");

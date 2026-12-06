@@ -4,7 +4,7 @@ use access_domain::{
     PolicyName, PolicyRepository, RoleName, RoleRepository,
     authorization::{self, DETACH_ROLE_POLICY, POLICY_NAME},
 };
-use kernel::{Actor, AppError, Authorizer};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 
 use crate::lookup::{existing_policy, existing_role};
 
@@ -19,6 +19,7 @@ pub struct DetachRolePolicy {
     authorizer: Arc<dyn Authorizer>,
     roles: Arc<dyn RoleRepository>,
     policies: Arc<dyn PolicyRepository>,
+    clock: Arc<dyn Clock>,
 }
 
 impl DetachRolePolicy {
@@ -26,11 +27,13 @@ impl DetachRolePolicy {
         authorizer: Arc<dyn Authorizer>,
         roles: Arc<dyn RoleRepository>,
         policies: Arc<dyn PolicyRepository>,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             authorizer,
             roles,
             policies,
+            clock,
         }
     }
 
@@ -43,7 +46,17 @@ impl DetachRolePolicy {
         let policy = PolicyName::parse(policy)?;
         existing_role(self.roles.as_ref(), &role).await?;
         existing_policy(self.policies.as_ref(), &policy).await?;
-        self.roles.detach(&role, &policy).await
+        let change = Change::new(
+            actor,
+            DETACH_ROLE_POLICY,
+            authorization::role(role.as_str()),
+            self.clock.now(),
+        )
+        .related(authorization::policy(policy.as_str()));
+        if self.roles.detach(&role, &policy, &change).await? {
+            change.trace();
+        }
+        Ok(())
     }
 }
 

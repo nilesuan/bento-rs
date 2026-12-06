@@ -4,7 +4,7 @@ use access_domain::{
     AccessError, PolicyName, PolicyRepository,
     authorization::{self, DELETE_POLICY},
 };
-use kernel::{Actor, AppError, Authorizer};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 
 use crate::lookup::existing_policy;
 
@@ -15,13 +15,19 @@ use crate::lookup::existing_policy;
 pub struct DeletePolicy {
     authorizer: Arc<dyn Authorizer>,
     policies: Arc<dyn PolicyRepository>,
+    clock: Arc<dyn Clock>,
 }
 
 impl DeletePolicy {
-    pub fn new(authorizer: Arc<dyn Authorizer>, policies: Arc<dyn PolicyRepository>) -> Self {
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        policies: Arc<dyn PolicyRepository>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
             authorizer,
             policies,
+            clock,
         }
     }
 
@@ -36,7 +42,16 @@ impl DeletePolicy {
         {
             return Err(AccessError::BuiltInPolicy.into());
         }
-        self.policies.delete(&name).await
+        let change = Change::new(
+            actor,
+            DELETE_POLICY,
+            authorization::policy(name.as_str()),
+            self.clock.now(),
+        );
+        if self.policies.delete(&name, &change).await? {
+            change.trace();
+        }
+        Ok(())
     }
 }
 

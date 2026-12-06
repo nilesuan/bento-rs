@@ -1,8 +1,8 @@
 use async_graphql::{Context, Object, Result, connection::Connection};
 use identity_application::{AccountUseCases, IdentityUseCases, ServiceAccountUseCases};
-use kernel::ErrorKind;
+use kernel::{ChangeFilter, ErrorKind};
 use uuid::Uuid;
-use web::{Costly, connection, graphql_actor, graphql_error, graphql_page};
+use web::{ChangeDto, Costly, connection, graphql_actor, graphql_error, graphql_page};
 
 use crate::dto::{
     ClientSecretDto, CreateClientSecretRequest, CreateServiceAccountRequest, NewClientSecretDto,
@@ -84,6 +84,37 @@ impl IdentityQuery {
             .await
             .map_err(graphql_error)?;
         Ok(secrets.into_iter().map(ClientSecretDto::from).collect())
+    }
+
+    /// Who created and deleted service accounts, and created and revoked
+    /// their client secrets, and when: the newest first, a page at a time,
+    /// made by `actor`, concerning the service account `principal`, or on
+    /// or making `resource`, when given. Needs `identity:ListChanges`.
+    #[allow(clippy::too_many_arguments)] // A filter of three, and a page of four, as GraphQL takes them.
+    async fn identity_changes(
+        &self,
+        ctx: &Context<'_>,
+        actor: Option<Uuid>,
+        principal: Option<Uuid>,
+        resource: Option<String>,
+        first: Option<i32>,
+        after: Option<String>,
+        last: Option<i32>,
+        before: Option<String>,
+    ) -> Result<Connection<String, ChangeDto>> {
+        let page = graphql_page(first, after, last, before)?;
+        let filter = ChangeFilter {
+            actor,
+            principal,
+            resource,
+        };
+        let changes = self
+            .service_account_use_cases()?
+            .list_changes
+            .execute(graphql_actor(ctx), &filter, page)
+            .await
+            .map_err(graphql_error)?;
+        Ok(connection(changes))
     }
 }
 

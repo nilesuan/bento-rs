@@ -146,11 +146,21 @@ An admin can do the same for any service account: rotate a leaked secret, or rev
 - **Revoke a secret** with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`. The secret stops working at once.
 - **Delete the service account** with `DELETE /api/v1/service-accounts/{id}`. That deletes its secrets, and takes away its roles, groups and policies.
 - **Their access tokens stop at once too**, on every instance that shares the list of revoked tokens ([ADR 0026](../adr/0026-revoke-access-tokens.md)): those a revoked secret bought, and all of a deleted service account's.
+- **Each is recorded**, with who did it and when, as are creating a service account and its secrets ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). An admin reads the records with `GET /api/v1/identity/changes?principal=<id>`, the newest first. `GET /api/v1/access/changes?principal=<id>` lists what was given to the service account itself, or taken from it: roles, group memberships and its own policies. A change to a group or a role it holds, or to a policy, names that group, role or policy, not the service account.
+
+To find what the service account could do, and who changed it, follow the URNs that the records name. Read every page of each list, repeating the query with `after=<nextCursor>`, and encode each URN in the query: a policy's name may hold a `+`, which a query reads as a space.
+
+1. `GET /api/v1/access/changes?principal=<id>` names the groups it joined or left (the `resource` of `access:AddGroupMember` and `access:RemoveGroupMember`), the roles it was given or lost (the `resource` of `access:AssignRole` and `access:RevokeRole`), and its own policies (the `related` of `access:AttachUserPolicy` and `access:DetachUserPolicy`).
+2. `GET /api/v1/access/changes?resource=<URN>` for each group names the roles it held (the `resource` of `access:AssignGroupRole` and `access:RevokeGroupRole`) and its policies (the `related` of `access:AttachGroupPolicy` and `access:DetachGroupPolicy`). Deleting the group is one record there, which took it from every member at once.
+3. The same query for each role names the policies attached to it or detached from it (the `related` of `access:AttachRolePolicy` and `access:DetachRolePolicy`), and shows its deletion. Include `urn:bento::access:role/service`: every service account holds it without a record. Then read the policies that each role holds now, which `GET /api/v1/roles` lists. When startup installs a built-in, it records `access:PutPolicy` on the policy, or `access:PutRole` on the role, and no record names the attachment between them, such as `IdentitySelfService` on `service`. When a release retires a built-in policy, one `access:DeletePolicy` record, naming only the policy, detaches it from every role.
+4. The same query for each policy shows each edit of its document (`access:PutPolicy`).
+
+The records show when a policy was edited, and by whom, not the document: `GET /api/v1/policies/{name}` shows what it allows now, and what it allowed before an edit needs another source, such as a backup of the database. What was given before the release that records changes has no record. While the service account exists, `GET /api/v1/service-accounts/{id}/groups`, `/roles` and `/policies` list what it holds now; once it is deleted, they answer 404.
 
 When a secret may have leaked:
 1. Revoke it.
 2. Check `lastUsedAt` on the listed secrets for use you cannot explain.
-3. Check for a secret that nobody created. A thief with the service account's token can create one, and revoke the owner's.
+3. Check for a secret that nobody created, or a revocation nobody made. A thief with the service account's token can create one, and revoke the owner's. `GET /api/v1/identity/changes?principal=<id>` lists each creation and revocation of its secrets, with the user or service account that made it (`actorKind`, `actorId`) and the secret (`related`). A page holds 20 records, or up to 100 with `limit=100`. Read the next page with the same query and `after=<nextCursor>`, until the records reach back to before the secret could have leaked.
 4. If in doubt, delete the service account and create a new one.
 
 ## Behind an identity provider
