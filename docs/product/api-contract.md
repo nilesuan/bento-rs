@@ -214,7 +214,7 @@ The query takes `actor` (a UUID), `principal` (a UUID) and `resource` (a URN, ma
 | `POST /graphql` | Each field as its row | 200 `application/graphql-response+json`, errors included | 413 `request.too_large` over 2 MB, or `graphql.batch_too_long` over 10 operations; 422 `request.invalid_body` if the body is not a GraphQL request |
 | `GET /graphql` | Public | 200 GraphiQL, with scripts from unpkg.com | — |
 | `GET /health/live` | Public | 200 `{"status":"ok"}` | — |
-| `GET /health/ready` | Public | 200 `{"status":"ok"}` if every database answers (not caches) | 503 `{"status":"unavailable"}` |
+| `GET /health/ready` | Public | 200 `{"status":"ok"}` if every database answers (not caches) | 503 `{"status":"unavailable"}`; since #44, 503 `{"status":"stopping"}` from SIGTERM on, while the server still serves for `APP_SHUTDOWN_DELAY_SECS` |
 
 A batch is a JSON array of operations, run concurrently and answered in order, so none may depend on another. A body that is not `multipart/form-data` is read as JSON, whatever its `Content-Type`. GraphiQL and introspection are always on ([KI-17](known-issues.md)).
 
@@ -284,7 +284,7 @@ No route reads an `Idempotency-Key` header.
 
 <!-- coderabbit-ai-generated-section:v1:69a4e4d2e68c70dfcba466cc1ac9d147c445ad4cd8d2341ec25eadd16e7dfb55 -->
 
-REST errors normally use problem details. If a database check fails, `GET /health/ready` returns 503 with `{"status":"unavailable"}` as ordinary JSON (`application/json`). OAuth token errors keep their own format. Since #40, an unknown path (404 `request.unknown_route`), a wrong method (405 `request.method_not_allowed`, with `Allow`) and the timeout (503 `request.timeout`) return problem details, where their bodies were previously empty. A wrong method at the token endpoint is not a token request, so it gets the 405 problem, not an OAuth error. Since #20, a `POST /graphql` body that is not a GraphQL request gets a 422 problem.
+REST errors normally use problem details. If a database check fails, `GET /health/ready` returns 503 with `{"status":"unavailable"}` as ordinary JSON (`application/json`), and since #44, from SIGTERM on, 503 with `{"status":"stopping"}`, the same way. OAuth token errors keep their own format. Since #40, an unknown path (404 `request.unknown_route`), a wrong method (405 `request.method_not_allowed`, with `Allow`) and the timeout (503 `request.timeout`) return problem details, where their bodies were previously empty. A wrong method at the token endpoint is not a token request, so it gets the 405 problem, not an OAuth error. Since #20, a `POST /graphql` body that is not a GraphQL request gets a 422 problem.
 
 <!-- /coderabbit-ai-generated:v1 -->
 

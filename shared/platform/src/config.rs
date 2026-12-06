@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     net::{IpAddr, SocketAddr},
-    num::NonZeroU32,
+    num::{NonZeroU16, NonZeroU32},
     path::PathBuf,
     str::FromStr,
     time::Duration,
@@ -96,6 +96,11 @@ pub struct WorkersConfig {
     /// How many jobs each instance runs at once (`JOBS_CONCURRENCY`, 8 by
     /// default).
     pub job_concurrency: NonZeroU32,
+    /// The port on which `bento work` answers `GET /health/live` and
+    /// `GET /health/ready`, on `APP_HOST` (`APP_HEALTH_PORT`). Unset, the
+    /// default, it listens on nothing. `bento serve` answers its probes on
+    /// `APP_PORT`, and ignores this.
+    pub health_port: Option<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +109,11 @@ pub struct HttpConfig {
     pub port: u16,
     /// Requests running longer than this get a 503.
     pub request_timeout: Duration,
+    /// How long `bento serve` goes on serving after it is told to stop,
+    /// while `/health/ready` answers 503, so that load balancers stop
+    /// sending it requests before it stops accepting them
+    /// (`APP_SHUTDOWN_DELAY_SECS`, 0 by default; the image sets 5).
+    pub shutdown_delay: Duration,
     /// The address of the web app. Links in emails point there, and the
     /// web app posts their tokens to the API.
     pub web_url: String,
@@ -748,6 +758,7 @@ impl Config {
                 request_timeout: Duration::from_secs(
                     env.parse_or("APP_REQUEST_TIMEOUT_SECS", "30")?,
                 ),
+                shutdown_delay: Duration::from_secs(env.parse_or("APP_SHUTDOWN_DELAY_SECS", "0")?),
                 web_url: env.parse_or("APP_WEB_URL", "http://localhost:3000")?,
                 client_ip_header: env.optional("APP_CLIENT_IP_HEADER"),
                 cors_allowed_origins: env.origins("APP_CORS_ALLOWED_ORIGINS")?,
@@ -848,6 +859,9 @@ impl Config {
             workers: WorkersConfig {
                 with_server: env.parse_or("APP_RUN_WORKERS", "true")?,
                 job_concurrency: env.parse_or("JOBS_CONCURRENCY", "8")?,
+                health_port: env
+                    .parse_optional::<NonZeroU16>("APP_HEALTH_PORT")?
+                    .map(NonZeroU16::get),
             },
         };
         Ok(config)
@@ -1207,6 +1221,23 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
         Ok(ModuleConfig { database, cache })
     }
 
+    /// The value, parsed, unless the variable is unset or blank.
+    fn parse_optional<T>(&self, name: &'static str) -> Result<Option<T>, ConfigError>
+    where
+        T: FromStr,
+        T::Err: fmt::Display,
+    {
+        self.optional(name)
+            .map(|value| {
+                value.parse().map_err(|err: T::Err| ConfigError::Invalid {
+                    name,
+                    reason: err.to_string(),
+                    value,
+                })
+            })
+            .transpose()
+    }
+
     /// A retention period: a whole number of days, from 1 to
     /// [`MAX_RETENTION_DAYS`], or `default`.
     fn days(&self, name: &'static str, default: &str) -> Result<Duration, ConfigError> {
@@ -1536,6 +1567,7 @@ mod tests {
             WorkersConfig {
                 with_server: true,
                 job_concurrency: NonZeroU32::new(8).unwrap(),
+                health_port: None,
             }
         );
     }
@@ -1643,6 +1675,37 @@ mod tests {
             none.to_string()
                 .starts_with("invalid value \"0\" for JOBS_CONCURRENCY"),
             "{none}"
+        );
+    }
+
+    #[test]
+    fn serve_drains_and_work_serves_probes_only_when_told_to() {
+        let defaults = config(&[DATABASE, SECRET]).unwrap();
+        let set = config(&[
+            DATABASE,
+            SECRET,
+            ("APP_SHUTDOWN_DELAY_SECS", "5"),
+            ("APP_HEALTH_PORT", "8081"),
+        ])
+        .unwrap();
+        let bad_delay = config(&[DATABASE, SECRET, ("APP_SHUTDOWN_DELAY_SECS", "-1")]).unwrap_err();
+
+        assert_eq!(defaults.http.shutdown_delay, Duration::ZERO);
+        assert_eq!(defaults.workers.health_port, None);
+        assert_eq!(set.http.shutdown_delay, Duration::from_secs(5));
+        assert_eq!(set.workers.health_port, Some(8081));
+        for value in ["0", "70000", "bad"] {
+            let error = config(&[DATABASE, SECRET, ("APP_HEALTH_PORT", value)]).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::Invalid { name: "APP_HEALTH_PORT", value: ref invalid, .. } if invalid == value),
+                "{error}"
+            );
+        }
+        assert!(
+            bad_delay
+                .to_string()
+                .starts_with("invalid value \"-1\" for APP_SHUTDOWN_DELAY_SECS"),
+            "{bad_delay}"
         );
     }
 

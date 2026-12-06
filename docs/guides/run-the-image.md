@@ -76,6 +76,13 @@ spec:
     spec:
       # The API never calls Kubernetes.
       automountServiceAccountToken: false
+      # Stopping takes APP_SHUTDOWN_DELAY_SECS (5 in the image), then up to
+      # APP_REQUEST_TIMEOUT_SECS (30) for the requests in flight. The
+      # workers, which this pod runs too, stop meanwhile, a job in hand
+      # within its kind's timeout (60 seconds by default). Then up to 17
+      # seconds go to the last telemetry: 5 for each OpenTelemetry signal,
+      # then 2 for Sentry. With APP_RUN_WORKERS=false, 55 is enough.
+      terminationGracePeriodSeconds: 80
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -98,6 +105,7 @@ spec:
             capabilities: { drop: ["ALL"] }
           readinessProbe:
             httpGet: { path: /health/ready, port: 8080 }
+            periodSeconds: 5
           livenessProbe:
             httpGet: { path: /health/live, port: 8080 }
           resources:
@@ -105,12 +113,35 @@ spec:
             limits: { memory: 512Mi }
 ```
 
+- **Stopping.** On SIGTERM, the server answers `/health/ready` with 503 for `APP_SHUTDOWN_DELAY_SECS`, which the image sets to 5, while it still serves every request; then it stops accepting connections and finishes those in flight ([ADR 0044](../adr/0044-drain-probe-workers-and-name-the-commit.md)). Kubernetes takes the pod out of its Service as it sends SIGTERM, and the delay covers the seconds that kube-proxy and the ingress take to notice. A load balancer that checks the pods itself needs a delay of at least its check interval times its unhealthy threshold. The workers beside the server are told to stop at the signal, and stop while it drains: the job worker ends the jobs in hand, each within its kind's timeout, 60 seconds by default; the notification worker sends the email in hand, within 30 seconds of the signal over SMTP and 15 through an API, then gives the rest of its batch back, due at once, within 5 seconds. Keep `terminationGracePeriodSeconds` above the longest of these waits, plus 20 seconds for the last telemetry and the outbox's writes, which take milliseconds while the database answers: the delay plus `APP_REQUEST_TIMEOUT_SECS`; and, while the pod runs the workers, 35 seconds for the email in hand (20 through an API) and the longest job's timeout. With the defaults that is 80, or 55 with `APP_RUN_WORKERS=false`; Kubernetes' default, 30, is too short. The five-second limit applies only to giving the rest of the batch back. A claim in flight at the signal, and saving the outcome of the email in hand, wait for the database or the queue to answer, and can outlast the grace period while it is slow. A pod killed sooner loses no queued work, but cuts off the requests it still serves. A job or an email cut short is tried again once its lease runs out, and an email cut short may then be sent twice.
+
 - **Files.** With more than one replica, keep files in S3. A volume belongs to one pod, so a file uploaded through one replica would be missing from the others.
 - **Revoked tokens.** With more than one replica, set `CACHE_URL` or `IDENTITY_CACHE_URL`, so that a sign-out reaches every replica ([KI-20](../product/known-issues.md)).
 - **Migrations.** Run `migrate` as a Job, with the same image, digest and security context, before each rollout.
-- **Workers.** A Deployment for `bento work` takes the same spec, with `args: ["work"]` and no probes. `bento work` has no health signal yet.
+- **Workers.** A Deployment for `bento work` takes the same spec, with `args: ["work"]`, and the probes on a port of its own, which no Service exposes. Liveness fails when the job worker or the notification worker is stuck or has stopped. Readiness fails when a database does not answer, until the job worker's first claim reaches the queue, and whenever its last claim failed, so a rollout of workers that cannot reach the queue stops. While every slot runs a job, the worker claims nothing, and readiness keeps the answer of its last claim until a slot frees, within the longest job's timeout:
+
+  ```yaml
+      spec:
+        # The longest job may take its kind's timeout, 60 seconds by
+        # default, and the email in hand 30 seconds, then 5 to give the
+        # rest of its batch back; then up to 17 seconds go to the last
+        # telemetry. A try cut short runs again once its lease runs out.
+        terminationGracePeriodSeconds: 80
+        containers:
+          - name: bento-work
+            args: ["work"]
+            env:
+              - name: APP_HEALTH_PORT
+                value: "8081"
+            readinessProbe:
+              httpGet: { path: /health/ready, port: 8081 }
+            livenessProbe:
+              httpGet: { path: /health/live, port: 8081 }
+              periodSeconds: 10
+  ```
+- **Checked** on 2026-12-06 with Docker, not in Kubernetes, on an image of this guide's branch: `docker stop` on `serve` got 503 from `/health/ready`, and 200 from `/health/live` and `/graphql`, for 5 seconds, then exit 0; `work` with `APP_HEALTH_PORT=8081` answered 200 on both probes and 404 on the API, and exited 0 on `docker stop`.
 - **Unsigned images.** To have the cluster refuse images this workflow did not sign, use an admission policy, such as Sigstore's policy-controller or Kyverno, with the identity from step 1.
 
 ## 4. Build it yourself
 
-`docker build -t bento .` builds from the same pinned base images as a release. CI builds and scans the image on every change that can change it. A release, run by a version tag (`git tag v0.1.0 && git push origin v0.1.0`), builds from nothing, scans, publishes and signs ([`release.yml`](../../.github/workflows/release.yml)). The first release of a private repository needs a signing key first: `cosign generate-key-pair github://<owner>/<repo>` stores it in the repository's secrets.
+`docker build --build-arg GIT_COMMIT=$(git rev-parse HEAD) -t bento .` builds from the same pinned base images as a release, and names the commit in the binary's telemetry and Sentry release, as CI and a release do ([name the commit](observability.md#name-the-commit)). Without the argument, the binary names no commit. CI builds and scans the image on every change that can change it. A release, run by a version tag (`git tag v0.1.0 && git push origin v0.1.0`), builds from nothing, scans, publishes and signs ([`release.yml`](../../.github/workflows/release.yml)). The first release of a private repository needs a signing key first: `cosign generate-key-pair github://<owner>/<repo>` stores it in the repository's secrets.

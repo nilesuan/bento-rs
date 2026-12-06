@@ -21,7 +21,7 @@ use notifications_infrastructure::InMemoryMailbox;
 use orders_domain::{CustomerId, Order, OrderId, OrderRepository, OrderStatus};
 use orders_infrastructure::InMemoryOrderRepository;
 use serde_json::{Value, json};
-use server::{App, ClientIp, Modules, Settings, Sweeper, Swept, Worker};
+use server::{App, ClientIp, Health, Modules, Settings, Sweeper, Swept, Worker};
 use tokio::sync::watch;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -41,6 +41,8 @@ pub const MAX_UPLOAD_BYTES: usize = 64 * 1024;
 pub struct TestApp {
     router: Router,
     modules: Modules,
+    /// What the probes answer, as the process keeps it.
+    health: Health,
     mailbox: InMemoryMailbox,
     orders: Arc<InMemoryOrderRepository>,
     /// Every email delivered so far, oldest first.
@@ -205,9 +207,10 @@ impl TestApp {
         )
         .await
         .expect("the modules start");
+        let health = Health::default();
         let router = App {
             modules: modules.clone(),
-            resources: None,
+            health: health.clone(),
             request_timeout: settings.request_timeout,
             client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
             max_upload_bytes: MAX_UPLOAD_BYTES,
@@ -217,6 +220,7 @@ impl TestApp {
         Self {
             router,
             modules,
+            health,
             mailbox,
             orders,
             sent: Mutex::default(),
@@ -229,6 +233,13 @@ impl TestApp {
     /// the checks it made when it began.
     pub fn modules(&self) -> &Modules {
         &self.modules
+    }
+
+    /// Begins to stop, as `bento serve` does on SIGTERM, for as long as the
+    /// test runs: `APP_SHUTDOWN_DELAY_SECS` is the time between this and
+    /// when the server stops accepting connections.
+    pub fn begin_stopping(&self) {
+        self.health.stop();
     }
 
     /// Seed an order as if it were stored before totals were bounded.

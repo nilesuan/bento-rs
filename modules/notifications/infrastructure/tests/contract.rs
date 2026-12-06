@@ -24,6 +24,7 @@ kernel::contract_tests! {
         rejects_results_saved_after_the_lease,
         deletes_every_email_addressed_to_someone,
         holds_a_claim_through_each_send,
+        one_given_back_is_due_at_once_with_no_try_counted,
         deletes_what_was_settled_first_and_nothing_pending,
     ];
 
@@ -76,6 +77,36 @@ async fn claims_due_notifications_once_and_saves_outcomes(outbox: &dyn Notificat
         later.is_empty(),
         "a sent notification is never claimed again"
     );
+}
+
+/// A worker told to stop gives back what it claimed and did not try: its
+/// lease ends then, and the notification is claimed again before the lease
+/// would have run out, as it was.
+async fn one_given_back_is_due_at_once_with_no_try_counted(outbox: &dyn NotificationRepository) {
+    let notification = email_to("ada@example.com");
+    outbox.insert(&notification).await.expect("insert");
+    let now = SystemClock.now();
+    let lease = now + TimeDelta::minutes(5);
+    let mut claimed = outbox.claim_due(now, lease, 10).await.expect("claim");
+
+    let mut given_back = claimed.remove(0);
+    let back = SystemClock.now();
+    given_back.lease(back);
+    assert!(
+        outbox
+            .update(&given_back, lease, back)
+            .await
+            .expect("update")
+    );
+
+    let again = outbox
+        .claim_due(SystemClock.now(), now + TimeDelta::minutes(10), 10)
+        .await
+        .expect("claim again");
+    assert_eq!(again.len(), 1, "due before its lease would have run out");
+    assert_eq!(again[0].status(), NotificationStatus::Pending);
+    assert_eq!(again[0].attempts(), 0);
+    assert_eq!(again[0].message(), notification.message());
 }
 
 async fn a_failed_attempt_is_retried_after_the_back_off(outbox: &dyn NotificationRepository) {

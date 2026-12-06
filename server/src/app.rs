@@ -1,9 +1,9 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use async_graphql::http::GraphiQLSource;
 use async_graphql_axum::GraphQLResponse;
 use axum::{
-    Json, Router,
+    Router,
     extract::{Request, State},
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
@@ -12,8 +12,6 @@ use axum::{
 };
 use kernel::AppError;
 use opentelemetry::global;
-use platform::resources::Resources;
-use serde_json::{Value, json};
 use tower::ServiceBuilder;
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
@@ -23,7 +21,7 @@ use tower_http::{
 use web::{ApiError, CostlyCalls, CurrentActor};
 
 use crate::{
-    AppSchema, Modules,
+    AppSchema, Health, Modules,
     auth::{self, Auth, ClientIp},
     build_schema,
     graphql::read_operations,
@@ -33,9 +31,9 @@ use crate::{
 /// Everything the HTTP layer needs.
 pub struct App {
     pub modules: Modules,
-    /// Every database and cache server. `/health/ready` checks the
-    /// databases. `None` when running fully in memory.
-    pub resources: Option<Arc<Resources>>,
+    /// What `/health/live` and `/health/ready` answer. The process keeps a
+    /// clone, to have readiness answer 503 once it begins to stop.
+    pub health: Health,
     pub request_timeout: Duration,
     /// Where callers' addresses come from.
     pub client_ip: ClientIp,
@@ -85,8 +83,7 @@ impl App {
             .merge(features_api::router(self.modules.features.clone()))
             .merge(jobs_api::router(self.modules.jobs.clone()))
             .route("/graphql", get(graphiql).post(graphql).with_state(schema))
-            .route("/health/live", get(live))
-            .route("/health/ready", get(ready).with_state(self.resources))
+            .merge(self.health.router())
             .fallback(unknown_route)
             // After every route: it applies to the routes there are.
             .method_not_allowed_fallback(method_not_allowed)
@@ -236,25 +233,4 @@ async fn graphql(
 
 async fn graphiql() -> Html<String> {
     Html(GraphiQLSource::build().endpoint("/graphql").finish())
-}
-
-/// The process is up.
-async fn live() -> Json<Value> {
-    Json(json!({ "status": "ok" }))
-}
-
-/// The process can serve traffic: every database answers, writers and
-/// readers alike. Caches are left out: requests work without them, so a
-/// cache outage must not take every instance out of service.
-async fn ready(State(resources): State<Option<Arc<Resources>>>) -> (StatusCode, Json<Value>) {
-    if let Some(resources) = resources
-        && let Err(err) = resources.check_databases().await
-    {
-        tracing::warn!(error = %err, "readiness check failed");
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "status": "unavailable" })),
-        );
-    }
-    (StatusCode::OK, Json(json!({ "status": "ok" })))
 }
