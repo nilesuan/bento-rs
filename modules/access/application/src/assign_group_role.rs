@@ -4,7 +4,7 @@ use access_domain::{
     AccessError, GroupName, GroupRepository, RoleName, RoleRepository,
     authorization::{self, ASSIGN_GROUP_ROLE, GROUP_NAME},
 };
-use kernel::{Actor, AppError, Authorizer, Clock};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 
 use crate::lookup::{existing_group, existing_role};
 
@@ -50,9 +50,17 @@ impl AssignGroupRole {
         }
         existing_group(self.groups.as_ref(), &group).await?;
         existing_role(self.roles.as_ref(), &role).await?;
-        self.groups
-            .assign_role(&group, &role, self.clock.now())
-            .await
+        let change = Change::new(
+            actor,
+            ASSIGN_GROUP_ROLE,
+            authorization::role(role.as_str()),
+            self.clock.now(),
+        )
+        .related(authorization::group(group.as_str()));
+        if self.groups.assign_role(&group, &role, &change).await? {
+            change.trace();
+        }
+        Ok(())
     }
 }
 

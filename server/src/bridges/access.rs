@@ -45,7 +45,7 @@ mod tests {
     use identity_application::ServiceAccountDirectoryService;
     use identity_domain::{ServiceAccount, ServiceAccountRepository};
     use identity_infrastructure::InMemoryServiceAccountStore;
-    use kernel::{Clock, SystemClock};
+    use kernel::{Action, Actor, Change, Clock, SystemClock};
 
     use super::*;
     use crate::bridges::testing::Users;
@@ -60,7 +60,13 @@ mod tests {
         );
         let ada = users.sign_up("ada@example.com").await;
         let worker = ServiceAccount::create("billing-worker", "", SystemClock.now()).unwrap();
-        ServiceAccountRepository::insert(&store, &worker)
+        let created = Change::new(
+            &Actor::system(),
+            Action::new("identity:CreateServiceAccount"),
+            "urn:bento::identity:service-account/*",
+            SystemClock.now(),
+        );
+        ServiceAccountRepository::insert(&store, &worker, &created)
             .await
             .unwrap();
 

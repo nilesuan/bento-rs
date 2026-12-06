@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     net::{IpAddr, SocketAddr},
-    num::NonZeroU32,
+    num::{NonZeroU16, NonZeroU32},
     path::PathBuf,
     str::FromStr,
     time::Duration,
@@ -792,7 +792,9 @@ impl Config {
             workers: WorkersConfig {
                 with_server: env.parse_or("APP_RUN_WORKERS", "true")?,
                 job_concurrency: env.parse_or("JOBS_CONCURRENCY", "8")?,
-                health_port: env.parse_optional("APP_HEALTH_PORT")?,
+                health_port: env
+                    .parse_optional::<NonZeroU16>("APP_HEALTH_PORT")?
+                    .map(NonZeroU16::get),
             },
         };
         Ok(config)
@@ -1502,19 +1504,19 @@ mod tests {
             ("APP_HEALTH_PORT", "8081"),
         ])
         .unwrap();
-        let bad_port = config(&[DATABASE, SECRET, ("APP_HEALTH_PORT", "70000")]).unwrap_err();
         let bad_delay = config(&[DATABASE, SECRET, ("APP_SHUTDOWN_DELAY_SECS", "-1")]).unwrap_err();
 
         assert_eq!(defaults.http.shutdown_delay, Duration::ZERO);
         assert_eq!(defaults.workers.health_port, None);
         assert_eq!(set.http.shutdown_delay, Duration::from_secs(5));
         assert_eq!(set.workers.health_port, Some(8081));
-        assert!(
-            bad_port
-                .to_string()
-                .starts_with("invalid value \"70000\" for APP_HEALTH_PORT"),
-            "{bad_port}"
-        );
+        for value in ["0", "70000", "bad"] {
+            let error = config(&[DATABASE, SECRET, ("APP_HEALTH_PORT", value)]).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::Invalid { name: "APP_HEALTH_PORT", value: ref invalid, .. } if invalid == value),
+                "{error}"
+            );
+        }
         assert!(
             bad_delay
                 .to_string()

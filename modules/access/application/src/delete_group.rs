@@ -4,7 +4,7 @@ use access_domain::{
     GroupName, GroupRepository,
     authorization::{self, DELETE_GROUP},
 };
-use kernel::{Actor, AppError, Authorizer};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 
 use crate::lookup::existing_group;
 
@@ -15,11 +15,20 @@ use crate::lookup::existing_group;
 pub struct DeleteGroup {
     authorizer: Arc<dyn Authorizer>,
     groups: Arc<dyn GroupRepository>,
+    clock: Arc<dyn Clock>,
 }
 
 impl DeleteGroup {
-    pub fn new(authorizer: Arc<dyn Authorizer>, groups: Arc<dyn GroupRepository>) -> Self {
-        Self { authorizer, groups }
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        groups: Arc<dyn GroupRepository>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            authorizer,
+            groups,
+            clock,
+        }
     }
 
     pub async fn execute(&self, actor: &Actor, name: &str) -> Result<(), AppError> {
@@ -28,7 +37,16 @@ impl DeleteGroup {
             .await?;
         let name = GroupName::parse(name)?;
         existing_group(self.groups.as_ref(), &name).await?;
-        self.groups.delete(&name).await
+        let change = Change::new(
+            actor,
+            DELETE_GROUP,
+            authorization::group(name.as_str()),
+            self.clock.now(),
+        );
+        if self.groups.delete(&name, &change).await? {
+            change.trace();
+        }
+        Ok(())
     }
 }
 

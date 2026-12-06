@@ -40,7 +40,7 @@ pub use group::{Group, GroupName, Member};
 pub use id::{GroupId, PolicyId, RoleId};
 pub use policy::{MAX_DESCRIPTION_CHARS, Policy, PolicyName};
 pub use ports::{
-    CallerPolicies, GrantRepository, GroupRepository, KnownPrincipals, PolicyRepository,
+    CallerPolicies, ChangeLog, GrantRepository, GroupRepository, KnownPrincipals, PolicyRepository,
     PolicySource, RoleRepository,
 };
 pub use principal::Principal;

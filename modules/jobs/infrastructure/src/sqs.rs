@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use aws_sdk_sqs::{
@@ -9,6 +9,7 @@ use aws_sdk_sqs::{
 use chrono::{DateTime, TimeDelta, Utc};
 use jobs_domain::{ClaimedJob, JobQueue, Lease, QueuedJob};
 use kernel::{AppError, Clock};
+use tokio::time::{Instant, timeout_at};
 
 use crate::message::Body;
 
@@ -22,6 +23,13 @@ const MOST_PER_RECEIVE: u32 = 10;
 /// long polling, which asks every SQS server; a short poll asks only some,
 /// and can miss a message.
 const RECEIVE_WAIT_SECS: i32 = 1;
+/// Shared by every request in a claim, including SDK retries and early
+/// messages. Leave room below the server's 60-second job heartbeat.
+const CLAIM_IO_BUDGET: Duration = Duration::from_secs(45);
+
+fn claim_timed_out() -> AppError {
+    AppError::internal("SQS claim exceeded its 45-second I/O budget")
+}
 
 /// A job queue on Amazon SQS, or on another service with its API, such as
 /// ElasticMQ or LocalStack. The queue must be a standard queue: FIFO queues
@@ -158,9 +166,10 @@ impl JobQueue for SqsJobQueue {
         limit: u32,
     ) -> Result<Vec<ClaimedJob>, AppError> {
         let mut claimed = Vec::new();
+        let deadline = Instant::now() + CLAIM_IO_BUDGET;
         // One receive for each ten jobs wanted, at most: a job that arrives
         // early takes a place without a claim, and waits for the next.
-        for _ in 0..limit.div_ceil(MOST_PER_RECEIVE) {
+        'receive: for _ in 0..limit.div_ceil(MOST_PER_RECEIVE) {
             let wanted = (limit - u32::try_from(claimed.len()).map_err(AppError::internal)?)
                 .min(MOST_PER_RECEIVE);
             // What is left of the lease when this receive is sent: SQS hides
@@ -170,7 +179,7 @@ impl JobQueue for SqsJobQueue {
             if wanted == 0 || hidden == 0 {
                 break;
             }
-            let received = match self
+            let receive = self
                 .client
                 .receive_message()
                 .queue_url(&self.queue_url)
@@ -178,15 +187,18 @@ impl JobQueue for SqsJobQueue {
                 .visibility_timeout(hidden)
                 .wait_time_seconds(RECEIVE_WAIT_SECS)
                 .message_system_attribute_names(MessageSystemAttributeName::ApproximateReceiveCount)
-                .send()
+                .send();
+            let received = match timeout_at(deadline, receive)
                 .await
+                .map_err(|_| claim_timed_out())
+                .and_then(|result| result.map_err(AppError::internal))
             {
                 Ok(received) => received,
-                Err(err) if claimed.is_empty() => return Err(AppError::internal(err)),
+                Err(err) if claimed.is_empty() => return Err(err),
                 // The jobs already received are hidden, and counted as
                 // tried: they run now rather than come back after the lease.
                 Err(err) => {
-                    tracing::warn!(error = %err, "a receive failed; the claim keeps what it took");
+                    tracing::warn!(error = ?err, "a receive failed; the claim keeps what it took");
                     break;
                 }
             };
@@ -194,15 +206,22 @@ impl JobQueue for SqsJobQueue {
             for message in messages {
                 // One message that cannot be sent on does not cost the
                 // others their claim: it comes back when its lease runs out.
-                match self.take(message, now, lease_until).await {
-                    Ok(Some(job)) => claimed.push(job),
-                    Ok(None) => {}
-                    Err(err) => tracing::warn!(
+                match timeout_at(deadline, self.take(message, now, lease_until)).await {
+                    Ok(Ok(Some(job))) => claimed.push(job),
+                    Ok(Ok(None)) => {}
+                    Ok(Err(err)) => tracing::warn!(
                         error = %err,
                         message.id = message.message_id(),
                         "a job that arrived early could not be sent again; it comes back when \
                          its lease runs out"
                     ),
+                    Err(_) if claimed.is_empty() => return Err(claim_timed_out()),
+                    Err(_) => {
+                        tracing::warn!(
+                            "SQS claim timed out handling a message; the claim keeps what it took"
+                        );
+                        break 'receive;
+                    }
                 }
             }
             if messages.len() < wanted as usize {

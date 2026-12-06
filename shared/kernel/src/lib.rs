@@ -4,6 +4,7 @@
 //! small: a type belongs here only when several modules need the same meaning.
 
 mod actor;
+mod audit;
 mod authorization;
 mod clock;
 mod error;
@@ -14,6 +15,7 @@ mod page;
 pub mod testing;
 
 pub use actor::Actor;
+pub use audit::{Author, Change, ChangeFilter};
 pub use authorization::{
     APP, AccessRequest, Action, Authorizer, BuiltInPolicy, ConditionKey, Decision, ModuleAccess,
     denied, urn,

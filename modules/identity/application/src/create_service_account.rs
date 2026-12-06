@@ -2,15 +2,16 @@ use std::sync::Arc;
 
 use identity_domain::{
     ServiceAccount, ServiceAccountRepository,
-    authorization::{ALL_SERVICE_ACCOUNTS, CREATE_SERVICE_ACCOUNT},
+    authorization::{self, ALL_SERVICE_ACCOUNTS, CREATE_SERVICE_ACCOUNT},
 };
-use kernel::{Actor, AppError, Authorizer, Clock};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 
 use crate::{IdentityPorts, ServiceAccountView};
 
 /// Creates a service account, with no client secret yet and nothing it may
 /// do but what the `service` role's policies allow: give it roles, groups
-/// or policies, as a user. Needs `identity:CreateServiceAccount`.
+/// or policies, as a user. Needs `identity:CreateServiceAccount`. Records
+/// who created it, and when (ADR 0041).
 #[derive(Clone)]
 pub struct CreateServiceAccount {
     authorizer: Arc<dyn Authorizer>,
@@ -37,12 +38,15 @@ impl CreateServiceAccount {
             .authorize(actor, &CREATE_SERVICE_ACCOUNT.on(ALL_SERVICE_ACCOUNTS))
             .await?;
         let account = ServiceAccount::create(name, description, self.clock.now())?;
-        self.accounts.insert(&account).await?;
-        tracing::info!(
-            service_account.id = %account.id(),
-            service_account.name = account.name(),
-            "service account created"
-        );
+        let change = Change::new(
+            actor,
+            CREATE_SERVICE_ACCOUNT,
+            authorization::service_account(account.id()),
+            account.created_at(),
+        )
+        .principal(account.id());
+        self.accounts.insert(&account, &change).await?;
+        change.trace();
         Ok(account.into())
     }
 }
