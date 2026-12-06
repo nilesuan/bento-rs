@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use access_domain::{
     Catalog, Policy, PolicyDocument, PolicyName, PolicyRepository, Role, RoleName, RoleRepository,
-    authorization::{self, BUILT_IN_ROLES, RETIRED_ROLES},
+    authorization::{self, BUILT_IN_ROLES, DELETE_POLICY, PUT_POLICY, PUT_ROLE, RETIRED_ROLES},
 };
-use kernel::{AppError, BuiltInPolicy, Clock};
+use chrono::{DateTime, Utc};
+use kernel::{Action, Actor, AppError, BuiltInPolicy, Change, Clock};
 
 /// Installs the roles and policies that ship with the code, and keeps the
 /// stored ones in step with it. `server` runs it at startup, before it
@@ -24,6 +25,10 @@ use kernel::{AppError, BuiltInPolicy, Clock};
 ///   build, during a rollout or after a rollback, must not undo it.
 /// - A role or a policy that an admin made under a built-in name stops the
 ///   install: taking it over could silently widen what its holders may do.
+///
+/// Each change is recorded as the system's (ADR 0041): `access:PutRole` for
+/// a role created or brought in step, `access:PutPolicy` for a policy, with
+/// the attachments it ships with, and `access:DeletePolicy` for one retired.
 #[derive(Clone)]
 pub struct InstallBuiltIns {
     catalog: Arc<Catalog>,
@@ -110,21 +115,27 @@ impl InstallBuiltIns {
                         })
                         .map(|policy| policy.name.clone())
                         .collect();
+                    let resource = authorization::role(name.as_str());
+                    let change = recorded(PUT_ROLE, &resource, now);
                     self.roles
                         .install(
                             &Role::built_in(name.clone(), built_in.description),
                             &attach,
-                            now,
+                            &change,
                         )
                         .await?;
-                    report.created.push(authorization::role(name.as_str()));
+                    change.trace();
+                    report.created.push(resource);
                 }
                 Some(role) if !role.is_built_in() => return Err(taken("role", name.as_str())),
                 Some(role) => {
                     let mut role = role.clone();
                     if role.sync_built_in(Some(built_in.description)) {
-                        self.roles.save(&role).await?;
-                        report.updated.push(authorization::role(name.as_str()));
+                        let resource = authorization::role(name.as_str());
+                        let change = recorded(PUT_ROLE, &resource, now);
+                        self.roles.save(&role, &change).await?;
+                        change.trace();
+                        report.updated.push(resource);
                     }
                 }
             }
@@ -139,7 +150,9 @@ impl InstallBuiltIns {
             let name = authorization::role(role.name().as_str());
             if RETIRED_ROLES.contains(&role.name().as_str()) {
                 role.sync_built_in(None);
-                self.roles.save(&role).await?;
+                let change = recorded(PUT_ROLE, &name, now);
+                self.roles.save(&role, &change).await?;
+                change.trace();
                 report.removed.push(name);
             } else {
                 report.unknown.push(name);
@@ -165,16 +178,22 @@ impl InstallBuiltIns {
                 None => {
                     let policy = Policy::built_in(name.clone(), description, document.clone(), now)
                         .map_err(|err| broken(format!("the built-in policy {name}: {err}")))?;
-                    self.policies.install(&policy, attach_to).await?;
-                    report.created.push(authorization::policy(name.as_str()));
+                    let resource = authorization::policy(name.as_str());
+                    let change = recorded(PUT_POLICY, &resource, now);
+                    self.policies.install(&policy, attach_to, &change).await?;
+                    change.trace();
+                    report.created.push(resource);
                 }
                 Some(policy) if !policy.is_built_in() => {
                     return Err(taken("policy", name.as_str()));
                 }
                 Some(mut policy) => {
                     if policy.sync_built_in(description, document.clone(), now) {
-                        self.policies.save(&policy).await?;
-                        report.updated.push(authorization::policy(name.as_str()));
+                        let resource = authorization::policy(name.as_str());
+                        let change = recorded(PUT_POLICY, &resource, now);
+                        self.policies.save(&policy, &change).await?;
+                        change.trace();
+                        report.updated.push(resource);
                     }
                 }
             }
@@ -190,8 +209,12 @@ impl InstallBuiltIns {
             } else if shipped.iter().any(|shipped| &shipped.name == name) {
                 // Installed above.
             } else if self.catalog.retired_policies().contains(&name.as_str()) {
-                self.policies.retire(name).await?;
-                report.removed.push(authorization::policy(name.as_str()));
+                let resource = authorization::policy(name.as_str());
+                let change = recorded(DELETE_POLICY, &resource, now);
+                if self.policies.retire(name, &change).await? {
+                    change.trace();
+                }
+                report.removed.push(resource);
             } else {
                 report.unknown.push(authorization::policy(name.as_str()));
             }
@@ -240,6 +263,11 @@ fn built_in_role(policy: &PolicyName, role: &str) -> Result<RoleName, AppError> 
     RoleName::parse(role).map_err(|err| broken(format!("the built-in role {role:?}: {err}")))
 }
 
+/// The record of a change that the install makes, as the system.
+fn recorded(action: Action, resource: &str, at: DateTime<Utc>) -> Change {
+    Change::new(&Actor::system(), action, resource, at)
+}
+
 fn broken(reason: String) -> AppError {
     AppError::internal(reason)
 }
@@ -257,7 +285,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::testing::{Harness, catalog_with};
+    use crate::testing::{Harness, by_system, catalog_with};
 
     #[tokio::test]
     async fn installs_once_and_attaches_only_when_it_creates() {
@@ -379,7 +407,7 @@ mod tests {
         install.execute().await.unwrap();
         let support = RoleName::parse("support").unwrap();
         // As if `support` were new in this release.
-        RoleRepository::delete(&harness.store, &support)
+        RoleRepository::delete(&harness.store, &support, &by_system())
             .await
             .unwrap();
         harness
@@ -427,7 +455,7 @@ mod tests {
         .await
         .unwrap();
         let auditor = Role::built_in(RoleName::parse("auditor").unwrap(), "A newer role.");
-        RoleRepository::save(&harness.store, &auditor)
+        RoleRepository::save(&harness.store, &auditor, &by_system())
             .await
             .unwrap();
 
@@ -473,7 +501,9 @@ mod tests {
         )
         .unwrap();
         catalog_with(V1).validate(deny.document()).unwrap();
-        PolicyRepository::save(&harness.store, &deny).await.unwrap();
+        PolicyRepository::save(&harness.store, &deny, &by_system())
+            .await
+            .unwrap();
 
         // A release without `reports:Read`, the catalog the harness uses.
         let report = harness.use_cases.install_built_ins.execute().await.unwrap();

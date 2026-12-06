@@ -4,7 +4,7 @@ use access_domain::{
     Catalog, Policy, PolicyDocument, PolicyName, PolicyRepository,
     authorization::{self, PUT_POLICY},
 };
-use kernel::{Actor, AppError, Authorizer, Clock};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 use serde_json::Value;
 
 use crate::PolicyView;
@@ -65,9 +65,11 @@ impl PutPolicy {
                 policy.revise(&input.description, document, now)?;
                 policy
             }
-            None => Policy::create(name, &input.description, document, now)?,
+            None => Policy::create(name.clone(), &input.description, document, now)?,
         };
-        self.policies.save(&policy).await?;
+        let change = Change::new(actor, PUT_POLICY, authorization::policy(name.as_str()), now);
+        self.policies.save(&policy, &change).await?;
+        change.trace();
         Ok(PolicyView::from(&policy))
     }
 }
