@@ -56,6 +56,156 @@ async fn signs_up_places_an_order_and_reads_it_back() {
 }
 
 #[tokio::test]
+async fn an_order_total_graphqls_int_cannot_hold_is_refused() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let place =
+        "mutation($total: Int!) { placeOrder(input: { totalCents: $total }) { totalCents } }";
+
+    let largest = app
+        .graphql_as(&ada, place, json!({ "total": 2_147_483_647_i64 }))
+        .await;
+    let over = app
+        .graphql_response_as(&ada, place, json!({ "total": 2_147_483_648_i64 }))
+        .await;
+
+    assert!(largest.get("errors").is_none(), "{largest}");
+    assert_eq!(
+        largest["data"]["placeOrder"]["totalCents"],
+        2_147_483_647_i64
+    );
+    assert_eq!(
+        over.status,
+        StatusCode::OK,
+        "GraphQL's errors come in a 200"
+    );
+    let error = &over.body["errors"][0];
+    assert_eq!(
+        error["extensions"]["code"], "BAD_USER_INPUT",
+        "{:?}",
+        over.body
+    );
+    assert_eq!(error["extensions"]["reason"], "orders.total_too_large");
+}
+
+#[tokio::test]
+async fn order_lookup_refuses_a_legacy_total_graphqls_int_cannot_hold() {
+    let app = TestApp::in_memory().await;
+    let customer = app.sign_up("legacy@example.com").await;
+    let valid = app.seed_order(&customer, i64::from(i32::MAX)).await;
+    let invalid = app.seed_order(&customer, i64::from(i32::MAX) + 1).await;
+    let lookup = "query($id: UUID!) { order(id: $id) { id totalCents } }";
+
+    let valid_order = app
+        .graphql_as(&customer, lookup, json!({ "id": valid }))
+        .await;
+    assert!(valid_order.get("errors").is_none(), "{valid_order}");
+    assert_eq!(valid_order["data"]["order"]["id"], valid.to_string());
+    assert_eq!(valid_order["data"]["order"]["totalCents"], i32::MAX);
+
+    let invalid_order = app
+        .graphql_as(&customer, lookup, json!({ "id": invalid }))
+        .await;
+    assert_eq!(invalid_order["data"], json!({ "order": null }));
+    let errors = invalid_order["errors"].as_array().expect("field error");
+    assert_eq!(errors.len(), 1, "{invalid_order}");
+    assert_eq!(errors[0]["path"], json!(["order", "totalCents"]));
+    assert_eq!(errors[0]["extensions"]["code"], "INTERNAL_SERVER_ERROR");
+
+    let metadata = app.graphql_as(
+        &customer,
+        "query($id: UUID!) { order(id: $id) { id ...Total @skip(if: true) } } fragment Total on Order { totalCents }",
+        json!({ "id": invalid }),
+    ).await;
+    assert!(metadata.get("errors").is_none(), "{metadata}");
+    assert_eq!(metadata["data"]["order"]["id"], invalid.to_string());
+
+    let mutation = "mutation($id: UUID!) { cancelOrder(id: $id) { id totalCents } }";
+    let cancelled = app
+        .graphql_as(&customer, mutation, json!({ "id": invalid }))
+        .await;
+    assert_eq!(cancelled["data"], json!({ "cancelOrder": null }));
+    assert_eq!(
+        cancelled["errors"][0]["path"],
+        json!(["cancelOrder", "totalCents"])
+    );
+
+    let retry = app
+        .graphql_as(&customer, mutation, json!({ "id": invalid }))
+        .await;
+    assert_eq!(
+        retry["errors"][0]["extensions"]["reason"],
+        "orders.already_cancelled"
+    );
+    assert_eq!(
+        retry["data"],
+        Value::Null,
+        "left out, as any failed field: {retry}"
+    );
+
+    // Not asked for its total, the cancel answers the order.
+    let other = app.seed_order(&customer, i64::from(i32::MAX) + 1).await;
+    let without_total = app
+        .graphql_as(
+            &customer,
+            "mutation($id: UUID!) { cancelOrder(id: $id) { id status } }",
+            json!({ "id": other }),
+        )
+        .await;
+    assert!(without_total.get("errors").is_none(), "{without_total}");
+    assert_eq!(
+        without_total["data"]["cancelOrder"],
+        json!({ "id": other, "status": "CANCELLED" })
+    );
+}
+
+#[tokio::test]
+async fn legacy_total_nulls_repeated_selections_at_only_the_failed_path() {
+    let app = TestApp::in_memory().await;
+    let customer = app.sign_up("repeated@example.com").await;
+    let id = app.seed_order(&customer, i64::from(i32::MAX) + 1).await;
+    let response = app
+        .graphql_as(
+            &customer,
+            "query($id: UUID!) {
+                order(id: $id) { id }
+                ...Total
+                metadata: order(id: $id) { id totalCents @skip(if: true) }
+                orders {
+                    edges { cursor node { id } node { totalCents } }
+                    nodes { id }
+                    nodes { cents: totalCents }
+                    metadata: nodes { id }
+                }
+            }
+            fragment Total on Query { order(id: $id) { cents: totalCents } }",
+            json!({ "id": id }),
+        )
+        .await;
+
+    let data = &response["data"];
+    assert_eq!(data["order"], json!(null), "{response}");
+    assert_eq!(data["metadata"]["id"], id.to_string());
+    assert_eq!(data["orders"]["edges"][0]["node"], json!(null));
+    assert!(data["orders"]["edges"][0]["cursor"].is_string());
+    assert_eq!(data["orders"]["nodes"], json!([null]));
+    assert_eq!(data["orders"]["metadata"][0]["id"], id.to_string());
+
+    let errors = response["errors"].as_array().expect("field errors");
+    assert_eq!(errors.len(), 3, "{response}");
+    for path in [
+        json!(["order", "cents"]),
+        json!(["orders", "edges", 0, "node", "totalCents"]),
+        json!(["orders", "nodes", 0, "cents"]),
+    ] {
+        assert!(
+            errors.iter().any(|error| error["path"] == path),
+            "{response}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn lists_are_relay_connections() {
     let app = TestApp::in_memory().await;
     let admin = app.admin("admin@example.com").await;

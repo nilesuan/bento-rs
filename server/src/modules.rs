@@ -403,13 +403,31 @@ impl Modules {
         blobs: Arc<dyn BlobStore>,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
+        Self::in_memory_with_orders(
+            settings,
+            email,
+            blobs,
+            clock,
+            Arc::new(InMemoryOrderRepository::default()),
+        )
+        .await
+    }
+
+    /// In-memory wiring with a caller-owned order repository for seeded tests.
+    pub async fn in_memory_with_orders(
+        settings: &Settings,
+        email: Arc<dyn EmailSender>,
+        blobs: Arc<dyn BlobStore>,
+        clock: Arc<dyn Clock>,
+        orders: Arc<dyn OrderRepository>,
+    ) -> anyhow::Result<Self> {
         let access = InMemoryAccessStore::default();
         let service_accounts = InMemoryServiceAccountStore::default();
         let credentials = InMemoryCredentialRepository::default();
         let refresh = InMemoryRefreshTokenRepository::default();
         let adapters = Adapters {
             users: Arc::new(InMemoryUserRepository::default()),
-            orders: Arc::new(InMemoryOrderRepository::default()),
+            orders,
             orders_cache: Arc::new(MemoryCache::default()),
             files: Arc::new(InMemoryFileRepository::default()),
             blobs,

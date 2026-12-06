@@ -154,4 +154,24 @@ mod tests {
 
         assert_eq!(err.code(), "orders.invalid_total");
     }
+
+    #[tokio::test]
+    async fn refuses_a_total_graphql_cannot_send() {
+        let authorizer = Arc::new(FakeAuthorizer::allow_all());
+        let ada = Uuid::now_v7();
+        let place = place_order(&authorizer, vec![ada]);
+
+        let largest = place
+            .execute(&customer(ada), total(2_147_483_647))
+            .await
+            .unwrap();
+        let err = place
+            .execute(&customer(ada), total(2_147_483_648))
+            .await
+            .unwrap_err();
+
+        assert_eq!(largest.total_cents, 2_147_483_647);
+        assert_eq!(err.code(), "orders.total_too_large");
+        assert_eq!(err.kind(), kernel::ErrorKind::Validation);
+    }
 }

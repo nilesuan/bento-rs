@@ -201,6 +201,32 @@ async fn lists_are_read_a_page_at_a_time() {
 }
 
 #[tokio::test]
+async fn an_order_total_is_at_most_what_graphql_can_send() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+
+    let largest = app
+        .post_as(
+            &ada,
+            "/api/v1/orders",
+            json!({ "totalCents": 2_147_483_647_i64 }),
+        )
+        .await;
+    let over = app
+        .post_as(
+            &ada,
+            "/api/v1/orders",
+            json!({ "totalCents": 2_147_483_648_i64 }),
+        )
+        .await;
+
+    assert_eq!(largest.status, StatusCode::CREATED, "{largest:?}");
+    assert_eq!(largest.body["totalCents"], 2_147_483_647_i64);
+    assert_eq!(over.status, StatusCode::UNPROCESSABLE_ENTITY, "{over:?}");
+    assert_eq!(over.body["code"], "orders.total_too_large");
+}
+
+#[tokio::test]
 async fn customers_place_list_and_cancel_their_orders() {
     let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;

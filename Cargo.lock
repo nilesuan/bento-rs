@@ -1884,6 +1884,7 @@ dependencies = [
  "files-application",
  "kernel",
  "serde",
+ "tokio",
  "uuid",
  "web",
 ]
@@ -3641,6 +3642,7 @@ dependencies = [
  "kernel",
  "orders-application",
  "serde",
+ "tokio",
  "uuid",
  "web",
 ]
