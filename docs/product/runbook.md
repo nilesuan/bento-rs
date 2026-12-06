@@ -77,9 +77,9 @@ AUTH=$(mktemp) && printf 'authorization: Bearer %s\n' "$TOKEN" > "$AUTH" && unse
 2. For each module that gains a migration, such as `files`, `psql "$DATABASE_URL" -c "SELECT version, success FROM files._sqlx_migrations ORDER BY version DESC LIMIT 3;"` shows `success` true, and no version that the release lacks.
 3. `docker run --rm --env-file <env file> <image> migrate` logs "migrations applied", and exits 0. On exit status 1, the error names the module and the migration that rolled back. After "canceling statement due to lock timeout", run it again once the long transactions end. After a failed `CREATE INDEX CONCURRENTLY`, or "already exists" from a `-- no-transaction` migration, drop the index that the failed migration names, and only that one, on its module's writer, once its history and its state match the [guide](../guides/change-the-database-schema.md#when-a-migration-fails)'s checks. Otherwise escalate, and fix forward. Where processes migrate at start, leave out this step.
 4. Step 2's query shows the new versions.
-5. Roll out C-SERVE, then C-WORK, with `DATABASE_RUN_MIGRATIONS=false`; where step 3 was left out, with `DATABASE_RUN_MIGRATIONS=true`, then check step 4. If a new instance exits or stays unready, stop, and keep the old ones running. From the first new instance on, start no old one, and let the platform restart none ([KI-14](known-issues.md)).
+5. Roll out C-SERVE, then C-WORK, with `DATABASE_RUN_MIGRATIONS=false`; where step 3 was left out, with `DATABASE_RUN_MIGRATIONS=true`, then check step 4. If a new instance exits or stays unready, stop, and keep the old ones running. Where either release is from before #PR, from the first new instance on, start no old one, and let the platform restart none ([KI-14](known-issues.md)). Otherwise an old instance may start, with `DATABASE_RUN_MIGRATIONS=false` once the new migrations ran: it leaves the newer built-ins, with the WARN "built-in roles and policies that a later revision of them wrote are left as they are", and the newer jobs it claims, with the WARN "this release does not know the job's kind, and leaves it for one that does".
 
-**Verify:** RB-03, and no job dead because "no module declares the job kind … any more". The rollback limits are in [Failure and recovery](build-and-deployment.md#failure-and-recovery).
+**Verify:** RB-03, and no job dead because "no module declares the job kind … any more" or "only workers that do not know the job kind … met it". The rollback limits are in [Failure and recovery](build-and-deployment.md#failure-and-recovery).
 
 ### RB-02 Give the first admin a role
 
@@ -102,7 +102,7 @@ AUTH=$(mktemp) && printf 'authorization: Bearer %s\n' "$TOKEN" > "$AUTH" && unse
 4. Retry: `curl -s -o /dev/null -w '%{http_code}\n' -X POST "$API/api/v1/jobs/dead/<id>/retry" -H @"$AUTH"` prints 202, and the job has all its tries again. A 500: the queue did not take it (RB-07).
 5. Or delete a job that must never run: `curl -s -o /dev/null -w '%{http_code}\n' -X DELETE "$API/api/v1/jobs/dead/<id>" -H @"$AUTH"` prints 204, for good. For `files:DeleteContent`, remove the key from the store first ([KI-07](known-issues.md)).
 
-A job that died because "no module declares the job kind … any more" ran on an older worker: retry it once every worker declares the kind.
+A job that died because "for 24 hours, only workers that do not know the job kind … met it" waited a day for a release that knows its kind, as after a rollback, or after its kind was removed: retry it once a worker that declares the kind runs, or delete it if none will. One that died because "no module declares the job kind … any more" ran on a worker from before #PR: retry it once every worker declares the kind.
 
 **Verify:** the job has left the list, and its next try, the span `job <kind>`, ends with `job.outcome` `done`.
 
