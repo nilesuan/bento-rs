@@ -184,4 +184,4 @@ No security exception has been granted. KI-02 and KI-13 stay open and visible un
 
 - [x] Known issues have reproducible evidence, impact, owners, and workarounds where available.
 - [ ] Risk acceptance is explicit, scoped, authorized, and time-bounded. No decision has been made yet.
-- [x] Fixes and closure have verification evidence: KI-01, KI-04, KI-10, KI-11, KI-12, KI-15 and KI-21, the issues fixed so far, have theirs in [Closure evidence](#closure-evidence).
+- [x] Fixes and closure have verification evidence: KI-01, KI-03, KI-04, KI-10, KI-11, KI-12, KI-15 and KI-21, the issues fixed so far, have theirs in [Closure evidence](#closure-evidence).
