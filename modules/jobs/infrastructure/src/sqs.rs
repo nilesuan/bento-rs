@@ -219,8 +219,8 @@ impl JobQueue for SqsJobQueue {
                         "a job that arrived early could not be sent again; it comes back when \
                          its lease runs out"
                     ),
-                    // The messages not taken come back when their lease
-                    // runs out, as when a receive fails.
+                    // The messages of this receive not taken yet come back
+                    // when their lease runs out.
                     Err(_) if claimed.is_empty() => return Err(out_of_time()),
                     Err(_) => {
                         tracing::warn!("a claim ran out of time; it keeps what it took");
