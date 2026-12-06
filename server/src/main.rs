@@ -2,9 +2,9 @@
 //!
 //! - `bento` (or `bento serve`) serves the API, and runs the background
 //!   workers (jobs, the email outbox, and the sweep of old rows) unless
-//!   `APP_RUN_WORKERS` is `false`. Told to stop, it answers readiness with 503 for
-//!   `APP_SHUTDOWN_DELAY_SECS` while it still serves, then stops accepting
-//!   connections and finishes the requests in flight.
+//!   `APP_RUN_WORKERS` is `false`. Told to stop, it answers readiness with
+//!   503 for `APP_SHUTDOWN_DELAY_SECS` while it still serves, then stops
+//!   accepting connections and finishes the requests in flight.
 //! - `bento work` runs only the background workers, for deployments that
 //!   scale them apart from the API, and answers the health probes on
 //!   `APP_HEALTH_PORT` when that is set.
@@ -136,14 +136,6 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
-    let health_port = if matches!(command, Command::Work) {
-        config
-            .workers
-            .health_port()
-            .context("reading configuration")?
-    } else {
-        None
-    };
     if matches!(command, Command::Serve | Command::Work) {
         check_file_storage(config)?;
     }
@@ -180,7 +172,7 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
         }
         Command::Work => {
             let modules = modules(config, &resources).await?;
-            work(&modules, resources, config, health_port).await
+            work(&modules, resources, config).await
         }
     }
 }
@@ -309,9 +301,9 @@ fn blob_store(config: &Config) -> anyhow::Result<Arc<dyn BlobStore>> {
 
 /// The background workers, running until `stopped` turns true: the one
 /// that runs the modules' jobs, the one that delivers the email outbox,
-/// and the one that deletes what is kept past its retention period. Each
-/// instance may run them; leases and skipped locks keep two instances from
-/// doing the same work.
+/// and the one that deletes what is kept past its retention period, with
+/// the heartbeats of the first two. Each instance may run them; leases and
+/// skipped locks keep two instances from doing the same work.
 fn start_workers(
     modules: &Modules,
     config: &Config,
@@ -360,15 +352,10 @@ async fn stop_workers(workers: Vec<(&'static str, JoinHandle<()>)>) -> anyhow::R
 /// a database does not answer, or the job worker has not reached its queue
 /// yet or could not the last time it tried. Readiness answers 503 from the
 /// signal on, and the probes are answered until the workers have stopped.
-async fn work(
-    modules: &Modules,
-    resources: Resources,
-    config: &Config,
-    health_port: Option<u16>,
-) -> anyhow::Result<()> {
+async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyhow::Result<()> {
     // Bound before the workers start, so that a port in use stops the
     // command before it claims anything.
-    let listener = match health_port {
+    let listener = match config.workers.health_port {
         Some(port) => {
             let addr = SocketAddr::new(config.http.host, port);
             let listener = TcpListener::bind(addr)

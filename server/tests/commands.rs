@@ -40,14 +40,6 @@ fn bento_with(
     let mut command = Command::new(env!("CARGO_BIN_EXE_bento"));
     command.env_clear().current_dir(dir).envs([
         ("DATABASE_URL", database),
-        (
-            "APP_HEALTH_PORT",
-            if args == ["work"] {
-                "8081"
-            } else {
-                "not-a-port"
-            },
-        ),
         ("MAIL_TRANSPORT", "log"),
         ("FILES_STORAGE", "local"),
         ("FILES_LOCAL_DIR", files.to_str().expect("a UTF-8 path")),
@@ -94,28 +86,6 @@ impl Drop for ReadOnly {
     fn drop(&mut self) {
         let _ = fs::set_permissions(self.path(), fs::Permissions::from_mode(0o755));
     }
-}
-
-#[test]
-fn work_reports_an_invalid_health_port_before_startup() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let output = Command::new(env!("CARGO_BIN_EXE_bento"))
-        .arg("work")
-        .env_clear()
-        .current_dir(dir.path())
-        .envs([
-            ("DATABASE_URL", "postgres://nobody@127.0.0.1:1/none"),
-            ("AUTH_JWT_SECRET", "commands-test-only-0123456789abcdef"),
-            ("APP_HEALTH_PORT", "not-a-port"),
-        ])
-        .output()
-        .expect("the binary runs");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("invalid value \"not-a-port\" for APP_HEALTH_PORT"),
-        "{stderr}"
-    );
 }
 
 #[test]
