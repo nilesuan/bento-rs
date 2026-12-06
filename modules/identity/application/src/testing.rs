@@ -158,6 +158,10 @@ impl RefreshTokenRepository for IssuedRefreshTokens {
     ) -> Result<Vec<SessionId>, AppError> {
         self.inner.revoke_all(user_id, at, issued_since).await
     }
+
+    async fn delete_expired(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+        self.inner.delete_expired(before, limit).await
+    }
 }
 
 /// Stands in for the users module.
