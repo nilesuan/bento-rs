@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-06
 - Amends [0009](0009-access-module.md)
+- Amended by [0038](0038-limit-attempts.md): signing up, signing in, asking for a reset and the token endpoint take the actor, for its address, and they and resending a verification link limit how often they are tried, still without asking the authorizer. Refreshing, signing out, verifying an address and completing a reset still take no actor, and are not limited
 
 ## Context
 

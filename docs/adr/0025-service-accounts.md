@@ -4,6 +4,7 @@
 - Date: 2026-12-05
 - Amended by [0026](0026-revoke-access-tokens.md): revoking a client secret, or deleting a service account, stops the access tokens it bought at once
 - Amended by [0028](0028-uuid-primary-keys.md): `access.role_assignments.user_id` is renamed `principal_id`, since the table was rewritten
+- Amended by [0038](0038-limit-attempts.md): the token endpoint limits how often one address asks for a token, and answers 429 `temporarily_unavailable` past it, and 500 `server_error` when something fails, both in OAuth's form
 - Amended by [0039](0039-delete-rows-past-their-retention-period.md): a client secret that expired or was revoked is deleted once its retention period has passed (`AUTH_TOKEN_RETENTION_DAYS`)
 
 ## Context

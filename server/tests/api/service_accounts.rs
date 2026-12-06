@@ -4,14 +4,14 @@
 
 use axum::{
     body::Body,
-    http::{Method, StatusCode, header},
+    http::{HeaderName, Method, StatusCode, header},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use identity_infrastructure::testing::FakeProvider;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::support::{TestApp, TestResponse, TestUser, names};
+use crate::support::{CLIENT_IP_HEADER, TestApp, TestResponse, TestUser, names};
 
 /// Posts `form` to the token endpoint, form-encoded.
 async fn token(app: &TestApp, form: &str, authorization: Option<String>) -> TestResponse {
@@ -90,6 +90,67 @@ async fn signed_in(app: &TestApp, id: &str, secret: &str) -> TestUser {
             .to_owned(),
         refresh_token: String::new(),
     }
+}
+
+#[tokio::test]
+async fn an_address_that_asks_for_too_many_tokens_is_told_to_wait_in_oauth_form() {
+    let app = TestApp::with_attempt_limits(|limits| {
+        limits.client_credentials.per_address = Some(identity_domain::Limit {
+            max: std::num::NonZeroU32::new(2).expect("not zero"),
+            window: chrono::TimeDelta::minutes(15),
+        });
+    })
+    .await;
+    let admin = app.admin("admin@example.com").await;
+    let account = create(&app, &admin, "billing-worker").await;
+    let from = |ip: &str| {
+        let headers = vec![
+            (
+                header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded".to_owned(),
+            ),
+            (
+                header::AUTHORIZATION,
+                basic(&account.id, &account.client_secret),
+            ),
+            (HeaderName::from_static(CLIENT_IP_HEADER), ip.to_owned()),
+        ];
+        let app = &app;
+        async move {
+            app.send_raw(
+                Method::POST,
+                "/api/v1/auth/token",
+                Body::from("grant_type=client_credentials"),
+                &headers,
+            )
+            .await
+            .json()
+        }
+    };
+    for _ in 0..2 {
+        let bought = from("203.0.113.7").await;
+        assert_eq!(bought.status, StatusCode::OK, "{bought:?}");
+    }
+
+    let refused = from("203.0.113.7").await;
+
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS, "{refused:?}");
+    assert_eq!(refused.headers[header::CACHE_CONTROL], "no-store");
+    let wait: u64 = refused.headers[header::RETRY_AFTER]
+        .to_str()
+        .expect("text")
+        .parse()
+        .expect("seconds");
+    assert!((1..=15 * 60).contains(&wait), "{wait}");
+    assert_eq!(refused.body["error"], "temporarily_unavailable");
+    assert!(refused.body["error_description"].is_string());
+    assert!(refused.body.get("code").is_none(), "OAuth's form, not ours");
+    let elsewhere = from("198.51.100.1").await;
+    assert_eq!(
+        elsewhere.status,
+        StatusCode::OK,
+        "the client id is not counted: {elsewhere:?}"
+    );
 }
 
 #[tokio::test]

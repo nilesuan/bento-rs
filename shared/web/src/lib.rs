@@ -2,6 +2,8 @@
 //!
 //! - [`ApiError`] turns a [`kernel::AppError`] into an RFC 9457 problem
 //!   details response; [`graphql_error`] turns it into a GraphQL error.
+//!   Both log an internal error with its cause, as [`log_if_internal`]
+//!   does for a route that answers in a form of its own.
 //!   [`graphql_int`] sends a wider number as GraphQL's 32-bit `Int`, or a
 //!   field error when it does not fit; [`NullableIntObject`] and
 //!   [`NullableIntConnection`] then make the object that holds it `null`,
@@ -33,7 +35,9 @@ mod page;
 pub use actor::{CurrentActor, graphql_actor};
 pub use change::{ActorKindDto, ChangeDto, ChangeQuery};
 pub use costly::{Costly, CostlyCalls};
-pub use error::{ApiError, ApiResult, graphql_error, graphql_int, problem};
+pub use error::{
+    ApiError, ApiResult, graphql_error, graphql_int, log_if_internal, problem, retry_after_secs,
+};
 pub use extract::{Bytes, Json, Path, Query};
 pub use nullable_int_object::{NullableIntConnection, NullableIntObject, NullableIntPropagation};
 pub use page::{PageDto, connection, graphql_page};

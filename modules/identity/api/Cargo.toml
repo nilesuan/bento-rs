@@ -20,5 +20,9 @@ serde.workspace = true
 serde_urlencoded.workspace = true
 uuid.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+tokio.workspace = true
+
 [lints]
 workspace = true

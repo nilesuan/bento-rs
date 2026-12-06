@@ -4,6 +4,7 @@
 - Date: 2026-12-04
 - Extended by [0011](0011-file-storage.md): the `TooLarge` kind (HTTP 413)
 - Amended by [0034](0034-delivery-errors.md): `EmailSender::send` returns `DeliveryError`, which never reaches a client
+- Extended by [0038](0038-limit-attempts.md): the `TooManyRequests` kind (HTTP 429 with `Retry-After`, GraphQL `TOO_MANY_REQUESTS` with `retryAfter`)
 
 ## Context
 
