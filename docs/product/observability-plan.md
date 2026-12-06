@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-05 |
+| Last reviewed | 2026-12-06 |
 | Review trigger | When journeys, dependencies, failure modes, telemetry, or operating costs change, or a project takes this plan over |
 | Related work | [Architecture: Telemetry](../architecture.md#telemetry), [observability guide][guide], [ADR 0017](../adr/0017-observability.md) |
 
@@ -60,6 +60,8 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | INFO | `no account for a good access token; …` | `reason` | [auth.rs] |
 | INFO | `an account was made for a new user of …` | `user_id`, `issuer` | [provider.rs] |
 | WARN | `refused a new user of the identity provider, whose token does not say whether their address is confirmed: …` | `issuer` | [provider.rs] |
+| INFO | `too many attempts: refused` | `flow` | [attempts.rs][identity attempts] |
+| INFO | `change recorded`: a copy of each record of a change to who may do what, once it is saved | `change.id`, `actor.kind`, `actor.id`, `action`, `resource`, `related`, `principal.id` | [audit.rs] |
 | WARN | `could not fetch the identity provider's keys; …` | `url`, `reason` | [oidc.rs] |
 | WARN | `the identity provider published no keys; …` | `url` | [oidc.rs] |
 | INFO | `notification delivery run` | `sent`, `retrying`, `failed` | [worker.rs] |
@@ -73,6 +75,8 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | WARN | `the job failed; it will be tried again` | `error`, `retry_at` | [finish_job.rs] |
 | ERROR | `the job died; an admin can retry it` | `error`; at claim time also `job.id`, `job.kind` | [finish_job.rs], [claim_jobs.rs] |
 | ERROR | `could not keep a dead job; …` | `error`, `job.id` | [claim_jobs.rs] |
+| WARN | `this release does not know the job's kind, and leaves it for one that does. …`, the first time a worker passes the job over | `job.id`, `job.kind`, `due_at` | [claim_jobs.rs] |
+| WARN | `could not pass over a job of a kind this release does not know; …` | `error`, `job.id`, `job.kind` | [claim_jobs.rs] |
 | ERROR | `claiming jobs failed` | `error` | [jobs.rs] |
 | ERROR | `ending the try failed; …` | `error` | [jobs.rs] |
 | ERROR | `a message on the job queue holds no job; …` | `message.id` | [sqs.rs], [rabbitmq.rs] |
@@ -80,6 +84,12 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | WARN | `RabbitMQ handed out a job before its time: …` | `early_ms` | [rabbitmq.rs] |
 | WARN | `could not remove the content of a file whose record …` | `key`, `error` | [upload_file.rs] |
 | WARN | `could not queue the removal of a deleted file's content; …` | `key`, `error` | [delete_file.rs] |
+| INFO | `user deleted; their data is being erased` | `user.id`, `by` | [delete_user.rs] |
+| WARN | `could not delete the account of a user being erased; …` | `user.id`, `error` | [erase_user_data.rs] |
+| WARN | `could not erase a deleted user's data in a module; …` | `user.id`, `module`, `error` | [erase_user_data.rs] |
+| INFO | `a deleted user's data is erased in every module`, at each pass; after the first, `…; a last pass erases what is still being written` | `user.id`; after the first pass, `last_pass_at` | [erase_user_data.rs] |
+| INFO | `deleted rows kept past their retention period`, when a sweep deleted any | how many, for each table: `identity.refresh_tokens`, `identity.one_time_tokens`, `identity.client_secrets`, `notifications.notifications`, `jobs.dead_jobs` | [retention.rs] |
+| ERROR | `deleting rows past their retention period failed` | `module`, `error` | [retention.rs] |
 | WARN | `the cache failed; …`, until INFO `the cache answers again` | `cache` (its variable), `error` | [cache.rs] |
 | WARN | `the feature's rollout cannot be read, …` | `feature`, `error` | [flags.rs] |
 | INFO | `feature rollout set` | `feature`, `everyone`, `percent`, `users` (a count), `by` | [update_feature.rs] |
@@ -126,7 +136,7 @@ The [settings](../guides/observability.md#settings) are checked at startup by [c
 | Passwords and tokens | No | Hashed, and redacted in `Debug`. Only the `x-request-id` header is recorded; `url.path` has no query |
 | Email bodies, with their links | No | Email types leave the body out of `Debug`, and since #32 the `log` transport logs `to` and `subject` only |
 | Connection strings and keys | No | `Endpoint`, `BuiltinAuthConfig`, `MailTransport`, `MailApiConfig`, `EmailApiSettings` and `SentryConfig` redact them in `Debug`. A bad OTLP header, `SENTRY_DSN` or `JOBS_RABBITMQ_URL` is reported by name only |
-| User ids | Yes | `url.path` (`/api/v1/users/{id}`); `user_id` and `by` in two `INFO` events; not the query filters (`ownerId`, `customerId`). Sentry gets event fields, not span fields |
+| User ids | Yes | `url.path` (`/api/v1/users/{id}`); `user_id` and `by` in two `INFO` events, `actor.id` and `principal.id` in `change recorded`, and `user.id` and `by` in the erasure's events; not the query filters (`ownerId`, `customerId`). Sentry gets event fields, not span fields |
 | Email addresses | Rarely | `to` with `MAIL_TRANSPORT=log`; error `details`. `bento grant-role` prints its address to stdout |
 | The caller's address and headers | No | Not recorded; Sentry's `send_default_pii` is off |
 | File names and contents; job payloads | No | Names travel in the query string. Payloads stay in the queue and `jobs.dead_jobs`; a `job.invalid_payload` error can quote a value |
@@ -203,9 +213,9 @@ Probes and `GET /graphql` are left out; a failed GraphQL operation answers 200 a
 
 ## Security signal completeness
 
-- **Recorded:** status codes, 401 and 403 included; token refusals (`DEBUG`); good tokens without an account; new identity provider users; rollout changes with `by`; built-in roles and policies brought in step at startup; each change to who may do what, with who made it, saved in `access.changes` and `identity.changes` and logged as `change recorded` ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)).
+- **Recorded:** status codes, 401 and 403 included; token refusals (`DEBUG`); good tokens without an account; new identity provider users; rollout changes with `by`; built-in roles and policies brought in step at startup; users deleted, with `by`, and the erasure of their data; each change to who may do what, with who made it, saved in `access.changes` and `identity.changes` and logged as `change recorded` ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)).
 - **Not recorded:** refused sign-ins, sign-ups, password resets, reused refresh tokens, and denials as events. The CLI repairs are recorded as the system's changes, without who ran them. Only the host's logs can name the operator, where a project keeps them; no document asks it to. No caller address is kept, so an incident's scope needs the proxy's logs. An attempt refused past its limit is an `INFO` event, `too many attempts: refused`, with its flow alone, and a point of `identity.attempts.refused` ([ADR 0038](../adr/0038-limit-attempts.md)): neither says who, or from where. Limits on other requests are [not included](../architecture.md#not-included-yet).
-- Sampled traces and filtered logs do not suffice for audit. No detection or evidence plan exists ([threat model](threat-model.md), [SECURITY.md](../../SECURITY.md)).
+- Sampled traces and filtered logs do not suffice for audit, and are not the record: the records of changes to who may do what are kept apart from them, in each module's tables, for good, and `change recorded` is a copy for a backend that the database's owner cannot edit ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). No detection or evidence plan exists ([threat model](threat-model.md), [SECURITY.md](../../SECURITY.md)).
 
 ## Completion check
 
@@ -243,3 +253,8 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [delete_file.rs]: ../../modules/files/application/src/delete_file.rs
 [flags.rs]: ../../modules/features/application/src/flags.rs
 [update_feature.rs]: ../../modules/features/application/src/update_feature.rs
+[audit.rs]: ../../shared/kernel/src/audit.rs
+[identity attempts]: ../../modules/identity/application/src/attempts.rs
+[retention.rs]: ../../server/src/retention.rs
+[delete_user.rs]: ../../modules/users/application/src/delete_user.rs
+[erase_user_data.rs]: ../../modules/users/application/src/erase_user_data.rs
