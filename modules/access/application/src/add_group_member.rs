@@ -4,7 +4,7 @@ use access_domain::{
     AccessError, GroupName, GroupRepository, KnownPrincipals,
     authorization::{self, ADD_GROUP_MEMBER},
 };
-use kernel::{Actor, AppError, Authorizer, Clock};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 use uuid::Uuid;
 
 use crate::lookup::existing_group;
@@ -53,9 +53,17 @@ impl AddGroupMember {
         if self.principals.find(member_id).await?.is_none() {
             return Err(AccessError::UnknownPrincipal.into());
         }
-        self.groups
-            .add_member(&group, member_id, self.clock.now())
-            .await
+        let change = Change::new(
+            actor,
+            ADD_GROUP_MEMBER,
+            authorization::group(group.as_str()),
+            self.clock.now(),
+        )
+        .principal(member_id);
+        if self.groups.add_member(&group, member_id, &change).await? {
+            change.trace();
+        }
+        Ok(())
     }
 }
 

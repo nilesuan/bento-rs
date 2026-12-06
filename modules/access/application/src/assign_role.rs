@@ -4,7 +4,7 @@ use access_domain::{
     AccessError, KnownPrincipals, Principal, RoleName, RoleRepository,
     authorization::{self, ASSIGN_ROLE},
 };
-use kernel::{Actor, AppError, Authorizer, Clock};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 
 use crate::lookup::existing_role;
 
@@ -55,9 +55,17 @@ impl AssignRole {
         if self.principals.find(principal.id()).await? != Some(principal) {
             return Err(principal.unknown().into());
         }
-        self.roles
-            .assign(principal.id(), &role, self.clock.now())
-            .await
+        let change = Change::new(
+            actor,
+            ASSIGN_ROLE,
+            authorization::role(role.as_str()),
+            self.clock.now(),
+        )
+        .principal(principal.id());
+        if self.roles.assign(principal.id(), &role, &change).await? {
+            change.trace();
+        }
+        Ok(())
     }
 }
 

@@ -1,26 +1,30 @@
 //! The stores of service accounts and their client secrets: one store
-//! answers both ports, since adding a secret checks its account.
+//! answers both ports, since adding a secret checks its account, and the
+//! record of their changes (ADR 0041).
 
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use identity_domain::{
-    ClientSecret, ClientSecretRepository, IdentityError, ServiceAccount, ServiceAccountRepository,
-    TokenHash,
+    ChangeLog, ClientSecret, ClientSecretRepository, IdentityError, Revocation, ServiceAccount,
+    ServiceAccountRepository, TokenHash,
 };
-use kernel::{AppError, Page, PageRequest, TimeAndId};
-use platform::database::{Database, push_page};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId};
+use platform::database::{Database, list_changes, push_page, record_change};
 use sqlx::QueryBuilder;
 use uuid::Uuid;
+
+/// Where the module records its changes.
+const CHANGES: &str = "identity.changes";
 
 /// A service account's place in the list: when it was created, then its id.
 fn sort_key(account: &ServiceAccount) -> TimeAndId {
     TimeAndId::new(account.created_at(), account.id())
 }
 
-/// [`ServiceAccountRepository`] and [`ClientSecretRepository`] kept in
-/// memory.
+/// [`ServiceAccountRepository`], [`ClientSecretRepository`] and
+/// [`ChangeLog`] kept in memory.
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryServiceAccountStore {
     state: Arc<Mutex<State>>,
@@ -30,6 +34,20 @@ pub struct InMemoryServiceAccountStore {
 struct State {
     accounts: Vec<ServiceAccount>,
     secrets: Vec<ClientSecret>,
+    changes: Vec<Change>,
+}
+
+impl State {
+    /// Records `change`, before the write it records, as Postgres does in
+    /// the write's transaction: a record whose id is taken fails, as the
+    /// primary key does there, and the write must not then happen.
+    fn record(&mut self, change: &Change) -> Result<(), AppError> {
+        if self.changes.iter().any(|recorded| recorded.id == change.id) {
+            return Err(AppError::internal("a change with this id is recorded"));
+        }
+        self.changes.push(change.clone());
+        Ok(())
+    }
 }
 
 impl InMemoryServiceAccountStore {
@@ -40,7 +58,7 @@ impl InMemoryServiceAccountStore {
 
 #[async_trait]
 impl ServiceAccountRepository for InMemoryServiceAccountStore {
-    async fn insert(&self, account: &ServiceAccount) -> Result<(), AppError> {
+    async fn insert(&self, account: &ServiceAccount, change: &Change) -> Result<(), AppError> {
         let mut state = self.state();
         if state
             .accounts
@@ -49,6 +67,7 @@ impl ServiceAccountRepository for InMemoryServiceAccountStore {
         {
             return Err(IdentityError::ServiceAccountNameTaken.into());
         }
+        state.record(change)?;
         state.accounts.push(account.clone());
         Ok(())
     }
@@ -67,20 +86,23 @@ impl ServiceAccountRepository for InMemoryServiceAccountStore {
         page.read(self.state().accounts.iter().cloned(), sort_key)
     }
 
-    async fn delete(&self, id: Uuid) -> Result<bool, AppError> {
+    async fn delete(&self, id: Uuid, change: &Change) -> Result<bool, AppError> {
         let mut state = self.state();
-        let before = state.accounts.len();
+        if !state.accounts.iter().any(|account| account.id() == id) {
+            return Ok(false);
+        }
+        state.record(change)?;
         state.accounts.retain(|account| account.id() != id);
         state
             .secrets
             .retain(|secret| secret.service_account_id() != id);
-        Ok(state.accounts.len() < before)
+        Ok(true)
     }
 }
 
 #[async_trait]
 impl ClientSecretRepository for InMemoryServiceAccountStore {
-    async fn insert(&self, secret: &ClientSecret, now: DateTime<Utc>) -> Result<(), AppError> {
+    async fn insert(&self, secret: &ClientSecret, change: &Change) -> Result<(), AppError> {
         let mut state = self.state();
         let account = secret.service_account_id();
         if !state.accounts.iter().any(|known| known.id() == account) {
@@ -89,7 +111,7 @@ impl ClientSecretRepository for InMemoryServiceAccountStore {
         let working = state
             .secrets
             .iter()
-            .filter(|other| other.service_account_id() == account && other.works_at(now))
+            .filter(|other| other.service_account_id() == account && other.works_at(change.at))
             .count();
         if working >= ClientSecret::MAX_WORKING {
             return Err(IdentityError::TooManyClientSecrets.into());
@@ -101,6 +123,7 @@ impl ClientSecretRepository for InMemoryServiceAccountStore {
         {
             return Err(AppError::internal("duplicate client secret hash"));
         }
+        state.record(change)?;
         state.secrets.push(secret.clone());
         Ok(())
     }
@@ -136,13 +159,20 @@ impl ClientSecretRepository for InMemoryServiceAccountStore {
         &self,
         service_account_id: Uuid,
         secret_id: Uuid,
-        at: DateTime<Utc>,
-    ) -> Result<bool, AppError> {
+        change: &Change,
+    ) -> Result<Revocation, AppError> {
         let mut state = self.state();
-        let secret = state.secrets.iter_mut().find(|secret| {
+        let Some(index) = state.secrets.iter().position(|secret| {
             secret.id() == secret_id && secret.service_account_id() == service_account_id
-        });
-        Ok(secret.map(|secret| secret.revoke(at)).is_some())
+        }) else {
+            return Ok(Revocation::Unknown);
+        };
+        if state.secrets[index].revoked_at().is_some() {
+            return Ok(Revocation::AlreadyRevoked);
+        }
+        state.record(change)?;
+        state.secrets[index].revoke(change.at);
+        Ok(Revocation::Revoked)
     }
 
     async fn record_use(&self, secret_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
@@ -174,8 +204,29 @@ impl ClientSecretRepository for InMemoryServiceAccountStore {
     }
 }
 
-/// [`ServiceAccountRepository`] and [`ClientSecretRepository`] over
-/// `identity.service_accounts` and `identity.client_secrets`.
+#[async_trait]
+impl ChangeLog for InMemoryServiceAccountStore {
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError> {
+        // Newest first, in Postgres's order.
+        let state = self.state();
+        page.read(
+            state
+                .changes
+                .iter()
+                .filter(|change| filter.matches(change))
+                .cloned(),
+            Change::sort_key,
+        )
+    }
+}
+
+/// [`ServiceAccountRepository`], [`ClientSecretRepository`] and
+/// [`ChangeLog`] over `identity.service_accounts`,
+/// `identity.client_secrets` and `identity.changes`.
 #[derive(Debug, Clone)]
 pub struct PgServiceAccountStore {
     db: Database,
@@ -234,7 +285,8 @@ impl TryFrom<SecretRow> for ClientSecret {
 
 #[async_trait]
 impl ServiceAccountRepository for PgServiceAccountStore {
-    async fn insert(&self, account: &ServiceAccount) -> Result<(), AppError> {
+    async fn insert(&self, account: &ServiceAccount, change: &Change) -> Result<(), AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         sqlx::query(
             "INSERT INTO identity.service_accounts (id, name, description, created_at) \
              VALUES ($1, $2, $3, $4)",
@@ -243,7 +295,7 @@ impl ServiceAccountRepository for PgServiceAccountStore {
         .bind(account.name())
         .bind(account.description())
         .bind(account.created_at())
-        .execute(self.db.writer())
+        .execute(&mut *tx)
         .await
         .map_err(|err| {
             let taken = err
@@ -255,7 +307,8 @@ impl ServiceAccountRepository for PgServiceAccountStore {
                 AppError::internal(err)
             }
         })?;
-        Ok(())
+        record_change(&mut tx, CHANGES, change).await?;
+        tx.commit().await.map_err(AppError::internal)
     }
 
     async fn find(&self, id: Uuid) -> Result<Option<ServiceAccount>, AppError> {
@@ -287,20 +340,27 @@ impl ServiceAccountRepository for PgServiceAccountStore {
         Ok(page.page(accounts, sort_key))
     }
 
-    async fn delete(&self, id: Uuid) -> Result<bool, AppError> {
+    async fn delete(&self, id: Uuid, change: &Change) -> Result<bool, AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         // Its secrets go with it: ON DELETE CASCADE.
         let deleted = sqlx::query("DELETE FROM identity.service_accounts WHERE id = $1")
             .bind(id)
-            .execute(self.db.writer())
+            .execute(&mut *tx)
             .await
-            .map_err(AppError::internal)?;
-        Ok(deleted.rows_affected() > 0)
+            .map_err(AppError::internal)?
+            .rows_affected()
+            > 0;
+        if deleted {
+            record_change(&mut tx, CHANGES, change).await?;
+        }
+        tx.commit().await.map_err(AppError::internal)?;
+        Ok(deleted)
     }
 }
 
 #[async_trait]
 impl ClientSecretRepository for PgServiceAccountStore {
-    async fn insert(&self, secret: &ClientSecret, now: DateTime<Utc>) -> Result<(), AppError> {
+    async fn insert(&self, secret: &ClientSecret, change: &Change) -> Result<(), AppError> {
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         // Locking the account makes inserts for it wait for each other, so
         // that each counts the secrets of the one before.
@@ -318,7 +378,7 @@ impl ClientSecretRepository for PgServiceAccountStore {
              WHERE service_account_id = $1 AND revoked_at IS NULL AND expires_at > $2",
         )
         .bind(secret.service_account_id())
-        .bind(now)
+        .bind(change.at)
         .fetch_one(&mut *tx)
         .await
         .map_err(AppError::internal)?;
@@ -341,6 +401,7 @@ impl ClientSecretRepository for PgServiceAccountStore {
         .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
+        record_change(&mut tx, CHANGES, change).await?;
         tx.commit().await.map_err(AppError::internal)
     }
 
@@ -384,19 +445,40 @@ impl ClientSecretRepository for PgServiceAccountStore {
         &self,
         service_account_id: Uuid,
         secret_id: Uuid,
-        at: DateTime<Utc>,
-    ) -> Result<bool, AppError> {
+        change: &Change,
+    ) -> Result<Revocation, AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         let revoked = sqlx::query(
-            "UPDATE identity.client_secrets SET revoked_at = COALESCE(revoked_at, $3) \
-             WHERE id = $1 AND service_account_id = $2",
+            "UPDATE identity.client_secrets SET revoked_at = $3 \
+             WHERE id = $1 AND service_account_id = $2 AND revoked_at IS NULL",
         )
         .bind(secret_id)
         .bind(service_account_id)
-        .bind(at)
-        .execute(self.db.writer())
+        .bind(change.at)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::internal)?
+        .rows_affected()
+            > 0;
+        if revoked {
+            record_change(&mut tx, CHANGES, change).await?;
+            tx.commit().await.map_err(AppError::internal)?;
+            return Ok(Revocation::Revoked);
+        }
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM identity.client_secrets \
+             WHERE id = $1 AND service_account_id = $2)",
+        )
+        .bind(secret_id)
+        .bind(service_account_id)
+        .fetch_one(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        Ok(revoked.rows_affected() > 0)
+        Ok(if exists {
+            Revocation::AlreadyRevoked
+        } else {
+            Revocation::Unknown
+        })
     }
 
     async fn record_use(&self, secret_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
@@ -432,5 +514,17 @@ impl ClientSecretRepository for PgServiceAccountStore {
         .await
         .map_err(AppError::internal)?;
         Ok(deleted.rows_affected())
+    }
+}
+
+#[async_trait]
+impl ChangeLog for PgServiceAccountStore {
+    // From the reader: a list may lag a moment behind the writes.
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError> {
+        list_changes(self.db.reader(), CHANGES, filter, &page).await
     }
 }

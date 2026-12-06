@@ -17,6 +17,7 @@ mod detach_user_policy;
 mod get_policy;
 mod grants;
 mod install_built_ins;
+mod list_changes;
 mod list_group_members;
 mod list_groups;
 mod list_policies;
@@ -36,7 +37,8 @@ mod view;
 use std::sync::Arc;
 
 use access_domain::{
-    Catalog, GroupRepository, KnownPrincipals, PolicyRepository, PolicySource, RoleRepository,
+    Catalog, ChangeLog, GroupRepository, KnownPrincipals, PolicyRepository, PolicySource,
+    RoleRepository,
 };
 use kernel::{Authorizer, Clock};
 
@@ -56,6 +58,7 @@ pub use detach_user_policy::DetachUserPolicy;
 pub use get_policy::GetPolicy;
 pub use grants::AccessGrantsService;
 pub use install_built_ins::{InstallBuiltIns, InstalledBuiltIns};
+pub use list_changes::ListChanges;
 pub use list_group_members::ListGroupMembers;
 pub use list_groups::ListGroups;
 pub use list_policies::ListPolicies;
@@ -85,6 +88,8 @@ pub struct AccessPorts {
     pub source: Arc<dyn PolicySource>,
     /// Which users and service accounts exist.
     pub principals: Arc<dyn KnownPrincipals>,
+    /// The records of the changes that the repositories saved.
+    pub changes: Arc<dyn ChangeLog>,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -121,6 +126,7 @@ pub struct AccessUseCases {
     pub attach_user_policy: AttachUserPolicy,
     pub detach_user_policy: DetachUserPolicy,
     pub list_user_policies: ListUserPolicies,
+    pub list_changes: ListChanges,
 }
 
 impl AccessUseCases {
@@ -133,6 +139,7 @@ impl AccessUseCases {
             groups,
             source,
             principals,
+            changes,
             clock,
         } = ports;
         let catalog = Arc::new(catalog);
@@ -153,10 +160,10 @@ impl AccessUseCases {
                 catalog,
                 clock.clone(),
             ),
-            delete_policy: DeletePolicy::new(authorizer.clone(), policies.clone()),
+            delete_policy: DeletePolicy::new(authorizer.clone(), policies.clone(), clock.clone()),
             list_roles: ListRoles::new(authorizer.clone(), roles.clone()),
-            put_role: PutRole::new(authorizer.clone(), roles.clone()),
-            delete_role: DeleteRole::new(authorizer.clone(), roles.clone()),
+            put_role: PutRole::new(authorizer.clone(), roles.clone(), clock.clone()),
+            delete_role: DeleteRole::new(authorizer.clone(), roles.clone(), clock.clone()),
             attach_role_policy: AttachRolePolicy::new(
                 authorizer.clone(),
                 roles.clone(),
@@ -167,6 +174,7 @@ impl AccessUseCases {
                 authorizer.clone(),
                 roles.clone(),
                 policies.clone(),
+                clock.clone(),
             ),
             assign_role: AssignRole::new(
                 authorizer.clone(),
@@ -174,15 +182,15 @@ impl AccessUseCases {
                 principals.clone(),
                 clock.clone(),
             ),
-            revoke_role: RevokeRole::new(authorizer.clone(), roles.clone()),
+            revoke_role: RevokeRole::new(authorizer.clone(), roles.clone(), clock.clone()),
             list_user_roles: ListUserRoles::new(
                 authorizer.clone(),
                 roles.clone(),
                 principals.clone(),
             ),
             list_groups: ListGroups::new(authorizer.clone(), groups.clone()),
-            put_group: PutGroup::new(authorizer.clone(), groups.clone()),
-            delete_group: DeleteGroup::new(authorizer.clone(), groups.clone()),
+            put_group: PutGroup::new(authorizer.clone(), groups.clone(), clock.clone()),
+            delete_group: DeleteGroup::new(authorizer.clone(), groups.clone(), clock.clone()),
             list_group_members: ListGroupMembers::new(authorizer.clone(), groups.clone()),
             add_group_member: AddGroupMember::new(
                 authorizer.clone(),
@@ -190,14 +198,23 @@ impl AccessUseCases {
                 principals.clone(),
                 clock.clone(),
             ),
-            remove_group_member: RemoveGroupMember::new(authorizer.clone(), groups.clone()),
+            remove_group_member: RemoveGroupMember::new(
+                authorizer.clone(),
+                groups.clone(),
+                clock.clone(),
+            ),
             assign_group_role: AssignGroupRole::new(
                 authorizer.clone(),
                 groups.clone(),
                 roles.clone(),
                 clock.clone(),
             ),
-            revoke_group_role: RevokeGroupRole::new(authorizer.clone(), groups.clone(), roles),
+            revoke_group_role: RevokeGroupRole::new(
+                authorizer.clone(),
+                groups.clone(),
+                roles,
+                clock.clone(),
+            ),
             attach_group_policy: AttachGroupPolicy::new(
                 authorizer.clone(),
                 groups.clone(),
@@ -208,20 +225,23 @@ impl AccessUseCases {
                 authorizer.clone(),
                 groups.clone(),
                 policies.clone(),
+                clock.clone(),
             ),
             list_user_groups: ListUserGroups::new(authorizer.clone(), groups, principals.clone()),
             attach_user_policy: AttachUserPolicy::new(
                 authorizer.clone(),
                 policies.clone(),
                 principals.clone(),
-                clock,
+                clock.clone(),
             ),
             detach_user_policy: DetachUserPolicy::new(
                 authorizer.clone(),
                 policies.clone(),
                 principals.clone(),
+                clock,
             ),
             list_user_policies: ListUserPolicies::new(authorizer.clone(), policies, principals),
+            list_changes: ListChanges::new(authorizer.clone(), changes),
             authorizer,
         }
     }
@@ -239,9 +259,10 @@ mod testing {
     };
     use access_infrastructure::InMemoryAccessStore;
     use async_trait::async_trait;
-    use chrono::DateTime;
+    use chrono::{DateTime, Utc};
     use kernel::{
-        AccessRequest, Action, Actor, AppError, ConditionKey, Decision, FixedClock, ModuleAccess,
+        AccessRequest, Action, Actor, AppError, Change, Clock, ConditionKey, Decision, FixedClock,
+        ModuleAccess, SystemClock,
     };
     use serde_json::Value;
     use uuid::Uuid;
@@ -268,6 +289,17 @@ mod testing {
         condition_keys: &[CUSTOMER_ID],
         policies: &[],
     };
+
+    /// The record of a change that a test makes on the store itself, as the
+    /// system.
+    pub fn by_system() -> Change {
+        Change::new(
+            &Actor::system(),
+            Action::new("access:Test"),
+            "urn:bento::access:test/*",
+            SystemClock.now(),
+        )
+    }
 
     /// The catalog of the tests, plus `extra`.
     pub fn catalog_with(extra: ModuleAccess) -> Catalog {
@@ -306,6 +338,7 @@ mod testing {
         pub store: InMemoryAccessStore,
         pub use_cases: AccessUseCases,
         principals: Arc<Principals>,
+        now: DateTime<Utc>,
     }
 
     impl Harness {
@@ -321,6 +354,7 @@ mod testing {
                 groups: Arc::new(store.clone()),
                 source: Arc::new(store.clone()),
                 principals: principals.clone(),
+                changes: Arc::new(store.clone()),
                 clock: Arc::new(FixedClock(now)),
             };
             let catalog = Catalog::new([MODULE_ACCESS, USERS, ORDERS]).expect("a valid catalog");
@@ -334,7 +368,13 @@ mod testing {
                 store,
                 use_cases,
                 principals,
+                now,
             }
+        }
+
+        /// The time on the use cases' clock.
+        pub fn now(&self) -> DateTime<Utc> {
+            self.now
         }
 
         /// A signed-in user who exists and was given `roles`.
@@ -437,13 +477,23 @@ mod testing {
 
         /// Creates or replaces a policy, as the system.
         pub async fn put_policy(&self, name: &str, document: Value) -> PolicyView {
+            self.put_policy_as(&Actor::system(), name, document).await
+        }
+
+        /// Creates or replaces a policy, as `actor`.
+        pub async fn put_policy_as(
+            &self,
+            actor: &Actor,
+            name: &str,
+            document: Value,
+        ) -> PolicyView {
             let input = PutPolicyInput {
                 description: String::new(),
                 document,
             };
             self.use_cases
                 .put_policy
-                .execute(&Actor::system(), name, input)
+                .execute(actor, name, input)
                 .await
                 .expect("put the policy")
         }

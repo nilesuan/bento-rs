@@ -1,8 +1,8 @@
 use access_application::{AccessUseCases, Principal};
 use async_graphql::{Context, Object, Result, connection::Connection};
-use kernel::ErrorKind;
+use kernel::{ChangeFilter, ErrorKind};
 use uuid::Uuid;
-use web::{connection, graphql_actor, graphql_error, graphql_page};
+use web::{ChangeDto, connection, graphql_actor, graphql_error, graphql_page};
 
 use crate::dto::{
     GroupDto, MemberDto, PolicyDto, PutGroupRequest, PutPolicyRequest, PutRoleRequest, RoleDto,
@@ -144,6 +144,37 @@ impl AccessQuery {
             .await
             .map_err(graphql_error)?;
         Ok(connection(members))
+    }
+
+    /// Who changed policies, roles and groups, and what users and service
+    /// accounts hold, and when: the newest first, a page at a time, made by
+    /// `actor`, given to or taken from `principal`, or on or linking
+    /// `resource`, when given. Needs `access:ListChanges`.
+    #[allow(clippy::too_many_arguments)] // A filter of three, and a page of four, as GraphQL takes them.
+    async fn access_changes(
+        &self,
+        ctx: &Context<'_>,
+        actor: Option<Uuid>,
+        principal: Option<Uuid>,
+        resource: Option<String>,
+        first: Option<i32>,
+        after: Option<String>,
+        last: Option<i32>,
+        before: Option<String>,
+    ) -> Result<Connection<String, ChangeDto>> {
+        let page = graphql_page(first, after, last, before)?;
+        let filter = ChangeFilter {
+            actor,
+            principal,
+            resource,
+        };
+        let changes = self
+            .use_cases
+            .list_changes
+            .execute(graphql_actor(ctx), &filter, page)
+            .await
+            .map_err(graphql_error)?;
+        Ok(connection(changes))
     }
 }
 

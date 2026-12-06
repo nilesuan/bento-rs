@@ -19,8 +19,11 @@
 //! - [`PageDto`], [`graphql_page`] and [`connection`] read and return the
 //!   pages of a list: a body with the items and their cursors over REST, a
 //!   Relay connection over GraphQL.
+//! - [`ChangeDto`] and [`ChangeQuery`] return and read the records of
+//!   changes to who may do what, which each module that keeps them lists.
 
 mod actor;
+mod change;
 mod costly;
 mod error;
 mod extract;
@@ -28,6 +31,7 @@ mod nullable_int_object;
 mod page;
 
 pub use actor::{CurrentActor, graphql_actor};
+pub use change::{ActorKindDto, ChangeDto, ChangeQuery};
 pub use costly::{Costly, CostlyCalls};
 pub use error::{ApiError, ApiResult, graphql_error, graphql_int, problem};
 pub use extract::{Bytes, Json, Path, Query};
