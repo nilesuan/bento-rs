@@ -10,7 +10,7 @@
 | Version | 0.1 |
 | Last reviewed | 2026-12-05 |
 | Review trigger | When a route, a GraphQL field, a wire type, an error code, authentication, a limit or the compatibility policy changes: at least when `server/schema.graphql`, an `api` crate, `server/src/app.rs`, `server/src/auth.rs` or `shared/web` changes |
-| Related work | [Architecture](../architecture.md); ADRs [0008](../adr/0008-identity-module.md), [0009](../adr/0009-access-module.md), [0015](../adr/0015-identity-providers.md), [0025](../adr/0025-service-accounts.md); [PRD](prd.md), [non-functional requirements](nonfunctional-requirements.md), [threat model](threat-model.md), [known issues](known-issues.md), [technical debt](tech-debt.md); [SECURITY.md](../../SECURITY.md) |
+| Related work | [Architecture](../architecture.md); ADRs [0008](../adr/0008-identity-module.md), [0009](../adr/0009-access-module.md), [0015](../adr/0015-identity-providers.md), [0025](../adr/0025-service-accounts.md), [0038](../adr/0038-limit-attempts.md); [PRD](prd.md), [non-functional requirements](nonfunctional-requirements.md), [threat model](threat-model.md), [known issues](known-issues.md), [technical debt](tech-debt.md); [SECURITY.md](../../SECURITY.md) |
 
 ## Contract identity
 
@@ -20,7 +20,7 @@
 - **Environments and base addresses:** `http://localhost:8080` in development ([README](../../README.md)), and port 8080 in the image ([Dockerfile](../../Dockerfile)). Plain HTTP, so TLS ends in front. No deployed environment is defined ([build and deployment](build-and-deployment.md)).
 - **Compatibility and deprecation policy:** partly defined. Error codes are never changed or reused ([ADR 0006](../adr/0006-one-error-model.md)), and reviewers ask whether a schema diff is "intended, and backward compatible" ([CONTRIBUTING.md](../../CONTRIBUTING.md)). Nothing defines a breaking change, deprecation or `/api/v2`: an [open question](#change-and-verification).
 
-**Each project sets** its document ID, consumers, addresses and compatibility policy, and updates this document for its [configuration](../architecture.md#configuration) (`AUTH_PROVIDER`, `AUTH_JWT_ISSUER` or `AUTH_OIDC_*`, `APP_WEB_URL`, `FILES_MAX_BYTES`, `APP_REQUEST_TIMEOUT_SECS`), built-in policies and modules ([new project](../guides/new-project.md)).
+**Each project sets** its document ID, consumers, addresses and compatibility policy, and updates this document for its [configuration](../architecture.md#configuration) (`AUTH_PROVIDER`, `AUTH_JWT_ISSUER` or `AUTH_OIDC_*`, `AUTH_LIMIT_*`, `APP_WEB_URL`, `FILES_MAX_BYTES`, `APP_REQUEST_TIMEOUT_SECS`), built-in policies and modules ([new project](../guides/new-project.md)).
 
 ## Operations
 
@@ -46,13 +46,13 @@ The third column is the action that the use case asks for ([what they may do](..
 
 | Route | GraphQL | Who may call | Success | Notable errors |
 |---|---|---|---|---|
-| `POST /auth/sign-up` | `signUp` | Public | 201 session | 409 `users.email_taken`; 422 `identity.weak_password`, `users.invalid_email`, `users.invalid_name` |
-| `POST /auth/sign-in` | `signIn` | Public | 200 session | 401 `identity.invalid_credentials` |
+| `POST /auth/sign-up` | `signUp` | Public | 201 session | 409 `users.email_taken`; 422 `identity.weak_password`, `users.invalid_email`, `users.invalid_name`; 429 `identity.too_many_attempts` |
+| `POST /auth/sign-in` | `signIn` | Public | 200 session | 401 `identity.invalid_credentials`; 429 `identity.too_many_attempts` |
 | `POST /auth/refresh` | `refreshSession` | Public | 200 session | 401 `identity.invalid_refresh_token` |
 | `POST /auth/sign-out` | `signOut` | Public | 204, even for an unknown token. The session's access tokens stop at once | — |
 | `POST /auth/verify-email` | `verifyEmail` | Public | 204 | 422 `identity.invalid_link` |
-| `POST /auth/resend-verification` | `resendEmailVerification` | Signed in | 204 | — |
-| `POST /auth/request-password-reset` | `requestPasswordReset` | Public | 202, account or not | — |
+| `POST /auth/resend-verification` | `resendEmailVerification` | Signed in | 204 | 429 `identity.too_many_attempts` |
+| `POST /auth/request-password-reset` | `requestPasswordReset` | Public | 202, account or not | 429 `identity.too_many_attempts`, account or not |
 | `POST /auth/reset-password` | `resetPassword` | Public | 204; ends the user's sessions | 422 `identity.invalid_link`, `identity.weak_password` |
 
 ### Service accounts
@@ -61,7 +61,7 @@ The third column is the action that the use case asks for ([what they may do](..
 
 | Route | GraphQL | Who may call | Success | Notable errors |
 |---|---|---|---|---|
-| `POST /auth/token` | — | A service account, with its id and a client secret | 200 `{access_token, token_type, expires_in}`, with `no-store` | OAuth's, below |
+| `POST /auth/token` | — | A service account, with its id and a client secret | 200 `{access_token, token_type, expires_in}`, with `no-store` | OAuth's, below; 429 `temporarily_unavailable` |
 | `GET /service-accounts` | `serviceAccounts` | `identity:ListServiceAccounts` | 200 page | — |
 | `POST /service-accounts` | `createServiceAccount` | `identity:CreateServiceAccount` | 201 | 409 `identity.service_account_name_taken`; 422 `identity.invalid_service_account_name`, `identity.invalid_description` |
 | `GET /service-accounts/{id}` | `serviceAccount` | `identity:GetServiceAccount` (self) | 200 | 404 `identity.unknown_service_account` |
@@ -81,6 +81,7 @@ The third column is the action that the use case asks for ([what they may do](..
 | `unsupported_grant_type` | 400 | The grant is not `client_credentials` |
 | `invalid_scope` | 400 | A `scope` was sent: policies decide what the token allows |
 | `invalid_client` | 401, with `WWW-Authenticate: Basic realm="bento"` | No credentials, an unknown client id, or a wrong, expired or revoked secret. The answer does not say which |
+| `temporarily_unavailable` | 429, with `Retry-After` in seconds | The caller's address asked for more tokens than `AUTH_LIMIT_TOKEN_PER_ADDRESS` allows in the window, whatever the credentials ([ADR 0038](../adr/0038-limit-attempts.md)). RFC 6749 names no token-endpoint error for it; this is its word at the authorization endpoint |
 
 ### Users
 
@@ -217,15 +218,16 @@ N/A: no events, webhooks or GraphQL subscriptions (`EmptySubscription` in [graph
 | GraphQL costly fields | One per HTTP request, across aliases and a batch's operations: `signUp`, `signIn`, `resendEmailVerification`, `requestPasswordReset` and `resetPassword` | A field error, `BAD_USER_INPUT`, reason `graphql.too_many_costly_fields` |
 | GraphQL depth and complexity | 10 and 1,000 per operation, introspection included ([graphql.rs](../../server/src/graphql.rs)) | An error without extensions |
 | Request time | `APP_REQUEST_TIMEOUT_SECS`, 30 seconds by default | 503, empty body |
+| Attempts, with built-in accounts | In a window of `AUTH_LIMIT_WINDOW_SECS`, 15 minutes by default, from a key's first attempt: sign-ins 50 per address and 10 per email; sign-ups 20 per address; reset links 10 per address and 3 per email; new verification links 10 per address and 3 per user; tokens 300 per address. An address is an IPv4 address or an IPv6 /64; an email counts whether or not an account has it. REST and GraphQL count together. A refused attempt counts nothing ([ADR 0038](../adr/0038-limit-attempts.md)) | 429 `identity.too_many_attempts` with `Retry-After`; GraphQL `TOO_MANY_REQUESTS` with `retryAfter`; at the token endpoint, OAuth's `temporarily_unavailable` |
 | Input, in each module's `domain` crate | Email address up to 254 bytes. User name 1 to 100 characters, password 12 to 128, file name 1 to 255, media type up to 255, role name 1 to 63, service account name 1 to 63, policy name 1 to 128, description up to 1,000, a client secret's life 1 to 365 days (90 by default), two working client secrets per service account; the crates set the characters allowed. No text takes a control character, and so no NUL, except that a description may hold line breaks and tabs; an email address also refuses `<>"(),;:[]\`, which could give it a display name or a second address. Policy document 16,384 bytes ([document.rs](../../modules/access/domain/src/document.rs)); rollout 1,000 users ([rollout.rs](../../modules/features/domain/src/rollout.rs)) | 422, the module's code |
 
-No rate limits ([KI-02](known-issues.md)) and no CORS headers ([KI-03](known-issues.md)): both are [not included yet](../architecture.md#not-included-yet).
+No rate limits beyond the attempts above, which fixed [KI-02](known-issues.md), and no CORS headers ([KI-03](known-issues.md)): both are [not included yet](../architecture.md#not-included-yet).
 
 ### Idempotency and retries
 
 No route reads an `Idempotency-Key` header.
 
-- **Safe to repeat:** every `GET` and GraphQL query; `PUT` of a policy, role or rollout; attach, detach, assign, revoke, revoking a client secret, and sign-out (204 again); sign-in (another session), and the token endpoint (another access token); resending verification and requesting a password reset (maybe another email).
+- **Safe to repeat:** every `GET` and GraphQL query; `PUT` of a policy, role or rollout; attach, detach, assign, revoke, revoking a client secret, and sign-out (204 again); sign-in (another session), and the token endpoint (another access token); resending verification and requesting a password reset (maybe another email). Each repeat of these four counts against their [limits](#limits), as a repeated sign-up does.
 - **Safe, with another answer:** a second delete of a policy, role, file, service account or dead job, or retry of a dead job, gets 404, a second creation of a service account 409 `identity.service_account_name_taken`, and a second cancel 409 `orders.already_cancelled`. Either means it was done.
 - **Not safe:** verifying an email or resetting a password (422 `identity.invalid_link`: sign in to find out; a reset saves the password and ends every session in one transaction, so if the new password signs in, the reset is complete); refreshing (a reuse revokes the session: refresh once at a time); sign-up (409: sign in instead); placing an order, reordering and uploading; creating a client secret (another secret: list first, and revoke the one that was not stored). Lists may lag behind writes, so an item missing from one does not prove that the write failed: list again once longer than the replicas lag has passed, and only then send the write again.
 - After a 500 or the timeout's 503, a write may have taken effect: the timeout does not undo what was committed.
@@ -235,6 +237,7 @@ No route reads an `Idempotency-Key` header.
 - Lists may lag behind writes when they read from a replica ([databases](../architecture.md#databases-and-caches-per-module)).
 - Access tokens this server signs stop at once when their session ends, at sign-out, a password reset or a reused refresh token, when the client secret that bought them is revoked, and when their service account is deleted. A revoked token gets the 401 of an expired one ([ADR 0026](../adr/0026-revoke-access-tokens.md)). There are two exceptions. A token without `sid`, signed by an instance of an earlier release during the rollout, stops only when it expires or its principal is deleted. And with more than one instance, a token stops at once everywhere only when they share a cache server; without one, only on the instance that revoked it ([KI-20](known-issues.md)). A provider's tokens work until they expire ([tokens are not revoked](../guides/use-an-identity-provider.md#tokens-are-not-revoked)).
 - A request with an access token that this server signed, unexpired, fails with 500 while the list of revoked tokens cannot be read, rather than let a revoked token in. A token that is forged, expired, or claims a life over an hour gets its 401 without asking the list, and a provider's token never asks it. Requests without a token, signing in and refreshing among them, are not affected, except a refresh with a token revoked in the last hour, which lists its session again and fails with 500 too.
+- The counts of attempts live on the same cache server. While it cannot be reached, signing in, signing up, asking for a reset or verification link and asking for a token fail with 500, rather than go unlimited ([ADR 0038](../adr/0038-limit-attempts.md)). With more than one instance and no cache server, each instance counts on its own, and a caller gets each limit once per instance.
 - After a restart of an instance that keeps the list in memory, or once its Redis has lost its data, every access token issued before gets one 401, and the client refreshes.
 - Sign-up is not one transaction: if it fails after creating the user, a repeat gets 409, and a password reset repairs the account ([sign_up.rs](../../modules/identity/application/src/sign_up.rs)).
 - Role, policy and rollout changes apply from the next request. Emails may arrive twice ([notifications](../architecture.md#notifications)).
@@ -254,6 +257,7 @@ No route reads an `Idempotency-Key` header.
 | 422 `page.invalid_cursor`, `page.invalid_limit` | A bad cursor, both directions, or a size out of range | Start from the first page, or fix the size | Never unchanged |
 | 422 `identity.invalid_link` | The emailed token is unknown, expired or used | Ask for a new link | Never with that token |
 | 413 `request.too_large` | The body is over the limit | Send less | Never unchanged |
+| 429 `identity.too_many_attempts`; GraphQL `TOO_MANY_REQUESTS`; `temporarily_unavailable` from `/auth/token` | The caller's address, or the email or user it aimed at, was tried too often ([limits](#limits)) | Tell the user to wait; do not repeat at once | After `Retry-After`, or `extensions.retryAfter`, seconds |
 | 401 `authentication.required` | No token, or a refused one | Refresh, or get a new token from the provider, and repeat once; then sign in | With a new token |
 | 401 `identity.invalid_credentials`, `identity.invalid_refresh_token` | A wrong address or password; a refresh token unknown, expired, revoked or used | Ask the user again; for a refresh token, sign in | With other input |
 | 403 `authorization.denied` | No policy allows it, or one denies it; `detail` names the action and resource | Do not repeat; an admin can change the caller's roles | After that |
@@ -267,7 +271,7 @@ No route reads an `Idempotency-Key` header.
 | 400 or 401 from `/auth/token`: `invalid_request`, `unsupported_grant_type`, `invalid_scope`, `invalid_client` | OAuth's errors ([service accounts](#service-accounts)) | Fix the request; for `invalid_client`, check the stored secret and alert a person | Never unchanged |
 | 409 `orders.already_cancelled`, `access.built_in_*`, `access.policy_in_use` | The state forbids the change | Read it. Detach a policy before deleting it; built-ins cannot change | After the state changes |
 | 409 `access.changed_concurrently` | Another request created a role, a policy or a group of the same name at the same moment | Try again: the `PUT` then updates it | At once |
-| 500 `internal`; 503 with an empty body | A bug or an outage, logged with its cause; or the timeout | Repeat a read with backoff; check before repeating a write | With backoff |
+| 500 `internal`; 503 with an empty body | A bug or an outage, logged with its cause; or the timeout. The limited identity flows also answer 500 while their counts cannot be had | Repeat a read with backoff; check before repeating a write | With backoff |
 
 `identity.invalid_token` (401) never reaches clients, and nor does `identity.invalid_client`: the token endpoint answers OAuth's `invalid_client` in its place.
 
@@ -296,6 +300,17 @@ WWW-Authenticate: Bearer error="invalid_token"
 
 { "type": "about:blank", "title": "Unauthorized", "status": 401,
   "detail": "sign in to do this", "code": "authentication.required" }
+```
+
+**A limit: `POST /api/v1/auth/sign-in` at an email tried 10 times in the last 15 minutes.**
+
+```http
+HTTP/1.1 429 Too Many Requests
+Content-Type: application/problem+json
+Retry-After: <seconds>
+
+{ "type": "about:blank", "title": "Too Many Requests", "status": 429,
+  "detail": "too many attempts: wait, then try again", "code": "identity.too_many_attempts" }
 ```
 
 **An OAuth error: `POST /api/v1/auth/token` with a revoked client secret.**

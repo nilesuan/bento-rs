@@ -67,6 +67,7 @@ impl RevokeClientSecret {
 
 #[cfg(test)]
 mod tests {
+    use kernel::Actor;
     use uuid::Uuid;
 
     use crate::testing::Harness;
@@ -97,7 +98,7 @@ mod tests {
         let refused = harness
             .service_accounts
             .issue_service_token
-            .execute(&id.to_string(), &secret.value)
+            .execute(&Actor::anonymous(), &id.to_string(), &secret.value)
             .await;
         assert_eq!(refused.unwrap_err().code(), "identity.invalid_client");
     }
@@ -111,7 +112,7 @@ mod tests {
             let issue = harness.service_accounts.issue_service_token.clone();
             async move {
                 issue
-                    .execute(&id.to_string(), &value)
+                    .execute(&Actor::anonymous(), &id.to_string(), &value)
                     .await
                     .unwrap()
                     .access_token

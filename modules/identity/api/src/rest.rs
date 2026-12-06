@@ -24,7 +24,10 @@ use crate::{
 /// keeps the accounts, each answers 404 `identity.provider_managed`.
 ///
 /// None of the account flows needs an access token, except
-/// `resend-verification`:
+/// `resend-verification`. Sign-up, sign-in, the two that send an email and
+/// the token endpoint count their attempts, and answer 429
+/// `identity.too_many_attempts` with `Retry-After` past their limits
+/// (ADR 0038):
 ///
 /// - `POST /api/v1/auth/sign-up` creates an account and signs in (201)
 /// - `POST /api/v1/auth/sign-in` starts a session
@@ -101,24 +104,26 @@ fn tokens(status: StatusCode, session: Session) -> Response {
 
 async fn sign_up(
     State(use_cases): State<IdentityUseCases>,
+    CurrentActor(actor): CurrentActor,
     Json(request): Json<SignUpRequest>,
 ) -> ApiResult<Response> {
     let session = use_cases
         .accounts()?
         .sign_up
-        .execute(request.into())
+        .execute(&actor, request.into())
         .await?;
     Ok(tokens(StatusCode::CREATED, session))
 }
 
 async fn sign_in(
     State(use_cases): State<IdentityUseCases>,
+    CurrentActor(actor): CurrentActor,
     Json(request): Json<SignInRequest>,
 ) -> ApiResult<Response> {
     let session = use_cases
         .accounts()?
         .sign_in
-        .execute(request.into())
+        .execute(&actor, request.into())
         .await?;
     Ok(tokens(StatusCode::OK, session))
 }
@@ -173,12 +178,13 @@ async fn resend_verification(
 
 async fn request_password_reset(
     State(use_cases): State<IdentityUseCases>,
+    CurrentActor(actor): CurrentActor,
     Json(request): Json<EmailRequest>,
 ) -> ApiResult<StatusCode> {
     use_cases
         .accounts()?
         .request_password_reset
-        .execute(&request.email)
+        .execute(&actor, &request.email)
         .await?;
     Ok(StatusCode::ACCEPTED)
 }

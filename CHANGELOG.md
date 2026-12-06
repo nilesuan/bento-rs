@@ -143,6 +143,15 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 - **The image has no OpenSSL** (#33, [ADR 0035](docs/adr/0035-image-without-openssl.md)): it runs on `gcr.io/distroless/base-nossl-debian13:nonroot`, with libgcc copied from the build stage, in place of `cc-debian13`. bento speaks TLS with rustls and never used OpenSSL. `cc-debian13` carried `libssl3t64` 3.5.9, whose high vulnerabilities Debian fixed in 3.5.10, so every image build failed its scan until distroless published a new image. A project made from an earlier commit copies the `Dockerfile`, and the step "Start the binary" of `.github/workflows/ci.yml` and `release.yml`, which fails an image whose binary cannot find a library; if it added a crate that links OpenSSL or libstdc++, it copies that library into the image the same way, or stays on `cc`.
 
+- **Attempts at the account flows and the token endpoint are limited** ([ADR 0038](docs/adr/0038-limit-attempts.md)) ([KI-02](docs/product/known-issues.md)): sign-in, sign-up, asking for a password reset or a new verification link, and asking for a token count against the caller's address (an IPv4 address, or an IPv6 /64), and sign-in, the reset and the link also against the email or user they aim at, in a window of 15 minutes from the first attempt. Past a limit, REST answers 429 `identity.too_many_attempts` with `Retry-After`, GraphQL `TOO_MANY_REQUESTS` with `extensions.retryAfter`, and the token endpoint 429 `temporarily_unavailable`, in OAuth's form. The limits are on by default, and set by `AUTH_LIMIT_WINDOW_SECS` and eight `AUTH_LIMIT_*` counts, where `0` turns one off. The counts are kept under keyed hashes on the identity module's cache server, or in memory without one; while that server cannot be reached, these flows fail with 500 rather than go unlimited, where before signing in still worked. Refusals are counted in `identity.attempts.refused`, by flow. Behind a proxy, `APP_CLIENT_IP_HEADER` must be set, or every caller shares the proxy's limits. A project made from an earlier commit copies:
+  - `ErrorKind::TooManyRequests`, `AppError::too_many_requests` and `AppError::retry_after` in `shared/kernel/src/error.rs`, and the 429, `Retry-After`, `TOO_MANY_REQUESTS`, `retryAfter` and `retry_after_secs` in `shared/web/src/error.rs`, exported from its `lib.rs`; a `match` of its own on `ErrorKind` gets the new arm;
+  - `hmac` in the root `Cargo.toml` and `modules/identity/domain/Cargo.toml`, `modules/identity/domain/src/attempts.rs`, and `IdentityError::TooManyAttempts` in its `error.rs`;
+  - `modules/identity/application/src/attempts.rs`, the `attempts` port of `IdentityPorts`, the `AttemptLimits` that `IdentityUseCases::new`, `AccountUseCases::new` and `ServiceAccountUseCases::new` take, and the count at the start of `SignIn`, `SignUp`, `RequestPasswordReset`, `ResendEmailVerification` and `IssueServiceToken`, which now take `&Actor`;
+  - `modules/identity/infrastructure/src/attempts.rs`, and its checks in `tests/contract.rs`;
+  - the actor that `rest.rs`, `graphql.rs` and `oauth.rs` in `modules/identity/api/src` pass, and the 429 of `oauth.rs`;
+  - `AttemptLimitsConfig` in `shared/platform/src/config.rs`, the `AUTH_LIMIT_*` lines of `.env.example`, `server/src/attempts.rs`, and in `server/src/modules.rs` the `attempts` of `Authentication::Builtin` and of `Adapters`, chosen with `attempt_limiter` and wrapped in `CountedAttempts`;
+  - then it runs `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema`, since the mutations' descriptions changed. (#PR)
+
 ### Required action
 
 None: this is the first release. To start a project, create a repository from the template and follow the [new project guide](docs/guides/new-project.md).
@@ -151,7 +160,6 @@ None: this is the first release. To start a project, create a repository from th
 
 | Issue | Affected | Workaround | Tracking |
 |---|---|---|---|
-| Nothing limits how often a caller may sign in, sign up or ask for an email | Projects that expose the API | Limit requests per address in a gateway or proxy | [KI-02](docs/product/known-issues.md) |
 | Old rows are kept: sent and failed emails with their addresses, used tokens, dead jobs | Projects that hold real users' data | Restrict access to the tables, and delete old rows on a schedule | [KI-05](docs/product/known-issues.md) |
 
 The full list is in [known issues](docs/product/known-issues.md).

@@ -92,7 +92,10 @@ impl IdentityQuery {
 /// provider keeps the accounts, each fails with `identity.provider_managed`.
 ///
 /// The fields that hash or check a password, or send an email, are
-/// [`Costly`]: an HTTP request runs one of them, as over REST.
+/// [`Costly`]: an HTTP request runs one of them, as over REST. Each counts
+/// as one attempt, held to the same limits as over REST: past them, it
+/// fails with `TOO_MANY_REQUESTS`, `identity.too_many_attempts` and
+/// `retryAfter`, the seconds to wait (ADR 0038).
 pub struct IdentityMutation {
     use_cases: IdentityUseCases,
 }
@@ -114,24 +117,28 @@ impl IdentityMutation {
 #[Object]
 impl IdentityMutation {
     /// Creates an account and signs in. Emails a link to confirm the address.
+    /// Fails with `TOO_MANY_REQUESTS` when the caller's address has signed
+    /// up too often: `retryAfter` says how many seconds to wait.
     #[graphql(guard = "Costly")]
-    async fn sign_up(&self, input: SignUpRequest) -> Result<SessionDto> {
+    async fn sign_up(&self, ctx: &Context<'_>, input: SignUpRequest) -> Result<SessionDto> {
         let session = self
             .accounts()?
             .sign_up
-            .execute(input.into())
+            .execute(graphql_actor(ctx), input.into())
             .await
             .map_err(graphql_error)?;
         Ok(session.into())
     }
 
-    /// Starts a session.
+    /// Starts a session. Fails with `TOO_MANY_REQUESTS` when the caller's
+    /// address has tried too often, or this email has been tried too often
+    /// from anywhere: `retryAfter` says how many seconds to wait.
     #[graphql(guard = "Costly")]
-    async fn sign_in(&self, input: SignInRequest) -> Result<SessionDto> {
+    async fn sign_in(&self, ctx: &Context<'_>, input: SignInRequest) -> Result<SessionDto> {
         let session = self
             .accounts()?
             .sign_in
-            .execute(input.into())
+            .execute(graphql_actor(ctx), input.into())
             .await
             .map_err(graphql_error)?;
         Ok(session.into())
@@ -171,7 +178,9 @@ impl IdentityMutation {
     }
 
     /// Emails the signed-in user a new link to confirm their address.
-    /// Always true.
+    /// Always true. Fails with `TOO_MANY_REQUESTS` when the user, or the
+    /// caller's address, has asked too often: `retryAfter` says how many
+    /// seconds to wait.
     #[graphql(guard = "Costly")]
     async fn resend_email_verification(&self, ctx: &Context<'_>) -> Result<bool> {
         self.accounts()?
@@ -184,11 +193,14 @@ impl IdentityMutation {
 
     /// Emails a password-reset link, if a user has this address. Always
     /// true, so that nobody can find out which addresses have accounts.
+    /// Fails with `TOO_MANY_REQUESTS` when this email, or the caller's
+    /// address, has asked too often, whether or not it has an account:
+    /// `retryAfter` says how many seconds to wait.
     #[graphql(guard = "Costly")]
-    async fn request_password_reset(&self, email: String) -> Result<bool> {
+    async fn request_password_reset(&self, ctx: &Context<'_>, email: String) -> Result<bool> {
         self.accounts()?
             .request_password_reset
-            .execute(&email)
+            .execute(graphql_actor(ctx), &email)
             .await
             .map_err(graphql_error)?;
         Ok(true)

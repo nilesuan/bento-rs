@@ -20,6 +20,6 @@ mod page;
 
 pub use actor::{CurrentActor, graphql_actor};
 pub use costly::{Costly, CostlyCalls};
-pub use error::{ApiError, ApiResult, graphql_error};
+pub use error::{ApiError, ApiResult, graphql_error, retry_after_secs};
 pub use extract::{Bytes, Json, Path, Query};
 pub use page::{PageDto, connection, graphql_page};

@@ -203,11 +203,12 @@ sequenceDiagram
   - At most two secrets work at once, so a program can rotate its own: make the next one, switch to it, revoke the old one.
   - Revoking a secret stops the access tokens it bought at once, and deleting a service account stops all of its own.
   - Behind an identity provider there are no service accounts.
+- **Attempts are limited** ([ADR 0038](adr/0038-limit-attempts.md)). Signing in, signing up, asking for a password reset or a new verification link, and asking for a token count against the caller's address (an IPv4 address, or an IPv6 /64), and signing in, the reset and the link also against the account: the email, whether or not an account has it, or the signed-in user. Past a limit, within a window that starts with the first attempt, the use case refuses before it hashes, checks or sends anything: 429 `identity.too_many_attempts` with `Retry-After`, or GraphQL's `TOO_MANY_REQUESTS` with `retryAfter`; the token endpoint answers in OAuth's form, `temporarily_unavailable`. The limits are `AUTH_LIMIT_*` settings ([configuration](#configuration)), on by default. The counts live on the identity module's cache server, beside the list of revoked tokens, or in memory without one, under keyed hashes, never the address or the email. When they cannot be counted, the flows fail with 500 rather than go unlimited.
 - **The caller** is a `kernel::Actor`: anonymous, a user, a service account, or the system, which is for the command line and background jobs and is never built from a request. It also carries the caller's address, from the TCP connection or, behind a proxy, from `APP_CLIENT_IP_HEADER`. `server/src/auth.rs` resolves it and stores it in the request. Handlers take it with `web::CurrentActor`, resolvers with `web::graphql_actor(ctx)`, and pass it to the use case. What belongs to a person, such as placing an order for yourself, takes `actor.require_user()`, which refuses a service account with 403 `authorization.denied`. A missing, invalid or expired token makes the caller anonymous instead of failing the request, so that signing in and refreshing keep working when a client sends a stale token; a 401 then carries `WWW-Authenticate: Bearer error="invalid_token"`, unless the route asks for other credentials, as the token endpoint asks for HTTP Basic. A good token that cannot be given a user, such as a provider's without an email address, ends the request with the reason (`identity.email_required`, 403).
 
 ### What they may do
 
-- **Use cases decide.** Every use case that reads or changes data takes `&Actor` first and asks its `kernel::Authorizer` before it returns or changes anything. Only checking a [feature](#feature-flags) may come first, and loading the resource when policies test its facts. Identity's flows that prove who the caller is, and use cases that only a bridge or the system calls, take no actor ([ADR 0033](adr/0033-who-authorizes.md)). The authorizer is asked so:
+- **Use cases decide.** Every use case that reads or changes data takes `&Actor` first and asks its `kernel::Authorizer` before it returns or changes anything. Only checking a [feature](#feature-flags) may come first, and loading the resource when policies test its facts. Identity's flows that prove who the caller is ask no authorizer: those that are limited take the actor for its address alone ([ADR 0038](adr/0038-limit-attempts.md)), the others no actor. Use cases that only a bridge or the system calls take no actor either ([ADR 0033](adr/0033-who-authorizes.md)). The authorizer is asked so:
   - `authorizer.authorize(actor, &LIST_USERS.on(ALL_USERS))` gives a 401 (`authentication.required`) to anonymous callers and a 403 (`authorization.denied`) to users who may not;
   - `authorizer.authorize_or_hide(actor, &request, UserError::NotFound.into())` for data that belongs to someone: a caller who may not see it gets the resource's own 404, so that nobody can tell another person's data from missing data;
   - `authorizer.authorize_or_hide_unless_readable(actor, &request, read, hidden)` for changing someone's data: a caller who may read it but not change it gets a 403, and anyone else its 404;
@@ -429,6 +430,7 @@ One error type, `kernel::AppError`, flows from ports through use cases to the tr
 | `Conflict` | 409 | `CONFLICT` |
 | `Unauthorized` | 401 | `UNAUTHENTICATED` |
 | `Forbidden` | 403 | `FORBIDDEN` |
+| `TooManyRequests` | 429, with `Retry-After` | `TOO_MANY_REQUESTS`, with `retryAfter` |
 | `Internal` | 500 | `INTERNAL_SERVER_ERROR` |
 
 REST errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details (`application/problem+json`):
@@ -449,6 +451,8 @@ Malformed REST requests are rejected in the same format: `request.invalid_body`,
 
 Two codes come from the kernel and appear everywhere: `authentication.required` (401: sign in first) and `authorization.denied` (403: no policy allows it, or one denies it, as `detail` says). A 401 response carries `WWW-Authenticate: Bearer`.
 
+A caller that tried too often gets `TooManyRequests` (`AppError::too_many_requests`), which carries how long to wait: REST's `Retry-After` header and GraphQL's `extensions.retryAfter` give it in whole seconds, rounded up. Only the identity module's `identity.too_many_attempts` uses it ([ADR 0038](adr/0038-limit-attempts.md)).
+
 ## Telemetry
 
 Code records what happens with `tracing`, in any layer, and `platform::telemetry` sends it where the configuration says ([ADR 0017](adr/0017-observability.md)):
@@ -456,7 +460,7 @@ Code records what happens with `tracing`, in any layer, and `platform::telemetry
 - **OpenTelemetry** sends traces, metrics and logs over OTLP once an endpoint is set;
 - **Sentry** gets errors and panics once `SENTRY_DSN` is set.
 
-Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every request is a server span named after its route (`GET /api/v1/orders/{id}`), which continues the caller's trace. Its duration goes into `http.server.request.duration`. An internal error becomes a Sentry issue, with the request's ID and trace. Each try of a background job is a consumer span, `job <kind>`, in a trace of its own that links to the one that queued the job; its duration goes into `jobs.try.duration`. [guides/observability.md](guides/observability.md) has the settings for each backend.
+Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every request is a server span named after its route (`GET /api/v1/orders/{id}`), which continues the caller's trace. Its duration goes into `http.server.request.duration`. An internal error becomes a Sentry issue, with the request's ID and trace. Each try of a background job is a consumer span, `job <kind>`, in a trace of its own that links to the one that queued the job; its duration goes into `jobs.try.duration`. Each attempt refused past its limit is counted in `identity.attempts.refused`, by `flow`. [guides/observability.md](guides/observability.md) has the settings for each backend.
 
 ## HTTP surface
 
@@ -538,6 +542,8 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 
 Token responses (sign-up, sign-in, refresh, the token endpoint) and new client secrets carry `Cache-Control: no-store` over REST, and every `/graphql` answer does too.
 
+Sign-up, sign-in, resend-verification, request-password-reset and the token endpoint, and the matching GraphQL mutations, answer 429 past their limits ([Who is calling](#who-is-calling)).
+
 ### Lists
 
 A list that grows with use comes a page at a time, newest first, paged by keyset ([ADR 0018](adr/0018-keyset-pagination.md)). A page starts next to an item that a cursor names, never at an offset, so rows added or removed elsewhere do not move it. A deep page reads as few rows as the first.
@@ -560,7 +566,7 @@ A list that grows with use comes a page at a time, newest first, paged by keyset
 
 Middleware, outermost first: a request ID (`x-request-id`, generated when absent and echoed in the response), a span per request, named after its route, that continues the caller's trace, carries the request ID and is measured ([Telemetry](#telemetry)), a timeout (`APP_REQUEST_TIMEOUT_SECS`, answered with 503), and the resolution of the caller from the access token (`server/src/auth.rs`).
 
-`POST /graphql` reads a JSON body of up to 2 MB, axum's default, holding one operation or a batch of up to 10 (`MAX_BATCH` in `server/src/graphql.rs`). Past either limit, or when the body is not a GraphQL request, it answers with a problem response, as REST does: 413 `request.too_large` or `graphql.batch_too_long`, or 422 `request.invalid_body`. The schema limits each operation's depth (10) and complexity (1000). Fields that hash or check a password, or send an email, are guarded with `web::Costly`: the operations of one request share a single such call, so aliases and batches cannot multiply sign-in attempts or emails past a rate limit that counts requests. The schema's SDL is committed as `server/schema.graphql`. A test fails when the code and the file disagree, so every API change is visible in review.
+`POST /graphql` reads a JSON body of up to 2 MB, axum's default, holding one operation or a batch of up to 10 (`MAX_BATCH` in `server/src/graphql.rs`). Past either limit, or when the body is not a GraphQL request, it answers with a problem response, as REST does: 413 `request.too_large` or `graphql.batch_too_long`, or 422 `request.invalid_body`. The schema limits each operation's depth (10) and complexity (1000). Fields that hash or check a password, or send an email, are guarded with `web::Costly`: the operations of one request share a single such call, so aliases and batches cannot multiply sign-in attempts or emails past a rate limit that counts requests. Each such call also counts against the limits on attempts, as over REST ([ADR 0038](adr/0038-limit-attempts.md)). The schema's SDL is committed as `server/schema.graphql`. A test fails when the code and the file disagree, so every API change is visible in review.
 
 ## Configuration
 
@@ -576,12 +582,18 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `APP_PORT` | `8080` | Bind port |
 | `APP_REQUEST_TIMEOUT_SECS` | `30` | Per-request timeout |
 | `APP_WEB_URL` | `http://localhost:3000` | The web app that links in emails point to (`/verify-email?token=…`, `/reset-password?token=…`) |
-| `APP_CLIENT_IP_HEADER` | unset | Behind a reverse proxy, the header it puts the client's address in (`X-Forwarded-For`); the rightmost address is used, with or without a port (`203.0.113.7:51234`, `[2001:db8::1]:51234`). When it holds no address, `request:SourceIp` is unset and a WARN says so. Unset, the caller is the TCP peer. Policies test it as `request:SourceIp`. Set it only when the server can be reached through that proxy alone, and the proxy always sets or appends the header: the server does not check who sent it. One proxy only: behind a chain of two that each append, the rightmost address is the first proxy's, and every client would share it. Have the outer proxy set the header and the inner one pass it on, or the inner one replace it |
+| `APP_CLIENT_IP_HEADER` | unset | Behind a reverse proxy, the header it puts the client's address in (`X-Forwarded-For`); the rightmost address is used, with or without a port (`203.0.113.7:51234`, `[2001:db8::1]:51234`). When it holds no address, `request:SourceIp` is unset and a WARN says so. Unset, the caller is the TCP peer. Policies test it as `request:SourceIp`, and the limits on attempts count by it: unset behind a proxy, every caller shares the proxy's address and its limits. Set it only when the server can be reached through that proxy alone, and the proxy always sets or appends the header: the server does not check who sent it. One proxy only: behind a chain of two that each append, the rightmost address is the first proxy's, and every client would share it. Have the outer proxy set the header and the inner one pass it on, or the inner one replace it |
 | `AUTH_PROVIDER` | `builtin` | Who keeps the accounts: `builtin`, this server, with passwords and its own tokens; or `oidc`, an identity provider, whose tokens clients send ([guide](guides/use-an-identity-provider.md)) |
 | `AUTH_JWT_SECRET` | required for `builtin`, by every command but `migrate` | Signs access tokens: at least 32 bytes, secret, the same on every instance (`openssl rand -base64 48`). The example once published in `.env.example` is refused |
 | `AUTH_JWT_ISSUER` | `bento` | The `iss` claim of access tokens |
 | `AUTH_ACCESS_TOKEN_TTL_SECS` | `900` | Access-token lifetime, at most `3600`, which is how long a revocation is kept ([ADR 0026](adr/0026-revoke-access-tokens.md)) |
 | `AUTH_REFRESH_TOKEN_TTL_SECS` | `2592000` | How long a session lasts unused (30 days); at most 315360000, ten years, or the server does not start |
+| `AUTH_LIMIT_WINDOW_SECS` | `900` | How long the limits on attempts count, from a key's first attempt (15 minutes): 1 to 86400, or the server does not start. Past a limit, the caller gets 429 until the window ends ([ADR 0038](adr/0038-limit-attempts.md)) |
+| `AUTH_LIMIT_SIGN_IN_PER_ADDRESS`, `AUTH_LIMIT_SIGN_IN_PER_EMAIL` | `50`, `10` | Sign-ins in a window from one address (an IPv4 address, or an IPv6 /64), and at one email from anywhere, whether or not an account has it. In every `AUTH_LIMIT_*` count, `0` turns that limit off |
+| `AUTH_LIMIT_SIGN_UP_PER_ADDRESS` | `20` | Sign-ups in a window from one address |
+| `AUTH_LIMIT_PASSWORD_RESET_PER_ADDRESS`, `AUTH_LIMIT_PASSWORD_RESET_PER_EMAIL` | `10`, `3` | Password-reset links asked for in a window from one address, and for one email |
+| `AUTH_LIMIT_VERIFICATION_PER_ADDRESS`, `AUTH_LIMIT_VERIFICATION_PER_USER` | `10`, `3` | New verification links asked for in a window from one address, and by one user |
+| `AUTH_LIMIT_TOKEN_PER_ADDRESS` | `300` | Token requests at `POST /api/v1/auth/token` in a window from one address |
 | `AUTH_OIDC_ISSUER` | required for `oidc` | The identity provider, exactly as its tokens' `iss` says. Its discovery document is `<issuer>/.well-known/openid-configuration` |
 | `AUTH_OIDC_AUDIENCE` | required for `oidc` | This API, as the provider knows it: what a token's audience must hold |
 | `AUTH_OIDC_AUDIENCE_CLAIM`, `AUTH_OIDC_SUBJECT_CLAIM`, `AUTH_OIDC_EMAIL_CLAIM`, `AUTH_OIDC_EMAIL_VERIFIED_CLAIM`, `AUTH_OIDC_NAME_CLAIM` | `aud`, `sub`, `email`, `email_verified`, `name` | The claims of the provider's tokens that hold the audience, the user, their email address, whether it is verified, and their name: `client_id` for Cognito's access tokens, `oid` for Entra ID, `uid` for Okta |
@@ -607,7 +619,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `AWS_ENDPOINT_URL_SQS` | unset (AWS) | A service other than AWS that speaks the SQS API: `http://localhost:9324` for ElasticMQ, or LocalStack |
 | `JOBS_RABBITMQ_URL` | required for `rabbitmq` | The broker, `amqp://` or `amqps://`, whose path is the virtual host: `amqp://bento:bento@localhost:5672` for the RabbitMQ of `docker-compose.yml`. It usually holds a password, so it is never logged |
 | `JOBS_RABBITMQ_QUEUE` | `bento-jobs` | The quorum queue that jobs wait in, which the server declares when it starts if it does not exist |
-| `CACHE_URL` | unset (memory) | The central cache server: `redis://host:6379/0`, or `rediss://` for TLS, which any server reached over a network should use, since `redis://` sends its password and entries in clear. It also keeps the list of revoked access tokens, unless `IDENTITY_CACHE_URL` names another: required with more than one instance, and best set to `maxmemory-policy noeviction` |
+| `CACHE_URL` | unset (memory) | The central cache server: `redis://host:6379/0`, or `rediss://` for TLS, which any server reached over a network should use, since `redis://` sends its password and entries in clear. It also keeps the list of revoked access tokens and the counts of attempts, unless `IDENTITY_CACHE_URL` names another: required with more than one instance, and best set to `maxmemory-policy noeviction` |
 | `CACHE_READ_URL` | unset | A replica of it, to read from |
 | `<MODULE>_DATABASE_URL`, `<MODULE>_DATABASE_READ_URL`, `<MODULE>_CACHE_URL`, `<MODULE>_CACHE_READ_URL` | unset | A module's own database, replica, cache and cache replica, for it alone: `FILES_DATABASE_URL` ([above](#databases-and-caches-per-module)) |
 | `RUST_LOG` | `info,sqlx::postgres::notice=warn` | Log filter (`EnvFilter` syntax) |
@@ -623,7 +635,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 
 These are deliberate gaps, each a good first decision record and pull request:
 
-- Rate limiting, which the sign-in, sign-up and password-reset endpoints need before they face the internet, and CORS.
+- CORS, and limits on requests in general. Only the account flows and the token endpoint are limited, by the identity module ([ADR 0038](adr/0038-limit-attempts.md)); the rest of the API, `/graphql` included, takes as many requests as reach it.
 - Passwords and an identity provider together, or more than one provider (one or the other today), copying profile changes from a provider, multi-factor authentication without one, account lockout, and changing an email address.
 - Service accounts that sign in without a shared secret, with `private_key_jwt`, mutual TLS or workload identity federation; and behind an identity provider, its machine-to-machine tokens as principals.
 - SMS and push notifications (the channel and sender ports are ready for them), email templates in HTML, and bounces that providers report after sending, through their webhooks.

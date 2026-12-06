@@ -575,6 +575,175 @@ mod revoked_tokens {
     }
 }
 
+mod attempts {
+    use std::{num::NonZeroU32, time::Duration};
+
+    use chrono::TimeDelta;
+    use identity_domain::{
+        Attempt, AttemptFlow, AttemptKey, AttemptKeys, AttemptLimit, AttemptLimiter, Limit,
+    };
+    use identity_infrastructure::{InMemoryAttemptLimiter, RedisAttemptLimiter};
+    use platform::cache::{RedisCache, redis_connection};
+    use uuid::Uuid;
+
+    kernel::contract_tests! {
+        checks: [
+            allows_the_most_attempts_then_refuses_until_the_window_ends,
+            a_window_ends_and_its_count_starts_again,
+            a_refused_attempt_counts_against_no_key,
+            keys_count_apart,
+            the_wait_is_the_longest_of_the_full_keys,
+            attempts_made_together_are_never_allowed_past_a_limit,
+            an_attempt_with_no_limit_is_allowed,
+        ];
+
+        #[tokio::test]
+        in_memory() => InMemoryAttemptLimiter::default();
+
+        #[tokio::test]
+        #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+        redis() => redis();
+    }
+
+    /// The Valkey of `docker-compose.yml`, on the writer alone, as
+    /// `server` gives it, with keys of the check's own.
+    fn redis() -> RedisAttemptLimiter {
+        let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
+        RedisAttemptLimiter::with_prefix(
+            RedisCache::new(
+                "the Valkey of docker-compose.yml",
+                connection.clone(),
+                connection,
+            ),
+            format!("test:attempts:{}", Uuid::now_v7()),
+        )
+    }
+
+    /// A key no other check counts by.
+    fn key() -> AttemptKey {
+        AttemptKeys::derived_from(Uuid::now_v7().as_bytes())
+            .principal(AttemptFlow::SignIn, Uuid::now_v7())
+    }
+
+    /// `key` may make `max` attempts in a window that lasts `window`. Windows
+    /// last a few minutes at most, so a shared server forgets them.
+    fn limit(key: AttemptKey, max: u32, window: TimeDelta) -> AttemptLimit {
+        AttemptLimit {
+            key,
+            limit: Limit {
+                max: NonZeroU32::new(max).expect("not zero"),
+                window,
+            },
+        }
+    }
+
+    const MINUTE: TimeDelta = TimeDelta::minutes(1);
+
+    async fn attempt(limiter: &dyn AttemptLimiter, limits: &[AttemptLimit]) -> Attempt {
+        limiter
+            .attempt(AttemptFlow::SignIn, limits)
+            .await
+            .expect("count")
+    }
+
+    /// How long the attempt must wait, if it was refused.
+    async fn refused(limiter: &dyn AttemptLimiter, limits: &[AttemptLimit]) -> Option<TimeDelta> {
+        match attempt(limiter, limits).await {
+            Attempt::Allowed => None,
+            Attempt::Refused { retry_after } => Some(retry_after),
+        }
+    }
+
+    async fn allows_the_most_attempts_then_refuses_until_the_window_ends(
+        limiter: &dyn AttemptLimiter,
+    ) {
+        let three = limit(key(), 3, MINUTE);
+
+        for _ in 0..3 {
+            assert_eq!(attempt(limiter, &[three]).await, Attempt::Allowed);
+        }
+        for _ in 0..2 {
+            let wait = refused(limiter, &[three])
+                .await
+                .expect("the fourth is refused");
+            assert!(wait > TimeDelta::zero() && wait <= MINUTE, "{wait}");
+        }
+    }
+
+    async fn a_window_ends_and_its_count_starts_again(limiter: &dyn AttemptLimiter) {
+        let once = limit(key(), 1, TimeDelta::milliseconds(300));
+        assert_eq!(attempt(limiter, &[once]).await, Attempt::Allowed);
+        assert!(refused(limiter, &[once]).await.is_some());
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        assert_eq!(attempt(limiter, &[once]).await, Attempt::Allowed);
+        assert!(refused(limiter, &[once]).await.is_some());
+    }
+
+    async fn a_refused_attempt_counts_against_no_key(limiter: &dyn AttemptLimiter) {
+        let (once, twice) = (limit(key(), 1, MINUTE), limit(key(), 2, MINUTE));
+        assert_eq!(attempt(limiter, &[once, twice]).await, Attempt::Allowed);
+
+        for _ in 0..3 {
+            assert!(refused(limiter, &[once, twice]).await.is_some());
+        }
+
+        assert_eq!(
+            attempt(limiter, &[twice]).await,
+            Attempt::Allowed,
+            "the refusals did not count against the key that had room"
+        );
+        assert!(refused(limiter, &[twice]).await.is_some());
+    }
+
+    async fn keys_count_apart(limiter: &dyn AttemptLimiter) {
+        let (full, other) = (limit(key(), 1, MINUTE), limit(key(), 1, MINUTE));
+        assert_eq!(attempt(limiter, &[full]).await, Attempt::Allowed);
+        assert!(refused(limiter, &[full]).await.is_some());
+
+        assert_eq!(attempt(limiter, &[other]).await, Attempt::Allowed);
+    }
+
+    async fn the_wait_is_the_longest_of_the_full_keys(limiter: &dyn AttemptLimiter) {
+        let short = limit(key(), 1, MINUTE);
+        let long = limit(key(), 1, MINUTE * 3);
+        let roomy = limit(key(), 5, MINUTE * 10);
+        assert_eq!(attempt(limiter, &[short]).await, Attempt::Allowed);
+        assert_eq!(attempt(limiter, &[long]).await, Attempt::Allowed);
+
+        let wait = refused(limiter, &[short, long, roomy])
+            .await
+            .expect("refused");
+
+        assert!(wait > MINUTE * 2 && wait <= MINUTE * 3, "{wait}");
+    }
+
+    async fn attempts_made_together_are_never_allowed_past_a_limit(limiter: &dyn AttemptLimiter) {
+        let three = [limit(key(), 3, MINUTE), limit(key(), 5, MINUTE)];
+        let one = || attempt(limiter, &three);
+
+        let outcomes = tokio::join!(one(), one(), one(), one(), one(), one(), one(), one());
+
+        let outcomes = [
+            outcomes.0, outcomes.1, outcomes.2, outcomes.3, outcomes.4, outcomes.5, outcomes.6,
+            outcomes.7,
+        ];
+        let allowed = outcomes
+            .iter()
+            .filter(|outcome| **outcome == Attempt::Allowed)
+            .count();
+        assert_eq!(allowed, 3);
+        assert!(refused(limiter, &three[1..]).await.is_none(), "5 - 3 left");
+    }
+
+    async fn an_attempt_with_no_limit_is_allowed(limiter: &dyn AttemptLimiter) {
+        for _ in 0..3 {
+            assert_eq!(attempt(limiter, &[]).await, Attempt::Allowed);
+        }
+    }
+}
+
 #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
 #[ignore = "needs DATABASE_URL; run with --include-ignored"]
 async fn reset_link_survives_a_failed_credential_write(pool: PgPool) {

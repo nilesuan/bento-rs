@@ -3,31 +3,102 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    net::{IpAddr, Ipv4Addr},
+    num::NonZeroU32,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use identity_domain::{
-    AccessClaims, Account, ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer,
-    PrincipalGrants, RefreshToken, RefreshTokenRepository, RevokedTokens, SecretToken, SessionId,
-    TokenHash, UserAccounts,
+    AccessClaims, Account, Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter,
+    ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer, Limit, Password,
+    PasswordHash, PasswordHasher, PrincipalGrants, RefreshToken, RefreshTokenRepository,
+    RevokedTokens, SecretToken, SessionId, TokenHash, UserAccounts,
 };
 use identity_infrastructure::{
-    Argon2PasswordHasher, InMemoryCredentialRepository, InMemoryExternalIdentityRepository,
-    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, InMemoryRevokedTokens,
-    InMemoryServiceAccountStore, JwtAccessTokens,
+    Argon2PasswordHasher, InMemoryAttemptLimiter, InMemoryCredentialRepository,
+    InMemoryExternalIdentityRepository, InMemoryOneTimeTokenRepository,
+    InMemoryRefreshTokenRepository, InMemoryRevokedTokens, InMemoryServiceAccountStore,
+    JwtAccessTokens,
 };
 use kernel::{Actor, AppError, Clock, FixedClock, SystemClock, testing::FakeAuthorizer};
 use uuid::Uuid;
 
 use crate::{
-    AccountUseCases, IdentityPorts, IdentityUseCases, NewClientSecret, ProviderPorts,
-    ServiceAccountUseCases, Session, SessionSettings, SignInInput, SignUpInput,
+    AccountUseCases, AttemptLimits, IdentityPorts, IdentityUseCases, NewClientSecret,
+    ProviderPorts, ServiceAccountUseCases, Session, SessionSettings, SignInInput, SignUpInput,
 };
 
 /// The password every test user signs up with.
 pub const PASSWORD: &str = "correct horse battery staple";
+
+/// Where a test's caller calls from.
+pub const ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+
+/// Another address than [`ADDRESS`].
+pub const OTHER_ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+
+/// `max` attempts in 15 minutes.
+pub fn limit(max: u32) -> Option<Limit> {
+    Some(Limit {
+        max: NonZeroU32::new(max).expect("not zero"),
+        window: TimeDelta::minutes(15),
+    })
+}
+
+/// A [`PasswordHasher`] that counts the passwords it hashes or checks,
+/// decoys included: the work that the limits spare.
+pub struct CountingPasswords {
+    inner: Argon2PasswordHasher,
+    work: AtomicUsize,
+}
+
+impl CountingPasswords {
+    fn new() -> Self {
+        Self {
+            inner: Argon2PasswordHasher::insecure_fast(),
+            work: AtomicUsize::new(0),
+        }
+    }
+
+    fn count(&self) {
+        self.work.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl PasswordHasher for CountingPasswords {
+    async fn hash(&self, password: &Password) -> Result<PasswordHash, AppError> {
+        self.count();
+        self.inner.hash(password).await
+    }
+
+    async fn verify(&self, password: &str, hash: &PasswordHash) -> Result<bool, AppError> {
+        self.count();
+        self.inner.verify(password, hash).await
+    }
+
+    async fn verify_decoy(&self, password: &str) -> Result<(), AppError> {
+        self.count();
+        self.inner.verify_decoy(password).await
+    }
+}
+
+/// Counts of attempts that cannot be reached, as Redis in an outage.
+pub struct UnreachableAttempts;
+
+#[async_trait]
+impl AttemptLimiter for UnreachableAttempts {
+    async fn attempt(&self, _: AttemptFlow, _: &[AttemptLimit]) -> Result<Attempt, AppError> {
+        Err(AppError::internal(
+            "the counts of attempts cannot be reached",
+        ))
+    }
+}
 
 /// A [`RefreshTokenRepository`] that remembers the tokens it is given, so a
 /// test can check what became of a session that a use case did not return.
@@ -274,6 +345,11 @@ pub struct Harness {
     /// The service accounts and their secrets.
     pub store: InMemoryServiceAccountStore,
     pub grants: Arc<Grants>,
+    passwords: Arc<CountingPasswords>,
+    /// No limit at all, so that a test may try a flow as often as it
+    /// likes: [`Harness::accounts_limited`] and
+    /// [`Harness::service_accounts_limited`] set some.
+    limits: AttemptLimits,
     ports: IdentityPorts,
     now: DateTime<Utc>,
 }
@@ -286,13 +362,14 @@ impl Harness {
         let authorizer = Arc::new(FakeAuthorizer::allow_all());
         let store = InMemoryServiceAccountStore::default();
         let grants = Arc::new(Grants::default());
+        let passwords = Arc::new(CountingPasswords::new());
         let credentials = InMemoryCredentialRepository::default();
         let refresh = InMemoryRefreshTokenRepository::default();
         let ports = IdentityPorts {
             credentials: Arc::new(credentials.clone()),
             refresh_tokens: Arc::new(refresh.clone()),
             one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::new(credentials, refresh)),
-            passwords: Arc::new(Argon2PasswordHasher::insecure_fast()),
+            passwords: passwords.clone(),
             access_tokens: Arc::new(
                 JwtAccessTokens::new(b"a test secret, at least 32 bytes long", "test").unwrap(),
             ),
@@ -303,20 +380,71 @@ impl Harness {
             client_secrets: Arc::new(store.clone()),
             grants: grants.clone(),
             revoked_tokens: Arc::new(InMemoryRevokedTokens::default()),
+            attempts: Arc::new(InMemoryAttemptLimiter::default()),
             clock: Arc::new(FixedClock(now)),
         };
+        let limits = AttemptLimits::unlimited(AttemptKeys::derived_from(b"a test secret"));
+        let sessions = SessionSettings::default();
         Self {
-            use_cases: IdentityUseCases::new(&ports, SessionSettings::default()),
-            accounts: AccountUseCases::new(&ports, SessionSettings::default()),
-            service_accounts: ServiceAccountUseCases::new(&ports, SessionSettings::default()),
+            use_cases: IdentityUseCases::new(&ports, sessions, &limits),
+            accounts: AccountUseCases::new(&ports, sessions, &limits),
+            service_accounts: ServiceAccountUseCases::new(&ports, sessions, &limits),
             users,
             mailer,
             authorizer,
             store,
             grants,
+            passwords,
+            limits,
             ports,
             now,
         }
+    }
+
+    /// The harness's limits, none at all, with its keys: set the ones a
+    /// test needs.
+    pub fn limits(&self) -> AttemptLimits {
+        self.limits.clone()
+    }
+
+    /// The same account flows and stores, held to `limits`, and counted by
+    /// the harness's limiter.
+    pub fn accounts_limited(&self, limits: &AttemptLimits) -> AccountUseCases {
+        AccountUseCases::new(&self.ports, SessionSettings::default(), limits)
+    }
+
+    /// The same service-account use cases and stores, held to `limits`.
+    pub fn service_accounts_limited(&self, limits: &AttemptLimits) -> ServiceAccountUseCases {
+        ServiceAccountUseCases::new(&self.ports, SessionSettings::default(), limits)
+    }
+
+    /// The same use cases and stores, with a limit of one attempt on each
+    /// flow, from each address and at each account, and counts that cannot
+    /// be reached.
+    pub fn with_attempts_unreachable(&self) -> IdentityUseCases {
+        let ports = IdentityPorts {
+            attempts: Arc::new(UnreachableAttempts),
+            ..self.ports.clone()
+        };
+        let one = crate::FlowLimits {
+            per_address: limit(1),
+            per_account: limit(1),
+        };
+        let limits = AttemptLimits {
+            sign_in: one,
+            sign_up: one,
+            password_reset: one,
+            email_verification: one,
+            client_credentials: one,
+            ..self.limits()
+        };
+        IdentityUseCases::new(&ports, SessionSettings::default(), &limits)
+    }
+
+    /// How many passwords the use cases have hashed or checked so far,
+    /// decoys included.
+    pub fn password_work(&self) -> usize {
+        self.passwords.work.load(Ordering::SeqCst)
     }
 
     /// The harness's clock.
@@ -336,13 +464,17 @@ impl Harness {
             authorizer: Arc::new(FakeAuthorizer::deny_all()),
             ..self.ports.clone()
         };
-        ServiceAccountUseCases::new(&ports, SessionSettings::default())
+        ServiceAccountUseCases::new(&ports, SessionSettings::default(), &self.limits)
     }
 
     /// The same service-account use cases and stores, `later` than the
     /// harness's clock.
     pub fn service_accounts_at(&self, later: TimeDelta) -> ServiceAccountUseCases {
-        ServiceAccountUseCases::new(&self.ports_at(later), SessionSettings::default())
+        ServiceAccountUseCases::new(
+            &self.ports_at(later),
+            SessionSettings::default(),
+            &self.limits,
+        )
     }
 
     /// Creates a service account, and returns its id.
@@ -380,7 +512,7 @@ impl Harness {
             revoked_tokens: Arc::new(UnreachableRevokedTokens),
             ..self.ports.clone()
         };
-        IdentityUseCases::new(&ports, SessionSettings::default())
+        IdentityUseCases::new(&ports, SessionSettings::default(), &self.limits)
     }
 
     /// An access token with these claims, signed as the use cases sign.
@@ -404,12 +536,20 @@ impl Harness {
 
     /// The same use cases and stores, `later` than the harness's clock.
     pub fn at(&self, later: TimeDelta) -> IdentityUseCases {
-        IdentityUseCases::new(&self.ports_at(later), SessionSettings::default())
+        IdentityUseCases::new(
+            &self.ports_at(later),
+            SessionSettings::default(),
+            &self.limits,
+        )
     }
 
     /// The same account flows and stores, `later` than the harness's clock.
     pub fn accounts_at(&self, later: TimeDelta) -> AccountUseCases {
-        AccountUseCases::new(&self.ports_at(later), SessionSettings::default())
+        AccountUseCases::new(
+            &self.ports_at(later),
+            SessionSettings::default(),
+            &self.limits,
+        )
     }
 
     fn ports_at(&self, later: TimeDelta) -> IdentityPorts {
@@ -422,11 +562,14 @@ impl Harness {
     pub async fn sign_up(&self, email: &str) -> Session {
         self.accounts
             .sign_up
-            .execute(SignUpInput {
-                email: email.to_owned(),
-                name: "Ada Lovelace".to_owned(),
-                password: PASSWORD.to_owned(),
-            })
+            .execute(
+                &Actor::anonymous(),
+                SignUpInput {
+                    email: email.to_owned(),
+                    name: "Ada Lovelace".to_owned(),
+                    password: PASSWORD.to_owned(),
+                },
+            )
             .await
             .unwrap()
     }
@@ -434,10 +577,13 @@ impl Harness {
     pub async fn sign_in(&self, email: &str, password: &str) -> Result<Session, AppError> {
         self.accounts
             .sign_in
-            .execute(SignInInput {
-                email: email.to_owned(),
-                password: password.to_owned(),
-            })
+            .execute(
+                &Actor::anonymous(),
+                SignInInput {
+                    email: email.to_owned(),
+                    password: password.to_owned(),
+                },
+            )
             .await
     }
 }

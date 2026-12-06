@@ -1,35 +1,51 @@
 use std::{fmt, sync::Arc};
 
 use identity_domain::{
-    IdentityError, IdentityMailer, OneTimeTokenRepository, Password, PasswordHasher,
+    AttemptFlow, IdentityError, IdentityMailer, OneTimeTokenRepository, Password, PasswordHasher,
     RefreshTokenRepository, RevokedTokens, TokenHash, TokenPurpose, UserAccounts,
 };
-use kernel::{AppError, Clock};
+use kernel::{Actor, AppError, Clock};
 
-use crate::{IdentityPorts, links::issue_link_token, sessions::REVOCATION_TTL};
+use crate::{
+    AttemptLimits, IdentityPorts,
+    attempts::{Attempts, Target},
+    links::issue_link_token,
+    sessions::REVOCATION_TTL,
+};
 
 /// Emails a link to reset the password to `email`, if a user has that
 /// address. Succeeds either way, so that nobody can find out which
 /// addresses have accounts.
+///
+/// Attempts are counted first, from the caller's address and at the email,
+/// known or not, and those past the limits get `identity.too_many_attempts`
+/// and send nothing: nobody can have the service fill an inbox.
 #[derive(Clone)]
 pub struct RequestPasswordReset {
     accounts: Arc<dyn UserAccounts>,
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
     mailer: Arc<dyn IdentityMailer>,
     clock: Arc<dyn Clock>,
+    attempts: Attempts,
 }
 
 impl RequestPasswordReset {
-    pub fn new(ports: &IdentityPorts) -> Self {
+    pub fn new(ports: &IdentityPorts, limits: &AttemptLimits) -> Self {
         Self {
             accounts: ports.accounts.clone(),
             one_time_tokens: ports.one_time_tokens.clone(),
             mailer: ports.mailer.clone(),
             clock: ports.clock.clone(),
+            attempts: Attempts::new(ports.attempts.clone(), limits),
         }
     }
 
-    pub async fn execute(&self, email: &str) -> Result<(), AppError> {
+    /// `actor` is whoever is calling, signed in or not: only its address
+    /// counts.
+    pub async fn execute(&self, actor: &Actor, email: &str) -> Result<(), AppError> {
+        self.attempts
+            .count(AttemptFlow::PasswordReset, actor, Target::Email(email))
+            .await?;
         let Some(account) = self.accounts.find_by_email(email).await? else {
             return Ok(());
         };
@@ -120,9 +136,13 @@ impl ResetPassword {
 #[cfg(test)]
 mod tests {
     use chrono::TimeDelta;
+    use kernel::ErrorKind;
 
     use super::*;
-    use crate::testing::{Harness, PASSWORD};
+    use crate::{
+        FlowLimits,
+        testing::{ADDRESS, Harness, PASSWORD, limit},
+    };
 
     const NEW_PASSWORD: &str = "a brand new passphrase";
 
@@ -134,13 +154,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn past_its_limit_an_inbox_gets_no_more_links() {
+        let harness = Harness::new();
+        harness.sign_up("ada@example.com").await;
+        let limits = AttemptLimits {
+            password_reset: FlowLimits {
+                per_account: limit(2),
+                per_address: limit(3),
+            },
+            ..harness.limits()
+        };
+        let accounts = harness.accounts_limited(&limits);
+        let ask = |actor: Actor, email: &'static str| {
+            let reset = accounts.request_password_reset.clone();
+            async move { reset.execute(&actor, email).await }
+        };
+
+        for _ in 0..2 {
+            ask(Actor::anonymous(), "ada@example.com").await.unwrap();
+        }
+        let refused = ask(Actor::anonymous(), " Ada@Example.com")
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused.kind(), ErrorKind::TooManyRequests);
+        assert_eq!(refused.code(), "identity.too_many_attempts");
+        assert_eq!(harness.mailer.count("reset-password"), 2);
+        for _ in 0..2 {
+            ask(Actor::anonymous(), "nobody@example.com").await.unwrap();
+        }
+        assert_eq!(
+            ask(Actor::anonymous(), "nobody@example.com")
+                .await
+                .unwrap_err()
+                .code(),
+            refused.code(),
+            "an address without an account is refused alike"
+        );
+
+        let from = || Actor::anonymous().with_source_ip(ADDRESS);
+        for email in ["bob@example.com", "eve@example.com", "max@example.com"] {
+            ask(from(), email).await.unwrap();
+        }
+        assert_eq!(
+            ask(from(), "kim@example.com").await.unwrap_err().code(),
+            "identity.too_many_attempts",
+            "nor can one address ask for links to many inboxes"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_link_is_sent_while_attempts_cannot_be_counted() {
+        let harness = Harness::new();
+        harness.sign_up("ada@example.com").await;
+
+        let err = harness
+            .with_attempts_unreachable()
+            .accounts()
+            .unwrap()
+            .request_password_reset
+            .execute(&Actor::anonymous(), "ada@example.com")
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert_eq!(harness.mailer.count("reset-password"), 0);
+    }
+
+    #[tokio::test]
     async fn resets_the_password_and_signs_out_everywhere() {
         let harness = Harness::new();
         let session = harness.sign_up("ada@example.com").await;
         harness
             .accounts
             .request_password_reset
-            .execute("ada@example.com")
+            .execute(&Actor::anonymous(), "ada@example.com")
             .await
             .unwrap();
         let token = harness
@@ -189,7 +277,7 @@ mod tests {
         harness
             .accounts
             .request_password_reset
-            .execute("nobody@example.com")
+            .execute(&Actor::anonymous(), "nobody@example.com")
             .await
             .unwrap();
 
@@ -207,7 +295,7 @@ mod tests {
         harness
             .accounts
             .request_password_reset
-            .execute("ada@example.com")
+            .execute(&Actor::anonymous(), "ada@example.com")
             .await
             .unwrap();
         let reset = harness

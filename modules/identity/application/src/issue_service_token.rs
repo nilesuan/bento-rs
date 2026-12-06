@@ -1,13 +1,16 @@
 use std::sync::Arc;
 
 use identity_domain::{
-    AccessClaims, AccessTokens, ClientSecretRepository, IdentityError, SessionId, Subject,
-    TokenHash,
+    AccessClaims, AccessTokens, AttemptFlow, ClientSecretRepository, IdentityError, SessionId,
+    Subject, TokenHash,
 };
-use kernel::{AppError, Clock};
+use kernel::{Actor, AppError, Clock};
 use uuid::Uuid;
 
-use crate::{IdentityPorts, ServiceToken, SessionSettings};
+use crate::{
+    AttemptLimits, IdentityPorts, ServiceToken, SessionSettings,
+    attempts::{Attempts, Target},
+};
 
 /// Exchanges a service account's client id and secret for an access token,
 /// as OAuth 2.0's client credentials grant does (RFC 6749, section 4.4).
@@ -17,29 +20,42 @@ use crate::{IdentityPorts, ServiceToken, SessionSettings};
 /// Needs no permission: the secret is the proof. Fails with
 /// `identity.invalid_client` (401) whatever is wrong, so that a caller
 /// learns nothing about which ids or secrets exist.
+///
+/// Attempts are counted first, from the caller's address only, and those
+/// past the limit get `identity.too_many_attempts` before any secret is
+/// looked up. Never per client id: a secret cannot be guessed, and anyone
+/// who knows the id could keep its program from getting tokens.
 #[derive(Clone)]
 pub struct IssueServiceToken {
     secrets: Arc<dyn ClientSecretRepository>,
     access_tokens: Arc<dyn AccessTokens>,
     clock: Arc<dyn Clock>,
+    attempts: Attempts,
     settings: SessionSettings,
 }
 
 impl IssueServiceToken {
-    pub fn new(ports: &IdentityPorts, settings: SessionSettings) -> Self {
+    pub fn new(ports: &IdentityPorts, settings: SessionSettings, limits: &AttemptLimits) -> Self {
         Self {
             secrets: ports.client_secrets.clone(),
             access_tokens: ports.access_tokens.clone(),
             clock: ports.clock.clone(),
+            attempts: Attempts::new(ports.attempts.clone(), limits),
             settings,
         }
     }
 
+    /// `actor` is whoever is calling, with or without a token: only its
+    /// address counts.
     pub async fn execute(
         &self,
+        actor: &Actor,
         client_id: &str,
         client_secret: &str,
     ) -> Result<ServiceToken, AppError> {
+        self.attempts
+            .count(AttemptFlow::ClientCredentials, actor, Target::None)
+            .await?;
         let id = Uuid::parse_str(client_id).map_err(|_| IdentityError::InvalidClient)?;
         let now = self.clock.now();
         // Found by its hash: secrets are random and 256 bits long, so the
@@ -74,9 +90,73 @@ impl IssueServiceToken {
 mod tests {
     use chrono::TimeDelta;
     use identity_domain::{ClientSecretRepository, TokenHash};
+    use kernel::{Actor, ErrorKind};
     use uuid::Uuid;
 
-    use crate::testing::Harness;
+    use crate::{
+        AttemptLimits, FlowLimits,
+        testing::{ADDRESS, Harness, OTHER_ADDRESS, limit},
+    };
+
+    #[tokio::test]
+    async fn past_its_limit_an_address_gets_no_token_and_no_secret_is_looked_up() {
+        let harness = Harness::new();
+        let id = harness.service_account("etl").await;
+        let secret = harness.secret(id).await;
+        let limits = AttemptLimits {
+            client_credentials: FlowLimits {
+                per_address: limit(2),
+                per_account: limit(1),
+            },
+            ..harness.limits()
+        };
+        let issue = harness
+            .service_accounts_limited(&limits)
+            .issue_service_token;
+        let from = |ip| Actor::anonymous().with_source_ip(ip);
+
+        for _ in 0..2 {
+            issue
+                .execute(&from(ADDRESS), &id.to_string(), &secret.value)
+                .await
+                .unwrap();
+        }
+        let refused = issue
+            .execute(&from(ADDRESS), &id.to_string(), &secret.value)
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused.kind(), ErrorKind::TooManyRequests);
+        assert_eq!(refused.code(), "identity.too_many_attempts");
+        for ip in [OTHER_ADDRESS, OTHER_ADDRESS] {
+            issue
+                .execute(&from(ip), &id.to_string(), &secret.value)
+                .await
+                .expect("another address, and the client id is never counted");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_token_is_issued_while_attempts_cannot_be_counted() {
+        let harness = Harness::new();
+        let id = harness.service_account("etl").await;
+        let secret = harness.secret(id).await;
+
+        let err = harness
+            .with_attempts_unreachable()
+            .service_accounts()
+            .unwrap()
+            .issue_service_token
+            .execute(
+                &Actor::anonymous().with_source_ip(ADDRESS),
+                &id.to_string(),
+                &secret.value,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal);
+    }
 
     #[tokio::test]
     async fn a_secret_buys_a_token_that_names_its_service_account() {
@@ -87,7 +167,7 @@ mod tests {
         let token = harness
             .service_accounts
             .issue_service_token
-            .execute(&id.to_string(), &secret.value)
+            .execute(&Actor::anonymous(), &id.to_string(), &secret.value)
             .await
             .unwrap();
 
@@ -127,14 +207,14 @@ mod tests {
             let refused = harness
                 .service_accounts
                 .issue_service_token
-                .execute(&client_id, &client_secret)
+                .execute(&Actor::anonymous(), &client_id, &client_secret)
                 .await;
             assert_eq!(refused.unwrap_err().code(), "identity.invalid_client");
         }
         let expired = harness
             .service_accounts_at(TimeDelta::days(1))
             .issue_service_token
-            .execute(&other.to_string(), &expiring.value)
+            .execute(&Actor::anonymous(), &other.to_string(), &expiring.value)
             .await;
         assert_eq!(expired.unwrap_err().code(), "identity.invalid_client");
     }

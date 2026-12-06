@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-06
 - Amends [0009](0009-access-module.md)
+- Amended by [0038](0038-limit-attempts.md): identity's flows take the actor for its address, and limit how often they are tried, without asking the authorizer
 
 ## Context
 

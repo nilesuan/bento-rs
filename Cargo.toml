@@ -124,6 +124,9 @@ base64 = "0.22.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
 dotenvy = "0.15.7"
 getrandom = "0.4.3"
+# Keys the hashes of what attempts are counted by (identity's limits), so
+# that the store cannot be matched against a list of emails or addresses.
+hmac = "0.13.0"
 http-body-util = "0.1.5"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
 # RabbitMQ (AMQP 0.9.1), for the job queue: on tokio, with rustls, the

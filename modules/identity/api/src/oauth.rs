@@ -4,9 +4,12 @@
 //!
 //! It speaks OAuth, not this API's dialect: a form-encoded request, and a
 //! response with OAuth's field names and errors (section 5), which OAuth
-//! client libraries expect. Only a server that keeps its own accounts has
-//! it; behind an identity provider it answers `identity.provider_managed`,
-//! as the other `/api/v1/auth` routes do.
+//! client libraries expect, a refusal past the limit on attempts included.
+//! Only a server that keeps its own accounts has it; behind an identity
+//! provider it answers `identity.provider_managed`, as the other
+//! `/api/v1/auth` routes do.
+
+use std::time::Duration;
 
 use axum::{
     extract::State,
@@ -16,7 +19,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use identity_application::IdentityUseCases;
 use serde::{Deserialize, Serialize};
-use web::{ApiError, Bytes, Json};
+use web::{ApiError, Bytes, CurrentActor, Json, retry_after_secs};
 
 /// The form a client posts. Not `Debug`: it holds the secret.
 #[derive(Default, Deserialize)]
@@ -92,8 +95,35 @@ impl IntoResponse for OAuthError {
     }
 }
 
+/// The caller has asked for too many tokens from its address (ADR 0038).
+/// RFC 6749 names no error for it at the token endpoint: this is the
+/// status that HTTP clients wait and retry on, 429 with `Retry-After`,
+/// and `temporarily_unavailable`, the code OAuth gives a server that
+/// cannot handle a request for now (section 4.1.2.1).
+fn too_many_attempts(wait: Option<Duration>) -> Response {
+    let body = ErrorBody {
+        error: "temporarily_unavailable",
+        error_description: "too many token requests from this address: wait as long as \
+                            Retry-After says, then try again",
+    };
+    let mut response = (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(body),
+    )
+        .into_response();
+    if let Some(wait) = wait {
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from(retry_after_secs(wait)),
+        );
+    }
+    response
+}
+
 pub(crate) async fn token(
     State(use_cases): State<IdentityUseCases>,
+    CurrentActor(actor): CurrentActor,
     headers: HeaderMap,
     Bytes(body): Bytes,
 ) -> Response {
@@ -107,7 +137,7 @@ pub(crate) async fn token(
     };
     match service_accounts
         .issue_service_token
-        .execute(&client_id, &client_secret)
+        .execute(&actor, &client_id, &client_secret)
         .await
     {
         Ok(token) => (
@@ -121,6 +151,9 @@ pub(crate) async fn token(
             .into_response(),
         Err(err) if err.code() == "identity.invalid_client" => {
             OAuthError::invalid_client().into_response()
+        }
+        Err(err) if err.code() == "identity.too_many_attempts" => {
+            too_many_attempts(err.retry_after())
         }
         Err(err) => ApiError(err).into_response(),
     }

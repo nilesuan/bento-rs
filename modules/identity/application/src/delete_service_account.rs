@@ -54,7 +54,7 @@ impl DeleteServiceAccount {
 #[cfg(test)]
 mod tests {
     use identity_domain::{ClientSecretRepository, TokenHash};
-    use kernel::ErrorKind;
+    use kernel::{Actor, ErrorKind};
 
     use crate::testing::Harness;
 
@@ -67,7 +67,7 @@ mod tests {
         let token = harness
             .service_accounts
             .issue_service_token
-            .execute(&id.to_string(), &secret.value)
+            .execute(&Actor::anonymous(), &id.to_string(), &secret.value)
             .await
             .unwrap()
             .access_token;

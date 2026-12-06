@@ -11,6 +11,7 @@ use axum::{
     http::{HeaderMap, HeaderName, Method, Request, StatusCode, header},
 };
 use http_body_util::BodyExt;
+use identity_application::AttemptLimits;
 use identity_infrastructure::testing::FakeProvider;
 use kernel::{Actor, NewJob, SystemClock};
 use notifications_domain::Email;
@@ -128,6 +129,11 @@ impl TestApp {
     /// The app, with `provider` keeping the accounts.
     pub async fn with_provider(provider: &FakeProvider) -> Self {
         Self::with_settings(&Settings::for_tests().with_provider(provider.settings())).await
+    }
+
+    /// The app, with the default limits on attempts changed by `limits`.
+    pub async fn with_attempt_limits(limits: impl FnOnce(&mut AttemptLimits)) -> Self {
+        Self::with_settings(&Settings::for_tests().with_attempt_limits(limits)).await
     }
 
     async fn with_settings(settings: &Settings) -> Self {

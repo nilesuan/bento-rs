@@ -7,6 +7,10 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
   - `RevokedTokens` is not a cache: it must not lose an entry. It runs commands on the module's `cache_server`, never through the `Cache` port, and an error from it is an error.
   - `Authenticate` fails closed: when the list cannot answer, the request fails with 500, rather than let a revoked token in.
   - Where you can, write to the list before you change the database, so that a failure changes nothing.
+- **The flows that hash or check a password, send an email or look up a client secret are limited** ([ADR 0038](../../docs/adr/0038-limit-attempts.md)).
+  - Each use case takes the actor, for its address, and calls `self.attempts.count(flow, actor, target)` before any other work but parsing what costs nothing to refuse. A new flow of that kind gets an `AttemptFlow`, settings in `platform::config` and a test that it is refused before the costly work.
+  - Count by keyed hash (`AttemptKeys`), never by a raw address or email, and record only the flow.
+  - `AttemptLimiter` is not a cache either: it runs on the module's `cache_server`, and the flows fail closed when it cannot answer.
 - **A provider's users are known by its issuer and subject, never by their email**, which can change hands, or be unconfirmed. Test with `identity_infrastructure::testing::FakeProvider`, as `server/tests/api/provider.rs` does.
 - **Behind a provider** (`AUTH_PROVIDER=oidc`), this server signs no tokens. The account flows and service accounts answer `identity.provider_managed`, signing out and revoking are the provider's, and the provider's machine-to-machine tokens are refused, since they name no user.
 - **Programs sign in as service accounts** ([ADR 0025](../../docs/adr/0025-service-accounts.md)), with client secrets that expire and that they rotate, traded at `POST /api/v1/auth/token` for a short-lived access token. Never add a long-lived token or an API key. That endpoint speaks OAuth, not the API's camelCase and problem details, so that OAuth libraries work with it: keep it so.

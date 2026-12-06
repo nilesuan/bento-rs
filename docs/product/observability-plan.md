@@ -46,6 +46,7 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | `http.server.request.duration` | histogram, `s`, buckets 0.005 to 10 | `http.request.method`, `url.scheme`, `http.response.status_code`, `http.route`, `error.type` | each request that returns, the timeout's 503s included; not one whose handler panics | [observability.rs] |
 | `jobs.try.duration` | histogram, `s`, buckets 0.005 to 300 | `job.kind`, `outcome` | each try whose end is recorded; not a job that dies when claimed | [jobs.rs] |
 | `notifications.deliveries` | counter, `{notification}` | `outcome` (`sent`, `retrying`, `failed`) | after each batch, for each outcome it had | [worker.rs] |
+| `identity.attempts.refused` | counter, `{attempt}` | `flow` (`sign_in`, `sign_up`, `password_reset`, `email_verification`, `client_credentials`) | each attempt refused past a limit; not one that failed because the counts could not be had, which is a 500 | [attempts.rs] |
 
 ### Log events
 
@@ -199,7 +200,7 @@ Probes and `GET /graphql` are left out; a failed GraphQL operation answers 200 a
 ## Security signal completeness
 
 - **Recorded:** status codes, 401 and 403 included; token refusals (`DEBUG`); good tokens without an account; new identity provider users; rollout changes with `by`; built-in roles and policies brought in step at startup.
-- **Not recorded:** refused sign-ins, sign-ups, password resets, reused refresh tokens, denials as events, and role and policy changes. The CLI repairs print to stdout only. No caller address is kept, so an incident's scope needs the proxy's logs. Rate limiting is [not included](../architecture.md#not-included-yet).
+- **Not recorded:** refused sign-ins, sign-ups, password resets, reused refresh tokens, denials as events, and role and policy changes. The CLI repairs print to stdout only. No caller address is kept, so an incident's scope needs the proxy's logs. An attempt refused past its limit is an `INFO` event, `too many attempts: refused`, with its flow alone, and a point of `identity.attempts.refused` ([ADR 0038](../adr/0038-limit-attempts.md)): neither says who, or from where. Limits on other requests are [not included](../architecture.md#not-included-yet).
 - Sampled traces and filtered logs do not suffice for audit. No detection or evidence plan exists ([threat model](threat-model.md), [SECURITY.md](../../SECURITY.md)).
 
 ## Completion check
@@ -214,6 +215,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [observability.rs]: ../../server/src/observability.rs
 [jobs.rs]: ../../server/src/jobs.rs
 [worker.rs]: ../../server/src/worker.rs
+[attempts.rs]: ../../server/src/attempts.rs
 [app.rs]: ../../server/src/app.rs
 [auth.rs]: ../../server/src/auth.rs
 [main.rs]: ../../server/src/main.rs

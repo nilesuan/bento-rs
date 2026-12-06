@@ -36,7 +36,8 @@ Database readers see every table; "No API" means only they do.
 | Role assignments: user id, role, time | Admins; `bento grant-role` | Authorization | `access.role_assignments` | The user, own roles; `admin` | None | Until revoked | Revoked, or its role deleted |
 | Jobs and dead jobs: kind, payload (a file key), tries, errors, times, trace headers | Use cases (here, `files:DeleteContent`) | Background work | `jobs.jobs` or the broker; `jobs.dead_jobs` | `admin` reads dead jobs | SQS or RabbitMQ, if chosen | Until done; dead jobs until deleted or retried; brokers per their settings | The worker; an admin |
 | Cache: `customer-exists:<user id>` | Orders | Saving a lookup | Redis or Valkey, with `CACHE_URL` | Cache operators | The cache's host | 10 minutes | Expiry |
-| Caller's IP address | Connection, or `APP_CLIENT_IP_HEADER` | `request:SourceIp` policies | Memory, per request; not logged | None | None | The request | Not kept |
+| Caller's IP address | Connection, or `APP_CLIENT_IP_HEADER` | `request:SourceIp` policies; limits on attempts | Memory, per request; not logged | None | None | The request | Not kept |
+| Counts of attempts: a keyed hash (HMAC-SHA256 under a key derived from `AUTH_JWT_SECRET`) of the flow and the caller's address (IPv6 by its /64), the email tried, or the user, with a count | Sign-in, sign-up, reset and verification-link requests, the token endpoint | Limiting how often they are tried ([ADR 0038](../adr/0038-limit-attempts.md)) | The identity module's cache server, `identity:attempts:<hash>`, or memory without one | Cache operators, who cannot tell whose a key is without the secret | The cache's host | The window, 15 minutes by default (`AUTH_LIMIT_WINDOW_SECS`) | Expiry |
 | Logs, traces, metrics, error reports | Server, workers | Operations | stdout; OTLP and Sentry if set | Backend operators | OTLP vendor; Sentry | Per backend | Per backend |
 
 ## Lifecycle and user expectations

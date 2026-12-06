@@ -16,7 +16,12 @@
 //! Programs call the API too: a [`ServiceAccount`] exchanges one of its
 //! [`ClientSecret`]s for a short-lived access token, and may rotate its own
 //! secrets.
+//!
+//! What costs the service something real, a password checked, an email
+//! sent, a secret looked up, is limited: an [`AttemptLimiter`] counts the
+//! attempts from each address and at each account.
 
+mod attempts;
 pub mod authorization;
 mod credential;
 mod error;
@@ -28,6 +33,9 @@ mod service_account;
 mod session;
 mod token;
 
+pub use attempts::{
+    Attempt, AttemptFlow, AttemptKey, AttemptKeys, AttemptLimit, AttemptLimiter, Limit,
+};
 pub use credential::Credential;
 pub use error::IdentityError;
 pub use external::{ExternalClaims, ExternalIdentity};

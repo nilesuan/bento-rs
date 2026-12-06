@@ -9,6 +9,7 @@
 //! depend on it.
 
 mod app;
+mod attempts;
 mod auth;
 mod bridges;
 mod graphql;
