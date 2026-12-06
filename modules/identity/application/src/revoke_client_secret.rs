@@ -140,7 +140,15 @@ mod tests {
         let harness = Harness::new();
         let admin = harness.admin();
         let id = harness.service_account("etl").await;
-        let secret = harness.secret(id).await.secret.id;
+        let secret = harness.secret(id).await;
+        let client_id = id.to_string();
+        let buy = || {
+            harness
+                .service_accounts
+                .issue_service_token
+                .execute(&client_id, &secret.value)
+        };
+        let bought = buy().await.unwrap().access_token;
         let traced = TracedChanges::start();
 
         let unanswered = harness
@@ -148,17 +156,26 @@ mod tests {
             .service_accounts()
             .unwrap()
             .revoke_client_secret
-            .execute(&admin, id, secret)
+            .execute(&admin, id, secret.secret.id)
             .await
             .unwrap_err();
+        let refused = buy().await;
+        let still_works = harness.works(&bought).await;
         harness
             .service_accounts
             .revoke_client_secret
-            .execute(&admin, id, secret)
+            .execute(&admin, id, secret.secret.id)
             .await
             .unwrap();
 
         assert_eq!(unanswered.kind(), ErrorKind::Internal);
+        assert_eq!(
+            refused.unwrap_err().code(),
+            "identity.invalid_client",
+            "the revocation was saved"
+        );
+        assert!(still_works, "its tokens stop on the retry");
+        assert!(!harness.works(&bought).await);
         assert_eq!(
             traced.actions(),
             ["identity:RevokeClientSecret"],
