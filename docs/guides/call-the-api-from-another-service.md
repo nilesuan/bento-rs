@@ -144,11 +144,12 @@ An admin can do the same for any service account: rotate a leaked secret, or rev
 - **Revoke a secret** with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`. The secret stops working at once.
 - **Delete the service account** with `DELETE /api/v1/service-accounts/{id}`. That deletes its secrets, and takes away its roles, groups and policies.
 - **Their access tokens stop at once too**, on every instance that shares the list of revoked tokens ([ADR 0026](../adr/0026-revoke-access-tokens.md)): those a revoked secret bought, and all of a deleted service account's.
+- **Each is recorded**, with who did it and when, as are creating a service account and its secrets ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). An admin reads the records with `GET /api/v1/identity/changes?principal=<id>`, the newest first, and what the service account was given with `GET /api/v1/access/changes?principal=<id>`.
 
 When a secret may have leaked:
 1. Revoke it.
 2. Check `lastUsedAt` on the listed secrets for use you cannot explain.
-3. Check for a secret that nobody created. A thief with the service account's token can create one, and revoke the owner's.
+3. Check for a secret that nobody created, or a revocation nobody made. A thief with the service account's token can create one, and revoke the owner's. `GET /api/v1/identity/changes?principal=<id>` lists each creation and revocation of its secrets, with the user or service account that made it (`actorKind`, `actorId`) and the secret (`related`).
 4. If in doubt, delete the service account and create a new one.
 
 ## Behind an identity provider

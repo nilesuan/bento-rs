@@ -4,7 +4,7 @@ use access_domain::{
     GroupName, GroupRepository, PolicyName, PolicyRepository,
     authorization::{self, ATTACH_GROUP_POLICY, POLICY_NAME},
 };
-use kernel::{Actor, AppError, Authorizer, Clock};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 
 use crate::lookup::{existing_group, existing_policy};
 
@@ -46,9 +46,17 @@ impl AttachGroupPolicy {
         let policy = PolicyName::parse(policy)?;
         existing_group(self.groups.as_ref(), &group).await?;
         existing_policy(self.policies.as_ref(), &policy).await?;
-        self.groups
-            .attach_policy(&group, &policy, self.clock.now())
-            .await
+        let change = Change::new(
+            actor,
+            ATTACH_GROUP_POLICY,
+            authorization::group(group.as_str()),
+            self.clock.now(),
+        )
+        .related(authorization::policy(policy.as_str()));
+        if self.groups.attach_policy(&group, &policy, &change).await? {
+            change.trace();
+        }
+        Ok(())
     }
 }
 

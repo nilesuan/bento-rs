@@ -211,16 +211,31 @@ mod tests {
         use access_application::AccessGrantsService;
         use access_domain::{Role, RoleName, RoleRepository};
         use access_infrastructure::InMemoryAccessStore;
-        use kernel::{Clock, SystemClock};
+        use kernel::{Action, Actor, Change, Clock, SystemClock};
 
         let store = InMemoryAccessStore::default();
         let support = RoleName::parse("support").unwrap();
-        RoleRepository::save(&store, &Role::create(support.clone(), "").unwrap())
-            .await
-            .unwrap();
+        let change = |action| {
+            Change::new(
+                &Actor::system(),
+                Action::new(action),
+                "urn:bento::access:role/support",
+                SystemClock.now(),
+            )
+        };
+        RoleRepository::save(
+            &store,
+            &Role::create(support.clone(), "").unwrap(),
+            &change("access:PutRole"),
+        )
+        .await
+        .unwrap();
         let (gone, kept) = (Uuid::now_v7(), Uuid::now_v7());
         for id in [gone, kept] {
-            store.assign(id, &support, SystemClock.now()).await.unwrap();
+            store
+                .assign(id, &support, &change("access:AssignRole"))
+                .await
+                .unwrap();
         }
         let grants =
             AccessPrincipalGrants::new(Arc::new(AccessGrantsService::new(Arc::new(store.clone()))));

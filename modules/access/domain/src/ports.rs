@@ -1,12 +1,17 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use kernel::{AppError, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
 use uuid::Uuid;
 
 use crate::{Group, GroupName, Member, Policy, PolicyName, Principal, Role, RoleName};
 
 /// Where policies are kept. Implemented in `access-infrastructure`
 /// (Postgres and in-memory); every implementation must behave the same.
+///
+/// Every method that writes takes the [`Change`] that records the write,
+/// and saves it in the same transaction (ADR 0041): a write never happens
+/// without its record, nor a record without its write. A write that finds
+/// nothing to do, such as attaching a policy twice, returns `false` and
+/// records nothing. A link keeps the change's time as its own.
 #[async_trait]
 pub trait PolicyRepository: Send + Sync {
     /// Every policy, by name.
@@ -15,19 +20,26 @@ pub trait PolicyRepository: Send + Sync {
     async fn find(&self, name: &PolicyName) -> Result<Option<Policy>, AppError>;
 
     /// Inserts the policy, or replaces the one with its name.
-    async fn save(&self, policy: &Policy) -> Result<(), AppError>;
+    async fn save(&self, policy: &Policy, change: &Change) -> Result<(), AppError>;
 
-    /// Creates a new policy and its initial attachments atomically.
-    async fn install(&self, policy: &Policy, roles: &[RoleName]) -> Result<(), AppError>;
+    /// Creates a new policy and its initial attachments atomically, with one
+    /// record for the whole.
+    async fn install(
+        &self,
+        policy: &Policy,
+        roles: &[RoleName],
+        change: &Change,
+    ) -> Result<(), AppError>;
 
     /// Deletes the policy; a missing one changes nothing. Fails with
     /// `access.policy_in_use` while the policy is attached to a role, a
     /// group or a principal.
-    async fn delete(&self, name: &PolicyName) -> Result<(), AppError>;
+    async fn delete(&self, name: &PolicyName, change: &Change) -> Result<bool, AppError>;
 
     /// Deletes the policy with every attachment, to roles, groups and
-    /// principals: for a built-in policy that left the code.
-    async fn retire(&self, name: &PolicyName) -> Result<(), AppError>;
+    /// principals, with one record for the whole: for a built-in policy that
+    /// left the code.
+    async fn retire(&self, name: &PolicyName, change: &Change) -> Result<bool, AppError>;
 
     /// The policies attached to the principal itself, by name: not those
     /// of its roles or groups.
@@ -39,16 +51,22 @@ pub trait PolicyRepository: Send + Sync {
         &self,
         principal_id: Uuid,
         policy: &PolicyName,
-        at: DateTime<Utc>,
-    ) -> Result<(), AppError>;
+        change: &Change,
+    ) -> Result<bool, AppError>;
 
     /// Detaching a policy that is not attached changes nothing.
-    async fn detach_from(&self, principal_id: Uuid, policy: &PolicyName) -> Result<(), AppError>;
+    async fn detach_from(
+        &self,
+        principal_id: Uuid,
+        policy: &PolicyName,
+        change: &Change,
+    ) -> Result<bool, AppError>;
 }
 
 /// Where roles, the policies attached to them, and the users given them
 /// are kept. Implemented in `access-infrastructure` (Postgres and
-/// in-memory); every implementation must behave the same.
+/// in-memory); every implementation must behave the same. Each write saves
+/// its [`Change`], as [`PolicyRepository`]'s do.
 #[async_trait]
 pub trait RoleRepository: Send + Sync {
     /// Every role, by name, with its policies.
@@ -58,21 +76,22 @@ pub trait RoleRepository: Send + Sync {
 
     /// Inserts the role, or updates the description and built-in flag of
     /// the one with its name. Its policies and members are untouched.
-    async fn save(&self, role: &Role) -> Result<(), AppError>;
+    async fn save(&self, role: &Role, change: &Change) -> Result<(), AppError>;
 
     /// Saves the role as [`RoleRepository::save`] does, and attaches these
-    /// existing policies to it, atomically: a new built-in role never stays
-    /// without the policies it ships with. Attaching twice changes nothing.
+    /// existing policies to it, atomically, with one record for the whole:
+    /// a new built-in role never stays without the policies it ships with.
+    /// Attaching twice changes nothing.
     async fn install(
         &self,
         role: &Role,
         policies: &[PolicyName],
-        at: DateTime<Utc>,
+        change: &Change,
     ) -> Result<(), AppError>;
 
     /// Deletes the role with its attachments, and takes it from the
     /// principals and groups that hold it; a missing one changes nothing.
-    async fn delete(&self, name: &RoleName) -> Result<(), AppError>;
+    async fn delete(&self, name: &RoleName, change: &Change) -> Result<bool, AppError>;
 
     /// Attaches an existing policy to an existing role. Attaching twice
     /// changes nothing.
@@ -80,11 +99,16 @@ pub trait RoleRepository: Send + Sync {
         &self,
         role: &RoleName,
         policy: &PolicyName,
-        at: DateTime<Utc>,
-    ) -> Result<(), AppError>;
+        change: &Change,
+    ) -> Result<bool, AppError>;
 
     /// Detaching a policy that is not attached changes nothing.
-    async fn detach(&self, role: &RoleName, policy: &PolicyName) -> Result<(), AppError>;
+    async fn detach(
+        &self,
+        role: &RoleName,
+        policy: &PolicyName,
+        change: &Change,
+    ) -> Result<bool, AppError>;
 
     /// The roles the principal (a user or a service account) was given,
     /// by name. Implicit roles are not included.
@@ -96,16 +120,22 @@ pub trait RoleRepository: Send + Sync {
         &self,
         principal_id: Uuid,
         role: &RoleName,
-        at: DateTime<Utc>,
-    ) -> Result<(), AppError>;
+        change: &Change,
+    ) -> Result<bool, AppError>;
 
     /// Taking away a role the principal lacks changes nothing.
-    async fn revoke(&self, principal_id: Uuid, role: &RoleName) -> Result<(), AppError>;
+    async fn revoke(
+        &self,
+        principal_id: Uuid,
+        role: &RoleName,
+        change: &Change,
+    ) -> Result<bool, AppError>;
 }
 
 /// Where groups, their members, and the roles and policies given to them
 /// are kept. Implemented in `access-infrastructure` (Postgres and
-/// in-memory); every implementation must behave the same.
+/// in-memory); every implementation must behave the same. Each write saves
+/// its [`Change`], as [`PolicyRepository`]'s do.
 #[async_trait]
 pub trait GroupRepository: Send + Sync {
     /// Every group, by name, with its roles and policies.
@@ -115,11 +145,11 @@ pub trait GroupRepository: Send + Sync {
 
     /// Inserts the group, or updates the description of the one with its
     /// name. Its members, roles and policies are untouched.
-    async fn save(&self, group: &Group) -> Result<(), AppError>;
+    async fn save(&self, group: &Group, change: &Change) -> Result<(), AppError>;
 
     /// Deletes the group with its memberships, roles and policies; a
     /// missing one changes nothing.
-    async fn delete(&self, name: &GroupName) -> Result<(), AppError>;
+    async fn delete(&self, name: &GroupName, change: &Change) -> Result<bool, AppError>;
 
     /// Gives an existing group an existing role. Giving it twice changes
     /// nothing.
@@ -127,11 +157,16 @@ pub trait GroupRepository: Send + Sync {
         &self,
         group: &GroupName,
         role: &RoleName,
-        at: DateTime<Utc>,
-    ) -> Result<(), AppError>;
+        change: &Change,
+    ) -> Result<bool, AppError>;
 
     /// Taking away a role the group lacks changes nothing.
-    async fn revoke_role(&self, group: &GroupName, role: &RoleName) -> Result<(), AppError>;
+    async fn revoke_role(
+        &self,
+        group: &GroupName,
+        role: &RoleName,
+        change: &Change,
+    ) -> Result<bool, AppError>;
 
     /// Attaches an existing policy to an existing group. Attaching it twice
     /// changes nothing.
@@ -139,11 +174,16 @@ pub trait GroupRepository: Send + Sync {
         &self,
         group: &GroupName,
         policy: &PolicyName,
-        at: DateTime<Utc>,
-    ) -> Result<(), AppError>;
+        change: &Change,
+    ) -> Result<bool, AppError>;
 
     /// Detaching a policy that is not attached changes nothing.
-    async fn detach_policy(&self, group: &GroupName, policy: &PolicyName) -> Result<(), AppError>;
+    async fn detach_policy(
+        &self,
+        group: &GroupName,
+        policy: &PolicyName,
+        change: &Change,
+    ) -> Result<bool, AppError>;
 
     /// Adds a principal to an existing group. Adding it twice changes
     /// nothing: it keeps the time it was first added.
@@ -151,11 +191,16 @@ pub trait GroupRepository: Send + Sync {
         &self,
         group: &GroupName,
         principal_id: Uuid,
-        at: DateTime<Utc>,
-    ) -> Result<(), AppError>;
+        change: &Change,
+    ) -> Result<bool, AppError>;
 
     /// Removing a principal that is not a member changes nothing.
-    async fn remove_member(&self, group: &GroupName, principal_id: Uuid) -> Result<(), AppError>;
+    async fn remove_member(
+        &self,
+        group: &GroupName,
+        principal_id: Uuid,
+        change: &Change,
+    ) -> Result<bool, AppError>;
 
     /// The group's members, the most recently added first, a page at a
     /// time. An unknown group has none.
@@ -208,5 +253,20 @@ pub trait KnownPrincipals: Send + Sync {
 pub trait GrantRepository: Send + Sync {
     /// Takes away every role, group membership and policy given to the
     /// principal, whose module deleted it. Doing it twice changes nothing.
+    /// It records no change here: the module that deleted the principal
+    /// records that, and what a principal that is gone held, no one can use.
     async fn forget(&self, principal_id: Uuid) -> Result<(), AppError>;
+}
+
+/// The records of the changes that the repositories saved (ADR 0041). Read
+/// only: nothing changes or deletes a record.
+#[async_trait]
+pub trait ChangeLog: Send + Sync {
+    /// The changes that `filter` lists, the newest first, a page at a time.
+    /// May lag a moment behind the writes.
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError>;
 }

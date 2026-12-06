@@ -301,6 +301,7 @@ impl Harness {
             authorizer: authorizer.clone(),
             service_accounts: Arc::new(store.clone()),
             client_secrets: Arc::new(store.clone()),
+            changes: Arc::new(store.clone()),
             grants: grants.clone(),
             revoked_tokens: Arc::new(InMemoryRevokedTokens::default()),
             clock: Arc::new(FixedClock(now)),

@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
-use kernel::{AppError, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
 use uuid::Uuid;
 
 use crate::{
@@ -209,11 +209,16 @@ pub trait ExternalIdentityRepository: Send + Sync {
 }
 
 /// Where service accounts are kept (Postgres and in-memory).
+///
+/// Every method that creates, deletes or revokes takes the [`Change`] that
+/// records it, and saves it in the same transaction (ADR 0041): a write
+/// never happens without its record, nor a record without its write. One
+/// that finds nothing to do records nothing.
 #[async_trait]
 pub trait ServiceAccountRepository: Send + Sync {
     /// Saves a new service account. Fails with
     /// `identity.service_account_name_taken` if another one has its name.
-    async fn insert(&self, account: &ServiceAccount) -> Result<(), AppError>;
+    async fn insert(&self, account: &ServiceAccount, change: &Change) -> Result<(), AppError>;
 
     async fn find(&self, id: Uuid) -> Result<Option<ServiceAccount>, AppError>;
 
@@ -222,19 +227,21 @@ pub trait ServiceAccountRepository: Send + Sync {
     async fn list(&self, page: PageRequest) -> Result<Page<ServiceAccount>, AppError>;
 
     /// Deletes the service account and its client secrets. Returns whether
-    /// it existed.
-    async fn delete(&self, id: Uuid) -> Result<bool, AppError>;
+    /// it existed: only then is `change` recorded.
+    async fn delete(&self, id: Uuid, change: &Change) -> Result<bool, AppError>;
 }
 
 /// Where client secrets are kept, by their hash (Postgres and in-memory).
+/// Creating and revoking a secret record their [`Change`] as
+/// [`ServiceAccountRepository`] does.
 #[async_trait]
 pub trait ClientSecretRepository: Send + Sync {
     /// Saves a new secret, unless its service account already has
-    /// [`ClientSecret::MAX_WORKING`] secrets that work at `now`
+    /// [`ClientSecret::MAX_WORKING`] secrets that work at `change.at`
     /// (`identity.too_many_client_secrets`), or does not exist
     /// (`identity.unknown_service_account`). Atomic: two calls that race
     /// never leave more secrets working than that.
-    async fn insert(&self, secret: &ClientSecret, now: DateTime<Utc>) -> Result<(), AppError>;
+    async fn insert(&self, secret: &ClientSecret, change: &Change) -> Result<(), AppError>;
 
     async fn find_by_hash(&self, hash: &TokenHash) -> Result<Option<ClientSecret>, AppError>;
 
@@ -246,20 +253,43 @@ pub trait ClientSecretRepository: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<Vec<ClientSecret>, AppError>;
 
-    /// Revokes the service account's secret `secret_id` from `at`, unless
-    /// it is revoked already. Returns whether the service account has such
-    /// a secret.
+    /// Revokes the service account's secret `secret_id` from `change.at`,
+    /// unless it is revoked already, and says which it was.
     async fn revoke(
         &self,
         service_account_id: Uuid,
         secret_id: Uuid,
-        at: DateTime<Utc>,
-    ) -> Result<bool, AppError>;
+        change: &Change,
+    ) -> Result<Revocation, AppError>;
 
     /// Records that the secret was exchanged for an access token at `at`,
     /// unless it records a later use already: overlapping exchanges may
     /// record out of order.
     async fn record_use(&self, secret_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError>;
+}
+
+/// What revoking a client secret did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Revocation {
+    /// It was not revoked, and now is: the change was recorded.
+    Revoked,
+    /// It was revoked already: nothing changed, and nothing was recorded.
+    AlreadyRevoked,
+    /// The service account has no such secret.
+    Unknown,
+}
+
+/// The records of the changes that the repositories saved (ADR 0041). Read
+/// only: nothing changes or deletes a record.
+#[async_trait]
+pub trait ChangeLog: Send + Sync {
+    /// The changes that `filter` lists, the newest first, a page at a time.
+    /// May lag a moment behind the writes.
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError>;
 }
 
 /// What callers were given to do: roles, groups and policies. In the

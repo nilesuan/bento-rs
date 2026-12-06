@@ -4,7 +4,7 @@ use identity_domain::{
     IdentityError, PrincipalGrants, RevokedTokens, ServiceAccountRepository,
     authorization::{self, DELETE_SERVICE_ACCOUNT},
 };
-use kernel::{Actor, AppError, Authorizer};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 use uuid::Uuid;
 
 use crate::{IdentityPorts, sessions::REVOCATION_TTL};
@@ -12,13 +12,16 @@ use crate::{IdentityPorts, sessions::REVOCATION_TTL};
 /// Deletes a service account, its client secrets, and the roles, groups
 /// and policies it was given. Its secrets and its access tokens stop
 /// working at once (ADR 0026). Needs `identity:DeleteServiceAccount` on
-/// `urn:bento::identity:service-account/<id>`.
+/// `urn:bento::identity:service-account/<id>`. Records who deleted it, and
+/// when (ADR 0041): that record covers what it was given, which the access
+/// module takes away without a record of its own.
 #[derive(Clone)]
 pub struct DeleteServiceAccount {
     authorizer: Arc<dyn Authorizer>,
     accounts: Arc<dyn ServiceAccountRepository>,
     grants: Arc<dyn PrincipalGrants>,
     revoked: Arc<dyn RevokedTokens>,
+    clock: Arc<dyn Clock>,
 }
 
 impl DeleteServiceAccount {
@@ -28,15 +31,14 @@ impl DeleteServiceAccount {
             accounts: ports.service_accounts.clone(),
             grants: ports.grants.clone(),
             revoked: ports.revoked_tokens.clone(),
+            clock: ports.clock.clone(),
         }
     }
 
     pub async fn execute(&self, actor: &Actor, id: Uuid) -> Result<(), AppError> {
+        let resource = authorization::service_account(id);
         self.authorizer
-            .authorize(
-                actor,
-                &DELETE_SERVICE_ACCOUNT.on(authorization::service_account(id)),
-            )
+            .authorize(actor, &DELETE_SERVICE_ACCOUNT.on(&resource))
             .await?;
         if self.accounts.find(id).await?.is_none() {
             return Err(IdentityError::UnknownServiceAccount.into());
@@ -45,8 +47,12 @@ impl DeleteServiceAccount {
         // deleting again finishes the job, and what is done stays done.
         self.revoked.revoke_principal(id, REVOCATION_TTL).await?;
         self.grants.forget(id).await?;
-        self.accounts.delete(id).await?;
-        tracing::info!(service_account.id = %id, "service account deleted");
+        let change =
+            Change::new(actor, DELETE_SERVICE_ACCOUNT, resource, self.clock.now()).principal(id);
+        // Two deletions that race: the one that deletes it records it.
+        if self.accounts.delete(id, &change).await? {
+            change.trace();
+        }
         Ok(())
     }
 }

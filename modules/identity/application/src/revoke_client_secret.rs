@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use identity_domain::{
-    ClientSecretRepository, IdentityError, RevokedTokens, SessionId,
+    ClientSecretRepository, IdentityError, Revocation, RevokedTokens, SessionId,
     authorization::{self, REVOKE_CLIENT_SECRET},
 };
-use kernel::{Actor, AppError, Authorizer, Clock};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 use uuid::Uuid;
 
 use crate::{IdentityPorts, sessions::REVOCATION_TTL};
@@ -13,7 +13,8 @@ use crate::{IdentityPorts, sessions::REVOCATION_TTL};
 /// once, and so do the access tokens it was exchanged for (ADR 0026).
 /// Revoking it again changes nothing. Needs `identity:RevokeClientSecret`
 /// on `urn:bento::identity:service-account/<id>`: the built-in `IdentitySelfService`
-/// policy lets every service account revoke its own.
+/// policy lets every service account revoke its own. Records who revoked
+/// it, and when (ADR 0041).
 #[derive(Clone)]
 pub struct RevokeClientSecret {
     authorizer: Arc<dyn Authorizer>,
@@ -38,17 +39,18 @@ impl RevokeClientSecret {
         service_account_id: Uuid,
         secret_id: Uuid,
     ) -> Result<(), AppError> {
+        let account = authorization::service_account(service_account_id);
         self.authorizer
-            .authorize(
-                actor,
-                &REVOKE_CLIENT_SECRET.on(authorization::service_account(service_account_id)),
-            )
+            .authorize(actor, &REVOKE_CLIENT_SECRET.on(&account))
             .await?;
-        if !self
+        let change = Change::new(actor, REVOKE_CLIENT_SECRET, account, self.clock.now())
+            .related(authorization::client_secret(secret_id))
+            .principal(service_account_id);
+        let revocation = self
             .secrets
-            .revoke(service_account_id, secret_id, self.clock.now())
-            .await?
-        {
+            .revoke(service_account_id, secret_id, &change)
+            .await?;
+        if revocation == Revocation::Unknown {
             return Err(IdentityError::UnknownClientSecret.into());
         }
         // Once the secret is known to be the service account's: revoking
@@ -56,11 +58,9 @@ impl RevokeClientSecret {
         self.revoked
             .revoke_sessions(&[SessionId::from_uuid(secret_id)], REVOCATION_TTL)
             .await?;
-        tracing::info!(
-            service_account.id = %service_account_id,
-            client_secret.id = %secret_id,
-            "client secret revoked"
-        );
+        if revocation == Revocation::Revoked {
+            change.trace();
+        }
         Ok(())
     }
 }
