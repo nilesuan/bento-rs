@@ -141,7 +141,7 @@ KI-04 is fixed by #32: sent and failed emails keep no body. What follows is abou
 
 There are no customers. A project made from the template inherits each issue above and should:
 - configure [gateway limits for the rest of the API](../guides/new-project.md#4-configure-sign-in-and-email) before it faces the internet;
-- give each module of its own that keeps users' data an eraser, or deleting a user leaves that data behind ([add a module](../guides/add-a-module.md#6-erase-a-deleted-users-data)), and behind an identity provider, delete a user there first (KI-16);
+- give each module of its own that keeps users' data an eraser, or deleting a user leaves that data behind ([add a module](../guides/add-a-module.md#6-erase-a-deleted-users-data)), and behind an identity provider, delete a user there first, and here once the last token it gave them has expired ([use an identity provider](../guides/use-an-identity-provider.md#delete-a-user)) (KI-16);
 - withdraw what a newer release's built-ins allow by detaching the policy, since a rollback no longer does, and start no older instance while a release that retires a built-in policy rolls out (KI-14, [ADR 0040](../adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)).
 
 Four behaviours to plan for in operations ([runbook](runbook.md)):
