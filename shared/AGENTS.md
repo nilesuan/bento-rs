@@ -14,7 +14,7 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 - **`web`** holds what every module's API shares (rules 8 and 9):
   - the extractors `Json`, `Path`, `Query` and `Bytes`;
   - problem details, and GraphQL's errors;
-  - `graphql_int`, which sends a wider number as GraphQL's 32-bit `Int`, or a field error when it does not fit;
+  - `graphql_int`, which sends a wider number as GraphQL's 32-bit `Int`, or a field error when it does not fit, and `NullableIntObject` and `NullableIntConnection`, which then make the object that holds it `null`, alone or in a page;
   - `CurrentActor`;
   - `PageDto` and GraphQL connections;
   - the `Costly` guard.
