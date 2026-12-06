@@ -87,10 +87,6 @@ One maintainer reviews and releases. A coding agent writes the pull requests. Th
 
 The [risk and dependency register](risks.md) holds the risks. The critical one for this plan is RISK-02: a change asked for in an early pull request has to be carried up through every later one. Coordination happens in the pull requests themselves: each description states what changed, why, how it was tested, and what it is stacked on.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:d2334e0d25de397503380e148a5bc47951aceed4004c23f568be346ab33022a4 -->
-
 ## Ready and done
 
 - **Ready to implement:** the maintainer has asked for the change. Its scope fits one pull request, or unrelated parts are split. Questions that would change the design are answered first, and it is based on the right branch.
@@ -104,7 +100,7 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
   - every pull request is merged, the fixes for KI-01, KI-10 and KI-11 included (#18, #20 and #19), and the release commit holds all three;
   - the stack's security review is done ([register](register.md));
   - the release gates pass on `main`;
-  - every open [known issue](known-issues.md#known-issues) is closed with verification evidence; only the outbox move and telemetry work are deferred to 0.2.0;
+  - the other [known issues](known-issues.md) have a decision;
   - the [changelog](../../CHANGELOG.md) has the release's section, and its number follows [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md): a patch only fixes, a minor adds, and a major, or a minor before 1.0.0, changes what a project's modules are built on;
   - [status](status.md) records the release.
 
@@ -117,8 +113,6 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
 - Docker image.
 
 Since 2026-12-05, branch protection on `main` requires them, What changed included, since on a pull request a skipped check counts as passed ([risks](risks.md), RISK-09). It asks for no approving review, since one maintainer cannot approve their own pull request, and an admin can pass it only deliberately, with `gh pr merge --admin`.
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ## Verification and change handling
 

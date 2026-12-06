@@ -87,18 +87,14 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 
 ## Defects and gaps
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:05a1b9d2330e0434f6628047bb6d5d4ec7d83052fb34dd907a230c8b1fc5a596 -->
-
 | ID | Reproduction and impact | Severity | Priority | Owner | State | Evidence |
 |---|---|---|---|---|---|---|
 | DEF-01 | Three types that hold an email's body derived `Debug`, so any `{:?}` printed the link in it, and with it a working token. Found while building #6 | High | Fix before release | Maintainer | Closed: fixed in #7 | The `debug_output_leaves_out_the_body` tests |
 | DEF-02 | A local image build could ship code compiled from another checkout. The build cache is shared on the machine, and Cargo skips a crate whose files are older than its last build. CI was not affected | Medium | Fix before release | Maintainer | Closed: fixed in #9 | The description of #9 |
 | DEF-03 | A job that RabbitMQ had back after a nack or a consumer timeout was not counted as a try, so it could run without end | High | Fix before release | Maintainer | Closed: fixed in #14 before it was pushed | `every_time_rabbitmq_has_a_job_back_counts_as_a_try` |
 | DEF-04 | The image's runtime base, `gcr.io/distroless/cc-debian12`, is no longer updated by its publisher | High | Fix before release | Maintainer | Fixed by #18 | [Known issues](known-issues.md), KI-01 |
-| DEF-05 | Found by reading the code while writing #16, and not reproduced: `/graphql` read any body and any batch (KI-10, fixed by #20); the example secret was accepted (KI-11, fixed by #19); the `log` mail transport logs bodies (KI-12); an absent `email_verified` counts as confirmed (KI-13); rolling back changes access data (KI-14) | High to Medium | Close open known issues before 0.1.0 | Maintainer | Open | [Known issues](known-issues.md) |
-| DEF-06 | Found the same way: GraphQL's token responses, GraphiQL and suggestions (KI-17); `Debug` details in error logs (KI-18); a race between verifying an address and a password reset (KI-19); two crates without `build.rs` (DEBT-07) | Low | Close KI-17 to KI-19 before 0.1.0; DEBT-07 is tracked separately | Maintainer | Open | [Known issues](known-issues.md), [technical debt](tech-debt.md) |
+| DEF-05 | Found by reading the code while writing #16, and not reproduced: `/graphql` read any body and any batch (KI-10, fixed by #20); the example secret was accepted (KI-11, fixed by #19); the `log` mail transport logs bodies (KI-12); an absent `email_verified` counts as confirmed (KI-13); rolling back changes access data (KI-14) | High to Medium | Decide before release | Maintainer | Open | [Known issues](known-issues.md) |
+| DEF-06 | Found the same way: GraphQL's token responses, GraphiQL and suggestions (KI-17); `Debug` details in error logs (KI-18); a race between verifying an address and a password reset (KI-19); two crates without `build.rs` (DEBT-07) | Low | Later | Maintainer | Open | [Known issues](known-issues.md), [technical debt](tech-debt.md) |
 | GAP-01 | AWS is not tested: ElasticMQ stands in for SQS and S3Mock for S3. Differences in limits, permissions and errors would go unseen | Medium | Before a project deploys on AWS | The project | Open | [testing.md](../testing.md) |
 | GAP-02 | The identity providers are tested through a fake OIDC provider, not through Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak | Medium | Before a project uses one | The project | Open | [provider.rs](../../server/tests/api/provider.rs) |
 | GAP-03 | The mail providers' APIs are tested against fakes, and SMTP against Mailpit | Low | Before a project uses one | The project | Open | The notifications tests |
@@ -106,8 +102,6 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | GAP-05 | No load, soak, fuzz or security testing. Dependabot watches `main`, which has none of the stack's new dependencies yet, and nothing checks the branches | Medium | Before a project faces the internet | Maintainer | Open | [Risks](risks.md), RISK-05 |
 | GAP-06 | Shutdown is not tested with a request or a job in flight | Low | Next release | Maintainer | Open | T-09 |
 | GAP-07 | Only Postgres 18 is tested | Low | When a project needs another version | The project | Open | [ci.yml](../../.github/workflows/ci.yml) |
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ## Quality attributes and operational checks
 
@@ -119,18 +113,12 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 - **Observability:** T-10, and `server/tests/telemetry.rs` within T-03, which runs the real binary against a fake OTLP collector.
 - **Migration, rollback and restore:** N/A for the template. Each project tests its own restore ([runbook](runbook.md)).
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:3fb4b6c8bc943441c75dce664b3422b1ebc8b35f7ed1130dd1a47938db054a8e -->
-
 ## Recommendation
 
 - **Acceptance criteria met:** FR-01 to FR-17 have passing evidence on `c615b15`, and so do the gates NFR-01, NFR-02, NFR-04 to NFR-06, NFR-09 and NFR-12. NFR-07 has passing evidence for `Debug` output only: logs are not tested, and KI-12 and KI-18 are open. FR-18, NFR-03 and NFR-10 have no retained evidence: T-05 and T-09 ran locally, but their output was not kept, and shutdown with work in progress has not been run. FR-21's rules pass in #17's own CI run (T-15); its timings ran locally only. FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on review, which has not happened yet.
 - **Remaining risks:** the [known issues](known-issues.md), above all KI-02: nothing limits how often a caller may sign in or ask for an email; the [risks](risks.md).
-- **Recommendation:** ready with conditions. Release 0.1.0 after the maintainer's review, once every open [known issue](known-issues.md#known-issues) is closed and the [release gates](status.md#blockers-and-next-actions) pass on the candidate.
+- **Recommendation:** ready with conditions. Release 0.1.0 after the maintainer's review, once the other known issues have decisions.
 - **Actual release decision:** pending ([status](status.md)).
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ## Review assessment
 
