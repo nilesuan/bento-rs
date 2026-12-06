@@ -56,9 +56,12 @@ impl ClaimJobs {
     ///
     /// While a claim takes all it asked for and sets some of it aside, this
     /// claims again, so that jobs it cannot run do not crowd out those it
-    /// can.
+    /// can. Each claim leases its jobs from the time it is made, however
+    /// long setting aside the jobs of the one before took. The jobs of an
+    /// earlier claim wait for the later ones: their leases still cover
+    /// their tries while what follows their claim, setting jobs aside and
+    /// claiming again, takes less than [`LEASE_GRACE`].
     pub async fn execute(&self, limit: u32) -> Result<Vec<Claim>, AppError> {
-        let now = self.clock.now();
         let lease = TimeDelta::from_std(self.catalog.longest_timeout() + LEASE_GRACE)
             .map_err(AppError::internal)?;
         let mut claims = Vec::new();
@@ -67,6 +70,7 @@ impl ClaimJobs {
             if wanted == 0 {
                 break;
             }
+            let now = self.clock.now();
             let claimed = match self.queue.claim(now, now + lease, wanted).await {
                 Ok(claimed) => claimed,
                 Err(err) if round == 0 => return Err(err),
@@ -205,10 +209,90 @@ impl Claim {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use jobs_domain::{JobId, QueuedJob};
 
     use super::*;
-    use crate::testing::{Jobs, at, enqueue, internal};
+    use crate::testing::{DELETE_CONTENT, Jobs, SEND_RECEIPT, at, enqueue, internal};
+
+    /// Reads `first` once, then `later`: as if setting aside what the first
+    /// claim took had taken that long, one write for each job.
+    struct Slow {
+        read: AtomicBool,
+        first: DateTime<Utc>,
+        later: DateTime<Utc>,
+    }
+
+    impl Clock for Slow {
+        fn now(&self) -> DateTime<Utc> {
+            if self.read.swap(true, Ordering::SeqCst) {
+                self.later
+            } else {
+                self.first
+            }
+        }
+    }
+
+    /// `ClaimJobs` on `jobs`' queue, with a clock that reads `first`, then
+    /// `later`.
+    fn slow(jobs: &Jobs, first: DateTime<Utc>, later: DateTime<Utc>) -> ClaimJobs {
+        ClaimJobs::new(
+            jobs.queue.clone(),
+            jobs.dead.clone(),
+            Arc::new(JobCatalog::new([DELETE_CONTENT, SEND_RECEIPT]).unwrap()),
+            Arc::new(Slow {
+                read: AtomicBool::new(false),
+                first,
+                later,
+            }),
+        )
+    }
+
+    /// Queues a job of a kind that no worker here knows, due at `run_at`.
+    async fn unknown(jobs: &Jobs, run_at: DateTime<Utc>) {
+        let job = QueuedJob::new(
+            JobId::generate(),
+            "reports:Build",
+            "{}",
+            run_at,
+            run_at,
+            None,
+        );
+        jobs.queue.push(&job).await.unwrap();
+    }
+
+    /// However long the first claim took to set its jobs aside, the next
+    /// one leases its jobs from the time it claims them, so that their
+    /// leases have not run out before their tries start.
+    #[tokio::test]
+    async fn a_later_claim_leases_from_the_time_it_claims() {
+        let jobs = Jobs::new();
+        for seconds in [-5, -4, -3] {
+            unknown(&jobs, at(seconds)).await;
+        }
+        let ours = enqueue(&jobs, at(-1)).await;
+        let lease = 300 + 60; // SEND_RECEIPT's timeout, then the grace
+
+        let claims = slow(&jobs, at(0), at(1_000)).execute(3).await.unwrap();
+
+        assert_eq!(claims.len(), 1);
+        assert_eq!(
+            claims[0].job().id(),
+            ours,
+            "claimed after three passed over"
+        );
+        let again = jobs
+            .at(at(1_000 + lease - 1))
+            .claim_jobs
+            .execute(10)
+            .await
+            .unwrap();
+        assert!(
+            again.iter().all(|claim| claim.job().id() != ours),
+            "leased until {lease} seconds after it was claimed"
+        );
+    }
 
     #[tokio::test]
     async fn leases_jobs_for_the_longest_timeout_and_a_minute() {
