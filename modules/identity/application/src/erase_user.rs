@@ -1,6 +1,7 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use chrono::TimeDelta;
 use identity_domain::{
     CredentialRepository, ExternalIdentityRepository, OneTimeTokenRepository,
     RefreshTokenRepository, RevokedTokens,
@@ -36,17 +37,32 @@ pub struct IdentityStores {
 /// link gone or sets a password that is then deleted.
 ///
 /// The access tokens stop at once, as a deleted service account's do
-/// (ADR 0026): they name the user, and are refused until they expire.
-/// Behind an identity provider, the provider keeps the account: a token it
-/// issues makes the account here again, so delete the user there first.
+/// (ADR 0026): they name the user, and are refused until they expire,
+/// including the one that a refresh past its check of the account may
+/// still issue. Behind an identity provider, the provider keeps the
+/// account: a token it issues makes the account here again, so delete the
+/// user there first.
 #[derive(Clone)]
 pub struct EraseUserIdentity {
     stores: IdentityStores,
+    /// How long the user stays on the list of revoked tokens.
+    revocation: TimeDelta,
 }
 
 impl EraseUserIdentity {
-    pub fn new(stores: IdentityStores) -> Self {
-        Self { stores }
+    /// `request_timeout` is the longest a request may run
+    /// (`APP_REQUEST_TIMEOUT_SECS`). A refresh that was past its check of
+    /// the account when the account went issues its access token within
+    /// that time, and the token lives as long as any may. So the user stays
+    /// on the list for that much longer than the longest an access token
+    /// may live: each pass's entry alone refuses that token until it has
+    /// expired, however late the next pass runs (ADR 0042).
+    pub fn new(stores: IdentityStores, request_timeout: Duration) -> Self {
+        let revocation = TimeDelta::from_std(request_timeout)
+            .ok()
+            .and_then(|timeout| REVOCATION_TTL.checked_add(&timeout))
+            .unwrap_or(TimeDelta::MAX);
+        Self { stores, revocation }
     }
 }
 
@@ -57,7 +73,7 @@ impl UserEraser for EraseUserIdentity {
         // fails afterwards; the next try deletes the rest.
         self.stores
             .revoked_tokens
-            .revoke_principal(user.id, REVOCATION_TTL)
+            .revoke_principal(user.id, self.revocation)
             .await?;
         self.stores.refresh_tokens.delete_all(user.id).await?;
         self.stores.one_time_tokens.delete_all(user.id).await?;
@@ -73,8 +89,8 @@ mod tests {
 
     use chrono::{DateTime, Utc};
     use identity_domain::{
-        Account, Credential, ExternalIdentityRepository, OneTimeToken, PasswordHash, TokenHash,
-        TokenPurpose, UserAccounts,
+        Account, Credential, ExternalIdentityRepository, OneTimeToken, PasswordHash, SessionId,
+        TokenHash, TokenPurpose, UserAccounts,
     };
     use identity_infrastructure::InMemoryExternalIdentityRepository;
     use kernel::ErrorKind;
@@ -82,9 +98,13 @@ mod tests {
 
     use super::*;
     use crate::{
-        AccountUseCases, IdentityPorts, ResetPassword, ResetPasswordInput, SessionSettings,
+        AccountUseCases, IdentityPorts, MAX_ACCESS_TOKEN_TTL, ResetPassword, ResetPasswordInput,
+        SessionSettings,
         testing::{Accounts, Harness, PASSWORD, UnreachableRevokedTokens, provider_claims},
     };
+
+    /// The longest a request may run, by default.
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
     fn stores(
         harness: &Harness,
@@ -123,7 +143,7 @@ mod tests {
             .link(&at_the_provider, ada.user_id, harness.now())
             .await
             .unwrap();
-        let eraser = EraseUserIdentity::new(stores(&harness, &identities));
+        let eraser = EraseUserIdentity::new(stores(&harness, &identities), REQUEST_TIMEOUT);
         let ports = harness.ports();
 
         eraser.erase_user(&erased(ada.user_id)).await.unwrap();
@@ -160,10 +180,13 @@ mod tests {
         let harness = Harness::new();
         let ada = harness.sign_up("ada@example.com").await;
         let identities = Arc::new(InMemoryExternalIdentityRepository::default());
-        let eraser = EraseUserIdentity::new(IdentityStores {
-            revoked_tokens: Arc::new(UnreachableRevokedTokens),
-            ..stores(&harness, &identities)
-        });
+        let eraser = EraseUserIdentity::new(
+            IdentityStores {
+                revoked_tokens: Arc::new(UnreachableRevokedTokens),
+                ..stores(&harness, &identities)
+            },
+            REQUEST_TIMEOUT,
+        );
 
         let err = eraser.erase_user(&erased(ada.user_id)).await.unwrap_err();
 
@@ -258,7 +281,7 @@ mod tests {
         let identities = Arc::new(InMemoryExternalIdentityRepository::default());
         DeletedMeanwhile {
             users: harness.users.clone(),
-            eraser: EraseUserIdentity::new(stores(harness, &identities)),
+            eraser: EraseUserIdentity::new(stores(harness, &identities), REQUEST_TIMEOUT),
         }
     }
 
@@ -300,6 +323,102 @@ mod tests {
             .unwrap();
 
         assert_eq!(ports.refresh_tokens.find(&saved).await.unwrap(), None);
+    }
+
+    /// The list of revoked tokens, noting how long it is asked to keep each
+    /// principal on it.
+    struct NotedRevocations {
+        inner: Arc<dyn RevokedTokens>,
+        principals: Mutex<Vec<(Uuid, TimeDelta)>>,
+    }
+
+    #[async_trait]
+    impl RevokedTokens for NotedRevocations {
+        async fn revoke_sessions(
+            &self,
+            sessions: &[SessionId],
+            ttl: TimeDelta,
+        ) -> Result<(), AppError> {
+            self.inner.revoke_sessions(sessions, ttl).await
+        }
+
+        async fn revoke_principal(&self, principal: Uuid, ttl: TimeDelta) -> Result<(), AppError> {
+            self.principals.lock().unwrap().push((principal, ttl));
+            self.inner.revoke_principal(principal, ttl).await
+        }
+
+        async fn is_revoked(
+            &self,
+            principal: Uuid,
+            session: Option<SessionId>,
+            issued_at: DateTime<Utc>,
+        ) -> Result<bool, AppError> {
+            self.inner.is_revoked(principal, session, issued_at).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_that_a_refresh_under_way_issues_is_refused_until_it_expires() {
+        // Two minutes: longer than the minute the list keeps past a token's
+        // longest life.
+        let request_timeout = Duration::from_secs(120);
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await;
+        let ports = harness.ports();
+        let revocations = Arc::new(NotedRevocations {
+            inner: ports.revoked_tokens.clone(),
+            principals: Mutex::default(),
+        });
+        let identities = Arc::new(InMemoryExternalIdentityRepository::default());
+        let meanwhile = DeletedMeanwhile {
+            users: harness.users.clone(),
+            eraser: EraseUserIdentity::new(
+                IdentityStores {
+                    revoked_tokens: revocations.clone(),
+                    ..stores(&harness, &identities)
+                },
+                request_timeout,
+            ),
+        };
+        // Past its check of her account when she is deleted, at the
+        // harness's time, and the first pass runs, it issues its token as
+        // late as a request may, to live as long as a token may.
+        let refresh = AccountUseCases::new(
+            &IdentityPorts {
+                credentials: Arc::new(CredentialsReadLate {
+                    inner: ports.credentials.clone(),
+                    meanwhile,
+                }),
+                clock: Arc::new(kernel::FixedClock(
+                    harness.now() + TimeDelta::from_std(request_timeout).unwrap(),
+                )),
+                ..ports.clone()
+            },
+            SessionSettings {
+                access_token_ttl: MAX_ACCESS_TOKEN_TTL,
+                ..SessionSettings::default()
+            },
+        )
+        .refresh_session;
+
+        let late = refresh.execute(&ada.refresh_token).await.unwrap();
+
+        let expires = ports
+            .access_tokens
+            .read(&late.access_token)
+            .expect("a token the server signed")
+            .expires_at;
+        let noted = revocations.principals.lock().unwrap().clone();
+        let [(principal, kept_for)] = noted[..] else {
+            panic!("one revocation, the first pass's: {noted:?}");
+        };
+        assert_eq!(principal, ada.user_id);
+        let kept_until = harness.now() + kept_for;
+        assert!(
+            kept_until > expires,
+            "the first pass's entry alone refuses the token until it has expired, \
+             however late the last pass runs: kept until {kept_until}, expires at {expires}"
+        );
     }
 
     #[tokio::test]
@@ -438,14 +557,17 @@ mod tests {
         harness.users.remove(ada.user_id);
         let identities = Arc::new(InMemoryExternalIdentityRepository::default());
         let ports = harness.ports();
-        let eraser = EraseUserIdentity::new(IdentityStores {
-            one_time_tokens: Arc::new(FollowedDuringThePass {
-                inner: ports.one_time_tokens.clone(),
-                reset: harness.accounts.reset_password.clone(),
-                link: Mutex::new(Some(link.clone())),
-            }),
-            ..stores(&harness, &identities)
-        });
+        let eraser = EraseUserIdentity::new(
+            IdentityStores {
+                one_time_tokens: Arc::new(FollowedDuringThePass {
+                    inner: ports.one_time_tokens.clone(),
+                    reset: harness.accounts.reset_password.clone(),
+                    link: Mutex::new(Some(link.clone())),
+                }),
+                ..stores(&harness, &identities)
+            },
+            REQUEST_TIMEOUT,
+        );
 
         eraser.erase_user(&erased(ada.user_id)).await.unwrap();
 

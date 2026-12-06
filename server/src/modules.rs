@@ -615,13 +615,18 @@ impl Modules {
         let grants = Arc::new(AccessPrincipalGrants::new(access_grants.clone()));
         // What identity keeps about a user, under either way of keeping
         // the accounts: a project may have moved from one to the other.
-        let identity_eraser = Arc::new(EraseUserIdentity::new(IdentityStores {
-            credentials: adapters.credentials.clone(),
-            refresh_tokens: adapters.refresh_tokens.clone(),
-            one_time_tokens: adapters.one_time_tokens.clone(),
-            external_identities: adapters.external_identities.clone(),
-            revoked_tokens: adapters.revoked_tokens.clone(),
-        }));
+        // Its revocation outlasts a token that a refresh under way when the
+        // account goes may still issue, within the request timeout.
+        let identity_eraser = Arc::new(EraseUserIdentity::new(
+            IdentityStores {
+                credentials: adapters.credentials.clone(),
+                refresh_tokens: adapters.refresh_tokens.clone(),
+                one_time_tokens: adapters.one_time_tokens.clone(),
+                external_identities: adapters.external_identities.clone(),
+                revoked_tokens: adapters.revoked_tokens.clone(),
+            },
+            settings.request_timeout,
+        ));
         let accounts = Arc::new(UsersAccounts::new(user_directory.clone(), user_registry));
         let identity = match &settings.authentication {
             Authentication::Builtin {
