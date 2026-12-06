@@ -160,3 +160,21 @@ async fn the_app_does_not_start_when_the_provider_cannot_be_reached() {
         "{err:#}"
     );
 }
+
+#[tokio::test]
+async fn modules_that_check_no_tokens_start_while_the_provider_cannot_be_reached() {
+    let provider = FakeProvider::start().await;
+    let settings = provider.settings();
+    drop(provider);
+
+    let started = server::Modules::in_memory_with(
+        &server::Settings::for_tests()
+            .with_provider(settings)
+            .checking_no_tokens(),
+        std::sync::Arc::new(notifications_infrastructure::LogEmailSender),
+        std::sync::Arc::new(kernel::SystemClock),
+    )
+    .await;
+
+    assert!(started.is_ok(), "{:#}", started.err().expect("an error"));
+}

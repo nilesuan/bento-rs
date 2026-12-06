@@ -38,7 +38,7 @@ sequenceDiagram
 
 `AUTH_JWT_SECRET`, `AUTH_JWT_ISSUER` and the token lifetimes are not used: the provider decides how long its tokens last.
 
-The server reads the discovery document and the keys at startup. It does not start if it cannot, or if the document names an issuer other than `AUTH_OIDC_ISSUER`. With `AUTH_OIDC_JWKS_URL` set, it reads no discovery document, so nothing checks the issuer at startup: a wrong one starts, then refuses every token. The provider's URLs must use `https`; plain `http` is accepted only for `localhost`, such as a Keycloak in `docker compose`.
+`bento serve` reads the discovery document and the keys as it starts. It does not start if it cannot, or if the document names an issuer other than `AUTH_OIDC_ISSUER`. `bento work`, `grant-role`, `attach-policy` and `detach-policy` check no token, and start without reaching the provider. With `AUTH_OIDC_JWKS_URL` set, it reads no discovery document, so nothing checks the issuer at startup: a wrong one starts, then refuses every token. The provider's URLs must use `https`; plain `http` is accepted only for `localhost`, such as a Keycloak in `docker compose`.
 
 ## Providers
 
@@ -151,7 +151,7 @@ curl -s localhost:8080/api/v1/users/me -H "authorization: Bearer $TOKEN"
 cargo run -p server -- grant-role you@example.com admin
 ```
 
-Every `bento` command but `migrate` starts the modules, so it reads the provider's keys too, and needs the provider to answer.
+`grant-role` checks no token, so it runs while the provider is down, and so do `attach-policy` and `detach-policy`, which repair access after a lockout.
 
 ## Bring existing users along
 
@@ -173,7 +173,7 @@ The API checks a provider's token by itself, so the token keeps working until it
 ## Keys and outages
 
 - The keys are refetched when they are an hour old, and when a token names a key the API has not seen, at most once a minute, so the provider can rotate its keys without warning. A key that the provider withdraws stops working once the keys are refetched.
-- If the provider cannot be reached, the API keeps the keys it has. It does not start without them, though. A token signed with a key it does not have then gets a 500, not a 401: the provider may have rotated to that key. A provider that publishes an empty key set has withdrawn every key, and every token is refused until it publishes one.
+- If the provider cannot be reached, the API keeps the keys it has. `bento serve` does not start without them, though: an instance without keys would take requests, and refuse each signed-in one that a running instance can serve. The commands that check no token, `bento work` and those that change access, start without them. A token signed with a key it does not have then gets a 500, not a 401: the provider may have rotated to that key. A provider that publishes an empty key set has withdrawn every key, and every token is refused until it publishes one.
 - The server needs outbound HTTPS to the provider. The Docker image has the CA certificates.
 - Expiry is checked against the server's clock: keep it in sync.
 

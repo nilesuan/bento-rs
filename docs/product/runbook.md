@@ -90,7 +90,7 @@ AUTH=$(mktemp) && printf 'authorization: Bearer %s\n' "$TOKEN" > "$AUTH" && unse
 3. Before any role is given, the person shows that they hold the account: with their own token, `GET /api/v1/users/me` answers 200 with the address.
 4. `docker run --rm --env-file <env file> <image> grant-role admin@example.com admin` prints "admin@example.com has the admin role, from their next request." Stop on "no user has the email …".
 
-**Verify:** with their token, `GET /api/v1/jobs/dead?limit=1` answers 200, not 403. Undo with `DELETE /api/v1/users/<id>/roles/admin`. After a lockout, `attach-policy admin AdministratorAccess` or `detach-policy admin <policy>`, run as in step 4, repairs access.
+**Verify:** with their token, `GET /api/v1/jobs/dead?limit=1` answers 200, not 403. Undo with `DELETE /api/v1/users/<id>/roles/admin`. After a lockout, `attach-policy admin AdministratorAccess` or `detach-policy admin <policy>`, run as in step 4, repairs access. These commands and `grant-role` check no token and queue no job, so they run while the identity provider or RabbitMQ is down; they need Postgres.
 
 ### RB-05 Handle dead jobs
 

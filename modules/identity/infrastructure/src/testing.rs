@@ -233,6 +233,11 @@ impl FakeProvider {
         self.state().up = false;
     }
 
+    /// Answers requests again, after [`go_down`](Self::go_down).
+    pub fn come_back(&self) {
+        self.state().up = true;
+    }
+
     /// Answers requests for its discovery document with a 404 from now on.
     pub fn go_down_for_discovery(&self) {
         self.state().discovery = false;
