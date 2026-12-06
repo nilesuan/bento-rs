@@ -227,6 +227,12 @@ impl FakeProvider {
         self.state().withdrawn = true;
     }
 
+    /// Publishes its keys again, after
+    /// [`withdraw_every_key`](Self::withdraw_every_key).
+    pub fn republish_keys(&self) {
+        self.state().withdrawn = false;
+    }
+
     /// Publishes another key, given as a JWK.
     pub fn publish(&self, jwk: Value) {
         self.state().extra.push(jwk);

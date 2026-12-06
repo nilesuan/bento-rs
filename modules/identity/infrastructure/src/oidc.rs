@@ -464,15 +464,18 @@ impl OidcTokens {
         let mut cache = self.cache.write().unwrap_or_else(PoisonError::into_inner);
         match fetched {
             Ok((from, Fetched { published, keys })) if published == 0 || !keys.is_empty() => {
-                // Keys came from it: it is where they are from now on.
-                // Already set when the settings name it, or by an earlier
-                // fetch.
-                let _ = self.jwks_url.set(from);
                 if keys.is_empty() {
+                    // No key came from it: until one does, the discovery
+                    // document says where they are.
                     tracing::warn!(
                         %url,
                         "the identity provider published no keys; every token is refused until it does"
                     );
+                } else {
+                    // Keys came from it: it is where they are from now on.
+                    // Already set when the settings name it, or by an
+                    // earlier fetch.
+                    let _ = self.jwks_url.set(from);
                 }
                 cache.keys = keys;
                 cache.fetched = Instant::now();
@@ -969,6 +972,23 @@ mod tests {
         provider.go_down_for_discovery();
         provider.rotate_key();
         assert!(verify(&tokens, &provider.token("grace")).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn made_with_new_it_follows_keys_moved_after_it_found_none_published() {
+        let provider = FakeProvider::start().await;
+        provider.withdraw_every_key();
+        let tokens = OidcTokens::new(provider.settings())
+            .expect("good settings")
+            .with_key_timing(KEYS_MAX_AGE, Duration::ZERO);
+        let token = provider.token("ada");
+        assert_eq!(verify(&tokens, &token).await, None);
+
+        // No key came from there: the provider publishes its keys
+        // elsewhere, and its discovery document says where.
+        provider.move_keys("/keys");
+        provider.republish_keys();
+        assert!(verify(&tokens, &token).await.is_some());
     }
 
     #[tokio::test]
