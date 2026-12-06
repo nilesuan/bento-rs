@@ -82,4 +82,23 @@ impl NotificationRepository for InMemoryNotificationRepository {
         }
         Ok(false)
     }
+
+    async fn delete_settled(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+        let mut notifications = self
+            .notifications
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut settled: Vec<_> = notifications
+            .iter()
+            .filter_map(|notification| {
+                let at = notification.settled_by()?;
+                (at < before).then_some((at, notification.id()))
+            })
+            .collect();
+        settled.sort_unstable();
+        settled.truncate(limit as usize);
+        notifications
+            .retain(|notification| !settled.iter().any(|(_, id)| *id == notification.id()));
+        Ok(settled.len() as u64)
+    }
 }

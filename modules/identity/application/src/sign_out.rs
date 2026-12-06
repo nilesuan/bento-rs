@@ -7,7 +7,9 @@ use crate::{IdentityPorts, sessions::REVOCATION_TTL};
 
 /// Ends the session a refresh token belongs to: its refresh tokens, and
 /// its access tokens, which stop working at once (ADR 0026). Unknown tokens
-/// are ignored, so signing out twice is fine.
+/// are ignored, so signing out twice is fine. A token deleted once its
+/// retention period passed is unknown too (ADR 0039): signing out with it
+/// ends nothing, even while its session goes on with a newer token.
 ///
 /// The refresh tokens first, which need only the database: while the list
 /// of revoked tokens cannot answer, the session can no longer refresh, the
