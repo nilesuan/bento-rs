@@ -81,7 +81,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - a new migration indexes the outbox by `lower(recipient)`, concurrently;
   - behind an identity provider, delete the user at the provider first, and here once their last token has expired ([guide](docs/guides/use-an-identity-provider.md#delete-a-user)).
 
-  A project made from an earlier commit copies the change whole: the new port and its fake in `shared/kernel`, the users module's use case, job and routes, each module's eraser and the port method it uses, the migration, and the wiring in `server/src/modules.rs`. Each of its own modules that keeps a user's id or address must then add an eraser, idempotent and using only the id, the address and the time of deletion, and list it in `erasers` in `server/src/modules.rs`, after identity's; otherwise that module keeps a deleted user's data ([add a module](docs/guides/add-a-module.md#6-erase-a-deleted-users-data)). A module copied from `orders` should keep its `EraseCustomerOrders`, renamed (#PR)
+  A project made from an earlier commit copies the change whole: the new port and its fake in `shared/kernel`, the users module's use case, job and routes, each module's eraser and the port method it uses, the migration, and the wiring in `server/src/modules.rs`. Each of its own modules that keeps a user's id or address must then add an eraser, idempotent and using only the id, the address and the time of deletion, and list it in `erasers` in `server/src/modules.rs`, after identity's; otherwise that module keeps a deleted user's data ([add a module](docs/guides/add-a-module.md#6-erase-a-deleted-users-data)). A module copied from `orders` should keep its `EraseCustomerOrders`, renamed (#47)
 
 ### Changed
 
