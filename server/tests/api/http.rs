@@ -87,19 +87,33 @@ async fn a_method_that_a_route_does_not_take_is_a_problem_that_lists_those_it_ta
 
 #[tokio::test]
 async fn a_request_that_runs_out_of_time_is_a_problem() {
-    let app = TestApp::with_request_timeout(Duration::from_millis(50)).await;
-    // A body that never ends: the handler waits for it until the time is up.
-    let (_still_sending, body) = Channel::<Bytes, Infallible>::new(1);
-    let content_type = [(header::CONTENT_TYPE, "application/json".to_owned())];
+    const ORIGIN: &str = "https://app.example.com";
 
-    let response = app
-        .send_raw(Method::POST, "/graphql", Body::new(body), &content_type)
-        .await
-        .json();
+    for cors_enabled in [false, true] {
+        let origins: &[&str] = if cors_enabled { &[ORIGIN] } else { &[] };
+        let app = TestApp::with_request_timeout_and_cors(Duration::from_millis(50), origins).await;
+        // A body that never ends: the handler waits for it until the time is up.
+        let (_still_sending, body) = Channel::<Bytes, Infallible>::new(1);
+        let headers = [
+            (header::CONTENT_TYPE, "application/json".to_owned()),
+            (header::ORIGIN, ORIGIN.to_owned()),
+        ];
 
-    assert_problem(
-        &response,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "request.timeout",
-    );
+        let response = app
+            .send_raw(Method::POST, "/graphql", Body::new(body), &headers)
+            .await
+            .json();
+
+        assert_problem(
+            &response,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "request.timeout",
+        );
+        assert_eq!(
+            response.headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            cors_enabled
+                .then(|| axum::http::HeaderValue::from_static(ORIGIN))
+                .as_ref(),
+        );
+    }
 }

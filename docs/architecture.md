@@ -558,7 +558,13 @@ A list that grows with use comes a page at a time, newest first, paged by keyset
 - **Cursors are opaque.** Clients send back what they were given. A cursor is not a secret: it holds where its item is in the list, which the page shows anyway.
 - **What is not paged.** There are no page numbers and no total counts. Policies, roles, groups and feature flags come whole, as admins write them and they stay small. A group's members and service accounts come a page at a time, and a service account's client secrets whole, since at most two work.
 
-Middleware, outermost first: a request ID (`x-request-id`, generated when absent and echoed in the response), a span per request, named after its route, that continues the caller's trace, carries the request ID and is measured ([Telemetry](#telemetry)), a timeout (`APP_REQUEST_TIMEOUT_SECS`, answered with a 503 problem, `request.timeout`), and the resolution of the caller from the access token (`server/src/auth.rs`).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:3d80795e5444cad361650caab56419c987e4a4490a6c52110e629910a3a3715f -->
+
+Middleware, outermost first: a request ID (`x-request-id`, generated when absent and echoed in the response), a span per request, named after its route, that continues the caller's trace, carries the request ID and is measured ([Telemetry](#telemetry)), CORS when `APP_CORS_ALLOWED_ORIGINS` lists origins (it answers browsers' preflight requests itself, so they need no token), a timeout (`APP_REQUEST_TIMEOUT_SECS`, answered with a 503 problem, `request.timeout`), and the resolution of the caller from the access token (`server/src/auth.rs`).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `POST /graphql` reads a JSON body of up to 2 MB, axum's default, holding one operation or a batch of up to 10 (`MAX_BATCH` in `server/src/graphql.rs`). Past either limit, or when the body is not a GraphQL request, it answers with a problem response, as REST does: 413 `request.too_large` or `graphql.batch_too_long`, or 422 `request.invalid_body`. The schema limits each operation's depth (10) and complexity (1000). Fields that hash or check a password, or send an email, are guarded with `web::Costly`: the operations of one request share a single such call, so aliases and batches cannot multiply sign-in attempts or emails past a rate limit that counts requests. The schema's SDL is committed as `server/schema.graphql`. A test fails when the code and the file disagree, so every API change is visible in review.
 
@@ -576,6 +582,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `APP_PORT` | `8080` | Bind port |
 | `APP_REQUEST_TIMEOUT_SECS` | `30` | Per-request timeout. A request that takes longer gets a 503 problem, `request.timeout`; what it wrote before then stays written |
 | `APP_WEB_URL` | `http://localhost:3000` | The web app that links in emails point to (`/verify-email?token=…`, `/reset-password?token=…`) |
+| `APP_CORS_ALLOWED_ORIGINS` | unset | The web apps on other origins that may call the API from a browser, separated by commas, each written as browsers send it in `Origin`: `https://app.example.com,http://localhost:3000`, a scheme, a host, and a port only if it is not the scheme's, in lowercase, with no path or trailing slash. The server does not start with `*`, or with an entry that is not written so, as it would match no browser. Those origins, and no other, get CORS headers: preflights are answered before the token is read, and browsers may keep the answer an hour; requests may carry `Authorization`, `Content-Type`, `X-Request-Id` and the trace headers; responses show `WWW-Authenticate`, `X-Request-Id` and `Content-Disposition`. Credentials are not allowed, as the API reads no cookie: a web app sends its token in `Authorization`. Unset, there is no CORS, and browsers refuse such calls. CORS limits what browsers let a web app read, not who may call the API: policies decide that |
 | `APP_CLIENT_IP_HEADER` | unset | Behind a reverse proxy, the header it puts the client's address in (`X-Forwarded-For`); the rightmost address is used, with or without a port (`203.0.113.7:51234`, `[2001:db8::1]:51234`). When it holds no address, `request:SourceIp` is unset and a WARN says so. Unset, the caller is the TCP peer. Policies test it as `request:SourceIp`. Set it only when the server can be reached through that proxy alone, and the proxy always sets or appends the header: the server does not check who sent it. One proxy only: behind a chain of two that each append, the rightmost address is the first proxy's, and every client would share it. Have the outer proxy set the header and the inner one pass it on, or the inner one replace it |
 | `AUTH_PROVIDER` | `builtin` | Who keeps the accounts: `builtin`, this server, with passwords and its own tokens; or `oidc`, an identity provider, whose tokens clients send ([guide](guides/use-an-identity-provider.md)) |
 | `AUTH_JWT_SECRET` | required for `builtin`, by every command but `migrate` | Signs access tokens: at least 32 bytes, secret, the same on every instance (`openssl rand -base64 48`). The example once published in `.env.example` is refused |
@@ -623,7 +630,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 
 These are deliberate gaps, each a good first decision record and pull request:
 
-- Rate limiting, which the sign-in, sign-up and password-reset endpoints need before they face the internet, and CORS.
+- Rate limiting, which the sign-in, sign-up and password-reset endpoints need before they face the internet.
 - Passwords and an identity provider together, or more than one provider (one or the other today), copying profile changes from a provider, multi-factor authentication without one, account lockout, and changing an email address.
 - Service accounts that sign in without a shared secret, with `private_key_jwt`, mutual TLS or workload identity federation; and behind an identity provider, its machine-to-machine tokens as principals.
 - SMS and push notifications (the channel and sender ports are ready for them), email templates in HTML, and bounces that providers report after sending, through their webhooks.

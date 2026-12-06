@@ -5,7 +5,7 @@ use async_graphql_axum::GraphQLResponse;
 use axum::{
     Json, Router,
     extract::{Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::get,
@@ -15,7 +15,10 @@ use opentelemetry::global;
 use platform::resources::Resources;
 use serde_json::{Value, json};
 use tower::ServiceBuilder;
-use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
+use tower_http::{
+    cors::{AllowOrigin, CorsLayer},
+    request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
+};
 
 use web::{ApiError, CostlyCalls, CurrentActor};
 
@@ -39,6 +42,10 @@ pub struct App {
     /// The largest file upload accepted, in bytes (`FILES_MAX_BYTES`).
     /// Larger ones get a 413.
     pub max_upload_bytes: usize,
+    /// The origins whose web apps may call the API from a browser
+    /// (`APP_CORS_ALLOWED_ORIGINS`), exactly as browsers send them. Empty,
+    /// CORS is off.
+    pub cors_allowed_origins: Vec<HeaderValue>,
 }
 
 impl App {
@@ -50,10 +57,12 @@ impl App {
     ///
     /// Every request is traced and measured (`observability.rs`), then goes
     /// through [`auth::resolve_actor`], which turns its access token and
-    /// address into the caller that use cases check.
+    /// address into the caller that use cases check. With origins to allow,
+    /// [`cors`] answers browsers' preflight requests before that, so they
+    /// need no token.
     ///
-    /// Every error answers in problem details, `application/problem+json`:
-    /// those of the use cases and extractors, and those of HTTP itself, an
+    /// Problem details (`application/problem+json`) cover
+    /// errors from use cases and extractors, and HTTP errors such as an
     /// unknown path (404 `request.unknown_route`), a method the route does
     /// not take (405 `request.method_not_allowed`, with `Allow`), and a
     /// request that runs out of time (503 `request.timeout`). The OAuth
@@ -62,6 +71,7 @@ impl App {
     /// so that the peer's address is known.
     pub fn router(self) -> Router {
         let schema = build_schema(&self.modules);
+        let cors = cors(self.cors_allowed_origins);
 
         Router::new()
             .merge(identity_api::router(self.modules.identity.clone()))
@@ -99,6 +109,10 @@ impl App {
                         HttpMetrics::new(&global::meter(env!("CARGO_PKG_NAME"))),
                         observability::observe,
                     ))
+                    // Outside the timeout and the caller's resolution: a
+                    // preflight needs neither, and every answer, a 503 or a
+                    // refused token included, tells the browser it may read it.
+                    .option_layer(cors)
                     .layer(middleware::from_fn_with_state(
                         self.request_timeout,
                         time_out,
@@ -140,6 +154,58 @@ async fn time_out(State(timeout): State<Duration>, request: Request, next: Next)
             ),
         ),
     }
+}
+
+/// The headers that a web app's requests may carry, besides those that
+/// browsers allow everywhere: its access token, its JSON, its own request
+/// ID, and the trace it continues (`OTEL_PROPAGATORS`).
+const CORS_REQUEST_HEADERS: [HeaderName; 6] = [
+    header::AUTHORIZATION,
+    header::CONTENT_TYPE,
+    HeaderName::from_static("x-request-id"),
+    HeaderName::from_static("traceparent"),
+    HeaderName::from_static("tracestate"),
+    HeaderName::from_static("baggage"),
+];
+
+/// The headers of a response that a web app may read, besides those that
+/// browsers show everywhere (`Content-Type`, `Cache-Control` and a few
+/// others): why a token was refused, the request's ID, and a download's
+/// file name. A layer that adds one a web app needs, such as a rate
+/// limiter's `Retry-After`, lists it here too.
+const CORS_RESPONSE_HEADERS: [HeaderName; 3] = [
+    header::WWW_AUTHENTICATE,
+    HeaderName::from_static("x-request-id"),
+    header::CONTENT_DISPOSITION,
+];
+
+/// CORS for web apps on `origins`, or `None` when there are none.
+///
+/// Each origin is named: never `*`. Nor are credentials allowed: the API
+/// reads its caller from the `Authorization` header, which a web app sets
+/// itself, and from no cookie, so a browser has nothing to send for it. A
+/// browser caches a preflight's answer for up to an hour.
+///
+/// CORS only tells browsers which web apps may read the answers; it stops
+/// no other client. Who may do what is still the policies' to decide.
+fn cors(origins: Vec<HeaderValue>) -> Option<CorsLayer> {
+    if origins.is_empty() {
+        return None;
+    }
+    Some(
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::list(origins))
+            .allow_methods([
+                Method::GET,
+                Method::HEAD,
+                Method::POST,
+                Method::PUT,
+                Method::DELETE,
+            ])
+            .allow_headers(CORS_REQUEST_HEADERS)
+            .expose_headers(CORS_RESPONSE_HEADERS)
+            .max_age(Duration::from_secs(60 * 60)),
+    )
 }
 
 /// Runs GraphQL operations as the caller, which resolvers read with
