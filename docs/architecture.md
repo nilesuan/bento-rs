@@ -601,7 +601,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `AUTH_JWT_ISSUER` | `bento` | The `iss` claim of access tokens |
 | `AUTH_ACCESS_TOKEN_TTL_SECS` | `900` | Access-token lifetime, at most `3600`, which is how long a revocation is kept ([ADR 0026](adr/0026-revoke-access-tokens.md)) |
 | `AUTH_REFRESH_TOKEN_TTL_SECS` | `2592000` | How long a session lasts unused (30 days); at most 315360000, ten years, or the server does not start |
-| `AUTH_TOKEN_RETENTION_DAYS` | `30` | How long a refresh token or an email link's token is kept once it expired, and a client secret once it expired or was revoked, in days from 1 to 3650. A reused refresh token ends its session only until then ([Data](#data)) |
+| `AUTH_TOKEN_RETENTION_DAYS` | `30` | How long a refresh token or an email link's token is kept once it expired, and a client secret once it expired or was revoked, in days from 1 to 3650. A reused refresh token, or a sign-out with an old one, ends its session only until then ([Data](#data)) |
 | `AUTH_OIDC_ISSUER` | required for `oidc` | The identity provider, exactly as its tokens' `iss` says. Its discovery document is `<issuer>/.well-known/openid-configuration` |
 | `AUTH_OIDC_AUDIENCE` | required for `oidc` | This API, as the provider knows it: what a token's audience must hold |
 | `AUTH_OIDC_AUDIENCE_CLAIM`, `AUTH_OIDC_SUBJECT_CLAIM`, `AUTH_OIDC_EMAIL_CLAIM`, `AUTH_OIDC_EMAIL_VERIFIED_CLAIM`, `AUTH_OIDC_NAME_CLAIM` | `aud`, `sub`, `email`, `email_verified`, `name` | The claims of the provider's tokens that hold the audience, the user, their email address, whether it is verified, and their name: `client_id` for Cognito's access tokens, `oid` for Entra ID, `uid` for Okta |

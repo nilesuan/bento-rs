@@ -40,9 +40,9 @@ Several instances run the same binary, each with its workers. Only a module touc
 ## Consequences
 
 - Tables that grow with use now stop growing once their retention period has passed, and email addresses leave the outbox 30 days after their email went, by default.
-- **A reused refresh token is caught for its lifetime plus the retention period** (60 days by default), not forever. After that it is unknown: still refused, with `identity.invalid_refresh_token`, but its session is no longer ended for it. Its access tokens expired long before. Lengthen `AUTH_TOKEN_RETENTION_DAYS` to catch reuse for longer.
+- **An old refresh token ends its session for its lifetime plus the retention period** (60 days by default), not forever: a reuse of it ends the session, and so does signing out with it. After that it is unknown: still refused, with `identity.invalid_refresh_token`, and signing out with it answers as for any unknown token, ending nothing, even while the session goes on with a newer token. Its access tokens expired long before. Lengthen `AUTH_TOKEN_RETENTION_DAYS` to keep that longer.
 - **A secret deleted by the sweep is unknown:** revoking it again answers 404 `identity.unknown_client_secret`, where it answered 204 before. An email link whose token was deleted is refused as an unknown token, as an expired one was.
-- **An admin has 90 days to act on a dead job.** A `files:DeleteContent` job deleted then leaves its content in the store with no record of its key, as when the job cannot be queued ([KI-07](../product/known-issues.md)).
+- **An admin has 90 days to act on a dead job.** A `files:DeleteContent` job deleted then leaves its content in the store, and nothing names its key any more: a job that dies logs its error, not its payload. A removal that cannot be queued leaves its content too, but logs its key ([KI-07](../product/known-issues.md)).
 - Backups and replicas keep deleted rows for as long as the project keeps them; a restore brings them back until the next sweep.
 - Rows of the built-in accounts that a deployment kept before it moved to an identity provider are not swept.
 - A module that adds a table that grows with use gives it a retention period the same way: a port method, a use case only the system runs, a setting, and a line in `Sweeper`.
