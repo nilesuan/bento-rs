@@ -49,7 +49,13 @@ impl FilesUseCases {
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
-            upload_file: UploadFile::new(authorizer.clone(), files.clone(), blobs.clone(), clock),
+            upload_file: UploadFile::new(
+                authorizer.clone(),
+                files.clone(),
+                blobs.clone(),
+                jobs.clone(),
+                clock,
+            ),
             get_file: GetFile::new(authorizer.clone(), files.clone()),
             download_file: DownloadFile::new(authorizer.clone(), files.clone(), blobs.clone()),
             list_files: ListFiles::new(authorizer.clone(), files.clone()),

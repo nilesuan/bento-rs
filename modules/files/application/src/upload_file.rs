@@ -3,10 +3,11 @@ use std::sync::Arc;
 use files_domain::{
     BlobStore, ContentType, File, FileInsertNotSaved, FileName, FileRepository, OwnerId,
     authorization::{UPLOAD_FILE, on_file},
+    jobs::DELETE_CONTENT,
 };
-use kernel::{Actor, AppError, Authorizer, Clock};
+use kernel::{Actor, AppError, Authorizer, Clock, Jobs, NewJob};
 
-use crate::FileView;
+use crate::{FileView, delete_content::ContentToDelete};
 
 #[derive(Debug, Clone)]
 pub struct UploadFileInput {
@@ -25,12 +26,17 @@ pub struct UploadFileInput {
 /// or cap the size for a role.
 ///
 /// The content is stored before the record. A failure in between leaves
-/// content that no record points to, never a record without content.
+/// content that no record points to, never a record without content. If
+/// the record was not saved, the content is removed at once, or, when that
+/// fails, by a `files:DeleteContent` job, as a deleted file's is: no record
+/// names it, so nothing else would find it. If saving the record had an
+/// unknown outcome, the content stays, since the record may exist.
 #[derive(Clone)]
 pub struct UploadFile {
     authorizer: Arc<dyn Authorizer>,
     files: Arc<dyn FileRepository>,
     blobs: Arc<dyn BlobStore>,
+    jobs: Arc<dyn Jobs>,
     clock: Arc<dyn Clock>,
 }
 
@@ -39,12 +45,14 @@ impl UploadFile {
         authorizer: Arc<dyn Authorizer>,
         files: Arc<dyn FileRepository>,
         blobs: Arc<dyn BlobStore>,
+        jobs: Arc<dyn Jobs>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             authorizer,
             files,
             blobs,
+            jobs,
             clock,
         }
     }
@@ -83,6 +91,14 @@ impl UploadFile {
                         error = ?cleanup,
                         "could not remove the content of a file whose record was not saved"
                     );
+                    if let Err(queue) = self.remove_later(&file).await {
+                        tracing::warn!(
+                            key = %file.blob_key(),
+                            error = ?queue,
+                            "could not queue the removal of the content of a file whose \
+                             record was not saved; it is left behind"
+                        );
+                    }
                 }
             } else {
                 tracing::warn!(
@@ -94,14 +110,29 @@ impl UploadFile {
         }
         Ok(FileView::from(&file))
     }
+
+    async fn remove_later(&self, file: &File) -> Result<(), AppError> {
+        let content = ContentToDelete {
+            key: file.blob_key().to_string(),
+        };
+        self.jobs
+            .enqueue(NewJob::new(DELETE_CONTENT, &content)?)
+            .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use async_trait::async_trait;
-    use files_domain::{FileId, authorization::SIZE};
+    use files_domain::{BlobKey, FileId, authorization::SIZE};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
-    use kernel::{Page, PageRequest, testing::FakeAuthorizer};
+    use kernel::{
+        Page, PageRequest,
+        testing::{FakeAuthorizer, FakeJobs},
+    };
     use uuid::Uuid;
 
     use super::*;
@@ -120,7 +151,13 @@ mod tests {
         files: Arc<dyn FileRepository>,
         blobs: &Arc<InMemoryBlobStore>,
     ) -> UploadFile {
-        UploadFile::new(authorizer, files, blobs.clone(), Arc::new(clock()))
+        UploadFile::new(
+            authorizer,
+            files,
+            blobs.clone(),
+            Arc::new(FakeJobs::new()),
+            Arc::new(clock()),
+        )
     }
 
     #[tokio::test]
@@ -275,6 +312,56 @@ mod tests {
 
         assert_eq!(err.code(), "internal");
         assert!(blobs.is_empty());
+    }
+
+    /// A store that takes content, and then cannot remove it.
+    #[derive(Default)]
+    struct CannotRemove {
+        keys: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl BlobStore for CannotRemove {
+        async fn put(&self, key: &BlobKey, _: Vec<u8>) -> Result<(), AppError> {
+            self.keys.lock().unwrap().push(key.to_string());
+            Ok(())
+        }
+
+        async fn get(&self, _: &BlobKey) -> Result<Option<Vec<u8>>, AppError> {
+            Ok(None)
+        }
+
+        async fn delete(&self, _: &BlobKey) -> Result<(), AppError> {
+            Err(AppError::internal("the store stopped answering"))
+        }
+    }
+
+    #[tokio::test]
+    async fn content_whose_record_is_not_saved_and_that_cannot_be_removed_is_left_to_a_job() {
+        let blobs = Arc::new(CannotRemove::default());
+        let jobs = Arc::new(FakeJobs::new());
+        let uploader = UploadFile::new(
+            Arc::new(FakeAuthorizer::allow_all()),
+            Arc::new(BrokenRepository::default()),
+            blobs.clone(),
+            jobs.clone(),
+            Arc::new(clock()),
+        );
+
+        let err = uploader
+            .execute(&user(Uuid::now_v7()), input(None))
+            .await
+            .unwrap_err();
+
+        assert!(
+            FileInsertNotSaved::is_reported_by(&err),
+            "the upload fails as the record did"
+        );
+        let key = blobs.keys.lock().unwrap()[0].clone();
+        let queued = jobs.enqueued();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].kind(), DELETE_CONTENT);
+        assert_eq!(queued[0].payload(), format!(r#"{{"key":"{key}"}}"#));
     }
 
     #[tokio::test]
