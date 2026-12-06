@@ -111,4 +111,18 @@ impl FeatureStore for PgFeatureStore {
         .map_err(AppError::internal)?;
         Ok(())
     }
+
+    async fn forget_user(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
+        sqlx::query(
+            "UPDATE features.rollouts \
+             SET users = array_remove(users, $1), updated_at = $2, updated_by = NULL \
+             WHERE $1 = ANY (users)",
+        )
+        .bind(user_id)
+        .bind(at)
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(())
+    }
 }

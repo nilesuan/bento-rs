@@ -1,5 +1,7 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use kernel::AppError;
+use uuid::Uuid;
 
 use crate::FeatureState;
 
@@ -17,4 +19,9 @@ pub trait FeatureStore: Send + Sync {
 
     /// Inserts the state, or replaces the one with its name.
     async fn save(&self, state: &FeatureState) -> Result<(), AppError>;
+
+    /// Takes the user `user_id`, who was deleted, out of every rollout that
+    /// names them. Each rollout it changes is then the system's, set `at`;
+    /// the others are left as they are.
+    async fn forget_user(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError>;
 }

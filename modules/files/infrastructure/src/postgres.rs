@@ -134,6 +134,22 @@ impl FileRepository for PgFileRepository {
         }
         Ok(())
     }
+
+    async fn some_of_owner(&self, owner_id: OwnerId, limit: u32) -> Result<Vec<File>, AppError> {
+        sqlx::query_as::<_, FileRow>(concat!(
+            "SELECT ",
+            columns!(),
+            " FROM files.files WHERE owner_id = $1 LIMIT $2"
+        ))
+        .bind(owner_id.as_uuid())
+        .bind(i64::from(limit))
+        .fetch_all(self.db.writer())
+        .await
+        .map_err(AppError::internal)?
+        .into_iter()
+        .map(FileRow::into_file)
+        .collect()
+    }
 }
 
 /// A file's place in its owner's list: when it was uploaded, then its id.

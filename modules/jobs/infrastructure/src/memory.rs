@@ -55,7 +55,13 @@ impl JobQueue for InMemoryJobQueue {
         for (_, id) in due.into_iter().take(limit as usize) {
             if let Some(entry) = jobs.get_mut(&id) {
                 let job = &entry.job;
-                entry.job = with(job, lease_until, job.attempts() + 1, job.last_error());
+                entry.job = with(
+                    job,
+                    lease_until,
+                    job.attempts() + 1,
+                    job.last_error(),
+                    job.passed_over_at(),
+                );
                 entry.lease = Some(lease.clone());
                 claimed.push(ClaimedJob::new(entry.job.clone(), lease.clone()));
             }
@@ -84,7 +90,32 @@ impl JobQueue for InMemoryJobQueue {
             .get_mut(&job.job().id())
             .filter(|entry| holds(entry, job))
         {
-            entry.job = with(&entry.job, run_at, entry.job.attempts(), Some(error));
+            entry.job = with(&entry.job, run_at, entry.job.attempts(), Some(error), None);
+            entry.lease = None;
+        }
+        Ok(())
+    }
+
+    async fn pass_over(
+        &self,
+        job: &ClaimedJob,
+        run_at: DateTime<Utc>,
+        since: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = jobs
+            .get_mut(&job.job().id())
+            .filter(|entry| holds(entry, job))
+        {
+            let job = &entry.job;
+            // The claim counted a try, which this takes back.
+            entry.job = with(
+                job,
+                run_at,
+                job.attempts().saturating_sub(1),
+                job.last_error(),
+                Some(since),
+            );
             entry.lease = None;
         }
         Ok(())
@@ -97,12 +128,13 @@ fn holds(entry: &Entry, job: &ClaimedJob) -> bool {
 }
 
 /// `job`, due at `run_at` after `attempts` tries, the last of which failed
-/// with `last_error`.
+/// with `last_error`, and passed over since `passed_over_at`.
 fn with(
     job: &QueuedJob,
     run_at: DateTime<Utc>,
     attempts: u32,
     last_error: Option<&str>,
+    passed_over_at: Option<DateTime<Utc>>,
 ) -> QueuedJob {
     QueuedJob::restore(
         job.id(),
@@ -113,6 +145,7 @@ fn with(
         job.enqueued_at(),
         last_error.map(str::to_owned),
         job.trace().map(str::to_owned),
+        passed_over_at,
     )
 }
 
@@ -170,11 +203,16 @@ impl DeadJobRepository for InMemoryDeadJobRepository {
         Ok(false)
     }
 
-    async fn delete_died_before(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+    async fn delete_died_before(
+        &self,
+        before: DateTime<Utc>,
+        kept: &[&str],
+        limit: u32,
+    ) -> Result<u64, AppError> {
         let mut jobs = self.jobs.write().unwrap_or_else(PoisonError::into_inner);
         let mut old: Vec<(DateTime<Utc>, JobId)> = jobs
             .values()
-            .filter(|job| job.died_at() < before)
+            .filter(|job| job.died_at() < before && !kept.contains(&job.kind()))
             .map(|job| (job.died_at(), job.id()))
             .collect();
         old.sort_unstable();

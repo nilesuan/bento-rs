@@ -28,6 +28,8 @@ Names must not clash with other modules:
 
 Orders needs the users module for its customers, and the copy brings its side of that: the `CustomerDirectory` port and `CachedCustomerDirectory`. Keep them, renamed, only if billing needs users too, with a bridge for it in the server (step 4). Otherwise delete them. Never add another module's crate to billing's `Cargo.toml`: the architecture test refuses it, even as a dev-dependency.
 
+The copy also brings what erases a deleted customer's orders: `EraseCustomerOrders`, in `application/src/erase_customer.rs`, and `OrderRepository::delete_by_customer`. Keep them, renamed, if billing keeps anything about users, and adapt them in step 6.
+
 ## 2. Register the crates
 
 In the root `Cargo.toml`, add each crate to the `members` list and to `[workspace.dependencies]`:
@@ -77,6 +79,7 @@ Every table goes in the module's schema, and its primary key is made of UUIDs (`
   - add `billing_domain::authorization::MODULE_ACCESS` to `catalog()`, so that policies may name billing's actions and the module's built-in policies are installed;
   - if billing releases features, add `billing_domain::features::FEATURES` to `feature_catalog()`, and pass the flags to `BillingUseCases::new` as orders gets them;
   - if billing runs background jobs, add `billing_domain::jobs::JOBS` to `job_catalog()`, pass `queue` (the `kernel::Jobs`) to `BillingUseCases::new`, and add `billing.job_handlers()` to `job_handlers`, as files does ([guide](run-work-in-the-background.md));
+  - if billing keeps anything about users, add `("billing", billing.user_eraser())` to `erasers`, after identity's (step 6);
   - add `("billing", &billing_infrastructure::MIGRATOR)` to `migrations()` and update the array length. The name gives the module its database and cache, and its own settings: `BILLING_DATABASE_URL`, `BILLING_CACHE_URL`.
 - `server/src/app.rs`: `.merge(billing_api::router(self.modules.billing.clone()))`.
 - `server/src/graphql.rs`: add `BillingQuery` to `Query(...)` and `BillingMutation` to `Mutation(...)`, both in the struct definitions and in `build_schema`.
@@ -104,11 +107,34 @@ Admins may do everything already, through `AdministratorAccess`. Everyone else m
 
 The next startup installs them, and the access module refuses any that names an action, resource type or condition key that `MODULE_ACCESS` does not declare. Admins can write more policies at run time (`PUT /api/v1/policies/{name}`).
 
-## 6. Expose a contract (optional)
+## 6. Erase a deleted user's data
+
+When an admin deletes a user (`DELETE /api/v1/users/{id}`), a `users:EraseUserData` job asks every module to erase what it holds about them, through its `kernel::UserEraser` ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)). A module that keeps a user's id or address, as an owner, a customer, an author or a recipient, must have one, or a deleted user's data stays in it.
+
+- **Find all of it.** Every table that holds a user's id or address, and what it points to outside the database, such as a file's content. A row that must be kept, such as an invoice the law says to keep, keeps what it must and loses what names the person; say so in the project's privacy notice.
+- **Add a port method** that deletes it by user, in every adapter, with a check in the port's contract (`infrastructure/tests/contract.rs`): it deletes all of the user's rows, leaves everyone else's, and changes nothing the second time. Deleting many rows, or what is outside the database, goes in batches, or through a job of the module's own, as `files` queues `files:DeleteContent` for each content.
+- **Implement `UserEraser`** in the application layer, as orders does:
+
+  ```rust
+  #[async_trait]
+  impl UserEraser for EraseCustomerInvoices {
+      async fn erase_user(&self, user: &ErasedUser) -> Result<(), AppError> {
+          self.invoices
+              .delete_by_customer(CustomerId::from_uuid(user.id))
+              .await?;
+          Ok(())
+      }
+  }
+  ```
+
+  It runs as the system, with no actor and no authorizer: the users module authorized the deletion. It must be idempotent, since the job runs every eraser at least twice: at once, and again once the requests and jobs that were running have ended, for what they wrote meanwhile; and again when any fails. It must not need another module's data, which may be gone already: `user.id`, `user.email` and `user.until` are all it gets. Find data by id where you can: someone may sign up again with the address before the job has run, so what you find by the address alone, erase only up to `until`, as the notifications module does with emails that are about no account. It has an equal share of half of each try, as every module's eraser does: 30 seconds divided by the number of erasers in `erasers`, 5 seconds with the template's six, about 4.3 once billing's is the seventh. Much to erase goes through a job of the module's own, queued first, so that a step cut short still leaves the rest to it, as `files` does past 100 files. Return `Internal` only for what may pass; the job is tried again, up to 20 times, then waits for an admin at `/api/v1/jobs/dead`. A job of the module's that writes about a user, and may run after the erasure has ended, checks that the user still exists.
+- **Offer it** from `BillingUseCases::user_eraser()`, and add it to `erasers` in `server/src/modules.rs` (step 4). Test it with the in-memory adapters, and check end to end, in `server/tests/api/erasure.rs`, that nothing of a deleted user is left.
+
+## 7. Expose a contract (optional)
 
 If another module will need billing, add `modules/billing/contracts` (start from `modules/users/contracts`): a trait plus plain data types, never domain types. Contract methods take no actor: the calling module has already checked its caller. Implement the trait in `billing-application`, the way `UserDirectoryService` does, and register the crate as in step 2. Only `server` uses it: the consuming module defines its own port, and a bridge in `server/src/bridges/` implements that port with billing's contract. See [Talking to another module](../architecture.md#talking-to-another-module).
 
-## 7. Test and check
+## 8. Test and check
 
 Add end-to-end tests for the new routes, for example `server/tests/api/billing.rs` registered in `server/tests/api/main.rs`. Sign users up with `app.sign_up(...)`, call the routes with `get_as` and `post_as`, and cover each kind of caller: the owner, someone a policy allows (`app.user_with_role(...)`), another user, and an anonymous caller. Then:
 

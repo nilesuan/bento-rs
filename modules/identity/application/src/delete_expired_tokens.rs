@@ -355,6 +355,10 @@ mod tests {
         async fn delete_expired(&self, _: DateTime<Utc>, _: u32) -> Result<u64, AppError> {
             Err(AppError::internal("email link store unavailable"))
         }
+
+        async fn delete_all(&self, _: Uuid) -> Result<(), AppError> {
+            unreachable!("a sweep deletes only what expired")
+        }
     }
 
     #[tokio::test]

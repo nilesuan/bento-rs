@@ -3,12 +3,11 @@ use std::sync::Arc;
 use files_domain::{
     File, FileError, FileId, FileRepository,
     authorization::{self, DELETE_FILE, GET_FILE, on_file},
-    jobs::DELETE_CONTENT,
 };
-use kernel::{Actor, AppError, Authorizer, Jobs, NewJob};
+use kernel::{Actor, AppError, Authorizer, Jobs};
 use uuid::Uuid;
 
-use crate::delete_content::ContentToDelete;
+use crate::delete_content::removal_of;
 
 /// Deletes a file: its record, then, in the background, its content. Needs
 /// `files:DeleteFile` on `urn:bento::files:file/<id>`, with the file's facts: users
@@ -71,19 +70,14 @@ impl DeleteFile {
     }
 
     async fn remove_content(&self, file: &File) -> Result<(), AppError> {
-        let content = ContentToDelete {
-            key: file.blob_key().to_string(),
-        };
-        self.jobs
-            .enqueue(NewJob::new(DELETE_CONTENT, &content)?)
-            .await?;
+        self.jobs.enqueue(removal_of(file)?).await?;
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use files_domain::BlobStore;
+    use files_domain::{BlobStore, jobs::DELETE_CONTENT};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
     use kernel::testing::{FakeAuthorizer, FakeJobs};
 

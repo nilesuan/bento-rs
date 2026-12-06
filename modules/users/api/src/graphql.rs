@@ -71,3 +71,30 @@ impl UsersQuery {
         Ok(connection(users))
     }
 }
+
+/// The users fields of the GraphQL `Mutation` root.
+pub struct UsersMutation {
+    use_cases: UsersUseCases,
+}
+
+impl UsersMutation {
+    pub fn new(use_cases: UsersUseCases) -> Self {
+        Self { use_cases }
+    }
+}
+
+#[Object]
+impl UsersMutation {
+    /// Deletes a user, and erases what every module holds about them: their
+    /// sessions, roles, orders, files and emails. Their account goes at
+    /// once, and the rest in the background. Needs `users:DeleteUser`,
+    /// which only admins have by default. Returns true.
+    async fn delete_user(&self, ctx: &Context<'_>, id: Uuid) -> Result<bool> {
+        self.use_cases
+            .delete_user
+            .execute(graphql_actor(ctx), id)
+            .await
+            .map_err(graphql_error)?;
+        Ok(true)
+    }
+}

@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-05
 - Amends [0008](0008-identity-module.md) and [0025](0025-service-accounts.md)
+- Amended by [0042](0042-erase-a-user-in-every-module.md): a deleted user's entry lives `APP_REQUEST_TIMEOUT_SECS` longer, since a refresh that was past its check of the account issues its token within the request timeout, not within a minute
 
 ## Context
 

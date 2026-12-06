@@ -126,6 +126,15 @@ impl OrderRepository for PgOrderRepository {
             .map_err(AppError::internal)?;
         page.try_page(orders, OrderRow::into_order, sort_key)
     }
+
+    async fn delete_by_customer(&self, customer_id: CustomerId) -> Result<u64, AppError> {
+        let result = sqlx::query("DELETE FROM orders.orders WHERE customer_id = $1")
+            .bind(customer_id.as_uuid())
+            .execute(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        Ok(result.rows_affected())
+    }
 }
 
 /// An order's place in a customer's list: when it was placed, then its id.

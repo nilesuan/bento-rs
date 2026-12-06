@@ -76,7 +76,7 @@ impl JobsUseCases {
                 clock.clone(),
             ),
             delete_dead_job: DeleteDeadJob::new(authorizer, dead.clone()),
-            delete_old_dead_jobs: DeleteOldDeadJobs::new(dead, clock, dead_retention),
+            delete_old_dead_jobs: DeleteOldDeadJobs::new(dead, &catalog, clock, dead_retention),
             catalog,
         }
     }
@@ -105,6 +105,8 @@ mod testing {
     /// The slowest kind: five minutes a try.
     pub const SEND_RECEIPT: JobKind =
         JobKind::new("orders:SendReceipt").with_timeout(Duration::from_secs(300));
+    /// One whose dead jobs wait for an admin however long that takes.
+    pub const ERASE_USER_DATA: JobKind = JobKind::new("users:EraseUserData").never_swept();
 
     pub fn at(seconds: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap()
@@ -137,11 +139,21 @@ mod testing {
 
         /// The use cases, with the clock at `now`.
         pub fn at(&self, now: DateTime<Utc>) -> JobsUseCases {
+            self.with_kinds(now, &[DELETE_CONTENT, SEND_RECEIPT, ERASE_USER_DATA])
+        }
+
+        /// The use cases of a release that also knows `kind`, such as a
+        /// newer one, with the clock at `now`.
+        pub fn knowing(&self, now: DateTime<Utc>, kind: JobKind) -> JobsUseCases {
+            self.with_kinds(now, &[DELETE_CONTENT, SEND_RECEIPT, ERASE_USER_DATA, kind])
+        }
+
+        fn with_kinds(&self, now: DateTime<Utc>, kinds: &[JobKind]) -> JobsUseCases {
             JobsUseCases::new(
                 self.authorizer.clone(),
                 self.queue.clone(),
                 self.dead.clone(),
-                JobCatalog::new([DELETE_CONTENT, SEND_RECEIPT]).unwrap(),
+                JobCatalog::new(kinds.iter().copied()).unwrap(),
                 Arc::new(FixedClock(now)),
                 TimeDelta::days(90),
             )
@@ -166,7 +178,13 @@ mod testing {
 
     /// Queues a job at `now` that dies of its first try.
     pub async fn kill(jobs: &Jobs, now: DateTime<Utc>) -> Uuid {
-        let id = enqueue(jobs, now).await;
+        kill_one_of(jobs, DELETE_CONTENT, now).await
+    }
+
+    /// Queues a job of `kind` at `now` that dies of its first try.
+    pub async fn kill_one_of(jobs: &Jobs, kind: JobKind, now: DateTime<Utc>) -> Uuid {
+        let job = NewJob::new(kind, &"files/1").unwrap();
+        let id = jobs.at(now).enqueue_job.execute(job, None).await.unwrap();
         let claims = jobs.at(now).claim_jobs.execute(10).await.unwrap();
         let gone = AppError::not_found("files.not_found", "no file has that id");
         jobs.at(now)

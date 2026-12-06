@@ -14,6 +14,8 @@ users-contracts.workspace = true
 users-domain.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
+serde.workspace = true
+tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

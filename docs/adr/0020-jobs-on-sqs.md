@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-05
+- Amended by [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md): every queue can give a job back untried, recording since when workers have passed it over (`JobQueue::pass_over`)
 
 ## Context
 

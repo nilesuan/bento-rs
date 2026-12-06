@@ -32,7 +32,10 @@ impl DeliveryReport {
 /// run, and records each outcome. `server` runs it every few seconds.
 ///
 /// A notification is leased while it is being delivered, so several server
-/// instances can run this side by side.
+/// instances can run this side by side. Each is held through its send
+/// ([`NotificationRepository::hold_claimed`]): one deleted since the claim,
+/// when its recipient was erased, is not sent, and an erasure that comes
+/// during the send waits until it has ended.
 #[derive(Clone)]
 pub struct DeliverDueNotifications {
     notifications: Arc<dyn NotificationRepository>,
@@ -122,9 +125,22 @@ impl DeliverDueNotifications {
             if std::time::Instant::now() >= deadline {
                 break;
             }
+            // Erasing its recipient may have deleted it since the claim
+            // (ADR 0042): send it only if it is still there, and still ours,
+            // and hold it until the send has ended, so that an erasure that
+            // comes meanwhile waits for the send.
+            let Some(held) = self
+                .notifications
+                .hold_claimed(notification.id(), lease, self.clock.now())
+                .await?
+            else {
+                continue;
+            };
             let outcome = match notification.message() {
                 Message::Email(email) => self.email.send(email, deadline).await,
             };
+            // Before the outcome is saved, which takes the same lock.
+            drop(held);
             match outcome {
                 Ok(()) => notification.record_delivery(self.clock.now()),
                 Err(err) => notification.record_failure(&err, self.clock.now()),
@@ -235,14 +251,144 @@ mod tests {
     use crate::{QueueEmail, QueueEmailInput};
 
     async fn queue(outbox: &Arc<InMemoryNotificationRepository>, to: &str) {
-        QueueEmail::new(outbox.clone(), Arc::new(SystemClock))
+        queue_at(outbox, to, SystemClock.now()).await;
+    }
+
+    async fn queue_at(
+        outbox: &Arc<InMemoryNotificationRepository>,
+        to: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        QueueEmail::new(outbox.clone(), Arc::new(kernel::FixedClock(at)))
             .execute(QueueEmailInput {
+                account_id: None,
                 to: to.to_owned(),
                 subject: "Hello".to_owned(),
                 body: "Hi".to_owned(),
             })
             .await
             .unwrap();
+    }
+
+    /// Sends as the mailbox does, and meanwhile erases `erased`, as a
+    /// deleted user's erasure would while a batch is being delivered.
+    struct ErasingWhileSending {
+        mailbox: InMemoryMailbox,
+        outbox: Arc<InMemoryNotificationRepository>,
+        erased: &'static str,
+    }
+
+    #[async_trait]
+    impl EmailSender for ErasingWhileSending {
+        async fn send(
+            &self,
+            email: &Email,
+            deadline: std::time::Instant,
+        ) -> Result<(), DeliveryError> {
+            self.outbox
+                .delete_addressed_to(uuid::Uuid::now_v7(), self.erased, SystemClock.now())
+                .await
+                .unwrap();
+            self.mailbox.send(email, deadline).await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_email_erased_after_its_batch_was_claimed_is_not_sent() {
+        let outbox = Arc::new(InMemoryNotificationRepository::default());
+        let now = SystemClock.now();
+        queue_at(&outbox, "bob@example.com", now - TimeDelta::seconds(1)).await;
+        queue_at(&outbox, "ada@example.com", now).await;
+        let mailbox = InMemoryMailbox::default();
+        let deliver = DeliverDueNotifications::new(
+            outbox.clone(),
+            Arc::new(ErasingWhileSending {
+                mailbox: mailbox.clone(),
+                outbox: outbox.clone(),
+                erased: "ada@example.com",
+            }),
+            Arc::new(SystemClock),
+        );
+
+        let report = deliver.execute().await.unwrap();
+
+        let sent: Vec<String> = mailbox
+            .take()
+            .iter()
+            .map(|email| email.to().as_str().to_owned())
+            .collect();
+        assert_eq!(
+            sent,
+            ["bob@example.com"],
+            "both were claimed, and hers was erased while his was sent"
+        );
+        assert_eq!(report.attempted(), 1);
+        assert_eq!(outbox.all().len(), 1, "only his is left");
+    }
+
+    /// Sends as the mailbox does, and meanwhile tries, for a moment, to
+    /// erase the recipient of the email it is sending, as a deleted user's
+    /// erasure that came during the send would: records whether it could.
+    struct ErasingWhatItSends {
+        mailbox: InMemoryMailbox,
+        outbox: Arc<InMemoryNotificationRepository>,
+        erased_during_the_send: std::sync::Mutex<Vec<bool>>,
+    }
+
+    #[async_trait]
+    impl EmailSender for ErasingWhatItSends {
+        async fn send(
+            &self,
+            email: &Email,
+            deadline: std::time::Instant,
+        ) -> Result<(), DeliveryError> {
+            let erasing = self.outbox.delete_addressed_to(
+                uuid::Uuid::now_v7(),
+                email.to().as_str(),
+                SystemClock.now(),
+            );
+            let erased = tokio::time::timeout(std::time::Duration::from_millis(100), erasing)
+                .await
+                .is_ok();
+            self.erased_during_the_send.lock().unwrap().push(erased);
+            self.mailbox.send(email, deadline).await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_erasure_that_comes_during_a_send_waits_until_it_has_ended() {
+        let outbox = Arc::new(InMemoryNotificationRepository::default());
+        queue(&outbox, "ada@example.com").await;
+        let mailbox = InMemoryMailbox::default();
+        let sender = Arc::new(ErasingWhatItSends {
+            mailbox: mailbox.clone(),
+            outbox: outbox.clone(),
+            erased_during_the_send: std::sync::Mutex::default(),
+        });
+        let deliver =
+            DeliverDueNotifications::new(outbox.clone(), sender.clone(), Arc::new(SystemClock));
+
+        let report = deliver.execute().await.unwrap();
+
+        assert_eq!(
+            *sender.erased_during_the_send.lock().unwrap(),
+            [false],
+            "the erasure waited while the email was being sent"
+        );
+        assert_eq!((report.sent, mailbox.take().len()), (1, 1));
+        assert_eq!(
+            outbox.all()[0].status(),
+            NotificationStatus::Sent,
+            "the outcome is saved once the send has ended"
+        );
+        assert_eq!(
+            outbox
+                .delete_addressed_to(uuid::Uuid::now_v7(), "ada@example.com", SystemClock.now())
+                .await
+                .unwrap(),
+            1,
+            "and then the erasure deletes it"
+        );
     }
 
     #[tokio::test]
@@ -420,6 +566,24 @@ mod tests {
             Err(AppError::internal("the outbox cannot be reached"))
         }
 
+        async fn hold_claimed(
+            &self,
+            _: notifications_domain::NotificationId,
+            _: chrono::DateTime<chrono::Utc>,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Option<notifications_domain::DeliveryHold>, AppError> {
+            Err(AppError::internal("the outbox cannot be reached"))
+        }
+
+        async fn delete_addressed_to(
+            &self,
+            _: uuid::Uuid,
+            _: &str,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<u64, AppError> {
+            Err(AppError::internal("the outbox cannot be reached"))
+        }
+
         async fn delete_settled(
             &self,
             _: chrono::DateTime<chrono::Utc>,
@@ -487,6 +651,26 @@ mod tests {
                 _ => {}
             }
             self.outbox.update(notification, lease_until, now).await
+        }
+
+        async fn hold_claimed(
+            &self,
+            id: notifications_domain::NotificationId,
+            lease_until: chrono::DateTime<chrono::Utc>,
+            now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Option<notifications_domain::DeliveryHold>, AppError> {
+            self.outbox.hold_claimed(id, lease_until, now).await
+        }
+
+        async fn delete_addressed_to(
+            &self,
+            account_id: uuid::Uuid,
+            address: &str,
+            until: chrono::DateTime<chrono::Utc>,
+        ) -> Result<u64, AppError> {
+            self.outbox
+                .delete_addressed_to(account_id, address, until)
+                .await
         }
 
         async fn delete_settled(

@@ -7,7 +7,9 @@
 //! that fails is tried again after [`retry_delay`], up to the kind's
 //! number of tries. A job that cannot succeed, or that runs out of tries,
 //! becomes a [`DeadJob`], kept in the [`DeadJobRepository`] until an admin
-//! retries or deletes it.
+//! retries or deletes it. A worker that does not know a job's kind, such as
+//! an older release's during a rollout, passes it over for a worker that
+//! does, for up to [`UNKNOWN_KIND_PATIENCE`].
 
 pub mod authorization;
 mod catalog;
@@ -18,7 +20,7 @@ mod ports;
 pub use catalog::{JobCatalog, LONGEST_TIMEOUT};
 pub use error::JobsError;
 pub use job::{
-    ClaimedJob, DeadJob, JobId, Lease, MAX_ERROR_CHARS, MAX_PAYLOAD_BYTES, QueuedJob, clip_error,
-    retry_delay,
+    ClaimedJob, DeadJob, JobId, Lease, MAX_ERROR_CHARS, MAX_PAYLOAD_BYTES, QueuedJob,
+    UNKNOWN_KIND_PATIENCE, clip_error, pass_over_delay, retry_delay,
 };
 pub use ports::{DeadJobRepository, JobQueue};

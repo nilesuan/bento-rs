@@ -1,0 +1,378 @@
+{
+  "revision": 1,
+  "roles": [
+    {
+      "name": "admin",
+      "description": "Administrators: everything, through AdministratorAccess."
+    },
+    {
+      "name": "anonymous",
+      "description": "Every caller without an access token holds it. Out of the box, it may only ask which features are on."
+    },
+    {
+      "name": "authenticated",
+      "description": "Every signed-in user holds it, without being given it."
+    },
+    {
+      "name": "service",
+      "description": "Every service account holds it, without being given it. Out of the box, it may only see itself, rotate its own client secrets, and ask which features are on."
+    },
+    {
+      "name": "support",
+      "description": "Support staff: out of the box, reads any user and any order."
+    }
+  ],
+  "policies": [
+    {
+      "name": "AccessReadOnlyAccess",
+      "description": "See every policy, role and group, and who holds them.",
+      "attachTo": [],
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "ReadPoliciesRolesAndGroups",
+            "Effect": "Allow",
+            "Action": [
+              "access:ListPolicies",
+              "access:GetPolicy",
+              "access:ListRoles",
+              "access:ListUserRoles",
+              "access:ListGroups",
+              "access:ListGroupMembers",
+              "access:ListUserGroups",
+              "access:ListUserPolicies"
+            ],
+            "Resource": "*"
+          }
+        ]
+      }
+    },
+    {
+      "name": "AccessSelfService",
+      "description": "See the roles, groups and policies you were given.",
+      "attachTo": [
+        "authenticated"
+      ],
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "SeeWhatYouHold",
+            "Effect": "Allow",
+            "Action": [
+              "access:ListUserRoles",
+              "access:ListUserGroups",
+              "access:ListUserPolicies"
+            ],
+            "Resource": "urn:bento::users:user/${principal:Id}"
+          }
+        ]
+      }
+    },
+    {
+      "name": "AdministratorAccess",
+      "description": "Everything, everywhere.",
+      "attachTo": [
+        "admin"
+      ],
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "Everything",
+            "Effect": "Allow",
+            "Action": "*",
+            "Resource": "*"
+          }
+        ]
+      }
+    },
+    {
+      "name": "FeaturesFullAccess",
+      "description": "See every feature, and turn any of them on or off. Not attached to any role by default.",
+      "attachTo": [],
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "EveryFeature",
+            "Effect": "Allow",
+            "Action": "features:*",
+            "Resource": "urn:bento::features:feature/*"
+          }
+        ]
+      }
+    },
+    {
+      "name": "FeaturesReadOnlyAccess",
+      "description": "See every feature and who it is on for.",
+      "attachTo": [
+        "support"
+      ],
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "EveryRollout",
+            "Effect": "Allow",
+            "Action": [
+              "features:ListFeatures",
+              "features:ListEnabledFeatures"
+            ],
+            "Resource": "urn:bento::features:feature/*"
+          }
+        ]
+      }
+    },
+    {
+      "name": "FeaturesSelfService",
+      "description": "Ask which features are on for you.",
+      "attachTo": [
+        "authenticated",
+        "service",
+        "anonymous"
+      ],
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "WhatIsOnForYou",
+            "Effect": "Allow",
+            "Action": "features:ListEnabledFeatures",
+            "Resource": "urn:bento::features:feature/*"
+          }
+        ]
+      }
+    },
+    {
+      "name": "FilesReadOnlyAccess",
+      "description": "Read and list anyone's files. Not attached to any role by default.",
+      "attachTo": [],
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "ReadAnyFile",
+            "Effect": "Allow",
+            "Action": [
+              "files:GetFile",
+              "files:ListFiles"
+            ],
+            "Resource": "urn:bento::files:file/*"
+          }
+        ]
+      }
+    },
+    {
+      "name": "FilesSelfService",
+      "description": "Upload, read, list and delete your own files.",
+      "attachTo": [
+        "authenticated"
+      ],
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "YourOwnFiles",
+            "Effect": "Allow",
+            "Action": [
+              "files:UploadFile",
+              "files:GetFile",
+              "files:ListFiles",
+              "files:DeleteFile"
+            ],
+            "Resource": "urn:bento::files:file/*",
+            "Condition": {
+              "StringEquals": {
+                "files:OwnerId": "${principal:Id}"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "IdentityReadOnlyAccess",
+      "description": "See every service account, and when its client secrets expire.",
+      "attachTo": [],
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "SeeServiceAccounts",
+            "Effect": "Allow",
+            "Action": [
+              "identity:ListServiceAccounts",
+              "identity:GetServiceAccount",
+              "identity:ListClientSecrets"
+            ],
+            "Resource": "urn:bento::identity:service-account/*"
+          }
+        ]
+      }
+    },
+    {
+      "name": "IdentitySelfService",
+      "description": "For service accounts: see your own account, and rotate your own client secrets.",
+      "attachTo": [
+        "service"
+      ],
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "RotateYourOwnSecrets",
+            "Effect": "Allow",
+            "Action": [
+              "identity:GetServiceAccount",
+              "identity:ListClientSecrets",
+              "identity:CreateClientSecret",
+              "identity:RevokeClientSecret"
+            ],
+            "Resource": "urn:bento::identity:service-account/${principal:Id}"
+          }
+        ]
+      }
+    },
+    {
+      "name": "JobsFullAccess",
+      "description": "See, retry and delete every dead job. Not attached to any role by default.",
+      "attachTo": [],
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "EveryDeadJob",
+            "Effect": "Allow",
+            "Action": "jobs:*",
+            "Resource": "urn:bento::jobs:dead-job/*"
+          }
+        ]
+      }
+    },
+    {
+      "name": "JobsReadOnlyAccess",
+      "description": "See every dead job: what it carried and why it died. Not attached to any role by default.",
+      "attachTo": [],
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "SeeDeadJobs",
+            "Effect": "Allow",
+            "Action": [
+              "jobs:ListDeadJobs",
+              "jobs:GetDeadJob"
+            ],
+            "Resource": "urn:bento::jobs:dead-job/*"
+          }
+        ]
+      }
+    },
+    {
+      "name": "OrdersFullAccess",
+      "description": "Everything with any order. Not attached to any role by default.",
+      "attachTo": [],
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "EveryOrder",
+            "Effect": "Allow",
+            "Action": "orders:*",
+            "Resource": "urn:bento::orders:order/*"
+          }
+        ]
+      }
+    },
+    {
+      "name": "OrdersReadOnlyAccess",
+      "description": "Read and list any customer's orders.",
+      "attachTo": [
+        "support"
+      ],
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "ReadAnyOrder",
+            "Effect": "Allow",
+            "Action": [
+              "orders:GetOrder",
+              "orders:ListOrders"
+            ],
+            "Resource": "urn:bento::orders:order/*"
+          }
+        ]
+      }
+    },
+    {
+      "name": "OrdersSelfService",
+      "description": "Place, read, list and cancel your own orders.",
+      "attachTo": [
+        "authenticated"
+      ],
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "YourOwnOrders",
+            "Effect": "Allow",
+            "Action": [
+              "orders:PlaceOrder",
+              "orders:GetOrder",
+              "orders:ListOrders",
+              "orders:CancelOrder"
+            ],
+            "Resource": "urn:bento::orders:order/*",
+            "Condition": {
+              "StringEquals": {
+                "orders:CustomerId": "${principal:Id}"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "UsersReadOnlyAccess",
+      "description": "Read and list any user.",
+      "attachTo": [
+        "support"
+      ],
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "ReadAnyUser",
+            "Effect": "Allow",
+            "Action": [
+              "users:GetUser",
+              "users:ListUsers"
+            ],
+            "Resource": "urn:bento::users:user/*"
+          }
+        ]
+      }
+    },
+    {
+      "name": "UsersSelfService",
+      "description": "Read yourself.",
+      "attachTo": [
+        "authenticated"
+      ],
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "ReadYourself",
+            "Effect": "Allow",
+            "Action": "users:GetUser",
+            "Resource": "urn:bento::users:user/${principal:Id}"
+          }
+        ]
+      }
+    }
+  ]
+}

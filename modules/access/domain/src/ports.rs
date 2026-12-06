@@ -19,7 +19,11 @@ pub trait PolicyRepository: Send + Sync {
 
     async fn find(&self, name: &PolicyName) -> Result<Option<Policy>, AppError>;
 
-    /// Inserts the policy, or replaces the one with its name.
+    /// Inserts the policy, or replaces the one with its name. Fails with
+    /// `access.changed_concurrently`, and changes and records nothing, when
+    /// another id holds the name, or when the stored one records a later
+    /// revision of the built-ins than `policy` does: an older build never
+    /// overwrites what a newer one wrote, even when both start at once.
     async fn save(&self, policy: &Policy, change: &Change) -> Result<(), AppError>;
 
     /// Creates a new policy and its initial attachments atomically, with one
@@ -74,8 +78,12 @@ pub trait RoleRepository: Send + Sync {
 
     async fn find(&self, name: &RoleName) -> Result<Option<Role>, AppError>;
 
-    /// Inserts the role, or updates the description and built-in flag of
-    /// the one with its name. Its policies and members are untouched.
+    /// Inserts the role, or updates the description, the built-in flag and
+    /// the revision of the built-ins of the one with its name. Its policies
+    /// and members are untouched. Fails with `access.changed_concurrently`,
+    /// and changes and records nothing, when another id holds the name, or
+    /// when the stored one records a later revision of the built-ins than
+    /// `role` does.
     async fn save(&self, role: &Role, change: &Change) -> Result<(), AppError>;
 
     /// Saves the role as [`RoleRepository::save`] does, and attaches these

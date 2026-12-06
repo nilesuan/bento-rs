@@ -3209,6 +3209,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
+ "uuid",
 ]
 
 [[package]]
@@ -5991,7 +5992,9 @@ dependencies = [
  "async-trait",
  "chrono",
  "kernel",
+ "serde",
  "tokio",
+ "tracing",
  "users-contracts",
  "users-domain",
  "users-infrastructure",

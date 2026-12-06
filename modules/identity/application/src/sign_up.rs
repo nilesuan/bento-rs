@@ -221,6 +221,10 @@ mod tests {
                 assert!(self.0.insert(&recovered).await?);
                 self.0.insert(credential).await
             }
+
+            async fn delete(&self, user_id: uuid::Uuid) -> Result<(), AppError> {
+                self.0.delete(user_id).await
+            }
         }
 
         let harness = Harness::new();
@@ -276,6 +280,10 @@ mod tests {
 
             async fn insert(&self, credential: &Credential) -> Result<bool, AppError> {
                 self.0.insert(credential).await
+            }
+
+            async fn delete(&self, user_id: uuid::Uuid) -> Result<(), AppError> {
+                self.0.delete(user_id).await
             }
         }
 

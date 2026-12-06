@@ -20,6 +20,9 @@
 //! at the account they aim at, and refuse those past [`AttemptLimits`] with
 //! `identity.too_many_attempts` (429, ADR 0038). They take the actor for its
 //! address: they authorize nothing, since they prove who is calling.
+//!
+//! When a user is deleted, [`EraseUserIdentity`] stops their tokens and
+//! erases what the module keeps about them, whoever keeps the accounts.
 
 mod attempts;
 mod authenticate;
@@ -28,6 +31,7 @@ mod create_service_account;
 mod delete_expired_tokens;
 mod delete_service_account;
 mod directory;
+mod erase_user;
 mod get_service_account;
 mod issue_service_token;
 mod links;
@@ -62,6 +66,7 @@ pub use create_service_account::CreateServiceAccount;
 pub use delete_expired_tokens::{DeleteExpiredTokens, DeletedTokens};
 pub use delete_service_account::DeleteServiceAccount;
 pub use directory::ServiceAccountDirectoryService;
+pub use erase_user::{EraseUserIdentity, IdentityStores};
 pub use get_service_account::GetServiceAccount;
 pub use issue_service_token::IssueServiceToken;
 pub use list_changes::ListChanges;

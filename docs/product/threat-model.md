@@ -67,7 +67,7 @@ Assumed everywhere: a correct clock, which every expiry relies on, and each envi
 | F-09 | Server to provider discovery and keys; its tokens in | Keys; subject, address, `email_verified`, name; personal | Provider user to a user | HTTPS (http on loopback); bounded redirects, timeouts, sizes ([oidc.rs](../../modules/identity/infrastructure/src/oidc.rs)) | TB-06 |
 | F-10 | Server to stdout, OTLP, Sentry | Logs, spans, metrics, errors; personal where an event holds it | Export keys | OTLP and Sentry only if configured | TB-07 |
 | F-11 | Operator to `bento` commands | Addresses, roles, policies; personal | The system actor | Environment and database credentials | TB-08 |
-| F-12 | Server to cache | `customer-exists:<user id>`, 10 minutes; revoked sessions and principals, by id, for an hour and a minute, and the second the list began; internal | Cache credentials | Redis; TLS with `rediss://` | TB-09 |
+| F-12 | Server to cache | `customer-exists:<user id>`, 10 minutes; revoked sessions and principals, by id, for an hour and a minute, a deleted user for the request timeout more, and the second the list began; internal | Cache credentials | Redis; TLS with `rediss://` | TB-09 |
 | F-13 | Mailbox to web app to `verify-email` or `reset-password` | Link token in a query string; secret | Holding the link | Once, one purpose, before expiry | TB-10 |
 | F-14 | Program to `POST /api/v1/auth/token`, then to other routes as F-02 | Client id and secret; access token; secret | Service account to a `kernel::Actor` ([ADR 0025](../adr/0025-service-accounts.md)) | Form body; HTTP Basic or the form, not both; the secret's hash looked up, unexpired and unrevoked ([oauth.rs](../../modules/identity/api/src/oauth.rs)) | TB-01 |
 

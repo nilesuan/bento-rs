@@ -49,4 +49,11 @@ impl OrderRepository for InMemoryOrderRepository {
             .read(mine, |order| crate::postgres::sort_key(order))?
             .map(Order::clone))
     }
+
+    async fn delete_by_customer(&self, customer_id: CustomerId) -> Result<u64, AppError> {
+        let mut orders = self.orders.write().unwrap_or_else(PoisonError::into_inner);
+        let before = orders.len();
+        orders.retain(|order| order.customer_id() != customer_id);
+        Ok(u64::try_from(before - orders.len()).unwrap_or(u64::MAX))
+    }
 }

@@ -6,7 +6,7 @@ use identity_api::{IdentityMutation, IdentityQuery};
 use jobs_api::{JobsMutation, JobsQuery};
 use kernel::AppError;
 use orders_api::{OrdersMutation, OrdersQuery};
-use users_api::UsersQuery;
+use users_api::{UsersMutation, UsersQuery};
 
 use crate::Modules;
 
@@ -26,6 +26,7 @@ pub struct Query(
 #[derive(MergedObject)]
 pub struct Mutation(
     IdentityMutation,
+    UsersMutation,
     OrdersMutation,
     FilesMutation,
     FeaturesMutation,
@@ -76,6 +77,7 @@ pub fn build_schema(modules: &Modules) -> AppSchema {
         ),
         Mutation(
             IdentityMutation::new(modules.identity.clone()),
+            UsersMutation::new(modules.users.clone()),
             OrdersMutation::new(modules.orders.clone()),
             FilesMutation::new(modules.files.clone()),
             FeaturesMutation::new(modules.features.clone()),

@@ -4,8 +4,10 @@ use std::{
 };
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use features_domain::{FeatureState, FeatureStore};
 use kernel::AppError;
+use uuid::Uuid;
 
 /// [`FeatureStore`] kept in memory, for tests and for running the server
 /// without a database. Behaves like [`PgFeatureStore`](crate::PgFeatureStore).
@@ -30,6 +32,19 @@ impl FeatureStore for InMemoryFeatureStore {
     async fn save(&self, state: &FeatureState) -> Result<(), AppError> {
         let mut states = self.states.write().unwrap_or_else(PoisonError::into_inner);
         states.insert(state.name.clone(), state.clone());
+        Ok(())
+    }
+
+    async fn forget_user(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
+        let mut states = self.states.write().unwrap_or_else(PoisonError::into_inner);
+        for state in states
+            .values_mut()
+            .filter(|state| state.rollout.users().contains(&user_id))
+        {
+            state.rollout = state.rollout.without(user_id);
+            state.updated_at = at;
+            state.updated_by = None;
+        }
         Ok(())
     }
 }

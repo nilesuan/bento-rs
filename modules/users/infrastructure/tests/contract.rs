@@ -24,6 +24,7 @@ kernel::contract_tests! {
         pages_through_users_both_ways,
         a_new_user_does_not_move_the_next_page,
         users_registered_in_one_microsecond_are_listed_by_id,
+        deleting_a_user_forgets_them_and_frees_their_email,
     ];
 
     #[tokio::test]
@@ -111,6 +112,46 @@ async fn refuses_a_second_user_with_the_same_id(users: &dyn UserRepository) {
     assert_eq!(
         users.find_by_email(bob.email()).await.expect("by email"),
         None
+    );
+}
+
+async fn deleting_a_user_forgets_them_and_frees_their_email(users: &dyn UserRepository) {
+    let ada = user("ada@example.com");
+    let bob = user("bob@example.com");
+    users.insert(&ada).await.expect("insert");
+    users.insert(&bob).await.expect("insert");
+
+    assert!(
+        users.delete(ada.id()).await.expect("delete"),
+        "ada was there"
+    );
+    assert!(
+        !users.delete(ada.id()).await.expect("delete again"),
+        "deleting twice changes nothing"
+    );
+
+    assert_eq!(users.find_by_id(ada.id()).await.expect("by id"), None);
+    assert_eq!(
+        users.find_by_email(ada.email()).await.expect("by email"),
+        None
+    );
+    assert_eq!(
+        users
+            .list(PageRequest::default())
+            .await
+            .expect("list")
+            .into_items(),
+        vec![bob.clone()],
+        "the others stay"
+    );
+    let again = user("ada@example.com");
+    users
+        .insert(&again)
+        .await
+        .expect("the address is free again");
+    assert_eq!(
+        users.find_by_email(again.email()).await.expect("by email"),
+        Some(again)
     );
 }
 

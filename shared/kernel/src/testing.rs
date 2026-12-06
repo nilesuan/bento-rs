@@ -17,7 +17,8 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::{
-    AccessRequest, Actor, AppError, Authorizer, Decision, Feature, FeatureFlags, Jobs, NewJob,
+    AccessRequest, Actor, AppError, Authorizer, Decision, ErasedUser, Feature, FeatureFlags, Jobs,
+    NewJob, UserEraser,
 };
 
 type Rule = Box<dyn Fn(&Actor, &AccessRequest) -> bool + Send + Sync>;
@@ -151,6 +152,54 @@ impl Jobs for FakeJobs {
             .unwrap_or_else(PoisonError::into_inner)
             .push(job);
         Ok(Uuid::now_v7())
+    }
+}
+
+/// A [`UserEraser`] for use-case tests: it records each user it is asked
+/// to erase, and erases nothing. What each module's eraser erases is tested
+/// in that module.
+#[derive(Debug, Default)]
+pub struct FakeUserEraser {
+    erased: Mutex<Vec<ErasedUser>>,
+    down: bool,
+}
+
+impl FakeUserEraser {
+    /// Succeeds every time.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fails every time, as a module whose store does not answer would. It
+    /// still records each user it was asked to erase.
+    pub fn down() -> Self {
+        Self {
+            down: true,
+            ..Self::default()
+        }
+    }
+
+    /// Every user it was asked to erase so far, oldest first, repeats
+    /// included.
+    pub fn erased(&self) -> Vec<ErasedUser> {
+        self.erased
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[async_trait]
+impl UserEraser for FakeUserEraser {
+    async fn erase_user(&self, user: &ErasedUser) -> Result<(), AppError> {
+        self.erased
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(user.clone());
+        if self.down {
+            return Err(AppError::internal("the store does not answer"));
+        }
+        Ok(())
     }
 }
 

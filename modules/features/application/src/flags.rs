@@ -128,6 +128,14 @@ mod tests {
         async fn save(&self, _: &FeatureState) -> Result<(), AppError> {
             Err(AppError::internal("the database does not answer"))
         }
+
+        async fn forget_user(
+            &self,
+            _: Uuid,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), AppError> {
+            Err(AppError::internal("the database does not answer"))
+        }
     }
 
     #[tokio::test]

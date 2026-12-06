@@ -23,6 +23,10 @@ pub(crate) struct Body {
     last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trace: Option<String>,
+    /// Absent from the messages of a release that does not pass jobs over,
+    /// and ignored by one: serde skips a field it does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    passed_over_at: Option<DateTime<Utc>>,
 }
 
 impl Body {
@@ -37,6 +41,32 @@ impl Body {
             enqueued_at: job.enqueued_at(),
             last_error: last_error.map(str::to_owned),
             trace: job.trace().map(str::to_owned),
+            passed_over_at: job.passed_over_at(),
+        }
+    }
+
+    /// `job` after a try that failed with `error`, due again at `run_at`.
+    /// A worker that knows its kind has tried it, so it is no longer passed
+    /// over.
+    pub(crate) fn retried(job: &QueuedJob, run_at: DateTime<Utc>, error: &str) -> Self {
+        Self {
+            passed_over_at: None,
+            ..Self::of(job, run_at, Some(error))
+        }
+    }
+
+    /// `job`, which a worker that does not know its kind has claimed and
+    /// passes over, due again at `run_at`: without the try the claim
+    /// counted, and passed over since `since`.
+    pub(crate) fn passed_over(
+        job: &QueuedJob,
+        run_at: DateTime<Utc>,
+        since: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            tries: job.attempts().saturating_sub(1),
+            passed_over_at: Some(since),
+            ..Self::of(job, run_at, job.last_error())
         }
     }
 
@@ -65,6 +95,7 @@ impl Body {
             self.enqueued_at,
             self.last_error,
             self.trace,
+            self.passed_over_at,
         )
     }
 }
@@ -83,6 +114,7 @@ mod tests {
             enqueued,
             3,
             enqueued,
+            None,
             None,
             None,
         );
@@ -120,6 +152,7 @@ mod tests {
             at,
             None,
             None,
+            None,
         );
 
         let again = Body::of(&job, at, None).tried(2);
@@ -128,6 +161,51 @@ mod tests {
             again.into_job(at, 1).attempts(),
             6,
             "three in the first message, two that the broker counted, and this one"
+        );
+    }
+
+    #[test]
+    fn a_job_passed_over_is_sent_without_the_try_of_its_claim() {
+        let at = DateTime::UNIX_EPOCH;
+        let since = at + chrono::TimeDelta::seconds(30);
+        let claimed = QueuedJob::restore(
+            JobId::from_uuid(Uuid::nil()),
+            "files:DeleteContent".to_owned(),
+            "{}".to_owned(),
+            at,
+            3,
+            at,
+            Some("down".to_owned()),
+            None,
+            None,
+        );
+
+        let text = serde_json::to_string(&Body::passed_over(&claimed, at, since)).unwrap();
+        let passed: Body = serde_json::from_str(&text).unwrap();
+        let next = passed.into_job(at, 1);
+
+        assert_eq!(
+            (next.attempts(), next.last_error(), next.passed_over_at()),
+            (3, Some("down"), Some(since)),
+            "two tries before, none for the pass over, and this one"
+        );
+        let retried = Body::retried(&next, at, "still down").into_job(at, 1);
+        assert_eq!(
+            (retried.attempts(), retried.passed_over_at()),
+            (4, None),
+            "a worker that knows the kind tried it"
+        );
+    }
+
+    #[test]
+    fn a_message_of_a_release_that_passes_nothing_over_reads_as_never_passed_over() {
+        let text = r#"{"id":"00000000-0000-0000-0000-000000000000","kind":"files:DeleteContent","payload":"{}","runAt":"1970-01-01T00:00:00Z","tries":0,"enqueuedAt":"1970-01-01T00:00:00Z"}"#;
+
+        let read: Body = serde_json::from_str(text).unwrap();
+
+        assert_eq!(
+            read.into_job(DateTime::UNIX_EPOCH, 1).passed_over_at(),
+            None
         );
     }
 }

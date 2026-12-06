@@ -1,6 +1,8 @@
-//! Features use cases, one file each, and [`RolloutFlags`]: the
-//! `kernel::FeatureFlags` that `server` gives to every module.
+//! Features use cases, one file each, [`RolloutFlags`]: the
+//! `kernel::FeatureFlags` that `server` gives to every module, and
+//! [`RemoveFromRollouts`], which erases a deleted user.
 
+mod erase_user;
 mod flags;
 mod list_enabled_features;
 mod list_features;
@@ -10,8 +12,9 @@ mod view;
 use std::sync::Arc;
 
 use features_domain::{FeatureCatalog, FeatureStore};
-use kernel::{Authorizer, Clock};
+use kernel::{Authorizer, Clock, UserEraser};
 
+pub use erase_user::RemoveFromRollouts;
 pub use flags::RolloutFlags;
 pub use list_enabled_features::ListEnabledFeatures;
 pub use list_features::ListFeatures;
@@ -28,6 +31,7 @@ pub struct FeaturesUseCases {
     /// Whether a feature is on for a caller: `server` gives it to every
     /// module that has use cases behind a feature.
     pub flags: Arc<RolloutFlags>,
+    remove_from_rollouts: RemoveFromRollouts,
 }
 
 impl FeaturesUseCases {
@@ -46,8 +50,9 @@ impl FeaturesUseCases {
                 authorizer.clone(),
                 store.clone(),
                 catalog.clone(),
-                clock,
+                clock.clone(),
             ),
+            remove_from_rollouts: RemoveFromRollouts::new(store.clone(), clock),
             list_enabled_features: ListEnabledFeatures::new(
                 authorizer,
                 store.clone(),
@@ -55,6 +60,12 @@ impl FeaturesUseCases {
             ),
             flags: Arc::new(RolloutFlags::new(store, catalog)),
         }
+    }
+
+    /// What erases a deleted user's data in the module: `server` gives it
+    /// to the users module (ADR 0042).
+    pub fn user_eraser(&self) -> Arc<dyn UserEraser> {
+        Arc::new(self.remove_from_rollouts.clone())
     }
 }
 

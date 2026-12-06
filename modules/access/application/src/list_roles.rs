@@ -58,7 +58,7 @@ mod tests {
             roles[0],
             RoleView {
                 // A built-in role's id comes from its name.
-                id: Role::built_in(RoleName::parse("admin").unwrap(), "")
+                id: Role::built_in(RoleName::parse("admin").unwrap(), "", 1)
                     .id()
                     .as_uuid(),
                 name: "admin".to_owned(),

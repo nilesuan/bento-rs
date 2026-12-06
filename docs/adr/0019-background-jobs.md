@@ -3,6 +3,7 @@
 - Status: accepted; what the queue promises is narrowed by [0020](0020-jobs-on-sqs.md)
 - Date: 2026-12-05
 - Amended by [0039](0039-delete-rows-past-their-retention-period.md): a dead job that no admin retried or deleted is deleted once its retention period has passed (`JOBS_DEAD_RETENTION_DAYS`)
+- Amended by [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md): a worker passes over a job of a kind it does not know, without counting a try, and keeps it as a dead job once workers have passed it over for a day
 
 ## Context
 

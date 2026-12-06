@@ -9,6 +9,9 @@ use uuid::Uuid;
 /// Input of [`QueueEmail`]. Raw strings: validating them is the domain's job.
 #[derive(Clone)]
 pub struct QueueEmailInput {
+    /// The account the email is about, if any: see
+    /// `notifications_contracts::EmailMessage`.
+    pub account_id: Option<uuid::Uuid>,
     pub to: String,
     pub subject: String,
     pub body: String,
@@ -51,7 +54,8 @@ impl QueueEmail {
             Subject::parse(&input.subject)?,
             input.body,
         );
-        let notification = Notification::new(Message::Email(email), self.clock.now());
+        let notification = Notification::new(Message::Email(email), self.clock.now())
+            .for_account(input.account_id);
         self.notifications.insert(&notification).await?;
         Ok(notification.id().as_uuid())
     }
@@ -69,6 +73,7 @@ mod tests {
         let outbox = Arc::new(InMemoryNotificationRepository::default());
         let queue = QueueEmail::new(outbox.clone(), Arc::new(SystemClock));
         let input = |to: &str| QueueEmailInput {
+            account_id: None,
             to: to.to_owned(),
             subject: "Hello".to_owned(),
             body: "Hi".to_owned(),
@@ -84,6 +89,7 @@ mod tests {
     #[test]
     fn debug_output_leaves_out_the_body() {
         let input = QueueEmailInput {
+            account_id: None,
             to: "ada@example.com".to_owned(),
             subject: "Reset your password".to_owned(),
             body: "https://app.example/reset-password?token=s3cr3t".to_owned(),
