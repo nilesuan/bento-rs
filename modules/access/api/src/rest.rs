@@ -8,7 +8,7 @@ use axum::{
 use kernel::PageRequest;
 use serde::Deserialize;
 use uuid::Uuid;
-use web::{ApiResult, CurrentActor, Json, PageDto, Path, Query};
+use web::{ApiResult, ChangeDto, ChangeQuery, CurrentActor, Json, PageDto, Path, Query};
 
 use crate::dto::{
     GroupDto, MemberDto, PolicyDto, PutGroupRequest, PutPolicyRequest, PutRoleRequest, RoleDto,
@@ -43,6 +43,8 @@ use crate::dto::{
 /// - `DELETE /api/v1/groups/{group}/roles/{role}` takes it away (`access:RevokeGroupRole`, 204)
 /// - `PUT    /api/v1/groups/{group}/policies/{policy}` attaches a policy (`access:AttachGroupPolicy`, 204)
 /// - `DELETE /api/v1/groups/{group}/policies/{policy}` detaches it (`access:DetachGroupPolicy`, 204)
+/// - `GET    /api/v1/access/changes?actor&principal&resource&limit&after&before` who changed
+///   policies, roles, groups and what principals hold, and when, the newest first (`access:ListChanges`)
 ///
 /// A service account's roles, groups and policies have the same routes as a
 /// user's, under `/api/v1/service-accounts/{id}`, and need the same actions
@@ -82,7 +84,20 @@ pub fn router(use_cases: AccessUseCases) -> Router {
             "/api/v1/groups/{group}/policies/{policy}",
             put(attach_group_policy).delete(detach_group_policy),
         )
+        .route("/api/v1/access/changes", get(list_changes))
         .with_state(use_cases)
+}
+
+async fn list_changes(
+    State(use_cases): State<AccessUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Query(query): Query<ChangeQuery>,
+) -> ApiResult<Json<PageDto<ChangeDto>>> {
+    let changes = use_cases
+        .list_changes
+        .execute(&actor, &query.filter(), query.page()?)
+        .await?;
+    Ok(Json(PageDto::new(changes)))
 }
 
 async fn list_policies(
