@@ -167,7 +167,7 @@ For `AUTH_JWT_SECRET`, restart the instances in quick succession. Clients refres
 **Use** for a planned change, never during an outage. Neither change moves what the old adapter holds ([swapping an adapter](../architecture.md#swapping-an-adapter)). NOT RUN.
 
 The queue:
-1. Set up the new queue. [SQS](../guides/run-work-in-the-background.md#sqs): a standard queue, and any `maxReceiveCount` above 10. [RabbitMQ](../guides/run-work-in-the-background.md#rabbitmq): 4.4 or later, a delivery limit above 10, and a consumer timeout longer than the longest lease.
+1. Set up the new queue. [SQS](../guides/run-work-in-the-background.md#sqs): a standard queue, and any `maxReceiveCount` above 20, the most tries of any kind of job (`users:EraseUserData`'s). [RabbitMQ](../guides/run-work-in-the-background.md#rabbitmq): 4.4 or later, a delivery limit above 20, and a consumer timeout longer than the longest lease.
 2. Start one drain worker, with the old settings and the command `work`.
 3. Give every C-SERVE and C-WORK the new settings, and restart them.
 4. Wait until the old queue is empty: `SELECT count(*) FROM jobs.jobs;`, `aws sqs get-queue-attributes --queue-url <url> --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible ApproximateNumberOfMessagesDelayed`, or `rabbitmqctl list_queues -p <vhost> name messages`. SQS's counts are approximate, and lag about a minute behind: go on only once all three have read 0 on every check, a minute apart, for five minutes. A failing job can take about two hours of waits.
