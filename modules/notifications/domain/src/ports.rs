@@ -5,6 +5,11 @@ use uuid::Uuid;
 
 use crate::{DeliveryError, Email, Notification, NotificationId};
 
+/// What a worker holds while it sends a notification that it claimed:
+/// until it is dropped, a deletion of the notification waits. See
+/// [`NotificationRepository::hold_claimed`].
+pub type DeliveryHold = Box<dyn Send>;
+
 /// The outbox: where notifications wait for delivery. Implemented in
 /// `notifications-infrastructure` (Postgres and in-memory); every
 /// implementation must behave the same.
@@ -30,29 +35,34 @@ pub trait NotificationRepository: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<bool, AppError>;
 
-    /// Whether the notification may be sent now: it is still in the outbox,
-    /// pending, and the claim that leased it until `lease_until` still holds
-    /// at `now`. Checked under the notification's lock, as a write would
-    /// be, so that it waits for a [`delete_addressed_to`](Self::delete_addressed_to)
-    /// that is deleting it, and then finds it gone. A worker asks right
-    /// before each send: once a deletion has returned, no worker starts to
-    /// send what it deleted.
-    async fn still_claimed(
+    /// Holds the notification for its send, if it may be sent now: it is
+    /// still in the outbox, pending, and the claim that leased it until
+    /// `lease_until` still holds at `now`. `None` if not. The hold is the
+    /// notification's lock, which a write takes too: taking it waits for a
+    /// [`delete_addressed_to`](Self::delete_addressed_to) that is deleting
+    /// the notification, and then finds it gone, and a deletion of it that
+    /// comes while it is held waits until it is dropped. A worker takes it
+    /// right before each send and drops it once the send has ended, so
+    /// that once a deletion has returned, no send of what it deleted is
+    /// under way or starts. A deletion of other notifications does not
+    /// wait for it.
+    async fn hold_claimed(
         &self,
         id: NotificationId,
         lease_until: DateTime<Utc>,
         now: DateTime<Utc>,
-    ) -> Result<bool, AppError>;
+    ) -> Result<Option<DeliveryHold>, AppError>;
 
     /// Deletes the emails of a user being erased, whatever their status,
     /// claimed ones included: those about the account `account_id`, to
     /// whatever address and whenever they were made, and those to
     /// `address`, in any letter case, that are about no account and were
     /// made at `until` or before. Another account's are kept, even with the
-    /// same address: someone who signed up again with it keeps theirs. A
-    /// worker that claimed one of them before checks it right before it
-    /// sends it ([`still_claimed`](Self::still_claimed)), so none begins to
-    /// be sent once this has returned. Returns how many there were.
+    /// same address: someone who signed up again with it keeps theirs. It
+    /// waits for a worker that holds one of them for its send
+    /// ([`hold_claimed`](Self::hold_claimed)), so that once this has
+    /// returned, no send of what it deleted is under way or starts.
+    /// Returns how many there were.
     async fn delete_addressed_to(
         &self,
         account_id: Uuid,

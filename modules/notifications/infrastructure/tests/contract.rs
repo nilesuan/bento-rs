@@ -23,7 +23,7 @@ kernel::contract_tests! {
         rejects_stale_results,
         rejects_results_saved_after_the_lease,
         deletes_every_email_addressed_to_someone,
-        checks_a_claim_right_before_each_send,
+        holds_a_claim_through_each_send,
         deletes_what_was_settled_first_and_nothing_pending,
     ];
 
@@ -197,7 +197,7 @@ async fn rejects_results_saved_after_the_lease(outbox: &dyn NotificationReposito
     );
 }
 
-async fn checks_a_claim_right_before_each_send(outbox: &dyn NotificationRepository) {
+async fn holds_a_claim_through_each_send(outbox: &dyn NotificationRepository) {
     let now = SystemClock.now();
     let (ada, new_ada) = (Uuid::now_v7(), Uuid::now_v7());
     let hers = email_at("ada@example.com", now).for_account(Some(ada));
@@ -213,47 +213,70 @@ async fn checks_a_claim_right_before_each_send(outbox: &dyn NotificationReposito
             .any(|email| email.id() == hers.id() && email.account_id() == Some(ada)),
         "the account it is about is kept"
     );
-    assert!(
-        outbox
-            .still_claimed(hers.id(), lease, now)
-            .await
-            .expect("check")
-    );
+    // A worker sends each, holding it until the send has ended.
+    let sending_hers = outbox
+        .hold_claimed(hers.id(), lease, now)
+        .await
+        .expect("hold")
+        .expect("hers may be sent");
+    let sending_theirs = outbox
+        .hold_claimed(new_accounts.id(), lease, now)
+        .await
+        .expect("hold")
+        .expect("the new account's may be sent");
 
     // Hers, though queued after the cutoff: by a request that was still
-    // running when her account went.
-    let erased = outbox
-        .delete_addressed_to(ada, "ada@example.com", now - TimeDelta::minutes(1))
+    // running when her account went. The erasure waits for her send, and
+    // for nothing else.
+    let mut erasing = std::pin::pin!(outbox.delete_addressed_to(
+        ada,
+        "ada@example.com",
+        now - TimeDelta::minutes(1)
+    ));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), &mut erasing)
+            .await
+            .is_err(),
+        "the erasure waits while her email is being sent"
+    );
+    drop(sending_hers);
+    let erased = tokio::time::timeout(std::time::Duration::from_secs(5), erasing)
         .await
+        .expect("once her send has ended, the erasure does not wait for the new account's")
         .expect("erase");
+    drop(sending_theirs);
 
     assert_eq!(erased, 1, "only hers, claimed as it is");
     assert!(
-        !outbox
-            .still_claimed(hers.id(), lease, now)
+        outbox
+            .hold_claimed(hers.id(), lease, now)
             .await
-            .expect("check"),
+            .expect("hold")
+            .is_none(),
         "deleted, so no worker starts to send it"
     );
     assert!(
         outbox
-            .still_claimed(new_accounts.id(), lease, now)
+            .hold_claimed(new_accounts.id(), lease, now)
             .await
-            .expect("check"),
+            .expect("hold")
+            .is_some(),
         "the new account's, with her address, is still there"
     );
     assert!(
-        !outbox
-            .still_claimed(new_accounts.id(), lease + TimeDelta::seconds(1), now)
+        outbox
+            .hold_claimed(new_accounts.id(), lease + TimeDelta::seconds(1), now)
             .await
-            .expect("check"),
+            .expect("hold")
+            .is_none(),
         "not under another claim"
     );
     assert!(
-        !outbox
-            .still_claimed(new_accounts.id(), lease, lease)
+        outbox
+            .hold_claimed(new_accounts.id(), lease, lease)
             .await
-            .expect("check"),
+            .expect("hold")
+            .is_none(),
         "nor once the lease has run out"
     );
 }

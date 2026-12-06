@@ -179,7 +179,9 @@ mod tests {
     use jobs_domain::{DeadJob, DeadJobRepository, JobId};
     use kernel::{AppError, Clock, Page, PageRequest, SystemClock};
     use notifications_application::DeleteOldNotifications;
-    use notifications_domain::{Notification, NotificationId, NotificationRepository};
+    use notifications_domain::{
+        DeliveryHold, Notification, NotificationId, NotificationRepository,
+    };
     use tokio::sync::watch;
 
     use super::{Sweeper, Swept, drain};
@@ -374,12 +376,12 @@ mod tests {
             unreachable!("a sweep only deletes")
         }
 
-        async fn still_claimed(
+        async fn hold_claimed(
             &self,
             _: NotificationId,
             _: DateTime<Utc>,
             _: DateTime<Utc>,
-        ) -> Result<bool, AppError> {
+        ) -> Result<Option<DeliveryHold>, AppError> {
             unreachable!("a sweep only deletes")
         }
 

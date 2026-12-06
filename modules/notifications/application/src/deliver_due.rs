@@ -24,9 +24,10 @@ impl DeliveryReport {
 /// run, and records each outcome. `server` runs it every few seconds.
 ///
 /// A notification is leased while it is being delivered, so several server
-/// instances can run this side by side. Each is checked right before it is
-/// sent, so that one deleted since the claim, when its recipient was
-/// erased, is not sent.
+/// instances can run this side by side. Each is held through its send
+/// ([`NotificationRepository::hold_claimed`]): one deleted since the claim,
+/// when its recipient was erased, is not sent, and an erasure that comes
+/// during the send waits until it has ended.
 #[derive(Clone)]
 pub struct DeliverDueNotifications {
     notifications: Arc<dyn NotificationRepository>,
@@ -80,17 +81,21 @@ impl DeliverDueNotifications {
                 break;
             }
             // Erasing its recipient may have deleted it since the claim
-            // (ADR 0042): send it only if it is still there, and still ours.
-            if !self
+            // (ADR 0042): send it only if it is still there, and still ours,
+            // and hold it until the send has ended, so that an erasure that
+            // comes meanwhile waits for the send.
+            let Some(held) = self
                 .notifications
-                .still_claimed(notification.id(), lease, self.clock.now())
+                .hold_claimed(notification.id(), lease, self.clock.now())
                 .await?
-            {
+            else {
                 continue;
-            }
+            };
             let outcome = match notification.message() {
                 Message::Email(email) => self.email.send(email, deadline).await,
             };
+            // Before the outcome is saved, which takes the same lock.
+            drop(held);
             match outcome {
                 Ok(()) => notification.record_delivery(self.clock.now()),
                 Err(err) => notification.record_failure(&err, self.clock.now()),
@@ -215,6 +220,71 @@ mod tests {
         );
         assert_eq!(report.attempted(), 1);
         assert_eq!(outbox.all().len(), 1, "only his is left");
+    }
+
+    /// Sends as the mailbox does, and meanwhile tries, for a moment, to
+    /// erase the recipient of the email it is sending, as a deleted user's
+    /// erasure that came during the send would: records whether it could.
+    struct ErasingWhatItSends {
+        mailbox: InMemoryMailbox,
+        outbox: Arc<InMemoryNotificationRepository>,
+        erased_during_the_send: std::sync::Mutex<Vec<bool>>,
+    }
+
+    #[async_trait]
+    impl EmailSender for ErasingWhatItSends {
+        async fn send(
+            &self,
+            email: &Email,
+            deadline: std::time::Instant,
+        ) -> Result<(), DeliveryError> {
+            let erasing = self.outbox.delete_addressed_to(
+                uuid::Uuid::now_v7(),
+                email.to().as_str(),
+                SystemClock.now(),
+            );
+            let erased = tokio::time::timeout(std::time::Duration::from_millis(100), erasing)
+                .await
+                .is_ok();
+            self.erased_during_the_send.lock().unwrap().push(erased);
+            self.mailbox.send(email, deadline).await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_erasure_that_comes_during_a_send_waits_until_it_has_ended() {
+        let outbox = Arc::new(InMemoryNotificationRepository::default());
+        queue(&outbox, "ada@example.com").await;
+        let mailbox = InMemoryMailbox::default();
+        let sender = Arc::new(ErasingWhatItSends {
+            mailbox: mailbox.clone(),
+            outbox: outbox.clone(),
+            erased_during_the_send: std::sync::Mutex::default(),
+        });
+        let deliver =
+            DeliverDueNotifications::new(outbox.clone(), sender.clone(), Arc::new(SystemClock));
+
+        let report = deliver.execute().await.unwrap();
+
+        assert_eq!(
+            *sender.erased_during_the_send.lock().unwrap(),
+            [false],
+            "the erasure waited while the email was being sent"
+        );
+        assert_eq!((report.sent, mailbox.take().len()), (1, 1));
+        assert_eq!(
+            outbox.all()[0].status(),
+            NotificationStatus::Sent,
+            "the outcome is saved once the send has ended"
+        );
+        assert_eq!(
+            outbox
+                .delete_addressed_to(uuid::Uuid::now_v7(), "ada@example.com", SystemClock.now())
+                .await
+                .unwrap(),
+            1,
+            "and then the erasure deletes it"
+        );
     }
 
     #[tokio::test]

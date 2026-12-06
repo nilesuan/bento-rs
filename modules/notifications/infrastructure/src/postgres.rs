@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use kernel::AppError;
 use notifications_domain::{
-    Email, EmailAddress, Message, Notification, NotificationId, NotificationRepository,
-    NotificationStatus, Subject,
+    DeliveryHold, Email, EmailAddress, Message, Notification, NotificationId,
+    NotificationRepository, NotificationStatus, Subject,
 };
 use platform::database::Database;
 use uuid::Uuid;
@@ -221,15 +221,18 @@ impl NotificationRepository for PgNotificationRepository {
         Ok(result.rows_affected() == 1)
     }
 
-    async fn still_claimed(
+    async fn hold_claimed(
         &self,
         id: NotificationId,
         lease_until: DateTime<Utc>,
         now: DateTime<Utc>,
-    ) -> Result<bool, AppError> {
+    ) -> Result<Option<DeliveryHold>, AppError> {
         // FOR UPDATE: a deletion that holds the row is waited for, and then
-        // the row is gone. The lock lasts as long as this statement, not the
-        // send that follows.
+        // the row is gone. The lock lasts as long as the transaction, which
+        // the hold is: a deletion of the row waits until the worker drops
+        // it, after the send. Dropped, the transaction rolls back, which
+        // lets go of the row as its connection goes back to the pool.
+        let mut held = self.db.writer().begin().await.map_err(AppError::internal)?;
         let claimed = sqlx::query(
             "SELECT 1 FROM notifications.notifications \
              WHERE id = $1 AND status = 'pending' AND next_attempt_at = $2 \
@@ -239,10 +242,10 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(id.as_uuid())
         .bind(lease_until)
         .bind(now)
-        .fetch_optional(self.db.writer())
+        .fetch_optional(&mut *held)
         .await
         .map_err(AppError::internal)?;
-        Ok(claimed.is_some())
+        Ok(claimed.map(|_| Box::new(held) as DeliveryHold))
     }
 
     async fn delete_addressed_to(
