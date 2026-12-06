@@ -172,9 +172,11 @@ The API checks a provider's token by itself, so the token keeps working until it
 
 ## Delete a user
 
-Delete them at the provider first, then here, with `DELETE /api/v1/users/{id}` or the `deleteUser` mutation, once the last token the provider gave them has expired and requests authenticated with it have finished ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)).
+Delete them at the provider first, then here, with `DELETE /api/v1/users/{id}` or the `deleteUser` mutation, once the last token the provider gave them has expired ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)).
 
-The order matters because this server cannot stop the provider's tokens. Deleting a user here deletes their account, and a job then erases what every module holds about them, their link to the provider included. A token of theirs that is still good after that is a first call again: it makes them an account with the same ID, since the ID comes from their identity. Deleted at the provider first, they get no new token, and once the last one has expired and in-flight requests have finished, nothing brings them back. If one did, delete them here again.
+The order matters because this server cannot stop the provider's tokens. Deleting a user here deletes their account, and a job then erases what every module holds about them, their link to the provider included: at once, and again once the requests that were running have ended, two minutes later with the default timeouts. A token of theirs that is still good after that is a first call again: it makes the account again, with the same ID, since the ID comes from their identity. That account is empty once the erasure has ended; before, it finds what the erasure has not reached yet, such as its roles while the access module's step has not succeeded.
+
+Deleted at the provider first, they get no new token. A request that checked their last token just before it expired may still be running when you delete them, and make the account again: the erasure's second pass, which runs once that request has ended, deletes the account again, and what the request wrote. After that, nothing brings them back. If a token did, because it had not expired when you deleted them, delete them here again.
 
 ## Keys and outages
 

@@ -42,7 +42,6 @@ impl FilesUseCases {
     /// in the server. `blobs` keeps the contents, wherever `server` decided.
     /// `jobs` queues the module's jobs: the jobs module's, in the server.
     pub fn new(
-        owners: Arc<dyn kernel::ActiveUsers>,
         authorizer: Arc<dyn Authorizer>,
         files: Arc<dyn FileRepository>,
         blobs: Arc<dyn BlobStore>,
@@ -50,14 +49,7 @@ impl FilesUseCases {
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
-            upload_file: UploadFile::new(
-                owners,
-                authorizer.clone(),
-                files.clone(),
-                blobs.clone(),
-                jobs.clone(),
-                clock,
-            ),
+            upload_file: UploadFile::new(authorizer.clone(), files.clone(), blobs.clone(), clock),
             get_file: GetFile::new(authorizer.clone(), files.clone()),
             download_file: DownloadFile::new(authorizer.clone(), files.clone(), blobs.clone()),
             list_files: ListFiles::new(authorizer.clone(), files.clone()),

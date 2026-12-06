@@ -24,7 +24,9 @@ impl DeliveryReport {
 /// run, and records each outcome. `server` runs it every few seconds.
 ///
 /// A notification is leased while it is being delivered, so several server
-/// instances can run this side by side.
+/// instances can run this side by side. Each is checked right before it is
+/// sent, so that one deleted since the claim, when its recipient was
+/// erased, is not sent.
 #[derive(Clone)]
 pub struct DeliverDueNotifications {
     notifications: Arc<dyn NotificationRepository>,
@@ -77,16 +79,18 @@ impl DeliverDueNotifications {
             if std::time::Instant::now() >= deadline {
                 break;
             }
-            let Some(guard) = self.notifications.admit_delivery(&notification).await? else {
+            // Erasing its recipient may have deleted it since the claim
+            // (ADR 0042): send it only if it is still there, and still ours.
+            if !self
+                .notifications
+                .still_claimed(notification.id(), lease, self.clock.now())
+                .await?
+            {
                 continue;
-            };
-            if std::time::Instant::now() >= deadline {
-                break;
             }
             let outcome = match notification.message() {
                 Message::Email(email) => self.email.send(email, deadline).await,
             };
-            drop(guard);
             match outcome {
                 Ok(()) => notification.record_delivery(self.clock.now()),
                 Err(err) => notification.record_failure(&err, self.clock.now()),
@@ -138,7 +142,15 @@ mod tests {
     use crate::{QueueEmail, QueueEmailInput};
 
     async fn queue(outbox: &Arc<InMemoryNotificationRepository>, to: &str) {
-        QueueEmail::new(outbox.clone(), Arc::new(SystemClock))
+        queue_at(outbox, to, SystemClock.now()).await;
+    }
+
+    async fn queue_at(
+        outbox: &Arc<InMemoryNotificationRepository>,
+        to: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        QueueEmail::new(outbox.clone(), Arc::new(kernel::FixedClock(at)))
             .execute(QueueEmailInput {
                 account_id: None,
                 to: to.to_owned(),
@@ -147,6 +159,62 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    /// Sends as the mailbox does, and meanwhile erases `erased`, as a
+    /// deleted user's erasure would while a batch is being delivered.
+    struct ErasingWhileSending {
+        mailbox: InMemoryMailbox,
+        outbox: Arc<InMemoryNotificationRepository>,
+        erased: &'static str,
+    }
+
+    #[async_trait]
+    impl EmailSender for ErasingWhileSending {
+        async fn send(
+            &self,
+            email: &Email,
+            deadline: std::time::Instant,
+        ) -> Result<(), DeliveryError> {
+            self.outbox
+                .delete_addressed_to(uuid::Uuid::now_v7(), self.erased, SystemClock.now())
+                .await
+                .unwrap();
+            self.mailbox.send(email, deadline).await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_email_erased_after_its_batch_was_claimed_is_not_sent() {
+        let outbox = Arc::new(InMemoryNotificationRepository::default());
+        let now = SystemClock.now();
+        queue_at(&outbox, "bob@example.com", now - TimeDelta::seconds(1)).await;
+        queue_at(&outbox, "ada@example.com", now).await;
+        let mailbox = InMemoryMailbox::default();
+        let deliver = DeliverDueNotifications::new(
+            outbox.clone(),
+            Arc::new(ErasingWhileSending {
+                mailbox: mailbox.clone(),
+                outbox: outbox.clone(),
+                erased: "ada@example.com",
+            }),
+            Arc::new(SystemClock),
+        );
+
+        let report = deliver.execute().await.unwrap();
+
+        let sent: Vec<String> = mailbox
+            .take()
+            .iter()
+            .map(|email| email.to().as_str().to_owned())
+            .collect();
+        assert_eq!(
+            sent,
+            ["bob@example.com"],
+            "both were claimed, and hers was erased while his was sent"
+        );
+        assert_eq!(report.attempted(), 1);
+        assert_eq!(outbox.all().len(), 1, "only his is left");
     }
 
     #[tokio::test]

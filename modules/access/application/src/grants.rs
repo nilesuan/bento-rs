@@ -88,7 +88,7 @@ mod tests {
         let user = ErasedUser {
             id,
             email: "ada@example.com".to_owned(),
-            deleted_at: kernel::Clock::now(&kernel::SystemClock),
+            until: kernel::Clock::now(&kernel::SystemClock),
         };
 
         eraser.erase_user(&user).await.unwrap();

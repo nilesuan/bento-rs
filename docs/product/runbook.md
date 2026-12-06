@@ -94,13 +94,13 @@ AUTH=$(mktemp) && printf 'authorization: Bearer %s\n' "$TOKEN" > "$AUTH" && unse
 
 ### RB-05 Handle dead jobs
 
-**Use** on "the job died; an admin can retry it", or RB-03 step 7, with an admin's token or `JobsFullAccess`. In 0.1.0 the only kind is `files:DeleteContent`, whose payload is `{"key": "<key>"}`. NOT RUN: the API is tested in memory ([`jobs.rs`](../../server/tests/api/jobs.rs)).
+**Use** on "the job died; an admin can retry it", or RB-03 step 7, with an admin's token or `JobsFullAccess`. In 0.1.0 the kinds are `files:DeleteContent`, whose payload is `{"key": "<key>"}`; `users:EraseUserData`, which erases a deleted user's data, whose payload holds their id, their address and when they were deleted, and on its last pass `lastPassAt` ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)); and `files:EraseOwnerFiles`, which deletes the next files of a deleted user, whose payload is their id. NOT RUN: the API is tested in memory ([`jobs.rs`](../../server/tests/api/jobs.rs)).
 
 1. List them, newest first: `curl -s "$API/api/v1/jobs/dead?limit=20" -H @"$AUTH" | jq`, with `&kind=<kind>` or `&after=<nextCursor>`.
 2. Inspect one: `curl -s "$API/api/v1/jobs/dead/<id>" -H @"$AUTH" | jq` shows its payload, attempts and `error`. A 404 with `jobs.not_found`: it was retried or deleted already.
 3. Fix the cause first: RB-07, a setting, or a defect.
 4. Retry: `curl -s -o /dev/null -w '%{http_code}\n' -X POST "$API/api/v1/jobs/dead/<id>/retry" -H @"$AUTH"` prints 202, and the job has all its tries again. A 500: the queue did not take it (RB-07).
-5. Or delete a job that must never run: `curl -s -o /dev/null -w '%{http_code}\n' -X DELETE "$API/api/v1/jobs/dead/<id>" -H @"$AUTH"` prints 204, for good. For `files:DeleteContent`, remove the key from the store first ([KI-07](known-issues.md)).
+5. Or delete a job that must never run: `curl -s -o /dev/null -w '%{http_code}\n' -X DELETE "$API/api/v1/jobs/dead/<id>" -H @"$AUTH"` prints 204, for good. For `files:DeleteContent`, remove the key from the store first ([KI-07](known-issues.md)). Deleting a `users:EraseUserData` or `files:EraseOwnerFiles` job leaves what it had left to erase: retry it instead, once the cause is fixed.
 
 A job that died because "no module declares the job kind … any more" ran on an older worker: retry it once every worker declares the kind.
 

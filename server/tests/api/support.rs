@@ -10,9 +10,11 @@ use axum::{
     body::Body,
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
 };
+use chrono::{DateTime, TimeDelta, Utc};
+use files_infrastructure::InMemoryBlobStore;
 use http_body_util::BodyExt;
 use identity_infrastructure::testing::FakeProvider;
-use kernel::{Actor, NewJob, SystemClock};
+use kernel::{Actor, Clock, NewJob, SystemClock};
 use notifications_domain::Email;
 use notifications_infrastructure::InMemoryMailbox;
 use serde_json::{Value, json};
@@ -38,6 +40,19 @@ pub struct TestApp {
     mailbox: InMemoryMailbox,
     /// Every email delivered so far, oldest first.
     sent: Mutex<Vec<Email>>,
+    clock: Arc<TestClock>,
+    blobs: InMemoryBlobStore,
+}
+
+/// The test app's clock: the system's, moved on by what a test has
+/// [advanced](TestApp::advance) it.
+#[derive(Default)]
+struct TestClock(Mutex<TimeDelta>);
+
+impl Clock for TestClock {
+    fn now(&self) -> DateTime<Utc> {
+        SystemClock.now() + *self.0.lock().expect("not poisoned")
+    }
 }
 
 /// A response with its body parsed as JSON (`Value::Null` when empty).
@@ -145,14 +160,20 @@ impl TestApp {
 
     async fn build(settings: &Settings, cors_allowed_origins: Vec<HeaderValue>) -> Self {
         let mailbox = InMemoryMailbox::default();
-        let modules =
-            Modules::in_memory_with(settings, Arc::new(mailbox.clone()), Arc::new(SystemClock))
-                .await
-                .expect("the modules start");
+        let clock = Arc::new(TestClock::default());
+        let blobs = InMemoryBlobStore::default();
+        let modules = Modules::in_memory_with(
+            settings,
+            Arc::new(mailbox.clone()),
+            Arc::new(blobs.clone()),
+            clock.clone(),
+        )
+        .await
+        .expect("the modules start");
         let router = App {
             modules: modules.clone(),
             resources: None,
-            request_timeout: Duration::from_secs(30),
+            request_timeout: settings.request_timeout,
             client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
             max_upload_bytes: MAX_UPLOAD_BYTES,
             cors_allowed_origins,
@@ -163,7 +184,27 @@ impl TestApp {
             modules,
             mailbox,
             sent: Mutex::default(),
+            clock,
+            blobs,
         }
+    }
+
+    /// The modules, to do what a request that is still running would, past
+    /// the checks it made when it began.
+    pub fn modules(&self) -> &Modules {
+        &self.modules
+    }
+
+    /// Moves the app's clock on by `by`, as time passing would: jobs that
+    /// wait until then are due.
+    pub fn advance(&self, by: Duration) {
+        let by = TimeDelta::from_std(by).expect("a short time");
+        *self.clock.0.lock().expect("not poisoned") += by;
+    }
+
+    /// Whether no file's content is stored.
+    pub fn no_file_content(&self) -> bool {
+        self.blobs.is_empty()
     }
 
     pub async fn get(&self, uri: &str) -> TestResponse {

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use access_application::{AccessGrantsService, AccessPorts, AccessUseCases};
 use access_domain::{
@@ -62,7 +62,9 @@ use crate::{
     jobs::{Handlers, TracedJobs},
 };
 
-/// Enforce the per-module deadline here, where the async runtime is available.
+/// A module's eraser, stopped once it has run for `budget`: one that stalls
+/// fails, as one that does not answer does, and the job asks the next
+/// module. Here, since the users module's inner layers have no timer.
 struct TimedEraser {
     inner: Arc<dyn kernel::UserEraser>,
     budget: std::time::Duration,
@@ -151,6 +153,10 @@ pub struct Settings {
     pub authentication: Authentication,
     /// The web app that links in emails point to.
     pub web_url: String,
+    /// The longest a request may run (`APP_REQUEST_TIMEOUT_SECS`): the
+    /// erasure of a deleted user's data runs again once the requests that
+    /// were running have ended (ADR 0042).
+    pub request_timeout: Duration,
 }
 
 /// Who keeps the accounts, and signs the tokens that callers send
@@ -226,6 +232,7 @@ impl Settings {
         Ok(Self {
             authentication,
             web_url: config.http.web_url.clone(),
+            request_timeout: config.http.request_timeout,
         })
     }
 
@@ -240,6 +247,7 @@ impl Settings {
                 jwt_issuer: "bento".to_owned(),
             },
             web_url: "http://localhost:3000".to_owned(),
+            request_timeout: Duration::from_secs(30),
         }
     }
 
@@ -335,17 +343,23 @@ impl Modules {
     /// and for trying the API without a database. Every email goes to
     /// `email` once delivered.
     pub async fn in_memory(email: Arc<dyn EmailSender>, clock: Arc<dyn Clock>) -> Self {
-        Self::in_memory_with(&Settings::for_tests(), email, clock)
-            .await
-            .expect("the in-memory modules start")
+        Self::in_memory_with(
+            &Settings::for_tests(),
+            email,
+            Arc::new(InMemoryBlobStore::default()),
+            clock,
+        )
+        .await
+        .expect("the in-memory modules start")
     }
 
-    /// Everything in memory, as [`Modules::in_memory`], with `settings`,
-    /// such as an identity provider's. Fails if the provider cannot be
-    /// reached.
+    /// Everything in memory but file contents, which `blobs` keeps, as
+    /// [`Modules::in_memory`], with `settings`, such as an identity
+    /// provider's. Fails if the provider cannot be reached.
     pub async fn in_memory_with(
         settings: &Settings,
         email: Arc<dyn EmailSender>,
+        blobs: Arc<dyn BlobStore>,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
         let access = InMemoryAccessStore::default();
@@ -357,7 +371,7 @@ impl Modules {
             orders: Arc::new(InMemoryOrderRepository::default()),
             orders_cache: Arc::new(MemoryCache::default()),
             files: Arc::new(InMemoryFileRepository::default()),
-            blobs: Arc::new(InMemoryBlobStore::default()),
+            blobs,
             features: Arc::new(InMemoryFeatureStore::default()),
             notifications: Arc::new(InMemoryNotificationRepository::default()),
             email,
@@ -498,7 +512,6 @@ impl Modules {
         // files: records and contents, each behind its own port; contents
         // are removed by a job.
         let files = FilesUseCases::new(
-            user_directory.clone(),
             authorizer.clone(),
             adapters.files,
             adapters.blobs,
@@ -586,8 +599,9 @@ impl Modules {
             ("files", files.user_eraser()),
             ("notifications", notifications.user_eraser()),
         ];
-        // Reserve half the overall attempt for deleting the user and worker
-        // overhead. One stalled module cannot consume the remaining slots.
+        // Each module gets an equal share of half a try, so that one that
+        // stalls holds up no other: it fails, and the next try asks it again.
+        // The other half is for the account, and for queuing the last pass.
         let slots = u32::try_from(erasers.len())?.max(1);
         let budget = users_domain::jobs::ERASE_USER_DATA.timeout() / 2 / slots;
         let erasers = erasers
@@ -599,9 +613,12 @@ impl Modules {
                 )
             })
             .collect();
+        // The erasure runs again once whatever was running when the account
+        // went has ended: the longest request, or the longest try of a job.
+        let longest_run = settings.request_timeout.max(jobs.catalog.longest_timeout());
         let mut job_handlers = Handlers::default();
         job_handlers.add(files.job_handlers())?;
-        job_handlers.add(users.job_handlers(erasers))?;
+        job_handlers.add(users.job_handlers(erasers, longest_run))?;
         job_handlers.check(&jobs.catalog)?;
 
         Ok(Self {
@@ -691,6 +708,8 @@ mod tests {
         let next = Arc::new(kernel::testing::FakeUserEraser::new());
         let handler = users_application::EraseUserData::new(
             Arc::new(InMemoryUserRepository::default()),
+            Arc::new(kernel::testing::FakeJobs::new()),
+            Arc::new(kernel::SystemClock),
             vec![
                 (
                     "stalled",
@@ -701,6 +720,7 @@ mod tests {
                 ),
                 ("next", next.clone()),
             ],
+            Duration::from_secs(60),
         );
         let id = uuid::Uuid::now_v7();
         let job = Job::new(

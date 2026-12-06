@@ -22,13 +22,6 @@ impl UserDirectoryService {
 }
 
 #[async_trait]
-impl kernel::ActiveUsers for UserDirectoryService {
-    async fn admit(&self, id: Uuid) -> Result<Option<kernel::UserPermit>, AppError> {
-        self.users.admit(UserId::from_uuid(id)).await
-    }
-}
-
-#[async_trait]
 impl UserDirectory for UserDirectoryService {
     async fn find_user(&self, id: Uuid) -> Result<Option<UserSummary>, AppError> {
         let user = self.users.find_by_id(UserId::from_uuid(id)).await?;

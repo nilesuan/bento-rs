@@ -82,8 +82,10 @@ impl DeliveryError {
 /// A message on its way to someone, with the history of its delivery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notification {
-    account_id: Option<Uuid>,
     id: NotificationId,
+    /// The account it is about, when the module that sent it said so:
+    /// erasing that account's user deletes it, and no other account's.
+    account_id: Option<Uuid>,
     message: Message,
     status: NotificationStatus,
     attempts: u32,
@@ -100,8 +102,8 @@ impl Notification {
     /// A new notification, due at once.
     pub fn new(message: Message, now: DateTime<Utc>) -> Self {
         Self {
-            account_id: None,
             id: NotificationId::generate(),
+            account_id: None,
             message,
             status: NotificationStatus::Pending,
             attempts: 0,
@@ -155,8 +157,8 @@ impl Notification {
         sent_at: Option<DateTime<Utc>>,
     ) -> Self {
         Self {
-            account_id: None,
             id,
+            account_id: None,
             message,
             status,
             attempts,
@@ -167,6 +169,8 @@ impl Notification {
         }
     }
 
+    /// The same notification, about the account `id`, if any: what erasing
+    /// a user finds it by, rather than by its address alone (ADR 0042).
     pub fn for_account(mut self, id: Option<Uuid>) -> Self {
         self.account_id = id;
         self

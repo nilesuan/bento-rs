@@ -11,7 +11,7 @@ mod list_users;
 mod register_user;
 mod view;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use kernel::{Authorizer, Clock, JobHandler, JobKind, Jobs};
 use users_domain::{UserRepository, jobs::ERASE_USER_DATA};
@@ -35,6 +35,8 @@ pub struct UsersUseCases {
     pub list_users: ListUsers,
     pub delete_user: DeleteUser,
     users: Arc<dyn UserRepository>,
+    jobs: Arc<dyn Jobs>,
+    clock: Arc<dyn Clock>,
 }
 
 impl UsersUseCases {
@@ -51,19 +53,33 @@ impl UsersUseCases {
             register_user: RegisterUser::new(users.clone(), clock.clone()),
             get_user: GetUser::new(authorizer.clone(), users.clone()),
             list_users: ListUsers::new(authorizer.clone(), users.clone()),
-            delete_user: DeleteUser::new(authorizer, users.clone(), jobs, clock),
+            delete_user: DeleteUser::new(authorizer, users.clone(), jobs.clone(), clock.clone()),
             users,
+            jobs,
+            clock,
         }
     }
 
     /// The handler of each kind of job the module runs, as
     /// `users_domain::jobs::JOBS` lists them: `server` gives them to the
     /// worker. `erasers` erase a deleted user's data in every module, and
-    /// run in the order given: identity's first (ADR 0042).
-    pub fn job_handlers(&self, erasers: UserErasers) -> Vec<(JobKind, Arc<dyn JobHandler>)> {
+    /// run in the order given: identity's first. `longest_run` is the
+    /// longest a request or a job may run: the erasure runs again once
+    /// what was running when the account went has ended (ADR 0042).
+    pub fn job_handlers(
+        &self,
+        erasers: UserErasers,
+        longest_run: Duration,
+    ) -> Vec<(JobKind, Arc<dyn JobHandler>)> {
         vec![(
             ERASE_USER_DATA,
-            Arc::new(EraseUserData::new(self.users.clone(), erasers)),
+            Arc::new(EraseUserData::new(
+                self.users.clone(),
+                self.jobs.clone(),
+                self.clock.clone(),
+                erasers,
+                longest_run,
+            )),
         )]
     }
 }

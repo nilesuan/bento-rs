@@ -73,11 +73,6 @@ impl SignUp {
         // reset can also land before the insert below, from whoever controls
         // the mailbox: their password stands, and this sign-up fails.
         let account = self.accounts.register(&input.email, &input.name).await?;
-        let _permit = self
-            .accounts
-            .admit(account.id)
-            .await?
-            .ok_or(IdentityError::InvalidCredentials)?;
         let inserted = self
             .credentials
             .insert(&Credential::new(

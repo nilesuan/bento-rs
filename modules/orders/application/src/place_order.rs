@@ -57,11 +57,9 @@ impl PlaceOrder {
         // Validate the order before paying for a lookup.
         let order = Order::place(customer_id, input.total_cents, self.clock.now())?;
         // An access token outlives a deleted user by a few minutes.
-        let _permit = self
-            .customers
-            .admit(customer_id)
-            .await?
-            .ok_or(OrderError::UnknownCustomer)?;
+        if !self.customers.exists(customer_id).await? {
+            return Err(OrderError::UnknownCustomer.into());
+        }
         self.orders.insert(&order).await?;
         Ok(OrderView::from(&order))
     }

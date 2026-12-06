@@ -21,10 +21,6 @@ impl UsersCustomerDirectory {
 
 #[async_trait]
 impl CustomerDirectory for UsersCustomerDirectory {
-    async fn admit(&self, id: CustomerId) -> Result<Option<kernel::UserPermit>, AppError> {
-        self.users.admit(id.as_uuid()).await
-    }
-
     async fn exists(&self, id: CustomerId) -> Result<bool, AppError> {
         Ok(self.users.find_user(id.as_uuid()).await?.is_some())
     }

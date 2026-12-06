@@ -28,38 +28,25 @@ pub struct UploadFileInput {
 /// content that no record points to, never a record without content.
 #[derive(Clone)]
 pub struct UploadFile {
-    owners: Arc<dyn kernel::ActiveUsers>,
     authorizer: Arc<dyn Authorizer>,
     files: Arc<dyn FileRepository>,
     blobs: Arc<dyn BlobStore>,
-    jobs: Arc<dyn kernel::Jobs>,
     clock: Arc<dyn Clock>,
 }
 
 impl UploadFile {
     pub fn new(
-        owners: Arc<dyn kernel::ActiveUsers>,
         authorizer: Arc<dyn Authorizer>,
         files: Arc<dyn FileRepository>,
         blobs: Arc<dyn BlobStore>,
-        jobs: Arc<dyn kernel::Jobs>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
-            owners,
             authorizer,
             files,
             blobs,
-            jobs,
             clock,
         }
-    }
-
-    async fn retry_discard(&self, file: &File) -> Result<(), AppError> {
-        self.jobs.enqueue(crate::delete_content::removal_of(file)?).await.inspect_err(|err| {
-            tracing::error!(key = %file.blob_key(), error = ?err, "could not queue cleanup of an unreferenced blob");
-        })?;
-        Ok(())
     }
 
     pub async fn execute(
@@ -88,25 +75,14 @@ impl UploadFile {
             .await?;
 
         self.blobs.put(file.blob_key(), input.content).await?;
-        // Acquire after blob I/O. If deletion won, the record has never
-        // been submitted, so its content is safe to remove.
-        let admission = self.owners.admit(owner_id.as_uuid()).await;
-        let _permit = match admission {
-            Ok(Some(permit)) => permit,
-            missed => {
-                if let Err(storage) = self.blobs.delete(file.blob_key()).await {
-                    self.retry_discard(&file).await?;
-                    return Err(storage);
-                }
-                return Err(missed
-                    .err()
-                    .unwrap_or_else(|| files_domain::FileError::NotFound.into()));
-            }
-        };
         if let Err(err) = self.files.insert(&file).await {
             if FileInsertNotSaved::is_reported_by(&err) {
-                if self.blobs.delete(file.blob_key()).await.is_err() {
-                    self.retry_discard(&file).await?;
+                if let Err(cleanup) = self.blobs.delete(file.blob_key()).await {
+                    tracing::warn!(
+                        key = %file.blob_key(),
+                        error = ?cleanup,
+                        "could not remove the content of a file whose record was not saved"
+                    );
                 }
             } else {
                 tracing::warn!(
@@ -139,59 +115,12 @@ mod tests {
         }
     }
 
-    struct Live;
-    #[async_trait]
-    impl kernel::ActiveUsers for Live {
-        async fn admit(&self, _: Uuid) -> Result<Option<kernel::UserPermit>, AppError> {
-            Ok(Some(Box::new(())))
-        }
-    }
-
     fn upload(
         authorizer: Arc<FakeAuthorizer>,
         files: Arc<dyn FileRepository>,
         blobs: &Arc<InMemoryBlobStore>,
     ) -> UploadFile {
-        UploadFile::new(
-            Arc::new(Live),
-            authorizer,
-            files,
-            blobs.clone(),
-            Arc::new(kernel::testing::FakeJobs::new()),
-            Arc::new(clock()),
-        )
-    }
-
-    #[tokio::test]
-    async fn removes_uploaded_content_when_the_owner_is_gone_at_commit() {
-        struct Gone(Arc<InMemoryBlobStore>);
-        #[async_trait]
-        impl kernel::ActiveUsers for Gone {
-            async fn admit(&self, _: Uuid) -> Result<Option<kernel::UserPermit>, AppError> {
-                assert!(!self.0.is_empty(), "the blob write has finished");
-                Ok(None)
-            }
-        }
-        let files = Arc::new(InMemoryFileRepository::default());
-        let blobs = Arc::new(InMemoryBlobStore::default());
-        let upload = UploadFile::new(
-            Arc::new(Gone(blobs.clone())),
-            Arc::new(FakeAuthorizer::allow_all()),
-            files.clone(),
-            blobs.clone(),
-            Arc::new(kernel::testing::FakeJobs::new()),
-            Arc::new(clock()),
-        );
-        let id = Uuid::now_v7();
-        assert!(upload.execute(&user(id), input(None)).await.is_err());
-        assert!(blobs.is_empty());
-        assert!(
-            files
-                .some_of_owner(OwnerId::from_uuid(id), 1)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        UploadFile::new(authorizer, files, blobs.clone(), Arc::new(clock()))
     }
 
     #[tokio::test]
@@ -328,43 +257,6 @@ mod tests {
         async fn some_of_owner(&self, _: OwnerId, _: u32) -> Result<Vec<File>, AppError> {
             Ok(Vec::new())
         }
-    }
-
-    #[tokio::test]
-    async fn queues_cleanup_if_compensating_delete_fails() {
-        use files_domain::BlobKey;
-        struct CannotDelete;
-        #[async_trait]
-        impl BlobStore for CannotDelete {
-            async fn put(&self, _: &BlobKey, _: Vec<u8>) -> Result<(), AppError> {
-                Ok(())
-            }
-            async fn get(&self, _: &BlobKey) -> Result<Option<Vec<u8>>, AppError> {
-                Ok(None)
-            }
-            async fn delete(&self, _: &BlobKey) -> Result<(), AppError> {
-                Err(AppError::internal("unavailable"))
-            }
-        }
-        let jobs = Arc::new(kernel::testing::FakeJobs::new());
-        let uploader = UploadFile::new(
-            Arc::new(Live),
-            Arc::new(FakeAuthorizer::allow_all()),
-            Arc::new(BrokenRepository::default()),
-            Arc::new(CannotDelete),
-            jobs.clone(),
-            Arc::new(clock()),
-        );
-        let err = uploader
-            .execute(&user(Uuid::now_v7()), input(None))
-            .await
-            .unwrap_err();
-        assert!(FileInsertNotSaved::is_reported_by(&err));
-        assert_eq!(jobs.enqueued().len(), 1);
-        assert_eq!(
-            jobs.enqueued()[0].kind(),
-            files_domain::jobs::DELETE_CONTENT
-        );
     }
 
     #[tokio::test]

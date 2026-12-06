@@ -12,6 +12,7 @@ use notifications_domain::{
 use notifications_infrastructure::{InMemoryNotificationRepository, PgNotificationRepository};
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 kernel::contract_tests! {
     checks: [
@@ -22,7 +23,7 @@ kernel::contract_tests! {
         rejects_stale_results,
         rejects_results_saved_after_the_lease,
         deletes_every_email_addressed_to_someone,
-        erasure_waits_for_a_send_and_invalidates_the_claim,
+        checks_a_claim_right_before_each_send,
     ];
 
     #[tokio::test]
@@ -195,61 +196,95 @@ async fn rejects_results_saved_after_the_lease(outbox: &dyn NotificationReposito
     );
 }
 
-async fn erasure_waits_for_a_send_and_invalidates_the_claim(outbox: &dyn NotificationRepository) {
+async fn checks_a_claim_right_before_each_send(outbox: &dyn NotificationRepository) {
     let now = SystemClock.now();
-    let owner = uuid::Uuid::now_v7();
-    let old = email_at("previous@example.com", now).for_account(Some(owner));
-    let new = email_at("ada@example.com", now).for_account(Some(uuid::Uuid::now_v7()));
-    for email in [&old, &new] {
+    let (ada, new_ada) = (Uuid::now_v7(), Uuid::now_v7());
+    let hers = email_at("ada@example.com", now).for_account(Some(ada));
+    let new_accounts = email_at("ada@example.com", now).for_account(Some(new_ada));
+    for email in [&hers, &new_accounts] {
         outbox.insert(email).await.expect("insert");
     }
-    let rows = outbox
-        .claim_due(now, now + TimeDelta::minutes(5), 2)
-        .await
-        .expect("claim");
-    let claim = rows.iter().find(|n| n.id() == old.id()).expect("old claim");
-    let sending = outbox
-        .admit_delivery(claim)
-        .await
-        .expect("check claim")
-        .expect("claimed");
-    // The old account's request queued late; the timestamp alone would miss it.
-    let mut erase =
-        Box::pin(outbox.delete_addressed_to(owner, "ada@example.com", now - TimeDelta::minutes(1)));
+    let lease = now + TimeDelta::minutes(5);
+    let claimed = outbox.claim_due(now, lease, 10).await.expect("claim");
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), &mut erase)
-            .await
-            .is_err()
+        claimed
+            .iter()
+            .any(|email| email.id() == hers.id() && email.account_id() == Some(ada)),
+        "the account it is about is kept"
     );
-    drop(sending);
-    assert_eq!(erase.await.expect("erase"), 1);
     assert!(
         outbox
-            .admit_delivery(claim)
+            .still_claimed(hers.id(), lease, now)
             .await
-            .expect("recheck")
-            .is_none()
+            .expect("check")
     );
-    let kept = rows.iter().find(|n| n.id() == new.id()).expect("new claim");
+
+    // Hers, though queued after the cutoff: by a request that was still
+    // running when her account went.
+    let erased = outbox
+        .delete_addressed_to(ada, "ada@example.com", now - TimeDelta::minutes(1))
+        .await
+        .expect("erase");
+
+    assert_eq!(erased, 1, "only hers, claimed as it is");
+    assert!(
+        !outbox
+            .still_claimed(hers.id(), lease, now)
+            .await
+            .expect("check"),
+        "deleted, so no worker starts to send it"
+    );
     assert!(
         outbox
-            .admit_delivery(kept)
+            .still_claimed(new_accounts.id(), lease, now)
             .await
-            .expect("recheck")
-            .is_some()
+            .expect("check"),
+        "the new account's, with her address, is still there"
+    );
+    assert!(
+        !outbox
+            .still_claimed(new_accounts.id(), lease + TimeDelta::seconds(1), now)
+            .await
+            .expect("check"),
+        "not under another claim"
+    );
+    assert!(
+        !outbox
+            .still_claimed(new_accounts.id(), lease, lease)
+            .await
+            .expect("check"),
+        "nor once the lease has run out"
     );
 }
 
 async fn deletes_every_email_addressed_to_someone(outbox: &dyn NotificationRepository) {
-    let deleted_at = SystemClock.now();
-    let pending = email_at("ada@example.com", deleted_at - TimeDelta::minutes(2));
-    let sent = email_at("Ada@Example.com", deleted_at - TimeDelta::minutes(1));
-    let bobs = email_at("bob@example.com", deleted_at - TimeDelta::minutes(1));
-    let new_adas = email_at("ada@example.com", deleted_at + TimeDelta::seconds(1));
-    for notification in [&pending, &sent, &bobs, &new_adas] {
+    let until = SystemClock.now();
+    let (ada, bob, new_ada) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    // To her address, about no account, until the cutoff, sent or not.
+    let pending = email_at("ada@example.com", until - TimeDelta::minutes(2));
+    let sent = email_at("Ada@Example.com", until - TimeDelta::minutes(1));
+    // About her account: after the cutoff, and to an address it had before.
+    let late = email_at("ada@example.com", until + TimeDelta::seconds(1)).for_account(Some(ada));
+    let old_address =
+        email_at("ada@old.example.com", until - TimeDelta::minutes(1)).for_account(Some(ada));
+    // Not hers: Bob's, the new account's with her address, and one to her
+    // address about no account, after the cutoff.
+    let bobs = email_at("bob@example.com", until - TimeDelta::minutes(1)).for_account(Some(bob));
+    let new_adas =
+        email_at("ada@example.com", until - TimeDelta::minutes(1)).for_account(Some(new_ada));
+    let later = email_at("ada@example.com", until + TimeDelta::seconds(1));
+    for notification in [
+        &pending,
+        &sent,
+        &late,
+        &old_address,
+        &bobs,
+        &new_adas,
+        &later,
+    ] {
         outbox.insert(notification).await.expect("insert");
     }
-    let now = SystemClock.now();
+    let now = SystemClock.now() + TimeDelta::seconds(1);
     let lease = now + TimeDelta::minutes(5);
     for mut claimed in outbox.claim_due(now, lease, 10).await.expect("claim") {
         if claimed.id() == sent.id() {
@@ -260,15 +295,15 @@ async fn deletes_every_email_addressed_to_someone(outbox: &dyn NotificationRepos
 
     assert_eq!(
         outbox
-            .delete_addressed_to(uuid::Uuid::nil(), "ada@example.com", deleted_at)
+            .delete_addressed_to(ada, "ada@example.com", until)
             .await
             .expect("delete"),
-        2,
-        "sent or not, in any letter case, until she was deleted"
+        4,
+        "hers: about her account, and to her address alone until the cutoff"
     );
     assert_eq!(
         outbox
-            .delete_addressed_to(uuid::Uuid::nil(), "ada@example.com", deleted_at)
+            .delete_addressed_to(ada, "ada@example.com", until)
             .await
             .expect("delete again"),
         0
@@ -280,10 +315,14 @@ async fn deletes_every_email_addressed_to_someone(outbox: &dyn NotificationRepos
         .await
         .expect("claim")
         .iter()
-        .map(Notification::id)
+        .map(|notification| (notification.id(), notification.account_id()))
         .collect();
     left.sort();
-    let mut kept = vec![bobs.id(), new_adas.id()];
+    let mut kept = vec![
+        (bobs.id(), Some(bob)),
+        (new_adas.id(), Some(new_ada)),
+        (later.id(), None),
+    ];
     kept.sort();
-    assert_eq!(left, kept, "bob's, and the new account's with her address");
+    assert_eq!(left, kept, "the account each is about is kept too");
 }

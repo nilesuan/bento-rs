@@ -2,10 +2,11 @@
 //!
 //! When an admin deletes a user, the users module deletes the account and
 //! queues a job, and the job asks every module that holds data about users
-//! to erase theirs, through [`UserEraser`]. A module implements it in its
-//! application layer and lists it as `<Module>UseCases::user_eraser()`;
-//! `server` collects them, in order, and gives them to the users module
-//! (ADR 0042). No module learns of another.
+//! to erase theirs, through [`UserEraser`]: at once, and again once nothing
+//! that began while the account existed can still be writing. A module
+//! implements it in its application layer and lists it as
+//! `<Module>UseCases::user_eraser()`; `server` collects them, in order, and
+//! gives them to the users module (ADR 0042). No module learns of another.
 
 use std::fmt;
 
@@ -29,12 +30,15 @@ pub struct ErasedUser {
     /// a module that keeps addresses, such as an email outbox, finds their
     /// data by.
     pub email: String,
-    /// When their account was deleted. Someone may sign up with the same
-    /// address afterwards, while the erasure is still being tried, so a
-    /// module that finds data by address erases only what it held from
-    /// then or before. An id is never given to another person: behind an
-    /// identity provider, only the same identity gets the same id back.
-    pub deleted_at: DateTime<Utc>,
+    /// Until when what a module keeps under the address alone, naming no
+    /// account, counts as theirs: on the job's first pass, a moment before
+    /// their account was deleted; on its last, when nothing that began
+    /// while the account existed can still be writing. Someone may sign up
+    /// with the address in the meantime, so a module that finds data by
+    /// the address alone erases only what it got until then. An id is
+    /// never given to another person: behind an identity provider, only
+    /// the same identity gets the same id back.
+    pub until: DateTime<Utc>,
 }
 
 impl fmt::Debug for ErasedUser {
@@ -42,19 +46,9 @@ impl fmt::Debug for ErasedUser {
         f.debug_struct("ErasedUser")
             .field("id", &self.id)
             .field("email", &"<redacted>")
-            .field("deleted_at", &self.deleted_at)
+            .field("until", &self.until)
             .finish()
     }
-}
-
-/// Held until an admitted write completes. Dropping it releases the account row.
-pub type UserPermit = Box<dyn Send>;
-
-/// Admits writes only while the account exists. Its deletion waits for all
-/// outstanding permits before any module starts erasing dependent records.
-#[async_trait]
-pub trait ActiveUsers: Send + Sync {
-    async fn admit(&self, id: Uuid) -> Result<Option<UserPermit>, AppError>;
 }
 
 /// Erases what one module holds about a user who was deleted: their rows,
@@ -63,12 +57,14 @@ pub trait ActiveUsers: Send + Sync {
 /// application layer; `server` gives every implementation to the users
 /// module, which runs them from a background job, as the system.
 ///
-/// An eraser must be idempotent: the job runs again when any eraser fails,
-/// and can run twice anyway, so erasing what is gone already is no error.
-/// It must not need data that another module holds about the user, which
-/// may be erased already: it gets the id and the address, and nothing
-/// else. Return `Internal` for what may pass, such as a store that does
-/// not answer: the job is tried again later.
+/// An eraser must be idempotent: the job runs every eraser at least twice,
+/// first at once and last once requests and jobs that were running have
+/// ended, again whenever any eraser fails, and can run twice anyway, so
+/// erasing what is gone already is no error. It must not need data that
+/// another module holds about the user, which may be erased already: it
+/// gets the id, the address and `until`, and nothing else. Return
+/// `Internal` for what may pass, such as a store that does not answer: the
+/// job is tried again later.
 #[async_trait]
 pub trait UserEraser: Send + Sync {
     /// Erases everything the module holds about `user`.
@@ -84,7 +80,7 @@ mod tests {
         let user = ErasedUser {
             id: Uuid::nil(),
             email: "ada@example.com".to_owned(),
-            deleted_at: DateTime::UNIX_EPOCH,
+            until: DateTime::UNIX_EPOCH,
         };
 
         let debug = format!("{user:?}");

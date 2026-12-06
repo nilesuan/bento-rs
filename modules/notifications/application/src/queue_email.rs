@@ -9,6 +9,8 @@ use uuid::Uuid;
 /// Input of [`QueueEmail`]. Raw strings: validating them is the domain's job.
 #[derive(Clone)]
 pub struct QueueEmailInput {
+    /// The account the email is about, if any: see
+    /// `notifications_contracts::EmailMessage`.
     pub account_id: Option<uuid::Uuid>,
     pub to: String,
     pub subject: String,

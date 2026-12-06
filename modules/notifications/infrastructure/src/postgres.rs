@@ -32,7 +32,6 @@ macro_rules! columns {
 
 #[derive(sqlx::FromRow)]
 struct NotificationRow {
-    account_id: Option<Uuid>,
     id: Uuid,
     channel: String,
     recipient: String,
@@ -44,6 +43,7 @@ struct NotificationRow {
     created_at: DateTime<Utc>,
     next_attempt_at: DateTime<Utc>,
     sent_at: Option<DateTime<Utc>>,
+    account_id: Option<Uuid>,
 }
 
 impl NotificationRow {
@@ -95,13 +95,6 @@ fn attempts(notification: &Notification) -> Result<i32, AppError> {
 
 #[async_trait]
 impl NotificationRepository for PgNotificationRepository {
-    async fn admit_delivery(&self, n: &Notification) -> Result<Option<Box<dyn Send>>, AppError> {
-        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
-        let row = sqlx::query("SELECT id FROM notifications.notifications WHERE id = $1 AND status = 'pending' AND next_attempt_at = $2 AND next_attempt_at > clock_timestamp() FOR UPDATE")
-            .bind(n.id().as_uuid()).bind(n.next_attempt_at()).fetch_optional(&mut *tx).await.map_err(AppError::internal)?;
-        Ok(row.map(|_| Box::new(tx) as Box<dyn Send>))
-    }
-
     async fn insert(&self, notification: &Notification) -> Result<(), AppError> {
         let Message::Email(email) = notification.message();
         sqlx::query(concat!(
@@ -228,16 +221,43 @@ impl NotificationRepository for PgNotificationRepository {
         Ok(result.rows_affected() == 1)
     }
 
+    async fn still_claimed(
+        &self,
+        id: NotificationId,
+        lease_until: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        // FOR UPDATE: a deletion that holds the row is waited for, and then
+        // the row is gone. The lock lasts as long as this statement, not the
+        // send that follows.
+        let claimed = sqlx::query(
+            "SELECT 1 FROM notifications.notifications \
+             WHERE id = $1 AND status = 'pending' AND next_attempt_at = $2 \
+               AND next_attempt_at > GREATEST($3, clock_timestamp()) \
+             FOR UPDATE",
+        )
+        .bind(id.as_uuid())
+        .bind(lease_until)
+        .bind(now)
+        .fetch_optional(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(claimed.is_some())
+    }
+
     async fn delete_addressed_to(
         &self,
-        account_id: uuid::Uuid,
+        account_id: Uuid,
         address: &str,
         until: DateTime<Utc>,
     ) -> Result<u64, AppError> {
-        // On notifications_recipient_idx. Only emails have an address.
+        // On notifications_account_idx and notifications_recipient_idx. Only
+        // emails have an address.
         let result = sqlx::query(
             "DELETE FROM notifications.notifications \
-             WHERE channel = 'email' AND (account_id = $3 OR (account_id IS NULL AND lower(recipient) = lower($1) AND created_at <= $2))",
+             WHERE channel = 'email' \
+               AND (account_id = $3 \
+                    OR (account_id IS NULL AND lower(recipient) = lower($1) AND created_at <= $2))",
         )
         .bind(address)
         .bind(until)

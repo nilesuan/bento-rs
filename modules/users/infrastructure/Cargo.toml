@@ -9,7 +9,6 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-tokio.workspace = true
 kernel.workspace = true
 platform.workspace = true
 users-domain.workspace = true
@@ -21,6 +20,7 @@ uuid.workspace = true
 [dev-dependencies]
 kernel = { workspace = true, features = ["testing"] }
 platform = { workspace = true, features = ["testing"] }
+tokio.workspace = true
 
 [lints]
 workspace = true

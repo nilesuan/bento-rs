@@ -8,7 +8,9 @@ use kernel::JobKind;
 /// waiting longer each time, until the store takes it away.
 pub const DELETE_CONTENT: JobKind = JobKind::new("files:DeleteContent");
 
-/// Continues draining a deleted owner after the previous batch.
+/// Deletes the next files of an owner who was deleted, 100 at a time, once
+/// the erasure of their data has deleted the first ones (ADR 0042), and
+/// queues itself again while any are left. Its payload is the owner's id.
 pub const ERASE_OWNER_FILES: JobKind = JobKind::new("files:EraseOwnerFiles");
 
 /// Every kind of job the module runs, for `server` to collect.

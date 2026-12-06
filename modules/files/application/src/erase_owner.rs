@@ -1,21 +1,25 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use files_domain::{FileRepository, OwnerId};
-use kernel::{AppError, ErasedUser, ErrorKind, Jobs, UserEraser};
+use files_domain::{FileRepository, OwnerId, jobs::ERASE_OWNER_FILES};
+use kernel::{AppError, ErasedUser, ErrorKind, Job, JobHandler, Jobs, NewJob, UserEraser};
 
 use crate::delete_content::removal_of;
 
-/// How many of the owner's records are read at once.
+/// How many of the owner's files are deleted at a time.
 const BATCH: u32 = 100;
 
-/// The files module's [`UserEraser`]: deletes every file of an owner who
+/// The files module's [`UserEraser`]: deletes the files of an owner who
 /// was deleted, as [`DeleteFile`](crate::DeleteFile) deletes one: its
 /// record now, its content by a `files:DeleteContent` job.
 ///
-/// Each file's job is queued before its record goes, so that a failure
-/// leaves the record for the next try to find, never content that nothing
-/// names. A try that stops partway leaves the files it deleted deleted.
+/// It deletes 100 files at a time, so that an owner of many holds up no
+/// other module. If there are more, it queues a `files:EraseOwnerFiles`
+/// job, which it runs too: that job deletes the next 100, and queues itself
+/// again while any are left. Each file's content job is queued before its
+/// record goes, so that a failure leaves the record for the next try to
+/// find, never content that nothing names. A try that stops partway leaves
+/// the files it deleted deleted.
 #[derive(Clone)]
 pub struct EraseOwnerFiles {
     files: Arc<dyn FileRepository>,
@@ -35,14 +39,16 @@ impl UserEraser for EraseOwnerFiles {
     }
 }
 
+/// Runs `files:EraseOwnerFiles` jobs, whose payload is the owner's id.
 #[async_trait]
-impl kernel::JobHandler for EraseOwnerFiles {
-    async fn handle(&self, job: &kernel::Job) -> Result<(), AppError> {
+impl JobHandler for EraseOwnerFiles {
+    async fn handle(&self, job: &Job) -> Result<(), AppError> {
         self.batch(OwnerId::from_uuid(job.payload()?)).await
     }
 }
 
 impl EraseOwnerFiles {
+    /// Deletes the owner's next files, and queues a job for the rest.
     async fn batch(&self, owner: OwnerId) -> Result<(), AppError> {
         let files = self.files.some_of_owner(owner, BATCH + 1).await?;
         let more = files.len() > BATCH as usize;
@@ -57,10 +63,7 @@ impl EraseOwnerFiles {
         }
         if more {
             self.jobs
-                .enqueue(kernel::NewJob::new(
-                    files_domain::jobs::ERASE_OWNER_FILES,
-                    &owner.as_uuid(),
-                )?)
+                .enqueue(NewJob::new(ERASE_OWNER_FILES, &owner.as_uuid())?)
                 .await?;
         }
         Ok(())
@@ -81,7 +84,7 @@ mod tests {
         ErasedUser {
             id,
             email: "ada@example.com".to_owned(),
-            deleted_at: kernel::Clock::now(&kernel::SystemClock),
+            until: kernel::Clock::now(&kernel::SystemClock),
         }
     }
 

@@ -28,10 +28,17 @@ pub struct IdentityStores {
 /// first, so that nothing the user does with a token they still hold
 /// outlasts the erasure of the rest (ADR 0042).
 ///
+/// A request that was past its check of the account when the user was
+/// deleted may still save a session or an email link afterwards, and a
+/// link saved so may set a password. The erasure's last pass, once such
+/// requests have ended, deletes them. The tokens of links go before the
+/// passwords, so that a reset that runs while this does either finds its
+/// link gone or sets a password that is then deleted.
+///
 /// The access tokens stop at once, as a deleted service account's do
 /// (ADR 0026): they name the user, and are refused until they expire.
 /// Behind an identity provider, the provider keeps the account: a token it
-/// issues makes a new account here, so delete the user there first.
+/// issues makes the account here again, so delete the user there first.
 #[derive(Clone)]
 pub struct EraseUserIdentity {
     stores: IdentityStores,
@@ -62,13 +69,22 @@ impl UserEraser for EraseUserIdentity {
 
 #[cfg(test)]
 mod tests {
-    use identity_domain::{ExternalIdentityRepository, TokenHash};
+    use std::sync::Mutex;
+
+    use chrono::{DateTime, Utc};
+    use identity_domain::{
+        Account, Credential, ExternalIdentityRepository, OneTimeToken, PasswordHash, TokenHash,
+        TokenPurpose, UserAccounts,
+    };
     use identity_infrastructure::InMemoryExternalIdentityRepository;
     use kernel::ErrorKind;
     use uuid::Uuid;
 
     use super::*;
-    use crate::testing::{Harness, PASSWORD, UnreachableRevokedTokens, provider_claims};
+    use crate::{
+        AccountUseCases, IdentityPorts, ResetPassword, ResetPasswordInput, SessionSettings,
+        testing::{Accounts, Harness, PASSWORD, UnreachableRevokedTokens, provider_claims},
+    };
 
     fn stores(
         harness: &Harness,
@@ -88,7 +104,7 @@ mod tests {
         ErasedUser {
             id,
             email: "ada@example.com".to_owned(),
-            deleted_at: kernel::Clock::now(&kernel::SystemClock),
+            until: kernel::Clock::now(&kernel::SystemClock),
         }
     }
 
@@ -161,6 +177,286 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "nothing is deleted before the tokens stop"
+        );
+    }
+
+    /// The users module and the erasure's first pass, deleting a user while
+    /// a request that has found their account goes on.
+    #[derive(Clone)]
+    struct DeletedMeanwhile {
+        users: Arc<Accounts>,
+        eraser: EraseUserIdentity,
+    }
+
+    impl DeletedMeanwhile {
+        async fn delete(&self, id: Uuid) -> Result<(), AppError> {
+            self.users.remove(id);
+            self.eraser.erase_user(&erased(id)).await
+        }
+    }
+
+    /// Credentials that are read only once the user has been deleted, as by
+    /// a refresh that was past its check of the account.
+    struct CredentialsReadLate {
+        inner: Arc<dyn CredentialRepository>,
+        meanwhile: DeletedMeanwhile,
+    }
+
+    #[async_trait]
+    impl CredentialRepository for CredentialsReadLate {
+        async fn find(&self, user_id: Uuid) -> Result<Option<Credential>, AppError> {
+            self.meanwhile.delete(user_id).await?;
+            self.inner.find(user_id).await
+        }
+
+        async fn verify_email(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
+            self.inner.verify_email(user_id, at).await
+        }
+
+        async fn insert(&self, credential: &Credential) -> Result<bool, AppError> {
+            self.inner.insert(credential).await
+        }
+
+        async fn delete(&self, user_id: Uuid) -> Result<(), AppError> {
+            self.inner.delete(user_id).await
+        }
+    }
+
+    /// Accounts that, once found by address, are deleted before the
+    /// request that found one goes on, as a reset request may be.
+    struct FoundThenDeleted(DeletedMeanwhile);
+
+    #[async_trait]
+    impl UserAccounts for FoundThenDeleted {
+        async fn register(&self, email: &str, name: &str) -> Result<Account, AppError> {
+            self.0.users.register(email, name).await
+        }
+
+        async fn register_with_id(
+            &self,
+            id: Uuid,
+            email: &str,
+            name: &str,
+        ) -> Result<Account, AppError> {
+            self.0.users.register_with_id(id, email, name).await
+        }
+
+        async fn find(&self, id: Uuid) -> Result<Option<Account>, AppError> {
+            self.0.users.find(id).await
+        }
+
+        async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError> {
+            let found = self.0.users.find_by_email(email).await?;
+            if let Some(account) = &found {
+                self.0.delete(account.id).await?;
+            }
+            Ok(found)
+        }
+    }
+
+    fn meanwhile(harness: &Harness) -> DeletedMeanwhile {
+        let identities = Arc::new(InMemoryExternalIdentityRepository::default());
+        DeletedMeanwhile {
+            users: harness.users.clone(),
+            eraser: EraseUserIdentity::new(stores(harness, &identities)),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_run_deletes_the_session_that_a_refresh_saved_after_the_first() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await;
+        let meanwhile = meanwhile(&harness);
+        let ports = harness.ports();
+        let refresh = AccountUseCases::new(
+            &IdentityPorts {
+                credentials: Arc::new(CredentialsReadLate {
+                    inner: ports.credentials.clone(),
+                    meanwhile: meanwhile.clone(),
+                }),
+                ..ports.clone()
+            },
+            SessionSettings::default(),
+        )
+        .refresh_session;
+
+        // Past its check of her account when she is deleted, and the
+        // erasure's first pass runs.
+        let late = refresh.execute(&ada.refresh_token).await.unwrap();
+        let saved = TokenHash::of(&late.refresh_token);
+        assert!(
+            ports.refresh_tokens.find(&saved).await.unwrap().is_some(),
+            "saved after the first pass"
+        );
+        assert!(
+            !harness.works(&late.access_token).await,
+            "refused all the same"
+        );
+
+        meanwhile
+            .eraser
+            .erase_user(&erased(ada.user_id))
+            .await
+            .unwrap();
+
+        assert_eq!(ports.refresh_tokens.find(&saved).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_second_run_deletes_the_reset_link_saved_after_the_first_and_the_password_it_set() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await;
+        let meanwhile = meanwhile(&harness);
+        let ports = harness.ports();
+        let request = AccountUseCases::new(
+            &IdentityPorts {
+                accounts: Arc::new(FoundThenDeleted(meanwhile.clone())),
+                ..ports.clone()
+            },
+            SessionSettings::default(),
+        )
+        .request_password_reset;
+
+        // Past its check of her account when she is deleted, and the
+        // erasure's first pass runs; then the link is followed.
+        request.execute("ada@example.com").await.unwrap();
+        let link = harness
+            .mailer
+            .last_link("reset-password", "ada@example.com")
+            .expect("a reset link, saved after the first pass");
+        harness
+            .accounts
+            .reset_password
+            .execute(ResetPasswordInput {
+                token: link.clone(),
+                password: "a brand new passphrase".to_owned(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            ports.credentials.find(ada.user_id).await.unwrap().is_some(),
+            "a password for an account that is gone"
+        );
+        assert!(
+            harness
+                .sign_in("ada@example.com", "a brand new passphrase")
+                .await
+                .is_err(),
+            "which signs no one in"
+        );
+
+        meanwhile
+            .eraser
+            .erase_user(&erased(ada.user_id))
+            .await
+            .unwrap();
+
+        assert_eq!(ports.credentials.find(ada.user_id).await.unwrap(), None);
+        assert_eq!(
+            ports
+                .one_time_tokens
+                .find(&TokenHash::of(&link))
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    /// The tokens of email links, one of which is followed just before the
+    /// pass deletes them: a reset that ends while the pass runs.
+    struct FollowedDuringThePass {
+        inner: Arc<dyn OneTimeTokenRepository>,
+        reset: ResetPassword,
+        link: Mutex<Option<String>>,
+    }
+
+    #[async_trait]
+    impl OneTimeTokenRepository for FollowedDuringThePass {
+        async fn insert(&self, token: &OneTimeToken) -> Result<(), AppError> {
+            self.inner.insert(token).await
+        }
+
+        async fn find(&self, hash: &TokenHash) -> Result<Option<OneTimeToken>, AppError> {
+            self.inner.find(hash).await
+        }
+
+        async fn mark_used(&self, hash: &TokenHash, at: DateTime<Utc>) -> Result<bool, AppError> {
+            self.inner.mark_used(hash, at).await
+        }
+
+        async fn reset_password(
+            &self,
+            user_id: Uuid,
+            hash: &TokenHash,
+            password: PasswordHash,
+            at: DateTime<Utc>,
+        ) -> Result<(), AppError> {
+            self.inner.reset_password(user_id, hash, password, at).await
+        }
+
+        async fn invalidate_all(
+            &self,
+            user_id: Uuid,
+            purpose: TokenPurpose,
+            at: DateTime<Utc>,
+        ) -> Result<(), AppError> {
+            self.inner.invalidate_all(user_id, purpose, at).await
+        }
+
+        async fn delete_all(&self, user_id: Uuid) -> Result<(), AppError> {
+            let link = self.link.lock().unwrap().take();
+            if let Some(token) = link {
+                self.reset
+                    .execute(ResetPasswordInput {
+                        token,
+                        password: "a brand new passphrase".to_owned(),
+                    })
+                    .await?;
+            }
+            self.inner.delete_all(user_id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reset_that_ends_while_a_pass_runs_leaves_no_password() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await;
+        harness
+            .accounts
+            .request_password_reset
+            .execute("ada@example.com")
+            .await
+            .unwrap();
+        let link = harness
+            .mailer
+            .last_link("reset-password", "ada@example.com")
+            .expect("a reset link");
+        harness.users.remove(ada.user_id);
+        let identities = Arc::new(InMemoryExternalIdentityRepository::default());
+        let ports = harness.ports();
+        let eraser = EraseUserIdentity::new(IdentityStores {
+            one_time_tokens: Arc::new(FollowedDuringThePass {
+                inner: ports.one_time_tokens.clone(),
+                reset: harness.accounts.reset_password.clone(),
+                link: Mutex::new(Some(link.clone())),
+            }),
+            ..stores(&harness, &identities)
+        });
+
+        eraser.erase_user(&erased(ada.user_id)).await.unwrap();
+
+        assert_eq!(
+            ports.credentials.find(ada.user_id).await.unwrap(),
+            None,
+            "the password it set goes after its link: the last pass leaves none"
+        );
+        assert_eq!(
+            ports
+                .one_time_tokens
+                .find(&TokenHash::of(&link))
+                .await
+                .unwrap(),
+            None
         );
     }
 }

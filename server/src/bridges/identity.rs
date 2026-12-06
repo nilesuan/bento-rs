@@ -37,10 +37,6 @@ fn account(user: UserSummary) -> Account {
 
 #[async_trait]
 impl UserAccounts for UsersAccounts {
-    async fn admit(&self, id: Uuid) -> Result<Option<kernel::UserPermit>, AppError> {
-        self.directory.admit(id).await
-    }
-
     async fn register(&self, email: &str, name: &str) -> Result<Account, AppError> {
         self.registry.register_user(email, name).await.map(account)
     }
@@ -192,10 +188,11 @@ mod tests {
         let notifications = Arc::new(InMemoryNotificationRepository::default());
         let queue_email = QueueEmail::new(notifications.clone(), Arc::new(SystemClock));
         let outbox = NotificationsEmailOutbox::new(Arc::new(NotifierService::new(queue_email)));
+        let ada = Uuid::now_v7();
 
         outbox
             .send(OutgoingEmail {
-                account_id: Uuid::now_v7(),
+                account_id: ada,
                 to: "ada@example.com".to_owned(),
                 subject: "Confirm your email address".to_owned(),
                 body: "Hi Ada".to_owned(),
@@ -206,6 +203,7 @@ mod tests {
         let queued = notifications.all();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].status(), NotificationStatus::Pending);
+        assert_eq!(queued[0].account_id(), Some(ada), "the account it is about");
         let Message::Email(email) = queued[0].message();
         assert_eq!(email.to().as_str(), "ada@example.com");
         assert_eq!(email.subject().as_str(), "Confirm your email address");

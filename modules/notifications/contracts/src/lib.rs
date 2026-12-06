@@ -13,6 +13,10 @@ use kernel::AppError;
 /// A plain-text email.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EmailMessage {
+    /// The account the email is about, if any. Deleting that user deletes
+    /// it, whatever its address and whenever it was queued, and deleting
+    /// another user with the same address does not (ADR 0042). With `None`,
+    /// it goes with whoever has its address when they are deleted.
     pub account_id: Option<uuid::Uuid>,
     pub to: String,
     pub subject: String,

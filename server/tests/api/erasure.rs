@@ -1,14 +1,37 @@
 //! Deleting a user, over REST and GraphQL: who may, and that every module
 //! then erases what it held about them (ADR 0042).
 
+use std::time::Duration;
+
 use axum::http::StatusCode;
+use files_application::UploadFileInput;
 use identity_infrastructure::testing::FakeProvider;
+use kernel::Actor;
+use notifications_application::QueueEmailInput;
+use orders_application::PlaceOrderInput;
 use serde_json::{Value, json};
+use server::Settings;
 
 use crate::support::{PASSWORD, TestApp, TestUser};
 
 fn user_uri(user: &TestUser) -> String {
     format!("/api/v1/users/{}", user.id)
+}
+
+/// How long after the erasure's first pass the last is due: a minute after
+/// the longest a request or a try of a job may run.
+fn until_the_last_pass() -> Duration {
+    let longest_try = server::job_catalog()
+        .expect("the modules' jobs")
+        .longest_timeout();
+    Settings::for_tests().request_timeout.max(longest_try) + Duration::from_secs(60)
+}
+
+/// Runs the erasure's last pass, and what it queues: moves the clock on
+/// until it is due. Returns how many tries ran.
+async fn run_the_last_pass(app: &TestApp) -> usize {
+    app.advance(until_the_last_pass());
+    app.run_jobs().await
 }
 
 async fn dead_jobs(app: &TestApp, admin: &TestUser) -> Value {
@@ -73,7 +96,7 @@ async fn the_graphql_mutation_deletes_users_for_admins_only() {
         .await;
     assert!(deleted.get("errors").is_none(), "{deleted}");
     assert_eq!(deleted["data"]["deleteUser"], true);
-    assert_eq!(app.run_jobs().await, 1, "the erasure");
+    assert_eq!(app.run_jobs().await, 1, "the erasure's first pass");
     assert_eq!(
         app.sign_in("ada@example.com", PASSWORD).await.status,
         StatusCode::UNAUTHORIZED
@@ -88,10 +111,11 @@ async fn an_account_made_again_with_the_address_keeps_what_is_its_own() {
     let deleted = app.delete_as(&admin, &user_uri(&old)).await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
 
-    // Before the erasure has run.
+    // Before the erasure has run, and before its last pass.
     let new = app.sign_up("ada@example.com").await;
     assert_ne!(new.id, old.id);
-    assert_eq!(app.run_jobs().await, 1, "the erasure of the old account");
+    assert_eq!(app.run_jobs().await, 1, "the old account's first pass");
+    assert_eq!(run_the_last_pass(&app).await, 1, "and its last");
 
     let token = app.emailed_token("ada@example.com", "verify-email").await;
     let verified = app
@@ -184,7 +208,12 @@ async fn a_deleted_user_leaves_nothing_behind_in_any_module() {
     assert_eq!(
         app.run_jobs().await,
         2,
-        "the erasure, then the removal of her file's content"
+        "the erasure's first pass, then the removal of her file's content"
+    );
+    assert_eq!(
+        run_the_last_pass(&app).await,
+        1,
+        "with nothing left to erase"
     );
 
     assert_eq!(dead_jobs(&app, &admin).await, json!([]), "nothing failed");
@@ -268,6 +297,7 @@ async fn a_deleted_user_leaves_nothing_behind_in_any_module() {
             .status,
         StatusCode::NOT_FOUND
     );
+    assert!(app.no_file_content(), "its content is gone too");
     // Bob kept his.
     assert_eq!(
         app.get_as(&bob, "/api/v1/users/me").await.status,
@@ -311,10 +341,121 @@ async fn behind_a_provider_a_live_token_brings_a_deleted_user_back_empty() {
     let deleted = app.delete_as(&admin, &format!("/api/v1/users/{id}")).await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
     assert_eq!(app.run_jobs().await, 2);
+    assert_eq!(run_the_last_pass(&app).await, 1);
 
     let back = app.get_as(&ada, "/api/v1/users/me").await;
     assert_eq!(back.status, StatusCode::OK, "{back:?}");
     assert_eq!(back.body["id"], id.as_str(), "the same id");
     let files = app.get_as(&ada, "/api/v1/files").await;
     assert_eq!(files.body["items"], json!([]), "but nothing of before");
+}
+
+/// A request that was running when a user was deleted may still write for
+/// them after the erasure's first pass: an order past its check of the
+/// customer, an upload storing its content, an email on its way to the
+/// outbox, a rollout an admin was changing. The last pass, due once such
+/// requests have ended, erases what they wrote.
+#[tokio::test]
+async fn what_lands_after_the_first_pass_the_last_one_erases() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    // The orders module now remembers that she is a customer.
+    let first = app
+        .post_as(&ada, "/api/v1/orders", json!({ "totalCents": 4200 }))
+        .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{first:?}");
+    let deleted = app.delete_as(&admin, &user_uri(&ada)).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+    assert_eq!(app.run_jobs().await, 1, "the first pass");
+    assert_eq!(
+        app.get_as(&ada, "/api/v1/users/me").await.status,
+        StatusCode::UNAUTHORIZED,
+        "her token is refused from now on"
+    );
+
+    // Requests her token let in before, still running.
+    let as_her = Actor::user(ada.uuid());
+    let modules = app.modules();
+    let order = modules
+        .orders
+        .place_order
+        .execute(&as_her, PlaceOrderInput { total_cents: 100 })
+        .await
+        .expect("past its check of the customer");
+    let file = modules
+        .files
+        .upload_file
+        .execute(
+            &as_her,
+            UploadFileInput {
+                name: "late.txt".to_owned(),
+                content_type: None,
+                content: b"late".to_vec(),
+            },
+        )
+        .await
+        .expect("storing its content");
+    // Emails about her account, and to her address alone.
+    for account_id in [Some(ada.uuid()), None] {
+        modules
+            .notifications
+            .queue_email
+            .execute(QueueEmailInput {
+                account_id,
+                to: ada.email.clone(),
+                subject: "Your request".to_owned(),
+                body: "Queued after the first pass.".to_owned(),
+            })
+            .await
+            .expect("queued");
+    }
+    let rollout = app
+        .put_json_as(
+            &admin,
+            "/api/v1/features/orders:Reorder",
+            json!({ "users": [ada.id, bob.id] }),
+        )
+        .await;
+    assert_eq!(rollout.status, StatusCode::OK, "{rollout:?}");
+
+    app.advance(until_the_last_pass() - Duration::from_secs(5));
+    assert_eq!(
+        app.run_jobs().await,
+        0,
+        "the last pass waits until such requests have ended"
+    );
+    app.advance(Duration::from_secs(5));
+    assert_eq!(
+        app.run_jobs().await,
+        2,
+        "the last pass, then the removal of the file's content"
+    );
+
+    assert_eq!(dead_jobs(&app, &admin).await, json!([]), "nothing failed");
+    for uri in [
+        format!("/api/v1/orders/{}", order.id),
+        format!("/api/v1/files/{}", file.id),
+    ] {
+        let found = app.get_as(&admin, &uri).await;
+        assert_eq!(found.status, StatusCode::NOT_FOUND, "{uri}: {found:?}");
+    }
+    assert!(app.no_file_content());
+    assert!(
+        app.emails()
+            .await
+            .iter()
+            .all(|email| email.to().as_str() != "ada@example.com"),
+        "neither email is sent"
+    );
+    let features = app.get_as(&admin, "/api/v1/features").await;
+    let reorder = features
+        .body
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|feature| feature["name"] == "orders:Reorder")
+        .expect("declared");
+    assert_eq!(reorder["rollout"]["users"], json!([bob.id]));
 }

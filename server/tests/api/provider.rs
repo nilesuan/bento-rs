@@ -149,6 +149,7 @@ async fn the_app_does_not_start_when_the_provider_cannot_be_reached() {
     let err = server::Modules::in_memory_with(
         &server::Settings::for_tests().with_provider(settings),
         std::sync::Arc::new(notifications_infrastructure::LogEmailSender),
+        std::sync::Arc::new(files_infrastructure::InMemoryBlobStore::default()),
         std::sync::Arc::new(kernel::SystemClock),
     )
     .await

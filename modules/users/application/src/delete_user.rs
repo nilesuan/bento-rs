@@ -23,8 +23,10 @@ use crate::erase_user_data::UserToErase;
 /// longer found. The rest of their data, in every module, is erased by a
 /// `users:EraseUserData` job ([`EraseUserData`](crate::EraseUserData)),
 /// which is queued first, so that a failure leaves either nothing done or
-/// a job that finishes the work. The job is tried again while a module
-/// does not answer, and waits for an admin if it dies (ADR 0042).
+/// a job that finishes the work. The job erases at once, and again once
+/// what was running when the account went has ended; it is tried again
+/// while a module does not answer, and waits for an admin if it dies
+/// (ADR 0042).
 #[derive(Clone)]
 pub struct DeleteUser {
     authorizer: Arc<dyn Authorizer>,
@@ -58,8 +60,10 @@ impl DeleteUser {
                 UserError::NotFound.into(),
             )
             .await?;
-        // Sample before the lookup: even a concurrent deletion after the read
-        // cannot move this legacy email cutoff into the next account.
+        // Read before the lookup, which finds the account still there, so
+        // that it is no later than the deletion, even if another request
+        // deletes the account first and its address is taken again: what
+        // the outbox holds for that address alone after this is not theirs.
         let deleted_at = self.clock.now();
         let user = self
             .users
@@ -74,6 +78,7 @@ impl DeleteUser {
             user_id: id,
             email: user.email().as_str().to_owned(),
             deleted_at,
+            last_pass_at: None,
         };
         self.jobs
             .enqueue(NewJob::new(ERASE_USER_DATA, &erase)?)
@@ -91,14 +96,59 @@ impl DeleteUser {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use chrono::{DateTime, TimeDelta, Utc};
     use kernel::{
-        ErrorKind, FixedClock, SystemClock,
+        ErrorKind, FixedClock, Page, PageRequest, SystemClock,
         testing::{FakeAuthorizer, FakeJobs},
     };
+    use users_domain::{Email, User};
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
     use crate::{RegisterUser, RegisterUserInput};
+
+    /// A clock that the test moves on.
+    struct MovingClock(Mutex<DateTime<Utc>>);
+
+    impl Clock for MovingClock {
+        fn now(&self) -> DateTime<Utc> {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// The users, found a minute after they were asked for: as when another
+    /// request deletes the account meanwhile, and the address is taken
+    /// again.
+    struct SlowLookup {
+        users: Arc<InMemoryUserRepository>,
+        clock: Arc<MovingClock>,
+    }
+
+    #[async_trait::async_trait]
+    impl UserRepository for SlowLookup {
+        async fn insert(&self, user: &User) -> Result<(), AppError> {
+            self.users.insert(user).await
+        }
+
+        async fn find_by_id(&self, id: UserId) -> Result<Option<User>, AppError> {
+            *self.clock.0.lock().unwrap() += TimeDelta::minutes(1);
+            self.users.find_by_id(id).await
+        }
+
+        async fn find_by_email(&self, email: &Email) -> Result<Option<User>, AppError> {
+            self.users.find_by_email(email).await
+        }
+
+        async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError> {
+            self.users.list(page).await
+        }
+
+        async fn delete(&self, id: UserId) -> Result<bool, AppError> {
+            self.users.delete(id).await
+        }
+    }
 
     struct Setup {
         users: Arc<InMemoryUserRepository>,
@@ -167,6 +217,32 @@ mod tests {
                 setup.ada
             ),
             "the address as the account kept it, and when it went: the outbox finds emails by them"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_time_it_records_is_read_before_the_account_is_found() {
+        let setup = Setup::new(FakeAuthorizer::allow_all(), FakeJobs::new()).await;
+        let before: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        let clock = Arc::new(MovingClock(Mutex::new(before)));
+        let users = Arc::new(SlowLookup {
+            users: setup.users.clone(),
+            clock: clock.clone(),
+        });
+
+        DeleteUser::new(setup.authorizer.clone(), users, setup.jobs.clone(), clock)
+            .execute(&Actor::user(Uuid::now_v7()), setup.ada)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            setup.jobs.enqueued()[0].payload(),
+            format!(
+                r#"{{"userId":"{}","email":"ada@example.com","deletedAt":"2026-01-01T00:00:00Z"}}"#,
+                setup.ada
+            ),
+            "no later than the account went, whichever request deleted it: \
+             the outbox's emails to the address alone are hers only until then"
         );
     }
 

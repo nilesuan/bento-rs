@@ -7,9 +7,6 @@ use crate::{Email, User, UserId};
 /// in-memory); every implementation must behave the same.
 #[async_trait]
 pub trait UserRepository: Send + Sync {
-    /// Hold the live account against deletion until the permit drops.
-    async fn admit(&self, id: UserId) -> Result<Option<kernel::UserPermit>, AppError>;
-
     /// Stores a new user. Fails with [`UserError::EmailTaken`](crate::UserError::EmailTaken)
     /// if another user has the same email, and with an internal error if a
     /// user has the same id.

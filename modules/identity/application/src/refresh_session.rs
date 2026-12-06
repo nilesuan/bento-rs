@@ -92,11 +92,9 @@ impl RefreshSession {
             }
         }
         // The user was deleted: their session went with their account.
-        let _permit = self
-            .accounts
-            .admit(token.user_id())
-            .await?
-            .ok_or(IdentityError::InvalidRefreshToken)?;
+        if self.accounts.find(token.user_id()).await?.is_none() {
+            return Err(IdentityError::InvalidRefreshToken.into());
+        }
         // Two requests with the same token: only one may win. The loser is
         // treated as a reuse.
         if !self.refresh_tokens.mark_used(&hash, now).await? {

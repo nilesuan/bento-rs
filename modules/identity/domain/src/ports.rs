@@ -301,9 +301,6 @@ pub struct Account {
 /// users module's, through a bridge.
 #[async_trait]
 pub trait UserAccounts: Send + Sync {
-    /// Keep deletion from racing a write made for this account.
-    async fn admit(&self, id: Uuid) -> Result<Option<kernel::UserPermit>, AppError>;
-
     /// Creates a user. Fails with the errors of whoever keeps the users,
     /// which callers see as they are: with the users module,
     /// `users.invalid_email`, `users.invalid_name` or `users.email_taken`.
@@ -344,6 +341,8 @@ pub trait IdentityMailer: Send + Sync {
 /// secret token.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OutgoingEmail {
+    /// The account it is about, whose erasure takes it: not another
+    /// account's, made since with the same address (ADR 0042).
     pub account_id: Uuid,
     pub to: String,
     pub subject: String,

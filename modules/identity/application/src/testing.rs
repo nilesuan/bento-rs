@@ -145,13 +145,6 @@ impl Accounts {
 
 #[async_trait]
 impl UserAccounts for Accounts {
-    async fn admit(&self, id: Uuid) -> Result<Option<kernel::UserPermit>, AppError> {
-        Ok(self
-            .find(id)
-            .await?
-            .map(|_| Box::new(()) as kernel::UserPermit))
-    }
-
     async fn register(&self, email: &str, name: &str) -> Result<Account, AppError> {
         self.insert(Uuid::now_v7(), email, name)
     }

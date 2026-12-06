@@ -9,11 +9,13 @@ use platform::cache::Cache;
 /// placing orders asks another directory, such as the users module, once
 /// per customer rather than once per order.
 ///
-/// Only "exists" is remembered. Users are never deleted, so that answer
-/// cannot go stale, while someone who is not a customer yet may sign up at
-/// any moment, so "does not exist" is asked again every time. If users can
-/// one day be deleted, [`TTL`](Self::TTL) is how long a deleted one would
-/// still count as a customer here.
+/// Only "exists" is remembered, since someone who is not a customer yet
+/// may sign up at any moment, so "does not exist" is asked again every
+/// time. A user who is deleted still counts as a customer here for up to
+/// [`TTL`](Self::TTL): only to a request that their access token let in,
+/// and that token is refused once the erasure of their data begins. An
+/// order that such a request places is deleted by the erasure's last pass
+/// (ADR 0042).
 ///
 /// The cache only saves work: when it fails, the other directory answers.
 /// Its failures are logged at debug level; the cache logs its own outages.
@@ -37,10 +39,6 @@ impl CachedCustomerDirectory {
 
 #[async_trait]
 impl CustomerDirectory for CachedCustomerDirectory {
-    async fn admit(&self, id: CustomerId) -> Result<Option<kernel::UserPermit>, AppError> {
-        self.inner.admit(id).await
-    }
-
     async fn exists(&self, id: CustomerId) -> Result<bool, AppError> {
         let key = Self::key(id);
         match self.cache.get(&key).await {
@@ -73,13 +71,6 @@ mod tests {
 
     #[async_trait]
     impl CustomerDirectory for Counting {
-        async fn admit(&self, id: CustomerId) -> Result<Option<kernel::UserPermit>, AppError> {
-            Ok(self
-                .exists(id)
-                .await?
-                .then(|| Box::new(()) as kernel::UserPermit))
-        }
-
         async fn exists(&self, _id: CustomerId) -> Result<bool, AppError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(true)
