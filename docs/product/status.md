@@ -129,7 +129,7 @@ The telemetry is defined and was exercised by hand in #10 ([observability plan](
 
 - **Assets and controls:** the [threat model](threat-model.md).
 - **Vulnerabilities:** no report has come in. Dependabot shows no alert on `main` ([maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop)).
-- **Exposure:** KI-02 and KI-13 are open, with no exception granted; both are decided, to be fixed before 0.1.0. KI-04 and KI-12 are fixed by #32.
+- **Exposure:** KI-02 remains open, with no exception granted, and is due before 0.1.0. KI-13 is fixed by #38 ([closure evidence](known-issues.md#closure-evidence)); the [threat model](threat-model.md#threat-and-treatment-ledger) records the remaining OIDC risks. KI-04 and KI-12 are fixed by #32.
 - **Assessment:** no security assessment has been run.
 - **Intake:** private vulnerability reporting is on. [SECURITY.md](../../SECURITY.md) is published on `main` since #16 merged, on 2026-12-05; it promises no response time yet.
 - **Incidents:** none, and no incident is active.

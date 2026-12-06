@@ -382,11 +382,14 @@ impl OidcTokens {
                 subject,
             },
             email: text(&self.settings.email_claim),
-            // Some providers say "true" or "false" in a string.
             email_verified: match claims.get(&self.settings.email_verified_claim) {
+                None | Some(Value::Null) => None,
                 Some(Value::Bool(verified)) => Some(*verified),
-                Some(Value::String(verified)) => verified.parse().ok(),
-                _ => None,
+                // Some providers say "true" or "false" in a string.
+                Some(Value::String(verified)) => Some(verified.eq_ignore_ascii_case("true")),
+                // A claim that says something else confirms nothing, even
+                // where a token that says nothing would count as confirmed.
+                Some(_) => Some(false),
             },
             name: text(&self.settings.name_claim),
             expires_at: claims
@@ -777,6 +780,44 @@ mod tests {
         assert_eq!(read.email_verified, Some(false));
         assert_eq!(read.name.as_deref(), Some("Ada"));
         assert_eq!(verify(&tokens, &token).await, None, "no aud");
+    }
+
+    #[tokio::test]
+    async fn an_email_verified_claim_it_cannot_read_confirms_nothing() {
+        /// What a token whose claim is `value`, or that has none, says.
+        async fn read(
+            provider: &FakeProvider,
+            tokens: &OidcTokens,
+            value: Option<Value>,
+        ) -> Option<bool> {
+            let mut claims = provider.claims("ada");
+            let object = claims.as_object_mut().expect("an object");
+            match value {
+                Some(value) => object.insert("email_verified".to_owned(), value),
+                None => object.remove("email_verified"),
+            };
+            verify(tokens, &provider.sign(&claims))
+                .await
+                .expect("valid")
+                .email_verified
+        }
+        let provider = FakeProvider::start().await;
+        let tokens = tokens(&provider).await;
+
+        for (value, says) in [
+            (Some(json!("TRUE")), Some(true)),
+            (Some(json!("yes")), Some(false)),
+            (Some(json!(1)), Some(false)),
+            (Some(json!({ "verified": true })), Some(false)),
+            (Some(Value::Null), None),
+            (None, None),
+        ] {
+            assert_eq!(
+                read(&provider, &tokens, value.clone()).await,
+                says,
+                "{value:?}"
+            );
+        }
     }
 
     #[tokio::test]

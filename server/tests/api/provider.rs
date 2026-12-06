@@ -2,6 +2,7 @@
 //! over OpenID Connect, against a provider served on 127.0.0.1.
 
 use axum::http::StatusCode;
+use identity_application::ProviderSettings;
 use identity_infrastructure::testing::FakeProvider;
 use serde_json::json;
 use uuid::Uuid;
@@ -128,16 +129,55 @@ async fn an_account_needs_a_confirmed_email_address() {
     let mut claims = provider.claims("bob");
     claims["email_verified"] = json!(false);
     let unconfirmed = TestUser::with_token("bob@example.com", provider.sign(&claims));
+    let mut claims = provider.claims("eve");
+    claims
+        .as_object_mut()
+        .expect("claims")
+        .remove("email_verified");
+    let silent = TestUser::with_token("eve@example.com", provider.sign(&claims));
 
     for (caller, code) in [
         (without, "identity.email_required"),
         (unconfirmed, "identity.email_unverified"),
+        (silent, "identity.email_unverified"),
     ] {
         let me = app.get_as(&caller, "/api/v1/users/me").await;
 
         assert_eq!(me.status, StatusCode::FORBIDDEN, "{me:?}");
-        assert_eq!(me.body["code"], code);
+        assert_eq!(me.body["code"], code, "{}", caller.email);
     }
+}
+
+#[tokio::test]
+async fn a_provider_said_to_confirm_every_address_is_trusted_when_its_token_does_not_say() {
+    let provider = FakeProvider::start().await;
+    let app = TestApp::with_provider_trusted(
+        &provider,
+        ProviderSettings {
+            email_always_verified: true,
+        },
+    )
+    .await;
+    let mut claims = provider.claims("eve");
+    claims
+        .as_object_mut()
+        .expect("claims")
+        .remove("email_verified");
+    let silent = TestUser::with_token("eve@example.com", provider.sign(&claims));
+    let mut claims = provider.claims("bob");
+    claims["email_verified"] = json!(false);
+    let unconfirmed = TestUser::with_token("bob@example.com", provider.sign(&claims));
+
+    let eve = app.get_as(&silent, "/api/v1/users/me").await;
+    let bob = app.get_as(&unconfirmed, "/api/v1/users/me").await;
+
+    assert_eq!(eve.status, StatusCode::OK, "{eve:?}");
+    assert_eq!(eve.body["email"], "eve@example.com");
+    assert_eq!(bob.status, StatusCode::FORBIDDEN, "{bob:?}");
+    assert_eq!(
+        bob.body["code"], "identity.email_unverified",
+        "a token that says no is still refused"
+    );
 }
 
 #[tokio::test]

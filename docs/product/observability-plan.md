@@ -57,6 +57,7 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | DEBUG | `access token refused; caller is anonymous` | `reason` | [auth.rs] |
 | INFO | `no account for a good access token; …` | `reason` | [auth.rs] |
 | INFO | `an account was made for a new user of …` | `user_id`, `issuer` | [provider.rs] |
+| WARN | `refused a new user of the identity provider, whose token does not say whether their address is confirmed: …` | `issuer` | [provider.rs] |
 | WARN | `could not fetch the identity provider's keys; …` | `url`, `reason` | [oidc.rs] |
 | WARN | `the identity provider published no keys; …` | `url` | [oidc.rs] |
 | INFO | `notification delivery run` | `sent`, `retrying`, `failed` | [worker.rs] |

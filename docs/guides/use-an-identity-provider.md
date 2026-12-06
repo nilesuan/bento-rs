@@ -32,7 +32,8 @@ sequenceDiagram
 | `AUTH_OIDC_AUDIENCE_CLAIM` | `aud` | The claim that holds the audience, a string or a list |
 | `AUTH_OIDC_SUBJECT_CLAIM` | `sub` | The claim that names the user: one that never changes and is never given to someone else |
 | `AUTH_OIDC_EMAIL_CLAIM` | `email` | The user's email address |
-| `AUTH_OIDC_EMAIL_VERIFIED_CLAIM` | `email_verified` | Whether the provider has confirmed the address |
+| `AUTH_OIDC_EMAIL_VERIFIED_CLAIM` | `email_verified` | Whether the provider has confirmed the address: `true` or `false`, a boolean or a string |
+| `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED` | `false` | `true` says the provider confirms every address it sends, so a token without the claim above counts as confirmed. Leave it `false` unless the provider's own documentation says so: see [Users and their identities](#users-and-their-identities) |
 | `AUTH_OIDC_NAME_CLAIM` | `name` | The user's name. Without one, the user is named after their address (`ada` for `ada@example.com`) |
 | `AUTH_OIDC_JWKS_URL` | from discovery | Where the keys are, for a provider without a discovery document |
 
@@ -42,7 +43,7 @@ sequenceDiagram
 
 ## Providers
 
-Send the token that names your API as its audience and carries the user's email address: an ID token for some providers, an access token for others.
+Send the token that names your API as its audience and carries the user's email address, and whether the provider has confirmed it: an ID token for some providers, an access token for others. A new user whose token does not say that the address is confirmed is refused with `identity.email_unverified`. What follows says, for each provider, what its own documentation says about that claim.
 
 ### Firebase Authentication
 
@@ -52,7 +53,9 @@ AUTH_OIDC_ISSUER=https://securetoken.google.com/<project-id>
 AUTH_OIDC_AUDIENCE=<project-id>
 ```
 
-Clients send the user's ID token (`await auth.currentUser.getIdToken()` on the web), which the SDKs renew every hour. It carries `email`, `email_verified`, and `name` when the user has a display name. Anonymous users, and users who sign in with a phone number, have no email address and are refused (`identity.email_required`). Firebase documents these claims in [Verify ID tokens](https://firebase.google.com/docs/auth/admin/verify-id-tokens).
+Clients send the user's ID token (`await auth.currentUser.getIdToken()` on the web), which the SDKs renew every hour. It carries `email`, `email_verified`, and `name` when the user has a display name. Anonymous users, and users who sign in with a phone number, have no email address and are refused (`identity.email_required`). Firebase documents these claims in [Verify ID tokens](https://firebase.google.com/docs/auth/admin/verify-id-tokens) and the [`DecodedIdToken` reference](https://firebase.google.com/docs/reference/admin/node/firebase-admin.auth.decodedidtoken).
+
+`email_verified` is "`true` if the user has verified they have access to the `email` address", and "some providers automatically verify email addresses they own" ([Firebase Security Rules and Authentication](https://firebase.google.com/docs/rules/rules-and-auth)). A user who signed up with a password and has not verified their address yet is refused (`identity.email_unverified`) until they have, and their client has a new ID token (`getIdToken(true)`).
 
 ### Auth0
 
@@ -77,6 +80,7 @@ AUTH_OIDC_NAME_CLAIM=https://example.com/name
   };
   ```
 
+- Keep the `email_verified` claim: without it, every new user is refused (`identity.email_unverified`). For a database connection, Auth0 sets `email_verified` when the user follows the link in its verification email; for a social or enterprise connection, it takes the value the identity provider returns, and `false` when the provider returns none ([Verified email usage](https://auth0.com/docs/manage-users/user-accounts/user-profiles/verified-email-usage)).
 - Auth0's subject names the connection as well as the user (`auth0|65f0…`, `google-oauth2|1098…`), so one person who signs in with a password and with Google is two identities, unless you link them in Auth0.
 - An access token for an API lasts a day by default. Shorten it in the API's settings: see [Tokens are not revoked](#tokens-are-not-revoked).
 
@@ -88,7 +92,7 @@ AUTH_OIDC_ISSUER=https://cognito-idp.<region>.amazonaws.com/<user-pool-id>
 AUTH_OIDC_AUDIENCE=<app-client-id>
 ```
 
-With these settings, clients send the ID token. It carries `email`, `email_verified`, and `name` when the user pool has that attribute.
+With these settings, clients send the ID token. It carries `email`, `email_verified`, and `name` when the user pool has that attribute ([the ID token](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-using-the-id-token.html)). A user whose address is not verified yet is refused until it is. For users who sign in through another identity provider, Cognito says that "by default, mapped email addresses are unverified": map that provider's `email_verified` attribute to the user pool's ([attribute mapping](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-specifying-attribute-mapping.html)), or their first call is refused.
 
 To accept access tokens instead, add `AUTH_OIDC_AUDIENCE_CLAIM=client_id`: Cognito's access tokens have no `aud`, and name the app client in `client_id`. They carry no email address, though, until a [pre token generation trigger](https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-lambda-pre-token-generation.html) adds `email` and `email_verified` to them. Customizing access tokens needs event version 2 of the trigger, and so the Essentials or Plus feature plan. Each setting accepts one kind of token: ID tokens have an `aud` and no `client_id`, access tokens the reverse.
 
@@ -104,7 +108,10 @@ AUTH_OIDC_SUBJECT_CLAIM=oid
 - Register the API under **App registrations** and expose a scope (`api://<client-id>/access_as_user`). Clients request that scope and send the access token they get.
 - In the API's manifest, set `requestedAccessTokenVersion` to `2` (`accessTokenAcceptedVersion` in the older manifest format). Version 1 tokens come from another issuer (`https://sts.windows.net/<tenant-id>/`) and are refused. A version 2 token's audience is the API's client ID ([Access tokens](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens)).
 - `oid` is the user's ID in the tenant, the same in every application. `sub` differs from one application to the next.
-- Add the `email` [optional claim](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference) to access tokens, under **Token configuration**. Entra ID sends no `email_verified`: addresses are set by the tenant's administrators, and are taken as they come. Users without an address in the directory are refused (`identity.email_required`).
+- Add the `email` [optional claim](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference) to access tokens, under **Token configuration**. Users without an address in the directory are refused (`identity.email_required`).
+- Entra ID sends no `email_verified`, so with these settings alone every new user is refused (`identity.email_unverified`). Microsoft says of the `email` claim that it "isn't guaranteed to be correct, and is mutable over time - never use it for authorization or to save data for a user" (same page).
+- Microsoft documents an optional claim, `xms_edov`: a "boolean value indicating whether the user's email domain owner has been verified", returned only with the `email` claim. It says that the address's domain belongs to an owner who has proved it, such as a domain your tenant's administrator has verified, not that the user has proved the address is theirs. That is enough only where your tenant's administrators give each address to the person who holds it, and take it back from an account whose holder leaves or changes. Otherwise someone's first call can make a user with an address that another person holds in the tenant, and a later `bento grant-role` by that address gives the role to whoever made that user. Where it is enough, add `xms_edov` to access tokens beside `email`, and set `AUTH_OIDC_EMAIL_VERIFIED_CLAIM=xms_edov`; where it is not, do not use `xms_edov`. Leave `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED` at `false`, its default, with this claim: `true` would count a token without `xms_edov` as confirmed, and the claim would no longer keep out an address whose domain is not verified. With `false`, such a token is refused, as one that says `false` is. Read the claim's notes in the reference first: they list which kinds of account have a verified domain. This guide has not checked it against a real tenant.
+- Microsoft does not say that Entra ID confirms the addresses it sends, so leave `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED` at `false`, its default. Where your tenant gives the guarantee above, `xms_edov` is the claim to name: it vouches for each token's address on its own, where `true` would count every address the tenant sends as confirmed.
 - Only the tenant in the issuer can sign in. The `common` and `organizations` endpoints are not supported: the issuer of their tokens is each user's own tenant.
 
 ### Okta
@@ -119,6 +126,7 @@ AUTH_OIDC_SUBJECT_CLAIM=uid
 - Use a custom authorization server, such as the one named `default` (**Security > API**), and its audience. The org authorization server, `https://<your Okta domain>` without `/oauth2/…`, issues access tokens for Okta's own APIs, which other APIs cannot check. Custom authorization servers need Okta's API Access Management in production.
 - In an access token, `sub` is the user's login, which can change, and `uid` their Okta ID, which does not.
 - Okta puts no email address in access tokens. Add a claim to the authorization server (**Claims > Add Claim**): name `email`, included in the access token always, value `user.email` ([Customize tokens](https://developer.okta.com/docs/guides/customize-tokens-returned-from-okta/main/)). Add `name` the same way, with `user.displayName`, or leave it out and users are named after their address.
+- Okta's ID tokens carry `email_verified`, "true if the user's email address (Okta primary email) has been verified", with the `email` scope ([OpenID Connect API](https://developer.okta.com/docs/reference/api/oidc/)). Its access tokens do not, and the user properties that a custom claim can read (`user.id`, `user.status`, `user.profile.$profile_property`, `user.displayName`, `user.locale`, `user.username`, `user.fullName`, `user.realmId`) include none that says so ([Expression Language](https://developer.okta.com/docs/reference/okta-expression-language-in-identity-engine/)). So with access tokens every new user is refused (`identity.email_unverified`), unless you set `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true`. Okta's documentation does not say that every primary email is verified: set it only if your organization's own process makes sure that each user's address is theirs.
 
 ### Keycloak
 
@@ -128,16 +136,18 @@ AUTH_OIDC_ISSUER=https://<host>/realms/<realm>
 AUTH_OIDC_AUDIENCE=<your API's client ID>
 ```
 
-Keycloak's access tokens carry `email`, `email_verified` and `name`, through the `email` and `profile` client scopes that clients get by default. Their audience is not your API until you add it, with an audience mapper on the client that users sign in through: in its **Client scopes** tab, open its dedicated scope, then **Add mapper > By configuration > Audience**, and choose the API's client as the included client audience. Before Keycloak 17 the issuer was `https://<host>/auth/realms/<realm>`.
+Keycloak's access tokens carry `email`, `email_verified` and `name`, through the `email` and `profile` client scopes that clients get by default. A user whose **Email verified** is off is refused (`identity.email_unverified`): turn on **Verify email** in the realm's login settings, or mark the address verified when you create the user. Their audience is not your API until you add it, with an audience mapper on the client that users sign in through: in its **Client scopes** tab, open its dedicated scope, then **Add mapper > By configuration > Audience**, and choose the API's client as the included client audience. Before Keycloak 17 the issuer was `https://<host>/auth/realms/<realm>`.
 
 ### Others
 
-Any provider that signs JWTs with a published public key works the same way: set the issuer and the audience, and name its claims if they differ. Sign in with Google, for example, is `AUTH_OIDC_ISSUER=https://accounts.google.com`, with your OAuth client ID as the audience and the ID token sent. For a provider without a discovery document, set `AUTH_OIDC_JWKS_URL` to where its keys are.
+Any provider that signs JWTs with a published public key works the same way: set the issuer and the audience, and name its claims if they differ. Sign in with Google, for example, is `AUTH_OIDC_ISSUER=https://accounts.google.com`, with your OAuth client ID as the audience and the ID token sent; ask for the `email` scope, and its `email_verified` is "true if the user's email address has been verified; otherwise false" ([OpenID Connect](https://developers.google.com/identity/openid-connect/openid-connect)). For a provider without a discovery document, set `AUTH_OIDC_JWKS_URL` to where its keys are.
+
+Whichever the provider, find the claim that says whether it has confirmed the address, and name it with `AUTH_OIDC_EMAIL_VERIFIED_CLAIM`. Set `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true` only for a provider that sends no such claim, and whose own documentation says it confirms every address it sends.
 
 ## Users and their identities
 
 - **A user is their identity at the provider**: the issuer and the subject, never the email address. Linking by address would let anyone who controls that address somewhere else take the account. So a second identity with an address that is already taken, such as the same person signing in through another connection, is refused with `users.email_taken` (409). Link the identities in the provider, as most allow, or here (see [Bring existing users along](#bring-existing-users-along)).
-- **A new user needs an email address**, or the call is refused with `identity.email_required` (403). An address that the provider says it has not confirmed (`email_verified` false) is refused with `identity.email_unverified` (403). A token that says nothing about it is taken as it comes: providers that leave the claim out, such as Entra ID, set addresses themselves.
+- **A new user needs a confirmed email address**, or the call is refused: with `identity.email_required` (403) when the token has no address, and with `identity.email_unverified` (403) unless the token says that the provider has confirmed it. A token without the claim counts as unconfirmed, as does one whose claim is `null`, and so does a claim that is neither a boolean nor the string `true` or `false`: an address that nobody confirmed could be anyone's, and `bento grant-role` finds users by address ([ADR 0043](../adr/0043-only-confirmed-provider-addresses.md)). The server logs a WARN, with the issuer, each time it refuses a token for want of the claim. For a provider that leaves the claim out, but confirms every address it sends, set `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true`: a token without the claim, or whose claim is `null`, then counts as confirmed, and one that says `false`, or anything else but `true`, is still refused. Set it only when the provider's documentation says so, since it lets in whatever address the token carries. The check runs once, when the user is made: a user who exists keeps working.
 - **The address and the name are copied once**, when the user is created. Changes at the provider do not reach the users module, and users deleted there stay here.
 - **The user's ID comes from their identity**: a UUID made from the issuer and the subject. A new user's first calls, even simultaneous ones, make one user.
 - **The provider's scopes, groups and roles are not read.** What a caller may do is decided by this API's policies ([ADR 0009](../adr/0009-access-module.md)): give roles with `bento grant-role` or `PUT /api/v1/users/{id}/roles/{role}`.
@@ -183,7 +193,7 @@ The API checks a provider's token by itself, so the token keeps working until it
 | --- | --- |
 | The caller is anonymous; a route that needs a user answers 401 with `WWW-Authenticate: Bearer error="invalid_token"` | The token's signature, issuer, audience or expiry is wrong, or it names no user |
 | 403 `identity.email_required` | A new user's token is good but has no email address. The caller is not made anonymous: the request is refused whatever its route, account flows included |
-| 403 `identity.email_unverified` | The provider says the address is not confirmed. As above, whatever the route |
+| 403 `identity.email_unverified` | A new user's token does not say that the provider has confirmed the address: it says `false`, or, unless `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true`, nothing. As above, whatever the route |
 | 500 `internal` | The token names a key the API does not have, and the provider's keys cannot be fetched: an outage at the provider, not a bad token |
 | 409 `users.email_taken` | Another user has the address |
 | 404 `identity.provider_managed` | An account flow: sign-up, sign-in, refresh, sign-out, email verification, password reset |
