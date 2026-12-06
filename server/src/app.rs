@@ -4,12 +4,13 @@ use async_graphql::http::GraphiQLSource;
 use async_graphql_axum::GraphQLResponse;
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Request, State},
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
-    middleware,
-    response::{Html, IntoResponse},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
     routing::get,
 };
+use kernel::AppError;
 use opentelemetry::global;
 use platform::resources::Resources;
 use serde_json::{Value, json};
@@ -17,7 +18,6 @@ use tower::ServiceBuilder;
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
-    timeout::TimeoutLayer,
 };
 
 use web::{ApiError, CostlyCalls, CurrentActor};
@@ -60,6 +60,13 @@ impl App {
     /// address into the caller that use cases check. With origins to allow,
     /// [`cors`] answers browsers' preflight requests before that, so they
     /// need no token.
+    ///
+    /// Problem details (`application/problem+json`) cover
+    /// errors from use cases and extractors, and HTTP errors such as an
+    /// unknown path (404 `request.unknown_route`), a method the route does
+    /// not take (405 `request.method_not_allowed`, with `Allow`), and a
+    /// request that runs out of time (503 `request.timeout`). The OAuth
+    /// token endpoint's own errors keep OAuth's format.
     /// Serve it with `into_make_service_with_connect_info::<SocketAddr>()`
     /// so that the peer's address is known.
     pub fn router(self) -> Router {
@@ -80,6 +87,9 @@ impl App {
             .route("/graphql", get(graphiql).post(graphql).with_state(schema))
             .route("/health/live", get(live))
             .route("/health/ready", get(ready).with_state(self.resources))
+            .fallback(unknown_route)
+            // After every route: it applies to the routes there are.
+            .method_not_allowed_fallback(method_not_allowed)
             .layer(middleware::from_fn_with_state(
                 Auth {
                     authenticate: self.modules.identity.authenticate.clone(),
@@ -103,11 +113,46 @@ impl App {
                     // preflight needs neither, and every answer, a 503 or a
                     // refused token included, tells the browser it may read it.
                     .option_layer(cors)
-                    .layer(TimeoutLayer::with_status_code(
-                        StatusCode::SERVICE_UNAVAILABLE,
+                    .layer(middleware::from_fn_with_state(
                         self.request_timeout,
+                        time_out,
                     )),
             )
+    }
+}
+
+/// A path that no route has.
+async fn unknown_route() -> ApiError {
+    ApiError(AppError::not_found(
+        "request.unknown_route",
+        "no route has this path",
+    ))
+}
+
+/// A route that does not take the request's method. axum adds the `Allow`
+/// header, which lists the methods it does take.
+async fn method_not_allowed() -> Response {
+    web::problem(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "request.method_not_allowed",
+        "this route does not take this method: the Allow header lists those it takes",
+    )
+}
+
+/// Stops a request that runs longer than `timeout` (`APP_REQUEST_TIMEOUT_SECS`)
+/// with a 503. What it wrote before then stays written.
+async fn time_out(State(timeout): State<Duration>, request: Request, next: Next) -> Response {
+    match tokio::time::timeout(timeout, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => web::problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "request.timeout",
+            &format!(
+                "the request took longer than {} seconds, and was stopped; what it wrote \
+                 before then may have been saved",
+                timeout.as_secs_f64()
+            ),
+        ),
     }
 }
 
