@@ -50,7 +50,7 @@ The evidence is the maintainer's own need: a starting point for "future projects
 | New projects start from the template | Projects created from it that reach their first deployment | 0 | Not set | Each year | Maintainer |
 | A new project reaches working code quickly | Time from creating the repository to a new use case passing CI | Not measured | Not set | Each new project | Maintainer |
 | Agents' changes fit the codebase | Agent pull requests merged without structural rework, as a share of agent pull requests | Not measured | Not set | Each release | Maintainer |
-| The template stays healthy | The CI checks on `main` pass | Passing on `main` at each push since the stack merged, the last on `f437cd4`, 2026-12-06, in run [47620098848](https://github.com/nilesuan/bento-rs/actions/runs/47620098848) ([test report](test-report.md#ci-runs-on-main-since-the-stack)) | All checks pass | Continuous | Maintainer |
+| The template stays healthy | The CI checks on `main` pass | Passing on `main` at each push since the stack merged, the last on `d06d492`, 2026-12-06, in run [47622056768](https://github.com/nilesuan/bento-rs/actions/runs/47622056768) ([test report](test-report.md#ci-runs-on-main-since-the-stack)) | All checks pass | Continuous | Maintainer |
 
 ## Scope and constraints
 

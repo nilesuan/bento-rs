@@ -78,7 +78,8 @@ Each pull request of the stack is based on the one before it, so each holds ever
 | 43 | #44 drain before stopping, probes for `bento work`, and the build's commit (ADR 0044) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
 | 44 | #36 fix: an older release leaves a newer one's jobs and built-ins (KI-14, ADR 0040) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
 | 45 | #47 erasing a user and their data in every module (KI-16, ADR 0042) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
-| Release | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Merge, and steps 32 to 45 | Unknown | The tag and the release on GitHub |
+| 46 | #48 docs: the roadmap plans the OpenAPI document (KI-08) | Maintainer | `main` | Merged, 2026-12-06 | CI on `main` |
+| Release | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Merge, and steps 32 to 46 | Unknown | The tag and the release on GitHub |
 | First project | The first project made from 0.1.0 | Maintainer | Release | Unknown | The project builds and passes CI after `cargo xtask rename` |
 
 **#15 and #31 were not part of the stack.** #15 added the Claude Code GitHub workflows, and #31 made the review check a pull request's head and base before it queues. Both were squash-merged into `main` on 2026-12-05, before the stack. Since 2026-12-05 the review workflow is turned off, and only the maintainer starts Claude in GitHub, until the maintainer decides otherwise ([AI-assisted delivery](ai-assisted-delivery.md#enforcement-design)).

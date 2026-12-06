@@ -103,7 +103,7 @@ No capacity has been agreed for debt. The proposal:
 
 ## Closure
 
-DEBT-02 and DEBT-03 are closed. DEBT-02 by #21: its CI run, [47421816857](https://github.com/nilesuan/bento-rs/actions/runs/47421816857), passed on rustc 1.94.1, and so has CI's minimum-version job on each push to `main` since, with the SQS contract against ElasticMQ, the last in run [47620098848](https://github.com/nilesuan/bento-rs/actions/runs/47620098848) on `f437cd4`, 2026-12-06. DEBT-03 by #37, with KI-05's [closure evidence](known-issues.md#closure-evidence). An item closes when its change is merged and its acceptance evidence passes, and when the consequence is gone. For example, DEBT-01 closes once a failed email shows as a dead job.
+DEBT-02 and DEBT-03 are closed. DEBT-02 by #21: its CI run, [47421816857](https://github.com/nilesuan/bento-rs/actions/runs/47421816857), passed on rustc 1.94.1, and so has CI's minimum-version job on each push to `main` since, with the SQS contract against ElasticMQ, the last in run [47622056768](https://github.com/nilesuan/bento-rs/actions/runs/47622056768) on `d06d492`, 2026-12-06. DEBT-03 by #37, with KI-05's [closure evidence](known-issues.md#closure-evidence). An item closes when its change is merged and its acceptance evidence passes, and when the consequence is gone. For example, DEBT-01 closes once a failed email shows as a dead job.
 
 ## Completion check
 

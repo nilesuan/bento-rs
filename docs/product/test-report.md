@@ -87,7 +87,7 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 
 ### CI runs on main since the stack
 
-Since the stack, each pull request is squash-merged into `main`: #34, then the fixes decided on 2026-12-06. Each push ran CI on `main`, which checks everything ([ADR 0022](../adr/0022-check-what-a-change-affects.md)): the six checks, and the whole workspace's tests against the five services, `--include-ignored`. Each pull request's own runs, and its local runs, are in its description, and for a known issue in its [closure evidence](known-issues.md#closure-evidence).
+Since the stack, each pull request is squash-merged into `main`: #34, then the fixes decided on 2026-12-06, then #48, which plans the OpenAPI document. Each push ran CI on `main`, which checks everything ([ADR 0022](../adr/0022-check-what-a-change-affects.md)): the six checks, and the whole workspace's tests against the five services, `--include-ignored`. Each pull request's own runs, and its local runs, are in its description, and for a known issue in its [closure evidence](known-issues.md#closure-evidence).
 
 | Pull request | Commit on `main` | Run (UTC; 2026-12-06 unless dated) | Result | Tests that show the change |
 |---|---|---|---|---|
@@ -105,6 +105,7 @@ Since the stack, each pull request is squash-merged into `main`: #34, then the f
 | #44 drain before stopping, probes for `bento work`, the build's commit | `50c9b32` | [47618145960](https://github.com/nilesuan/bento-rs/actions/runs/47618145960), 06:29 | 6 of 6 pass; 978 tests passed, 0 failed | `draining_stops_readiness_at_once_and_returns_after_the_delay`, `serve_answers_readiness_with_503_and_serves_until_the_delay_ends`, `once_stopping_only_readiness_fails_and_every_request_is_still_served`, `work_answers_the_probes_on_its_own_port_and_nothing_else`, `work_is_not_ready_while_it_cannot_reach_the_job_queue`, `liveness_fails_when_a_loop_stalls_or_ends`, `told_to_stop_it_sends_the_email_in_hand_and_gives_the_rest_back_due_at_once`, `the_resource_names_the_commit_only_when_the_build_did`, `sentrys_release_is_the_version_and_the_build_its_commit` |
 | #36 an older release leaves a newer one's jobs and built-ins (KI-14) | `9122da5` | [47619140719](https://github.com/nilesuan/bento-rs/actions/runs/47619140719), 06:41 | 6 of 6 pass; 1009 tests passed, 0 failed | [KI-14's closure evidence](known-issues.md#closure-evidence) |
 | #47 erase a user and their data in every module (KI-16) | `f437cd4` | [47620098848](https://github.com/nilesuan/bento-rs/actions/runs/47620098848), 06:52 | 6 of 6 pass; 1072 tests passed, 0 failed | [KI-16's closure evidence](known-issues.md#closure-evidence) |
+| #48 docs: the roadmap plans the OpenAPI document (KI-08) | `d06d492` | [47622056768](https://github.com/nilesuan/bento-rs/actions/runs/47622056768), 07:16 | 6 of 6 pass; 1072 tests passed, 0 failed | None: it changes the roadmap only |
 
 What these runs do not cover: a rollout and a rollback against a deployment, a drain behind a real load balancer, attempt limits against a running server, and CORS in a browser: NOT RUN.
 
