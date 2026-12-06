@@ -270,6 +270,31 @@ async fn a_deleted_user_leaves_nothing_behind_in_any_module() {
         .map(|member| &member["id"])
         .collect();
     assert_eq!(member_ids, [&json!(bob.id)], "{members:?}");
+    // Access recorded what it took away from her, as the system, for good
+    // (ADR 0041).
+    let records = app
+        .get_as(
+            &admin,
+            &format!("/api/v1/access/changes?principal={}&limit=1", ada.id),
+        )
+        .await;
+    assert_eq!(records.status, StatusCode::OK, "{records:?}");
+    let latest = &records.body["items"][0];
+    assert_eq!(
+        [
+            &latest["actorKind"],
+            &latest["actorId"],
+            &latest["action"],
+            &latest["resource"],
+        ],
+        [
+            &json!("SYSTEM"),
+            &Value::Null,
+            &json!("users:DeleteUser"),
+            &json!(format!("urn:bento::users:user/{}", ada.id)),
+        ],
+        "{records:?}"
+    );
     let dropped = app.delete_as(&admin, "/api/v1/policies/AdasOwn").await;
     assert_eq!(dropped.status, StatusCode::NO_CONTENT, "{dropped:?}");
     // Features.
