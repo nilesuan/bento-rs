@@ -248,7 +248,7 @@ To hand work to an agent, open an issue with the **Task** template (goal, accept
 
 ## Not included yet
 
-These are deliberate gaps, each a good first decision record and pull request: limits on requests beyond the account flows and the token endpoint, passwords and an identity provider together, multi-factor authentication without a provider, SMS and push notifications, deleting expired tokens and old notifications, asynchronous events between modules, an OpenAPI document, and streaming uploads and presigned S3 URLs.
+These are deliberate gaps, each a good first decision record and pull request: limits on requests beyond the account flows and the token endpoint, passwords and an identity provider together, multi-factor authentication without a provider, SMS and push notifications, asynchronous events between modules, an OpenAPI document, and streaming uploads and presigned S3 URLs.
 
 ## License
 
