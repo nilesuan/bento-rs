@@ -77,14 +77,14 @@ Database readers see every table; "No API" means only they do.
 | Requirement or question | Source or responsible advice | Owner | Decision | Verification |
 |---|---|---|---|---|
 | Laws and roles; legal basis; processor agreements and transfers ([email guide](../guides/send-email.md) lists EU endpoints); notice and choices; breaches; special categories and children's data | The project's legal advice | The project | Pending | Its records, agreements, notice, procedures |
-| Retention for each table and backend | The [roadmap](roadmap.md) | The project; the Maintainer for a template job | Decided by #PR for tokens, emails and dead jobs: deleted 30, 30 and 90 days after they stopped being needed, periods that each project sets ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)). Pending for the project's own tables and backends | `the_sweep_deletes_each_kind_of_row_once_its_retention_period_has_passed`, and the deletion checks of each port's contract |
+| Retention for each table and backend | The [roadmap](roadmap.md) | The project; the Maintainer for a template job | Decided by #37 for tokens, emails and dead jobs: deleted 30, 30 and 90 days after they stopped being needed, periods that each project sets ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)). Pending for the project's own tables and backends | `the_sweep_deletes_each_kind_of_row_once_its_retention_period_has_passed`, and the deletion checks of each port's contract |
 | Requests from people: access, correction, export, deletion | Legal advice | The project; the Maintainer for tooling | Pending: none exists ([KI-16](known-issues.md)) | A tested procedure |
 | Whether sent emails keep their bodies | [THR-06](threat-model.md), [KI-04](known-issues.md) | Maintainer | Decided by #32: they do not | `a_body_is_kept_only_until_the_email_is_sent_or_given_up` |
 | Email tracking, which routes link tokens through the provider | Provider settings | The project | Pending | Those settings |
 
 ## Verification and exceptions
 
-Passed in CI run 47364609118 ([test report](test-report.md)): `files_are_private_to_their_owner` and `only_admins_see_dead_jobs_until_a_policy_shares_them` (access), `deleting_a_file_queues_a_job_that_removes_its_content` (deletion), `debug_output_redacts_secrets` (redaction). NFR-08: NOT RUN, reviewed only. Retention (#PR): `the_sweep_deletes_each_kind_of_row_once_its_retention_period_has_passed`, and the contracts' deletion checks against memory and Postgres, passed locally on 2026-12-06; in CI, NOT RUN. N/A, as none exists: deletion propagation, export, backup expiry. A project with deletion duties keeps a list to reapply after restores. No exceptions.
+Passed in CI run 47364609118 ([test report](test-report.md)): `files_are_private_to_their_owner` and `only_admins_see_dead_jobs_until_a_policy_shares_them` (access), `deleting_a_file_queues_a_job_that_removes_its_content` (deletion), `debug_output_redacts_secrets` (redaction). NFR-08: NOT RUN, reviewed only. Retention (#37): `the_sweep_deletes_each_kind_of_row_once_its_retention_period_has_passed`, and the contracts' deletion checks against memory and Postgres, passed locally on 2026-12-06; in CI, NOT RUN. N/A, as none exists: deletion propagation, export, backup expiry. A project with deletion duties keeps a list to reapply after restores. No exceptions.
 
 ## Data used by engineering assistants
 
@@ -116,6 +116,6 @@ N/A: no user interface, notice or consent state; each project writes its notice 
 
 ## Completion check
 
-- [ ] Each data category has a necessary purpose, owner, retention rule, and deletion method. Since #PR tokens, emails and dead jobs have both; most other categories are kept until someone deletes them, and have no deletion method yet.
+- [ ] Each data category has a necessary purpose, owner, retention rule, and deletion method. Since #37 tokens, emails and dead jobs have both; most other categories are kept until someone deletes them, and have no deletion method yet.
 - [ ] Downstream systems, telemetry, backups, and restores are covered. Backups and restores are left to each project.
 - [x] Applicable obligations and unresolved decisions have responsible owners.
