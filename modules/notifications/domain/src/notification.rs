@@ -206,6 +206,14 @@ impl Notification {
     pub fn lease(&mut self, until: DateTime<Utc>) {
         self.next_attempt_at = until;
     }
+
+    /// A time by which it was sent or given up on, `None` while it is
+    /// pending: the end of the lease of its last try, since an outcome is
+    /// saved only while the lease holds. At most a lease, 5 minutes, after
+    /// the outcome.
+    pub fn settled_by(&self) -> Option<DateTime<Utc>> {
+        (self.status != NotificationStatus::Pending).then_some(self.next_attempt_at)
+    }
 }
 
 #[cfg(test)]
@@ -288,6 +296,26 @@ mod tests {
         }
         assert_eq!(notification.status(), NotificationStatus::Failed);
         assert_eq!(notification.last_error(), Some("connection refused"));
+    }
+
+    #[test]
+    fn it_is_settled_by_the_end_of_the_lease_of_its_last_try() {
+        let lease = now() + TimeDelta::minutes(5);
+        let mut sent = notification();
+        sent.lease(lease);
+        assert_eq!(sent.settled_by(), None, "pending");
+        sent.record_delivery(now());
+        assert_eq!(sent.settled_by(), Some(lease));
+
+        let mut retried = notification();
+        retried.lease(lease);
+        retried.record_failure(&DeliveryError::temporary("busy"), now());
+        assert_eq!(retried.settled_by(), None, "tried again later");
+
+        let mut refused = notification();
+        refused.lease(lease);
+        refused.record_failure(&DeliveryError::permanent("no such mailbox"), now());
+        assert_eq!(refused.settled_by(), Some(lease));
     }
 
     #[test]

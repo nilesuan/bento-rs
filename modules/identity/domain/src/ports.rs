@@ -55,6 +55,13 @@ pub trait RefreshTokenRepository: Send + Sync {
         at: DateTime<Utc>,
         issued_since: DateTime<Utc>,
     ) -> Result<Vec<SessionId>, AppError>;
+
+    /// Deletes up to `limit` tokens that expired before `before`, those
+    /// that expired first first, and returns how many it deleted. A token
+    /// that is gone is unknown: if it comes back, it is refused, but no
+    /// longer ends its session as a reuse. Callers that run at once delete
+    /// different tokens, and none waits for a token another holds.
+    async fn delete_expired(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError>;
 }
 
 /// Where the tokens in email links are kept (Postgres and in-memory).
@@ -85,6 +92,12 @@ pub trait OneTimeTokenRepository: Send + Sync {
         purpose: TokenPurpose,
         at: DateTime<Utc>,
     ) -> Result<(), AppError>;
+
+    /// Deletes up to `limit` tokens that expired before `before`, used or
+    /// not, those that expired first first, and returns how many it
+    /// deleted. Callers that run at once delete different tokens, and none
+    /// waits for a token another holds.
+    async fn delete_expired(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError>;
 }
 
 /// Hashes and checks passwords: Argon2id, slow on purpose.
@@ -266,6 +279,13 @@ pub trait ClientSecretRepository: Send + Sync {
     /// unless it records a later use already: overlapping exchanges may
     /// record out of order.
     async fn record_use(&self, secret_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError>;
+
+    /// Deletes up to `limit` secrets that stopped working before `before`,
+    /// because they expired or were revoked then, and returns how many it
+    /// deleted. Revoking one that is gone finds no secret. Callers that run
+    /// at once delete different secrets, and none waits for a secret
+    /// another holds.
+    async fn delete_stopped(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError>;
 }
 
 /// What revoking a client secret did.

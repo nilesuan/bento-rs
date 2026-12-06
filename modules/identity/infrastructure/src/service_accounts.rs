@@ -186,6 +186,22 @@ impl ClientSecretRepository for InMemoryServiceAccountStore {
         }
         Ok(())
     }
+
+    async fn delete_stopped(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+        let mut state = self.state();
+        let mut stopped: Vec<(DateTime<Utc>, Uuid)> = state
+            .secrets
+            .iter()
+            .filter(|secret| secret.works_until() < before)
+            .map(|secret| (secret.works_until(), secret.id()))
+            .collect();
+        stopped.sort_unstable();
+        stopped.truncate(limit as usize);
+        state
+            .secrets
+            .retain(|secret| !stopped.iter().any(|(_, id)| *id == secret.id()));
+        Ok(stopped.len() as u64)
+    }
 }
 
 #[async_trait]
@@ -476,6 +492,28 @@ impl ClientSecretRepository for PgServiceAccountStore {
         .await
         .map_err(AppError::internal)?;
         Ok(())
+    }
+
+    // No index: a service account has two working secrets at most, and
+    // keeps the others only until they are swept, so the table stays small.
+    async fn delete_stopped(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+        let deleted = sqlx::query(
+            "WITH stopped AS ( \
+                 SELECT id FROM identity.client_secrets \
+                 WHERE expires_at < $1 OR revoked_at < $1 \
+                 ORDER BY LEAST(expires_at, revoked_at) \
+                 LIMIT $2 \
+                 FOR UPDATE SKIP LOCKED \
+             ) \
+             DELETE FROM identity.client_secrets USING stopped \
+             WHERE identity.client_secrets.id = stopped.id",
+        )
+        .bind(before)
+        .bind(i64::from(limit))
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(deleted.rows_affected())
     }
 }
 

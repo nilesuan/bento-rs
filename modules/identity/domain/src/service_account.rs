@@ -161,6 +161,13 @@ impl ClientSecret {
         self.revoked_at.is_none() && now < self.expires_at
     }
 
+    /// When it stops working, or stopped: when it expires, or when it was
+    /// revoked, if that came first.
+    pub fn works_until(&self) -> DateTime<Utc> {
+        self.revoked_at
+            .map_or(self.expires_at, |revoked| revoked.min(self.expires_at))
+    }
+
     /// Stops it working from `at`. Revoking it again changes nothing.
     pub fn revoke(&mut self, at: DateTime<Utc>) {
         self.revoked_at.get_or_insert(at);
@@ -254,11 +261,22 @@ mod tests {
         assert!(secret.works_at(now()));
         assert!(!secret.works_at(secret.expires_at()));
 
+        assert_eq!(secret.works_until(), secret.expires_at());
+
         let later = now() + TimeDelta::hours(1);
         secret.revoke(later);
         secret.revoke(later + TimeDelta::hours(1));
         assert_eq!(secret.revoked_at(), Some(later));
         assert!(!secret.works_at(later));
+        assert_eq!(secret.works_until(), later);
+
+        let (mut lapsed, _) = ClientSecret::issue(account, Some(1), now()).unwrap();
+        lapsed.revoke(now() + TimeDelta::days(2));
+        assert_eq!(
+            lapsed.works_until(),
+            lapsed.expires_at(),
+            "revoked after it expired, it stopped when it expired"
+        );
     }
 
     #[test]

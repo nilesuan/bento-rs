@@ -255,6 +255,28 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         tx.commit().await.map_err(AppError::internal)?;
         Ok(sessions.into_iter().map(SessionId::from_uuid).collect())
     }
+
+    async fn delete_expired(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+        // SKIP LOCKED: a revocation that holds a row keeps it until the
+        // next sweep, and sweeps that run at once take different rows.
+        let deleted = sqlx::query(
+            "WITH expired AS ( \
+                 SELECT id FROM identity.refresh_tokens \
+                 WHERE expires_at < $1 \
+                 ORDER BY expires_at \
+                 LIMIT $2 \
+                 FOR UPDATE SKIP LOCKED \
+             ) \
+             DELETE FROM identity.refresh_tokens USING expired \
+             WHERE identity.refresh_tokens.id = expired.id",
+        )
+        .bind(before)
+        .bind(i64::from(limit))
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(deleted.rows_affected())
+    }
 }
 
 /// [`OneTimeTokenRepository`] over `identity.one_time_tokens`.
@@ -412,6 +434,26 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
         .await
         .map_err(AppError::internal)?;
         Ok(())
+    }
+
+    async fn delete_expired(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+        let deleted = sqlx::query(
+            "WITH expired AS ( \
+                 SELECT id FROM identity.one_time_tokens \
+                 WHERE expires_at < $1 \
+                 ORDER BY expires_at \
+                 LIMIT $2 \
+                 FOR UPDATE SKIP LOCKED \
+             ) \
+             DELETE FROM identity.one_time_tokens USING expired \
+             WHERE identity.one_time_tokens.id = expired.id",
+        )
+        .bind(before)
+        .bind(i64::from(limit))
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(deleted.rows_affected())
     }
 }
 
