@@ -72,8 +72,10 @@ impl Sweeper {
     }
 
     /// Deletes a batch at a time from each module, until none has a full
-    /// batch left or `shutdown` turns true. A module that fails is logged,
-    /// and the others are swept all the same; the next sweep tries again.
+    /// batch left. Once `shutdown` is true it starts no other batch, in
+    /// this module or the next, and returns what the batches it finished
+    /// deleted. A module that fails is logged, and the others are swept all
+    /// the same; the next sweep tries again.
     pub async fn sweep(&self, shutdown: &watch::Receiver<bool>) -> Swept {
         let mut swept = Swept::default();
         if let Some(tokens) = &self.tokens {
@@ -121,8 +123,9 @@ impl Sweeper {
     }
 }
 
-/// Runs `batch` until one is not `full`, `shutdown` turns true or it fails,
-/// and hands each batch's count to `add`.
+/// Runs `batch` again while each comes back `full`, and hands each batch's
+/// count to `add`. It starts no batch once `shutdown` is true, and stops at
+/// the first that fails; the batches before are counted all the same.
 async fn drain<T, F>(
     shutdown: &watch::Receiver<bool>,
     mut batch: impl FnMut() -> F,
@@ -151,12 +154,21 @@ fn failed(module: &'static str, result: Result<(), AppError>) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
 
-    use kernel::AppError;
+    use async_trait::async_trait;
+    use chrono::{DateTime, TimeDelta, Utc};
+    use jobs_application::DeleteOldDeadJobs;
+    use jobs_domain::{DeadJob, DeadJobRepository, JobId};
+    use kernel::{AppError, Clock, Page, PageRequest, SystemClock};
+    use notifications_application::DeleteOldNotifications;
+    use notifications_domain::{Notification, NotificationRepository};
     use tokio::sync::watch;
 
-    use super::drain;
+    use super::{Sweeper, Swept, drain};
 
     #[tokio::test]
     async fn drains_while_batches_are_full() {
@@ -181,66 +193,186 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn starts_no_batch_when_already_stopped() {
-        let (_stop, stopped) = watch::channel(true);
-        let mut calls = 0;
-        let mut total = 0;
+    async fn starts_no_batch_once_asked_to_stop() {
+        let (stop, stopped) = watch::channel(false);
+        stop.send_replace(true);
+        let mut batches = 0;
 
         drain(
             &stopped,
             || {
-                calls += 1;
+                batches += 1;
                 async { Ok::<_, AppError>(10) }
             },
             |batch: &u32| *batch == 10,
-            |batch| total += batch,
+            |_| {},
         )
         .await
         .unwrap();
 
-        assert_eq!(calls, 0);
-        assert_eq!(total, 0);
+        assert_eq!(batches, 0);
     }
 
     #[tokio::test]
-    async fn counts_the_batch_in_hand_when_asked_to_stop() {
-        let (stop, stopped) = watch::channel(false);
-        let mut calls = 0;
+    async fn stops_at_the_first_failure_and_counts_the_batches_before() {
+        let (_stop, stopped) = watch::channel(false);
+        let batches = AtomicU32::new(0);
         let mut total = 0;
 
-        drain(
+        let result = drain(
             &stopped,
             || {
-                calls += 1;
-                async {
-                    stop.send_replace(true);
-                    Ok::<_, AppError>(10)
+                let earlier = batches.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if earlier == 0 {
+                        Ok(10)
+                    } else {
+                        Err(AppError::internal("the database does not answer"))
+                    }
                 }
             },
             |batch: &u32| *batch == 10,
             |batch| total += batch,
         )
-        .await
-        .unwrap();
+        .await;
 
-        assert_eq!(calls, 1);
+        assert!(result.is_err());
+        assert_eq!(batches.load(Ordering::SeqCst), 2);
         assert_eq!(total, 10);
     }
 
     #[tokio::test]
-    async fn stops_at_the_first_failure() {
-        let (_stop, stopped) = watch::channel(false);
-        let mut batches = 0;
+    async fn a_sweep_asked_to_stop_starts_no_batch() {
+        let (stop, stopped) = watch::channel(false);
+        stop.send_replace(true);
+        let (outbox, dead_jobs) = (FullBatches::new(None), FullBatches::new(None));
 
-        let result = drain(
-            &stopped,
-            || async { Err::<u32, _>(AppError::internal("the database does not answer")) },
-            |_: &u32| true,
-            |_| batches += 1,
-        )
-        .await;
+        let swept = sweeper(&outbox, &dead_jobs).sweep(&stopped).await;
 
-        assert!(result.is_err());
-        assert_eq!(batches, 0);
+        assert_eq!(swept, Swept::default());
+        assert_eq!(outbox.batches(), 0);
+        assert_eq!(dead_jobs.batches(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_sweep_asked_to_stop_counts_the_batch_in_hand_and_starts_no_other() {
+        let (stop, stopped) = watch::channel(false);
+        let outbox = FullBatches::new(Some(stop));
+        let dead_jobs = FullBatches::new(None);
+
+        let swept = sweeper(&outbox, &dead_jobs).sweep(&stopped).await;
+
+        assert_eq!(
+            swept,
+            Swept {
+                notifications: u64::from(DeleteOldNotifications::BATCH_SIZE),
+                ..Swept::default()
+            }
+        );
+        assert_eq!(
+            outbox.batches(),
+            1,
+            "not its next, though this one was full"
+        );
+        assert_eq!(dead_jobs.batches(), 0, "nor the next module's");
+    }
+
+    /// A sweeper of the outbox and the dead jobs alone.
+    fn sweeper(outbox: &Arc<FullBatches>, dead_jobs: &Arc<FullBatches>) -> Sweeper {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        Sweeper {
+            tokens: None,
+            notifications: DeleteOldNotifications::new(
+                outbox.clone(),
+                clock.clone(),
+                TimeDelta::days(30),
+            ),
+            dead_jobs: DeleteOldDeadJobs::new(dead_jobs.clone(), clock, TimeDelta::days(90)),
+        }
+    }
+
+    /// A store whose every batch is full, which counts the batches it is
+    /// asked for, and asks the sweeper to stop during them if it is given
+    /// the means.
+    struct FullBatches {
+        batches: AtomicU32,
+        stop: Option<watch::Sender<bool>>,
+    }
+
+    impl FullBatches {
+        fn new(stop: Option<watch::Sender<bool>>) -> Arc<Self> {
+            Arc::new(Self {
+                batches: AtomicU32::new(0),
+                stop,
+            })
+        }
+
+        fn batches(&self) -> u32 {
+            self.batches.load(Ordering::SeqCst)
+        }
+
+        fn delete_batch(&self, limit: u32) -> Result<u64, AppError> {
+            self.batches.fetch_add(1, Ordering::SeqCst);
+            if let Some(stop) = &self.stop {
+                stop.send_replace(true);
+            }
+            Ok(u64::from(limit))
+        }
+    }
+
+    #[async_trait]
+    impl NotificationRepository for FullBatches {
+        async fn insert(&self, _: &Notification) -> Result<(), AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
+        async fn claim_due(
+            &self,
+            _: DateTime<Utc>,
+            _: DateTime<Utc>,
+            _: u32,
+        ) -> Result<Vec<Notification>, AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
+        async fn update(
+            &self,
+            _: &Notification,
+            _: DateTime<Utc>,
+            _: DateTime<Utc>,
+        ) -> Result<bool, AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
+        async fn delete_settled(&self, _: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+            self.delete_batch(limit)
+        }
+    }
+
+    #[async_trait]
+    impl DeadJobRepository for FullBatches {
+        async fn insert(&self, _: &DeadJob) -> Result<(), AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
+        async fn find(&self, _: JobId) -> Result<Option<DeadJob>, AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
+        async fn list(&self, _: Option<&str>, _: PageRequest) -> Result<Page<DeadJob>, AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
+        async fn delete(&self, _: JobId) -> Result<(), AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
+        async fn forget(&self, _: &DeadJob) -> Result<bool, AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
+        async fn delete_died_before(&self, _: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+            self.delete_batch(limit)
+        }
     }
 }

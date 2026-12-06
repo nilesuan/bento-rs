@@ -82,10 +82,6 @@ The issues below were found in the candidate for 0.1.0, `c615b15` with #16 and #
 - **Review or expiry:** before the first project faces the internet.
 - **Resolution owner and due date:** Maintainer.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:d85d1b78ea60ade9ed3764a137700741ce4e04de33ebfb514cd730bf0e4e646d -->
-
 ### KI-04 and KI-05, kept rows
 
 KI-04 is fixed by #32: sent and failed emails keep no body. What follows is about KI-05.
@@ -98,11 +94,9 @@ KI-04 is fixed by #32: sent and failed emails keep no body. What follows is abou
   - leave both to each project.
 - **Mitigation and monitoring:** database access control. Reset links last an hour, and verification links 48 hours.
 - **Proposed decision:** a retention job in the next release. Until then, each project deletes rows on a schedule.
-- **Actual authorized decision and date:** implement configurable retention sweeps, accepted in [ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md) on 2026-12-06 and implemented in #37.
-- **Review or expiry:** none: fixed in #37. Projects choose retention periods for their own requirements.
+- **Actual authorized decision and date:** fix before 0.1.0, as the maintainer asked on 2026-12-06. Done in #37: each module deletes what it keeps once its retention period has passed, by default 30 days for tokens and emails and 90 for dead jobs, periods that each project sets ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)).
+- **Review or expiry:** none: fixed.
 - **Resolution owner and due date:** Maintainer, done.
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ### KI-10 and KI-11, abuse of the API and a published secret
 
@@ -136,7 +130,7 @@ Three behaviours to plan for in operations ([runbook](runbook.md)):
 
 <!-- coderabbit-ai-generated:v1 -->
 
-<!-- coderabbit-ai-generated-section:v1:41546f0117e4085d6b85ba499bd1ac360931d6725005f413eab9ed8711e866ba -->
+<!-- coderabbit-ai-generated-section:v1:48b5f23a24ab20410efaf6d17528c42e133475feb3c932fc70bed33d804185c7 -->
 
 ## Closure evidence
 
@@ -146,9 +140,9 @@ Three behaviours to plan for in operations ([runbook](runbook.md)):
 | KI-10 | #20: `web::Bytes` limits the body, `read_operations` the batch, and the `web::Costly` guard the fields that check a password or send an email | `a_request_runs_one_costly_field_whatever_its_aliases`, `a_batch_tries_one_password`, `a_batch_holds_up_to_ten_operations`, `a_body_over_two_megabytes_is_refused_unread`, `a_body_that_is_not_graphql_gets_a_problem_response`: passed in CI run [47420804788](https://github.com/nilesuan/bento-rs/actions/runs/47420804788) on `4a415fa` (#20), 2026-12-04 |
 | KI-11 | #19: `JwtAccessTokens::new` refuses the published example, and `.env.example` holds no secret | `the_published_example_secret_is_refused`, passed in CI run [47419320308](https://github.com/nilesuan/bento-rs/actions/runs/47419320308) on `2e03803` (#19), 2026-12-04. Run locally on 2026-12-05: with the old example, `bento` stops before serving and says how to make a secret; with none, it names `AUTH_JWT_SECRET`; the quick start's generated secret serves |
 | KI-04 | #32: `Notification::record_delivery`, and `record_failure` when it gives up, empty the body, and the Postgres outbox writes it back with the outcome | `the_body_is_kept_only_while_it_may_be_sent`, and against Postgres `a_body_is_kept_only_until_the_email_is_sent_or_given_up`, which reads the column. Passed in CI run [47567243359](https://github.com/nilesuan/bento-rs/actions/runs/47567243359) on `c57de0e` (#32), 2026-12-05, and locally on `0dd03e5` |
-| KI-05 | #37: the [retention sweeper](../../server/src/retention.rs) deletes expired tokens and stopped client secrets, settled emails, and dead jobs after their configured retention periods | The end-to-end retention test and the memory and Postgres deletion contracts passed locally on `e7b93b6` on 2026-12-06 ([privacy evidence](privacy.md#verification-and-exceptions)). CI on `e7b93b6`: NOT RUN (test job cancelled in [47585648491](https://github.com/nilesuan/bento-rs/actions/runs/47585648491)). The same checks passed on 2026-12-06 in [CI run 47585654609](https://github.com/nilesuan/bento-rs/actions/runs/47585654609/job/145879995873), testing `6653bf5` merged into `c6ca27e` as `c157a47` |
 | KI-12 | #32: `LogEmailSender` logs `to` and `subject` | Read in the code at `76228cd` on 2026-12-06. No test reads the log, so no CI run covers it: NOT RUN in CI, and NOT RUN against a running server |
 | KI-21 | #30: `LocalBlobStore::check_writable` creates the directory if it is missing, writes a new file in it and removes it, and syncs the directory, as an upload does; `serve` and `work` call it before they connect to anything. `LocalBlobStore::new` touches nothing, so the other commands neither create nor write it | `serve_and_work_stop_at_once_when_files_cannot_be_written`, `one_off_commands_run_where_files_cannot_be_written`, `a_directory_that_cannot_be_written_fails`, `a_directory_that_cannot_be_read_fails` and `a_new_store_touches_nothing_and_the_check_creates_its_directory`. The image built from #30, run read-only on 2026-12-05: without a volume, `serve` and `work` stopped at once, naming `FILES_LOCAL_DIR` and "Read-only file system", while `migrate` applied the migrations and `grant-role` got through startup to its own error; with a volume, `serve` answered both probes with 200 and left the volume empty. The tests passed in CI run [47553592143](https://github.com/nilesuan/bento-rs/actions/runs/47553592143) on `d9f56a3` (#30), 2026-12-05, whose image scan failed on the base's libssl, fixed by #33 |
+| KI-05 | #37: each module deletes its own rows once their retention period has passed, a batch of up to 1000 at a time, through a use case that only the system runs (`DeleteExpiredTokens`, `DeleteOldNotifications`, `DeleteOldDeadJobs`); the `Sweeper` in `server/src/retention.rs` runs them as each instance starts and every hour ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)) | `the_sweep_deletes_each_kind_of_row_once_its_retention_period_has_passed`; the contract checks `expired_refresh_tokens_are_deleted_a_batch_at_a_time`, `expired_one_time_tokens_are_deleted_a_batch_at_a_time`, `client_secrets_that_stopped_working_are_deleted_a_batch_at_a_time`, `deletes_what_was_settled_first_and_nothing_pending` and `forgets_those_that_died_before_a_time_the_first_first`, in memory and against Postgres 18; and `retention_periods_are_whole_days_from_one_to_ten_years`. Passed in CI run [47585654609](https://github.com/nilesuan/bento-rs/actions/runs/47585654609) on `6653bf5` (#37, tested as merge commit `c157a47`), 2026-12-06, and locally on `e7b93b6` on 2026-12-06. CI on `e7b93b6`: NOT RUN (test job cancelled in [47585648491](https://github.com/nilesuan/bento-rs/actions/runs/47585648491)). The sweep starts no batch once shutdown is asked since `879f822`, checked by `a_sweep_asked_to_stop_starts_no_batch` and `a_sweep_asked_to_stop_counts_the_batch_in_hand_and_starts_no_other`: passed locally on `879f822`, 2026-12-06, with the whole workspace against Postgres 18, S3Mock, ElasticMQ, RabbitMQ and Valkey; in CI, NOT RUN when this was written. Run locally on 2026-12-06, built from `879f822`: `bento migrate` on a scratch database, seeded with a row past its period and one within it in each table, then `bento work`, which at start deleted the old row of each and logged only their counts, kept a pending email 200 days old, and stopped on SIGTERM. NOT RUN: the hourly sweeps after the first, two instances sweeping at once, and a table that grew for months |
 
 <!-- /coderabbit-ai-generated:v1 -->
 
