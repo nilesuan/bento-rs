@@ -118,7 +118,7 @@ spec:
 - **Files.** With more than one replica, keep files in S3. A volume belongs to one pod, so a file uploaded through one replica would be missing from the others.
 - **Revoked tokens.** With more than one replica, set `CACHE_URL` or `IDENTITY_CACHE_URL`, so that a sign-out reaches every replica ([KI-20](../product/known-issues.md)).
 - **Migrations.** Run `migrate` as a Job, with the same image, digest and security context, before each rollout.
-- **Workers.** A Deployment for `bento work` takes the same spec, with `args: ["work"]`, and the probes on a port of its own, which no Service exposes. Liveness fails when a worker is stuck or has stopped. Readiness fails when a database does not answer, until the job worker's first claim reaches the queue, and whenever its last claim failed, so a rollout of workers that cannot reach the queue stops. While every slot runs a job, the worker claims nothing, and readiness keeps the answer of its last claim until a slot frees, within the longest job's timeout:
+- **Workers.** A Deployment for `bento work` takes the same spec, with `args: ["work"]`, and the probes on a port of its own, which no Service exposes. Liveness fails when the job worker or the notification worker is stuck or has stopped. Readiness fails when a database does not answer, until the job worker's first claim reaches the queue, and whenever its last claim failed, so a rollout of workers that cannot reach the queue stops. While every slot runs a job, the worker claims nothing, and readiness keeps the answer of its last claim until a slot frees, within the longest job's timeout:
 
   ```yaml
       spec:

@@ -9,7 +9,7 @@ src/modules.rs         which adapter implements each port (Modules::postgres, Mo
                        and what each module declares: migrations(), catalog(), feature_catalog(), job_catalog()
 src/bridges/           one module's port, answered with another module's contract
 src/app.rs             HTTP router, middleware
-src/health.rs          the health probes, for serve and for work (APP_HEALTH_PORT), and each worker loop's Heartbeat
+src/health.rs          the health probes, for serve and for work (APP_HEALTH_PORT), and the Heartbeat of the job and notification workers
 src/auth.rs            middleware: access token and address -> kernel::Actor for each request
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
 src/graphql.rs         the GraphQL schema, merged from every module

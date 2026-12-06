@@ -348,10 +348,11 @@ async fn stop_workers(workers: Vec<(&'static str, JoinHandle<()>)>) -> anyhow::R
 
 /// Runs the background workers until Ctrl-C or SIGTERM, and with
 /// `APP_HEALTH_PORT`, answers the health probes on that port, and nothing
-/// else: liveness fails when a worker is stuck or has ended, readiness when
-/// a database does not answer, or the job worker has not reached its queue
-/// yet or could not the last time it tried. Readiness answers 503 from the
-/// signal on, and the probes are answered until the workers have stopped.
+/// else: liveness fails when the job worker or the notification worker is
+/// stuck or has ended, readiness when a database does not answer, or the
+/// job worker has not reached its queue yet or could not the last time it
+/// tried. Readiness answers 503 from the signal on, and the probes are
+/// answered until the workers have stopped.
 async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyhow::Result<()> {
     // Bound before the workers start, so that a port in use stops the
     // command before it claims anything.
