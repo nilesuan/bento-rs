@@ -166,9 +166,9 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
   A project made from an earlier commit:
   - Copies `ProviderSettings` and the `ProviderSignIn` changes in `modules/identity/application/src/provider.rs`: add the `settings: ProviderSettings` field, have `ProviderSignIn::new(ports, settings)` accept and store it, and copy the confirmation check in `first_call`. Pass the settings through `IdentityUseCases::with_provider` and `Authenticate::with_provider` to the constructor, and copy the `pub use provider::ProviderSettings;` re-export in `modules/identity/application/src/lib.rs`.
-  - Copies the claim parsing in `OidcTokens::read` (`modules/identity/infrastructure/src/oidc.rs`), the `email_always_verified` field in `OidcConfig`, and the line that reads it in `Config::from_lookup`: `email_always_verified: env.flag("AUTH_OIDC_EMAIL_ALWAYS_VERIFIED")?` (`shared/platform/src/config.rs`).
-  - Changes `Authentication::Provider` to the struct variant `{ tokens, sign_in }` in `server/src/modules.rs`. Copy the construction in `Settings::from_config` and replace the tuple construction in `Settings::with_provider` with `with_provider_trusted`, which constructs the struct variant. Match the struct variant in `Modules::build` and pass `sign_in` to `IdentityUseCases::with_provider`.
-  - Updates `ProviderHarness::new` in `modules/identity/application/src/testing.rs` to delegate to `with_settings(ProviderSettings::default())`, and passes the settings to `IdentityUseCases::with_provider` from `with_settings`.
+  - Copies the claim parsing in `OidcTokens::read` (`modules/identity/infrastructure/src/oidc.rs`), the `email_always_verified` field in `OidcConfig`, and the line that reads it in `Config::from_lookup`: `email_always_verified: env.flag("AUTH_OIDC_EMAIL_ALWAYS_VERIFIED")?` (`shared/platform/src/config.rs`), without which the setting is ignored.
+  - Changes `Authentication::Provider` to the struct variant `{ tokens, sign_in }` in `server/src/modules.rs`. Copy the construction in `Settings::from_config` and replace the tuple construction in `Settings::with_provider` with `with_provider_trusted`, which constructs the struct variant. Match the struct variant in `Modules::wire` and pass `sign_in` to `IdentityUseCases::with_provider`.
+  - Adds `ProviderHarness::with_settings` in `modules/identity/application/src/testing.rs`, which passes its settings to `IdentityUseCases::with_provider`, and has `ProviderHarness::new` call it with `ProviderSettings::default()`.
 
 ### Required action
 
