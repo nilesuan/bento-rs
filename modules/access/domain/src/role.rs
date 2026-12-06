@@ -1,6 +1,9 @@
 use std::fmt;
 
-use crate::{AccessError, PolicyName, RoleId, id::built_in_id, policy::check_description};
+use crate::{
+    AccessError, PolicyName, RoleId, Synced, built_in::is_newer, id::built_in_id,
+    policy::check_description,
+};
 
 /// A role's name: lower-case letters, digits and underscores, starting with
 /// a letter, at most 63 characters. Matches the check in the migration.
@@ -70,6 +73,10 @@ pub struct Role {
     name: RoleName,
     description: String,
     built_in: bool,
+    /// The revision of the built-ins that last wrote it: none for a role an
+    /// admin made, or one written before revisions were recorded. A role
+    /// that a revision retired keeps it.
+    built_in_revision: Option<u32>,
     policies: Vec<PolicyName>,
 }
 
@@ -86,18 +93,21 @@ impl Role {
             name,
             description: description.to_owned(),
             built_in: false,
+            built_in_revision: None,
             policies: Vec::new(),
         })
     }
 
-    /// A role that ships with the code. Its id comes from its name, so
-    /// that it is the same wherever it is installed.
-    pub fn built_in(name: RoleName, description: &str) -> Self {
+    /// A role that ships with the code, as `revision` of the built-ins has
+    /// it. Its id comes from its name, so that it is the same wherever it
+    /// is installed.
+    pub fn built_in(name: RoleName, description: &str, revision: u32) -> Self {
         Self {
             id: RoleId::from_uuid(built_in_id("role", name.as_str())),
             name,
             description: description.to_owned(),
             built_in: true,
+            built_in_revision: Some(revision),
             policies: Vec::new(),
         }
     }
@@ -108,6 +118,7 @@ impl Role {
         name: RoleName,
         description: String,
         built_in: bool,
+        built_in_revision: Option<u32>,
         mut policies: Vec<PolicyName>,
     ) -> Self {
         policies.sort();
@@ -117,6 +128,7 @@ impl Role {
             name,
             description,
             built_in,
+            built_in_revision,
             policies,
         }
     }
@@ -131,9 +143,14 @@ impl Role {
         Ok(())
     }
 
-    /// Marks the role built in (it ships with the code) or not, with the
-    /// code's description. Returns whether anything changed.
-    pub fn sync_built_in(&mut self, built_in: Option<&str>) -> bool {
+    /// Marks the role built in, with the description that `revision` of
+    /// the built-ins ships, or not built in, for a role that it retires.
+    /// Unless a later revision wrote it: an older build, during a rollout
+    /// or after a rollback, leaves what a newer one wrote as it is.
+    pub fn sync_built_in(&mut self, built_in: Option<&str>, revision: u32) -> Synced {
+        if is_newer(self.built_in_revision, revision) {
+            return Synced::Newer;
+        }
         let before = (self.built_in, self.description.clone());
         match built_in {
             Some(description) => {
@@ -142,7 +159,15 @@ impl Role {
             }
             None => self.built_in = false,
         }
-        before != (self.built_in, self.description.clone())
+        let stamped = self.built_in_revision != Some(revision);
+        self.built_in_revision = Some(revision);
+        if before != (self.built_in, self.description.clone()) {
+            Synced::Changed
+        } else if stamped {
+            Synced::Stamped
+        } else {
+            Synced::Unchanged
+        }
     }
 
     pub fn id(&self) -> RoleId {
@@ -159,6 +184,12 @@ impl Role {
 
     pub fn is_built_in(&self) -> bool {
         self.built_in
+    }
+
+    /// The revision of the built-ins that last wrote it: none for a role an
+    /// admin made, or one written before revisions were recorded.
+    pub fn built_in_revision(&self) -> Option<u32> {
+        self.built_in_revision
     }
 
     /// The policies attached to the role, by name. Attach and detach them
@@ -213,9 +244,9 @@ mod tests {
     #[test]
     fn a_built_in_role_has_the_same_id_wherever_it_is_installed() {
         let name = || RoleName::parse("support").unwrap();
-        let built_in = Role::built_in(name(), "Support staff.");
+        let built_in = Role::built_in(name(), "Support staff.", 1);
 
-        assert_eq!(built_in.id(), Role::built_in(name(), "Anything").id());
+        assert_eq!(built_in.id(), Role::built_in(name(), "Anything", 2).id());
         assert_ne!(
             Role::create(name(), "").unwrap().id(),
             Role::create(name(), "").unwrap().id()
@@ -224,12 +255,29 @@ mod tests {
 
     #[test]
     fn built_in_roles_keep_their_description() {
-        let mut role = Role::built_in(RoleName::parse("support").unwrap(), "Support staff.");
+        let mut role = Role::built_in(RoleName::parse("support").unwrap(), "Support staff.", 1);
         assert_eq!(role.describe("Anything"), Err(AccessError::BuiltInRole));
 
-        assert!(!role.sync_built_in(Some("Support staff.")));
-        assert!(role.sync_built_in(None));
+        assert_eq!(
+            role.sync_built_in(Some("Support staff."), 1),
+            Synced::Unchanged
+        );
+        assert_eq!(role.sync_built_in(None, 1), Synced::Changed);
         role.describe("Now ours").unwrap();
         assert_eq!(role.description(), "Now ours");
+    }
+
+    /// A role that revision 3 retired, which revision 2 ships: the older
+    /// build leaves it an ordinary role, and a later one stamps it.
+    #[test]
+    fn an_older_revision_of_the_built_ins_leaves_a_role_a_later_one_retired() {
+        let mut role = Role::built_in(RoleName::parse("auditor").unwrap(), "Reads logs.", 2);
+        assert_eq!(role.sync_built_in(None, 3), Synced::Changed);
+
+        assert_eq!(role.sync_built_in(Some("Reads logs."), 2), Synced::Newer);
+        assert!(!role.is_built_in());
+        assert_eq!(role.built_in_revision(), Some(3));
+        assert_eq!(role.sync_built_in(None, 4), Synced::Stamped);
+        assert_eq!(role.built_in_revision(), Some(4));
     }
 }

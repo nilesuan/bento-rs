@@ -139,11 +139,21 @@ mod testing {
 
         /// The use cases, with the clock at `now`.
         pub fn at(&self, now: DateTime<Utc>) -> JobsUseCases {
+            self.with_kinds(now, &[DELETE_CONTENT, SEND_RECEIPT, ERASE_USER_DATA])
+        }
+
+        /// The use cases of a release that also knows `kind`, such as a
+        /// newer one, with the clock at `now`.
+        pub fn knowing(&self, now: DateTime<Utc>, kind: JobKind) -> JobsUseCases {
+            self.with_kinds(now, &[DELETE_CONTENT, SEND_RECEIPT, ERASE_USER_DATA, kind])
+        }
+
+        fn with_kinds(&self, now: DateTime<Utc>, kinds: &[JobKind]) -> JobsUseCases {
             JobsUseCases::new(
                 self.authorizer.clone(),
                 self.queue.clone(),
                 self.dead.clone(),
-                JobCatalog::new([DELETE_CONTENT, SEND_RECEIPT, ERASE_USER_DATA]).unwrap(),
+                JobCatalog::new(kinds.iter().copied()).unwrap(),
                 Arc::new(FixedClock(now)),
                 TimeDelta::days(90),
             )

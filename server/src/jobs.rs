@@ -348,7 +348,7 @@ mod tests {
 
     use chrono::DateTime;
     use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue};
-    use kernel::{Actor, PageRequest, SystemClock, testing::FakeAuthorizer};
+    use kernel::{Actor, Clock, FixedClock, PageRequest, SystemClock, testing::FakeAuthorizer};
     use opentelemetry::{
         metrics::MeterProvider as _,
         trace::{SpanKind, TracerProvider as _},
@@ -516,6 +516,56 @@ mod tests {
             handlers.check(&catalog).is_err(),
             "tests:Panics is not declared"
         );
+    }
+
+    /// During a rollout, the workers of two releases share the queue. The
+    /// older one leaves a job of a kind that only the newer one declares,
+    /// and the newer one runs it.
+    #[tokio::test]
+    async fn an_older_worker_leaves_a_newer_kinds_job_to_a_newer_worker() {
+        const NEW: JobKind = JobKind::new("tests:New");
+        let _traced = traced();
+        let queue = Arc::new(InMemoryJobQueue::default());
+        let dead = Arc::new(InMemoryDeadJobRepository::default());
+        let now = SystemClock.now();
+        let release = |kinds: &[JobKind], handler: Arc<Counted>, at| {
+            let jobs = JobsUseCases::new(
+                Arc::new(FakeAuthorizer::allow_all()),
+                queue.clone(),
+                dead.clone(),
+                JobCatalog::new(kinds.iter().copied()).unwrap(),
+                Arc::new(FixedClock(at)),
+                chrono::TimeDelta::days(90),
+            );
+            let mut handlers = Handlers::default();
+            let handlers_of = kinds
+                .iter()
+                .map(|kind| (*kind, handler.clone() as Arc<dyn JobHandler>));
+            handlers.add(handlers_of).unwrap();
+            let worker = Worker::new(&jobs, handlers, NonZeroU32::new(4).unwrap());
+            (jobs, worker)
+        };
+        let (older_ran, newer_ran) = (Arc::new(Counted::default()), Arc::new(Counted::default()));
+        let (_, older) = release(&[WORKS], older_ran.clone(), now);
+        let (newer, _) = release(&[WORKS, NEW], newer_ran.clone(), now);
+        TracedJobs::new(newer.enqueue_job.clone())
+            .enqueue(NewJob::new(NEW, &()).unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(older.run_due().await, 0, "left for a newer worker");
+        let later = now + chrono::TimeDelta::seconds(15);
+        let (newer, newer_worker) = release(&[WORKS, NEW], newer_ran.clone(), later);
+        assert_eq!(newer_worker.run_due().await, 1);
+
+        assert_eq!(older_ran.done.load(Ordering::SeqCst), 0);
+        assert_eq!(newer_ran.done.load(Ordering::SeqCst), 1);
+        let dead = newer
+            .list_dead_jobs
+            .execute(&Actor::system(), None, PageRequest::default())
+            .await
+            .unwrap();
+        assert!(dead.items().is_empty(), "{dead:?}");
     }
 
     #[tokio::test]

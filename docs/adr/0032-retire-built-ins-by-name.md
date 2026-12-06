@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-06
 - Amends [0009](0009-access-module.md)
+- Amended by [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md): each built-in records the revision of the built-ins that wrote it, and a build leaves what a later revision wrote as it is
 
 ## Context
 

@@ -10,7 +10,7 @@
 
 mod support;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use jobs_domain::{ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob};
 use jobs_infrastructure::{
     InMemoryDeadJobRepository, InMemoryJobQueue, PgDeadJobRepository, PgJobQueue,
@@ -42,6 +42,9 @@ mod queue {
             a_job_given_back_is_due_again_at_its_time_with_its_error,
             a_job_whose_lease_runs_out_is_claimed_again,
             a_job_given_back_late_is_not_lost,
+            a_job_passed_over_is_due_again_at_its_time_untried,
+            a_job_given_back_forgets_that_it_was_passed_over,
+            a_job_passed_over_late_is_not_lost,
             pushing_a_job_again_does_not_fail,
             claims_made_at_once_take_every_job,
         ];
@@ -342,6 +345,96 @@ mod queue {
             .retry(&current, queue.now(), "the store did not answer")
             .await
             .expect("retry");
+
+        let again = queue.claim_all(2, 10).await;
+        assert!(!again.is_empty(), "claimed again");
+        assert_eq!(ids(&again), HashSet::from([job.id()]));
+    }
+
+    /// When a worker first passed a job over: to the millisecond, which
+    /// every queue keeps exactly.
+    fn passed_over_at(queue: &Queue) -> DateTime<Utc> {
+        queue.now().trunc_subsecs(3) - TimeDelta::minutes(1)
+    }
+
+    /// A worker that does not know the job's kind gives it back for one that
+    /// does: its claim was no try.
+    async fn a_job_passed_over_is_due_again_at_its_time_untried(queue: &Queue) {
+        queue.push(&job_at(queue.now())).await;
+        let first = queue.claim_one().await;
+        queue
+            .queue
+            .retry(&first, queue.now(), "the store did not answer")
+            .await
+            .expect("retry");
+        let second = queue.claim_one_returned().await;
+        assert_eq!(second.job().passed_over_at(), None);
+        let since = passed_over_at(queue);
+
+        queue
+            .queue
+            .pass_over(&second, queue.now() + WAIT, since)
+            .await
+            .expect("pass over");
+
+        assert!(queue.claim(10).await.is_empty(), "not due yet");
+        queue.wait(WAIT).await;
+        let third = queue.claim_one().await;
+        assert_eq!(third.job().id(), first.job().id());
+        assert_eq!(
+            (third.job().attempts(), third.job().last_error()),
+            (2, Some("the store did not answer")),
+            "the first try, and this one: passing it over was none"
+        );
+        assert_eq!(third.job().passed_over_at(), Some(since));
+        assert_eq!(third.job().trace(), first.job().trace());
+    }
+
+    /// A worker that knows the job's kind has tried it.
+    async fn a_job_given_back_forgets_that_it_was_passed_over(queue: &Queue) {
+        queue.push(&job_at(queue.now())).await;
+        let passed = queue.claim_one().await;
+        queue
+            .queue
+            .pass_over(&passed, queue.now(), passed_over_at(queue))
+            .await
+            .expect("pass over");
+        let tried = queue.claim_one_returned().await;
+        assert_eq!(tried.job().attempts(), 1);
+
+        queue
+            .queue
+            .retry(&tried, queue.now(), "the store did not answer")
+            .await
+            .expect("retry");
+
+        let again = queue.claim_one_returned().await;
+        assert_eq!(
+            (again.job().attempts(), again.job().passed_over_at()),
+            (2, None)
+        );
+    }
+
+    async fn a_job_passed_over_late_is_not_lost(queue: &Queue) {
+        let job = job_at(queue.now());
+        queue.push(&job).await;
+        let late = queue.claim_one().await;
+        queue.wait(LEASE).await;
+        let current = queue.claim_one_returned().await;
+
+        // The first worker passes the job over after its lease ran out, then
+        // the worker that holds it now does too.
+        let since = passed_over_at(queue);
+        queue
+            .queue
+            .pass_over(&late, queue.now(), since)
+            .await
+            .expect("late pass over");
+        queue
+            .queue
+            .pass_over(&current, queue.now(), since)
+            .await
+            .expect("pass over");
 
         let again = queue.claim_all(2, 10).await;
         assert!(!again.is_empty(), "claimed again");
