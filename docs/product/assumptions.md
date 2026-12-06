@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-05 |
+| Last reviewed | 2026-12-06 |
 | Review trigger | At each release decision, when a project is created from the template, and when new evidence arrives |
 | Related work | [Product brief](product-brief.md), [PRD](prd.md), [risks](risks.md), [ADR index](../adr/README.md) |
 
@@ -26,7 +26,7 @@ These are the beliefs that the template's shape depends on. They were chosen by 
 | ASM-04 | Postgres is an acceptable default for every module, the job queue included | Postgres adapters are the defaults; other adapters are opt-in | Projects start on other stores and carry Postgres they do not use | None beyond the design | Medium | Maintainer | Unverified |
 | ASM-05 | Swapping an adapter needs no change in the modules | Ports with one contract suite per port | Changing a store or broker means changing modules | Contract suites pass for every adapter: blob stores, job queues, the cache ([testing](../testing.md)) | High | Maintainer | Supported within stated limits |
 | ASM-06 | Projects need both REST and GraphQL | Both are served over the same use cases | The cost of two surfaces with no need for one | The maintainer's request; no other user asked | Medium | Maintainer | Unverified |
-| ASM-07 | Each project adds what the template leaves out, such as rate limiting and CORS, before it faces the internet | They are listed as not included rather than built ([architecture](../architecture.md#not-included-yet)) | Sign-in and sign-up can be attacked by guessing, or browsers are refused | Documented; nothing enforces it | Low | The project | Unverified |
+| ASM-07 | Each project adds what the template leaves out, such as limits on the rest of the API, and sets what it must, such as `APP_CLIENT_IP_HEADER` behind its proxy and its web apps' origins for CORS, before it faces the internet | Limits on the rest of the API are listed as not included ([architecture](../architecture.md#not-included-yet)). Since #42 the template limits the account flows and the token endpoint ([ADR 0038](../adr/0038-limit-attempts.md)), and since #41 CORS is a setting, off by default | The rest of the API takes as many requests as reach it; behind a proxy without `APP_CLIENT_IP_HEADER`, every caller shares the proxy's attempt limits; browsers on other origins are refused | Documented; nothing enforces it | Low | The project | Unverified |
 | ASM-08 | A project rarely needs changes from the template after it was created | A template, copied once, rather than a library or framework to upgrade | Fixes, security fixes included, do not reach the projects made earlier; there is no update path | None | Low | Maintainer | Unverified |
 | ASM-09 | RabbitMQ 4.4 or later is available where a project wants RabbitMQ | The RabbitMQ adapter needs 4.4 or later ([ADR 0021](../adr/0021-jobs-on-rabbitmq.md)) | The adapter cannot be used on that broker; jobs wait in Postgres or SQS instead | 4.4 was released in October 2026; managed brokers may lag | Medium | The project | Unverified |
 
@@ -35,7 +35,7 @@ These are the beliefs that the template's shape depends on. They were chosen by 
 | Assumption ID | Cheapest useful test | Pass or decision criterion | Needed participants or data | Due | Evidence result |
 |---|---|---|---|---|---|
 | ASM-08 | When a template fix lands after a project was created, record what it took to port it | To be set by the maintainer before the first such fix | The first project made from the template | First template fix after the first project | NOT RUN |
-| ASM-07 | Check the first deployed project for rate limiting and CORS before it is exposed | Both are in place before exposure | The first project's production readiness review | Before the first project faces the internet | NOT RUN |
+| ASM-07 | Check the first deployed project for limits on the rest of the API, `APP_CLIENT_IP_HEADER` behind its proxy and its CORS origins before it is exposed | Each is in place before exposure, or not needed | The first project's production readiness review | Before the first project faces the internet | NOT RUN |
 | ASM-01, ASM-02 | Build the first project on the template; record where module boundaries or bridges got in the way | To be set by the maintainer | The first project's pull requests | Three months into the first project | NOT RUN |
 | ASM-03 | Count review rounds and structural rework on agent pull requests | To be set by the maintainer | The pull requests of the next release | Next release | NOT RUN |
 | ASM-04, ASM-06 | Record which adapters and which API style each new project keeps | No decision until two projects exist | Projects made from the template | Second project | NOT RUN |
@@ -43,7 +43,7 @@ These are the beliefs that the template's shape depends on. They were chosen by 
 
 ## Prioritization
 
-ASM-08 and ASM-07 come first. If either is false, a security problem can reach a running service: an unpatched project, or one exposed without rate limiting. Neither has any evidence. ASM-01 and ASM-02 come next, because a wrong architecture is expensive to change once projects build on it, but they can only be tested by a real project. ASM-05 is the best supported, since the contract suites test it on every change.
+ASM-08 and ASM-07 come first. If either is false, a security problem can reach a running service: an unpatched project, or one exposed with the rest of its API unlimited, or its attempt limits shared by every caller. Neither has any evidence. ASM-01 and ASM-02 come next, because a wrong architecture is expensive to change once projects build on it, but they can only be tested by a real project. ASM-05 is the best supported, since the contract suites test it on every change.
 
 ## Decisions and follow-up
 
