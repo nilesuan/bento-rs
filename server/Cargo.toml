@@ -72,7 +72,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
-http-body-util.workspace = true
+# `channel`: a request body that never ends, to run out the request's time.
+http-body-util = { workspace = true, features = ["channel"] }
 identity-infrastructure = { workspace = true, features = ["testing"] }
 kernel = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
