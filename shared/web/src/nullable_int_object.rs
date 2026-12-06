@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -42,7 +42,7 @@ impl Extension for NullableIntPropagation {
         let mut response = next.run_with_data(ctx, operation_name, data).await;
         // async-graphql can retain data from another occurrence of the same
         // response key when one occurrence (or list element) resolves to null.
-        for path in paths.lock().expect("failed Int path lock").iter() {
+        for path in paths.lock().unwrap_or_else(PoisonError::into_inner).iter() {
             null_at(&mut response.data, path);
         }
         response
@@ -141,7 +141,7 @@ impl<T: ContainerType> ContainerType for IntFields<'_, T> {
             {
                 paths
                     .lock()
-                    .expect("failed Int path lock")
+                    .unwrap_or_else(PoisonError::into_inner)
                     .push(parent.to_vec());
             }
         }
