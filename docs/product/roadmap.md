@@ -63,7 +63,7 @@ No date on this page is a commitment. The order of Next and Later is a forecast,
 |---|---|---|---|---|
 | 2026-12-05 | Roadmap created from the requests so far and the "not included" list | Pull request #16 | Maintainer | Pull request #16 |
 | 2026-12-06 | Rate limiting, CORS, retention, the record of access changes, erasure and safe rollouts moved to Now; the outbox move and the telemetry questions set for 0.2.0 | The maintainer's decisions on the [known issues](known-issues.md#risk-decision) and the [PRD's questions](prd.md#open-questions-and-decision) | Maintainer | #35 |
-| 2026-12-06 | The OpenAPI document's approach chosen: generated with utoipa, committed and checked in CI like the GraphQL schema, with a check for breaking changes. It stays in Next | The maintainer's request; [KI-08](known-issues.md) | Maintainer | PR_NUMBER |
+| 2026-12-06 | The OpenAPI document's approach chosen: generated with utoipa, committed and checked in CI like the GraphQL schema, with a check for breaking changes. It stays in Next | The maintainer's request; [KI-08](known-issues.md) | Maintainer | #48 |
 
 ## Links
 
