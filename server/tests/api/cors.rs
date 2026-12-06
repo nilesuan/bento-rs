@@ -174,3 +174,32 @@ async fn without_origins_there_is_no_cors() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_listed_origin_can_read_retry_after_on_a_rate_limit_refusal() {
+    let app = TestApp::with_cors(&[APP]).await;
+    let uri = "/api/v1/auth/request-password-reset";
+    let headers = [
+        (header::ORIGIN, APP.to_owned()),
+        (header::CONTENT_TYPE, "application/json".to_owned()),
+    ];
+    for status in [StatusCode::ACCEPTED; 3]
+        .into_iter()
+        .chain([StatusCode::TOO_MANY_REQUESTS])
+    {
+        let body = Body::from(r#"{"email":"ada@example.com"}"#);
+        let response = app.send_raw(Method::POST, uri, body, &headers).await;
+        assert_eq!(response.status, status, "{response:?}");
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            assert_eq!(
+                header(&response, &header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                Some(APP)
+            );
+            assert!(header(&response, &header::RETRY_AFTER).is_some());
+            assert!(
+                names(&response, &header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                    .contains(&"retry-after".to_owned())
+            );
+        }
+    }
+}

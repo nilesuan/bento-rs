@@ -2613,7 +2613,9 @@ dependencies = [
  "identity-application",
  "kernel",
  "serde",
+ "serde_json",
  "serde_urlencoded",
+ "tokio",
  "uuid",
  "web",
 ]
@@ -2650,6 +2652,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "getrandom 0.4.3",
+ "hmac 0.13.0",
  "kernel",
  "sha2 0.11.3",
  "thiserror",

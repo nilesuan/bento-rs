@@ -1,0 +1,233 @@
+//! The identity module's limits on attempts (ADR 0038): what the settings
+//! say, where the counts are kept, and the metric of what they refuse.
+
+use std::sync::Arc;
+
+use anyhow::Context;
+use async_trait::async_trait;
+use chrono::TimeDelta;
+use identity_application::{AttemptLimits, FlowLimits};
+use identity_domain::{Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter, Limit};
+use identity_infrastructure::{InMemoryAttemptLimiter, RedisAttemptLimiter};
+use kernel::AppError;
+use opentelemetry::{
+    KeyValue, global,
+    metrics::{Counter, Meter},
+};
+use platform::{cache::RedisCache, config::AttemptLimitsConfig};
+
+/// The longest `AUTH_LIMIT_WINDOW_SECS` may be: a day. A count lasts its
+/// window, so a longer one would lock a real user out for longer than a
+/// person waits.
+const MAX_WINDOW: TimeDelta = TimeDelta::days(1);
+
+/// The limits `config` sets, with keys derived from `jwt_secret`, which
+/// every instance shares, so that each makes the same keys.
+pub fn attempt_limits(
+    config: &AttemptLimitsConfig,
+    jwt_secret: &str,
+) -> anyhow::Result<AttemptLimits> {
+    let window = TimeDelta::from_std(config.window)
+        .ok()
+        .filter(|window| *window >= TimeDelta::seconds(1) && *window <= MAX_WINDOW)
+        .with_context(|| {
+            format!(
+                "AUTH_LIMIT_WINDOW_SECS must be 1 to {}: a caller past a limit waits until the \
+                 window ends",
+                MAX_WINDOW.num_seconds()
+            )
+        })?;
+    let limit = |max| std::num::NonZeroU32::new(max).map(|max| Limit { max, window });
+    let limits = |per_address, per_account| FlowLimits {
+        per_address: limit(per_address),
+        per_account: limit(per_account),
+    };
+    Ok(AttemptLimits {
+        sign_in: limits(config.sign_in_per_address, config.sign_in_per_email),
+        sign_up: limits(config.sign_up_per_address, 0),
+        password_reset: limits(
+            config.password_reset_per_address,
+            config.password_reset_per_email,
+        ),
+        email_verification: limits(
+            config.verification_per_address,
+            config.verification_per_user,
+        ),
+        client_credentials: limits(config.token_per_address, 0),
+        ..AttemptLimits::unlimited(AttemptKeys::derived_from(jwt_secret.as_bytes()))
+    })
+}
+
+/// Where the counts are kept: on the identity module's cache server, which
+/// every instance shares, or in this process's memory when there is none.
+pub fn attempt_limiter(cache_server: Option<RedisCache>) -> Arc<dyn AttemptLimiter> {
+    match cache_server {
+        Some(server) => Arc::new(RedisAttemptLimiter::new(server)),
+        None => {
+            tracing::info!(
+                "attempts at signing in, signing up, asking for emails and for tokens are \
+                 counted in this process: with more than one instance, each counts its own, \
+                 so set CACHE_URL or IDENTITY_CACHE_URL"
+            );
+            Arc::new(InMemoryAttemptLimiter::default())
+        }
+    }
+}
+
+/// An [`AttemptLimiter`] that counts what it refuses, by flow: the
+/// `identity.attempts.refused` metric. Never the address or the account.
+pub struct CountedAttempts {
+    inner: Arc<dyn AttemptLimiter>,
+    refused: Counter<u64>,
+}
+
+impl CountedAttempts {
+    pub fn new(inner: Arc<dyn AttemptLimiter>) -> Self {
+        Self::with_meter(inner, &global::meter(env!("CARGO_PKG_NAME")))
+    }
+
+    fn with_meter(inner: Arc<dyn AttemptLimiter>, meter: &Meter) -> Self {
+        Self {
+            inner,
+            refused: meter
+                .u64_counter("identity.attempts.refused")
+                .with_unit("{attempt}")
+                .with_description(
+                    "Attempts refused past their limits, by flow: sign_in, sign_up, \
+                     password_reset, email_verification or client_credentials.",
+                )
+                .build(),
+        }
+    }
+}
+
+#[async_trait]
+impl AttemptLimiter for CountedAttempts {
+    async fn attempt(
+        &self,
+        flow: AttemptFlow,
+        limits: &[AttemptLimit],
+    ) -> Result<Attempt, AppError> {
+        let attempt = self.inner.attempt(flow, limits).await?;
+        if let Attempt::Refused { .. } = attempt {
+            self.refused.add(1, &[KeyValue::new("flow", flow.name())]);
+        }
+        Ok(attempt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry_sdk::metrics::{
+        InMemoryMetricExporter, SdkMeterProvider,
+        data::{AggregatedMetrics, MetricData},
+    };
+    use uuid::Uuid;
+
+    use super::*;
+
+    #[test]
+    fn the_settings_become_limits_and_zero_none() {
+        let config = AttemptLimitsConfig {
+            sign_in_per_address: 0,
+            ..AttemptLimitsConfig::default()
+        };
+
+        let limits = attempt_limits(&config, "a secret").unwrap();
+
+        let window = TimeDelta::minutes(15);
+        let limit = |max| {
+            Some(Limit {
+                max: std::num::NonZeroU32::new(max).unwrap(),
+                window,
+            })
+        };
+        assert_eq!(limits.sign_in.per_address, None);
+        assert_eq!(limits.sign_in.per_account, limit(10));
+        assert_eq!(limits.sign_up.per_address, limit(20));
+        assert_eq!(limits.sign_up.per_account, None);
+        assert_eq!(limits.password_reset.per_account, limit(3));
+        assert_eq!(limits.email_verification.per_account, limit(3));
+        assert_eq!(limits.client_credentials.per_address, limit(300));
+        assert_eq!(limits.client_credentials.per_account, None);
+        let id = Uuid::now_v7();
+        assert_eq!(
+            limits.keys.principal(AttemptFlow::SignIn, id),
+            attempt_limits(&config, "a secret")
+                .unwrap()
+                .keys
+                .principal(AttemptFlow::SignIn, id),
+            "every instance with the secret makes the same keys"
+        );
+    }
+
+    #[test]
+    fn a_window_is_a_second_to_a_day() {
+        for secs in [0, 86_401] {
+            let config = AttemptLimitsConfig {
+                window: Duration::from_secs(secs),
+                ..AttemptLimitsConfig::default()
+            };
+            let err = attempt_limits(&config, "a secret").unwrap_err();
+            assert!(err.to_string().contains("AUTH_LIMIT_WINDOW_SECS"), "{err}");
+        }
+        for secs in [1, 86_400] {
+            let config = AttemptLimitsConfig {
+                window: Duration::from_secs(secs),
+                ..AttemptLimitsConfig::default()
+            };
+            assert!(attempt_limits(&config, "a secret").is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn refusals_are_counted_by_flow() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let limiter = CountedAttempts::with_meter(
+            Arc::new(InMemoryAttemptLimiter::default()),
+            &provider.meter("test"),
+        );
+        let once = [AttemptLimit {
+            key: AttemptKeys::derived_from(b"a secret")
+                .principal(AttemptFlow::PasswordReset, Uuid::now_v7()),
+            limit: Limit {
+                max: std::num::NonZeroU32::MIN,
+                window: TimeDelta::minutes(1),
+            },
+        }];
+
+        for _ in 0..3 {
+            limiter
+                .attempt(AttemptFlow::PasswordReset, &once)
+                .await
+                .unwrap();
+        }
+        provider.force_flush().unwrap();
+
+        let mut counts = Vec::new();
+        for resource in exporter.get_finished_metrics().unwrap() {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    assert_eq!(metric.name(), "identity.attempts.refused");
+                    let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+                        panic!("not a sum: {metric:?}");
+                    };
+                    for point in sum.data_points() {
+                        let attributes: Vec<_> = point
+                            .attributes()
+                            .map(|kv| format!("{}={}", kv.key, kv.value))
+                            .collect();
+                        counts.push((attributes.join(","), point.value()));
+                    }
+                }
+            }
+        }
+        assert_eq!(counts, [("flow=password_reset".to_owned(), 2)]);
+    }
+}

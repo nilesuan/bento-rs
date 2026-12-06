@@ -1,4 +1,4 @@
-use std::{error::Error as StdError, fmt};
+use std::{error::Error as StdError, fmt, time::Duration};
 
 /// What went wrong, in terms every transport can translate. `shared/web`
 /// maps each kind to an HTTP status and a GraphQL error code.
@@ -17,6 +17,10 @@ pub enum ErrorKind {
     Unauthorized,
     /// The caller may not do this. HTTP 403, GraphQL `FORBIDDEN`.
     Forbidden,
+    /// The caller has tried too often, and must wait: the error says how
+    /// long, in [`AppError::retry_after`]. HTTP 429 with `Retry-After`,
+    /// GraphQL `TOO_MANY_REQUESTS` with `retryAfter`.
+    TooManyRequests,
     /// A bug or an infrastructure failure. HTTP 500, GraphQL
     /// `INTERNAL_SERVER_ERROR`. Details are logged, never sent to the caller.
     Internal,
@@ -33,6 +37,9 @@ pub struct AppError {
     kind: ErrorKind,
     code: &'static str,
     message: String,
+    /// How long a caller refused with [`ErrorKind::TooManyRequests`] must
+    /// wait before it tries again.
+    retry_after: Option<Duration>,
     source: Option<Box<dyn StdError + Send + Sync>>,
 }
 
@@ -42,6 +49,7 @@ impl AppError {
             kind,
             code,
             message: message.into(),
+            retry_after: None,
             source: None,
         }
     }
@@ -70,6 +78,19 @@ impl AppError {
         Self::new(ErrorKind::Forbidden, code, message)
     }
 
+    /// The caller has tried too often, and may try again `retry_after`
+    /// from now.
+    pub fn too_many_requests(
+        code: &'static str,
+        message: impl Into<String>,
+        retry_after: Duration,
+    ) -> Self {
+        Self {
+            retry_after: Some(retry_after),
+            ..Self::new(ErrorKind::TooManyRequests, code, message)
+        }
+    }
+
     /// An unexpected failure (database down, corrupt row, bug). The source is
     /// kept for the logs; the caller only ever sees "internal error".
     pub fn internal(source: impl Into<Box<dyn StdError + Send + Sync>>) -> Self {
@@ -77,6 +98,7 @@ impl AppError {
             kind: ErrorKind::Internal,
             code: "internal",
             message: "internal error".to_owned(),
+            retry_after: None,
             source: Some(source.into()),
         }
     }
@@ -91,6 +113,12 @@ impl AppError {
 
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// How long to wait before trying again: set on
+    /// [`ErrorKind::TooManyRequests`] errors only.
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.retry_after
     }
 }
 
@@ -138,5 +166,16 @@ mod tests {
             ErrorKind::Unauthorized
         );
         assert_eq!(AppError::forbidden("x", "m").kind(), ErrorKind::Forbidden);
+        assert_eq!(AppError::forbidden("x", "m").retry_after(), None);
+    }
+
+    #[test]
+    fn a_caller_that_tried_too_often_is_told_how_long_to_wait() {
+        let wait = Duration::from_secs(90);
+        let err = AppError::too_many_requests("x.too_many", "wait", wait);
+
+        assert_eq!(err.kind(), ErrorKind::TooManyRequests);
+        assert_eq!(err.code(), "x.too_many");
+        assert_eq!(err.retry_after(), Some(wait));
     }
 }

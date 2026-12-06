@@ -1,0 +1,333 @@
+//! The counts of attempts ([`AttemptLimiter`], ADR 0038): in Redis, which
+//! every instance of the server shares ([`RedisAttemptLimiter`]), or in
+//! this process's memory ([`InMemoryAttemptLimiter`]).
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
+
+use async_trait::async_trait;
+use chrono::TimeDelta;
+use identity_domain::{Attempt, AttemptFlow, AttemptKey, AttemptLimit, AttemptLimiter};
+use kernel::AppError;
+use platform::cache::RedisCache;
+
+/// A window in whole milliseconds, at least one.
+fn millis(window: TimeDelta) -> u64 {
+    u64::try_from(window.num_milliseconds()).unwrap_or(0).max(1)
+}
+
+/// A wait of `millis`, at least one millisecond.
+fn wait(millis: u64) -> TimeDelta {
+    TimeDelta::milliseconds(i64::try_from(millis).unwrap_or(i64::MAX).max(1))
+}
+
+/// A key's count, and when its window ends.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    count: u32,
+    ends: Instant,
+}
+
+#[derive(Debug, Default)]
+struct Windows {
+    open: HashMap<AttemptKey, Window>,
+    /// How many keys there may be before the closed windows are dropped.
+    prune_at: usize,
+}
+
+impl Windows {
+    /// The fewest keys worth scanning for closed windows.
+    const MIN_PRUNE: usize = 1024;
+
+    /// The key's window, if it is still open at `now`.
+    fn get(&self, key: &AttemptKey, now: Instant) -> Option<Window> {
+        self.open
+            .get(key)
+            .copied()
+            .filter(|window| window.ends > now)
+    }
+
+    /// Drops the closed windows once there are twice as many keys as after
+    /// the last time: a scan costs, spread over the attempts that grew the
+    /// map, a constant amount each.
+    fn prune(&mut self, now: Instant) {
+        if self.open.len() < self.prune_at.max(Self::MIN_PRUNE) {
+            return;
+        }
+        self.open.retain(|_, window| window.ends > now);
+        self.prune_at = self.open.len() * 2;
+    }
+}
+
+/// [`AttemptLimiter`] in this process's memory, for tests and for a server
+/// that runs as one instance. Each instance counts on its own: with more
+/// than one, a caller gets each limit once per instance.
+///
+/// A restart forgets every count. Windows that have closed are forgotten
+/// as the map grows.
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryAttemptLimiter {
+    windows: Arc<Mutex<Windows>>,
+}
+
+#[async_trait]
+impl AttemptLimiter for InMemoryAttemptLimiter {
+    async fn attempt(
+        &self,
+        _flow: AttemptFlow,
+        limits: &[AttemptLimit],
+    ) -> Result<Attempt, AppError> {
+        let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        windows.prune(now);
+        let full = limits
+            .iter()
+            .filter_map(|limit| {
+                windows
+                    .get(&limit.key, now)
+                    .filter(|window| window.count >= limit.limit.max.get())
+                    .map(|window| window.ends - now)
+            })
+            .max();
+        if let Some(left) = full {
+            let left = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+            return Ok(Attempt::Refused {
+                retry_after: wait(left),
+            });
+        }
+        for limit in limits {
+            let opened = Window {
+                count: 0,
+                ends: now + Duration::from_millis(millis(limit.limit.window)),
+            };
+            let window = windows.get(&limit.key, now).unwrap_or(opened);
+            windows.open.insert(
+                limit.key,
+                Window {
+                    count: window.count.saturating_add(1),
+                    ..window
+                },
+            );
+        }
+        Ok(Attempt::Allowed)
+    }
+}
+
+/// Checks every key, then counts the attempt against each, or against
+/// none: one script, which Redis runs alone, so that attempts made
+/// together on any instance are never allowed past a limit.
+///
+/// `KEYS[i]` counts attempts, `ARGV[2i - 1]` is its most and `ARGV[2i]`
+/// its window in milliseconds. Returns 0 when the attempt is allowed, or
+/// else the milliseconds until every full key allows one again. A key
+/// without an expiry, which only a hand could make, gets one: no count
+/// lasts for good.
+const ATTEMPT: &str = r"
+local wait = 0
+for i, key in ipairs(KEYS) do
+  local count = tonumber(redis.call('GET', key) or '0')
+  if count >= tonumber(ARGV[2 * i - 1]) then
+    local left = redis.call('PTTL', key)
+    if left < 0 then
+      left = tonumber(ARGV[2 * i])
+      redis.call('PEXPIRE', key, left)
+    end
+    -- Zero is a live key on its last millisecond, not an allowed attempt.
+    -- Keep its expiry as it is; only the returned wait needs to be positive.
+    wait = math.max(wait, left, 1)
+  end
+end
+if wait > 0 then
+  return wait
+end
+for i, key in ipairs(KEYS) do
+  redis.call('INCR', key)
+  if redis.call('PTTL', key) < 0 then
+    redis.call('PEXPIRE', key, ARGV[2 * i])
+  end
+end
+return 0
+";
+
+/// [`AttemptLimiter`] in Redis, or a service that speaks its protocol and
+/// runs Lua scripts, which every instance of the server shares: one key
+/// per count, `identity:attempts:<hex>`, holding the count and expiring
+/// with its window. The hex is the [`AttemptKey`], a keyed hash: the
+/// server holds no email or address.
+///
+/// It runs its commands through a [`RedisCache`] built on the server's
+/// writer, as the list of revoked tokens does: within its timeout, and
+/// failing at once while it pauses after a failure. An error is an error,
+/// never an allowed attempt: when the counts cannot be had, the flows they
+/// limit fail (ADR 0038).
+///
+/// A count lost early, by an eviction or a server that lost its data,
+/// only lets its key try again sooner, so the server may evict, unlike
+/// the list of revoked tokens; with `noeviction`, a server out of memory
+/// refuses new counts, and the flows fail until it has room.
+#[derive(Debug, Clone)]
+pub struct RedisAttemptLimiter {
+    server: RedisCache,
+    prefix: String,
+}
+
+impl RedisAttemptLimiter {
+    /// `server` should be built on the writer alone, as
+    /// `platform::resources::ModuleResources::cache_server` is.
+    pub fn new(server: RedisCache) -> Self {
+        Self::with_prefix(server, "identity:attempts")
+    }
+
+    /// The same, with keys that start with `prefix`: counts of their own on
+    /// a server that another one uses, such as each test's.
+    pub fn with_prefix(server: RedisCache, prefix: impl Into<String>) -> Self {
+        Self {
+            server,
+            prefix: prefix.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl AttemptLimiter for RedisAttemptLimiter {
+    async fn attempt(
+        &self,
+        _flow: AttemptFlow,
+        limits: &[AttemptLimit],
+    ) -> Result<Attempt, AppError> {
+        if limits.is_empty() {
+            return Ok(Attempt::Allowed);
+        }
+        let mut command = redis::cmd("EVAL");
+        command.arg(ATTEMPT).arg(limits.len());
+        for limit in limits {
+            command.arg(format!("{}:{}", self.prefix, limit.key.to_hex()));
+        }
+        for limit in limits {
+            command
+                .arg(limit.limit.max.get())
+                .arg(millis(limit.limit.window));
+        }
+        let left: i64 = self.server.command(command).await?;
+        match u64::try_from(left) {
+            Ok(0) => Ok(Attempt::Allowed),
+            Ok(left) => Ok(Attempt::Refused {
+                retry_after: wait(left),
+            }),
+            Err(_) => Err(AppError::internal(format!(
+                "the attempt script answered {left}, not a wait"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use identity_domain::{AttemptKeys, Limit};
+    use uuid::Uuid;
+
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379; run with --include-ignored"]
+    async fn a_full_key_with_zero_ttl_refuses_without_changing_the_window() {
+        let connection = platform::cache::redis_connection("redis://localhost:6379").unwrap();
+        let cache = RedisCache::new("attempt script test", connection.clone(), connection);
+        // Simulate the last millisecond deterministically; a real key may
+        // expire before the script sees it. Any write fails the check.
+        let script = format!(
+            r"
+local redis = {{ call = function(command)
+  if command == 'GET' then return '1' end
+  if command == 'PTTL' then return 0 end
+  error('unexpected write: ' .. command)
+end }}
+{ATTEMPT}"
+        );
+        let mut command = redis::cmd("EVAL");
+        command
+            .arg(script)
+            .arg(1)
+            .arg("test:attempts")
+            .arg(1)
+            .arg(1000);
+
+        let retry_after_ms: i64 = cache.command(command).await.unwrap();
+        assert_eq!(retry_after_ms, 1);
+    }
+
+    #[test]
+    fn a_caller_held_up_at_the_lock_waits_no_longer_than_a_window() {
+        let limiter = InMemoryAttemptLimiter::default();
+        let window = TimeDelta::seconds(10);
+        let limit = AttemptLimit {
+            key: AttemptKeys::derived_from(b"a secret").principal(AttemptFlow::SignIn, Uuid::nil()),
+            limit: Limit {
+                max: NonZeroU32::MIN,
+                window,
+            },
+        };
+        let mut windows = limiter.windows.lock().unwrap();
+        let held_up = {
+            let limiter = limiter.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(limiter.attempt(AttemptFlow::SignIn, &[limit]))
+            })
+        };
+        // Meanwhile, another attempt gets the lock first, and fills a window
+        // that it opens now.
+        std::thread::sleep(Duration::from_millis(200));
+        windows.open.insert(
+            limit.key,
+            Window {
+                count: 1,
+                ends: Instant::now() + Duration::from_secs(10),
+            },
+        );
+        drop(windows);
+
+        let attempt = held_up.join().unwrap().unwrap();
+
+        assert!(
+            matches!(attempt, Attempt::Refused { retry_after } if retry_after <= window),
+            "the wait counts from when the windows are read: {attempt:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_windows_are_forgotten_as_the_map_grows() {
+        let limiter = InMemoryAttemptLimiter::default();
+        let keys = AttemptKeys::derived_from(b"a secret");
+        let brief = |n: u128| AttemptLimit {
+            key: keys.principal(AttemptFlow::SignIn, Uuid::from_u128(n)),
+            limit: Limit {
+                max: NonZeroU32::MIN,
+                window: TimeDelta::milliseconds(1),
+            },
+        };
+        for n in 0..1024 {
+            limiter
+                .attempt(AttemptFlow::SignIn, &[brief(n)])
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        limiter
+            .attempt(AttemptFlow::SignIn, &[brief(1024)])
+            .await
+            .unwrap();
+
+        let windows = limiter.windows.lock().unwrap();
+        assert_eq!(windows.open.len(), 1);
+        assert_eq!(windows.prune_at, 0, "the next scan waits for 1024 keys");
+    }
+}

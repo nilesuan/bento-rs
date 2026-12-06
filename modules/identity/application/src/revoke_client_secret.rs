@@ -68,7 +68,7 @@ impl RevokeClientSecret {
 
 #[cfg(test)]
 mod tests {
-    use kernel::{ErrorKind, testing::TracedChanges};
+    use kernel::{Actor, ErrorKind, testing::TracedChanges};
     use uuid::Uuid;
 
     use crate::testing::Harness;
@@ -99,7 +99,7 @@ mod tests {
         let refused = harness
             .service_accounts
             .issue_service_token
-            .execute(&id.to_string(), &secret.value)
+            .execute(&Actor::anonymous(), &id.to_string(), &secret.value)
             .await;
         assert_eq!(refused.unwrap_err().code(), "identity.invalid_client");
     }
@@ -113,7 +113,7 @@ mod tests {
             let issue = harness.service_accounts.issue_service_token.clone();
             async move {
                 issue
-                    .execute(&id.to_string(), &value)
+                    .execute(&Actor::anonymous(), &id.to_string(), &value)
                     .await
                     .unwrap()
                     .access_token
@@ -142,11 +142,13 @@ mod tests {
         let id = harness.service_account("etl").await;
         let secret = harness.secret(id).await;
         let client_id = id.to_string();
+        let anonymous = Actor::anonymous();
         let buy = || {
-            harness
-                .service_accounts
-                .issue_service_token
-                .execute(&client_id, &secret.value)
+            harness.service_accounts.issue_service_token.execute(
+                &anonymous,
+                &client_id,
+                &secret.value,
+            )
         };
         let bought = buy().await.unwrap().access_token;
         let traced = TracedChanges::start();

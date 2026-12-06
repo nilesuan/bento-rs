@@ -24,7 +24,11 @@ use crate::{
 /// keeps the accounts, each answers 404 `identity.provider_managed`.
 ///
 /// None of the account flows needs an access token, except
-/// `resend-verification`:
+/// `resend-verification`. Sign-up, sign-in, `resend-verification` and
+/// `request-password-reset` count their attempts, and answer 429
+/// `identity.too_many_attempts` with `Retry-After` past their limits; the
+/// others take a token that cannot be guessed, and are not limited
+/// (ADR 0038):
 ///
 /// - `POST /api/v1/auth/sign-up` creates an account and signs in (201)
 /// - `POST /api/v1/auth/sign-in` starts a session
@@ -38,7 +42,10 @@ use crate::{
 /// - `POST /api/v1/auth/reset-password` sets a new password (204)
 ///
 /// A service account exchanges a client secret for an access token, in
-/// OAuth 2.0's format rather than this API's (see `oauth`):
+/// OAuth 2.0's format rather than this API's (see `oauth`). It counts its
+/// attempts too, per address, and past its limit answers 429 with
+/// `Retry-After` and OAuth's `{"error": "temporarily_unavailable"}`, not
+/// `identity.too_many_attempts`:
 ///
 /// - `POST /api/v1/auth/token` the client credentials grant, form-encoded
 ///
@@ -105,24 +112,26 @@ fn tokens(status: StatusCode, session: Session) -> Response {
 
 async fn sign_up(
     State(use_cases): State<IdentityUseCases>,
+    CurrentActor(actor): CurrentActor,
     Json(request): Json<SignUpRequest>,
 ) -> ApiResult<Response> {
     let session = use_cases
         .accounts()?
         .sign_up
-        .execute(request.into())
+        .execute(&actor, request.into())
         .await?;
     Ok(tokens(StatusCode::CREATED, session))
 }
 
 async fn sign_in(
     State(use_cases): State<IdentityUseCases>,
+    CurrentActor(actor): CurrentActor,
     Json(request): Json<SignInRequest>,
 ) -> ApiResult<Response> {
     let session = use_cases
         .accounts()?
         .sign_in
-        .execute(request.into())
+        .execute(&actor, request.into())
         .await?;
     Ok(tokens(StatusCode::OK, session))
 }
@@ -177,12 +186,13 @@ async fn resend_verification(
 
 async fn request_password_reset(
     State(use_cases): State<IdentityUseCases>,
+    CurrentActor(actor): CurrentActor,
     Json(request): Json<EmailRequest>,
 ) -> ApiResult<StatusCode> {
     use_cases
         .accounts()?
         .request_password_reset
-        .execute(&request.email)
+        .execute(&actor, &request.email)
         .await?;
     Ok(StatusCode::ACCEPTED)
 }

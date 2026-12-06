@@ -11,6 +11,8 @@ src/bridges/           one module's port, answered with another module's contrac
 src/app.rs             HTTP router, middleware
 src/health.rs          the health probes, for serve and for work (APP_HEALTH_PORT), and the Heartbeat of the job and notification workers
 src/auth.rs            middleware: access token and address -> kernel::Actor for each request
+src/attempts.rs        the identity module's limits on attempts: settings -> AttemptLimits, where they are counted,
+                       and the identity.attempts.refused metric
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
 src/graphql.rs         the GraphQL schema, merged from every module
 src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with

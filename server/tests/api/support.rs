@@ -12,7 +12,7 @@ use axum::{
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use http_body_util::BodyExt;
-use identity_application::ProviderSettings;
+use identity_application::{AttemptLimits, ProviderSettings};
 use identity_infrastructure::testing::FakeProvider;
 use kernel::{Actor, Clock, NewJob, SystemClock};
 use notifications_domain::Email;
@@ -156,6 +156,11 @@ impl TestApp {
             &Settings::for_tests().with_provider_trusted(provider.settings(), sign_in),
         )
         .await
+    }
+
+    /// The app, with the default limits on attempts changed by `limits`.
+    pub async fn with_attempt_limits(limits: impl FnOnce(&mut AttemptLimits)) -> Self {
+        Self::with_settings(&Settings::for_tests().with_attempt_limits(limits)).await
     }
 
     /// The app, letting web apps on `origins` call it from a browser.
