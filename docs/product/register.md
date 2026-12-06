@@ -75,12 +75,12 @@ The handbook's areas, and what this repository does with each. Every decision is
 | Stakeholder map | N/A | One maintainer, and no other stakeholder yet | A second maintainer or a sponsor |
 | User research | Missing | No research beyond the maintainer's own need ([product brief](product-brief.md)) | A second adopter |
 | UX design and design specifications | N/A | No user interface; GraphiQL is a developer tool | A project adds a user interface |
-| Security design | Combined | In the [threat model](threat-model.md), with [architecture.md](../architecture.md#security) | None |
+| Security design | Combined | In the [threat model](threat-model.md), with [architecture.md](../architecture.md#security); the limits on attempts at the account flows and the token endpoint in [ADR 0038](../adr/0038-limit-attempts.md) | None |
 | Build notes and environment guide | Combined | In the [README](../../README.md), `.env.example` and [build and deployment](build-and-deployment.md) | None |
 | Alert catalog, dashboard catalog, SLOs and error budgets, service tier, service ownership | N/A for the template; conditional for a project | Nothing is deployed. The [observability plan](observability-plan.md) holds the signals a project builds them from | A project deploys |
 | Incident response, backup and recovery | N/A for the template; conditional for a project | No service and no data. The [runbook](runbook.md) holds the template's procedures | A project deploys |
 | Analytics tracking | N/A | No product analytics | A project needs them |
-| Launch plan, rollout and rollback | Combined | The release steps are in the [delivery plan](delivery-plan.md); a tag is the rollout | None |
+| Launch plan, rollout and rollback | Combined | The release steps are in the [delivery plan](delivery-plan.md); a tag is the rollout. A deployment's rollout is in [build and deployment](build-and-deployment.md), with how an instance drains and its workers are probed in [ADR 0044](../adr/0044-drain-probe-workers-and-name-the-commit.md) | None |
 | Production readiness | Conditional | Each project, before it faces users | A project deploys |
 | Go-to-market, onboarding, launch communications | N/A | An open-source template with no market plan; its README is the user guide | A decision to promote it |
 | Incident records, postmortems, operational and capacity reviews | Conditional | None yet | The first incident, or a deployed project |
@@ -105,9 +105,9 @@ The handbook's areas, and what this repository does with each. Every decision is
 | AI evaluation, AI security and model lifecycle | N/A | The template has no AI features | A project adds an AI feature |
 | Vulnerability register and security test report | Conditional and Missing | No report yet; no security test has been run | The first report; before 0.1.0 for the test |
 | Inherited software assessment | N/A | New code, not inherited | None |
-| Identity and access operations, access reviews | Combined | The design in [architecture.md](../architecture.md#security); repository access in the [maintenance plan](maintenance-plan.md#maintenance-schedule) | A project deploys |
+| Identity and access operations, access reviews | Combined | The design in [architecture.md](../architecture.md#security); who changed access, and when, in the records of changes ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)); repository access in the [maintenance plan](maintenance-plan.md#maintenance-schedule) | A project deploys |
 | Test data and suite maintenance | Combined | [testing.md](../testing.md) and the [test report](test-report.md#input-qualification-and-exclusions) | None |
-| Privacy operations: requests, retention | Combined and conditional | [Privacy](privacy.md); each project answers requests | A project holds real users' data |
+| Privacy operations: requests, retention | Combined and conditional | [Privacy](privacy.md). The template deletes what its modules keep once a retention period has passed ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)), and each project sets the periods; each project answers requests | A project holds real users' data |
 | Support and on-call, business continuity | N/A | No service; GitHub holds the repository | A project deploys |
 | Data operations | Combined | The [data model](data-model.md) | None |
 | Trust and safety | N/A | Files are private to their owner, and nothing is published | A project shares files or publishes content |
@@ -118,7 +118,7 @@ The handbook's areas, and what this repository does with each. Every decision is
 
 | Missing or outdated information | Impact | Required evidence | Owner | Due |
 |---|---|---|---|---|
-| Security review of the stack | Defects that no test shows may ship | A review of #1 to #14 against the [threat model](threat-model.md) | Maintainer | Before 0.1.0 |
+| Security review of the stack | Defects that no test shows may ship | A review of the stack and of the fixes decided on 2026-12-06 against the [threat model](threat-model.md) | Maintainer | Before 0.1.0 |
 | Response targets in SECURITY.md | Reporters are promised no time | The maintainer's decision | Maintainer | Before 0.1.0 |
 | Third-party notices | The licence terms of the shipped crates are not shown | A generated list, such as from `cargo about` | Maintainer | Before a project distributes the image |
 | User research | The template fits one maintainer's needs, unconfirmed by anyone else | Interviews or the use of a second adopter | Maintainer | A second adopter |
