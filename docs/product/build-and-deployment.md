@@ -122,7 +122,7 @@ Once a migration has run, recovery is forward by default. The project's release 
 
 ## Evidence and maintenance
 
-- **Evidence.** CI run 47364609118 passed on `c615b15` (#14) on 2026-12-04, as on each lower pull request (T-06). Its test `the_binary_exports_traces_metrics_and_logs_over_otlp` starts the binary against Postgres, migrating at start, and gets 200 from both probes. Shutdown: T-09, run locally, since CI ends the binary with SIGKILL. Since ADR 0044, `server/tests/probes.rs` sends SIGTERM to `serve` and `work`, and runs with the Postgres tests, in CI too: passed locally on 2026-12-06, before any CI run. Deployment and rollback: NOT RUN.
+- **Evidence.** CI run 47364609118 passed on `c615b15` (#14) on 2026-12-04, as on each lower pull request (T-06). Its test `the_binary_exports_traces_metrics_and_logs_over_otlp` starts the binary against Postgres, migrating at start, and gets 200 from both probes. Shutdown: T-09, run locally, since CI ends the binary with SIGKILL. Since ADR 0044, `server/tests/probes.rs` sends SIGTERM to `serve` and `work`, and runs with the Postgres tests, in CI too: CI run 47586386375 passed on `812ba7c` (#44) on 2026-12-06, and the tests as the review changed them passed locally on `9463207` on 2026-12-06, with the whole workspace and `--include-ignored`. Deployment and rollback: NOT RUN.
 - **Findings, open for the Maintainer** (the stop and rollout questions are also in the [PRD](prd.md#open-questions-and-decision)):
   - CI checks no licences, and no crate outside the binary, and `main` does not require its jobs ([`ci.yml`](../../.github/workflows/ci.yml));
   - the release workflow has never run, since nothing is tagged ([`release.yml`](../../.github/workflows/release.yml));
