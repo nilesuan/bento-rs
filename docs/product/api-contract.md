@@ -245,7 +245,7 @@ No route reads an `Idempotency-Key` header.
 
 - Branch on `code` or `extensions.reason`, never on the message, which may change.
 - GraphQL errors come in a 200 response, without `WWW-Authenticate`. Those raised before any resolver runs (parsing, validation, depth, complexity) have no extensions.
-- Every error is a problem, OAuth's token endpoint aside: since #PR, an unknown path (404 `request.unknown_route`), a wrong method (405 `request.method_not_allowed`, with `Allow`) and the timeout (503 `request.timeout`) too, where their bodies were empty. A wrong method at the token endpoint is not a token request, so it gets the 405 problem, not an OAuth error. Since #20, a `POST /graphql` body that is not a GraphQL request gets a 422 problem.
+- Every error is a problem, OAuth's token endpoint aside: since #40, an unknown path (404 `request.unknown_route`), a wrong method (405 `request.method_not_allowed`, with `Allow`) and the timeout (503 `request.timeout`) too, where their bodies were empty. A wrong method at the token endpoint is not a token request, so it gets the 405 problem, not an OAuth error. Since #20, a `POST /graphql` body that is not a GraphQL request gets a 422 problem.
 - Correlation: the `x-request-id` of every response ([telemetry](../architecture.md#telemetry)).
 
 | Error or failure | Meaning | Client action | Retry conditions |
