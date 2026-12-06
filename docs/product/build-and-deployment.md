@@ -55,7 +55,7 @@ The local commands are in the [README](../../README.md) and [testing](../testing
 | `bento grant-role <email> <role>` | C-CLI | Gives a user a role: how the first admin is made |
 | `bento attach-policy` or `detach-policy <role> <policy>` | C-CLI | Repairs a lockout |
 
-Every command checks the configuration, connects to every database, and migrates while `DATABASE_RUN_MIGRATIONS=true`, the default. Every command but `migrate` then installs its own version's built-in roles and policies, and connects to RabbitMQ or the identity provider when they are configured. So run one-off commands with the service's image.
+Every command checks the configuration, connects to every database, and migrates while `DATABASE_RUN_MIGRATIONS=true`, the default. Every command but `migrate` then installs its own version's built-in roles and policies, and records each change it makes as the system's, as `grant-role`, `attach-policy` and `detach-policy` record theirs ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). `serve` connects to RabbitMQ and the identity provider when they are configured, and `work` to RabbitMQ; the commands that change access connect to neither, so that they run while either is down. So run one-off commands with the service's image.
 
 To scale the workers apart, set `APP_RUN_WORKERS=false` on C-SERVE, and run C-WORK with the same image and configuration and the command `work` ([guide](../guides/run-work-in-the-background.md#running-the-workers)). With no worker anywhere, no job runs and no email is sent, silently.
 

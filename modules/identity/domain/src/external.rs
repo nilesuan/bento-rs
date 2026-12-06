@@ -51,7 +51,8 @@ pub struct ExternalClaims {
     /// The user's email address, if the token carries one.
     pub email: Option<String>,
     /// Whether the provider has confirmed the address (`email_verified`),
-    /// or `None` if the token does not say.
+    /// or `None` if the token does not say. A claim that says neither yes
+    /// nor no is `Some(false)`.
     pub email_verified: Option<bool>,
     pub name: Option<String>,
     pub expires_at: DateTime<Utc>,

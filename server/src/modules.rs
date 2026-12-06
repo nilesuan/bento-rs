@@ -16,7 +16,7 @@ use files_domain::{BlobStore, FileRepository};
 use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepository};
 use identity_application::{
     IdentityPorts, IdentityUseCases, MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, ProviderPorts,
-    ServiceAccountDirectoryService, SessionSettings,
+    ProviderSettings, ServiceAccountDirectoryService, SessionSettings,
 };
 use identity_domain::{
     ChangeLog as IdentityChangeLog, ClientSecretRepository, CredentialRepository,
@@ -143,14 +143,20 @@ pub fn job_catalog() -> anyhow::Result<JobCatalog> {
         .context("the modules' job declarations are inconsistent")
 }
 
-/// What the modules take from the configuration. Not `Debug`: it may hold
-/// the JWT secret.
+/// What the modules take from the configuration, and from the command
+/// that runs them. Not `Debug`: it may hold the JWT secret.
 #[derive(Clone)]
 pub struct Settings {
     /// Who keeps the accounts.
     pub authentication: Authentication,
     /// The web app that links in emails point to.
     pub web_url: String,
+    /// Whether the process answers requests, and so checks tokens, as
+    /// `bento serve` does: it then reaches an identity provider as it
+    /// starts, and does not start while it cannot. One that checks none,
+    /// such as `bento work` or `bento grant-role`, starts without reaching
+    /// the provider, which it would reach only if it ever checked a token.
+    pub checks_tokens: bool,
     /// How long an email is kept once it was sent or given up on.
     pub email_retention: TimeDelta,
     /// How long a dead job waits for an admin before it is forgotten.
@@ -170,7 +176,12 @@ pub enum Authentication {
         jwt_issuer: String,
     },
     /// An identity provider, whose tokens are checked over OpenID Connect.
-    Provider(OidcSettings),
+    Provider {
+        /// Which provider, and which claims of its tokens to read.
+        tokens: OidcSettings,
+        /// What its tokens are trusted to say.
+        sign_in: ProviderSettings,
+    },
 }
 
 /// `AUTH_ACCESS_TOKEN_TTL_SECS`, at most [`MAX_ACCESS_TOKEN_TTL`]: a token
@@ -223,20 +234,26 @@ impl Settings {
                 )?,
                 jwt_issuer: auth.jwt_issuer.clone(),
             },
-            AuthConfig::Oidc(oidc) => Authentication::Provider(OidcSettings {
-                issuer: oidc.issuer.clone(),
-                audience: oidc.audience.clone(),
-                audience_claim: oidc.audience_claim.clone(),
-                subject_claim: oidc.subject_claim.clone(),
-                email_claim: oidc.email_claim.clone(),
-                email_verified_claim: oidc.email_verified_claim.clone(),
-                name_claim: oidc.name_claim.clone(),
-                jwks_url: oidc.jwks_url.clone(),
-            }),
+            AuthConfig::Oidc(oidc) => Authentication::Provider {
+                tokens: OidcSettings {
+                    issuer: oidc.issuer.clone(),
+                    audience: oidc.audience.clone(),
+                    audience_claim: oidc.audience_claim.clone(),
+                    subject_claim: oidc.subject_claim.clone(),
+                    email_claim: oidc.email_claim.clone(),
+                    email_verified_claim: oidc.email_verified_claim.clone(),
+                    name_claim: oidc.name_claim.clone(),
+                    jwks_url: oidc.jwks_url.clone(),
+                },
+                sign_in: ProviderSettings {
+                    email_always_verified: oidc.email_always_verified,
+                },
+            },
         };
         Ok(Self {
             authentication,
             web_url: config.http.web_url.clone(),
+            checks_tokens: true,
             email_retention: retention(config.mail.retention),
             dead_job_retention: retention(config.jobs.dead_retention),
         })
@@ -253,15 +270,36 @@ impl Settings {
                 jwt_issuer: "bento".to_owned(),
             },
             web_url: "http://localhost:3000".to_owned(),
+            checks_tokens: true,
             email_retention: TimeDelta::days(30),
             dead_job_retention: TimeDelta::days(90),
         }
     }
 
-    /// The same settings, with `provider` keeping the accounts.
+    /// The same settings, with `provider` keeping the accounts, and
+    /// trusted for an address only when its token says it has confirmed it.
     pub fn with_provider(self, provider: OidcSettings) -> Self {
+        self.with_provider_trusted(provider, ProviderSettings::default())
+    }
+
+    /// The same settings, with `provider` keeping the accounts, and its
+    /// tokens trusted as `sign_in` says.
+    pub fn with_provider_trusted(self, provider: OidcSettings, sign_in: ProviderSettings) -> Self {
         Self {
-            authentication: Authentication::Provider(provider),
+            authentication: Authentication::Provider {
+                tokens: provider,
+                sign_in,
+            },
+            ..self
+        }
+    }
+
+    /// The same settings, for a process that answers no requests, and so
+    /// checks no tokens: it starts while the identity provider cannot be
+    /// reached.
+    pub fn checking_no_tokens(self) -> Self {
+        Self {
+            checks_tokens: false,
             ..self
         }
     }
@@ -361,7 +399,7 @@ impl Modules {
 
     /// Everything in memory, as [`Modules::in_memory`], with `settings`,
     /// such as an identity provider's. Fails if the provider cannot be
-    /// reached.
+    /// reached, unless the settings check no tokens.
     pub async fn in_memory_with(
         settings: &Settings,
         email: Arc<dyn EmailSender>,
@@ -594,25 +632,39 @@ impl Modules {
                     *sessions,
                 )
             }
-            Authentication::Provider(provider) => {
-                let tokens = OidcTokens::discover(provider.clone())
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "setting up the identity provider {} (AUTH_OIDC_ISSUER)",
-                            provider.issuer
-                        )
-                    })?;
+            Authentication::Provider {
+                tokens: provider,
+                sign_in,
+            } => {
+                let context = || {
+                    format!(
+                        "setting up the identity provider {} (AUTH_OIDC_ISSUER)",
+                        provider.issuer
+                    )
+                };
+                // A process that answers requests takes none until it has
+                // the keys: it does not start without them. Any other
+                // reaches the provider only if it ever checks a token.
+                let tokens = if settings.checks_tokens {
+                    OidcTokens::discover(provider.clone())
+                        .await
+                        .with_context(context)?
+                } else {
+                    OidcTokens::new(provider.clone()).with_context(context)?
+                };
                 tracing::info!(
                     issuer = %provider.issuer,
                     "the identity provider keeps the accounts"
                 );
-                IdentityUseCases::with_provider(&ProviderPorts {
-                    tokens: Arc::new(tokens),
-                    identities: adapters.external_identities,
-                    accounts,
-                    clock,
-                })
+                IdentityUseCases::with_provider(
+                    &ProviderPorts {
+                        tokens: Arc::new(tokens),
+                        identities: adapters.external_identities,
+                        accounts,
+                        clock,
+                    },
+                    *sign_in,
+                )
             }
         };
 
