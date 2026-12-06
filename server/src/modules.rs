@@ -128,14 +128,20 @@ pub fn job_catalog() -> anyhow::Result<JobCatalog> {
         .context("the modules' job declarations are inconsistent")
 }
 
-/// What the modules take from the configuration. Not `Debug`: it may hold
-/// the JWT secret.
+/// What the modules take from the configuration, and from the command
+/// that runs them. Not `Debug`: it may hold the JWT secret.
 #[derive(Clone)]
 pub struct Settings {
     /// Who keeps the accounts.
     pub authentication: Authentication,
     /// The web app that links in emails point to.
     pub web_url: String,
+    /// Whether the process answers requests, and so checks tokens, as
+    /// `bento serve` does: it then reaches an identity provider as it
+    /// starts, and does not start while it cannot. One that checks none,
+    /// such as `bento work` or `bento grant-role`, starts without reaching
+    /// the provider, which it would reach only if it ever checked a token.
+    pub checks_tokens: bool,
     /// How long an email is kept once it was sent or given up on.
     pub email_retention: TimeDelta,
     /// How long a dead job waits for an admin before it is forgotten.
@@ -232,6 +238,7 @@ impl Settings {
         Ok(Self {
             authentication,
             web_url: config.http.web_url.clone(),
+            checks_tokens: true,
             email_retention: retention(config.mail.retention),
             dead_job_retention: retention(config.jobs.dead_retention),
         })
@@ -248,6 +255,7 @@ impl Settings {
                 jwt_issuer: "bento".to_owned(),
             },
             web_url: "http://localhost:3000".to_owned(),
+            checks_tokens: true,
             email_retention: TimeDelta::days(30),
             dead_job_retention: TimeDelta::days(90),
         }
@@ -267,6 +275,16 @@ impl Settings {
                 tokens: provider,
                 sign_in,
             },
+            ..self
+        }
+    }
+
+    /// The same settings, for a process that answers no requests, and so
+    /// checks no tokens: it starts while the identity provider cannot be
+    /// reached.
+    pub fn checking_no_tokens(self) -> Self {
+        Self {
+            checks_tokens: false,
             ..self
         }
     }
@@ -366,7 +384,7 @@ impl Modules {
 
     /// Everything in memory, as [`Modules::in_memory`], with `settings`,
     /// such as an identity provider's. Fails if the provider cannot be
-    /// reached.
+    /// reached, unless the settings check no tokens.
     pub async fn in_memory_with(
         settings: &Settings,
         email: Arc<dyn EmailSender>,
@@ -593,14 +611,22 @@ impl Modules {
                 tokens: provider,
                 sign_in,
             } => {
-                let tokens = OidcTokens::discover(provider.clone())
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "setting up the identity provider {} (AUTH_OIDC_ISSUER)",
-                            provider.issuer
-                        )
-                    })?;
+                let context = || {
+                    format!(
+                        "setting up the identity provider {} (AUTH_OIDC_ISSUER)",
+                        provider.issuer
+                    )
+                };
+                // A process that answers requests takes none until it has
+                // the keys: it does not start without them. Any other
+                // reaches the provider only if it ever checks a token.
+                let tokens = if settings.checks_tokens {
+                    OidcTokens::discover(provider.clone())
+                        .await
+                        .with_context(context)?
+                } else {
+                    OidcTokens::new(provider.clone()).with_context(context)?
+                };
                 tracing::info!(
                     issuer = %provider.issuer,
                     "the identity provider keeps the accounts"

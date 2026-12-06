@@ -144,17 +144,25 @@ impl RabbitJobQueue {
         queue: impl Into<String>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, AppError> {
-        let jobs = Self {
+        let jobs = Self::new(url, queue, clock);
+        // Declares the queue, and checks its type, before the server starts.
+        jobs.session(&jobs.publisher).await?;
+        Ok(jobs)
+    }
+
+    /// The same queue, without reaching the broker until it is first used:
+    /// for a process that may never queue or claim a job, which then starts
+    /// while the broker is down. The first call connects and declares the
+    /// queue, and fails as [`connect`](Self::connect) would.
+    pub fn new(url: impl Into<String>, queue: impl Into<String>, clock: Arc<dyn Clock>) -> Self {
+        Self {
             url: url.into(),
             queue: queue.into(),
             clock,
             publisher: Link::new(Role::Publish),
             consumer: Link::new(Role::Consume),
             leases: Leases::default(),
-        };
-        // Declares the queue, and checks its type, before the server starts.
-        jobs.session(&jobs.publisher).await?;
-        Ok(jobs)
+        }
     }
 
     /// The session to use for `link`: its current one while its channel is
@@ -614,8 +622,39 @@ fn times_back(properties: &BasicProperties) -> u32 {
 #[cfg(test)]
 mod tests {
     use jobs_domain::JobId;
+    use kernel::SystemClock;
 
     use super::*;
+
+    /// A broker address where nothing listens.
+    fn nowhere() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("its address").port();
+        drop(listener);
+        format!("amqp://127.0.0.1:{port}")
+    }
+
+    #[tokio::test]
+    async fn a_queue_made_with_new_reaches_the_broker_only_when_first_used() {
+        let jobs = RabbitJobQueue::new(nowhere(), "bento-jobs", Arc::new(SystemClock));
+
+        let now = Utc::now();
+        let job = QueuedJob::new(
+            JobId::from_uuid(Uuid::nil()),
+            "files:DeleteContent",
+            "{}",
+            now,
+            now,
+            None,
+        );
+        assert!(jobs.push(&job).await.is_err(), "the broker is down");
+        assert!(
+            RabbitJobQueue::connect(nowhere(), "bento-jobs", Arc::new(SystemClock))
+                .await
+                .is_err(),
+            "connect reaches it at once"
+        );
+    }
 
     fn body(run_at: DateTime<Utc>) -> Body {
         let job = QueuedJob::new(
