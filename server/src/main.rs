@@ -249,7 +249,17 @@ fn email_sender(config: &Config) -> anyhow::Result<Arc<dyn EmailSender>> {
                 )
             })?)
         }
-        MailTransport::Log => Arc::new(LogEmailSender),
+        MailTransport::Log => {
+            // Once, as the process starts: a deployment that chose it by
+            // mistake would otherwise look healthy while nobody gets email.
+            tracing::warn!(
+                "no email is sent (MAIL_TRANSPORT=log): each is logged without its body and \
+                 counted as sent, so no verification or password-reset link reaches anyone. \
+                 This transport is for development; anywhere else, set MAIL_TRANSPORT to smtp \
+                 or a provider's API"
+            );
+            Arc::new(LogEmailSender)
+        }
     })
 }
 

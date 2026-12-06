@@ -339,7 +339,23 @@ Checked against `c615b15`:
 - [architecture.md](../architecture.md) line 348 left the download's `Cache-Control` out. Lines 430 and 492 promised problem details for malformed requests and `no-store` on token responses, both true over REST only. #16 corrects all three.
 - The invalid role name message ([error.rs](../../modules/access/domain/src/error.rs#L6)) omits the limit of 63 that [role.rs](../../modules/access/domain/src/role.rs#L17) enforces ([DEBT-09](tech-debt.md)).
 - [ADR 0006](../adr/0006-one-error-model.md) lists six error kinds (line 13); the [kernel's error.rs](../../shared/kernel/src/error.rs) has seven, with `TooLarge` ([DEBT-09](tech-debt.md)).
-- `totalCents`, `expiresIn` (`i64`) and `sizeBytes` (`u64`) are GraphQL `Int`, 32 bits by the specification ([orders](../../modules/orders/api/src/dto.rs#L35), [files](../../modules/files/api/src/dto.rs#L21), [identity](../../modules/identity/api/src/dto.rs#L104) `dto.rs`). Open question for the maintainer, in the [PRD](prd.md#open-questions-and-decision): keep `Int`, or use a 64-bit scalar. #39 keeps `Int`, and makes the server send nothing it cannot hold: it refuses an order total over 2,147,483,647 cents with `orders.total_too_large`, as placing or reordering, and does not start with a `FILES_MAX_BYTES` over 2,147,483,647. `expiresIn` is at most 3,600, the longest access token. Orders and files stored before #39 can still hold more.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:19226efdbc642be2bd916e7629e6ec98c03159da9629a569cfb38061ea3a11a9 -->
+
+- #39 keeps GraphQL's signed 32-bit `Int` for `totalCents`, `expiresIn` and `sizeBytes`. Placing or reordering above 2,147,483,647 cents returns HTTP 422 over REST or a `BAD_USER_INPUT` field error over GraphQL, both with reason `orders.total_too_large`. Startup refuses `FILES_MAX_BYTES` above 2,147,483,647, and access tokens already cap `expiresIn` at 3,600 seconds.
+
+### GraphQL Int rollout
+
+An authorized GraphQL `order(id: …)` lookup of a stored order whose total does not fit returns an `INTERNAL_SERVER_ERROR` at the `order` field instead of returning the order. A missing or hidden order still returns null without an error. REST reads continue to return the stored total.
+
+All GraphQL order and file results fit the limit once existing oversized records have been handled and no process can create more. Before relying on that guarantee:
+
+1. Upgrade or stop every older instance and other writer that can still store oversized orders or files. Keep the upload limit in range on every active instance, including during rollback.
+2. Check for remaining rows with `SELECT count(*) FROM orders.orders WHERE total_cents > 2147483647` and `SELECT count(*) FROM files.files WHERE size_bytes > 2147483647`. These queries only report counts.
+3. Reconcile oversized orders against the original amounts and archive or remove records that cannot be represented accurately. Replace oversized files with uploads within the limit, or archive or remove the file records and their contents through the project's normal retention process. Do not truncate order totals or change file sizes without changing the underlying contents. Recheck both counts after the cleanup. Until then, order lists, cancellation responses and file queries may still encounter oversized values.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Completion check
 

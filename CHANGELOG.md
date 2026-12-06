@@ -143,12 +143,20 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 - **The image has no OpenSSL** (#33, [ADR 0035](docs/adr/0035-image-without-openssl.md)): it runs on `gcr.io/distroless/base-nossl-debian13:nonroot`, with libgcc copied from the build stage, in place of `cc-debian13`. bento speaks TLS with rustls and never used OpenSSL. `cc-debian13` carried `libssl3t64` 3.5.9, whose high vulnerabilities Debian fixed in 3.5.10, so every image build failed its scan until distroless published a new image. A project made from an earlier commit copies the `Dockerfile`, and the step "Start the binary" of `.github/workflows/ci.yml` and `release.yml`, which fails an image whose binary cannot find a library; if it added a crate that links OpenSSL or libstdc++, it copies that library into the image the same way, or stays on `cc`.
 
-- **GraphQL's `Int` holds every number the server sends** (#39): the specification limits `Int` to 32 bits, and `totalCents` and `sizeBytes` could hold more. The schema keeps `Int`, and the server no longer makes a value that does not fit:
-  - an order's total is at most 2,147,483,647 cents: placing or reordering one over it answers 422 `orders.total_too_large`, a new code, over REST and GraphQL;
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:d4be4ba114658948406ee542896486d38a124aaf254f0ffe65e14c0644607449 -->
+
+- **New order totals and upload sizes fit GraphQL's `Int`** (#39): the specification limits `Int` to 32 bits, and `totalCents` and `sizeBytes` could hold more. The schema keeps `Int`:
+  - an order's total is at most 2,147,483,647 cents: placing or reordering one over it returns HTTP 422 over REST, or a `BAD_USER_INPUT` field error over GraphQL. Both carry the new reason `orders.total_too_large`;
   - `FILES_MAX_BYTES` over 2,147,483,647 (2 GiB less one byte) stops the server at start, and says why;
   - `expiresIn` is at most 3,600 already, the longest an access token may live. No other field sends a 64-bit value as `Int`.
 
-  Orders and files stored before still hold what they held: a project checks `SELECT count(*) FROM orders.orders WHERE total_cents > 2147483647` and `SELECT count(*) FROM files.files WHERE size_bytes > 2147483647`. A project made from an earlier commit copies `MAX_TOTAL_CENTS` and its check in `Order::place` (`modules/orders/domain/src/order.rs`) with `OrderError::TotalTooLarge` and its code (`error.rs`), and `MAX_FILES_MAX_BYTES` with `files_max_bytes` in `shared/platform/src/config.rs`; and it lowers `FILES_MAX_BYTES` wherever it is set above the limit, or the server does not start.
+  A GraphQL order lookup reports an internal field error for a stored total outside the range; REST reads are unchanged. Follow the [rollout checks in the API contract](docs/product/api-contract.md#graphql-int-rollout) to handle older orders and files. A project made from an earlier commit copies `MAX_TOTAL_CENTS` and its check in `Order::place` (`modules/orders/domain/src/order.rs`) with `OrderError::TotalTooLarge` and its code (`error.rs`), the lookup guard in `modules/orders/api/src/graphql.rs`, and `MAX_FILES_MAX_BYTES` with `files_max_bytes` in `shared/platform/src/config.rs`. In that file's `FilesConfig` initializer, replace the old `env.parse_or("FILES_MAX_BYTES", "10485760")?` assignment with `max_bytes: env.files_max_bytes()?` so validation runs at startup. Lower `FILES_MAX_BYTES` wherever it exceeds the limit, or the server does not start.
+
+- **`MAIL_TRANSPORT=log` warns at start** (#46) ([KI-12](docs/product/known-issues.md)): each start that uses it logs one WARN, exported like any other, that no email is sent and that the transport is for development, so that a deployment that chose it by mistake shows it. Nothing refuses it: `log` stays an explicit choice, and there is no development or production setting to tell them apart. Before, only each email's INFO, which is never exported, said so. A project made from an earlier commit copies the `MailTransport::Log` arm of `email_sender` in `server/src/main.rs`.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Required action
 

@@ -1,7 +1,17 @@
 //! The same use cases over GraphQL.
 
+use std::sync::Arc;
+
+use async_graphql::Request;
 use axum::http::StatusCode;
+use chrono::Utc;
+use kernel::{Actor, SystemClock, testing::FakeAuthorizer};
+use notifications_infrastructure::InMemoryMailbox;
+use orders_application::GetOrder;
+use orders_domain::{CustomerId, Order, OrderId, OrderRepository, OrderStatus};
+use orders_infrastructure::InMemoryOrderRepository;
 use serde_json::{Value, json};
+use server::{Modules, build_schema};
 use uuid::Uuid;
 
 use crate::support::{PASSWORD, TestApp, TestUser};
@@ -77,6 +87,48 @@ async fn an_order_total_graphqls_int_cannot_hold_is_refused() {
     let error = &over["errors"][0];
     assert_eq!(error["extensions"]["code"], "BAD_USER_INPUT", "{over}");
     assert_eq!(error["extensions"]["reason"], "orders.total_too_large");
+}
+
+#[tokio::test]
+async fn order_lookup_refuses_a_legacy_total_graphqls_int_cannot_hold() {
+    let mut modules =
+        Modules::in_memory(Arc::new(InMemoryMailbox::default()), Arc::new(SystemClock)).await;
+    let orders = Arc::new(InMemoryOrderRepository::default());
+    modules.orders.get_order = GetOrder::new(Arc::new(FakeAuthorizer::allow_all()), orders.clone());
+    let schema = build_schema(&modules);
+    let customer = Uuid::now_v7();
+
+    for total in [2_147_483_647_i64, 2_147_483_648] {
+        let id = OrderId::generate();
+        let order = Order::restore(
+            id,
+            CustomerId::from_uuid(customer),
+            total,
+            OrderStatus::Placed,
+            Utc::now(),
+            None,
+        );
+        orders.insert(&order).await.expect("seed a stored order");
+        let response = schema
+            .execute(
+                Request::new(format!(r#"{{ order(id: "{id}") {{ totalCents }} }}"#))
+                    .data(Actor::user(customer)),
+            )
+            .await;
+        let body = serde_json::to_value(response).expect("serialize GraphQL response");
+
+        if total == 2_147_483_647 {
+            assert!(body.get("errors").is_none(), "{body}");
+            assert_eq!(body["data"]["order"]["totalCents"], total);
+        } else {
+            assert!(body["data"]["order"].is_null(), "{body}");
+            assert_eq!(body["errors"][0]["path"], json!(["order"]));
+            assert_eq!(
+                body["errors"][0]["extensions"]["code"],
+                "INTERNAL_SERVER_ERROR"
+            );
+        }
+    }
 }
 
 #[tokio::test]
