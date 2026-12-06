@@ -87,4 +87,10 @@ pub trait DeadJobRepository: Send + Sync {
     /// when it died: one kept since, because the job died again, stays.
     /// Returns whether it forgot it.
     async fn forget(&self, job: &DeadJob) -> Result<bool, AppError>;
+
+    /// Forgets up to `limit` dead jobs that died before `before`, those
+    /// that died first first, and returns how many it forgot. Callers that
+    /// run at once forget different jobs, and none waits for one another
+    /// holds.
+    async fn delete_died_before(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError>;
 }

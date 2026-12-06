@@ -30,5 +30,5 @@ pub use actor::{CurrentActor, graphql_actor};
 pub use costly::{Costly, CostlyCalls};
 pub use error::{ApiError, ApiResult, graphql_error, graphql_int, problem};
 pub use extract::{Bytes, Json, Path, Query};
-pub use nullable_int_object::{NullableIntConnection, NullableIntObject};
+pub use nullable_int_object::{NullableIntConnection, NullableIntObject, NullableIntPropagation};
 pub use page::{PageDto, connection, graphql_page};

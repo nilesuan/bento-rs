@@ -198,12 +198,18 @@ N/A: no events, webhooks or GraphQL subscriptions (`EmptySubscription` in [graph
 
 ### Requests and fields
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:799a778bb8013d61db882c4b15ef4ef898f5adf442b08a40cea32a731861125e -->
+
 - **A route that takes JSON needs a body**, `{}` at least, with `Content-Type: application/json`, or it answers 422 `request.invalid_body`. Unknown fields are ignored, except by a rollout and the orders routes, whose body and query refuse them with 422 so that a stale `customerId` or a misspelt filter fails rather than act for the caller ([extract.rs](../../shared/web/src/extract.rs)).
 - **Clients ignore what they do not know** in a response: a field, a header, a type, and a value of an enum whose description says that new values may come. The API adds those without notice ([ADR 0037](../adr/0037-what-the-api-promises-its-clients.md)).
 - **REST reads the input before authorizing**: a malformed request gets 422 even from a caller who would be refused, and a path id that is not a UUID gets 422 `request.invalid_path`, not 404.
 - **Units and names:** times are RFC 3339, in UTC. `totalCents` is a whole number of cents, in a currency that each project defines: from 1 to 2,147,483,647 for an order placed since #39 ([findings](#findings)); `sizeBytes` is in bytes, `expiresIn` in seconds, `percent` 0 to 100. Names are camelCase, and enum values upper case (`PLACED`), except at the token endpoint, which speaks OAuth: snake_case (`expires_in`).
 - **Email addresses are trimmed and lowercased**, so two that differ only in case are one account.
-- **Defaults and nulls:** a left-out `description` is `""`, and a left-out rollout field empty. A feature's `updatedAt` is null if its rollout was never set. In GraphQL, an order or a file in a page, as a `node` or in `nodes`, or returned by `cancelOrder`, is null when the query asks for its total or size and that is more than `Int` holds, with a field error, unless the query selects that order or file twice under one name ([findings](#findings)). Like any field that fails, `cancelOrder` is left out when it fails for another reason, such as `orders.already_cancelled`, and `data` is null when nothing else in it succeeded ([example](#examples)).
+- **Defaults and nulls:** a left-out `description` is `""`, and a left-out rollout field empty. A feature's `updatedAt` is null if its rollout was never set. In GraphQL, an order or a file in a page, as a `node` or in `nodes`, or returned by `cancelOrder`, is null when the query asks for its total or size and that is more than `Int` holds, with a field error. Repeated selections under the same response key share that null ([findings](#findings)). Like any field that fails, `cancelOrder` is left out when it fails for another reason, such as `orders.already_cancelled`, and `data` is null when nothing else in it succeeded ([example](#examples)).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Pagination and ordering
 
@@ -349,12 +355,18 @@ Checked against `c615b15`:
 - [architecture.md](../architecture.md) line 348 left the download's `Cache-Control` out. Lines 430 and 492 promised problem details for malformed requests and `no-store` on token responses, both true over REST only. #16 corrects all three.
 - The invalid role name message ([error.rs](../../modules/access/domain/src/error.rs#L6)) omits the limit of 63 that [role.rs](../../modules/access/domain/src/role.rs#L17) enforces ([DEBT-09](tech-debt.md)).
 - [ADR 0006](../adr/0006-one-error-model.md) lists six error kinds (line 13); the [kernel's error.rs](../../shared/kernel/src/error.rs) has seven, with `TooLarge` ([DEBT-09](tech-debt.md)).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a603d9f8001388137ed4a76243f9152c384323294ed1520b2fc5b469a490b7a3 -->
+
 - `totalCents`, `expiresIn` (`i64`) and `sizeBytes` (`u64`) are GraphQL `Int`, 32 bits by the specification ([orders](../../modules/orders/api/src/dto.rs#L45), [files](../../modules/files/api/src/dto.rs#L30), [identity](../../modules/identity/api/src/dto.rs#L108) `dto.rs`). Decided on 2026-12-06, in the [PRD](prd.md#open-questions-and-decision): keep `Int`, and never send a value it cannot hold. #39 makes it so: it refuses an order total over 2,147,483,647 cents with `orders.total_too_large`, as placing or reordering, and does not start with a `FILES_MAX_BYTES` over 2,147,483,647. `expiresIn` is at most 3,600, the longest access token. What that leaves:
   - Orders and files stored before #39 can hold more, and so can those that an instance of an earlier release stores while it runs, during the rollout or after a rollback: it takes any total, and files up to its `FILES_MAX_BYTES`, which it does not check.
   - GraphQL answers such a value with a field error at its `totalCents` or `sizeBytes`, `INTERNAL_SERVER_ERROR`, which repeating does not cure, and that order or file comes back `null`, as the specification has a failed non-null field do: the `order` or `file` asked for, its node in a page, or what `cancelOrder` returns, which the schema lets be `null` for this. The rest of the answer stands ([graphql_int](../../shared/web/src/error.rs), [nullable_int_object.rs](../../shared/web/src/nullable_int_object.rs)). It never sends a number its `Int` cannot hold. A query that does not ask for the total or the size is not affected. REST sends the value whole.
   - `cancelOrder` cancels such an order all the same, since it stores the cancellation before it answers. Asked for `totalCents`, it answers a `null` `cancelOrder`, with the field error at `cancelOrder.totalCents`; asked only for other fields, such as `id`, it answers the order. Either way, asking again fails with `orders.already_cancelled`.
-  - The null covers one selection of the order or file. A query that selects it twice under one response key, such as `order(id: $id) { id }` beside `order(id: $id) { totalCents }`, or through two fragments that each select it, or `nodes` twice in a page, has each selection resolved on its own, and async-graphql 7.2.1 keeps the answer it merged first: the order or file can come back without its total or size, beside the error. Not fixed yet; a client avoids it by selecting the total or size once for each order or file, or by giving each selection an alias of its own.
+  - Combine fields for one result in a selection such as `order(id: $id) { id totalCents }`. Use distinct aliases when you want separate results, for example `metadata: order(id: $id) { id }` and `priced: order(id: $id) { id totalCents }`. If the total overflows, only `priced` is null. Repeated selections under the same response key, including selections in fragments and connection nodes, all share the null when any active selection resolves the overflowing field.
   - So the guarantee holds for every order and file once none holds more. Once no instance of an earlier release runs, a project counts them with `SELECT count(*) FROM orders.orders WHERE total_cents > 2147483647` and `SELECT count(*) FROM files.files WHERE size_bytes > 2147483647`, and corrects each, an order against the amount it should hold and a file by replacing or removing it with its content, never by changing the number alone. It counts again after a rollback to an earlier release. Nothing in the database stops a larger value yet.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Completion check
 

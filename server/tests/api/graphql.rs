@@ -160,6 +160,52 @@ async fn order_lookup_refuses_a_legacy_total_graphqls_int_cannot_hold() {
 }
 
 #[tokio::test]
+async fn legacy_total_nulls_repeated_selections_at_only_the_failed_path() {
+    let app = TestApp::in_memory().await;
+    let customer = app.sign_up("repeated@example.com").await;
+    let id = app.seed_order(&customer, i64::from(i32::MAX) + 1).await;
+    let response = app
+        .graphql_as(
+            &customer,
+            "query($id: UUID!) {
+                order(id: $id) { id }
+                ...Total
+                metadata: order(id: $id) { id totalCents @skip(if: true) }
+                orders {
+                    edges { cursor node { id } node { totalCents } }
+                    nodes { id }
+                    nodes { cents: totalCents }
+                    metadata: nodes { id }
+                }
+            }
+            fragment Total on Query { order(id: $id) { cents: totalCents } }",
+            json!({ "id": id }),
+        )
+        .await;
+
+    let data = &response["data"];
+    assert_eq!(data["order"], json!(null), "{response}");
+    assert_eq!(data["metadata"]["id"], id.to_string());
+    assert_eq!(data["orders"]["edges"][0]["node"], json!(null));
+    assert!(data["orders"]["edges"][0]["cursor"].is_string());
+    assert_eq!(data["orders"]["nodes"], json!([null]));
+    assert_eq!(data["orders"]["metadata"][0]["id"], id.to_string());
+
+    let errors = response["errors"].as_array().expect("field errors");
+    assert_eq!(errors.len(), 3, "{response}");
+    for path in [
+        json!(["order", "cents"]),
+        json!(["orders", "edges", 0, "node", "totalCents"]),
+        json!(["orders", "nodes", 0, "cents"]),
+    ] {
+        assert!(
+            errors.iter().any(|error| error["path"] == path),
+            "{response}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn lists_are_relay_connections() {
     let app = TestApp::in_memory().await;
     let admin = app.admin("admin@example.com").await;

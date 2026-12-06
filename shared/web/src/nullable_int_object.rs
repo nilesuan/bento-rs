@@ -1,12 +1,68 @@
 use std::{
     borrow::Cow,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use async_graphql::{
-    ContainerType, Context, ContextSelectionSet, OutputType, Positioned, ServerResult, Value,
-    parser::types::Field, registry::Registry, resolver_utils::resolve_container,
+    ContainerType, Context, ContextSelectionSet, Data, OutputType, PathSegment, Positioned,
+    Response, ServerResult, Value,
+    extensions::{Extension, ExtensionContext, ExtensionFactory, NextExecute},
+    parser::types::Field,
+    registry::Registry,
+    resolver_utils::resolve_container,
 };
+
+type FailedIntPaths = Arc<Mutex<Vec<Vec<PathSegment>>>>;
+
+/// Preserves Int null propagation when the executor merges repeated selections.
+/// Register this extension on schemas that use [`NullableIntObject`].
+pub struct NullableIntPropagation;
+
+impl ExtensionFactory for NullableIntPropagation {
+    fn create(&self) -> Arc<dyn Extension> {
+        Arc::new(Self)
+    }
+}
+
+#[async_graphql::async_trait::async_trait]
+impl Extension for NullableIntPropagation {
+    async fn execute(
+        &self,
+        ctx: &ExtensionContext<'_>,
+        operation_name: Option<&str>,
+        next: NextExecute<'_>,
+    ) -> Response {
+        let paths = FailedIntPaths::default();
+        let mut data = Data::default();
+        data.insert(paths.clone());
+
+        let mut response = next.run_with_data(ctx, operation_name, data).await;
+        // async-graphql can retain data from another occurrence of the same
+        // response key when one occurrence (or list element) resolves to null.
+        for path in paths.lock().expect("failed Int path lock").iter() {
+            null_at(&mut response.data, path);
+        }
+        response
+    }
+}
+
+fn null_at(value: &mut Value, path: &[PathSegment]) {
+    let Some((segment, rest)) = path.split_first() else {
+        *value = Value::Null;
+        return;
+    };
+    let child = match (value, segment) {
+        (Value::Object(fields), PathSegment::Field(key)) => fields.get_mut(key.as_str()),
+        (Value::List(items), PathSegment::Index(index)) => items.get_mut(*index),
+        _ => None,
+    };
+    if let Some(child) = child {
+        null_at(child, rest);
+    }
+}
 
 /// A GraphQL object that becomes null if its named, non-null Int field fails.
 ///
@@ -14,12 +70,6 @@ use async_graphql::{
 /// siblings. Observe the actual field execution so aliases, fragments and
 /// directives keep their usual behavior and the executor retains the error path.
 /// Wherever it is returned, the schema declares the object nullable.
-///
-/// The null covers one selection only. When a query selects the field that
-/// returns this object twice under one response key, async-graphql resolves
-/// each selection on its own and keeps the value it merged first, so the
-/// response can hold the object without the failed field, beside its error.
-/// That case is not handled yet.
 pub struct NullableIntObject<T>(pub T, pub &'static str);
 
 impl<T: ContainerType> OutputType for NullableIntObject<T> {
@@ -82,8 +132,18 @@ impl<T: ContainerType> OutputType for IntFields<'_, T> {
 impl<T: ContainerType> ContainerType for IntFields<'_, T> {
     async fn resolve_field(&self, ctx: &Context<'_>) -> ServerResult<Option<Value>> {
         let value = self.object.resolve_field(ctx).await;
-        if value.is_err() && ctx.field().name() == self.name {
+        if let Err(error) = &value
+            && ctx.field().name() == self.name
+        {
             self.failed.store(true, Ordering::Relaxed);
+            if let Some(paths) = ctx.data_opt::<FailedIntPaths>()
+                && let Some((_, parent)) = error.path.split_last()
+            {
+                paths
+                    .lock()
+                    .expect("failed Int path lock")
+                    .push(parent.to_vec());
+            }
         }
         value
     }
