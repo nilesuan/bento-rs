@@ -88,5 +88,6 @@ pub fn build_schema(modules: &Modules) -> AppSchema {
     // when a real client needs more.
     .limit_depth(10)
     .limit_complexity(1_000)
+    .extension(web::NullableIntPropagation)
     .finish()
 }

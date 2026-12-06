@@ -5,6 +5,8 @@ use kernel::AppError;
 pub enum OrderError {
     #[error("total must be a positive number of cents")]
     InvalidTotal,
+    #[error("total must be at most 2147483647 cents")]
+    TotalTooLarge,
     #[error("customer does not exist")]
     UnknownCustomer,
     #[error("order is already cancelled")]
@@ -20,6 +22,7 @@ impl From<OrderError> for AppError {
         let message = err.to_string();
         match err {
             OrderError::InvalidTotal => AppError::validation("orders.invalid_total", message),
+            OrderError::TotalTooLarge => AppError::validation("orders.total_too_large", message),
             OrderError::UnknownCustomer => AppError::validation("orders.unknown_customer", message),
             OrderError::AlreadyCancelled => AppError::conflict("orders.already_cancelled", message),
             OrderError::NotFound => AppError::not_found("orders.not_found", message),

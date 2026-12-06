@@ -1,8 +1,11 @@
-use async_graphql::{Context, Object, Result, connection::Connection};
+use async_graphql::{Context, Object, Result};
 use kernel::ErrorKind;
 use orders_application::OrdersUseCases;
 use uuid::Uuid;
-use web::{connection, graphql_actor, graphql_error, graphql_page};
+use web::{
+    NullableIntConnection, NullableIntObject, connection, graphql_actor, graphql_error,
+    graphql_page,
+};
 
 use crate::dto::{OrderDto, PlaceOrderRequest};
 
@@ -21,14 +24,18 @@ impl OrdersQuery {
 impl OrdersQuery {
     /// One order: one of yours, or any that a policy lets you read
     /// (`orders:GetOrder`). Null if there is no such order you may read.
-    async fn order(&self, ctx: &Context<'_>, id: Uuid) -> Result<Option<OrderDto>> {
+    async fn order(
+        &self,
+        ctx: &Context<'_>,
+        id: Uuid,
+    ) -> Result<Option<NullableIntObject<OrderDto>>> {
         match self
             .use_cases
             .get_order
             .execute(graphql_actor(ctx), id)
             .await
         {
-            Ok(order) => Ok(Some(order.into())),
+            Ok(order) => Ok(Some(NullableIntObject(order.into(), "totalCents"))),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(graphql_error(err)),
         }
@@ -47,7 +54,7 @@ impl OrdersQuery {
         after: Option<String>,
         last: Option<i32>,
         before: Option<String>,
-    ) -> Result<Connection<String, OrderDto>> {
+    ) -> Result<NullableIntConnection<OrderDto>> {
         let page = graphql_page(first, after, last, before)?;
         let orders = self
             .use_cases
@@ -55,7 +62,9 @@ impl OrdersQuery {
             .execute(graphql_actor(ctx), customer_id, page)
             .await
             .map_err(graphql_error)?;
-        Ok(connection(orders))
+        Ok(NullableIntConnection(connection(orders.map(|order| {
+            NullableIntObject(order.into(), "totalCents")
+        }))))
     }
 }
 
@@ -86,14 +95,18 @@ impl OrdersMutation {
     /// Cancels one of your orders, or any that a policy lets you cancel
     /// (`orders:CancelOrder`). Fails with `CONFLICT` if it is already
     /// cancelled.
-    async fn cancel_order(&self, ctx: &Context<'_>, id: Uuid) -> Result<OrderDto> {
+    async fn cancel_order(
+        &self,
+        ctx: &Context<'_>,
+        id: Uuid,
+    ) -> Result<NullableIntObject<OrderDto>> {
         let order = self
             .use_cases
             .cancel_order
             .execute(graphql_actor(ctx), id)
             .await
             .map_err(graphql_error)?;
-        Ok(order.into())
+        Ok(NullableIntObject(order.into(), "totalCents"))
     }
 
     /// Places the same order again for you: a new order with the total of
