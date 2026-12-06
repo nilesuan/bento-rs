@@ -13,6 +13,7 @@ use async_graphql::{
 /// The executor records field errors but otherwise keeps successfully resolved
 /// siblings. Observe the actual field execution so aliases, fragments and
 /// directives keep their usual behavior and the executor retains the error path.
+/// Wherever it is returned, the schema declares the object nullable.
 pub struct NullableIntObject<T>(pub T, pub &'static str);
 
 impl<T: ContainerType> OutputType for NullableIntObject<T> {
@@ -122,5 +123,111 @@ impl<T: ContainerType> NullableIntConnection<T> {
         // The upstream connection uses Vec<&Node>, whose element type is
         // advertised as non-null even when Node itself is nullable.
         self.0.edges.iter().map(|edge| Some(&edge.node)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_graphql::{
+        ComplexObject, EmptyMutation, EmptySubscription, Object, PathSegment, Schema, SimpleObject,
+        value,
+    };
+
+    use super::NullableIntObject;
+
+    /// An object with a size that GraphQL's `Int` may not hold.
+    #[derive(SimpleObject)]
+    #[graphql(complex)]
+    struct Thing {
+        id: i32,
+        #[graphql(skip)]
+        size: u64,
+    }
+
+    #[ComplexObject]
+    impl Thing {
+        async fn size(&self) -> async_graphql::Result<i32> {
+            crate::graphql_int(self.size, || "the size of the thing".to_owned())
+        }
+    }
+
+    struct Query(u64);
+
+    #[Object]
+    impl Query {
+        async fn thing(&self) -> NullableIntObject<Thing> {
+            NullableIntObject(
+                Thing {
+                    id: 1,
+                    size: self.0,
+                },
+                "size",
+            )
+        }
+    }
+
+    async fn run(size: u64, query: &str) -> async_graphql::Response {
+        Schema::new(Query(size), EmptyMutation, EmptySubscription)
+            .execute(query)
+            .await
+    }
+
+    #[tokio::test]
+    async fn the_object_is_null_however_its_failed_int_is_asked_for() {
+        for (query, key) in [
+            ("{ thing { id size } }", "size"),
+            ("{ thing { id bytes: size } }", "bytes"),
+            (
+                "{ thing { id ...Size } } fragment Size on Thing { size }",
+                "size",
+            ),
+            ("{ thing { id ... on Thing { size } } }", "size"),
+        ] {
+            let response = run(2_147_483_648, query).await;
+
+            assert_eq!(response.data, value!({ "thing": null }), "{query}");
+            let [error] = response.errors.as_slice() else {
+                panic!("one error for {query}: {:?}", response.errors);
+            };
+            assert_eq!(
+                error.path,
+                [
+                    PathSegment::Field("thing".to_owned()),
+                    PathSegment::Field(key.to_owned())
+                ],
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_object_stands_when_its_int_fits_or_is_not_asked_for() {
+        for (size, query, expected) in [
+            (
+                1,
+                "{ thing { id size } }",
+                value!({ "thing": { "id": 1, "size": 1 } }),
+            ),
+            (
+                2_147_483_648,
+                "{ thing { id } }",
+                value!({ "thing": { "id": 1 } }),
+            ),
+            (
+                2_147_483_648,
+                "{ thing { id size @include(if: false) } }",
+                value!({ "thing": { "id": 1 } }),
+            ),
+            (
+                2_147_483_648,
+                "{ thing { __typename } }",
+                value!({ "thing": { "__typename": "Thing" } }),
+            ),
+        ] {
+            let response = run(size, query).await;
+
+            assert!(response.errors.is_empty(), "{query}: {:?}", response.errors);
+            assert_eq!(response.data, expected, "{query}");
+        }
     }
 }
