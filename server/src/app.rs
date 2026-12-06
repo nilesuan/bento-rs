@@ -171,12 +171,12 @@ const CORS_REQUEST_HEADERS: [HeaderName; 6] = [
 /// The headers of a response that a web app may read, besides those that
 /// browsers show everywhere (`Content-Type`, `Cache-Control` and a few
 /// others): why a token was refused, the request's ID, and a download's
-/// file name. A layer that adds one a web app needs, such as a rate
-/// limiter's `Retry-After`, lists it here too.
-const CORS_RESPONSE_HEADERS: [HeaderName; 3] = [
+/// file name, and how long to wait after a rate limit refusal.
+const CORS_RESPONSE_HEADERS: [HeaderName; 4] = [
     header::WWW_AUTHENTICATE,
     HeaderName::from_static("x-request-id"),
     header::CONTENT_DISPOSITION,
+    header::RETRY_AFTER,
 ];
 
 /// CORS for web apps on `origins`, or `None` when there are none.

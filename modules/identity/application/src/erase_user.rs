@@ -93,7 +93,7 @@ mod tests {
         TokenHash, TokenPurpose, UserAccounts,
     };
     use identity_infrastructure::InMemoryExternalIdentityRepository;
-    use kernel::ErrorKind;
+    use kernel::{Actor, ErrorKind};
     use uuid::Uuid;
 
     use super::*;
@@ -300,6 +300,7 @@ mod tests {
                 ..ports.clone()
             },
             SessionSettings::default(),
+            &harness.limits(),
         )
         .refresh_session;
 
@@ -398,6 +399,7 @@ mod tests {
                 access_token_ttl: MAX_ACCESS_TOKEN_TTL,
                 ..SessionSettings::default()
             },
+            &harness.limits(),
         )
         .refresh_session;
 
@@ -433,12 +435,16 @@ mod tests {
                 ..ports.clone()
             },
             SessionSettings::default(),
+            &harness.limits(),
         )
         .request_password_reset;
 
         // Past its check of her account when she is deleted, and the
         // erasure's first pass runs; then the link is followed.
-        request.execute("ada@example.com").await.unwrap();
+        request
+            .execute(&Actor::anonymous(), "ada@example.com")
+            .await
+            .unwrap();
         let link = harness
             .mailer
             .last_link("reset-password", "ada@example.com")
@@ -547,7 +553,7 @@ mod tests {
         harness
             .accounts
             .request_password_reset
-            .execute("ada@example.com")
+            .execute(&Actor::anonymous(), "ada@example.com")
             .await
             .unwrap();
         let link = harness

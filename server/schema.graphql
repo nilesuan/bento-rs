@@ -327,10 +327,14 @@ The GraphQL `Mutation` root: each module contributes its own fields.
 type Mutation {
 	"""
 	Creates an account and signs in. Emails a link to confirm the address.
+	Fails with `TOO_MANY_REQUESTS` when the caller's address has signed
+	up too often: `retryAfter` says how many seconds to wait.
 	"""
 	signUp(input: SignUpInput!): Session!
 	"""
-	Starts a session.
+	Starts a session. Fails with `TOO_MANY_REQUESTS` when the caller's
+	address has tried too often, or this email has been tried too often
+	from anywhere: `retryAfter` says how many seconds to wait.
 	"""
 	signIn(input: SignInInput!): Session!
 	"""
@@ -349,12 +353,17 @@ type Mutation {
 	verifyEmail(token: String!): Boolean!
 	"""
 	Emails the signed-in user a new link to confirm their address.
-	Always true.
+	Always true. Fails with `TOO_MANY_REQUESTS` when the user, or the
+	caller's address, has asked too often: `retryAfter` says how many
+	seconds to wait.
 	"""
 	resendEmailVerification: Boolean!
 	"""
 	Emails a password-reset link, if a user has this address. Always
 	true, so that nobody can find out which addresses have accounts.
+	Fails with `TOO_MANY_REQUESTS` when this email, or the caller's
+	address, has asked too often, whether or not it has an account:
+	`retryAfter` says how many seconds to wait.
 	"""
 	requestPasswordReset(email: String!): Boolean!
 	"""

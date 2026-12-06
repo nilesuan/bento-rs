@@ -401,6 +401,8 @@ pub struct BuiltinAuthConfig {
     /// is kept once it stopped working (`AUTH_TOKEN_RETENTION_DAYS`, 30
     /// days by default).
     pub token_retention: Duration,
+    /// How often the account flows and the token endpoint may be tried.
+    pub limits: AttemptLimitsConfig,
 }
 
 /// Written by hand so the secret never reaches the logs.
@@ -412,7 +414,59 @@ impl fmt::Debug for BuiltinAuthConfig {
             .field("access_token_ttl", &self.access_token_ttl)
             .field("refresh_token_ttl", &self.refresh_token_ttl)
             .field("token_retention", &self.token_retention)
+            .field("limits", &self.limits)
             .finish()
+    }
+}
+
+/// How often each flow that checks or hashes a password, sends an email or
+/// looks up a client secret may be tried in a window, from one address
+/// (an IPv4 address, or an IPv6 /64) and at one account (ADR 0038). Past a
+/// limit, the caller gets 429 until the window that started with its first
+/// attempt ends. `0` turns a limit off, as behind a gateway that limits
+/// addresses already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttemptLimitsConfig {
+    /// `AUTH_LIMIT_WINDOW_SECS`, 900 (15 minutes) by default.
+    pub window: Duration,
+    /// Sign-ins from one address: `AUTH_LIMIT_SIGN_IN_PER_ADDRESS`, 50.
+    pub sign_in_per_address: u32,
+    /// Sign-ins at one email, known or not, from anywhere:
+    /// `AUTH_LIMIT_SIGN_IN_PER_EMAIL`, 10.
+    pub sign_in_per_email: u32,
+    /// Sign-ups from one address: `AUTH_LIMIT_SIGN_UP_PER_ADDRESS`, 20.
+    pub sign_up_per_address: u32,
+    /// Password-reset requests from one address:
+    /// `AUTH_LIMIT_PASSWORD_RESET_PER_ADDRESS`, 10.
+    pub password_reset_per_address: u32,
+    /// Password-reset requests for one email, from anywhere:
+    /// `AUTH_LIMIT_PASSWORD_RESET_PER_EMAIL`, 3.
+    pub password_reset_per_email: u32,
+    /// New verification links asked for from one address:
+    /// `AUTH_LIMIT_VERIFICATION_PER_ADDRESS`, 10.
+    pub verification_per_address: u32,
+    /// New verification links asked for by one user:
+    /// `AUTH_LIMIT_VERIFICATION_PER_USER`, 3.
+    pub verification_per_user: u32,
+    /// Token requests at `POST /api/v1/auth/token` from one address:
+    /// `AUTH_LIMIT_TOKEN_PER_ADDRESS`, 300.
+    pub token_per_address: u32,
+}
+
+impl Default for AttemptLimitsConfig {
+    /// The values `.env.example` gives.
+    fn default() -> Self {
+        Self {
+            window: Duration::from_secs(900),
+            sign_in_per_address: 50,
+            sign_in_per_email: 10,
+            sign_up_per_address: 20,
+            password_reset_per_address: 10,
+            password_reset_per_email: 3,
+            verification_per_address: 10,
+            verification_per_user: 3,
+            token_per_address: 300,
+        }
     }
 }
 
@@ -731,6 +785,7 @@ impl Config {
                         env.parse_or("AUTH_REFRESH_TOKEN_TTL_SECS", "2592000")?,
                     ),
                     token_retention: env.days("AUTH_TOKEN_RETENTION_DAYS", "30")?,
+                    limits: env.attempt_limits()?,
                 }),
                 AuthProvider::Oidc => AuthConfig::Oidc(OidcConfig {
                     issuer: env.non_blank("AUTH_OIDC_ISSUER")?,
@@ -1166,6 +1221,44 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
         Ok(Duration::from_secs(u64::from(days) * 24 * 60 * 60))
     }
 
+    /// `AUTH_LIMIT_*`: see [`AttemptLimitsConfig`].
+    fn attempt_limits(&self) -> Result<AttemptLimitsConfig, ConfigError> {
+        let default = AttemptLimitsConfig::default();
+        let count = |name, default: u32| self.parse_or(name, &default.to_string());
+        Ok(AttemptLimitsConfig {
+            window: Duration::from_secs(self.parse_or(
+                "AUTH_LIMIT_WINDOW_SECS",
+                &default.window.as_secs().to_string(),
+            )?),
+            sign_in_per_address: count(
+                "AUTH_LIMIT_SIGN_IN_PER_ADDRESS",
+                default.sign_in_per_address,
+            )?,
+            sign_in_per_email: count("AUTH_LIMIT_SIGN_IN_PER_EMAIL", default.sign_in_per_email)?,
+            sign_up_per_address: count(
+                "AUTH_LIMIT_SIGN_UP_PER_ADDRESS",
+                default.sign_up_per_address,
+            )?,
+            password_reset_per_address: count(
+                "AUTH_LIMIT_PASSWORD_RESET_PER_ADDRESS",
+                default.password_reset_per_address,
+            )?,
+            password_reset_per_email: count(
+                "AUTH_LIMIT_PASSWORD_RESET_PER_EMAIL",
+                default.password_reset_per_email,
+            )?,
+            verification_per_address: count(
+                "AUTH_LIMIT_VERIFICATION_PER_ADDRESS",
+                default.verification_per_address,
+            )?,
+            verification_per_user: count(
+                "AUTH_LIMIT_VERIFICATION_PER_USER",
+                default.verification_per_user,
+            )?,
+            token_per_address: count("AUTH_LIMIT_TOKEN_PER_ADDRESS", default.token_per_address)?,
+        })
+    }
+
     fn parse_or<T>(&self, name: &'static str, default: &str) -> Result<T, ConfigError>
     where
         T: FromStr,
@@ -1335,6 +1428,53 @@ mod tests {
     }
 
     #[test]
+    fn attempt_limits_are_read_and_zero_turns_one_off() {
+        let config = config(&[
+            DATABASE,
+            SECRET,
+            ("AUTH_LIMIT_WINDOW_SECS", "60"),
+            ("AUTH_LIMIT_SIGN_IN_PER_ADDRESS", "0"),
+            ("AUTH_LIMIT_SIGN_IN_PER_EMAIL", "5"),
+            ("AUTH_LIMIT_SIGN_UP_PER_ADDRESS", "6"),
+            ("AUTH_LIMIT_PASSWORD_RESET_PER_ADDRESS", "7"),
+            ("AUTH_LIMIT_PASSWORD_RESET_PER_EMAIL", "1"),
+            ("AUTH_LIMIT_VERIFICATION_PER_ADDRESS", "8"),
+            ("AUTH_LIMIT_VERIFICATION_PER_USER", "2"),
+            ("AUTH_LIMIT_TOKEN_PER_ADDRESS", "1000"),
+        ])
+        .unwrap();
+
+        let AuthConfig::Builtin(auth) = config.auth else {
+            panic!("this server keeps the accounts");
+        };
+        assert_eq!(
+            auth.limits,
+            AttemptLimitsConfig {
+                window: Duration::from_secs(60),
+                sign_in_per_address: 0,
+                sign_in_per_email: 5,
+                sign_up_per_address: 6,
+                password_reset_per_address: 7,
+                password_reset_per_email: 1,
+                verification_per_address: 8,
+                verification_per_user: 2,
+                token_per_address: 1000,
+            }
+        );
+        assert!(matches!(
+            config_err(&[DATABASE, SECRET, ("AUTH_LIMIT_SIGN_IN_PER_EMAIL", "-1")]),
+            ConfigError::Invalid {
+                name: "AUTH_LIMIT_SIGN_IN_PER_EMAIL",
+                ..
+            }
+        ));
+    }
+
+    fn config_err(vars: &[(&str, &str)]) -> ConfigError {
+        config(vars).expect_err("the configuration is refused")
+    }
+
+    #[test]
     fn the_defaults_given_a_database_url_and_a_jwt_secret() {
         let config = config(&[("DATABASE_URL", "postgres://localhost/app"), SECRET]).unwrap();
 
@@ -1354,6 +1494,21 @@ mod tests {
         assert_eq!(auth.access_token_ttl, Duration::from_secs(15 * 60));
         assert_eq!(auth.refresh_token_ttl, Duration::from_secs(30 * 24 * 3600));
         assert_eq!(auth.token_retention, Duration::from_secs(30 * 24 * 3600));
+        assert_eq!(
+            auth.limits,
+            AttemptLimitsConfig {
+                window: Duration::from_secs(15 * 60),
+                sign_in_per_address: 50,
+                sign_in_per_email: 10,
+                sign_up_per_address: 20,
+                password_reset_per_address: 10,
+                password_reset_per_email: 3,
+                verification_per_address: 10,
+                verification_per_user: 3,
+                token_per_address: 300,
+            }
+        );
+        assert_eq!(auth.limits, AttemptLimitsConfig::default());
         assert_eq!(
             config.mail.transport,
             MailTransport::Smtp {

@@ -1,13 +1,16 @@
 use std::{fmt, sync::Arc};
 
 use identity_domain::{
-    Credential, CredentialRepository, IdentityError, IdentityMailer, OneTimeTokenRepository,
-    Password, PasswordHasher, SessionId, TokenPurpose, UserAccounts,
+    AttemptFlow, Credential, CredentialRepository, IdentityError, IdentityMailer,
+    OneTimeTokenRepository, Password, PasswordHasher, SessionId, TokenPurpose, UserAccounts,
 };
-use kernel::{AppError, Clock};
+use kernel::{Actor, AppError, Clock};
 
 use crate::{
-    IdentityPorts, Session, SessionSettings, links::issue_link_token, sessions::SessionIssuer,
+    AttemptLimits, IdentityPorts, Session, SessionSettings,
+    attempts::{Attempts, Target},
+    links::issue_link_token,
+    sessions::SessionIssuer,
 };
 
 /// Input of [`SignUp`].
@@ -34,10 +37,14 @@ impl fmt::Debug for SignUpInput {
 ///
 /// An email that is already registered fails with `users.email_taken`,
 /// which tells the caller that the address has an account. Most products
-/// accept this for sign-up; put rate limiting in front of it. If a password
-/// reset for the new account lands before sign-up has signed the user in,
-/// the reset's password stands, sign-up fails with
+/// accept this for sign-up; the limits on attempts bound how fast anyone
+/// can ask. If a password reset for the new account lands before sign-up
+/// has signed the user in, the reset's password stands, sign-up fails with
 /// `identity.account_exists`, and the session it may have begun is revoked.
+///
+/// A password that breaks the rules fails at once. Other attempts are
+/// counted before the password is hashed, and those past the limits get
+/// `identity.too_many_attempts`.
 #[derive(Clone)]
 pub struct SignUp {
     accounts: Arc<dyn UserAccounts>,
@@ -46,11 +53,12 @@ pub struct SignUp {
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
     mailer: Arc<dyn IdentityMailer>,
     clock: Arc<dyn Clock>,
+    attempts: Attempts,
     sessions: SessionIssuer,
 }
 
 impl SignUp {
-    pub fn new(ports: &IdentityPorts, settings: SessionSettings) -> Self {
+    pub fn new(ports: &IdentityPorts, settings: SessionSettings, limits: &AttemptLimits) -> Self {
         Self {
             accounts: ports.accounts.clone(),
             credentials: ports.credentials.clone(),
@@ -58,14 +66,20 @@ impl SignUp {
             one_time_tokens: ports.one_time_tokens.clone(),
             mailer: ports.mailer.clone(),
             clock: ports.clock.clone(),
+            attempts: Attempts::new(ports.attempts.clone(), limits),
             sessions: SessionIssuer::new(ports, settings),
         }
     }
 
-    pub async fn execute(&self, input: SignUpInput) -> Result<Session, AppError> {
+    /// `actor` is whoever is calling, signed in or not: only its address
+    /// counts.
+    pub async fn execute(&self, actor: &Actor, input: SignUpInput) -> Result<Session, AppError> {
         // Check and hash the password before creating the user, so that a
         // weak password leaves nothing behind.
         let password = Password::parse(&input.password)?;
+        self.attempts
+            .count(AttemptFlow::SignUp, actor, Target::Email(&input.email))
+            .await?;
         let password_hash = self.passwords.hash(&password).await?;
 
         // There is no transaction across modules. If a step below fails, the
@@ -115,7 +129,18 @@ mod tests {
     use kernel::ErrorKind;
 
     use super::*;
-    use crate::testing::{Harness, IssuedRefreshTokens, PASSWORD};
+    use crate::{
+        FlowLimits,
+        testing::{ADDRESS, Harness, IssuedRefreshTokens, OTHER_ADDRESS, PASSWORD, limit},
+    };
+
+    fn input(email: &str, password: &str) -> SignUpInput {
+        SignUpInput {
+            email: email.to_owned(),
+            name: "Ada".to_owned(),
+            password: password.to_owned(),
+        }
+    }
 
     #[tokio::test]
     async fn signs_a_user_up_and_in_and_sends_a_verification_link() {
@@ -147,11 +172,7 @@ mod tests {
         let err = harness
             .accounts
             .sign_up
-            .execute(SignUpInput {
-                email: "ada@example.com".to_owned(),
-                name: "Ada".to_owned(),
-                password: "short".to_owned(),
-            })
+            .execute(&Actor::anonymous(), input("ada@example.com", "short"))
             .await
             .unwrap_err();
 
@@ -214,14 +235,11 @@ mod tests {
                 ..ports.clone()
             },
             crate::SessionSettings::default(),
+            &harness.limits(),
         );
 
         let err = sign_up
-            .execute(SignUpInput {
-                email: "ada@example.com".to_owned(),
-                name: "Ada".to_owned(),
-                password: PASSWORD.to_owned(),
-            })
+            .execute(&Actor::anonymous(), input("ada@example.com", PASSWORD))
             .await
             .unwrap_err();
 
@@ -279,18 +297,81 @@ mod tests {
                 ..ports.clone()
             },
             crate::SessionSettings::default(),
+            &harness.limits(),
         );
 
         let err = sign_up
-            .execute(SignUpInput {
-                email: "ada@example.com".to_owned(),
-                name: "Ada".to_owned(),
-                password: PASSWORD.to_owned(),
-            })
+            .execute(&Actor::anonymous(), input("ada@example.com", PASSWORD))
             .await
             .unwrap_err();
 
         assert_eq!(err.code(), "identity.account_exists");
         assert!(issued.all_revoked().await, "the session was revoked");
+    }
+
+    #[tokio::test]
+    async fn past_its_limit_an_address_signs_up_nobody() {
+        let harness = Harness::new();
+        let limits = AttemptLimits {
+            sign_up: FlowLimits {
+                per_address: limit(1),
+                per_account: None,
+            },
+            ..harness.limits()
+        };
+        let accounts = harness.accounts_limited(&limits);
+        let from = Actor::anonymous().with_source_ip(ADDRESS);
+        accounts
+            .sign_up
+            .execute(&from, input("ada@example.com", PASSWORD))
+            .await
+            .unwrap();
+        let work = harness.password_work();
+
+        let weak = accounts
+            .sign_up
+            .execute(&from, input("bob@example.com", "short"))
+            .await;
+        let refused = accounts
+            .sign_up
+            .execute(&from, input("bob@example.com", PASSWORD))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            weak.unwrap_err().code(),
+            "identity.weak_password",
+            "a password that breaks the rules is told so, and costs nothing"
+        );
+        assert_eq!(refused.code(), "identity.too_many_attempts");
+        assert_eq!(harness.password_work(), work, "no password hashed");
+        assert_eq!(harness.users.all().len(), 1, "nobody else signed up");
+        assert_eq!(harness.mailer.count("verify-email"), 1);
+        let elsewhere = Actor::anonymous().with_source_ip(OTHER_ADDRESS);
+        assert!(
+            accounts
+                .sign_up
+                .execute(&elsewhere, input("bob@example.com", PASSWORD))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn signing_up_fails_while_attempts_cannot_be_counted() {
+        let harness = Harness::new();
+
+        let err = harness
+            .with_attempts_unreachable()
+            .accounts()
+            .unwrap()
+            .sign_up
+            .execute(&Actor::anonymous(), input("ada@example.com", PASSWORD))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert_eq!(harness.password_work(), 0);
+        assert!(harness.users.all().is_empty());
     }
 }

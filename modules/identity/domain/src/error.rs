@@ -1,3 +1,4 @@
+use chrono::TimeDelta;
 use kernel::AppError;
 
 use crate::Password;
@@ -55,6 +56,10 @@ pub enum IdentityError {
     InvalidClient,
     #[error("this account has a password already; sign in, or reset the password")]
     AccountExists,
+    /// Said the same whichever limit was reached, and whether or not the
+    /// account exists.
+    #[error("too many attempts: wait, then try again")]
+    TooManyAttempts { retry_after: TimeDelta },
 }
 
 /// Where the module's error codes are defined. Codes are part of the API:
@@ -108,6 +113,11 @@ impl From<IdentityError> for AppError {
                 AppError::unauthorized("identity.invalid_client", message)
             }
             IdentityError::AccountExists => AppError::conflict("identity.account_exists", message),
+            IdentityError::TooManyAttempts { retry_after } => AppError::too_many_requests(
+                "identity.too_many_attempts",
+                message,
+                retry_after.to_std().unwrap_or_default(),
+            ),
         }
     }
 }

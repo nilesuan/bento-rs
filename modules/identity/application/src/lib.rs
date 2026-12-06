@@ -15,9 +15,16 @@
 //! tokens are mapped to principals: the provider's machine-to-machine tokens
 //! name no user, and are refused.
 //!
+//! The flows that check or hash a password, send an email, or look up a
+//! client secret count their attempts first, from the caller's address and
+//! at the account they aim at, and refuse those past [`AttemptLimits`] with
+//! `identity.too_many_attempts` (429, ADR 0038). They take the actor for its
+//! address: they authorize nothing, since they prove who is calling.
+//!
 //! When a user is deleted, [`EraseUserIdentity`] stops their tokens and
 //! erases what the module keeps about them, whoever keeps the accounts.
 
+mod attempts;
 mod authenticate;
 mod create_client_secret;
 mod create_service_account;
@@ -45,13 +52,14 @@ mod verify_email;
 use std::sync::Arc;
 
 use identity_domain::{
-    AccessTokens, ChangeLog, ClientSecretRepository, CredentialRepository,
+    AccessTokens, AttemptLimiter, ChangeLog, ClientSecretRepository, CredentialRepository,
     ExternalIdentityRepository, ExternalTokens, IdentityError, IdentityMailer,
     OneTimeTokenRepository, PasswordHasher, PrincipalGrants, RefreshTokenRepository, RevokedTokens,
     ServiceAccountRepository, UserAccounts,
 };
 use kernel::{AppError, Authorizer, Clock};
 
+pub use attempts::{AttemptLimits, FlowLimits};
 pub use authenticate::Authenticate;
 pub use create_client_secret::CreateClientSecret;
 pub use create_service_account::CreateServiceAccount;
@@ -100,6 +108,9 @@ pub struct IdentityPorts {
     /// The access tokens refused before they expire. Every instance of the
     /// server must share it (ADR 0026).
     pub revoked_tokens: Arc<dyn RevokedTokens>,
+    /// Counts the attempts that [`AttemptLimits`] hold the flows to. Every
+    /// instance should share it (ADR 0038).
+    pub attempts: Arc<dyn AttemptLimiter>,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -130,12 +141,13 @@ pub struct IdentityUseCases {
 
 impl IdentityUseCases {
     /// This server keeps the accounts: people sign up and in with a
-    /// password, and it signs their access tokens.
-    pub fn new(ports: &IdentityPorts, settings: SessionSettings) -> Self {
+    /// password, and it signs their access tokens. `limits` says how often
+    /// each flow may be tried.
+    pub fn new(ports: &IdentityPorts, settings: SessionSettings, limits: &AttemptLimits) -> Self {
         Self {
             authenticate: Authenticate::new(ports),
-            accounts: Some(AccountUseCases::new(ports, settings)),
-            service_accounts: Some(ServiceAccountUseCases::new(ports, settings)),
+            accounts: Some(AccountUseCases::new(ports, settings, limits)),
+            service_accounts: Some(ServiceAccountUseCases::new(ports, settings, limits)),
             delete_expired_tokens: Some(DeleteExpiredTokens::new(ports, settings)),
         }
     }
@@ -194,7 +206,7 @@ pub struct ServiceAccountUseCases {
 }
 
 impl ServiceAccountUseCases {
-    pub fn new(ports: &IdentityPorts, settings: SessionSettings) -> Self {
+    pub fn new(ports: &IdentityPorts, settings: SessionSettings, limits: &AttemptLimits) -> Self {
         Self {
             list_service_accounts: ListServiceAccounts::new(ports),
             create_service_account: CreateServiceAccount::new(ports),
@@ -203,7 +215,7 @@ impl ServiceAccountUseCases {
             list_client_secrets: ListClientSecrets::new(ports),
             create_client_secret: CreateClientSecret::new(ports),
             revoke_client_secret: RevokeClientSecret::new(ports),
-            issue_service_token: IssueServiceToken::new(ports, settings),
+            issue_service_token: IssueServiceToken::new(ports, settings, limits),
             list_changes: ListChanges::new(ports),
         }
     }
@@ -224,15 +236,15 @@ pub struct AccountUseCases {
 }
 
 impl AccountUseCases {
-    pub fn new(ports: &IdentityPorts, settings: SessionSettings) -> Self {
+    pub fn new(ports: &IdentityPorts, settings: SessionSettings, limits: &AttemptLimits) -> Self {
         Self {
-            sign_up: SignUp::new(ports, settings),
-            sign_in: SignIn::new(ports, settings),
+            sign_up: SignUp::new(ports, settings, limits),
+            sign_in: SignIn::new(ports, settings, limits),
             refresh_session: RefreshSession::new(ports, settings),
             sign_out: SignOut::new(ports),
             verify_email: VerifyEmail::new(ports),
-            resend_email_verification: ResendEmailVerification::new(ports),
-            request_password_reset: RequestPasswordReset::new(ports),
+            resend_email_verification: ResendEmailVerification::new(ports, limits),
+            request_password_reset: RequestPasswordReset::new(ports, limits),
             reset_password: ResetPassword::new(ports),
         }
     }
