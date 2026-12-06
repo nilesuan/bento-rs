@@ -617,8 +617,21 @@ impl ChangeLog for InMemoryAccessStore {
 
 #[async_trait]
 impl GrantRepository for InMemoryAccessStore {
-    async fn forget(&self, principal_id: Uuid) -> Result<(), AppError> {
+    async fn forget(&self, principal_id: Uuid, change: &Change) -> Result<bool, AppError> {
         let mut state = self.write();
+        let held = state
+            .assignments
+            .iter()
+            .any(|(holder, _)| *holder == principal_id)
+            || state
+                .members
+                .keys()
+                .any(|(_, member)| *member == principal_id)
+            || state
+                .principal_policies
+                .iter()
+                .any(|(holder, _)| *holder == principal_id);
+        state.record(change, held)?;
         state
             .assignments
             .retain(|(holder, _)| *holder != principal_id);
@@ -628,7 +641,7 @@ impl GrantRepository for InMemoryAccessStore {
         state
             .principal_policies
             .retain(|(holder, _)| *holder != principal_id);
-        Ok(())
+        Ok(held)
     }
 }
 

@@ -13,8 +13,8 @@ use crate::{IdentityPorts, sessions::REVOCATION_TTL};
 /// and policies it was given. Its secrets and its access tokens stop
 /// working at once (ADR 0026). Needs `identity:DeleteServiceAccount` on
 /// `urn:bento::identity:service-account/<id>`. Records who deleted it, and
-/// when (ADR 0041): that record covers what it was given, which the access
-/// module takes away without a record of its own.
+/// when, twice (ADR 0041): the access module records taking away what it
+/// was given, with its own changes, and this module the deletion.
 #[derive(Clone)]
 pub struct DeleteServiceAccount {
     authorizer: Arc<dyn Authorizer>,
@@ -44,11 +44,16 @@ impl DeleteServiceAccount {
             return Err(IdentityError::UnknownServiceAccount.into());
         }
         // Its tokens, then its grants, then the account: if a step fails,
-        // deleting again finishes the job, and what is done stays done.
+        // deleting again finishes the job, and what is done stays done. The
+        // grants and the account are written in two modules' transactions,
+        // each with a record of its own, so whichever step fails, what was
+        // done is recorded.
+        let now = self.clock.now();
+        let deletion =
+            || Change::new(actor, DELETE_SERVICE_ACCOUNT, resource.clone(), now).principal(id);
         self.revoked.revoke_principal(id, REVOCATION_TTL).await?;
-        self.grants.forget(id).await?;
-        let change =
-            Change::new(actor, DELETE_SERVICE_ACCOUNT, resource, self.clock.now()).principal(id);
+        self.grants.forget(id, &deletion()).await?;
+        let change = deletion();
         // Two deletions that race: the one that deletes it records it.
         if self.accounts.delete(id, &change).await? {
             change.trace();
@@ -59,8 +64,8 @@ impl DeleteServiceAccount {
 
 #[cfg(test)]
 mod tests {
-    use identity_domain::{ClientSecretRepository, TokenHash};
-    use kernel::ErrorKind;
+    use identity_domain::{ChangeLog, ClientSecretRepository, TokenHash};
+    use kernel::{Change, ChangeFilter, ErrorKind, PageRequest};
 
     use crate::testing::Harness;
 
@@ -100,6 +105,26 @@ mod tests {
 
         assert!(!harness.works(&token).await, "its access tokens stop");
         assert_eq!(harness.grants.forgotten(), [id]);
+        let deleted = ChangeLog::list(
+            &harness.store,
+            &ChangeFilter::default(),
+            PageRequest::default(),
+        )
+        .await
+        .unwrap()
+        .into_items()
+        .remove(0);
+        assert_eq!(deleted.action, "identity:DeleteServiceAccount");
+        let forgotten = harness.grants.changes().remove(0);
+        assert_ne!(forgotten.id, deleted.id, "each module's record is its own");
+        assert_eq!(
+            Change {
+                id: deleted.id,
+                ..forgotten
+            },
+            deleted,
+            "access records the same change: who deleted it, how, and when"
+        );
         let hash = TokenHash::of(&secret.value);
         assert_eq!(harness.store.find_by_hash(&hash).await.unwrap(), None);
         assert_eq!(

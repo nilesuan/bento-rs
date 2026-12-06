@@ -297,8 +297,10 @@ pub trait ChangeLog: Send + Sync {
 #[async_trait]
 pub trait PrincipalGrants: Send + Sync {
     /// Takes away everything the service account `id`, which is being
-    /// deleted, was given. Doing it twice changes nothing.
-    async fn forget(&self, id: Uuid) -> Result<(), AppError>;
+    /// deleted, was given, and records `change`, which names who deleted
+    /// it, with the records of what was given, in the same transaction.
+    /// Doing it twice changes nothing and records nothing.
+    async fn forget(&self, id: Uuid, change: &Change) -> Result<(), AppError>;
 }
 
 /// A user, as the identity module sees one.

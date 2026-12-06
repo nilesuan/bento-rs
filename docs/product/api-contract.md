@@ -136,7 +136,7 @@ Creating and deleting a service account, and creating and revoking a client secr
 | `DELETE /groups/{group}/policies/{policy}` | `detachGroupPolicy` | `access:DetachGroupPolicy` | 204 | 404 `access.unknown_group`, `access.unknown_policy` |
 | `GET /access/changes` | `accessChanges` | `access:ListChanges` | 200 page of records, the newest first | 422 `request.invalid_query` |
 
-Every `PUT` and `DELETE` above that changes something saves a record of who did it and when, in the same transaction; one that changes nothing, such as attaching a policy twice, records nothing ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). Installing the built-ins at startup, and `bento grant-role`, `attach-policy` and `detach-policy`, record the system as the actor. Deleting a service account takes away what it was given without a record here: identity records the deletion.
+Every `PUT` and `DELETE` above that changes something saves a record of who did it and when, in the same transaction; one that changes nothing, such as attaching a policy twice, records nothing ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). Installing the built-ins at startup, and `bento grant-role`, `attach-policy` and `detach-policy`, record the system as the actor. Deleting a service account takes away what it was given, and that is recorded here as well as in identity: one record, with identity's action, `identity:DeleteServiceAccount`, the service account's URN as `resource` and its id as `principalId`.
 
 #### Records of changes
 
@@ -149,7 +149,7 @@ Every `PUT` and `DELETE` above that changes something saves a record of who did 
 | `actorKind` | `USER`, `SERVICE_ACCOUNT`, `SYSTEM` (startup, or a `bento` command) or `ANONYMOUS` |
 | `actorId` | The user's or service account's id; null for `SYSTEM` and `ANONYMOUS` |
 | `action` | The action the use case asked for, such as `access:AssignRole` |
-| `resource` | What it acted on, by URN, such as `urn:bento::access:role/support`; a role given to a group is the role, a policy attached to a user is the user |
+| `resource` | What it acted on, by URN, such as `urn:bento::access:role/support`; a role given to a group is the role, a policy attached to a user is the user, and what a deleted service account held, taken away, is the service account. The URNs of policies, roles and groups hold their names |
 | `related` | The other resource it linked or unlinked, or the client secret, by URN; or null |
 | `principalId` | The user or service account it gave something to or took it from, or the service account concerned; or null |
 

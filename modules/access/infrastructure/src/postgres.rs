@@ -954,20 +954,22 @@ impl ChangeLog for PgAccessStore {
 
 #[async_trait]
 impl GrantRepository for PgAccessStore {
-    async fn forget(&self, principal_id: Uuid) -> Result<(), AppError> {
+    async fn forget(&self, principal_id: Uuid, change: &Change) -> Result<bool, AppError> {
         let mut tx = self.begin().await?;
+        let mut removed = 0;
         for statement in [
             "DELETE FROM access.role_assignments WHERE principal_id = $1",
             "DELETE FROM access.group_members WHERE principal_id = $1",
             "DELETE FROM access.principal_policies WHERE principal_id = $1",
         ] {
-            sqlx::query(statement)
+            removed += sqlx::query(statement)
                 .bind(principal_id)
                 .execute(&mut *tx)
                 .await
-                .map_err(AppError::internal)?;
+                .map_err(AppError::internal)?
+                .rows_affected();
         }
-        tx.commit().await.map_err(AppError::internal)
+        commit(tx, change, removed > 0).await
     }
 }
 

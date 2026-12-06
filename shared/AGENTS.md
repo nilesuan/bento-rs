@@ -4,7 +4,7 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 
 - **`kernel`** holds what every module needs, with no I/O, framework or async runtime (rule 2):
   - `Actor`, `AppError`, `Clock`, pages, and `kernel::urn`;
-  - `Change`: the record of a change to who may do what, which access and identity save with each such change ([ADR 0041](../docs/adr/0041-record-changes-to-who-may-do-what.md));
+  - `Change`: the record of a change to who may do what, which access and identity save with each such change ([ADR 0041](../docs/adr/0041-record-changes-to-who-may-do-what.md)); `kernel::testing::TracedChanges` catches the events that log them, for tests;
   - the ports `Authorizer`, `FeatureFlags` and `Jobs`.
 
   Each of those ports has a fake in `kernel::testing` (`FakeAuthorizer`, `FakeFeatures`, `FakeJobs`) for use-case tests: change the fake with the port. What only two modules share is a contract and a bridge instead (rule 3).

@@ -46,27 +46,29 @@ impl RevokeClientSecret {
         let change = Change::new(actor, REVOKE_CLIENT_SECRET, account, self.clock.now())
             .related(authorization::client_secret(secret_id))
             .principal(service_account_id);
-        let revocation = self
+        match self
             .secrets
             .revoke(service_account_id, secret_id, &change)
-            .await?;
-        if revocation == Revocation::Unknown {
-            return Err(IdentityError::UnknownClientSecret.into());
+            .await?
+        {
+            Revocation::Unknown => return Err(IdentityError::UnknownClientSecret.into()),
+            // Saved with its record: logged now, since a retry after the
+            // step below fails finds it revoked, and records nothing.
+            Revocation::Revoked => change.trace(),
+            Revocation::AlreadyRevoked => {}
         }
         // Once the secret is known to be the service account's: revoking
         // it again, if this fails, does this again.
         self.revoked
             .revoke_sessions(&[SessionId::from_uuid(secret_id)], REVOCATION_TTL)
             .await?;
-        if revocation == Revocation::Revoked {
-            change.trace();
-        }
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use kernel::{ErrorKind, testing::TracedChanges};
     use uuid::Uuid;
 
     use crate::testing::Harness;
@@ -131,5 +133,36 @@ mod tests {
 
         assert!(!harness.works(&bought).await);
         assert!(harness.works(&other).await);
+    }
+
+    #[tokio::test]
+    async fn a_revocation_is_logged_once_it_is_saved_even_if_its_tokens_stop_on_a_retry() {
+        let harness = Harness::new();
+        let admin = harness.admin();
+        let id = harness.service_account("etl").await;
+        let secret = harness.secret(id).await.secret.id;
+        let traced = TracedChanges::start();
+
+        let unanswered = harness
+            .with_revocations_unreachable()
+            .service_accounts()
+            .unwrap()
+            .revoke_client_secret
+            .execute(&admin, id, secret)
+            .await
+            .unwrap_err();
+        harness
+            .service_accounts
+            .revoke_client_secret
+            .execute(&admin, id, secret)
+            .await
+            .unwrap();
+
+        assert_eq!(unanswered.kind(), ErrorKind::Internal);
+        assert_eq!(
+            traced.actions(),
+            ["identity:RevokeClientSecret"],
+            "logged when it was saved, and not again"
+        );
     }
 }

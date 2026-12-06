@@ -1007,6 +1007,9 @@ async fn what_groups_and_principal_policies_give_a_caller(store: &dyn AccessStor
     );
 }
 
+/// Forgetting a principal takes away all it was given, and saves one record
+/// of it, as given, in the same transaction (ADR 0041); forgetting it again
+/// records nothing, and a forgetting whose record fails does not happen.
 async fn forgetting_a_principal_takes_away_what_it_was_given(store: &dyn AccessStore) {
     save_roles(store, &["support"]).await;
     save_groups(store, &["ops"]).await;
@@ -1025,13 +1028,31 @@ async fn forgetting_a_principal_takes_away_what_it_was_given(store: &dyn AccessS
             .await
             .expect("attach");
     }
+    let deleted = Change::new(
+        &Actor::user(Uuid::now_v7()),
+        Action::new("identity:DeleteServiceAccount"),
+        format!("urn:bento::identity:service-account/{gone}"),
+        now + TimeDelta::seconds(1),
+    )
+    .principal(gone);
+    let before = recorded(store, &ChangeFilter::default()).await.len();
 
-    store.forget(gone).await.expect("forget");
-    store
-        .forget(gone)
+    assert!(store.forget(gone, &deleted).await.expect("forget"));
+    assert!(
+        !store
+            .forget(gone, &change())
+            .await
+            .expect("forgetting twice changes nothing")
+    );
+    let taken = store
+        .forget(kept, &deleted)
         .await
-        .expect("forgetting twice changes nothing");
+        .expect_err("a record whose id is taken");
 
+    assert_eq!(taken.code(), "internal");
+    let changes = recorded(store, &ChangeFilter::default()).await;
+    assert_eq!(changes.len(), before + 1, "one record for all it held");
+    assert_eq!(changes[0], deleted, "the record comes back as given");
     let held = |principal| async move {
         store
             .policies_for(Some(principal), &RoleName::authenticated())

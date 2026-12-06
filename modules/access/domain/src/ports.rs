@@ -252,10 +252,11 @@ pub trait KnownPrincipals: Send + Sync {
 #[async_trait]
 pub trait GrantRepository: Send + Sync {
     /// Takes away every role, group membership and policy given to the
-    /// principal, whose module deleted it. Doing it twice changes nothing.
-    /// It records no change here: the module that deleted the principal
-    /// records that, and what a principal that is gone held, no one can use.
-    async fn forget(&self, principal_id: Uuid) -> Result<(), AppError>;
+    /// principal, whose module deleted it, and saves `change` in the same
+    /// transaction: one record for all of it, which names who deleted the
+    /// principal and with what action. Returns whether it took anything
+    /// away; doing it twice changes nothing and records nothing.
+    async fn forget(&self, principal_id: Uuid, change: &Change) -> Result<bool, AppError>;
 }
 
 /// The records of the changes that the repositories saved (ADR 0041). Read

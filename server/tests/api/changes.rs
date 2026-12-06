@@ -206,6 +206,13 @@ async fn admins_read_who_managed_service_accounts_over_rest() {
         )
         .await;
     assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{revoked:?}");
+    let given = app
+        .put_as(
+            &admin,
+            &format!("/api/v1/service-accounts/{id}/roles/support"),
+        )
+        .await;
+    assert_eq!(given.status, StatusCode::NO_CONTENT, "{given:?}");
     let deleted = app
         .delete_as(&admin, &format!("/api/v1/service-accounts/{id}"))
         .await;
@@ -263,6 +270,29 @@ async fn admins_read_who_managed_service_accounts_over_rest() {
         )
         .await;
     assert_eq!(records(&about_the_secret.body["items"]).len(), 2);
+    let its_grants = app
+        .get_as(&admin, &format!("/api/v1/access/changes?principal={id}"))
+        .await;
+    assert_eq!(
+        records(&its_grants.body["items"]),
+        [
+            record(
+                "USER",
+                &admin,
+                "identity:DeleteServiceAccount",
+                &account,
+                None
+            ),
+            record(
+                "USER",
+                &admin,
+                "access:AssignRole",
+                "urn:bento::access:role/support",
+                None
+            ),
+        ],
+        "access records taking away what it was given"
+    );
     let refused = app.get_as(&ada, "/api/v1/identity/changes").await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{refused:?}");
 }

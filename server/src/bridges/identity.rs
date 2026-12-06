@@ -5,7 +5,7 @@ use std::sync::Arc;
 use access_contracts::AccessGrants;
 use async_trait::async_trait;
 use identity_domain::{Account, EmailOutbox, OutgoingEmail, PrincipalGrants, UserAccounts};
-use kernel::AppError;
+use kernel::{AppError, Change};
 use notifications_contracts::{EmailMessage, Notifier};
 use users_contracts::{UserDirectory, UserRegistry, UserSummary};
 use uuid::Uuid;
@@ -89,7 +89,8 @@ impl EmailOutbox for NotificationsEmailOutbox {
 
 /// Identity's [`PrincipalGrants`], answered by the access module: a
 /// deleted service account loses the roles, groups and policies it was
-/// given there.
+/// given there, and access records it with identity's record of who
+/// deleted it.
 pub struct AccessPrincipalGrants {
     grants: Arc<dyn AccessGrants>,
 }
@@ -102,8 +103,8 @@ impl AccessPrincipalGrants {
 
 #[async_trait]
 impl PrincipalGrants for AccessPrincipalGrants {
-    async fn forget(&self, id: Uuid) -> Result<(), AppError> {
-        self.grants.forget_principal(id).await
+    async fn forget(&self, id: Uuid, change: &Change) -> Result<(), AppError> {
+        self.grants.forget_principal(id, change).await
     }
 }
 
@@ -207,11 +208,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_forgotten_service_account_loses_its_roles() {
+    async fn a_forgotten_service_account_loses_its_roles_and_access_records_it() {
         use access_application::AccessGrantsService;
-        use access_domain::{Role, RoleName, RoleRepository};
+        use access_domain::{ChangeLog, Role, RoleName, RoleRepository};
         use access_infrastructure::InMemoryAccessStore;
-        use kernel::{Action, Actor, Change, Clock, SystemClock};
+        use kernel::{Action, Actor, ChangeFilter, Clock, PageRequest, SystemClock};
 
         let store = InMemoryAccessStore::default();
         let support = RoleName::parse("support").unwrap();
@@ -239,10 +240,23 @@ mod tests {
         }
         let grants =
             AccessPrincipalGrants::new(Arc::new(AccessGrantsService::new(Arc::new(store.clone()))));
+        let deleted = Change::new(
+            &Actor::user(Uuid::now_v7()),
+            identity_domain::authorization::DELETE_SERVICE_ACCOUNT,
+            identity_domain::authorization::service_account(gone),
+            SystemClock.now(),
+        )
+        .principal(gone);
 
-        grants.forget(gone).await.unwrap();
+        grants.forget(gone, &deleted).await.unwrap();
 
         assert!(store.roles_of(gone).await.unwrap().is_empty());
         assert_eq!(store.roles_of(kept).await.unwrap().len(), 1);
+        let latest = ChangeLog::list(&store, &ChangeFilter::default(), PageRequest::default())
+            .await
+            .unwrap()
+            .into_items()
+            .remove(0);
+        assert_eq!(latest, deleted, "access recorded it as identity made it");
     }
 }
