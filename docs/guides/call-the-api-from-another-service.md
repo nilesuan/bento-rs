@@ -139,10 +139,6 @@ If the service stops at any step, the secret that every copy uses still works: b
 
 An admin can do the same for any service account: rotate a leaked secret, or revoke them all. To make rotation an admin's job only, detach `IdentitySelfService` from `service`, or attach a policy that denies `identity:CreateClientSecret` on one service account.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:c1a329e377078c180397cca812fa36b1f96cef980bb019bc5a8fb8238ee4f720 -->
-
 ## 7. Revoke or delete
 
 - **Revoke a secret** with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`. The secret stops working at once.
@@ -157,8 +153,6 @@ When a secret may have leaked:
 2. Check `lastUsedAt` on the listed secrets for use you cannot explain.
 3. Check for a secret that nobody created, or a revocation nobody made. A thief with the service account's token can create one, and revoke the owner's. `GET /api/v1/identity/changes?principal=<id>` lists each creation and revocation of its secrets, with the user or service account that made it (`actorKind`, `actorId`) and the secret (`related`). A page holds 20 records, or up to 100 with `limit=100`. Read the next page with the same query and `after=<nextCursor>`, until the records reach back to before the secret could have leaked.
 4. If in doubt, delete the service account and create a new one.
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ## Behind an identity provider
 

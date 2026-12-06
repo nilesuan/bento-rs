@@ -85,8 +85,9 @@ impl fmt::Display for Author {
 
 /// A change to who may do what, as a module records it.
 ///
-/// It holds ids and resource names, never personal data or a secret: a
-/// client secret is named by its id, never by its value.
+/// It holds ids and resource names, never a secret: a client secret is
+/// named by its id, never by its value. A policy, role or group is named by
+/// what an admin called it, and a policy's name may be an email address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     /// A version 7 UUID, made with the record.
