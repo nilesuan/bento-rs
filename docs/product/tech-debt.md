@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-05 |
+| Last reviewed | 2026-12-06 |
 | Review trigger | At each release, and when an item's consequence is seen in a project |
 | Related work | [Known issues](known-issues.md), [maintenance plan](maintenance-plan.md), [roadmap](roadmap.md), [not included](../architecture.md#not-included-yet), [ADR index](../adr/README.md) |
 
@@ -30,7 +30,7 @@ An item that every project would otherwise fix on its own comes first.
 |---|---|---|---|---|---|---|---|
 | DEBT-01 | Two ways to run background work. The email outbox has its own worker and retry rule (#1), and the jobs module came later (#12) | Two retry policies, two workers and two sets of settings to learn. A failed email has no admin view, where a dead job has one | `server/src/worker.rs` and `server/src/jobs.rs`; email retries after 1, 2, 4 and 8 minutes, jobs after waits that grow with jitter | Send email through jobs: the outbox's delivery becomes a job kind, and its worker goes | Medium; the outbox's migration and tests change | High: every project runs both | Maintainer |
 | DEBT-02 | **Fixed by #21** ([ADR 0023](../adr/0023-minimum-rust-1-94-1.md)): the floor is 1.94.1, and the SDK crates are at their newest releases. Before it, the AWS SDK crates were held at old releases: the workspace declared Rust 1.94, while their latest releases needed 1.94.1 | Fixes in `aws-sdk-sqs` after 1.102.0, and in `aws-config` after 1.8.18, did not reach the build | `cargo info`: `aws-sdk-sqs` 1.123.0 and `aws-config` 1.13.4 need 1.94.1; the releases then locked needed 1.91.1. CI's minimum-version job already ran 1.94.1 | Raise `rust-version` to 1.94.1, with an ADR, and update the crates | Small | High: low cost, and it closes RISK-04 for now | Maintainer |
-| DEBT-03 | Nothing deletes old rows: tokens, sent notifications, dead jobs | Tables grow, and email addresses are kept ([KI-05](known-issues.md)); since #32 a sent email keeps no body ([KI-04](known-issues.md)) | Not included; the schema | A retention job per module, with periods in configuration | Medium | High: privacy | Maintainer |
+| DEBT-03 | **Fixed by #37** ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)): each module deletes its own rows once their retention period, set in configuration, has passed. Before it, nothing deleted old rows: tokens, sent notifications, dead jobs | Tables grew, and email addresses were kept ([KI-05](known-issues.md)); since #32 a sent email keeps no body ([KI-04](known-issues.md)) | Before #37, not included; the schema. Fixed: [closure evidence](known-issues.md#closure-evidence) | A retention job per module, with periods in configuration | Medium | High: privacy | Maintainer |
 | DEBT-04 | File contents pass through memory whole, on upload and on download | Memory grows with `FILES_MAX_BYTES` times the transfers in flight ([KI-06](known-issues.md)) | Not included | Stream through the `BlobStore` port, or hand out presigned S3 URLs | Large; the port and both stores change | Medium | Maintainer |
 | DEBT-05 | Nothing sweeps file contents that no record uses | Storage that nothing cleans up ([KI-07](known-issues.md)) | `DeleteFile` logs it; not included | A job that lists the store's keys and removes those without a record | Medium: listing a large bucket | Low | Maintainer |
 | DEBT-07 | `features-infrastructure` and `jobs-infrastructure` have no `build.rs`, so Cargo does not rebuild them when a migration is added. The other six infrastructure crates have one | A new migration in either module can be left out of an incremental build, and the binary runs without it | `ls modules/*/infrastructure/build.rs`; ADR 0005 asks every module for it | Copy `build.rs` from `users-infrastructure` | Small | High: small, and the failure is silent | Maintainer |
@@ -39,7 +39,6 @@ An item that every project would otherwise fix on its own comes first.
 | DEBT-06 | Traces reach Sentry over its OTLP endpoint, not through Sentry's own tracing, which needs OpenTelemetry 0.32 (#10) | Sentry's performance views see OTLP spans only | The description of #10 | Revisit when `sentry-opentelemetry` supports the OpenTelemetry release in use | Small, once it does | Low | Maintainer |
 
 DEBT-09's list, each checked against the code:
-- `shared/web/src/actor.rs` says a request with an invalid token gets a 401. It is served as an anonymous caller (`server/src/auth.rs`).
 - `shared/platform/src/cache.rs` says `ping_redis` serves the readiness probe, which checks only the databases.
 - `server/src/worker.rs` says the notification worker runs in the server, and leaves out `bento work`.
 - `shared/platform/src/config.rs` says `.env.example` lists every variable with its default; its `RUST_LOG` is more verbose than the default.
@@ -48,7 +47,7 @@ DEBT-09's list, each checked against the code:
 - `EmailAddress` says "at most 254 characters", and counts bytes.
 - The invalid role name message leaves out the limit of 63 bytes.
 - The example's `CancelOrder` reads and then writes without a condition, so two cancels at once both succeed.
-- ADR 0005 names `server::migrators()`, now `server::migrations()`, and ADR 0006 lists six error kinds of today's seven. Accepted ADRs stay as written.
+- ADR 0005 names `server::migrators()`, now `server::migrations()`, and ADR 0006 lists six error kinds of today's eight. Accepted ADRs stay as written.
 - Comments in the orders and access migrations, written before the bridges, say each module checks users through the users contract. Each now asks a port of its own, which a bridge in `server` answers with that contract. They stay too: editing a merged migration changes its checksum, and sqlx then refuses to run.
 
 ## Detailed item
@@ -99,12 +98,12 @@ DEBT-09's list, each checked against the code:
 
 No capacity has been agreed for debt. The proposal:
 - DEBT-07 before 0.1.0, since it is small; DEBT-02 is done in #21;
-- DEBT-01 and DEBT-03 in the next release, alongside the security work on the [roadmap](roadmap.md);
+- DEBT-01 in the next release, alongside the security work on the [roadmap](roadmap.md); DEBT-03 is done in #37, before 0.1.0, as decided on 2026-12-06;
 - the rest when a project needs it.
 
 ## Closure
 
-No item is closed yet. DEBT-02 closes when #21 merges and its CI passes: the SQS contract against ElasticMQ passed locally, as #21 reports, but its CI results, the minimum-version check included, are unverified until they are checked. An item closes when its change is merged and its acceptance evidence passes, and when the consequence is gone. For example, DEBT-01 closes once a failed email shows as a dead job.
+DEBT-02 and DEBT-03 are closed. DEBT-02 by #21: its CI run, [47421816857](https://github.com/nilesuan/bento-rs/actions/runs/47421816857), passed on rustc 1.94.1, and so has CI's minimum-version job on each push to `main` since, with the SQS contract against ElasticMQ, the last in run [47620098848](https://github.com/nilesuan/bento-rs/actions/runs/47620098848) on `f437cd4`, 2026-12-06. DEBT-03 by #37, with KI-05's [closure evidence](known-issues.md#closure-evidence). An item closes when its change is merged and its acceptance evidence passes, and when the consequence is gone. For example, DEBT-01 closes once a failed email shows as a dead job.
 
 ## Completion check
 
