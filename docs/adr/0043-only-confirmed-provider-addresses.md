@@ -19,7 +19,7 @@ Alternatives:
 ## Decision
 
 - **A new user's address must be confirmed.** A token whose email verified claim (`AUTH_OIDC_EMAIL_VERIFIED_CLAIM`, `email_verified` by default) is missing counts as unconfirmed, and is refused as `false` is: `identity.email_unverified` (403). The server logs a WARN that names the issuer and the two settings, since the caller cannot fix it.
-- **`AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true`** says the provider confirms every address it puts in a token: a token without the claim then counts as confirmed. It is `false` by default. A token that says `false` is refused either way, and so is a claim that cannot be read as `true` or `false`.
+- **`AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true`** says the provider confirms every address it puts in a token: a token without the claim then counts as confirmed. It is `false` by default. A token that says `false` is refused either way, and so is a claim that cannot be read as `true` or `false`. A claim that is `null` counts as no claim, since OpenID Connect has a provider leave out a claim it does not return rather than send it as `null` (Core 1.0, 5.3.2).
 - **The rule is the use case's.** `ProviderSignIn` in identity's application layer decides, from `ProviderSettings`, which `server` builds from the configuration. The adapter, `OidcTokens`, still reports what the token says, and `None` when it says nothing.
 - **The guide says, for each provider, what its own documentation says** about the claim, and which setting follows. It never claims more.
 
