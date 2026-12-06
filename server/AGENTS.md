@@ -20,6 +20,7 @@ schema.graphql         GraphQL schema snapshot (generated, committed)
 tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
 tests/commands.rs      serve and work stop at start where they cannot store files; the one-off commands still run
+tests/mail_transport.rs  each start that uses MAIL_TRANSPORT=log warns, once, that no email is sent
 ```
 
 ## Commands

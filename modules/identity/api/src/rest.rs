@@ -24,9 +24,9 @@ use crate::{
 /// keeps the accounts, each answers 404 `identity.provider_managed`.
 ///
 /// None of the account flows needs an access token, except
-/// `resend-verification`. Sign-up, sign-in, the two that send an email and
-/// the token endpoint count their attempts, and answer 429
-/// `identity.too_many_attempts` with `Retry-After` past their limits
+/// `resend-verification`. Sign-up, sign-in, verification-link resends and
+/// password-reset link requests count their attempts. Past their limits,
+/// they answer with a 429 `identity.too_many_attempts` problem and `Retry-After`
 /// (ADR 0038):
 ///
 /// - `POST /api/v1/auth/sign-up` creates an account and signs in (201)
@@ -41,7 +41,9 @@ use crate::{
 /// - `POST /api/v1/auth/reset-password` sets a new password (204)
 ///
 /// A service account exchanges a client secret for an access token, in
-/// OAuth 2.0's format rather than this API's (see `oauth`):
+/// OAuth 2.0's format (see `oauth`). Past its attempt limit, the token
+/// endpoint returns OAuth `temporarily_unavailable` with HTTP 429 and
+/// `Retry-After`:
 ///
 /// - `POST /api/v1/auth/token` the client credentials grant, form-encoded
 ///

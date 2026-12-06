@@ -12,7 +12,7 @@
 | Bridge | `server/src/bridges/*.rs` | one module's port, answered by another module: run against that module, in memory | nothing |
 | API | `server/tests/api/` | routes, status codes, wire format, error format, GraphQL | nothing |
 | Schema snapshot | `server/tests/api/schema.rs` | GraphQL contract changes are deliberate | nothing |
-| Binary | `server/tests/telemetry.rs`, `server/tests/commands.rs` | the binary exports traces, metrics and logs over OTLP, as its environment says; `serve` and `work` stop at start where they cannot store files, and the one-off commands still run there | `DATABASE_URL` |
+| Binary | `server/tests/telemetry.rs`, `server/tests/commands.rs`, `server/tests/mail_transport.rs` | the binary exports traces, metrics and logs over OTLP, as its environment says; `serve` and `work` stop at start where they cannot store files, and the one-off commands still run there; each start that uses `MAIL_TRANSPORT=log` warns once that no email is sent | `DATABASE_URL` |
 | Architecture | `xtask/tests/architecture.rs` | the dependency rule and the migration layout | nothing |
 | Migrations | `xtask/tests/migrations.rs`, and `cargo xtask migrations` for a branch | each migration follows the [rules](guides/change-the-database-schema.md#the-check); a branch changes no merged migration. A rules check, not a proof: it accepts any `-- safe:` reason as written, so review still decides whether the running release keeps working | nothing |
 

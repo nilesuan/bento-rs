@@ -73,7 +73,8 @@ The third column is the action that the use case asks for ([what they may do](..
 **The token endpoint speaks OAuth, not this API's dialect** ([RFC 6749, sections 4.4 and 5](https://www.rfc-editor.org/rfc/rfc6749#section-4.4)), so that OAuth client libraries work unchanged.
 - The request is form-encoded: `grant_type=client_credentials`, with the credentials in HTTP Basic, or as `client_id` and `client_secret` in the form, not both.
 - Fields are snake_case, and there is no refresh token.
-- Errors are `{"error", "error_description"}`, not problem details, with `Cache-Control: no-store`:
+- Internal failures, including an unavailable attempt limiter, return HTTP 500 with standard problem details. The provider-managed 404 also uses problem details.
+- The OAuth errors below use `{"error", "error_description"}` with `Cache-Control: no-store`:
 
 | `error` | Status | When |
 |---|---|---|

@@ -7,12 +7,12 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
   - `RevokedTokens` is not a cache: it must not lose an entry. It runs commands on the module's `cache_server`, never through the `Cache` port, and an error from it is an error.
   - `Authenticate` fails closed: when the list cannot answer, the request fails with 500, rather than let a revoked token in.
   - Where you can, write to the list before you change the database, so that a failure changes nothing.
-- **The flows that hash or check a password, send an email or look up a client secret are limited** ([ADR 0038](../../docs/adr/0038-limit-attempts.md)).
-  - Each use case takes the actor, for its address, and calls `self.attempts.count(flow, actor, target)` before any other work but parsing what costs nothing to refuse. A new flow of that kind gets an `AttemptFlow`, settings in `platform::config` and a test that it is refused before the costly work.
-  - Count by keyed hash (`AttemptKeys`), never by a raw address or email, and record only the flow.
-  - `AttemptLimiter` is not a cache either: it runs on the module's `cache_server`, and the flows fail closed when it cannot answer.
+- **Attempt limits** ([ADR 0038](../../docs/adr/0038-limit-attempts.md)) cover sign-in, sign-up, reset-link requests, verification resends and client credentials.
+  - Pass the actor for its address. Call `self.attempts.count(flow, actor, target)` before costly work. New limited flows need an `AttemptFlow`, settings in `platform::config` and a test for early refusal.
+  - Reset completion is exempt: hashing requires a valid single-use reset token.
+  - Count by keyed hash (`AttemptKeys`), never by raw address or email. Record only the flow. `AttemptLimiter` runs on the module's `cache_server` and fails closed if it cannot count.
 - **A provider's users are known by its issuer and subject, never by their email**, which can change hands, or be unconfirmed. Test with `identity_infrastructure::testing::FakeProvider`, as `server/tests/api/provider.rs` does.
 - **Behind a provider** (`AUTH_PROVIDER=oidc`), this server signs no tokens. The account flows and service accounts answer `identity.provider_managed`, signing out and revoking are the provider's, and the provider's machine-to-machine tokens are refused, since they name no user.
-- **Programs sign in as service accounts** ([ADR 0025](../../docs/adr/0025-service-accounts.md)), with client secrets that expire and that they rotate, traded at `POST /api/v1/auth/token` for a short-lived access token. Never add a long-lived token or an API key. That endpoint speaks OAuth, not the API's camelCase and problem details, so that OAuth libraries work with it: keep it so.
+- **Programs sign in as service accounts** ([ADR 0025](../../docs/adr/0025-service-accounts.md)), with client secrets that expire and that they rotate, traded at `POST /api/v1/auth/token` for a short-lived access token. Never add a long-lived token or an API key. Use OAuth responses there. Internal failures, including limiter outages, use HTTP 500 problem details.
 - **A service account is not a person.** A use case that needs one calls `actor.require_user()?`, which refuses a service account with 403.
 - **The module's emails** are written in `infrastructure/src/mailer.rs`, and posted to the notifications module's outbox through a bridge. Their links carry tokens, so their bodies are secrets too.

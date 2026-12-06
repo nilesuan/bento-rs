@@ -208,7 +208,7 @@ sequenceDiagram
 
 ### What they may do
 
-- **Use cases decide.** Every use case that reads or changes data takes `&Actor` first and asks its `kernel::Authorizer` before it returns or changes anything. Only checking a [feature](#feature-flags) may come first, and loading the resource when policies test its facts. Identity's flows that prove who the caller is ask no authorizer: those that are limited take the actor for its address alone ([ADR 0038](adr/0038-limit-attempts.md)), the others no actor. Use cases that only a bridge or the system calls take no actor either ([ADR 0033](adr/0033-who-authorizes.md)). The authorizer is asked so:
+- **Use cases decide.** Every use case that reads or changes data takes `&Actor` first and asks its `kernel::Authorizer` before it returns or changes anything. Only checking a [feature](#feature-flags) may come first, and loading the resource when policies test its facts. Identity's flows that prove who the caller is ask no authorizer: limited flows take the actor for its address, and resending a verification link also requires a signed-in user and counts against that user ([ADR 0038](adr/0038-limit-attempts.md)). The other identity flows take no actor. Use cases that only a bridge or the system calls take no actor either ([ADR 0033](adr/0033-who-authorizes.md)). The authorizer is asked so:
   - `authorizer.authorize(actor, &LIST_USERS.on(ALL_USERS))` gives a 401 (`authentication.required`) to anonymous callers and a 403 (`authorization.denied`) to users who may not;
   - `authorizer.authorize_or_hide(actor, &request, UserError::NotFound.into())` for data that belongs to someone: a caller who may not see it gets the resource's own 404, so that nobody can tell another person's data from missing data;
   - `authorizer.authorize_or_hide_unless_readable(actor, &request, read, hidden)` for changing someone's data: a caller who may read it but not change it gets a 403, and anyone else its 404;
@@ -542,7 +542,7 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 
 Token responses (sign-up, sign-in, refresh, the token endpoint) and new client secrets carry `Cache-Control: no-store` over REST, and every `/graphql` answer does too.
 
-Sign-up, sign-in, resend-verification, request-password-reset and the token endpoint, and the matching GraphQL mutations, answer 429 past their limits ([Who is calling](#who-is-calling)).
+The REST endpoints for sign-up, sign-in, resend-verification and request-password-reset, and the OAuth token endpoint, answer HTTP 429 past their limits. The matching GraphQL mutations return a field error in an HTTP 200 response ([Who is calling](#who-is-calling)).
 
 ### Lists
 
@@ -566,7 +566,7 @@ A list that grows with use comes a page at a time, newest first, paged by keyset
 
 Middleware, outermost first: a request ID (`x-request-id`, generated when absent and echoed in the response), a span per request, named after its route, that continues the caller's trace, carries the request ID and is measured ([Telemetry](#telemetry)), a timeout (`APP_REQUEST_TIMEOUT_SECS`, answered with 503), and the resolution of the caller from the access token (`server/src/auth.rs`).
 
-`POST /graphql` reads a JSON body of up to 2 MB, axum's default, holding one operation or a batch of up to 10 (`MAX_BATCH` in `server/src/graphql.rs`). Past either limit, or when the body is not a GraphQL request, it answers with a problem response, as REST does: 413 `request.too_large` or `graphql.batch_too_long`, or 422 `request.invalid_body`. The schema limits each operation's depth (10) and complexity (1000). Fields that hash or check a password, or send an email, are guarded with `web::Costly`: the operations of one request share a single such call, so aliases and batches cannot multiply sign-in attempts or emails past a rate limit that counts requests. Each such call also counts against the limits on attempts, as over REST ([ADR 0038](adr/0038-limit-attempts.md)). The schema's SDL is committed as `server/schema.graphql`. A test fails when the code and the file disagree, so every API change is visible in review.
+`POST /graphql` reads a JSON body of up to 2 MB, axum's default, holding one operation or a batch of up to 10 (`MAX_BATCH` in `server/src/graphql.rs`). Past either limit, or when the body is not a GraphQL request, it answers with a problem response, as REST does: 413 `request.too_large` or `graphql.batch_too_long`, or 422 `request.invalid_body`. The schema limits each operation's depth (10) and complexity (1000). Fields that hash or check a password, or send an email, are guarded with `web::Costly`: the operations of one request share a single such call, so aliases and batches cannot multiply sign-in attempts or emails past a rate limit that counts requests. Only fields subject to attempt limits count against them, as over REST ([ADR 0038](adr/0038-limit-attempts.md)). For example, `resetPassword` completes a reset and uses `web::Costly`, but does not count as an attempt. The schema's SDL is committed as `server/schema.graphql`. A test fails when the code and the file disagree, so every API change is visible in review.
 
 ## Configuration
 

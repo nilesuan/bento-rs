@@ -151,6 +151,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - the actor that `rest.rs`, `graphql.rs` and `oauth.rs` in `modules/identity/api/src` pass, and the 429 of `oauth.rs`;
   - `AttemptLimitsConfig` in `shared/platform/src/config.rs`, the `AUTH_LIMIT_*` lines of `.env.example`, `server/src/attempts.rs`, and in `server/src/modules.rs` the `attempts` of `Authentication::Builtin` and of `Adapters`, chosen with `attempt_limiter` and wrapped in `CountedAttempts`;
   - then it runs `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema`, since the mutations' descriptions changed. (#42)
+- **`MAIL_TRANSPORT=log` warns at start** (#46) ([KI-12](docs/product/known-issues.md)): each start that uses it logs one WARN, exported like any other, that no email is sent and that the transport is for development, so that a deployment that chose it by mistake shows it. Nothing refuses it: `log` stays an explicit choice, and there is no development or production setting to tell them apart. Before, only each email's INFO, which is never exported, said so. A project made from an earlier commit copies the `MailTransport::Log` arm of `email_sender` in `server/src/main.rs`.
 
 ### Required action
 

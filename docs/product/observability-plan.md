@@ -66,6 +66,7 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | ERROR | `an outbox row cannot be read; it is marked failed` | `notification`, `error` (the field) | [outbox][outbox.rs] |
 | ERROR | `delivering notifications failed` | `error` | [worker.rs] |
 | INFO | `email (not sent: MAIL_TRANSPORT=log)` | `to`, `subject`; never exported | [senders.rs] |
+| WARN | `no email is sent (MAIL_TRANSPORT=log): …`, once at each start that uses it | none | [main.rs] |
 | WARN | `the job failed; it will be tried again` | `error`, `retry_at` | [finish_job.rs] |
 | ERROR | `the job died; an admin can retry it` | `error`; at claim time also `job.id`, `job.kind` | [finish_job.rs], [claim_jobs.rs] |
 | ERROR | `could not keep a dead job; …` | `error`, `job.id` | [claim_jobs.rs] |

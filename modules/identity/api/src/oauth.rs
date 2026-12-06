@@ -5,6 +5,8 @@
 //! It speaks OAuth, not this API's dialect: a form-encoded request, and a
 //! response with OAuth's field names and errors (section 5), which OAuth
 //! client libraries expect, a refusal past the limit on attempts included.
+//! Internal failures, including an unavailable attempt limiter, use standard
+//! HTTP 500 problem details.
 //! Only a server that keeps its own accounts has it; behind an identity
 //! provider it answers `identity.provider_managed`, as the other
 //! `/api/v1/auth` routes do.
