@@ -81,11 +81,14 @@ impl Sweeper {
         if let Some(tokens) = &self.tokens {
             let result = drain(
                 shutdown,
-                || async {
-                    tokens
-                        .execute()
-                        .await
-                        .map_err(|err| (err.deleted, err.error))
+                || async move {
+                    let mut batch = DeletedTokens::default();
+                    match tokens.execute(&mut batch).await {
+                        Ok(()) => Ok(batch),
+                        // The stores before the one that failed deleted
+                        // their rows: `batch` counts them.
+                        Err(error) => Err((batch, error)),
+                    }
                 },
                 |batch: &DeletedTokens| batch.is_full(),
                 |batch| {

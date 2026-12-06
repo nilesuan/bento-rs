@@ -49,7 +49,7 @@ use kernel::{AppError, Authorizer, Clock};
 pub use authenticate::Authenticate;
 pub use create_client_secret::CreateClientSecret;
 pub use create_service_account::CreateServiceAccount;
-pub use delete_expired_tokens::{DeleteExpiredTokens, DeleteExpiredTokensError, DeletedTokens};
+pub use delete_expired_tokens::{DeleteExpiredTokens, DeletedTokens};
 pub use delete_service_account::DeleteServiceAccount;
 pub use directory::ServiceAccountDirectoryService;
 pub use get_service_account::GetServiceAccount;

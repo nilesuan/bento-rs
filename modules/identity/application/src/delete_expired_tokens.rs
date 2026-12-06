@@ -6,7 +6,7 @@ use kernel::{AppError, Clock};
 
 use crate::{IdentityPorts, SessionSettings};
 
-/// What one run of [`DeleteExpiredTokens`] deleted, by store.
+/// How many rows of each store [`DeleteExpiredTokens`] deleted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DeletedTokens {
     pub refresh_tokens: u64,
@@ -16,18 +16,12 @@ pub struct DeletedTokens {
 }
 
 impl DeletedTokens {
-    /// Whether a store had a whole batch to delete, and may hold more.
+    /// Whether, in the counts of one run, a store had a whole batch to
+    /// delete, and may hold more.
     pub fn is_full(&self) -> bool {
         let full = u64::from(DeleteExpiredTokens::BATCH_SIZE);
         self.refresh_tokens >= full || self.link_tokens >= full || self.client_secrets >= full
     }
-}
-
-/// A store failed after zero or more stores successfully deleted their rows.
-#[derive(Debug)]
-pub struct DeleteExpiredTokensError {
-    pub deleted: DeletedTokens,
-    pub error: AppError,
 }
 
 /// Deletes the tokens that stopped working more than the retention period
@@ -68,30 +62,27 @@ impl DeleteExpiredTokens {
         }
     }
 
-    /// Stops at the first error and reports the counts from stores that
-    /// completed before it.
-    pub async fn execute(&self) -> Result<DeletedTokens, DeleteExpiredTokensError> {
+    /// Deletes a batch from each store, one after the other, and adds to
+    /// `deleted` what each deleted, as soon as it has. Each store's delete
+    /// commits on its own: when one fails, its error comes back, and
+    /// `deleted` still counts the rows that the stores before it deleted,
+    /// as [`std::io::Read::read_to_end`] keeps what it read. The error is an
+    /// [`AppError`], as every use case's is (rule 6).
+    pub async fn execute(&self, deleted: &mut DeletedTokens) -> Result<(), AppError> {
         let before = self.clock.now() - self.retention;
-        let mut deleted = DeletedTokens::default();
-        let result = async {
-            deleted.refresh_tokens = self
-                .refresh_tokens
-                .delete_expired(before, Self::BATCH_SIZE)
-                .await?;
-            deleted.link_tokens = self
-                .one_time_tokens
-                .delete_expired(before, Self::BATCH_SIZE)
-                .await?;
-            deleted.client_secrets = self
-                .client_secrets
-                .delete_stopped(before, Self::BATCH_SIZE)
-                .await?;
-            Ok(())
-        }
-        .await;
-        result
-            .map(|()| deleted)
-            .map_err(|error| DeleteExpiredTokensError { deleted, error })
+        deleted.refresh_tokens += self
+            .refresh_tokens
+            .delete_expired(before, Self::BATCH_SIZE)
+            .await?;
+        deleted.link_tokens += self
+            .one_time_tokens
+            .delete_expired(before, Self::BATCH_SIZE)
+            .await?;
+        deleted.client_secrets += self
+            .client_secrets
+            .delete_stopped(before, Self::BATCH_SIZE)
+            .await?;
+        Ok(())
     }
 }
 
@@ -104,7 +95,7 @@ mod tests {
     use identity_domain::{
         OneTimeToken, OneTimeTokenRepository, PasswordHash, TokenHash, TokenPurpose,
     };
-    use kernel::{AppError, FixedClock};
+    use kernel::{AppError, ErrorKind, FixedClock};
     use uuid::Uuid;
 
     use super::{DeleteExpiredTokens, DeletedTokens};
@@ -122,13 +113,20 @@ mod tests {
 
     /// Runs the sweep once, `later` than the harness's clock.
     async fn sweep(harness: &Harness, later: TimeDelta) -> DeletedTokens {
-        harness
-            .at(later)
-            .delete_expired_tokens()
-            .expect("this server keeps the accounts")
-            .execute()
-            .await
-            .unwrap()
+        once(
+            harness
+                .at(later)
+                .delete_expired_tokens()
+                .expect("this server keeps the accounts"),
+        )
+        .await
+    }
+
+    /// Runs `sweep` once, and returns what it deleted.
+    async fn once(sweep: &DeleteExpiredTokens) -> DeletedTokens {
+        let mut deleted = DeletedTokens::default();
+        sweep.execute(&mut deleted).await.unwrap();
+        deleted
     }
 
     #[tokio::test]
@@ -279,16 +277,16 @@ mod tests {
         let use_cases = harness.at(later);
         let sweep = use_cases.delete_expired_tokens().unwrap();
 
-        let first = sweep.execute().await.unwrap();
+        let first = once(sweep).await;
         assert_eq!(
             (first.refresh_tokens, first.link_tokens),
             (u64::from(batch), u64::from(batch))
         );
         assert!(first.is_full());
-        let rest = sweep.execute().await.unwrap();
+        let rest = once(sweep).await;
         assert_eq!((rest.refresh_tokens, rest.link_tokens), (1, 1));
         assert!(!rest.is_full());
-        assert_eq!(sweep.execute().await.unwrap(), DeletedTokens::default());
+        assert_eq!(once(sweep).await, DeletedTokens::default());
     }
 
     #[tokio::test]
@@ -302,13 +300,15 @@ mod tests {
         ));
         ports.one_time_tokens = Arc::new(UnavailableLinkStore);
 
+        let mut deleted = DeletedTokens::default();
         let failure = DeleteExpiredTokens::new(&ports, SessionSettings::default())
-            .execute()
+            .execute(&mut deleted)
             .await
             .expect_err("the email link store failed");
 
+        assert_eq!(failure.kind(), ErrorKind::Internal);
         assert_eq!(
-            failure.deleted,
+            deleted,
             DeletedTokens {
                 refresh_tokens: 1,
                 ..DeletedTokens::default()
