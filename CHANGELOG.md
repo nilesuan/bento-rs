@@ -1,6 +1,6 @@
 # Changelog
 
-Notable changes to bento-rs, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). A version is a tag of this repository. What a version number promises for a template is still to be decided ([PRD](docs/product/prd.md#open-questions-and-decision)).
+Notable changes to bento-rs, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). A version is a tag of this repository. Its number says what taking the release costs a project made from an earlier one: a patch only fixes, and security fixes come as patches; a minor adds; a major changes what a project's modules are built on, and before 1.0.0 a minor may too ([ADR 0036](docs/adr/0036-version-numbers-say-what-porting-costs.md)). Every change to the HTTP surface is listed, breaking ones marked ([ADR 0037](docs/adr/0037-what-the-api-promises-its-clients.md)).
 
 Projects copy the template rather than depend on it, so they receive no change by themselves. Each fix below says what a project made from an earlier release must change to get it.
 
@@ -75,6 +75,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - [run the image](docs/guides/run-the-image.md) checks a signature, and runs the image read-only, without capabilities or new privileges, in Docker and in Kubernetes.
 
   CI's jobs now get a token that can only read.
+- **What a version number promises** (#35, [ADR 0036](docs/adr/0036-version-numbers-say-what-porting-costs.md)), and **what the API promises its clients across releases** (#35, [ADR 0037](docs/adr/0037-what-the-api-promises-its-clients.md)): which changes break clients, how a field or route is retired, and that this changelog lists every change to the HTTP surface. A project sets its own version when it starts ([new project](docs/guides/new-project.md)).
 - **Stopping, probing the workers, and the build's commit** (#44, [ADR 0044](docs/adr/0044-drain-probe-workers-and-name-the-commit.md)):
   - on SIGTERM, `bento serve` answers `/health/ready` with 503 for `APP_SHUTDOWN_DELAY_SECS` while it still serves every request, so that load balancers stop sending it requests before it stops accepting them. It is 0 by default, and 5 in the image. Its workers stop taking work at once;
   - on SIGTERM, the notification worker, in `serve` and `work`, sends the email in hand and gives the rest of its batch back to the outbox, due at once, rather than finish a batch that may take up to its 5-minute lease;
