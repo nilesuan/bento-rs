@@ -53,7 +53,7 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 |---|---|---|---|
 | ERROR | `internal error` | `error`, `details` (the cause's full `Debug`) | [error.rs] |
 | WARN | `the request failed` (a 5xx) | `status`, `latency_ms` | [observability.rs] |
-| WARN | `readiness check failed` | `error`: a database, or a worker that could not reach its queue | [health.rs] |
+| WARN | `readiness check failed` | `error`: a database, or a worker that has not reached its queue yet or could not the last time it tried | [health.rs] |
 | WARN | `liveness check failed` (`bento work`) | `problem`: the worker that has stopped or is stuck | [health.rs] |
 | DEBUG | `access token refused; caller is anonymous` | `reason` | [auth.rs] |
 | INFO | `no account for a good access token; …` | `reason` | [auth.rs] |
@@ -63,6 +63,7 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | INFO | `notification delivery run` | `sent`, `retrying`, `failed` | [worker.rs] |
 | WARN | `a delivery failed and will be tried again; its reason is in last_error` | `notification`, `attempts`, `next_attempt_at` | [deliver_due.rs] |
 | ERROR | `a notification was given up on; its reason is in last_error` | `notification`, `attempts` | [deliver_due.rs] |
+| INFO | `told to stop: the rest of the batch is given back, due at once` | `given_back` | [deliver_due.rs] |
 | ERROR | `an outbox row cannot be read; it is marked failed` | `notification`, `error` (the field) | [outbox][outbox.rs] |
 | ERROR | `delivering notifications failed` | `error` | [worker.rs] |
 | INFO | `email (not sent: MAIL_TRANSPORT=log)` | `to`, `subject`; never exported | [senders.rs] |

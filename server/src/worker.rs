@@ -26,11 +26,12 @@ pub fn notification_heartbeat() -> Heartbeat {
     )
 }
 
-/// Delivers queued notifications until `shutdown` turns true, then
-/// finishes the batch in hand, beating `heartbeat` each time round.
-/// `bento serve` runs it beside the HTTP server. Each instance runs one;
-/// leases in the outbox keep them from sending the same notification
-/// twice.
+/// Delivers queued notifications until `shutdown` turns true, beating
+/// `heartbeat` each time round. Then it sends the email in hand, gives the
+/// rest of its batch back to the outbox, due at once, and returns: it
+/// waits for one send at most, not for a batch. `bento serve` runs it
+/// beside the HTTP server. Each instance runs one; leases in the outbox
+/// keep them from sending the same notification twice.
 pub async fn deliver_notifications(
     deliver: DeliverDueNotifications,
     mut shutdown: watch::Receiver<bool>,
@@ -47,7 +48,7 @@ pub async fn deliver_notifications(
         }
         heartbeat.beat();
         // A full batch means there is a backlog: keep going.
-        while let Some(report) = deliver_batch(&deliver, &deliveries).await {
+        while let Some(report) = deliver_batch(&deliver, &deliveries, &shutdown).await {
             heartbeat.beat();
             if report.attempted() < DeliverDueNotifications::BATCH_SIZE as usize
                 || *shutdown.borrow()
@@ -59,11 +60,13 @@ pub async fn deliver_notifications(
     tracing::info!("notification worker stopped");
 }
 
+/// One batch, which stops between two emails once `shutdown` turns true.
 async fn deliver_batch(
     deliver: &DeliverDueNotifications,
     deliveries: &Deliveries,
+    shutdown: &watch::Receiver<bool>,
 ) -> Option<DeliveryReport> {
-    match deliver.execute().await {
+    match deliver.execute_until(|| *shutdown.borrow()).await {
         Ok(report) => {
             deliveries.count(&report);
             if report.attempted() > 0 {
@@ -117,6 +120,13 @@ impl Deliveries {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use kernel::{Clock, SystemClock};
+    use notifications_application::{QueueEmail, QueueEmailInput};
+    use notifications_domain::{DeliveryError, Email, EmailSender};
+    use notifications_infrastructure::{InMemoryMailbox, InMemoryNotificationRepository};
     use opentelemetry::metrics::MeterProvider as _;
     use opentelemetry_sdk::metrics::{
         InMemoryMetricExporter, SdkMeterProvider,
@@ -124,6 +134,67 @@ mod tests {
     };
 
     use super::*;
+
+    /// Hands each email to the mailbox, and tells the worker to stop at the
+    /// first, as SIGTERM would in the middle of a batch.
+    struct StopsTheWorker {
+        mailbox: InMemoryMailbox,
+        stop: watch::Sender<bool>,
+    }
+
+    #[async_trait]
+    impl EmailSender for StopsTheWorker {
+        async fn send(
+            &self,
+            email: &Email,
+            deadline: std::time::Instant,
+        ) -> Result<(), DeliveryError> {
+            self.stop.send_replace(true);
+            self.mailbox.send(email, deadline).await
+        }
+    }
+
+    #[tokio::test]
+    async fn told_to_stop_in_a_batch_it_sends_the_email_in_hand_and_returns() {
+        let outbox = Arc::new(InMemoryNotificationRepository::default());
+        let queue = QueueEmail::new(outbox.clone(), Arc::new(SystemClock));
+        for to in ["ada@example.com", "grace@example.com", "edsger@example.com"] {
+            queue
+                .execute(QueueEmailInput {
+                    to: to.to_owned(),
+                    subject: "Hello".to_owned(),
+                    body: "Hi".to_owned(),
+                })
+                .await
+                .unwrap();
+        }
+        let mailbox = InMemoryMailbox::default();
+        let (stop, stopped) = watch::channel(false);
+        let deliver = DeliverDueNotifications::new(
+            outbox.clone(),
+            Arc::new(StopsTheWorker {
+                mailbox: mailbox.clone(),
+                stop,
+            }),
+            Arc::new(SystemClock),
+        );
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            deliver_notifications(deliver, stopped, notification_heartbeat()),
+        )
+        .await
+        .expect("it returned");
+
+        assert_eq!(mailbox.take().len(), 1, "the email in hand, and no other");
+        let now = SystemClock.now();
+        let due = outbox
+            .all()
+            .iter()
+            .filter(|stored| stored.is_due(now))
+            .count();
+        assert_eq!(due, 2, "the rest is given back, due at once");
+    }
 
     #[test]
     fn deliveries_are_counted_by_outcome() {

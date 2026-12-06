@@ -109,8 +109,10 @@ fn serve_answers_readiness_with_503_and_serves_until_the_delay_ends() {
     let deadline = Instant::now() + Duration::from_secs(60);
     wait_for(port, "/health/ready", 200, deadline);
 
-    serve.terminate();
+    // Before the signal, so that the time measured from it holds the whole
+    // delay, which may begin before `terminate` returns.
     let told = Instant::now();
+    serve.terminate();
     let deadline = told + Duration::from_secs(30);
     wait_for(port, "/health/ready", 503, deadline);
 
@@ -187,7 +189,12 @@ fn work_is_not_ready_while_it_cannot_reach_the_job_queue() {
     let deadline = Instant::now() + Duration::from_secs(60);
     wait_for(port, "/health/live", 200, deadline);
 
-    // Its databases answer, and the queue does not.
-    wait_for(port, "/health/ready", 503, deadline);
+    // Its databases answer, and the queue does not: readiness fails from
+    // its first answer, while the first claim is still trying, and after.
+    let checked_until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < checked_until {
+        assert_eq!(get(port, "/health/ready", deadline), Some(503));
+        thread::sleep(Duration::from_millis(50));
+    }
     assert_eq!(get(port, "/health/live", deadline), Some(200));
 }

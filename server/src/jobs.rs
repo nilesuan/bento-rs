@@ -139,12 +139,14 @@ impl Worker {
             handlers: Arc::new(handlers),
             concurrency: concurrency.get(),
             metrics: JobMetrics::new(&global::meter(env!("CARGO_PKG_NAME"))),
-            heartbeat: Heartbeat::new("the job worker", JOB_STALL),
+            heartbeat: Heartbeat::reaching("the job worker", JOB_STALL),
         }
     }
 
     /// What [`run`](Self::run) beats each time round, and tells whether its
-    /// last claim reached the queue: `bento work`'s probes read it.
+    /// last claim reached the queue: `bento work`'s probes read it. Until
+    /// the first claim returns, it has not reached it. While every slot is
+    /// busy, the worker claims nothing, and its last claim stands.
     pub fn heartbeat(&self) -> Heartbeat {
         self.heartbeat.clone()
     }
@@ -565,6 +567,31 @@ mod tests {
         let most = setup.counted.most.load(Ordering::SeqCst);
         assert!((1..=2).contains(&most), "{most} at once");
         assert!(setup.dead().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_worker_has_not_reached_the_queue_until_its_first_claim() {
+        let _traced = traced();
+        let setup = setup();
+        let worker = setup.worker(1);
+        let heartbeat = worker.heartbeat();
+        assert!(heartbeat.reachable().is_err(), "before its first claim");
+
+        let (stop, stopped) = watch::channel(false);
+        let running = tokio::spawn(worker.run(stopped));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while heartbeat.reachable().is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("its first claim reached the queue");
+
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), running)
+            .await
+            .expect("the worker stopped")
+            .unwrap();
     }
 
     #[tokio::test]

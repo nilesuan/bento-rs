@@ -100,7 +100,7 @@ async fn remove_content(&self, file: &File) -> Result<(), AppError> {
 
 ## Running the workers
 
-`bento serve` runs the worker beside the API, `JOBS_CONCURRENCY` jobs at once (8). To scale the two apart, set `APP_RUN_WORKERS=false` on the API, and run `bento work` (`cargo run -p server -- work`) where the jobs should run. Every instance can run a worker: two never run the same try. On SIGTERM, a worker claims nothing more and lets its tries in hand end. A try that is cut short runs again once its lease runs out. With `APP_HEALTH_PORT`, `bento work` answers `/health/live` and `/health/ready` on that port, and nothing else: liveness fails when the job or the notification worker is stuck or has stopped, readiness when a database does not answer or the last claim from the queue failed ([run the image](run-the-image.md#3-run-it-in-kubernetes)).
+`bento serve` runs the worker beside the API, `JOBS_CONCURRENCY` jobs at once (8). To scale the two apart, set `APP_RUN_WORKERS=false` on the API, and run `bento work` (`cargo run -p server -- work`) where the jobs should run. Every instance can run a worker: two never run the same try. On SIGTERM, a worker claims nothing more and lets its tries in hand end. A try that is cut short runs again once its lease runs out. With `APP_HEALTH_PORT`, `bento work` answers `/health/live` and `/health/ready` on that port, and nothing else: liveness fails when the job or the notification worker is stuck or has stopped, readiness when a database does not answer, until the worker's first claim reaches the queue, and whenever its last claim failed ([run the image](run-the-image.md#3-run-it-in-kubernetes)).
 
 | A failed try | Waits | Then |
 | --- | --- | --- |

@@ -8,7 +8,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -98,10 +98,10 @@ async fn live(State(health): State<Health>) -> (StatusCode, Json<Value>) {
 }
 
 /// The process can take work: it is not stopping, every database answers,
-/// writers and readers alike, and each of its loops reached what it
-/// depends on, such as the job queue, the last time it tried. Caches are
-/// left out: requests work without them, so a cache outage must not take
-/// every instance out of service.
+/// writers and readers alike, and each of its loops that depends on
+/// something, such as the job worker on its queue, has reached it, and did
+/// the last time it tried. Caches are left out: requests work without
+/// them, so a cache outage must not take every instance out of service.
 async fn ready(State(health): State<Health>) -> (StatusCode, Json<Value>) {
     if health.stopping() {
         return (
@@ -147,23 +147,43 @@ struct Beats {
     since: Instant,
     /// Milliseconds from `since` to the last beat, or [`ENDED`].
     last: AtomicU64,
-    /// Whether the loop's last call to what it depends on failed.
-    unreached: AtomicBool,
+    /// Whether the loop reached what it depends on: [`NOT_YET`] until its
+    /// first call to it returns, then [`REACHED`] or [`UNREACHED`], as its
+    /// last call went. A loop that depends on nothing is [`REACHED`] from
+    /// the start.
+    reach: AtomicU8,
 }
 
 /// What [`Beats::last`] holds once the loop has ended.
 const ENDED: u64 = u64::MAX;
 
+/// What [`Beats::reach`] holds.
+const NOT_YET: u8 = 0;
+const REACHED: u8 = 1;
+const UNREACHED: u8 = 2;
+
 impl Heartbeat {
     /// The heartbeat of the loop `name`, which beats at least every
     /// `stalls_after` while it works. It counts as beating from now.
     pub fn new(name: &'static str, stalls_after: Duration) -> Self {
+        Self::with_reach(name, stalls_after, REACHED)
+    }
+
+    /// As [`new`](Self::new), for a loop that depends on something, such
+    /// as the job worker on its queue, and says with
+    /// [`reached`](Self::reached) how each call to it went: readiness fails
+    /// until its first call reaches it, and whenever its last one did not.
+    pub fn reaching(name: &'static str, stalls_after: Duration) -> Self {
+        Self::with_reach(name, stalls_after, NOT_YET)
+    }
+
+    fn with_reach(name: &'static str, stalls_after: Duration, reach: u8) -> Self {
         Self(Arc::new(Beats {
             name,
             stalls_after,
             since: Instant::now(),
             last: AtomicU64::new(0),
-            unreached: AtomicBool::new(false),
+            reach: AtomicU8::new(reach),
         }))
     }
 
@@ -176,7 +196,8 @@ impl Heartbeat {
     /// Whether the loop's call to what it depends on, such as claiming
     /// jobs from the queue, succeeded.
     pub fn reached(&self, reached: bool) {
-        self.0.unreached.store(!reached, Ordering::Relaxed);
+        let reach = if reached { REACHED } else { UNREACHED };
+        self.0.reach.store(reach, Ordering::Relaxed);
     }
 
     /// Marks the loop ended when the guard drops: when the loop returns, or
@@ -209,16 +230,17 @@ impl Heartbeat {
         Ok(())
     }
 
-    /// Whether the loop reached what it depends on, the last time it
-    /// tried.
-    fn reachable(&self) -> Result<(), String> {
-        if self.0.unreached.load(Ordering::Relaxed) {
-            return Err(format!(
-                "{} could not reach what it depends on, the last time it tried",
-                self.0.name
-            ));
+    /// Whether the loop has reached what it depends on, and did the last
+    /// time it tried.
+    pub(crate) fn reachable(&self) -> Result<(), String> {
+        let name = self.0.name;
+        match self.0.reach.load(Ordering::Relaxed) {
+            NOT_YET => Err(format!("{name} has not reached what it depends on yet")),
+            UNREACHED => Err(format!(
+                "{name} could not reach what it depends on, the last time it tried"
+            )),
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -342,14 +364,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn readiness_fails_until_a_loop_first_reaches_what_it_depends_on() {
+        let claims = Heartbeat::reaching("the job worker", Duration::from_secs(60));
+        // It depends on nothing, so it never holds readiness back.
+        let delivers = Heartbeat::new("the notification worker", Duration::from_secs(60));
+        let health = Health::new(None, vec![claims.clone(), delivers]);
+
+        let (ready, body) = status(&health, "/health/ready").await;
+        assert_eq!(ready, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "unavailable");
+        assert_eq!(
+            claims.reachable(),
+            Err("the job worker has not reached what it depends on yet".to_owned())
+        );
+        assert_eq!(status(&health, "/health/live").await.0, StatusCode::OK);
+
+        claims.reached(true);
+        assert_eq!(status(&health, "/health/ready").await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn readiness_fails_while_a_loop_cannot_reach_what_it_depends_on() {
-        let heartbeat = Heartbeat::new("the job worker", Duration::from_secs(60));
+        let heartbeat = Heartbeat::reaching("the job worker", Duration::from_secs(60));
         let health = Health::new(None, vec![heartbeat.clone()]);
+        heartbeat.reached(true);
 
         heartbeat.reached(false);
         let (ready, body) = status(&health, "/health/ready").await;
         assert_eq!(ready, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["status"], "unavailable");
+        assert_eq!(
+            heartbeat.reachable(),
+            Err(
+                "the job worker could not reach what it depends on, the last time it tried"
+                    .to_owned()
+            )
+        );
         assert_eq!(status(&health, "/health/live").await.0, StatusCode::OK);
 
         heartbeat.reached(true);

@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use chrono::TimeDelta;
 use kernel::{AppError, Clock};
-use notifications_domain::{EmailSender, Message, NotificationRepository, NotificationStatus};
+use notifications_domain::{
+    EmailSender, Message, Notification, NotificationRepository, NotificationStatus,
+};
 
 /// What one run of [`DeliverDueNotifications`] did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -56,6 +58,15 @@ impl DeliverDueNotifications {
     }
 
     pub async fn execute(&self) -> Result<DeliveryReport, AppError> {
+        self.execute_until(|| false).await
+    }
+
+    /// As [`execute`](Self::execute), but stops between two emails once
+    /// `stop` says so: the email in hand is sent and its outcome saved, and
+    /// the rest of the batch is given back to the outbox, due at once, with
+    /// no try counted. A worker told to stop thus waits for one send at
+    /// most, not for a batch, which may take up to its lease.
+    pub async fn execute_until(&self, stop: impl Fn() -> bool) -> Result<DeliveryReport, AppError> {
         let send_budget = (Self::LEASE - Self::UPDATE_RESERVE)
             .to_std()
             .expect("positive send budget");
@@ -67,7 +78,18 @@ impl DeliverDueNotifications {
             .await?;
 
         let mut report = DeliveryReport::default();
-        for mut notification in due {
+        let mut due = due.into_iter();
+        while let Some(mut notification) = due.next() {
+            if stop() {
+                let given_back = self
+                    .give_back(std::iter::once(notification).chain(due))
+                    .await?;
+                tracing::info!(
+                    given_back,
+                    "told to stop: the rest of the batch is given back, due at once"
+                );
+                break;
+            }
             let lease = notification.next_attempt_at();
             let started = std::time::Instant::now();
             let Ok(remaining_budget) = (lease - self.clock.now() - Self::UPDATE_RESERVE).to_std()
@@ -118,6 +140,27 @@ impl DeliverDueNotifications {
             }
         }
         Ok(report)
+    }
+
+    /// Gives `notifications`, claimed and not tried, back to the outbox:
+    /// each one's lease ends now, so it is due at once, and no try is
+    /// counted. Returns how many went back. One whose lease has run out
+    /// meanwhile is due already, and is left as it is.
+    async fn give_back(
+        &self,
+        notifications: impl Iterator<Item = Notification>,
+    ) -> Result<usize, AppError> {
+        let mut given_back = 0;
+        for mut notification in notifications {
+            let lease = notification.next_attempt_at();
+            let now = self.clock.now();
+            // A lease that ends now: due again at once.
+            notification.lease(now);
+            if self.notifications.update(&notification, lease, now).await? {
+                given_back += 1;
+            }
+        }
+        Ok(given_back)
     }
 }
 
@@ -226,5 +269,64 @@ mod tests {
         assert_eq!(stored.last_error(), Some("connection refused"));
         // Not due again until the back-off has passed.
         assert_eq!(deliver.execute().await.unwrap().attempted(), 0);
+    }
+
+    /// Hands each email to the mailbox, and is told to stop by the first.
+    struct StopsAtTheFirst {
+        mailbox: InMemoryMailbox,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl EmailSender for StopsAtTheFirst {
+        async fn send(
+            &self,
+            email: &Email,
+            deadline: std::time::Instant,
+        ) -> Result<(), DeliveryError> {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.mailbox.send(email, deadline).await
+        }
+    }
+
+    #[tokio::test]
+    async fn told_to_stop_it_sends_the_email_in_hand_and_gives_the_rest_back_due_at_once() {
+        let outbox = Arc::new(InMemoryNotificationRepository::default());
+        for to in ["ada@example.com", "grace@example.com", "edsger@example.com"] {
+            queue(&outbox, to).await;
+        }
+        let mailbox = InMemoryMailbox::default();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let deliver = DeliverDueNotifications::new(
+            outbox.clone(),
+            Arc::new(StopsAtTheFirst {
+                mailbox: mailbox.clone(),
+                stop: stop.clone(),
+            }),
+            Arc::new(SystemClock),
+        );
+
+        let report = deliver
+            .execute_until(|| stop.load(std::sync::atomic::Ordering::SeqCst))
+            .await
+            .unwrap();
+
+        assert_eq!(report.attempted(), 1);
+        assert_eq!(report.sent, 1);
+        assert_eq!(mailbox.take().len(), 1);
+        let rest: Vec<_> = outbox
+            .all()
+            .into_iter()
+            .filter(|stored| stored.status() == NotificationStatus::Pending)
+            .collect();
+        assert_eq!(rest.len(), 2);
+        assert!(
+            rest.iter()
+                .all(|stored| stored.is_due(SystemClock.now()) && stored.attempts() == 0),
+            "due at once, with no try counted"
+        );
+        // The next run, here or on another worker, sends them.
+        assert_eq!(deliver.execute().await.unwrap().sent, 2);
+        assert_eq!(mailbox.take().len(), 2);
     }
 }

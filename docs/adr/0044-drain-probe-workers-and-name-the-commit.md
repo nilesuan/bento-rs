@@ -25,14 +25,14 @@ The options:
 ## Decision
 
 - **`bento serve` drains before it stops.** On SIGTERM or Ctrl-C:
-  1. the workers beside it are told to stop, and end what they have in hand meanwhile;
+  1. the workers beside it are told to stop, and end what they have in hand meanwhile: the job worker claims nothing more and ends its tries; the notification worker sends the email in hand and gives the rest of its batch back to the outbox, due at once, rather than finish a batch that may take up to its 5-minute lease. `bento work`'s workers stop the same way;
   2. `/health/ready` answers 503 (`{"status": "stopping"}`), and every other route answers as before, for `APP_SHUTDOWN_DELAY_SECS`;
   3. the server stops accepting connections, finishes the requests in flight, and exits as before.
 
   The delay is 0 by default, today's behaviour, so that `cargo run` and the tests stop at once. The image sets 5 seconds: long enough for Kubernetes' endpoints to reach kube-proxy and most ingress controllers, short enough to stay well inside Kubernetes' default grace period of 30 seconds with the request timeout. A load balancer that checks the instance itself needs at least its check interval times its unhealthy threshold.
 - **`bento work` answers the probes on `APP_HEALTH_PORT`**, on `APP_HOST`, when that is set, and on nothing otherwise. The port serves `/health/live` and `/health/ready` alone: no API, no GraphQL.
   - **Liveness** fails when a worker loop has ended, a panic included, or has not gone round for longer than it may: a minute for the job worker, which goes round every second; its 5-minute batch lease, a poll and a minute for the notification worker. Each loop beats a `server::Heartbeat`.
-  - **Readiness** fails when a database does not answer, or when the job worker's last claim from the queue failed. That covers SQS and RabbitMQ without a new method on the `JobQueue` port, and a claim is tried every second while the worker has room.
+  - **Readiness** fails when a database does not answer, until the job worker's first claim reaches the queue, and whenever its last claim failed. That covers SQS and RabbitMQ without a new method on the `JobQueue` port, and a claim is tried every second while the worker has room.
   - **While stopping**, readiness answers 503, and liveness only says that the process is up, since the loops end as they should.
   - `bento serve`'s probes are unchanged, apart from the drain: workers that run beside the API do not take it out of service when they stall. Run them with `bento work` to have them probed.
 - **The build names its commit.** The binary reads `GIT_COMMIT` when it is compiled (`option_env!`). When it is set:
@@ -44,7 +44,7 @@ The options:
 
 ## Consequences
 
-- A rollout behind a load balancer no longer refuses the requests sent in its first seconds. Stopping takes the delay longer, so a grace period must cover the delay, then the request timeout, then telemetry's flush: `terminationGracePeriodSeconds` of 45 for the defaults ([run the image](../guides/run-the-image.md#3-run-it-in-kubernetes)).
+- A rollout behind a load balancer no longer refuses the requests sent in its first seconds. Stopping takes the delay longer, so a grace period must cover the delay, then the request timeout, then telemetry's flush, up to 17 seconds: `terminationGracePeriodSeconds` of 55 for `serve` with the defaults, and 80 for `work`, whose longest job may take 60 ([run the image](../guides/run-the-image.md#3-run-it-in-kubernetes)). The notification worker waits for one send at most, 30 seconds over SMTP, which fits in either.
 - A worker that stalls, or cannot reach its queue, shows in Kubernetes, which restarts it or holds its rollout. A loop that waits longer than its bound for a good reason would be restarted: such a wait, such as a longer batch lease, must move the bound with it.
 - The worker's readiness follows its claims: while every slot runs a long job, it does not claim, and its readiness keeps the last answer.
 - A platform that probes only by running a command, such as ECS's container health checks or Docker's `HEALTHCHECK`, can probe neither `serve` nor `work`: the image has no shell or HTTP client. A `bento` subcommand that calls the listener would close that gap, for both, later.
