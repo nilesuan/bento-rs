@@ -17,8 +17,15 @@ use async_graphql::{
 
 type FailedIntPaths = Arc<Mutex<Vec<Vec<PathSegment>>>>;
 
-/// Preserves Int null propagation when the executor merges repeated selections.
-/// Register this extension on schemas that use [`NullableIntObject`].
+/// Nulls a [`NullableIntObject`] whose field failed in every selection of its
+/// response key, not only in the one that asked for the field.
+///
+/// async-graphql resolves each selection of a response key on its own, and
+/// merges them by keeping the value it merged first: the object from a
+/// selection without the field outlasts the null of one with it. This
+/// extension records the path of each object whose field failed, and sets it
+/// to null once the response is built. Register it on every schema that
+/// returns a [`NullableIntObject`].
 pub struct NullableIntPropagation;
 
 impl ExtensionFactory for NullableIntPropagation {
@@ -69,7 +76,9 @@ fn null_at(value: &mut Value, path: &[PathSegment]) {
 /// The executor records field errors but otherwise keeps successfully resolved
 /// siblings. Observe the actual field execution so aliases, fragments and
 /// directives keep their usual behavior and the executor retains the error path.
-/// Wherever it is returned, the schema declares the object nullable.
+/// Wherever it is returned, the schema declares the object nullable. Register
+/// [`NullableIntPropagation`] on the schema too, so that the null holds in
+/// every selection of the object's response key.
 pub struct NullableIntObject<T>(pub T, pub &'static str);
 
 impl<T: ContainerType> OutputType for NullableIntObject<T> {

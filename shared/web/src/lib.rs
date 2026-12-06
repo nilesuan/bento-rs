@@ -6,7 +6,8 @@
 //!   field error when it does not fit; [`NullableIntObject`] and
 //!   [`NullableIntConnection`] then make the object that holds it `null`,
 //!   alone or in a page, as the specification has a non-null field's
-//!   error do.
+//!   error do, and [`NullableIntPropagation`], on the schema, in every
+//!   selection of its response key.
 //!   [`problem`] answers in the same format what HTTP itself refuses, such
 //!   as a method that a route does not take.
 //! - [`Json`], [`Path`], [`Query`] and [`Bytes`] replace axum's extractors
