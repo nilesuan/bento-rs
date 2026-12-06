@@ -14,6 +14,12 @@ use async_graphql::{
 /// siblings. Observe the actual field execution so aliases, fragments and
 /// directives keep their usual behavior and the executor retains the error path.
 /// Wherever it is returned, the schema declares the object nullable.
+///
+/// The null covers one selection only. When a query selects the field that
+/// returns this object twice under one response key, async-graphql resolves
+/// each selection on its own and keeps the value it merged first, so the
+/// response can hold the object without the failed field, beside its error.
+/// That case is not handled yet.
 pub struct NullableIntObject<T>(pub T, pub &'static str);
 
 impl<T: ContainerType> OutputType for NullableIntObject<T> {
