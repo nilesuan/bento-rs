@@ -61,24 +61,35 @@ The boundary is the release decision for 0.1.0. The [register](register.md) hold
 
 ## Blockers and next actions
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:4949b907b81e50d848f04153add3c831e387d8e220dc299a8b91acca8d42a225 -->
+
 | Priority | Blocking question or task | Work permitted while open | Completion evidence | Owner | Due |
 |---|---|---|---|---|---|
 | 1 | Security review of the stack, against the [threat model](threat-model.md) ([register](register.md)) | Everything but the tag | Its findings recorded, and each fixed or accepted | Maintainer | 0.1.0 |
 | 2 | The reviews that requirements rest on: T-08, of FR-19 and FR-20 ([test report](test-report.md)), and those of NFR-08, NFR-11 and NFR-17 ([nonfunctional requirements](nonfunctional-requirements.md)) | Everything but the tag | Each review passes, recorded where its requirement is; or a failure is accepted in the [boundary decision](#boundary-decision-and-updates), with its date and any restrictions | Maintainer | 0.1.0 |
-| 3 | The fixes decided on 2026-12-06: KI-02, KI-03, KI-05 and KI-13 to KI-16, and the PRD's questions decided for 0.1.0 ([known issues](known-issues.md#risk-decision), [PRD](prd.md#open-questions-and-decision)) | Review | Each merged, with its CI run recorded in the [known issues' closure evidence](known-issues.md#closure-evidence) | Maintainer | 0.1.0 |
+| 3 | Close every open [known issue](known-issues.md#known-issues), including KI-19, and complete the [PRD decisions for 0.1.0](prd.md#open-questions-and-decision). Only the outbox move and telemetry work are deferred to 0.2.0 | Review | Each required change is merged and verified, with its commit, CI run and date recorded in the [closure evidence](known-issues.md#closure-evidence) | Maintainer | 0.1.0 |
 | 4 | SECURITY.md's response targets. The versioning policy is done: [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md) | Review | Written down | Maintainer | 0.1.0 |
-| 5 | Decisions on the other open known issues, KI-06 to KI-09 and KI-17 to KI-20. Their targets in the [table](known-issues.md#known-issues) are proposals; a release needs each decided ([delivery plan](delivery-plan.md#ready-and-done)) | Review | Recorded in [known issues](known-issues.md#risk-decision) | Maintainer | 0.1.0 |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Done on 2026-12-05: the stack is merged into `main` (`ce0be9a`), with the fixes for KI-01 (#18), KI-11 (#19), KI-10 (#20), KI-21 (#30), KI-04 and KI-12 (#32), and an image whose scan passes (#33); `main` requires CI's six checks ([RISK-09](risks.md)). No pull request carries an approving review on GitHub: the maintainer merged after the review of #1 and its fixes.
 
 Done on 2026-12-06: the maintainer decided KI-02, KI-03, KI-05 and KI-13 to KI-16, fix each before 0.1.0, and every open question of the PRD, all for 0.1.0 except moving the email outbox onto the jobs module and the new telemetry, deferred to 0.2.0 ([known issues](known-issues.md#risk-decision), [PRD](prd.md#open-questions-and-decision)). The versioning policy is [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md), and what the API promises its clients [ADR 0037](../adr/0037-what-the-api-promises-its-clients.md).
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a2ae135c4da00d9b5b2b33dafe433fb068c53b9738f33a4d6d19272fe3a21674 -->
+
 The next actions, in order:
 1. Merge the fixes decided on 2026-12-06, each in a pull request of its own.
 2. Run the security review of the stack against the [threat model](threat-model.md), fixes included, and fix or accept what it finds ([register](register.md)).
 3. Run the reviews that requirements rest on: T-08, of FR-19 and FR-20, and those of NFR-08, NFR-11 and NFR-17, and run the test report again on the candidate. Each must pass, or its failure be accepted in the boundary decision, before the tag.
-4. Write SECURITY.md's response targets, and decide the other open known issues: KI-06 to KI-09 and KI-17 to KI-20.
+4. Write SECURITY.md's response targets and close any remaining [known issues](known-issues.md#known-issues). Merge each fix required for 0.1.0, including any fix called for by a decision made during review. If a fix changes the candidate, repeat steps 2 and 3 on the new candidate before tagging.
 5. Tag 0.1.0 and publish its release notes.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are at their newest releases ([ADR 0023](../adr/0023-minimum-rust-1-94-1.md)).
 
@@ -90,14 +101,20 @@ This record is maintained by hand. Update it when evidence, ownership, requireme
 
 ## Agent assistance for this scope
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:d60300f2a75a302c51cde26cdc8afe471a6caebc1dad97f841ef73834636e18e -->
+
 | Field | Current value |
 |---|---|
 | Assistance boundary | Bounded implementation: a coding agent writes each pull request, and the maintainer reviews and merges it |
 | Task, context and implementation baseline | The maintainer's requests; [AGENTS.md](../../AGENTS.md); the stack's pull requests |
 | Accountable owner and action authority | Maintainer. The standing authority and its gaps are in [AI-assisted delivery](ai-assisted-delivery.md) |
 | Applicable control and evaluation evidence | CI on every pull request; no control stops a merge ([AI-assisted delivery](ai-assisted-delivery.md#enforcement-design)) |
-| Latest run, review and handoff | In progress: the fixes decided on 2026-12-06, each written by a coding agent in a pull request of its own. Each records its commit, CI run and date when it opens; until then, NOT RUN |
+| Latest run, review and handoff | In progress: the fixes decided on 2026-12-06, each in its own pull request. Record each fix’s commit, CI run and date as the evidence becomes available. Record NOT RUN for CI until a run exists |
 | Next agent-specific action | A separate identity for agents, if "never merge" must be enforced; Maintainer; no date |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## AI evaluation progress
 
