@@ -24,17 +24,17 @@ Database readers see every table; "No API" means only they do.
 |---|---|---|---|---|---|---|---|
 | Account: address, name, id, sign-up time | Sign-up, or a provider's first token | Sign-in, lookup, email; name only in emails and responses | `users.users` | The user, `support`, `admin` | Email relay or API | Indefinite | None |
 | Credential: Argon2id hash; confirmed, created, updated times | The person | Sign-in; confirmation | `identity.credentials` | No API | None | Indefinite | None; resets replace it |
-| Sessions: refresh-token hashes, ids, times | Sign-in, refresh | Staying signed in; catching reuse | `identity.refresh_tokens` | No API | None | Rows kept; a session ends at sign-out, reuse, a reset, or its last token's expiry (30 days by default) | None |
+| Sessions: refresh-token hashes, ids, times | Sign-in, refresh | Staying signed in; catching reuse | `identity.refresh_tokens` | No API | None | A session ends at sign-out, reuse, a reset, or its last token's expiry (30 days by default). Each token is deleted `AUTH_TOKEN_RETENTION_DAYS` (30) after it expires | The sweeper, every hour ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)) |
 | Revoked sessions, client secrets and service accounts: ids only | Sign-out, reset, reuse, revocation, deletion | Refusing their access tokens at once ([ADR 0026](../adr/0026-revoke-access-tokens.md)) | Redis, on the identity module's cache server; memory without one | No API | None | An hour and a minute, the longest an access token may live, whatever its setting. In Redis, gone then. In memory, refused for as long, then kept until the next revocation forgets the entries whose time has passed, or the process stops | None |
-| Email-link tokens: hash, user id, purpose, times | Sign-up; link and reset requests | Proving the address is theirs | `identity.one_time_tokens` | No API | None | Never deleted; one use within 48 hours (verification) or 1 hour (reset) | None |
+| Email-link tokens: hash, user id, purpose, times | Sign-up; link and reset requests | Proving the address is theirs | `identity.one_time_tokens` | No API | None | One use within 48 hours (verification) or 1 hour (reset); deleted `AUTH_TOKEN_RETENTION_DAYS` (30) after it expires, used or not | The sweeper |
 | Provider identity: issuer, subject, user id, time | The provider's first token | Finding users by token, not address | `identity.external_identities` | No API | None | Indefinite, even after removal at the provider | None |
 | Access token: user id, issuer, times | Signed at sign-in, refresh | Lookup-free authentication | The client only | The client | None | 15 minutes by default | Expiry |
-| Email outbox: recipient, subject, body with name and working link, status, attempts, last error | Verification and reset emails | Reliable sending | `notifications.notifications`, by address | No API | SMTP relay or email API; the recipient's provider | Never deleted | None |
+| Email outbox: recipient, subject, body with name and working link, status, attempts, last error | Verification and reset emails | Reliable sending | `notifications.notifications`, by address | No API | SMTP relay or email API; the recipient's provider | Pending: until sent or given up on. Sent or failed: deleted `MAIL_RETENTION_DAYS` (30) after the last try | The sweeper |
 | Orders: customer id, total, status, times | The user | Example | `orders.orders` | The customer, `support`, `admin` | None | Indefinite | None; cancellable |
 | Files: owner id, name, type, size, key, time; content | The user | Example | `files.files` (at `FILES_DATABASE_URL` if set); content in a directory, S3 or memory | Owner, `admin`, roles given `FilesReadOnlyAccess` (none by default) | S3, if chosen: content by key | Until deleted | Owner or admin: record at once, content by a job |
 | Rollouts: up to 1,000 user ids, a share, who changed it, when | Admins | Features for chosen users | `features.rollouts` | `admin`; `support` reads | None | Until replaced; rows kept | Replacing the list |
 | Role assignments: user id, role, time | Admins; `bento grant-role` | Authorization | `access.role_assignments` | The user, own roles; `admin` | None | Until revoked | Revoked, or its role deleted |
-| Jobs and dead jobs: kind, payload (a file key), tries, errors, times, trace headers | Use cases (here, `files:DeleteContent`) | Background work | `jobs.jobs` or the broker; `jobs.dead_jobs` | `admin` reads dead jobs | SQS or RabbitMQ, if chosen | Until done; dead jobs until deleted or retried; brokers per their settings | The worker; an admin |
+| Jobs and dead jobs: kind, payload (a file key), tries, errors, times, trace headers | Use cases (here, `files:DeleteContent`) | Background work | `jobs.jobs` or the broker; `jobs.dead_jobs` | `admin` reads dead jobs | SQS or RabbitMQ, if chosen | Until done; dead jobs until deleted or retried, or `JOBS_DEAD_RETENTION_DAYS` (90) after they died; brokers per their settings | The worker; an admin; the sweeper |
 | Cache: `customer-exists:<user id>` | Orders | Saving a lookup | Redis or Valkey, with `CACHE_URL` | Cache operators | The cache's host | 10 minutes | Expiry |
 | Caller's IP address | Connection, or `APP_CLIENT_IP_HEADER` | `request:SourceIp` policies | Memory, per request; not logged | None | None | The request | Not kept |
 | Logs, traces, metrics, error reports | Server, workers | Operations | stdout; OTLP and Sentry if set | Backend operators | OTLP vendor; Sentry | Per backend | Per backend |
@@ -52,11 +52,11 @@ Database readers see every table; "No API" means only they do.
 | What | Can it be deleted? |
 |---|---|
 | A user | No. Nothing in the API, commands or repositories deletes a user, so their credential, sessions, link tokens, provider link, orders and emails stay too. Only SQL removes them, schema by schema (no foreign key crosses modules; [KI-16](known-issues.md)) |
-| A session | It can be ended, not deleted: by sign-out, by a used token coming back, or, for all of them, by a password reset. The rows stay; its access tokens stop at once |
-| An email-link token | It is used or it expires; it is never deleted. A successful reset voids the user's other reset links |
+| A session | It can be ended by sign-out, by a used token coming back, or, for all of them, by a password reset; its access tokens stop at once. Each of its rows is deleted `AUTH_TOKEN_RETENTION_DAYS` after the token expired |
+| An email-link token | It is used or it expires, and is deleted `AUTH_TOKEN_RETENTION_DAYS` after it expired. A successful reset voids the user's other reset links |
 | A file | Yes, by its owner or an admin, over REST (`DELETE /api/v1/files/{id}`) or GraphQL: the record at once, the content by a `files:DeleteContent` job (up to 10 tries, growing waits). Content stays if the job cannot be queued (logged, with the key) or dies (it waits as a dead job), or if an upload fails after storing it and its clean-up fails too. Nothing sweeps it ([KI-07](known-issues.md)) |
-| A notification | No. Pending, sent and failed emails stay, with their addresses ([KI-05](known-issues.md)). Since #32 only a pending email keeps its body and its link ([KI-04](known-issues.md)) |
-| A dead job | Yes, by an admin, with `DELETE /api/v1/jobs/dead/{id}` or over GraphQL. Retrying one queues it again and deletes the row |
+| A notification | Sent and failed emails are deleted, with their addresses, `MAIL_RETENTION_DAYS` after their last try; pending ones stay until they are. Nothing deletes one on request. Since #32 only a pending email keeps its body and its link ([KI-04](known-issues.md)) |
+| A dead job | Yes, by an admin, with `DELETE /api/v1/jobs/dead/{id}` or over GraphQL, and by the sweeper `JOBS_DEAD_RETENTION_DAYS` after it died. Retrying one queues it again and deletes the row |
 | An order | No. It can be cancelled |
 | A role assignment | Yes. An admin revokes it, or it goes with its role |
 | A user in a rollout | Yes, when an admin replaces the rollout's list |
@@ -77,14 +77,14 @@ Database readers see every table; "No API" means only they do.
 | Requirement or question | Source or responsible advice | Owner | Decision | Verification |
 |---|---|---|---|---|
 | Laws and roles; legal basis; processor agreements and transfers ([email guide](../guides/send-email.md) lists EU endpoints); notice and choices; breaches; special categories and children's data | The project's legal advice | The project | Pending | Its records, agreements, notice, procedures |
-| Retention for each table and backend | The [roadmap](roadmap.md) | The project; the Maintainer for a template job | Pending: no scheduled deletion ([KI-05](known-issues.md)) | Tested jobs |
+| Retention for each table and backend | The [roadmap](roadmap.md) | The project; the Maintainer for a template job | Decided by #PR for tokens, emails and dead jobs: deleted 30, 30 and 90 days after they stopped being needed, periods that each project sets ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)). Pending for the project's own tables and backends | `the_sweep_deletes_each_kind_of_row_once_its_retention_period_has_passed`, and the deletion checks of each port's contract |
 | Requests from people: access, correction, export, deletion | Legal advice | The project; the Maintainer for tooling | Pending: none exists ([KI-16](known-issues.md)) | A tested procedure |
 | Whether sent emails keep their bodies | [THR-06](threat-model.md), [KI-04](known-issues.md) | Maintainer | Decided by #32: they do not | `a_body_is_kept_only_until_the_email_is_sent_or_given_up` |
 | Email tracking, which routes link tokens through the provider | Provider settings | The project | Pending | Those settings |
 
 ## Verification and exceptions
 
-Passed in CI run 47364609118 ([test report](test-report.md)): `files_are_private_to_their_owner` and `only_admins_see_dead_jobs_until_a_policy_shares_them` (access), `deleting_a_file_queues_a_job_that_removes_its_content` (deletion), `debug_output_redacts_secrets` (redaction). NFR-08: NOT RUN, reviewed only. N/A, as none exists: retention jobs, deletion propagation, export, backup expiry. A project with deletion duties keeps a list to reapply after restores. No exceptions.
+Passed in CI run 47364609118 ([test report](test-report.md)): `files_are_private_to_their_owner` and `only_admins_see_dead_jobs_until_a_policy_shares_them` (access), `deleting_a_file_queues_a_job_that_removes_its_content` (deletion), `debug_output_redacts_secrets` (redaction). NFR-08: NOT RUN, reviewed only. Retention (#PR): `the_sweep_deletes_each_kind_of_row_once_its_retention_period_has_passed`, and the contracts' deletion checks against memory and Postgres, passed locally on 2026-12-06; in CI, NOT RUN. N/A, as none exists: deletion propagation, export, backup expiry. A project with deletion duties keeps a list to reapply after restores. No exceptions.
 
 ## Data used by engineering assistants
 
@@ -116,6 +116,6 @@ N/A: no user interface, notice or consent state; each project writes its notice 
 
 ## Completion check
 
-- [ ] Each data category has a necessary purpose, owner, retention rule, and deletion method. Most categories have no retention rule or deletion method yet.
+- [ ] Each data category has a necessary purpose, owner, retention rule, and deletion method. Since #PR tokens, emails and dead jobs have both; most other categories are kept until someone deletes them, and have no deletion method yet.
 - [ ] Downstream systems, telemetry, backups, and restores are covered. Backups and restores are left to each project.
 - [x] Applicable obligations and unresolved decisions have responsible owners.

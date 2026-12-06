@@ -133,7 +133,7 @@ Every transport sorts failures the same way.
 
 An email is refused for its recipient, such as an invalid or suppressed address, or for the message. It is also refused when the key, the account or the sender is not accepted: a wrong or revoked key, an unverified domain, or a plan that has run out. Emails then fail at once until you fix the cause, and the server does not send them again later. A user can ask for another link.
 
-Each failure's reason is kept with the notification, such as `SendGrid answered 403 Forbidden: The from address does not match a verified Sender Identity.` To see the latest:
+Each failure's reason is kept with the notification, such as `SendGrid answered 403 Forbidden: The from address does not match a verified Sender Identity.` Sent and failed emails are deleted, with their addresses, `MAIL_RETENTION_DAYS` after their last try (30 days by default; [ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)). To see the latest:
 
 ```sql
 SELECT recipient, subject, attempts, last_error, created_at

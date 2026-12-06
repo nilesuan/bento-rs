@@ -1,8 +1,8 @@
 //! The bento binary.
 //!
 //! - `bento` (or `bento serve`) serves the API, and runs the background
-//!   workers (jobs, and the email outbox) unless `APP_RUN_WORKERS` is
-//!   `false`.
+//!   workers (jobs, the email outbox, and the sweep of old rows) unless
+//!   `APP_RUN_WORKERS` is `false`.
 //! - `bento work` runs only the background workers, for deployments that
 //!   scale them apart from the API.
 //! - `bento migrate` applies pending migrations and exits.
@@ -37,7 +37,8 @@ use platform::{
     telemetry::{self, Service},
 };
 use server::{
-    App, ClientIp, Modules, Settings, Worker, deliver_notifications, migrations, module_names,
+    App, ClientIp, Modules, Settings, Sweeper, Worker, deliver_notifications, migrations,
+    module_names,
 };
 use tokio::{sync::watch, task::JoinHandle};
 
@@ -270,8 +271,9 @@ fn blob_store(config: &Config) -> anyhow::Result<Arc<dyn BlobStore>> {
 }
 
 /// The background workers, running until `stopped` turns true: the one
-/// that runs the modules' jobs, and the one that delivers the email
-/// outbox. Each instance may run them; leases keep two instances from
+/// that runs the modules' jobs, the one that delivers the email outbox,
+/// and the one that deletes what is kept past its retention period. Each
+/// instance may run them; leases and skipped locks keep two instances from
 /// doing the same work.
 fn start_workers(
     modules: &Modules,
@@ -295,6 +297,10 @@ fn start_workers(
                 modules.notifications.deliver_due.clone(),
                 stopped.clone(),
             )),
+        ),
+        (
+            "the retention sweeper",
+            tokio::spawn(Sweeper::new(modules).run(stopped.clone())),
         ),
     ]
 }
