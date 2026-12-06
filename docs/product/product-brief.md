@@ -56,7 +56,7 @@ The evidence is the maintainer's own need: a starting point for "future projects
 
 - **Initial scope:** the first release, 0.1.0: the capabilities in [the PRD](prd.md), built as the stack of pull requests in the [delivery plan](delivery-plan.md#ordered-work).
 - **Explicit exclusions:**
-  - what [architecture.md](../architecture.md#not-included-yet) lists as not included, such as rate limiting, CORS and multi-factor authentication;
+  - what [architecture.md](../architecture.md#not-included-yet) lists as not included, such as request limits beyond the selected identity flows and multi-factor authentication;
   - a user interface;
   - deployment to any particular host.
 - **Constraints:**

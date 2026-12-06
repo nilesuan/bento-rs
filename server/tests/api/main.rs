@@ -4,6 +4,7 @@
 
 mod access;
 mod attempts;
+mod cors;
 mod features;
 mod files;
 mod graphql;
