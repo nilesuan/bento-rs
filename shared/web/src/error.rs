@@ -1,4 +1,4 @@
-use std::{error::Error as _, time::Duration};
+use std::{error::Error as _, fmt::Display, time::Duration};
 
 use async_graphql::ErrorExtensions;
 use axum::{
@@ -109,6 +109,25 @@ pub fn graphql_error(err: AppError) -> async_graphql::Error {
     })
 }
 
+/// A value for a GraphQL `Int` field, which holds 32 bits.
+///
+/// The GraphQL specification says that a value outside them is a field
+/// error, never a number: so it is here, an internal one, whose log names
+/// the value as `what()` says, such as "the total of order 0193…". Use it
+/// where a field holds a wider number than every value it may send, such as
+/// a row stored before its limit existed. REST sends the value whole.
+pub fn graphql_int<T>(value: T, what: impl FnOnce() -> String) -> async_graphql::Result<i32>
+where
+    T: TryInto<i32> + Copy + Display,
+{
+    value.try_into().map_err(|_| {
+        graphql_error(AppError::internal(format!(
+            "{}, {value}, is outside GraphQL's Int, which holds 32 bits",
+            what()
+        )))
+    })
+}
+
 fn status_for(kind: ErrorKind) -> StatusCode {
     match kind {
         ErrorKind::Validation => StatusCode::UNPROCESSABLE_ENTITY,
@@ -154,6 +173,7 @@ pub fn log_if_internal(err: &AppError) {
 
 #[cfg(test)]
 mod tests {
+    use async_graphql::Value;
     use axum::body::to_bytes;
 
     use super::*;
@@ -208,5 +228,31 @@ mod tests {
         let other = graphql_error(AppError::conflict("test.conflict", "no"));
         let extensions = serde_json::to_value(other.extensions).unwrap();
         assert!(extensions.get("retryAfter").is_none());
+    }
+
+    #[test]
+    fn an_int_holds_what_fits_in_32_bits() {
+        assert_eq!(graphql_int(i64::from(i32::MAX), String::new), Ok(i32::MAX));
+        assert_eq!(graphql_int(i64::from(i32::MIN), String::new), Ok(i32::MIN));
+        assert_eq!(graphql_int(0_u64, String::new), Ok(0));
+    }
+
+    #[test]
+    fn a_value_an_int_cannot_hold_is_an_internal_error() {
+        for err in [
+            graphql_int(i64::from(i32::MAX) + 1, || "a total".to_owned()),
+            graphql_int(i64::from(i32::MIN) - 1, || "a total".to_owned()),
+            graphql_int(u64::MAX, || "a size".to_owned()),
+        ]
+        .map(|result| result.expect_err("out of range"))
+        {
+            assert_eq!(err.message, "internal error", "the value is only logged");
+            let extensions = err.extensions.expect("extensions");
+            assert_eq!(
+                extensions.get("code"),
+                Some(&Value::from("INTERNAL_SERVER_ERROR"))
+            );
+            assert_eq!(extensions.get("reason"), Some(&Value::from("internal")));
+        }
     }
 }

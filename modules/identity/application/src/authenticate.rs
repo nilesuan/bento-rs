@@ -3,7 +3,9 @@ use std::sync::Arc;
 use identity_domain::{AccessTokens, IdentityError, RevokedTokens, Subject};
 use kernel::{Actor, AppError, Clock};
 
-use crate::{IdentityPorts, MAX_ACCESS_TOKEN_TTL, ProviderPorts, provider::ProviderSignIn};
+use crate::{
+    IdentityPorts, MAX_ACCESS_TOKEN_TTL, ProviderPorts, ProviderSettings, provider::ProviderSignIn,
+};
 
 /// Turns the access token a request carries into the [`Actor`] that use
 /// cases check. Fails with `identity.invalid_token` (401) for a token that
@@ -49,8 +51,8 @@ impl Authenticate {
         })
     }
 
-    pub fn with_provider(ports: &ProviderPorts) -> Self {
-        Self(Tokens::Provider(ProviderSignIn::new(ports)))
+    pub fn with_provider(ports: &ProviderPorts, settings: ProviderSettings) -> Self {
+        Self(Tokens::Provider(ProviderSignIn::new(ports, settings)))
     }
 
     pub async fn execute(&self, access_token: &str) -> Result<Actor, AppError> {

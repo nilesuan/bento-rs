@@ -216,11 +216,11 @@ type File {
 	The media type, with any parameters: `text/plain; charset=utf-8`.
 	"""
 	contentType: String!
+	createdAt: DateTime!
 	"""
 	The size of the content, in bytes.
 	"""
 	sizeBytes: Int!
-	createdAt: DateTime!
 }
 
 type FileConnection {
@@ -235,7 +235,7 @@ type FileConnection {
 	"""
 	A list of nodes.
 	"""
-	nodes: [File!]!
+	nodes: [File]!
 }
 
 """
@@ -245,7 +245,7 @@ type FileEdge {
 	"""
 	The item at the end of the edge
 	"""
-	node: File!
+	node: File
 	"""
 	A cursor for use in pagination
 	"""
@@ -405,7 +405,7 @@ type Mutation {
 	(`orders:CancelOrder`). Fails with `CONFLICT` if it is already
 	cancelled.
 	"""
-	cancelOrder(id: UUID!): Order!
+	cancelOrder(id: UUID!): Order
 	"""
 	Places the same order again for you: a new order with the total of
 	one you may read (`orders:GetOrder`, then `orders:PlaceOrder`). While
@@ -575,13 +575,13 @@ An order.
 type Order {
 	id: UUID!
 	customerId: UUID!
+	status: OrderStatus!
+	placedAt: DateTime!
+	cancelledAt: DateTime
 	"""
 	The total, in cents.
 	"""
 	totalCents: Int!
-	status: OrderStatus!
-	placedAt: DateTime!
-	cancelledAt: DateTime
 }
 
 type OrderConnection {
@@ -596,7 +596,7 @@ type OrderConnection {
 	"""
 	A list of nodes.
 	"""
-	nodes: [Order!]!
+	nodes: [Order]!
 }
 
 """
@@ -606,7 +606,7 @@ type OrderEdge {
 	"""
 	The item at the end of the edge
 	"""
-	node: Order!
+	node: Order
 	"""
 	A cursor for use in pagination
 	"""
@@ -651,7 +651,7 @@ not used, rather than have the order placed for the caller.
 """
 input PlaceOrderInput {
 	"""
-	The total, in cents. Must be positive.
+	The total, in cents: from 1 to 2147483647, the largest `Int`.
 	"""
 	totalCents: Int!
 }

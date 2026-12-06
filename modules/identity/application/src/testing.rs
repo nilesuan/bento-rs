@@ -30,7 +30,8 @@ use uuid::Uuid;
 
 use crate::{
     AccountUseCases, AttemptLimits, IdentityPorts, IdentityUseCases, NewClientSecret,
-    ProviderPorts, ServiceAccountUseCases, Session, SessionSettings, SignInInput, SignUpInput,
+    ProviderPorts, ProviderSettings, ServiceAccountUseCases, Session, SessionSettings, SignInInput,
+    SignUpInput,
 };
 
 /// The password every test user signs up with.
@@ -650,17 +651,26 @@ pub struct ProviderHarness {
 }
 
 impl ProviderHarness {
+    /// With the default settings: only an address the provider says it has
+    /// confirmed is used.
     pub fn new() -> Self {
+        Self::with_settings(ProviderSettings::default())
+    }
+
+    pub fn with_settings(settings: ProviderSettings) -> Self {
         let now = SystemClock.now();
         let tokens = Arc::new(FakeExternalTokens::default());
         let identities = Arc::new(InMemoryExternalIdentityRepository::default());
         let users = Arc::new(Accounts::default());
-        let use_cases = IdentityUseCases::with_provider(&ProviderPorts {
-            tokens: tokens.clone(),
-            identities: identities.clone(),
-            accounts: users.clone(),
-            clock: Arc::new(FixedClock(now)),
-        });
+        let use_cases = IdentityUseCases::with_provider(
+            &ProviderPorts {
+                tokens: tokens.clone(),
+                identities: identities.clone(),
+                accounts: users.clone(),
+                clock: Arc::new(FixedClock(now)),
+            },
+            settings,
+        );
         Self {
             use_cases,
             tokens,
