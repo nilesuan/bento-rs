@@ -11,7 +11,8 @@ use crate::{ClaimedJob, DeadJob, JobId, QueuedJob};
 ///
 /// A worker claims due jobs, which leases each to it for one try, then
 /// completes the job or gives it back for another try. A job whose lease
-/// runs out first, because its worker stopped, is due again.
+/// runs out first, because its worker stopped, is due again. A job of a
+/// kind that the worker does not know is passed over: given back untried.
 ///
 /// Delivery is at least once. A job can run more than once: when it is
 /// pushed twice, when its worker is too slow and finishes after another
@@ -55,12 +56,27 @@ pub trait JobQueue: Send + Sync {
     async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError>;
 
     /// Gives the job back, due again at `run_at`, with the `error` of the
-    /// try that failed and the tries made so far.
+    /// try that failed and the tries made so far. A worker that knows its
+    /// kind has tried it, so it forgets when it was passed over.
     async fn retry(
         &self,
         job: &ClaimedJob,
         run_at: DateTime<Utc>,
         error: &str,
+    ) -> Result<(), AppError>;
+
+    /// Gives the job back untried, due again at `run_at`: a worker that does
+    /// not know its kind, such as an older release's during a rollout,
+    /// leaves it for one that does. The claim does not count as a try, the
+    /// job keeps the error of its last try, and it records `since`, when a
+    /// worker first passed it over, which the next claim reads back. As
+    /// with `retry`, a worker whose lease has run out changes nothing, or at
+    /// most has the job run once more.
+    async fn pass_over(
+        &self,
+        job: &ClaimedJob,
+        run_at: DateTime<Utc>,
+        since: DateTime<Utc>,
     ) -> Result<(), AppError>;
 }
 

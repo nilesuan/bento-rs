@@ -35,7 +35,8 @@ const RECEIVE_WAIT_SECS: i32 = 1;
 ///   message out since, which counts the tries whose worker stopped.
 /// - **Completing** deletes the message. **Giving a job back** sends it
 ///   again, with its tries, its error and its wait, then deletes the message
-///   it came in.
+///   it came in. **Passing it over** does the same, without the try that
+///   the claim counted.
 /// - **SQS delays a message 15 minutes at most.** A job due later arrives
 ///   early. It is sent again for the rest of its wait, which costs no try.
 /// - **A worker that is too late** may still delete the message, after a
@@ -228,7 +229,20 @@ impl JobQueue for SqsJobQueue {
     ) -> Result<(), AppError> {
         // Sent before the message is deleted: if this stops in between, the
         // job runs twice rather than never.
-        self.send(&Body::of(job.job(), run_at, Some(error))).await?;
+        self.send(&Body::retried(job.job(), run_at, error)).await?;
+        self.delete(job.lease().as_str()).await
+    }
+
+    async fn pass_over(
+        &self,
+        job: &ClaimedJob,
+        run_at: DateTime<Utc>,
+        since: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        // A new message, which SQS counts from nothing, without the try
+        // this claim counted. Sent first, as for a retry.
+        self.send(&Body::passed_over(job.job(), run_at, since))
+            .await?;
         self.delete(job.lease().as_str()).await
     }
 }

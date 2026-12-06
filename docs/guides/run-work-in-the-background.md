@@ -110,6 +110,13 @@ async fn remove_content(&self, file: &File) -> Result<(), AppError> {
 | each after | twice as long, up to 30 to 60 minutes | until the kind's last try |
 | the last, or one that can never succeed | | the job dies |
 
+### Kinds that only some releases know
+
+During a rollout, the workers of two releases share the queue, and after a rollback the older release runs alone. A worker that claims a job of a kind its release does not declare passes it over: it gives the job back untried, for a worker that knows the kind, due again after as long as workers have passed it over, from 15 seconds to 5 minutes. The first time, it logs a `WARN`. Once workers have passed a job over for a day, the next one keeps it as a dead job, with the error "for 24 hours, only workers that do not know the job kind … met it": retry it once a release that knows the kind runs ([ADR 0040](../adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)).
+
+- **A new kind** can be queued from the first instance of its release on: older workers leave its jobs to newer ones. Each time an older worker meets one first, it runs from 15 seconds to 5 minutes later.
+- **Remove a kind** from `JOBS` once no job of it waits. A job of it that is left, or that an older instance queues during the rollout, runs on the older workers while they run, and dies within about a day of the last of them stopping.
+
 ## Choosing the queue
 
 Jobs wait in Postgres unless told otherwise. Every queue passes the same contract, so choosing another changes nothing in the modules. Dead jobs, and the admin API, stay in Postgres whatever the queue.

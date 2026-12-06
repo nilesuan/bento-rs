@@ -41,6 +41,7 @@ pub struct QueuedJob {
     enqueued_at: DateTime<Utc>,
     last_error: Option<String>,
     trace: Option<String>,
+    passed_over_at: Option<DateTime<Utc>>,
 }
 
 impl QueuedJob {
@@ -64,6 +65,7 @@ impl QueuedJob {
             enqueued_at: now,
             last_error: None,
             trace,
+            passed_over_at: None,
         }
     }
 
@@ -79,6 +81,7 @@ impl QueuedJob {
             enqueued_at: dead.enqueued_at,
             last_error: None,
             trace: dead.trace.clone(),
+            passed_over_at: None,
         }
     }
 
@@ -92,6 +95,7 @@ impl QueuedJob {
         enqueued_at: DateTime<Utc>,
         last_error: Option<String>,
         trace: Option<String>,
+        passed_over_at: Option<DateTime<Utc>>,
     ) -> Self {
         Self {
             id,
@@ -102,6 +106,7 @@ impl QueuedJob {
             enqueued_at,
             last_error,
             trace,
+            passed_over_at,
         }
     }
 
@@ -141,6 +146,13 @@ impl QueuedJob {
     /// The trace that queued it.
     pub fn trace(&self) -> Option<&str> {
         self.trace.as_deref()
+    }
+
+    /// When a worker that does not know its kind first passed it over,
+    /// leaving it for one that does, if one has since its last try ended
+    /// ([`JobQueue::pass_over`](crate::JobQueue::pass_over)).
+    pub fn passed_over_at(&self) -> Option<DateTime<Utc>> {
+        self.passed_over_at
     }
 }
 
@@ -317,6 +329,22 @@ pub fn retry_delay(id: JobId, attempts: u32) -> TimeDelta {
     TimeDelta::milliseconds(full - cut)
 }
 
+/// How long workers that do not know a job's kind leave it for one that
+/// does, from the first time one of them passed it over: a day. Long enough
+/// to outlast a rollout, and a rollback until the newer release runs again.
+/// After that, the next worker to meet it keeps it as a dead job, where an
+/// admin sees it and can retry it once a worker that knows the kind runs.
+pub const UNKNOWN_KIND_PATIENCE: TimeDelta = TimeDelta::hours(24);
+
+/// How long a job waits after a worker that does not know its kind passes
+/// it over, `passed_over_for` after the first time one did: as long again,
+/// from 15 seconds to 5 minutes. A worker that knows the kind, during a
+/// rollout, finds it again soon; one that waits for a newer release, after
+/// a rollback, costs a claim every 5 minutes.
+pub fn pass_over_delay(passed_over_for: TimeDelta) -> TimeDelta {
+    passed_over_for.clamp(TimeDelta::seconds(15), TimeDelta::minutes(5))
+}
+
 /// A number from 0 to 1023, the same for the same id and try, and spread
 /// evenly across ids: the FNV-1a hash of both.
 fn spread(id: JobId, attempts: u32) -> i64 {
@@ -349,6 +377,16 @@ mod tests {
 
         assert_eq!(job.run_at(), at(0));
         assert_eq!((job.attempts(), job.last_error()), (0, None));
+        assert_eq!(job.passed_over_at(), None);
+    }
+
+    #[test]
+    fn a_job_passed_over_waits_as_long_again_from_fifteen_seconds_to_five_minutes() {
+        let wait = |seconds| pass_over_delay(TimeDelta::seconds(seconds)).num_seconds();
+
+        assert_eq!([wait(0), wait(15), wait(40), wait(300)], [15, 15, 40, 300]);
+        assert_eq!(wait(86_400), 300);
+        assert!(UNKNOWN_KIND_PATIENCE >= TimeDelta::hours(1));
     }
 
     #[test]
@@ -399,6 +437,7 @@ mod tests {
             Some("trace".to_owned()),
         );
         job.attempts = 3;
+        job.passed_over_at = Some(at(30));
 
         let dead = DeadJob::new(&job, 3, &"x".repeat(MAX_ERROR_CHARS + 10), at(90));
         let again = QueuedJob::retry_dead(&dead, at(120));
@@ -417,5 +456,10 @@ mod tests {
             (job.id(), 0, at(120))
         );
         assert_eq!((again.enqueued_at(), again.trace()), (at(0), Some("trace")));
+        assert_eq!(
+            again.passed_over_at(),
+            None,
+            "all its waits ahead of it too"
+        );
     }
 }
