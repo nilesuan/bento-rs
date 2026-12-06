@@ -137,6 +137,26 @@ async fn order_lookup_refuses_a_legacy_total_graphqls_int_cannot_hold() {
         retry["errors"][0]["extensions"]["reason"],
         "orders.already_cancelled"
     );
+    assert_eq!(
+        retry["data"],
+        Value::Null,
+        "left out, as any failed field: {retry}"
+    );
+
+    // Not asked for its total, the cancel answers the order.
+    let other = app.seed_order(&customer, i64::from(i32::MAX) + 1).await;
+    let without_total = app
+        .graphql_as(
+            &customer,
+            "mutation($id: UUID!) { cancelOrder(id: $id) { id status } }",
+            json!({ "id": other }),
+        )
+        .await;
+    assert!(without_total.get("errors").is_none(), "{without_total}");
+    assert_eq!(
+        without_total["data"]["cancelOrder"],
+        json!({ "id": other, "status": "CANCELLED" })
+    );
 }
 
 #[tokio::test]
