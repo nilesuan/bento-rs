@@ -300,13 +300,19 @@ impl DeadJobRepository for PgDeadJobRepository {
         Ok(deleted.rows_affected() == 1)
     }
 
-    async fn delete_died_before(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
-        // In the order of dead_jobs_died_idx. SKIP LOCKED: a retry or a
-        // death that holds a row keeps it until the next sweep.
+    async fn delete_died_before(
+        &self,
+        before: DateTime<Utc>,
+        kept: &[&str],
+        limit: u32,
+    ) -> Result<u64, AppError> {
+        // In the order of dead_jobs_died_idx, passing over the kinds kept
+        // before the limit counts. SKIP LOCKED: a retry or a death that
+        // holds a row keeps it until the next sweep.
         let deleted = sqlx::query(
             "WITH old AS ( \
                  SELECT id FROM jobs.dead_jobs \
-                 WHERE died_at < $1 \
+                 WHERE died_at < $1 AND kind <> ALL($3) \
                  ORDER BY died_at, id \
                  LIMIT $2 \
                  FOR UPDATE SKIP LOCKED \
@@ -315,6 +321,7 @@ impl DeadJobRepository for PgDeadJobRepository {
         )
         .bind(before)
         .bind(i64::from(limit))
+        .bind(kept)
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;

@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use files_domain::{BlobKey, BlobStore};
-use kernel::{AppError, Job, JobHandler};
+use files_domain::{BlobKey, BlobStore, File, jobs::DELETE_CONTENT};
+use kernel::{AppError, Job, JobHandler, NewJob};
 use serde::{Deserialize, Serialize};
 
 /// What a `files:DeleteContent` job carries: the key of the content to
@@ -10,6 +10,16 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ContentToDelete {
     pub key: String,
+}
+
+/// The `files:DeleteContent` job that removes `file`'s content.
+pub(crate) fn removal_of(file: &File) -> Result<NewJob, AppError> {
+    NewJob::new(
+        DELETE_CONTENT,
+        &ContentToDelete {
+            key: file.blob_key().to_string(),
+        },
+    )
 }
 
 /// Runs `files:DeleteContent` jobs, which [`DeleteFile`](crate::DeleteFile)

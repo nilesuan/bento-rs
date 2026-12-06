@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use access_application::{AccessGrantsService, AccessPorts, AccessUseCases};
 use access_domain::{
@@ -15,8 +15,9 @@ use files_application::FilesUseCases;
 use files_domain::{BlobStore, FileRepository};
 use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepository};
 use identity_application::{
-    AttemptLimits, IdentityPorts, IdentityUseCases, MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL,
-    ProviderPorts, ProviderSettings, ServiceAccountDirectoryService, SessionSettings,
+    AttemptLimits, EraseUserIdentity, IdentityPorts, IdentityStores, IdentityUseCases,
+    MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, ProviderPorts, ProviderSettings,
+    ServiceAccountDirectoryService, SessionSettings,
 };
 use identity_domain::{
     AttemptLimiter, ChangeLog as IdentityChangeLog, ClientSecretRepository, CredentialRepository,
@@ -49,7 +50,7 @@ use platform::{
     resources::Resources,
 };
 use sqlx::migrate::Migrator;
-use users_application::{UserDirectoryService, UserRegistryService, UsersUseCases};
+use users_application::{UserDirectoryService, UserErasers, UserRegistryService, UsersUseCases};
 use users_contracts::{UserDirectory, UserRegistry};
 use users_domain::UserRepository;
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
@@ -63,6 +64,43 @@ use crate::{
     },
     jobs::{Handlers, TracedJobs},
 };
+
+/// A step of the erasure, stopped once it has run for `budget`: one that
+/// stalls fails, as one that does not answer does, and the job takes the
+/// next step. Here, since the users module's inner layers have no timer.
+struct TimedEraser {
+    inner: Arc<dyn kernel::UserEraser>,
+    budget: std::time::Duration,
+}
+
+#[async_trait::async_trait]
+impl kernel::UserEraser for TimedEraser {
+    async fn erase_user(&self, user: &kernel::ErasedUser) -> Result<(), kernel::AppError> {
+        tokio::time::timeout(self.budget, self.inner.erase_user(user))
+            .await
+            .map_err(kernel::AppError::internal)?
+    }
+}
+
+/// Bounds each step of the erasure, so that one that stalls holds up no
+/// other: it fails, and the next try takes it again. The modules' erasers
+/// share half of `a_try` equally; the account's deletion, which comes
+/// first, gets as long as each of them, from the other half, which is also
+/// for queuing the last pass.
+fn bounded_erasure(
+    account: Arc<dyn kernel::UserEraser>,
+    erasers: UserErasers,
+    a_try: std::time::Duration,
+) -> anyhow::Result<(Arc<dyn kernel::UserEraser>, UserErasers)> {
+    let slots = u32::try_from(erasers.len())?.max(1);
+    let budget = a_try / 2 / slots;
+    let timed = |inner| Arc::new(TimedEraser { inner, budget }) as Arc<dyn kernel::UserEraser>;
+    let erasers = erasers
+        .into_iter()
+        .map(|(name, inner)| (name, timed(inner)))
+        .collect();
+    Ok((timed(account), erasers))
+}
 
 /// Every module's use cases, wired to concrete adapters.
 ///
@@ -139,7 +177,8 @@ pub fn feature_catalog() -> anyhow::Result<FeatureCatalog> {
 /// module with jobs: add its `jobs::JOBS` here, and its `job_handlers()` in
 /// `Modules::wire`.
 pub fn job_catalog() -> anyhow::Result<JobCatalog> {
-    JobCatalog::new(files_domain::jobs::JOBS.iter().copied())
+    let jobs = [files_domain::jobs::JOBS, users_domain::jobs::JOBS];
+    JobCatalog::new(jobs.into_iter().flatten().copied())
         .map_err(anyhow::Error::msg)
         .context("the modules' job declarations are inconsistent")
 }
@@ -152,6 +191,10 @@ pub struct Settings {
     pub authentication: Authentication,
     /// The web app that links in emails point to.
     pub web_url: String,
+    /// The longest a request may run (`APP_REQUEST_TIMEOUT_SECS`): the
+    /// erasure of a deleted user's data runs again once the requests that
+    /// were running have ended (ADR 0042).
+    pub request_timeout: Duration,
     /// Whether the process answers requests, and so checks tokens, as
     /// `bento serve` does: it then reaches an identity provider as it
     /// starts, and does not start while it cannot. One that checks none,
@@ -160,7 +203,8 @@ pub struct Settings {
     pub checks_tokens: bool,
     /// How long an email is kept once it was sent or given up on.
     pub email_retention: TimeDelta,
-    /// How long a dead job waits for an admin before it is forgotten.
+    /// How long a dead job waits for an admin before it is forgotten,
+    /// unless its kind is never swept.
     pub dead_job_retention: TimeDelta,
 }
 
@@ -261,6 +305,7 @@ impl Settings {
         Ok(Self {
             authentication,
             web_url: config.http.web_url.clone(),
+            request_timeout: config.http.request_timeout,
             checks_tokens: true,
             email_retention: retention(config.mail.retention),
             dead_job_retention: retention(config.jobs.dead_retention),
@@ -281,6 +326,7 @@ impl Settings {
                 jwt_issuer: "bento".to_owned(),
             },
             web_url: "http://localhost:3000".to_owned(),
+            request_timeout: Duration::from_secs(30),
             checks_tokens: true,
             email_retention: TimeDelta::days(30),
             dead_job_retention: TimeDelta::days(90),
@@ -415,22 +461,30 @@ impl Modules {
     /// and for trying the API without a database. Every email goes to
     /// `email` once delivered.
     pub async fn in_memory(email: Arc<dyn EmailSender>, clock: Arc<dyn Clock>) -> Self {
-        Self::in_memory_with(&Settings::for_tests(), email, clock)
-            .await
-            .expect("the in-memory modules start")
+        Self::in_memory_with(
+            &Settings::for_tests(),
+            email,
+            Arc::new(InMemoryBlobStore::default()),
+            clock,
+        )
+        .await
+        .expect("the in-memory modules start")
     }
 
-    /// Everything in memory, as [`Modules::in_memory`], with `settings`,
-    /// such as an identity provider's. Fails if the provider cannot be
-    /// reached, unless the settings check no tokens.
+    /// Everything in memory but file contents, which `blobs` keeps, as
+    /// [`Modules::in_memory`], with `settings`, such as an identity
+    /// provider's. Fails if the provider cannot be reached, unless the
+    /// settings check no tokens.
     pub async fn in_memory_with(
         settings: &Settings,
         email: Arc<dyn EmailSender>,
+        blobs: Arc<dyn BlobStore>,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Self> {
         Self::in_memory_with_orders(
             settings,
             email,
+            blobs,
             clock,
             Arc::new(InMemoryOrderRepository::default()),
         )
@@ -441,6 +495,7 @@ impl Modules {
     pub async fn in_memory_with_orders(
         settings: &Settings,
         email: Arc<dyn EmailSender>,
+        blobs: Arc<dyn BlobStore>,
         clock: Arc<dyn Clock>,
         orders: Arc<dyn OrderRepository>,
     ) -> anyhow::Result<Self> {
@@ -453,7 +508,7 @@ impl Modules {
             orders,
             orders_cache: Arc::new(MemoryCache::default()),
             files: Arc::new(InMemoryFileRepository::default()),
-            blobs: Arc::new(InMemoryBlobStore::default()),
+            blobs,
             features: Arc::new(InMemoryFeatureStore::default()),
             notifications: Arc::new(InMemoryNotificationRepository::default()),
             email,
@@ -585,8 +640,14 @@ impl Modules {
         );
         let flags: Arc<dyn FeatureFlags> = features.flags.clone();
 
-        // users
-        let users = UsersUseCases::new(authorizer.clone(), adapters.users, clock.clone());
+        // users: deleting one queues a job that erases their data in every
+        // module, through the erasers collected below.
+        let users = UsersUseCases::new(
+            authorizer.clone(),
+            adapters.users,
+            queue.clone(),
+            clock.clone(),
+        );
         let user_registry: Arc<dyn UserRegistry> =
             Arc::new(UserRegistryService::new(users.register_user.clone()));
 
@@ -613,17 +674,27 @@ impl Modules {
             queue,
             clock.clone(),
         );
-        let mut job_handlers = Handlers::default();
-        job_handlers.add(files.job_handlers())?;
-        job_handlers.check(&jobs.catalog)?;
 
         // identity: its accounts are the users module's users, its emails
         // go to the notifications module's outbox, and a deleted service
         // account's grants are taken away by the access module, through
         // bridges. It keeps the accounts, or an identity provider does.
-        let grants = Arc::new(AccessPrincipalGrants::new(Arc::new(
-            AccessGrantsService::new(adapters.grants),
-        )));
+        let access_grants = Arc::new(AccessGrantsService::new(adapters.grants, clock.clone()));
+        let grants = Arc::new(AccessPrincipalGrants::new(access_grants.clone()));
+        // What identity keeps about a user, under either way of keeping
+        // the accounts: a project may have moved from one to the other.
+        // Its revocation outlasts a token that a refresh under way when the
+        // account goes may still issue, within the request timeout.
+        let identity_eraser = Arc::new(EraseUserIdentity::new(
+            IdentityStores {
+                credentials: adapters.credentials.clone(),
+                refresh_tokens: adapters.refresh_tokens.clone(),
+                one_time_tokens: adapters.one_time_tokens.clone(),
+                external_identities: adapters.external_identities.clone(),
+                revoked_tokens: adapters.revoked_tokens.clone(),
+            },
+            settings.request_timeout,
+        ));
         let accounts = Arc::new(UsersAccounts::new(user_directory.clone(), user_registry));
         let identity = match &settings.authentication {
             Authentication::Builtin {
@@ -694,6 +765,32 @@ impl Modules {
                 )
             }
         };
+
+        // A deleted user's data is erased by every module that holds some,
+        // in this order: identity first, so that their tokens stop before
+        // the rest is erased (ADR 0042). Adding a module that keeps data
+        // about users: add its user_eraser() here.
+        let erasers: UserErasers = vec![
+            ("identity", identity_eraser),
+            ("access", access_grants),
+            ("features", features.user_eraser()),
+            ("orders", orders.user_eraser()),
+            ("files", files.user_eraser()),
+            ("notifications", notifications.user_eraser()),
+        ];
+        // Each step, the account's deletion included, gets a share of a try.
+        let (account, erasers) = bounded_erasure(
+            users.account_eraser(),
+            erasers,
+            users_domain::jobs::ERASE_USER_DATA.timeout(),
+        )?;
+        // The erasure runs again once whatever was running when the account
+        // went has ended: the longest request, or the longest try of a job.
+        let longest_run = settings.request_timeout.max(jobs.catalog.longest_timeout());
+        let mut job_handlers = Handlers::default();
+        job_handlers.add(files.job_handlers())?;
+        job_handlers.add(users.job_handlers(account, erasers, longest_run))?;
+        job_handlers.check(&jobs.catalog)?;
 
         Ok(Self {
             users,
@@ -768,6 +865,76 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// A step of the erasure that never returns.
+    struct Stalled;
+
+    #[async_trait::async_trait]
+    impl kernel::UserEraser for Stalled {
+        async fn erase_user(&self, _: &kernel::ErasedUser) -> Result<(), kernel::AppError> {
+            std::future::pending().await
+        }
+    }
+
+    /// Runs a first pass of the erasure with steps bounded as `wire` bounds
+    /// them, in a try of 20 milliseconds, and returns how it ended.
+    async fn erase_with(
+        account: Arc<dyn kernel::UserEraser>,
+        erasers: UserErasers,
+    ) -> Result<(), kernel::AppError> {
+        use kernel::{Job, JobHandler};
+        let (account, erasers) =
+            bounded_erasure(account, erasers, Duration::from_millis(20)).unwrap();
+        let handler = users_application::EraseUserData::new(
+            account,
+            Arc::new(kernel::testing::FakeJobs::new()),
+            Arc::new(kernel::SystemClock),
+            erasers,
+            Duration::from_secs(60),
+        );
+        let id = uuid::Uuid::now_v7();
+        let job = Job::new(
+            id,
+            users_domain::jobs::ERASE_USER_DATA,
+            format!(
+                r#"{{"userId":"{id}","email":"ada@example.com","deletedAt":"2026-01-01T00:00:00Z"}}"#
+            ),
+            1,
+            chrono::Utc::now(),
+        );
+        tokio::time::timeout(Duration::from_secs(2), handler.handle(&job))
+            .await
+            .expect("job did not stall")
+    }
+
+    #[tokio::test]
+    async fn a_stalled_eraser_releases_the_job_to_run_the_next_module() {
+        let next = Arc::new(kernel::testing::FakeUserEraser::new());
+        let account =
+            users_application::EraseAccount::new(Arc::new(InMemoryUserRepository::default()));
+
+        let err = erase_with(
+            Arc::new(account),
+            vec![("stalled", Arc::new(Stalled)), ("next", next.clone())],
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.kind(), kernel::ErrorKind::Internal);
+        assert_eq!(next.erased().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_account_deletion_releases_the_job_to_run_the_modules() {
+        let modules = Arc::new(kernel::testing::FakeUserEraser::new());
+
+        let err = erase_with(Arc::new(Stalled), vec![("orders", modules.clone())])
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), kernel::ErrorKind::Internal);
+        assert_eq!(modules.erased().len(), 1, "the modules erase all the same");
+    }
 
     #[test]
     fn an_access_token_may_live_an_hour_at_most() {

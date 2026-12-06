@@ -253,6 +253,10 @@ mod tests {
         async fn delete(&self, _: FileId) -> Result<(), AppError> {
             Ok(())
         }
+
+        async fn some_of_owner(&self, _: OwnerId, _: u32) -> Result<Vec<File>, AppError> {
+            Ok(Vec::new())
+        }
     }
 
     #[tokio::test]

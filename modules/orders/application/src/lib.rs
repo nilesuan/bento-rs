@@ -1,6 +1,8 @@
-//! Orders use cases, one file each.
+//! Orders use cases, one file each, and [`EraseCustomerOrders`], which
+//! erases a deleted user's orders.
 
 mod cancel_order;
+mod erase_customer;
 mod get_order;
 mod list_customer_orders;
 mod place_order;
@@ -9,10 +11,11 @@ mod view;
 
 use std::sync::Arc;
 
-use kernel::{Authorizer, Clock, FeatureFlags};
+use kernel::{Authorizer, Clock, FeatureFlags, UserEraser};
 use orders_domain::{CustomerDirectory, OrderRepository};
 
 pub use cancel_order::CancelOrder;
+pub use erase_customer::EraseCustomerOrders;
 pub use get_order::GetOrder;
 pub use list_customer_orders::ListCustomerOrders;
 /// Re-exported so transports can map it without depending on the domain.
@@ -30,6 +33,7 @@ pub struct OrdersUseCases {
     pub cancel_order: CancelOrder,
     /// Behind the `orders:Reorder` feature.
     pub reorder: Reorder,
+    erase_customer_orders: EraseCustomerOrders,
 }
 
 impl OrdersUseCases {
@@ -51,8 +55,15 @@ impl OrdersUseCases {
             place_order,
             get_order,
             list_customer_orders: ListCustomerOrders::new(authorizer.clone(), orders.clone()),
-            cancel_order: CancelOrder::new(authorizer, orders, clock),
+            cancel_order: CancelOrder::new(authorizer, orders.clone(), clock),
+            erase_customer_orders: EraseCustomerOrders::new(orders),
         }
+    }
+
+    /// What erases a deleted user's data in the module: `server` gives it
+    /// to the users module (ADR 0042).
+    pub fn user_eraser(&self) -> Arc<dyn UserEraser> {
+        Arc::new(self.erase_customer_orders.clone())
     }
 }
 

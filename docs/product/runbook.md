@@ -94,13 +94,13 @@ AUTH=$(mktemp) && printf 'authorization: Bearer %s\n' "$TOKEN" > "$AUTH" && unse
 
 ### RB-05 Handle dead jobs
 
-**Use** on "the job died; an admin can retry it", or RB-03 step 7, with an admin's token or `JobsFullAccess`. In 0.1.0 the only kind is `files:DeleteContent`, whose payload is `{"key": "<key>"}`. NOT RUN: the API is tested in memory ([`jobs.rs`](../../server/tests/api/jobs.rs)).
+**Use** on "the job died; an admin can retry it", or RB-03 step 7, with an admin's token or `JobsFullAccess`. In 0.1.0 the kinds are `files:DeleteContent`, whose payload is `{"key": "<key>"}`; `users:EraseUserData`, which erases a deleted user's data, whose payload holds their id, their address and when they were deleted, and on its last pass `lastPassAt` ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)); and `files:EraseOwnerFiles`, which deletes the next files of a deleted user, whose payload is their id. NOT RUN: the API is tested in memory ([`jobs.rs`](../../server/tests/api/jobs.rs)).
 
 1. List them, newest first: `curl -s "$API/api/v1/jobs/dead?limit=20" -H @"$AUTH" | jq`, with `&kind=<kind>` or `&after=<nextCursor>`.
 2. Inspect one: `curl -s "$API/api/v1/jobs/dead/<id>" -H @"$AUTH" | jq` shows its payload, attempts and `error`. A 404 with `jobs.not_found`: it was retried or deleted already.
 3. Fix the cause first: RB-07, a setting, or a defect.
 4. Retry: `curl -s -o /dev/null -w '%{http_code}\n' -X POST "$API/api/v1/jobs/dead/<id>/retry" -H @"$AUTH"` prints 202, and the job has all its tries again. A 500: the queue did not take it (RB-07). A 409 with `jobs.kind_not_declared`: the instance that answered runs a release that does not declare the kind, and the job stays dead; retry once a release that declares it serves `$API`.
-5. Or delete a job that must never run: `curl -s -o /dev/null -w '%{http_code}\n' -X DELETE "$API/api/v1/jobs/dead/<id>" -H @"$AUTH"` prints 204, for good. For `files:DeleteContent`, remove the key from the store first ([KI-07](known-issues.md)).
+5. Or delete a job that must never run: `curl -s -o /dev/null -w '%{http_code}\n' -X DELETE "$API/api/v1/jobs/dead/<id>" -H @"$AUTH"` prints 204, for good. For `files:DeleteContent`, remove the key from the store first ([KI-07](known-issues.md)). Deleting a `users:EraseUserData` or `files:EraseOwnerFiles` job leaves what it had left to erase: retry it instead, once the cause is fixed. Those two wait for you however long that takes; the sweep deletes the others `JOBS_DEAD_RETENTION_DAYS` after they died, a `files:DeleteContent` job with the only record of its key.
 
 A job that died because "for 24 hours, workers that do not know the job kind … passed it over" waited a day for a release that knows its kind, as after a rollback, or after its kind was removed: delete it if no release will process it. A job that died because "no module declares the job kind … any more" was claimed by a worker from before #36. For either reason, retry only when at least one worker and the release where `$API` answers declare the kind, and every worker that can claim the retried job either declares it or passes unknown kinds over. Stop or isolate any incompatible pre-#36 worker first. The API can still return step 4's 409 if its release does not declare the kind.
 
@@ -167,7 +167,7 @@ For `AUTH_JWT_SECRET`, restart the instances in quick succession. Clients refres
 **Use** for a planned change, never during an outage. Neither change moves what the old adapter holds ([swapping an adapter](../architecture.md#swapping-an-adapter)). NOT RUN.
 
 The queue:
-1. Set up the new queue. [SQS](../guides/run-work-in-the-background.md#sqs): a standard queue, and any `maxReceiveCount` above 10. [RabbitMQ](../guides/run-work-in-the-background.md#rabbitmq): 4.4 or later, a delivery limit above 10, and a consumer timeout longer than the longest lease.
+1. Set up the new queue. [SQS](../guides/run-work-in-the-background.md#sqs): a standard queue, and any `maxReceiveCount` above 20, the most tries of any kind of job (`users:EraseUserData`'s). [RabbitMQ](../guides/run-work-in-the-background.md#rabbitmq): 4.4 or later, a delivery limit above 20, and a consumer timeout longer than the longest lease.
 2. Start one drain worker, with the old settings and the command `work`.
 3. Give every C-SERVE and C-WORK the new settings, and restart them.
 4. Wait until the old queue is empty: `SELECT count(*) FROM jobs.jobs;`, `aws sqs get-queue-attributes --queue-url <url> --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible ApproximateNumberOfMessagesDelayed`, or `rabbitmqctl list_queues -p <vhost> name messages`. SQS's counts are approximate, and lag about a minute behind: go on only once all three have read 0 on every check, a minute apart, for five minutes. A failing job can take about two hours of waits.

@@ -11,11 +11,11 @@ publish.workspace = true
 [dependencies]
 kernel.workspace = true
 orders-domain.workspace = true
+async-trait.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 kernel = { workspace = true, features = ["testing"] }
 orders-infrastructure.workspace = true
 tokio.workspace = true

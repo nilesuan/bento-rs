@@ -21,6 +21,10 @@ pub trait OrderRepository: Send + Sync {
         customer_id: CustomerId,
         page: PageRequest,
     ) -> Result<Page<Order>, AppError>;
+
+    /// Deletes every order of the customer, whatever its status: the
+    /// customer was deleted. Returns how many there were.
+    async fn delete_by_customer(&self, customer_id: CustomerId) -> Result<u64, AppError>;
 }
 
 /// Tells the orders module whether a customer exists.

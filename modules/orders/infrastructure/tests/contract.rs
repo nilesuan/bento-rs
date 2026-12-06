@@ -30,6 +30,7 @@ mod orders {
             pages_through_a_customers_orders_both_ways,
             a_new_order_does_not_move_the_next_page,
             updating_a_missing_order_is_not_found,
+            deleting_a_customers_orders_leaves_the_others,
         ];
 
         #[tokio::test]
@@ -179,6 +180,34 @@ mod orders {
 
         let second = orders.list_by_customer(ada, next).await.expect("list");
         assert_eq!(second.items(), &all[2..4]);
+    }
+
+    async fn deleting_a_customers_orders_leaves_the_others(orders: &dyn OrderRepository) {
+        let (ada, bob) = (customer(), customer());
+        let now = SystemClock.now();
+        let placed = Order::place(ada, 1_000, now).expect("valid");
+        let mut cancelled = Order::place(ada, 2_000, now).expect("valid");
+        let bobs = Order::place(bob, 3_000, now).expect("valid");
+        for order in [&placed, &cancelled, &bobs] {
+            orders.insert(order).await.expect("insert");
+        }
+        cancelled.cancel(now).expect("cancel");
+        orders.update(&cancelled).await.expect("update");
+
+        assert_eq!(orders.delete_by_customer(ada).await.expect("delete"), 2);
+        assert_eq!(
+            orders.delete_by_customer(ada).await.expect("delete again"),
+            0,
+            "deleting twice changes nothing"
+        );
+
+        for order in [&placed, &cancelled] {
+            assert_eq!(orders.find_by_id(order.id()).await.expect("find"), None);
+        }
+        assert_eq!(
+            orders.find_by_id(bobs.id()).await.expect("find"),
+            Some(bobs)
+        );
     }
 
     async fn updating_a_missing_order_is_not_found(orders: &dyn OrderRepository) {

@@ -11,6 +11,7 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
 };
 use chrono::{DateTime, TimeDelta, Utc};
+use files_infrastructure::InMemoryBlobStore;
 use http_body_util::BodyExt;
 use identity_application::{AttemptLimits, ProviderSettings};
 use identity_infrastructure::testing::FakeProvider;
@@ -47,9 +48,11 @@ pub struct TestApp {
     /// Every email delivered so far, oldest first.
     sent: Mutex<Vec<Email>>,
     clock: Arc<TestClock>,
+    blobs: InMemoryBlobStore,
 }
 
-/// The app's clock: the real time, moved forward as far as a test asks.
+/// The app's clock: the real time, moved forward as far as a test asks
+/// ([`TestApp::advance`]).
 #[derive(Debug, Default)]
 struct TestClock(Mutex<TimeDelta>);
 
@@ -177,24 +180,28 @@ impl TestApp {
             .iter()
             .map(|origin| HeaderValue::from_str(origin).expect("an origin"))
             .collect();
-        Self::build(&Settings::for_tests(), request_timeout, origins).await
+        let settings = Settings {
+            request_timeout,
+            ..Settings::for_tests()
+        };
+        Self::build(&settings, origins).await
     }
 
     async fn with_settings(settings: &Settings) -> Self {
-        Self::build(settings, Duration::from_secs(30), Vec::new()).await
+        Self::build(settings, Vec::new()).await
     }
 
-    async fn build(
-        settings: &Settings,
-        request_timeout: Duration,
-        cors_allowed_origins: Vec<HeaderValue>,
-    ) -> Self {
+    /// The app, whose requests time out after `settings.request_timeout`,
+    /// as the erasure of a deleted user's data expects.
+    async fn build(settings: &Settings, cors_allowed_origins: Vec<HeaderValue>) -> Self {
         let mailbox = InMemoryMailbox::default();
         let clock = Arc::new(TestClock::default());
+        let blobs = InMemoryBlobStore::default();
         let orders = Arc::new(InMemoryOrderRepository::default());
         let modules = Modules::in_memory_with_orders(
             settings,
             Arc::new(mailbox.clone()),
+            Arc::new(blobs.clone()),
             clock.clone(),
             orders.clone(),
         )
@@ -204,7 +211,7 @@ impl TestApp {
         let router = App {
             modules: modules.clone(),
             health: health.clone(),
-            request_timeout,
+            request_timeout: settings.request_timeout,
             client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
             max_upload_bytes: MAX_UPLOAD_BYTES,
             cors_allowed_origins,
@@ -218,7 +225,14 @@ impl TestApp {
             orders,
             sent: Mutex::default(),
             clock,
+            blobs,
         }
+    }
+
+    /// The modules, to do what a request that is still running would, past
+    /// the checks it made when it began.
+    pub fn modules(&self) -> &Modules {
+        &self.modules
     }
 
     /// Begins to stop, as `bento serve` does on SIGTERM, for as long as the
@@ -243,10 +257,16 @@ impl TestApp {
         id.as_uuid()
     }
 
-    /// Moves the app's clock `by` further into the future. Access tokens
-    /// issued before may expire: sign in again.
+    /// Moves the app's clock `by` further into the future, as time passing
+    /// would: jobs that wait until then are due. Access tokens issued
+    /// before may expire: sign in again.
     pub fn advance(&self, by: TimeDelta) {
         *self.clock.0.lock().unwrap_or_else(PoisonError::into_inner) += by;
+    }
+
+    /// Whether no file's content is stored.
+    pub fn no_file_content(&self) -> bool {
+        self.blobs.is_empty()
     }
 
     /// Deletes what is kept past its retention period, as the server's

@@ -49,4 +49,11 @@ impl UserRepository for InMemoryUserRepository {
             .read(users.iter(), |user| crate::postgres::sort_key(user))?
             .map(User::clone))
     }
+
+    async fn delete(&self, id: UserId) -> Result<bool, AppError> {
+        let mut users = self.users.write().unwrap_or_else(PoisonError::into_inner);
+        let before = users.len();
+        users.retain(|user| user.id() != id);
+        Ok(users.len() < before)
+    }
 }

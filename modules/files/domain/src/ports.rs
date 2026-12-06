@@ -26,6 +26,11 @@ pub trait FileRepository: Send + Sync {
     /// Deletes a file's record. Fails with
     /// [`FileError::NotFound`](crate::FileError::NotFound) if there is none.
     async fn delete(&self, id: FileId) -> Result<(), AppError>;
+
+    /// Up to `limit` of the owner's files, in no set order, read from the
+    /// writer: for erasing them, which must miss none that a replica has
+    /// not seen yet.
+    async fn some_of_owner(&self, owner_id: OwnerId, limit: u32) -> Result<Vec<File>, AppError>;
 }
 
 /// Where file contents are kept: in a directory, in an S3 bucket, or in

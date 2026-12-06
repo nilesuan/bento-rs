@@ -23,8 +23,9 @@ pub enum Author {
     Anonymous,
     User(Uuid),
     ServiceAccount(Uuid),
-    /// The server itself: installing the built-ins at startup, or a command
-    /// such as `bento grant-role`.
+    /// The server itself: installing the built-ins at startup, a command
+    /// such as `bento grant-role`, or a job, such as the erasure of a
+    /// deleted user's data.
     System,
 }
 

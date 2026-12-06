@@ -221,6 +221,10 @@ mod tests {
         async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError> {
             self.inner.list(page).await
         }
+
+        async fn delete(&self, id: UserId) -> Result<bool, AppError> {
+            self.inner.delete(id).await
+        }
     }
 
     #[tokio::test]

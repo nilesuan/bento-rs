@@ -24,7 +24,7 @@ pub const UPDATE_USER: Action = Action::new("users:UpdateUser");
 ```rust
 pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
     module: "users",
-    actions: &[GET_USER, LIST_USERS, UPDATE_USER],
+    actions: &[GET_USER, LIST_USERS, DELETE_USER, UPDATE_USER],
     // ...
 ```
 
@@ -271,8 +271,8 @@ pub struct UsersUseCases {
     pub rename_user: RenameUser,
 }
 
-// in UsersUseCases::new, above `list_users`, which takes `authorizer` and
-// `users` themselves:
+// in UsersUseCases::new, above `delete_user`, which takes `authorizer`
+// itself:
 rename_user: RenameUser::new(authorizer.clone(), users.clone()),
 ```
 
@@ -296,7 +296,7 @@ Add `Deserialize` to the file's `serde` import if it is not there yet.
 Route and handler in `modules/users/api/src/rest.rs`, importing `crate::dto::RenameUserRequest` and `users_application::RenameUserInput`:
 
 ```rust
-.route("/api/v1/users/{id}", get(get_user).patch(rename_user))
+.route("/api/v1/users/{id}", get(get_user).patch(rename_user).delete(delete_user))
 ```
 
 ```rust
@@ -315,22 +315,13 @@ async fn rename_user(
 }
 ```
 
-The users module has no mutations yet, so `modules/users/api/src/graphql.rs` gets a `UsersMutation`, importing `users_application::RenameUserInput`:
+Add the field to `UsersMutation` in `modules/users/api/src/graphql.rs`, beside `delete_user`, importing `users_application::RenameUserInput`:
 
 ```rust
-/// The users fields of the GraphQL `Mutation` root.
-pub struct UsersMutation {
-    use_cases: UsersUseCases,
-}
-
-impl UsersMutation {
-    pub fn new(use_cases: UsersUseCases) -> Self {
-        Self { use_cases }
-    }
-}
-
 #[Object]
 impl UsersMutation {
+    // ... delete_user
+
     /// Changes a user's display name. Needs `users:UpdateUser`: by default,
     /// on yourself.
     async fn rename_user(&self, ctx: &Context<'_>, id: Uuid, name: String) -> Result<UserDto> {
@@ -347,24 +338,15 @@ impl UsersMutation {
 
 Renaming is cheap. A field whose use case hashes or checks a password, or sends an email, would also take `#[graphql(guard = "Costly")]` (from `web`), so that one HTTP request runs only one such field, however many aliases or batched operations ask for it.
 
-Export it from `modules/users/api/src/lib.rs` (`pub use graphql::{UsersMutation, UsersQuery};`), then add it to the `Mutation` root in `server/src/graphql.rs`, importing `users_api::UsersMutation`:
+`UsersMutation` is already in the `Mutation` root, in `server/src/graphql.rs`. A module's first mutation needs its own object there, as each module's is:
 
 ```rust
 pub struct Mutation(
     IdentityMutation,
     UsersMutation,
     OrdersMutation,
-    AccessMutation,
+    // ...
 );
-```
-
-```rust
-Mutation(
-    IdentityMutation::new(modules.identity.clone()),
-    UsersMutation::new(modules.users.clone()),
-    OrdersMutation::new(modules.orders.clone()),
-    AccessMutation::new(modules.access.clone()),
-),
 ```
 
 ## 6. End-to-end tests

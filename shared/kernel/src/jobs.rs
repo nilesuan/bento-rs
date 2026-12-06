@@ -30,6 +30,7 @@ pub struct JobKind {
     name: &'static str,
     max_attempts: u32,
     timeout: Duration,
+    never_swept: bool,
 }
 
 impl JobKind {
@@ -43,6 +44,7 @@ impl JobKind {
             name,
             max_attempts: Self::DEFAULT_MAX_ATTEMPTS,
             timeout: Self::DEFAULT_TIMEOUT,
+            never_swept: false,
         }
     }
 
@@ -61,6 +63,19 @@ impl JobKind {
         Self { timeout, ..self }
     }
 
+    /// The same kind, whose dead jobs the sweep of old dead jobs passes
+    /// over: each waits for an admin to retry or delete it, however long
+    /// that takes, where others are deleted `JOBS_DEAD_RETENTION_DAYS`
+    /// after they died. For a job that is all that is left to finish what
+    /// must be finished, such as erasing a deleted user's data.
+    #[must_use]
+    pub const fn never_swept(self) -> Self {
+        Self {
+            never_swept: true,
+            ..self
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         self.name
     }
@@ -71,6 +86,12 @@ impl JobKind {
 
     pub const fn timeout(self) -> Duration {
         self.timeout
+    }
+
+    /// Whether its dead jobs wait for an admin however long that takes
+    /// ([`never_swept`](Self::never_swept)).
+    pub const fn is_never_swept(self) -> bool {
+        self.never_swept
     }
 }
 
@@ -240,6 +261,10 @@ mod tests {
         assert_eq!((slow.max_attempts(), slow.timeout().as_secs()), (3, 300));
         assert_eq!(DELETE_CONTENT.with_max_attempts(0).max_attempts(), 1);
         assert_eq!(slow.to_string(), "files:DeleteContent");
+        assert!(!DELETE_CONTENT.is_never_swept());
+        let kept = slow.never_swept();
+        assert!(kept.is_never_swept());
+        assert_eq!((kept.max_attempts(), kept.timeout().as_secs()), (3, 300));
     }
 
     #[test]

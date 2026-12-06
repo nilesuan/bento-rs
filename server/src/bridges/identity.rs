@@ -79,6 +79,7 @@ impl EmailOutbox for NotificationsEmailOutbox {
     async fn send(&self, email: OutgoingEmail) -> Result<(), AppError> {
         self.notifier
             .send_email(EmailMessage {
+                account_id: Some(email.account_id),
                 to: email.to,
                 subject: email.subject,
                 body: email.body,
@@ -188,9 +189,11 @@ mod tests {
         let notifications = Arc::new(InMemoryNotificationRepository::default());
         let queue_email = QueueEmail::new(notifications.clone(), Arc::new(SystemClock));
         let outbox = NotificationsEmailOutbox::new(Arc::new(NotifierService::new(queue_email)));
+        let ada = Uuid::now_v7();
 
         outbox
             .send(OutgoingEmail {
+                account_id: ada,
                 to: "ada@example.com".to_owned(),
                 subject: "Confirm your email address".to_owned(),
                 body: "Hi Ada".to_owned(),
@@ -201,6 +204,7 @@ mod tests {
         let queued = notifications.all();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].status(), NotificationStatus::Pending);
+        assert_eq!(queued[0].account_id(), Some(ada), "the account it is about");
         let Message::Email(email) = queued[0].message();
         assert_eq!(email.to().as_str(), "ada@example.com");
         assert_eq!(email.subject().as_str(), "Confirm your email address");
@@ -238,8 +242,10 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let grants =
-            AccessPrincipalGrants::new(Arc::new(AccessGrantsService::new(Arc::new(store.clone()))));
+        let grants = AccessPrincipalGrants::new(Arc::new(AccessGrantsService::new(
+            Arc::new(store.clone()),
+            Arc::new(SystemClock),
+        )));
         let deleted = Change::new(
             &Actor::user(Uuid::now_v7()),
             identity_domain::authorization::DELETE_SERVICE_ACCOUNT,

@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use kernel::AppError;
 use notifications_domain::{
-    Email, EmailAddress, Message, Notification, NotificationId, NotificationRepository,
-    NotificationStatus, Subject,
+    DeliveryHold, Email, EmailAddress, Message, Notification, NotificationId,
+    NotificationRepository, NotificationStatus, Subject,
 };
 use platform::database::Database;
 use uuid::Uuid;
@@ -26,7 +26,7 @@ impl PgNotificationRepository {
 macro_rules! columns {
     () => {
         "id, channel, recipient, subject, body, status, attempts, last_error, \
-         created_at, next_attempt_at, sent_at"
+         created_at, next_attempt_at, sent_at, account_id"
     };
 }
 
@@ -43,6 +43,7 @@ struct NotificationRow {
     created_at: DateTime<Utc>,
     next_attempt_at: DateTime<Utc>,
     sent_at: Option<DateTime<Utc>>,
+    account_id: Option<Uuid>,
 }
 
 impl NotificationRow {
@@ -75,7 +76,8 @@ impl NotificationRow {
             self.created_at,
             self.next_attempt_at,
             self.sent_at,
-        ))
+        )
+        .for_account(self.account_id))
     }
 }
 
@@ -98,7 +100,7 @@ impl NotificationRepository for PgNotificationRepository {
         sqlx::query(concat!(
             "INSERT INTO notifications.notifications (",
             columns!(),
-            ") VALUES ($1, 'email', $2, $3, $4, $5, $6, $7, $8, $9, $10)"
+            ") VALUES ($1, 'email', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"
         ))
         .bind(notification.id().as_uuid())
         .bind(email.to().as_str())
@@ -110,6 +112,7 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(notification.created_at())
         .bind(notification.next_attempt_at())
         .bind(notification.sent_at())
+        .bind(notification.account_id())
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
@@ -216,6 +219,56 @@ impl NotificationRepository for PgNotificationRepository {
         .await
         .map_err(AppError::internal)?;
         Ok(result.rows_affected() == 1)
+    }
+
+    async fn hold_claimed(
+        &self,
+        id: NotificationId,
+        lease_until: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DeliveryHold>, AppError> {
+        // FOR UPDATE: a deletion that holds the row is waited for, and then
+        // the row is gone. The lock lasts as long as the transaction, which
+        // the hold is: a deletion of the row waits until the worker drops
+        // it, after the send. Dropped, the transaction rolls back, which
+        // lets go of the row as its connection goes back to the pool.
+        let mut held = self.db.writer().begin().await.map_err(AppError::internal)?;
+        let claimed = sqlx::query(
+            "SELECT 1 FROM notifications.notifications \
+             WHERE id = $1 AND status = 'pending' AND next_attempt_at = $2 \
+               AND next_attempt_at > GREATEST($3, clock_timestamp()) \
+             FOR UPDATE",
+        )
+        .bind(id.as_uuid())
+        .bind(lease_until)
+        .bind(now)
+        .fetch_optional(&mut *held)
+        .await
+        .map_err(AppError::internal)?;
+        Ok(claimed.map(|_| Box::new(held) as DeliveryHold))
+    }
+
+    async fn delete_addressed_to(
+        &self,
+        account_id: Uuid,
+        address: &str,
+        until: DateTime<Utc>,
+    ) -> Result<u64, AppError> {
+        // On notifications_account_idx and notifications_recipient_idx. Only
+        // emails have an address.
+        let result = sqlx::query(
+            "DELETE FROM notifications.notifications \
+             WHERE channel = 'email' \
+               AND (account_id = $3 \
+                    OR (account_id IS NULL AND lower(recipient) = lower($1) AND created_at <= $2))",
+        )
+        .bind(address)
+        .bind(until)
+        .bind(account_id)
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(result.rows_affected())
     }
 
     async fn delete_settled(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {

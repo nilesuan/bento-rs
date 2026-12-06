@@ -61,6 +61,7 @@ impl IdentityMailer for EmailIdentityMailer {
         );
         self.outbox
             .send(OutgoingEmail {
+                account_id: to.id,
                 to: to.email.clone(),
                 subject: "Confirm your email address".to_owned(),
                 body,
@@ -81,6 +82,7 @@ impl IdentityMailer for EmailIdentityMailer {
         );
         self.outbox
             .send(OutgoingEmail {
+                account_id: to.id,
                 to: to.email.clone(),
                 subject: "Reset your password".to_owned(),
                 body,

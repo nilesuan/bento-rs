@@ -171,6 +171,7 @@ mod tests {
         for to in ["ada@example.com", "grace@example.com", "edsger@example.com"] {
             queue
                 .execute(QueueEmailInput {
+                    account_id: None,
                     to: to.to_owned(),
                     subject: "Hello".to_owned(),
                     body: "Hi".to_owned(),
@@ -240,6 +241,26 @@ mod tests {
             self.outbox.update(notification, lease_until, now).await
         }
 
+        async fn hold_claimed(
+            &self,
+            id: notifications_domain::NotificationId,
+            lease_until: DateTime<Utc>,
+            now: DateTime<Utc>,
+        ) -> Result<Option<notifications_domain::DeliveryHold>, AppError> {
+            self.outbox.hold_claimed(id, lease_until, now).await
+        }
+
+        async fn delete_addressed_to(
+            &self,
+            account_id: uuid::Uuid,
+            address: &str,
+            until: DateTime<Utc>,
+        ) -> Result<u64, AppError> {
+            self.outbox
+                .delete_addressed_to(account_id, address, until)
+                .await
+        }
+
         async fn delete_settled(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
             self.outbox.delete_settled(before, limit).await
         }
@@ -257,6 +278,7 @@ mod tests {
         ] {
             queue
                 .execute(QueueEmailInput {
+                    account_id: None,
                     to: to.to_owned(),
                     subject: "Hello".to_owned(),
                     body: "Hi".to_owned(),

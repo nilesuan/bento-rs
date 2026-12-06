@@ -1,0 +1,459 @@
+use std::{fmt, sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use chrono::{DateTime, TimeDelta, Utc};
+use kernel::{AppError, Clock, ErasedUser, Job, JobHandler, Jobs, NewJob, UserEraser};
+use serde::{Deserialize, Serialize};
+use users_domain::{UserId, UserRepository, jobs::ERASE_USER_DATA};
+use uuid::Uuid;
+
+/// What a `users:EraseUserData` job carries: who to erase, as their account
+/// named them, and which pass it is. The address is personal data: it waits
+/// in the queue only until the job is done, or with the dead job until an
+/// admin retries or deletes it, and it is never logged.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UserToErase {
+    pub user_id: Uuid,
+    pub email: String,
+    /// Read just before the account was looked up, so at or before the
+    /// moment it was deleted: someone who signs up with the address since
+    /// has emails from later.
+    pub deleted_at: DateTime<Utc>,
+    /// On the last pass only: when it was due, once nothing that began
+    /// while the account existed could still be writing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pass_at: Option<DateTime<Utc>>,
+}
+
+/// The modules' erasers, in the order they run, each with its module's
+/// name, which errors and logs give.
+pub type UserErasers = Vec<(&'static str, Arc<dyn UserEraser>)>;
+
+/// The users module's own step of the erasure: deletes the account, if it
+/// is still there. [`EraseUserData`] takes it first, through the
+/// [`UserEraser`] port, so that `server` can bound it as it bounds the
+/// modules' erasers: a users database that stalls then fails this step,
+/// and the modules still erase.
+#[derive(Clone)]
+pub struct EraseAccount {
+    users: Arc<dyn UserRepository>,
+}
+
+impl EraseAccount {
+    pub fn new(users: Arc<dyn UserRepository>) -> Self {
+        Self { users }
+    }
+}
+
+#[async_trait]
+impl UserEraser for EraseAccount {
+    async fn erase_user(&self, user: &ErasedUser) -> Result<(), AppError> {
+        self.users.delete(UserId::from_uuid(user.id)).await?;
+        Ok(())
+    }
+}
+
+/// Runs `users:EraseUserData` jobs, which [`DeleteUser`](crate::DeleteUser)
+/// queues: deletes the account, if it is still there, through
+/// [`EraseAccount`], then asks every module's [`UserEraser`] to erase what
+/// it holds about the user, in the order `server` gives them. Identity
+/// comes first, so that the user's tokens stop before the rest is erased.
+///
+/// Every step runs, even after one fails, so that a module that does not
+/// answer, the account's own store included, holds up no other. Then, if
+/// any failed, the try fails with an internal error that names them, and
+/// the next try runs every step again: each is idempotent, so what was
+/// erased stays erased.
+///
+/// It runs twice. A request or a job that began while the account existed
+/// may still write for the user after the first pass: an upload that was
+/// storing its content, an order past its check of the customer, a refresh
+/// past its check of the account. So the first pass, once it has
+/// succeeded, queues the last, which takes the same steps once they have
+/// all ended: the longest a request or a job may run, and a minute, later
+/// (ADR 0042). The erasure ends when the last pass succeeds.
+pub struct EraseUserData {
+    account: Arc<dyn UserEraser>,
+    jobs: Arc<dyn Jobs>,
+    clock: Arc<dyn Clock>,
+    erasers: UserErasers,
+    /// How long after the first pass the last one runs.
+    settle: TimeDelta,
+}
+
+impl EraseUserData {
+    /// Waited beyond the longest run: for a write that a timeout cut short
+    /// to land all the same, and for the clocks of instances to differ.
+    const MARGIN: TimeDelta = TimeDelta::minutes(1);
+
+    /// `account` deletes the account: [`EraseAccount`], bounded by `server`
+    /// as the modules' erasers are. `longest_run` is the longest a request
+    /// or a job may run before it is stopped: the request timeout, or the
+    /// longest timeout of a kind of job, whichever is longer.
+    pub fn new(
+        account: Arc<dyn UserEraser>,
+        jobs: Arc<dyn Jobs>,
+        clock: Arc<dyn Clock>,
+        erasers: UserErasers,
+        longest_run: Duration,
+    ) -> Self {
+        let settle = TimeDelta::from_std(longest_run)
+            .ok()
+            .and_then(|run| run.checked_add(&Self::MARGIN))
+            .unwrap_or(TimeDelta::MAX);
+        Self {
+            account,
+            jobs,
+            clock,
+            erasers,
+            settle,
+        }
+    }
+}
+
+/// The steps that failed in a try, as its error gives them: the modules'
+/// names only, since their errors may quote what they hold.
+struct Unerased(Vec<&'static str>);
+
+impl fmt::Display for Unerased {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "could not erase the user's data in {}; the next try erases it",
+            self.0.join(", ")
+        )
+    }
+}
+
+#[async_trait]
+impl JobHandler for EraseUserData {
+    async fn handle(&self, job: &Job) -> Result<(), AppError> {
+        let erase: UserToErase = job.payload()?;
+        let user = ErasedUser {
+            id: erase.user_id,
+            email: erase.email.clone(),
+            until: erase.last_pass_at.unwrap_or(erase.deleted_at),
+        };
+
+        let mut failed = Vec::new();
+        // Deleted already, unless the use case failed after queuing this,
+        // or, behind an identity provider, a token made it again.
+        if let Err(err) = self.account.erase_user(&user).await {
+            tracing::warn!(
+                user.id = %user.id,
+                error = ?err,
+                "could not delete the account of a user being erased; the job tries again"
+            );
+            failed.push("users");
+        }
+        for (module, eraser) in &self.erasers {
+            if let Err(err) = eraser.erase_user(&user).await {
+                tracing::warn!(
+                    user.id = %user.id,
+                    module,
+                    error = ?err,
+                    "could not erase a deleted user's data in a module; the job tries again"
+                );
+                failed.push(*module);
+            }
+        }
+        if !failed.is_empty() {
+            return Err(AppError::internal(Unerased(failed).to_string()));
+        }
+
+        if erase.last_pass_at.is_some() {
+            tracing::info!(user.id = %user.id, "a deleted user's data is erased in every module");
+            return Ok(());
+        }
+        // Their account is gone, and their tokens are refused: what began
+        // before now has ended by then.
+        let at = self
+            .clock
+            .now()
+            .checked_add_signed(self.settle)
+            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        let last = UserToErase {
+            last_pass_at: Some(at),
+            ..erase
+        };
+        self.jobs
+            .enqueue(NewJob::new(ERASE_USER_DATA, &last)?.at(at))
+            .await?;
+        tracing::info!(
+            user.id = %user.id,
+            last_pass_at = %at,
+            "a deleted user's data is erased in every module; a last pass erases what is still being written"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::DateTime;
+    use kernel::{
+        ErrorKind, FixedClock, Page, PageRequest, SystemClock,
+        testing::{FakeJobs, FakeUserEraser},
+    };
+    use users_domain::{Email, User, jobs::ERASE_USER_DATA};
+    use users_infrastructure::InMemoryUserRepository;
+
+    use super::*;
+    use crate::{RegisterUser, RegisterUserInput};
+
+    const DELETED_AT: &str = "2026-01-01T00:00:00Z";
+    /// When the first pass runs, in these tests.
+    const NOW: &str = "2026-01-01T00:00:05Z";
+    /// The longest a request or a job may run, in these tests.
+    const LONGEST_RUN: Duration = Duration::from_secs(60);
+
+    fn job(payload: &str) -> Job {
+        Job::new(
+            Uuid::now_v7(),
+            ERASE_USER_DATA,
+            payload,
+            1,
+            DateTime::UNIX_EPOCH,
+        )
+    }
+
+    fn payload(id: Uuid) -> String {
+        format!(r#"{{"userId":"{id}","email":"ada@example.com","deletedAt":"{DELETED_AT}"}}"#)
+    }
+
+    fn last_pass(id: Uuid, at: &str) -> String {
+        format!(
+            r#"{{"userId":"{id}","email":"ada@example.com","deletedAt":"{DELETED_AT}","lastPassAt":"{at}"}}"#
+        )
+    }
+
+    fn erased(id: Uuid, until: &str) -> ErasedUser {
+        ErasedUser {
+            id,
+            email: "ada@example.com".to_owned(),
+            until: until.parse().unwrap(),
+        }
+    }
+
+    fn handler(
+        users: Arc<dyn UserRepository>,
+        jobs: &Arc<FakeJobs>,
+        erasers: UserErasers,
+    ) -> EraseUserData {
+        EraseUserData::new(
+            Arc::new(EraseAccount::new(users)),
+            jobs.clone(),
+            Arc::new(FixedClock(NOW.parse().unwrap())),
+            erasers,
+            LONGEST_RUN,
+        )
+    }
+
+    async fn registered(users: &Arc<InMemoryUserRepository>) -> Uuid {
+        RegisterUser::new(users.clone(), Arc::new(SystemClock))
+            .execute(RegisterUserInput {
+                id: None,
+                email: "ada@example.com".to_owned(),
+                name: "Ada".to_owned(),
+            })
+            .await
+            .unwrap()
+            .id
+    }
+
+    #[tokio::test]
+    async fn asks_every_module_in_order_and_does_no_harm_when_it_runs_again() {
+        let users = Arc::new(InMemoryUserRepository::default());
+        let ada = registered(&users).await;
+        let (identity, orders) = (
+            Arc::new(FakeUserEraser::new()),
+            Arc::new(FakeUserEraser::new()),
+        );
+        let jobs = Arc::new(FakeJobs::new());
+        let handler = handler(
+            users.clone(),
+            &jobs,
+            vec![("identity", identity.clone()), ("orders", orders.clone())],
+        );
+        let run = job(&payload(ada));
+
+        handler.handle(&run).await.unwrap();
+        handler.handle(&run).await.unwrap();
+
+        let first = erased(ada, DELETED_AT);
+        assert_eq!(identity.erased(), [first.clone(), first.clone()]);
+        assert_eq!(
+            orders.erased(),
+            [first.clone(), first],
+            "what is found by the address alone, only until she was deleted"
+        );
+        assert_eq!(
+            users.find_by_id(UserId::from_uuid(ada)).await.unwrap(),
+            None,
+            "the account goes too, if the use case left it"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_pass_queues_the_last_for_when_what_was_running_has_ended() {
+        let jobs = Arc::new(FakeJobs::new());
+        let eraser = Arc::new(FakeUserEraser::new());
+        let handler = handler(
+            Arc::new(InMemoryUserRepository::default()),
+            &jobs,
+            vec![("orders", eraser)],
+        );
+        let ada = Uuid::now_v7();
+
+        handler.handle(&job(&payload(ada))).await.unwrap();
+
+        // Five seconds in, and a minute after the longest run.
+        let due = "2026-01-01T00:02:05Z";
+        let queued = jobs.enqueued();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].kind(), ERASE_USER_DATA);
+        assert_eq!(queued[0].run_at(), Some(due.parse().unwrap()));
+        assert_eq!(queued[0].payload(), last_pass(ada, due));
+    }
+
+    #[tokio::test]
+    async fn the_last_pass_erases_what_came_until_it_was_due_and_ends_the_erasure() {
+        let users = Arc::new(InMemoryUserRepository::default());
+        // Behind an identity provider, a token that still worked made the
+        // account again.
+        let ada = registered(&users).await;
+        let jobs = Arc::new(FakeJobs::new());
+        let (identity, notifications) = (
+            Arc::new(FakeUserEraser::new()),
+            Arc::new(FakeUserEraser::new()),
+        );
+        let handler = handler(
+            users.clone(),
+            &jobs,
+            vec![
+                ("identity", identity.clone()),
+                ("notifications", notifications.clone()),
+            ],
+        );
+        let due = "2026-01-01T00:02:05Z";
+
+        handler.handle(&job(&last_pass(ada, due))).await.unwrap();
+
+        assert_eq!(identity.erased(), [erased(ada, due)]);
+        assert_eq!(notifications.erased(), [erased(ada, due)]);
+        assert_eq!(
+            users.find_by_id(UserId::from_uuid(ada)).await.unwrap(),
+            None
+        );
+        assert!(jobs.enqueued().is_empty(), "nothing after the last");
+    }
+
+    #[tokio::test]
+    async fn a_module_that_fails_holds_up_no_other_and_the_job_is_tried_again() {
+        let jobs = Arc::new(FakeJobs::new());
+        let (files, notifications) = (
+            Arc::new(FakeUserEraser::down()),
+            Arc::new(FakeUserEraser::new()),
+        );
+        let handler = handler(
+            Arc::new(InMemoryUserRepository::default()),
+            &jobs,
+            vec![
+                ("files", files.clone()),
+                ("notifications", notifications.clone()),
+            ],
+        );
+
+        let err = handler
+            .handle(&job(&payload(Uuid::now_v7())))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal, "tried again");
+        assert_eq!(files.erased().len(), 1);
+        assert_eq!(notifications.erased().len(), 1, "erased all the same");
+        assert!(
+            jobs.enqueued().is_empty(),
+            "the last pass waits for a first that succeeds"
+        );
+        let message = Unerased(vec!["files"]).to_string();
+        assert!(message.contains("files"), "{message}");
+        assert!(!message.contains("ada@example.com"), "{message}");
+    }
+
+    /// An account store that does not answer.
+    struct AccountsDown;
+
+    fn down() -> AppError {
+        AppError::internal("the users database does not answer")
+    }
+
+    #[async_trait]
+    impl UserRepository for AccountsDown {
+        async fn insert(&self, _: &User) -> Result<(), AppError> {
+            Err(down())
+        }
+
+        async fn find_by_id(&self, _: UserId) -> Result<Option<User>, AppError> {
+            Err(down())
+        }
+
+        async fn find_by_email(&self, _: &Email) -> Result<Option<User>, AppError> {
+            Err(down())
+        }
+
+        async fn list(&self, _: PageRequest) -> Result<Page<User>, AppError> {
+            Err(down())
+        }
+
+        async fn delete(&self, _: UserId) -> Result<bool, AppError> {
+            Err(down())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_modules_erase_even_while_the_account_cannot_be_deleted() {
+        let jobs = Arc::new(FakeJobs::new());
+        let (identity, orders) = (
+            Arc::new(FakeUserEraser::new()),
+            Arc::new(FakeUserEraser::new()),
+        );
+        let handler = handler(
+            Arc::new(AccountsDown),
+            &jobs,
+            vec![("identity", identity.clone()), ("orders", orders.clone())],
+        );
+
+        let err = handler
+            .handle(&job(&payload(Uuid::now_v7())))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal, "tried again");
+        assert_eq!(identity.erased().len(), 1);
+        assert_eq!(orders.erased().len(), 1);
+        assert!(jobs.enqueued().is_empty());
+        assert_eq!(
+            Unerased(vec!["users"]).to_string(),
+            "could not erase the user's data in users; the next try erases it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_payload_without_a_user_can_never_succeed() {
+        let eraser = Arc::new(FakeUserEraser::new());
+        let jobs = Arc::new(FakeJobs::new());
+        let handler = handler(
+            Arc::new(InMemoryUserRepository::default()),
+            &jobs,
+            vec![("orders", eraser.clone())],
+        );
+
+        let err = handler.handle(&job("{}")).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Validation, "never tried again");
+        assert_eq!(err.code(), "job.invalid_payload");
+        assert!(eraser.erased().is_empty());
+    }
+}

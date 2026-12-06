@@ -1,13 +1,16 @@
 use std::sync::Arc;
 
 use chrono::TimeDelta;
-use jobs_domain::DeadJobRepository;
+use jobs_domain::{DeadJobRepository, JobCatalog};
 use kernel::{AppError, Clock};
 
 /// Forgets the dead jobs that died more than the retention period ago
 /// (`JOBS_DEAD_RETENTION_DAYS`, 90 days by default) without an admin
 /// retrying or deleting them (ADR 0039). A job that died again since an
-/// admin retried it counts from its latest death.
+/// admin retried it counts from its latest death. A dead job of a kind
+/// that is [`never_swept`](kernel::JobKind::never_swept), such as the
+/// erasure of a deleted user's data, waits for an admin however long that
+/// takes (ADR 0042).
 ///
 /// Each run forgets at most [`Self::BATCH_SIZE`], so that no statement
 /// holds its locks for long; `server` runs it again while a batch is full,
@@ -16,6 +19,8 @@ use kernel::{AppError, Clock};
 #[derive(Clone)]
 pub struct DeleteOldDeadJobs {
     dead: Arc<dyn DeadJobRepository>,
+    /// The kinds whose dead jobs wait for an admin however long that takes.
+    kept: Vec<&'static str>,
     clock: Arc<dyn Clock>,
     retention: TimeDelta,
 }
@@ -24,13 +29,22 @@ impl DeleteOldDeadJobs {
     /// The most dead jobs that a run forgets.
     pub const BATCH_SIZE: u32 = 1000;
 
+    /// `catalog` says which kinds are never swept.
     pub fn new(
         dead: Arc<dyn DeadJobRepository>,
+        catalog: &JobCatalog,
         clock: Arc<dyn Clock>,
         retention: TimeDelta,
     ) -> Self {
+        let kept = catalog
+            .kinds()
+            .iter()
+            .filter(|kind| kind.is_never_swept())
+            .map(|kind| kind.name())
+            .collect();
         Self {
             dead,
+            kept,
             clock,
             retention,
         }
@@ -39,7 +53,11 @@ impl DeleteOldDeadJobs {
     /// Returns how many dead jobs it forgot.
     pub async fn execute(&self) -> Result<u64, AppError> {
         self.dead
-            .delete_died_before(self.clock.now() - self.retention, Self::BATCH_SIZE)
+            .delete_died_before(
+                self.clock.now() - self.retention,
+                &self.kept,
+                Self::BATCH_SIZE,
+            )
             .await
     }
 }
@@ -50,7 +68,7 @@ mod tests {
     use kernel::{Actor, AppError};
     use uuid::Uuid;
 
-    use crate::testing::{Jobs, at, kill};
+    use crate::testing::{ERASE_USER_DATA, Jobs, at, kill, kill_one_of};
 
     const RETENTION: TimeDelta = TimeDelta::days(90);
 
@@ -84,6 +102,24 @@ mod tests {
         assert!(is_dead(&jobs, newer).await);
         assert_eq!(sweep(&jobs, retention + 61).await, 1);
         assert!(jobs.dead_jobs().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dead_job_of_a_kind_never_swept_waits_for_an_admin_however_long() {
+        let jobs = Jobs::new();
+        let erasure = kill_one_of(&jobs, ERASE_USER_DATA, at(0)).await;
+        let other = kill(&jobs, at(60)).await;
+        let ten_years = TimeDelta::days(3650).num_seconds();
+
+        assert_eq!(sweep(&jobs, ten_years).await, 1, "only the other");
+        assert!(!is_dead(&jobs, other).await);
+        assert!(is_dead(&jobs, erasure).await, "it waits for an admin");
+        jobs.at(at(ten_years))
+            .delete_dead_job
+            .execute(&Actor::system(), erasure)
+            .await
+            .unwrap();
+        assert!(jobs.dead_jobs().await.is_empty(), "who deletes it");
     }
 
     #[tokio::test]
