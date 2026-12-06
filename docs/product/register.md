@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-05 |
+| Last reviewed | 2026-12-06 |
 | Review trigger | When a document, owner, scope or authoritative location changes |
 | Related work | [Status](status.md), [docs index](../README.md), [AGENTS.md](../../AGENTS.md) |
 
@@ -26,7 +26,7 @@ The documents describe the template itself. A project made from the template cop
 
 ## Register
 
-Every document here is owned by the Maintainer and was last reviewed on 2026-12-05.
+Every document here is owned by the Maintainer, and was last reviewed on 2026-12-05 or since, as its own header records.
 
 | ID | Document or family | Authoritative location | Status | Audience | Next review |
 |---|---|---|---|---|---|
@@ -52,10 +52,10 @@ Every document here is owned by the Maintainer and was last reviewed on 2026-12-
 | DOC-20 | Maintenance plan, with the vulnerability operations and supply chain | [maintenance-plan.md](maintenance-plan.md) | Draft | Maintainer | Each release |
 | DOC-21 | Technical debt register | [tech-debt.md](tech-debt.md) | Draft | Maintainer | Each release |
 | DOC-22 | AI-assisted delivery: authority, controls, review, context | [ai-assisted-delivery.md](ai-assisted-delivery.md) | Draft | Maintainer | When an agent's access or tools change |
-| DOC-23 | Vulnerability disclosure policy | [SECURITY.md](../../SECURITY.md), public copy; its internal record is in the [maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop) | Prepared, not published: published once #16 is merged | Reporters | Each release |
+| DOC-23 | Vulnerability disclosure policy | [SECURITY.md](../../SECURITY.md), public copy; its internal record is in the [maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop) | Published on `main` since #16 merged, on 2026-12-05 | Reporters | Each release |
 | DOC-24 | Release notes | [CHANGELOG.md](../../CHANGELOG.md) | Unreleased section | Adopters | Each release |
 | DOC-25 | Architecture description | [architecture.md](../architecture.md) | Current | Contributors, agents | With each design change |
-| DOC-26 | Decision records | [adr/](../adr/README.md), 0001 to 0023 | Accepted, each as dated | Contributors, agents | When a decision changes |
+| DOC-26 | Decision records | [adr/](../adr/README.md), numbered from 0001; the index lists them all | Accepted, each as dated | Contributors, agents | When a decision changes |
 | DOC-27 | Engineering standards | [conventions.md](../conventions.md) | Current | Contributors, agents | With each convention |
 | DOC-28 | Test strategy | [testing.md](../testing.md) | Current | Contributors, agents | When the test approach changes |
 | DOC-29 | Developer guides | [guides/](../guides/) | Current | Contributors, agents | With the code they describe |
@@ -90,7 +90,7 @@ The handbook's areas, and what this repository does with each. Every decision is
 | Quality standards: definition of done, definition of ready, release gates, severity scale | Combined | The [definition of done](../../AGENTS.md#definition-of-done); the rest in the [delivery plan](delivery-plan.md#ready-and-done) and the [known issues](known-issues.md#scope-and-classification) | None |
 | Team delivery and engineering leadership | N/A | One maintainer | A second maintainer |
 | Branching strategy, commit messages, pull requests, code review | Combined | The [delivery plan](delivery-plan.md#ordered-work), [AGENTS.md](../../AGENTS.md), [CONTRIBUTING.md](../../CONTRIBUTING.md) and the [pull request template](../../.github/pull_request_template.md) | None |
-| Versioning and release policy | Missing | What a version promises for a template is undecided ([PRD](prd.md#open-questions-and-decision)) | Before 0.1.0 |
+| Versioning and release policy | Combined | [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md) for what a number promises, [ADR 0037](../adr/0037-what-the-api-promises-its-clients.md) for the API's clients, and the release steps in the [delivery plan](delivery-plan.md#ready-and-done) | When a release breaks either promise |
 | Security review of the stack | Missing | The threat model reviews the design; no review of the changes as a whole has been run | Before 0.1.0 |
 | Governance and commercial: strategy, budget, terms, agreements | N/A | MIT-licensed, unfunded, with no service agreement. The product brief holds the strategy | Funding or a commercial use |
 | Specialist packs: billing, mobile, data pipelines, AI evaluation | N/A | The template has none of them | A project adds one |
@@ -118,7 +118,6 @@ The handbook's areas, and what this repository does with each. Every decision is
 
 | Missing or outdated information | Impact | Required evidence | Owner | Due |
 |---|---|---|---|---|
-| Versioning and release policy | Adopters cannot tell what a release promises | A written policy, in the delivery plan or an ADR | Maintainer | Before 0.1.0 |
 | Security review of the stack | Defects that no test shows may ship | A review of #1 to #14 against the [threat model](threat-model.md) | Maintainer | Before 0.1.0 |
 | Response targets in SECURITY.md | Reporters are promised no time | The maintainer's decision | Maintainer | Before 0.1.0 |
 | Third-party notices | The licence terms of the shipped crates are not shown | A generated list, such as from `cargo about` | Maintainer | Before a project distributes the image |
