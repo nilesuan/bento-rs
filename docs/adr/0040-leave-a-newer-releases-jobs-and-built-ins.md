@@ -4,6 +4,8 @@
 - Date: 2026-12-06
 - Amends [0019](0019-background-jobs.md), [0020](0020-jobs-on-sqs.md) and [0032](0032-retire-built-ins-by-name.md)
 
+**Implementation note.** A claim returns its first runnable batch before scanning again, so later rounds cannot reclaim jobs that are waiting to be dispatched. The pass-over interval sets when a job is due again. It does not guarantee when a worker will run it or when an entire retired kind will be gone. See [the rollout guidance](../guides/run-work-in-the-background.md#kinds-that-only-some-releases-know).
+
 ## Context
 
 During a rollout, instances of two releases share the databases and the job queue. After a rollback, the older release runs alone against what the newer one left. [ADR 0032](0032-retire-built-ins-by-name.md) stopped an older build from demoting or deleting the built-ins it does not know. Two hazards remained ([KI-14](../product/known-issues.md)):

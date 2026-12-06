@@ -12,8 +12,8 @@ use crate::finish_job::bury;
 /// to end a try that has timed out.
 pub const LEASE_GRACE: Duration = Duration::from_secs(60);
 
-/// How many claims one [`ClaimJobs::execute`] makes at most, while each
-/// takes all it asked for and sets some of them aside.
+/// How many claims one [`ClaimJobs::execute`] makes at most while each
+/// finds only jobs it sets aside.
 const MOST_CLAIMS: usize = 10;
 
 /// Claims due jobs for a worker, for one try each.
@@ -54,51 +54,33 @@ impl ClaimJobs {
     /// - a job claimed more often than its kind allows tries, because a
     ///   worker stopped during its last try, is kept as a dead job.
     ///
-    /// While a claim takes all it asked for and sets some of it aside, this
-    /// claims again, so that jobs it cannot run do not crowd out those it
-    /// can. Each claim leases its jobs from the time it is made, however
-    /// long setting aside the jobs of the one before took. The jobs of an
-    /// earlier claim wait for the later ones: their leases still cover
-    /// their tries while what follows their claim, setting jobs aside and
-    /// claiming again, takes less than [`LEASE_GRACE`].
+    /// When a round only finds jobs it sets aside, claim again so those
+    /// jobs do not crowd out runnable work. Each round leases from its own
+    /// claim time. Return the first runnable batch without claiming again
+    /// so a later round cannot reclaim it before dispatch.
     pub async fn execute(&self, limit: u32) -> Result<Vec<Claim>, AppError> {
         let lease = TimeDelta::from_std(self.catalog.longest_timeout() + LEASE_GRACE)
             .map_err(AppError::internal)?;
         let mut claims = Vec::new();
-        for round in 0..MOST_CLAIMS {
-            let wanted = limit.saturating_sub(u32::try_from(claims.len()).unwrap_or(u32::MAX));
-            if wanted == 0 {
+        if limit == 0 {
+            return Ok(claims);
+        }
+        for _ in 0..MOST_CLAIMS {
+            let now = self.clock.now();
+            let claimed = self.queue.claim(now, now + lease, limit).await?;
+            if claimed.is_empty() {
                 break;
             }
-            let now = self.clock.now();
-            let claimed = match self.queue.claim(now, now + lease, wanted).await {
-                Ok(claimed) => claimed,
-                Err(err) if round == 0 => return Err(err),
-                // The jobs in hand are leased: they run now, rather than
-                // come back after their leases.
-                Err(err) => {
-                    tracing::warn!(error = ?err, "claiming more jobs failed; running those in hand");
-                    break;
-                }
-            };
-            let full = claimed.len() == wanted as usize;
-            let mut set_aside = false;
             for job in claimed {
                 match self.catalog.find(job.job().kind()) {
                     Some(kind) if job.job().attempts() <= kind.max_attempts() => {
                         claims.push(Claim { job, kind });
                     }
-                    Some(kind) => {
-                        set_aside = true;
-                        self.out_of_tries(&job, kind, now).await;
-                    }
-                    None => {
-                        set_aside = true;
-                        self.pass_over(&job, now).await;
-                    }
+                    Some(kind) => self.out_of_tries(&job, kind, now).await,
+                    None => self.pass_over(&job, now).await,
                 }
             }
-            if !full || !set_aside {
+            if !claims.is_empty() {
                 break;
             }
         }
@@ -295,6 +277,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mixed_round_returns_runnable_work_before_scanning_again() {
+        let jobs = Jobs::new();
+        let first = enqueue(&jobs, at(-3)).await;
+        unknown(&jobs, at(-2)).await;
+        let next = enqueue(&jobs, at(-1)).await;
+
+        let claims = slow(&jobs, at(0), at(1_000)).execute(2).await.unwrap();
+
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].job().id(), first);
+        assert_eq!(claims[0].job().attempt(), 1);
+        let claims = jobs.at(at(0)).claim_jobs.execute(2).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].job().id(), next);
+    }
+
+    #[tokio::test]
     async fn leases_jobs_for_the_longest_timeout_and_a_minute() {
         let jobs = Jobs::new();
         enqueue(&jobs, at(0)).await;
@@ -480,9 +479,12 @@ mod tests {
         }
         let ours = [enqueue(&jobs, at(-2)).await, enqueue(&jobs, at(-1)).await];
 
-        let claims = jobs.at(at(0)).claim_jobs.execute(2).await.unwrap();
-
-        let claimed: Vec<_> = claims.iter().map(|claim| claim.job().id()).collect();
-        assert_eq!(claimed, ours, "behind three it passed over");
+        let worker = jobs.at(at(0));
+        let claims = worker.claim_jobs.execute(2).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].job().id(), ours[0], "behind three it passed over");
+        let next = worker.claim_jobs.execute(2).await.unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].job().id(), ours[1]);
     }
 }

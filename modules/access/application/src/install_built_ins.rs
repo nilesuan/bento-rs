@@ -575,6 +575,40 @@ mod tests {
         assert!(again.is_empty() && again.newer.is_empty(), "{again:?}");
     }
 
+    #[tokio::test]
+    async fn a_rollback_recreates_a_deleted_policy_with_its_default_roles() {
+        let harness = Harness::new().await;
+        let older = || install(&harness, catalog_with(REPORTS_V1).at_revision(1));
+        let newer = || {
+            install(
+                &harness,
+                catalog_with(ModuleAccess {
+                    policies: &[],
+                    ..REPORTS_V1
+                })
+                .retiring(&["ReportsRead"])
+                .unwrap()
+                .at_revision(2),
+            )
+        };
+        let policy = "urn:bento::access:policy/ReportsRead";
+        older().execute().await.unwrap();
+        harness
+            .use_cases
+            .attach_role_policy
+            .execute(&kernel::Actor::system(), "admin", "ReportsRead")
+            .await
+            .unwrap();
+        assert_eq!(newer().execute().await.unwrap().removed, [policy]);
+        assert!(harness.policies_of("support").await.is_empty());
+
+        assert_eq!(older().execute().await.unwrap().created, [policy]);
+        assert_eq!(harness.policies_of("support").await, ["ReportsRead"]);
+        assert_eq!(harness.policies_of("admin").await, ["AdministratorAccess"]);
+        assert_eq!(newer().execute().await.unwrap().removed, [policy]);
+        assert!(harness.policies_of("support").await.is_empty());
+    }
+
     /// A newer build that ships a built-in as an older one did still records
     /// that it wrote it, so that the older one, started again, leaves it.
     #[tokio::test]
