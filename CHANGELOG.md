@@ -1,6 +1,6 @@
 # Changelog
 
-Notable changes to bento-rs, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). A version is a tag of this repository. What a version number promises for a template is still to be decided ([PRD](docs/product/prd.md#open-questions-and-decision)).
+Notable changes to bento-rs, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). A version is a tag of this repository. Its number says what taking the release costs a project made from an earlier one: a patch only fixes, and security fixes come as patches; a minor adds; a major changes what a project's modules are built on, and before 1.0.0 a minor may too ([ADR 0036](docs/adr/0036-version-numbers-say-what-porting-costs.md)). Every change to the HTTP surface is listed, breaking ones marked ([ADR 0037](docs/adr/0037-what-the-api-promises-its-clients.md)).
 
 Projects copy the template rather than depend on it, so they receive no change by themselves. Each fix below says what a project made from an earlier release must change to get it.
 
@@ -75,6 +75,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - [run the image](docs/guides/run-the-image.md) checks a signature, and runs the image read-only, without capabilities or new privileges, in Docker and in Kubernetes.
 
   CI's jobs now get a token that can only read.
+- **What a version number promises** (#35, [ADR 0036](docs/adr/0036-version-numbers-say-what-porting-costs.md)), and **what the API promises its clients across releases** (#35, [ADR 0037](docs/adr/0037-what-the-api-promises-its-clients.md)): which changes break clients, how a field or route is retired, and that this changelog lists every change to the HTTP surface. A project sets its own version when it starts ([new project](docs/guides/new-project.md)).
 
 - **CORS, for the origins a project lists** (#41, [KI-03](docs/product/known-issues.md)): `APP_CORS_ALLOWED_ORIGINS` takes the web apps' origins, separated by commas and written as browsers send them (`https://app.example.com,http://localhost:3000`); the server does not start with `*`, or with an entry such as `https://app.example.com/`, that no browser sends. Unset, the default, there is no CORS, as before. A listed origin's preflights are answered before the access token is read, for REST and `/graphql`, and browsers may keep the answer an hour; its requests may send `Authorization`, `Content-Type`, `X-Request-Id` and the trace headers, and read `WWW-Authenticate`, `X-Request-Id` and `Content-Disposition`. Credentials are not allowed: the API reads no cookie. This turns on tower-http's `cors` feature. A project made from an earlier commit copies `cors_allowed_origins` and `Env::origins` from `shared/platform/src/config.rs`, the `cors` function, its two header lists and the `cors_allowed_origins` field from `server/src/app.rs`, with its `.option_layer(cors)` between the metrics and the timeout, and the field's value from `server/src/main.rs`.
 
