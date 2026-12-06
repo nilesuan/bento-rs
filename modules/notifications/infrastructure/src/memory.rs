@@ -89,6 +89,19 @@ impl NotificationRepository for InMemoryNotificationRepository {
         lease_until: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<bool, AppError> {
+        // A write, so it waits for a send that holds the notification, as
+        // Postgres waits for the row's lock.
+        let exists = self
+            .notifications
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|stored| stored.id() == notification.id());
+        let _held = if exists {
+            Some(self.lock_of(notification.id()).lock_owned().await)
+        } else {
+            None
+        };
         // Like Postgres, which also checks its own clock: a worker that read
         // `now` before the lease ended may save after it did.
         let now = now.max(Utc::now());

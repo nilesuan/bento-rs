@@ -279,6 +279,32 @@ async fn holds_a_claim_through_each_send(outbox: &dyn NotificationRepository) {
             .is_none(),
         "nor once the lease has run out"
     );
+
+    // Saving the outcome of a send is a write too: it waits for the send.
+    let sending = outbox
+        .hold_claimed(new_accounts.id(), lease, now)
+        .await
+        .expect("hold")
+        .expect("still claimed");
+    let mut sent = claimed
+        .into_iter()
+        .find(|email| email.id() == new_accounts.id())
+        .expect("claimed");
+    sent.record_delivery(now);
+    let mut saving = std::pin::pin!(outbox.update(&sent, lease, now));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), &mut saving)
+            .await
+            .is_err(),
+        "its outcome waits until the send has ended"
+    );
+    drop(sending);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), saving)
+            .await
+            .expect("then it is saved")
+            .expect("update")
+    );
 }
 
 async fn deletes_every_email_addressed_to_someone(outbox: &dyn NotificationRepository) {
