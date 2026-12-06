@@ -71,9 +71,9 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 
 Never `tokio::spawn` work from a use case. Jobs wait in Postgres, or in SQS or RabbitMQ (`JOBS_QUEUE`); whichever it is, count on neither order nor a single run. Jobs that die wait for an admin at `/api/v1/jobs/dead`. Walkthrough with code: [docs/guides/run-work-in-the-background.md](../docs/guides/run-work-in-the-background.md); design: [ADR 0019](../docs/adr/0019-background-jobs.md).
 
-## Erase a user's data
+## Erase a deleted user
 
-A module that keeps user data erases it when a user is deleted, with an idempotent `kernel::UserEraser` in `server`'s `erasers` ([guide](../docs/guides/add-a-module.md#6-erase-a-deleted-users-data)).
+A module with users' data has an idempotent `kernel::UserEraser` in `server`'s `erasers` ([guide](../docs/guides/add-a-module.md#6-erase-a-deleted-users-data)).
 
 ## Add or swap an adapter
 
