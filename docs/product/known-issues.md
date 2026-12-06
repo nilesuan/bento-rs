@@ -31,7 +31,7 @@ The issues below were found in the candidate for 0.1.0, `c615b15` with #16 and #
 | KI-02 | Nothing limits how often a caller may sign in, sign up, ask for a password reset or ask for a new verification link. Someone can guess passwords, or have the service email any address in bulk. Nor how often a program may ask for a token: a client secret cannot be guessed, but each attempt reads the database | `/api/v1/auth/sign-in`, `/api/v1/auth/sign-up`, `/api/v1/auth/request-password-reset`, `/api/v1/auth/resend-verification`, and their GraphQL mutations ([KI-10](#known-issues)); `/api/v1/auth/token`; [not included](../architecture.md#not-included-yet) | High, once the API faces the internet | Before the first project faces the internet | Limit requests per address in front of the service: a gateway, load balancer or proxy | Maintainer for the decision; the project for its deployment | Decision before 0.1.0 |
 | KI-03 | No CORS: browsers refuse calls from a web app on another origin | Not included | Medium | Before a browser app on another origin uses the API | Serve the app and the API from one origin through a proxy, or add `tower-http`'s CORS layer in `server/src/app.rs` | The project | Later |
 | KI-04 | **Fixed by #32**: the outbox empties an email's body once it is sent or given up on, so only an email still waiting to go holds a link. A worker of an earlier build still keeps the body of what it sends: run the CHANGELOG's cleanup once no earlier build runs, and again after a rollback to one. Until then, sent rows may hold working links. Sent emails kept their bodies in `notifications.notifications`, with nothing to delete them. A body holds a working link: a password reset works for 1 hour, an email verification for 48 hours. Anyone who can read that table can use the link until it expires or is used | The [migration](../../modules/notifications/infrastructure/migrations/) and `TokenPurpose::lifetime` in [one_time.rs](../../modules/identity/domain/src/one_time.rs) | Medium | Before a project holds real users' data | Give only the service read access to that table, and delete sent rows on a schedule | Maintainer | Next release ([roadmap](roadmap.md)) |
-| KI-05 | **Fixed by #37**: each module deletes what it keeps once its retention period has passed, a batch at a time, from a sweeper that every instance runs every hour ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)): refresh and email-link tokens 30 days after they expired, used or not; client secrets 30 days after they expired or were revoked; sent and failed emails, with their addresses, 30 days after their last try; and dead jobs 90 days after they died, unless an admin acted first. Projects set the periods (`AUTH_TOKEN_RETENTION_DAYS`, `MAIL_RETENTION_DAYS`, `JOBS_DEAD_RETENTION_DAYS`). A pending email stays until it is sent or given up on. A reused refresh token ends its session only until its row is deleted. Old rows are kept: expired and used tokens, sent and failed notifications, and dead jobs until an admin deletes them. They hold email addresses, and tables grow without a limit | [Not included](../architecture.md#not-included-yet); [privacy](privacy.md). Since #37, `Sweeper` in [retention.rs](../../server/src/retention.rs) | Medium | Before a project holds real users' data | Delete old rows with SQL on a schedule that the project sets | Maintainer | Next release ([roadmap](roadmap.md)) |
+| KI-05 | **Fixed by #37**: each module deletes what it keeps once its retention period has passed, a batch at a time, from a sweeper that every instance runs every hour ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)): refresh and email-link tokens 30 days after they expired, used or not; client secrets 30 days after they expired or were revoked; sent and failed emails, with their addresses, 30 days after their last try; and dead jobs 90 days after they died, unless an admin acted first. Projects set the periods (`AUTH_TOKEN_RETENTION_DAYS`, `MAIL_RETENTION_DAYS`, `JOBS_DEAD_RETENTION_DAYS`). A pending email stays until it is sent or given up on. A reused refresh token ends its session only until its row is deleted. Previously, those rows stayed until an admin deleted them, retaining email addresses and letting tables grow without a limit | [Privacy](privacy.md); `Sweeper` in [retention.rs](../../server/src/retention.rs); [closure evidence](#closure-evidence) | Medium | Before a project holds real users' data | Configure retention periods for the project | Maintainer | Fixed in #37 |
 | KI-06 | Uploads and downloads are held in memory, up to `FILES_MAX_BYTES` each. Many large transfers at once can exhaust the memory | Not included | Medium | Later | Keep `FILES_MAX_BYTES` small, and limit body sizes and connections at the proxy | Maintainer | Later ([roadmap](roadmap.md)) |
 | KI-07 | A deleted file's content stays in the store if its removal job cannot be queued, and nothing removes it later | `DeleteFile` in [delete_file.rs](../../modules/files/application/src/delete_file.rs) logs "could not queue the removal of a deleted file's content; it is left behind", with the key | Low | Later | Delete the logged key from the store by hand | Maintainer | Later ([roadmap](roadmap.md)) |
 | KI-08 | The REST API has no OpenAPI document, so REST clients cannot be generated | Not included | Low | Later | Generate clients from GraphQL's [schema](../../server/schema.graphql), or follow the [API contract](api-contract.md) | Maintainer | Next release ([roadmap](roadmap.md)) |
@@ -82,6 +82,10 @@ The issues below were found in the candidate for 0.1.0, `c615b15` with #16 and #
 - **Review or expiry:** before the first project faces the internet.
 - **Resolution owner and due date:** Maintainer.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:d85d1b78ea60ade9ed3764a137700741ce4e04de33ebfb514cd730bf0e4e646d -->
+
 ### KI-04 and KI-05, kept rows
 
 KI-04 is fixed by #32: sent and failed emails keep no body. What follows is about KI-05.
@@ -94,9 +98,11 @@ KI-04 is fixed by #32: sent and failed emails keep no body. What follows is abou
   - leave both to each project.
 - **Mitigation and monitoring:** database access control. Reset links last an hour, and verification links 48 hours.
 - **Proposed decision:** a retention job in the next release. Until then, each project deletes rows on a schedule.
-- **Actual authorized decision and date:** pending.
-- **Review or expiry:** the next release.
-- **Resolution owner and due date:** Maintainer, next release.
+- **Actual authorized decision and date:** implement configurable retention sweeps, accepted in [ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md) on 2026-12-06 and implemented in #37.
+- **Review or expiry:** none: fixed in #37. Projects choose retention periods for their own requirements.
+- **Resolution owner and due date:** Maintainer, done.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### KI-10 and KI-11, abuse of the API and a published secret
 
@@ -120,13 +126,17 @@ KI-04 is fixed by #32: sent and failed emails keep no body. What follows is abou
 
 There are no customers. A project made from the template inherits each issue above and should:
 - handle KI-02 before it faces the internet;
-- handle KI-05, KI-15 and KI-16 before it holds real users' data;
+- handle KI-15 and KI-16 before it holds real users' data;
 - roll forward rather than back (KI-14).
 
 Three behaviours to plan for in operations ([runbook](runbook.md)):
 - with `AUTH_PROVIDER=oidc`, the service does not start while the provider's keys cannot be fetched, so a provider outage also blocks new instances;
 - with RabbitMQ, a job held longer than the broker's consumer timeout returns to the queue ([guide](../guides/run-work-in-the-background.md#rabbitmq));
 - with `FILES_STORAGE=local`, `serve` and `work` do not start while they cannot write in `FILES_LOCAL_DIR`, such as in a read-only container without a volume ([guide](../guides/run-the-image.md#2-run-it-with-docker)).
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:41546f0117e4085d6b85ba499bd1ac360931d6725005f413eab9ed8711e866ba -->
 
 ## Closure evidence
 
@@ -136,8 +146,11 @@ Three behaviours to plan for in operations ([runbook](runbook.md)):
 | KI-10 | #20: `web::Bytes` limits the body, `read_operations` the batch, and the `web::Costly` guard the fields that check a password or send an email | `a_request_runs_one_costly_field_whatever_its_aliases`, `a_batch_tries_one_password`, `a_batch_holds_up_to_ten_operations`, `a_body_over_two_megabytes_is_refused_unread`, `a_body_that_is_not_graphql_gets_a_problem_response`: passed in CI run [47420804788](https://github.com/nilesuan/bento-rs/actions/runs/47420804788) on `4a415fa` (#20), 2026-12-04 |
 | KI-11 | #19: `JwtAccessTokens::new` refuses the published example, and `.env.example` holds no secret | `the_published_example_secret_is_refused`, passed in CI run [47419320308](https://github.com/nilesuan/bento-rs/actions/runs/47419320308) on `2e03803` (#19), 2026-12-04. Run locally on 2026-12-05: with the old example, `bento` stops before serving and says how to make a secret; with none, it names `AUTH_JWT_SECRET`; the quick start's generated secret serves |
 | KI-04 | #32: `Notification::record_delivery`, and `record_failure` when it gives up, empty the body, and the Postgres outbox writes it back with the outcome | `the_body_is_kept_only_while_it_may_be_sent`, and against Postgres `a_body_is_kept_only_until_the_email_is_sent_or_given_up`, which reads the column. Passed in CI run [47567243359](https://github.com/nilesuan/bento-rs/actions/runs/47567243359) on `c57de0e` (#32), 2026-12-05, and locally on `0dd03e5` |
+| KI-05 | #37: the [retention sweeper](../../server/src/retention.rs) deletes expired tokens and stopped client secrets, settled emails, and dead jobs after their configured retention periods | The end-to-end retention test and the memory and Postgres deletion contracts passed locally on `e7b93b6` on 2026-12-06 ([privacy evidence](privacy.md#verification-and-exceptions)). CI on `e7b93b6`: NOT RUN (test job cancelled in [47585648491](https://github.com/nilesuan/bento-rs/actions/runs/47585648491)). The same checks passed on 2026-12-06 in [CI run 47585654609](https://github.com/nilesuan/bento-rs/actions/runs/47585654609/job/145879995873), testing `6653bf5` merged into `c6ca27e` as `c157a47` |
 | KI-12 | #32: `LogEmailSender` logs `to` and `subject` | Read in the code at `76228cd` on 2026-12-06. No test reads the log, so no CI run covers it: NOT RUN in CI, and NOT RUN against a running server |
 | KI-21 | #30: `LocalBlobStore::check_writable` creates the directory if it is missing, writes a new file in it and removes it, and syncs the directory, as an upload does; `serve` and `work` call it before they connect to anything. `LocalBlobStore::new` touches nothing, so the other commands neither create nor write it | `serve_and_work_stop_at_once_when_files_cannot_be_written`, `one_off_commands_run_where_files_cannot_be_written`, `a_directory_that_cannot_be_written_fails`, `a_directory_that_cannot_be_read_fails` and `a_new_store_touches_nothing_and_the_check_creates_its_directory`. The image built from #30, run read-only on 2026-12-05: without a volume, `serve` and `work` stopped at once, naming `FILES_LOCAL_DIR` and "Read-only file system", while `migrate` applied the migrations and `grant-role` got through startup to its own error; with a volume, `serve` answered both probes with 200 and left the volume empty. The tests passed in CI run [47553592143](https://github.com/nilesuan/bento-rs/actions/runs/47553592143) on `d9f56a3` (#30), 2026-12-05, whose image scan failed on the base's libssl, fixed by #33 |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 The defects fixed within the stack are in the [test report](test-report.md#defects-and-gaps).
 
@@ -149,4 +162,4 @@ No security exception has been granted. KI-02 and KI-13 stay open and visible un
 
 - [x] Known issues have reproducible evidence, impact, owners, and workarounds where available.
 - [ ] Risk acceptance is explicit, scoped, authorized, and time-bounded. No decision has been made yet.
-- [x] Fixes and closure have verification evidence: KI-01, KI-10, KI-11 and KI-21, the issues fixed so far, have theirs in [Closure evidence](#closure-evidence).
+- [x] Fixes and closure have verification evidence: KI-01, KI-05, KI-10, KI-11 and KI-21 have theirs in [Closure evidence](#closure-evidence).

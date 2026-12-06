@@ -132,14 +132,15 @@ async fn drain<T, F>(
 where
     F: Future<Output = Result<T, AppError>>,
 {
-    loop {
+    while !*shutdown.borrow() {
         let deleted = batch().await?;
         let more = full(&deleted);
         add(deleted);
-        if !more || *shutdown.borrow() {
-            return Ok(());
+        if !more {
+            break;
         }
     }
+    Ok(())
 }
 
 fn failed(module: &'static str, result: Result<(), AppError>) {
@@ -180,21 +181,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stops_after_the_batch_in_hand_when_asked() {
-        let (stop, stopped) = watch::channel(false);
-        stop.send_replace(true);
-        let mut batches = 0;
+    async fn starts_no_batch_when_already_stopped() {
+        let (_stop, stopped) = watch::channel(true);
+        let mut calls = 0;
+        let mut total = 0;
 
         drain(
             &stopped,
-            || async { Ok::<_, AppError>(10) },
+            || {
+                calls += 1;
+                async { Ok::<_, AppError>(10) }
+            },
             |batch: &u32| *batch == 10,
-            |_| batches += 1,
+            |batch| total += batch,
         )
         .await
         .unwrap();
 
-        assert_eq!(batches, 1);
+        assert_eq!(calls, 0);
+        assert_eq!(total, 0);
+    }
+
+    #[tokio::test]
+    async fn counts_the_batch_in_hand_when_asked_to_stop() {
+        let (stop, stopped) = watch::channel(false);
+        let mut calls = 0;
+        let mut total = 0;
+
+        drain(
+            &stopped,
+            || {
+                calls += 1;
+                async {
+                    stop.send_replace(true);
+                    Ok::<_, AppError>(10)
+                }
+            },
+            |batch: &u32| *batch == 10,
+            |batch| total += batch,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(calls, 1);
+        assert_eq!(total, 10);
     }
 
     #[tokio::test]
