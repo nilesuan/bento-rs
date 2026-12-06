@@ -13,12 +13,12 @@ mod view;
 
 use std::{sync::Arc, time::Duration};
 
-use kernel::{Authorizer, Clock, JobHandler, JobKind, Jobs};
+use kernel::{Authorizer, Clock, JobHandler, JobKind, Jobs, UserEraser};
 use users_domain::{UserRepository, jobs::ERASE_USER_DATA};
 
 pub use delete_user::DeleteUser;
 pub use directory::{UserDirectoryService, UserRegistryService};
-pub use erase_user_data::{EraseUserData, UserErasers};
+pub use erase_user_data::{EraseAccount, EraseUserData, UserErasers};
 pub use get_user::GetUser;
 pub use list_users::ListUsers;
 pub use register_user::{RegisterUser, RegisterUserInput};
@@ -60,21 +60,31 @@ impl UsersUseCases {
         }
     }
 
+    /// What deletes the account when a deleted user's data is erased:
+    /// `server` bounds it as it bounds the modules' erasers, and gives it
+    /// back to [`job_handlers`](Self::job_handlers).
+    pub fn account_eraser(&self) -> Arc<dyn UserEraser> {
+        Arc::new(EraseAccount::new(self.users.clone()))
+    }
+
     /// The handler of each kind of job the module runs, as
     /// `users_domain::jobs::JOBS` lists them: `server` gives them to the
-    /// worker. `erasers` erase a deleted user's data in every module, and
-    /// run in the order given: identity's first. `longest_run` is the
-    /// longest a request or a job may run: the erasure runs again once
-    /// what was running when the account went has ended (ADR 0042).
+    /// worker. `account` deletes the account first: the
+    /// [`account_eraser`](Self::account_eraser), bounded. `erasers` erase a
+    /// deleted user's data in every module, and run in the order given:
+    /// identity's first. `longest_run` is the longest a request or a job may
+    /// run: the erasure runs again once what was running when the account
+    /// went has ended (ADR 0042).
     pub fn job_handlers(
         &self,
+        account: Arc<dyn UserEraser>,
         erasers: UserErasers,
         longest_run: Duration,
     ) -> Vec<(JobKind, Arc<dyn JobHandler>)> {
         vec![(
             ERASE_USER_DATA,
             Arc::new(EraseUserData::new(
-                self.users.clone(),
+                account,
                 self.jobs.clone(),
                 self.clock.clone(),
                 erasers,

@@ -62,9 +62,9 @@ use crate::{
     jobs::{Handlers, TracedJobs},
 };
 
-/// A module's eraser, stopped once it has run for `budget`: one that stalls
-/// fails, as one that does not answer does, and the job asks the next
-/// module. Here, since the users module's inner layers have no timer.
+/// A step of the erasure, stopped once it has run for `budget`: one that
+/// stalls fails, as one that does not answer does, and the job takes the
+/// next step. Here, since the users module's inner layers have no timer.
 struct TimedEraser {
     inner: Arc<dyn kernel::UserEraser>,
     budget: std::time::Duration,
@@ -77,6 +77,26 @@ impl kernel::UserEraser for TimedEraser {
             .await
             .map_err(kernel::AppError::internal)?
     }
+}
+
+/// Bounds each step of the erasure, so that one that stalls holds up no
+/// other: it fails, and the next try takes it again. The modules' erasers
+/// share half of `a_try` equally; the account's deletion, which comes
+/// first, gets as long as each of them, from the other half, which is also
+/// for queuing the last pass.
+fn bounded_erasure(
+    account: Arc<dyn kernel::UserEraser>,
+    erasers: UserErasers,
+    a_try: std::time::Duration,
+) -> anyhow::Result<(Arc<dyn kernel::UserEraser>, UserErasers)> {
+    let slots = u32::try_from(erasers.len())?.max(1);
+    let budget = a_try / 2 / slots;
+    let timed = |inner| Arc::new(TimedEraser { inner, budget }) as Arc<dyn kernel::UserEraser>;
+    let erasers = erasers
+        .into_iter()
+        .map(|(name, inner)| (name, timed(inner)))
+        .collect();
+    Ok((timed(account), erasers))
 }
 
 /// Every module's use cases, wired to concrete adapters.
@@ -599,26 +619,18 @@ impl Modules {
             ("files", files.user_eraser()),
             ("notifications", notifications.user_eraser()),
         ];
-        // Each module gets an equal share of half a try, so that one that
-        // stalls holds up no other: it fails, and the next try asks it again.
-        // The other half is for the account, and for queuing the last pass.
-        let slots = u32::try_from(erasers.len())?.max(1);
-        let budget = users_domain::jobs::ERASE_USER_DATA.timeout() / 2 / slots;
-        let erasers = erasers
-            .into_iter()
-            .map(|(name, inner)| {
-                (
-                    name,
-                    Arc::new(TimedEraser { inner, budget }) as Arc<dyn kernel::UserEraser>,
-                )
-            })
-            .collect();
+        // Each step, the account's deletion included, gets a share of a try.
+        let (account, erasers) = bounded_erasure(
+            users.account_eraser(),
+            erasers,
+            users_domain::jobs::ERASE_USER_DATA.timeout(),
+        )?;
         // The erasure runs again once whatever was running when the account
         // went has ended: the longest request, or the longest try of a job.
         let longest_run = settings.request_timeout.max(jobs.catalog.longest_timeout());
         let mut job_handlers = Handlers::default();
         job_handlers.add(files.job_handlers())?;
-        job_handlers.add(users.job_handlers(erasers, longest_run))?;
+        job_handlers.add(users.job_handlers(account, erasers, longest_run))?;
         job_handlers.check(&jobs.catalog)?;
 
         Ok(Self {
@@ -695,31 +707,30 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn a_stalled_eraser_releases_the_job_to_run_the_next_module() {
-        use kernel::{ErasedUser, Job, JobHandler, UserEraser};
-        struct Stalled;
-        #[async_trait::async_trait]
-        impl UserEraser for Stalled {
-            async fn erase_user(&self, _: &ErasedUser) -> Result<(), kernel::AppError> {
-                std::future::pending().await
-            }
+    /// A step of the erasure that never returns.
+    struct Stalled;
+
+    #[async_trait::async_trait]
+    impl kernel::UserEraser for Stalled {
+        async fn erase_user(&self, _: &kernel::ErasedUser) -> Result<(), kernel::AppError> {
+            std::future::pending().await
         }
-        let next = Arc::new(kernel::testing::FakeUserEraser::new());
+    }
+
+    /// Runs a first pass of the erasure with steps bounded as `wire` bounds
+    /// them, in a try of 20 milliseconds, and returns how it ended.
+    async fn erase_with(
+        account: Arc<dyn kernel::UserEraser>,
+        erasers: UserErasers,
+    ) -> Result<(), kernel::AppError> {
+        use kernel::{Job, JobHandler};
+        let (account, erasers) =
+            bounded_erasure(account, erasers, Duration::from_millis(20)).unwrap();
         let handler = users_application::EraseUserData::new(
-            Arc::new(InMemoryUserRepository::default()),
+            account,
             Arc::new(kernel::testing::FakeJobs::new()),
             Arc::new(kernel::SystemClock),
-            vec![
-                (
-                    "stalled",
-                    Arc::new(TimedEraser {
-                        inner: Arc::new(Stalled),
-                        budget: Duration::from_millis(1),
-                    }),
-                ),
-                ("next", next.clone()),
-            ],
+            erasers,
             Duration::from_secs(60),
         );
         let id = uuid::Uuid::now_v7();
@@ -732,12 +743,38 @@ mod tests {
             1,
             chrono::Utc::now(),
         );
-        let err = tokio::time::timeout(Duration::from_secs(2), handler.handle(&job))
+        tokio::time::timeout(Duration::from_secs(2), handler.handle(&job))
             .await
             .expect("job did not stall")
-            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_eraser_releases_the_job_to_run_the_next_module() {
+        let next = Arc::new(kernel::testing::FakeUserEraser::new());
+        let account =
+            users_application::EraseAccount::new(Arc::new(InMemoryUserRepository::default()));
+
+        let err = erase_with(
+            Arc::new(account),
+            vec![("stalled", Arc::new(Stalled)), ("next", next.clone())],
+        )
+        .await
+        .unwrap_err();
+
         assert_eq!(err.kind(), kernel::ErrorKind::Internal);
         assert_eq!(next.erased().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_account_deletion_releases_the_job_to_run_the_modules() {
+        let modules = Arc::new(kernel::testing::FakeUserEraser::new());
+
+        let err = erase_with(Arc::new(Stalled), vec![("orders", modules.clone())])
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), kernel::ErrorKind::Internal);
+        assert_eq!(modules.erased().len(), 1, "the modules erase all the same");
     }
 
     #[test]
