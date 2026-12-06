@@ -109,6 +109,17 @@ async fn order_lookup_refuses_a_legacy_total_graphqls_int_cannot_hold() {
             None,
         );
         orders.insert(&order).await.expect("seed a stored order");
+        let metadata = schema
+            .execute(
+                Request::new(format!(r#"{{ order(id: "{id}") {{ id status }} }}"#))
+                    .data(Actor::user(customer)),
+            )
+            .await;
+        let metadata = serde_json::to_value(metadata).expect("serialize GraphQL response");
+        assert!(metadata.get("errors").is_none(), "{metadata}");
+        assert_eq!(metadata["data"]["order"]["id"], id.to_string());
+        assert_eq!(metadata["data"]["order"]["status"], "PLACED");
+
         let response = schema
             .execute(
                 Request::new(format!(r#"{{ order(id: "{id}") {{ totalCents }} }}"#))
@@ -122,7 +133,7 @@ async fn order_lookup_refuses_a_legacy_total_graphqls_int_cannot_hold() {
             assert_eq!(body["data"]["order"]["totalCents"], total);
         } else {
             assert!(body["data"]["order"].is_null(), "{body}");
-            assert_eq!(body["errors"][0]["path"], json!(["order"]));
+            assert_eq!(body["errors"][0]["path"], json!(["order", "totalCents"]));
             assert_eq!(
                 body["errors"][0]["extensions"]["code"],
                 "INTERNAL_SERVER_ERROR"

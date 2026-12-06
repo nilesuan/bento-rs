@@ -1,5 +1,5 @@
 use async_graphql::{Context, Object, Result, connection::Connection};
-use kernel::{AppError, ErrorKind};
+use kernel::ErrorKind;
 use orders_application::OrdersUseCases;
 use uuid::Uuid;
 use web::{connection, graphql_actor, graphql_error, graphql_page};
@@ -28,15 +28,7 @@ impl OrdersQuery {
             .execute(graphql_actor(ctx), id)
             .await
         {
-            Ok(order) => {
-                // Storage may still contain totals written before the limit.
-                i32::try_from(order.total_cents).map_err(|_| {
-                    graphql_error(AppError::internal(
-                        "stored order total does not fit in GraphQL Int",
-                    ))
-                })?;
-                Ok(Some(order.into()))
-            }
+            Ok(order) => Ok(Some(order.into())),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(graphql_error(err)),
         }

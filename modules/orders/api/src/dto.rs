@@ -1,10 +1,12 @@
 //! The wire types, shared by REST and GraphQL so the two APIs stay identical.
 
-use async_graphql::{Enum, InputObject, SimpleObject};
+use async_graphql::{ComplexObject, Enum, InputObject, SimpleObject};
 use chrono::{DateTime, Utc};
+use kernel::AppError;
 use orders_application::{OrderStatus, OrderView, PlaceOrderInput};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use web::graphql_error;
 
 /// `PLACED` or `CANCELLED`, the same in JSON and GraphQL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Enum)]
@@ -27,15 +29,28 @@ impl From<OrderStatus> for OrderStatusDto {
 /// An order.
 #[derive(Debug, Clone, Serialize, SimpleObject)]
 #[serde(rename_all = "camelCase")]
-#[graphql(name = "Order")]
+#[graphql(name = "Order", complex)]
 pub struct OrderDto {
     pub id: Uuid,
     pub customer_id: Uuid,
-    /// The total, in cents.
+    #[graphql(skip)]
     pub total_cents: i64,
     pub status: OrderStatusDto,
     pub placed_at: DateTime<Utc>,
     pub cancelled_at: Option<DateTime<Utc>>,
+}
+
+#[ComplexObject]
+impl OrderDto {
+    /// The total, in cents.
+    async fn total_cents(&self) -> async_graphql::Result<i32> {
+        // Legacy orders can still expose their metadata and REST total.
+        i32::try_from(self.total_cents).map_err(|_| {
+            graphql_error(AppError::internal(
+                "stored order total does not fit in GraphQL Int",
+            ))
+        })
+    }
 }
 
 impl From<OrderView> for OrderDto {

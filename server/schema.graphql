@@ -492,13 +492,13 @@ An order.
 type Order {
 	id: UUID!
 	customerId: UUID!
+	status: OrderStatus!
+	placedAt: DateTime!
+	cancelledAt: DateTime
 	"""
 	The total, in cents.
 	"""
 	totalCents: Int!
-	status: OrderStatus!
-	placedAt: DateTime!
-	cancelledAt: DateTime
 }
 
 type OrderConnection {

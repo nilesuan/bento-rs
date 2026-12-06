@@ -341,19 +341,21 @@ Checked against `c615b15`:
 - [ADR 0006](../adr/0006-one-error-model.md) lists six error kinds (line 13); the [kernel's error.rs](../../shared/kernel/src/error.rs) has seven, with `TooLarge` ([DEBT-09](tech-debt.md)).
 <!-- coderabbit-ai-generated:v1 -->
 
+<!-- coderabbit-ai-generated-section:v1:620eda02f00654da28485e0edb6421dafd42b507049cf459712d35a167bfa5ea -->
+
 <!-- coderabbit-ai-generated-section:v1:19226efdbc642be2bd916e7629e6ec98c03159da9629a569cfb38061ea3a11a9 -->
 
 - #39 keeps GraphQL's signed 32-bit `Int` for `totalCents`, `expiresIn` and `sizeBytes`. Placing or reordering above 2,147,483,647 cents returns HTTP 422 over REST or a `BAD_USER_INPUT` field error over GraphQL, both with reason `orders.total_too_large`. Startup refuses `FILES_MAX_BYTES` above 2,147,483,647, and access tokens already cap `expiresIn` at 3,600 seconds.
 
 ### GraphQL Int rollout
 
-An authorized GraphQL `order(id: …)` lookup of a stored order whose total does not fit returns an `INTERNAL_SERVER_ERROR` at the `order` field instead of returning the order. A missing or hidden order still returns null without an error. REST reads continue to return the stored total.
+An authorized GraphQL order lookup can return metadata such as `id` or `status` even if the stored total is out of range. Selecting `totalCents` on any GraphQL order result checks the range and reports `INTERNAL_SERVER_ERROR` at that field if it does not fit. Since `totalCents` is non-null, a lookup requesting it can return a null result. A missing or hidden order still returns null without an error. REST reads continue to return the stored total.
 
 All GraphQL order and file results fit the limit once existing oversized records have been handled and no process can create more. Before relying on that guarantee:
 
 1. Upgrade or stop every older instance and other writer that can still store oversized orders or files. Keep the upload limit in range on every active instance, including during rollback.
 2. Check for remaining rows with `SELECT count(*) FROM orders.orders WHERE total_cents > 2147483647` and `SELECT count(*) FROM files.files WHERE size_bytes > 2147483647`. These queries only report counts.
-3. Reconcile oversized orders against the original amounts and archive or remove records that cannot be represented accurately. Replace oversized files with uploads within the limit, or archive or remove the file records and their contents through the project's normal retention process. Do not truncate order totals or change file sizes without changing the underlying contents. Recheck both counts after the cleanup. Until then, order lists, cancellation responses and file queries may still encounter oversized values.
+3. Reconcile oversized orders against the original amounts and archive or remove records that cannot be represented accurately. Replace oversized files with uploads within the limit, or archive or remove the file records and their contents through the project's normal retention process. Do not truncate order totals or change file sizes without changing the underlying contents. Recheck both counts after the cleanup. Until then, requesting an oversized order total produces a field error, and file queries may still encounter oversized values.
 
 <!-- /coderabbit-ai-generated:v1 -->
 
