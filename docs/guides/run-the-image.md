@@ -79,8 +79,9 @@ spec:
       # Stopping takes APP_SHUTDOWN_DELAY_SECS (5 in the image), then up to
       # APP_REQUEST_TIMEOUT_SECS (30) for the requests in flight, then up to
       # 17 seconds to send the last telemetry: 5 for each OpenTelemetry
-      # signal, then 2 for Sentry.
-      terminationGracePeriodSeconds: 55
+      # signal, then 2 for Sentry. Allow 55 seconds for the API alone,
+      # or 80 with workers and the default 60-second job timeout.
+      terminationGracePeriodSeconds: 80
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -111,7 +112,7 @@ spec:
             limits: { memory: 512Mi }
 ```
 
-- **Stopping.** On SIGTERM, the server answers `/health/ready` with 503 for `APP_SHUTDOWN_DELAY_SECS`, which the image sets to 5, while it still serves every request; then it stops accepting connections and finishes those in flight ([ADR 0044](../adr/0044-drain-probe-workers-and-name-the-commit.md)). Kubernetes takes the pod out of its Service as it sends SIGTERM, and the delay covers the seconds that kube-proxy and the ingress take to notice. A load balancer that checks the pods itself needs a delay of at least its check interval times its unhealthy threshold. Keep `terminationGracePeriodSeconds` above the delay plus `APP_REQUEST_TIMEOUT_SECS`, plus 20 seconds for the last telemetry: the default, 30, is too short. The workers beside the server are told to stop at the signal, and stop while it drains. The notification worker sends the email in hand, within 30 seconds over SMTP and 15 through an API, and gives the rest of its batch back, due at once: it ends within the delay plus the request timeout. A job in hand may take its kind's timeout, 60 seconds by default, longer than this grace period; raise it to cover the longest job, or run the jobs in `bento work`. A pod killed sooner loses no queued work, but cuts off the requests it still serves. A job or an email cut short is tried again once its lease runs out, and an email cut short may then be sent twice.
+- **Stopping.** On SIGTERM, the server answers `/health/ready` with 503 for `APP_SHUTDOWN_DELAY_SECS`, which the image sets to 5, while it still serves every request; then it stops accepting connections and finishes those in flight ([ADR 0044](../adr/0044-drain-probe-workers-and-name-the-commit.md)). Kubernetes takes the pod out of its Service as it sends SIGTERM, and the delay covers the seconds that kube-proxy and the ingress take to notice. A load balancer that checks the pods itself needs a delay of at least its check interval times its unhealthy threshold. For the API alone, budget for the delay plus `APP_REQUEST_TIMEOUT_SECS`, plus 20 seconds for telemetry. Kubernetes defaults to 30 seconds, which is too short. Workers beside the API begin stopping at the same time as the HTTP drain. The notification worker sends the email in hand, within 30 seconds over SMTP and 15 through an API, and gives the rest of its batch back, due at once. A job in hand may take its kind's timeout, 60 seconds by default. When workers run in this pod, allow 20 seconds for telemetry after the longest of the HTTP shutdown (delay plus request timeout), the longest job timeout, and the notification shutdown (one send plus outbox updates). With the default job timeout, allow at least 80 seconds, or disable workers here and run them in `bento work`. A pod killed sooner loses no queued work, but cuts off the requests it still serves. A job or an email cut short is tried again once its lease runs out, and an email cut short may then be sent twice.
 
 - **Files.** With more than one replica, keep files in S3. A volume belongs to one pod, so a file uploaded through one replica would be missing from the others.
 - **Revoked tokens.** With more than one replica, set `CACHE_URL` or `IDENTITY_CACHE_URL`, so that a sign-out reaches every replica ([KI-20](../product/known-issues.md)).
@@ -121,8 +122,9 @@ spec:
   ```yaml
       spec:
         # The longest job may take its kind's timeout, 60 seconds by
-        # default, and the email in hand 30 seconds; then up to 17 seconds
-        # for the last telemetry. A try cut short runs again once its
+        # default. The notification worker stops in parallel after
+        # the email in hand and its outbox updates. Allow up to 17 more
+        # seconds for telemetry. A try cut short runs again once its
         # lease runs out.
         terminationGracePeriodSeconds: 80
         containers:

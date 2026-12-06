@@ -20,7 +20,7 @@ tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
 tests/commands.rs      serve and work stop at start where they cannot store files; the one-off commands still run
 tests/mail_transport.rs  each start that uses MAIL_TRANSPORT=log warns, once, that no email is sent
-tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue
+tests/probes.rs        serve drains before it stops; work answers its probes, and stays unready until a claim reaches its queue. A failed claim makes it unready; when all slots are busy, the queue check keeps its last result
 tests/support/         what the tests that run the binary share: a database of their own, requests over TCP
 ```
 

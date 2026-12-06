@@ -10,12 +10,15 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
-use platform::resources::Resources;
+use platform::resources::{ResourceError, Resources};
 use serde_json::{Value, json};
+use tokio::time::{Instant, timeout};
+
+const DATABASE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What the probes check. The process keeps a clone, to say when it
 /// begins to stop: cloning is cheap, and every clone shares that.
@@ -103,17 +106,38 @@ async fn live(State(health): State<Health>) -> (StatusCode, Json<Value>) {
 /// the last time it tried. Caches are left out: requests work without
 /// them, so a cache outage must not take every instance out of service.
 async fn ready(State(health): State<Health>) -> (StatusCode, Json<Value>) {
+    readiness(&health, async {
+        if let Some(resources) = &health.0.resources {
+            resources.check_databases().await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn readiness(
+    health: &Health,
+    check_databases: impl Future<Output = Result<(), ResourceError>>,
+) -> (StatusCode, Json<Value>) {
     if health.stopping() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "status": "stopping" })),
-        );
+        return stopping();
     }
-    if let Some(resources) = &health.0.resources
-        && let Err(err) = resources.check_databases().await
-    {
-        tracing::warn!(error = %err, "readiness check failed");
-        return unavailable();
+
+    let databases = timeout(DATABASE_PROBE_TIMEOUT, check_databases).await;
+    // Shutdown can begin while waiting for the databases.
+    if health.stopping() {
+        return stopping();
+    }
+    match databases {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "readiness check failed");
+            return unavailable();
+        }
+        Err(_) => {
+            tracing::warn!("readiness check failed: database check timed out");
+            return unavailable();
+        }
     }
     for heartbeat in &health.0.loops {
         if let Err(problem) = heartbeat.reachable() {
@@ -121,7 +145,17 @@ async fn ready(State(health): State<Health>) -> (StatusCode, Json<Value>) {
             return unavailable();
         }
     }
+    if health.stopping() {
+        return stopping();
+    }
     (StatusCode::OK, Json(json!({ "status": "ok" })))
+}
+
+fn stopping() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "status": "stopping" })),
+    )
 }
 
 fn unavailable() -> (StatusCode, Json<Value>) {
@@ -286,28 +320,68 @@ mod tests {
         assert_eq!(status(&health, "/health/live").await.0, StatusCode::OK);
     }
 
+    fn assert_timer_elapsed(started: Instant, delay: Duration) {
+        // Tokio rounds a timer's deadline up to the next millisecond.
+        let elapsed = started.elapsed();
+        assert!(
+            (delay..=delay + Duration::from_millis(1)).contains(&elapsed),
+            "{elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_database_check_returns_unavailable_at_the_deadline() {
+        let health = Health::default();
+        let started = Instant::now();
+
+        let (ready, body) = readiness(&health, std::future::pending()).await;
+        assert_eq!(ready, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "unavailable");
+        assert_timer_elapsed(started, DATABASE_PROBE_TIMEOUT);
+    }
+
     #[tokio::test]
+    async fn readiness_reports_shutdown_that_began_during_a_database_check() {
+        let health = Health::default();
+
+        let (ready, body) = readiness(&health, async {
+            health.stop();
+            Ok(())
+        })
+        .await;
+        assert_eq!(ready, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "stopping");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn draining_stops_readiness_at_once_and_returns_after_the_delay() {
+        use std::{future::poll_fn, task::Poll};
+
         let health = Health::default();
         let delay = Duration::from_millis(300);
         let started = Instant::now();
-
-        let drained = tokio::spawn({
-            let health = health.clone();
-            async move { health.drain(delay).await }
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!drained.is_finished(), "returned before the delay");
+        let mut drained = std::pin::pin!(health.drain(delay));
+        // Poll once to start draining and arm the timer before advancing time.
+        poll_fn(|cx| {
+            assert!(drained.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
         assert_eq!(
             status(&health, "/health/ready").await.0,
             StatusCode::SERVICE_UNAVAILABLE
         );
-        drained.await.unwrap();
-
-        assert!(started.elapsed() >= delay, "{:?}", started.elapsed());
+        tokio::time::advance(delay / 2).await;
+        poll_fn(|cx| {
+            assert!(drained.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drained.await;
+        assert_timer_elapsed(started, delay);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn liveness_fails_when_a_loop_stalls_or_ends() {
         let beating = Heartbeat::new("the job worker", Duration::from_secs(60));
         let stalling = Heartbeat::new("the notification worker", Duration::from_millis(20));
@@ -315,7 +389,9 @@ mod tests {
         let running = stalling.running();
         assert_eq!(status(&health, "/health/live").await.0, StatusCode::OK);
 
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::advance(Duration::from_millis(20)).await;
+        assert_eq!(status(&health, "/health/live").await.0, StatusCode::OK);
+        tokio::time::advance(Duration::from_millis(1)).await;
         let (live, body) = status(&health, "/health/live").await;
         assert_eq!(live, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["status"], "stalled");

@@ -87,11 +87,24 @@ pub struct WorkersConfig {
     /// How many jobs each instance runs at once (`JOBS_CONCURRENCY`, 8 by
     /// default).
     pub job_concurrency: NonZeroU32,
-    /// The port on which `bento work` answers `GET /health/live` and
-    /// `GET /health/ready`, on `APP_HOST` (`APP_HEALTH_PORT`). Unset, the
-    /// default, it listens on nothing. `bento serve` answers its probes on
-    /// `APP_PORT`, and ignores this.
-    pub health_port: Option<u16>,
+    health_port: Option<String>,
+}
+
+impl WorkersConfig {
+    /// The optional port on which `bento work` answers health probes on
+    /// `APP_HOST`. Only that command validates `APP_HEALTH_PORT`.
+    pub fn health_port(&self) -> Result<Option<u16>, ConfigError> {
+        self.health_port
+            .as_ref()
+            .map(|value| {
+                value.parse::<u16>().map_err(|err| ConfigError::Invalid {
+                    name: "APP_HEALTH_PORT",
+                    value: value.clone(),
+                    reason: err.to_string(),
+                })
+            })
+            .transpose()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -773,7 +786,7 @@ impl Config {
             workers: WorkersConfig {
                 with_server: env.parse_or("APP_RUN_WORKERS", "true")?,
                 job_concurrency: env.parse_or("JOBS_CONCURRENCY", "8")?,
-                health_port: env.parse_optional("APP_HEALTH_PORT")?,
+                health_port: env.optional("APP_HEALTH_PORT"),
             },
         };
         Ok(config)
@@ -1116,23 +1129,6 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
         Ok(ModuleConfig { database, cache })
     }
 
-    /// The value, parsed, unless the variable is unset or blank.
-    fn parse_optional<T>(&self, name: &'static str) -> Result<Option<T>, ConfigError>
-    where
-        T: FromStr,
-        T::Err: fmt::Display,
-    {
-        self.optional(name)
-            .map(|value| {
-                value.parse().map_err(|err: T::Err| ConfigError::Invalid {
-                    name,
-                    reason: err.to_string(),
-                    value,
-                })
-            })
-            .transpose()
-    }
-
     fn parse_or<T>(&self, name: &'static str, default: &str) -> Result<T, ConfigError>
     where
         T: FromStr,
@@ -1463,13 +1459,17 @@ mod tests {
             ("APP_HEALTH_PORT", "8081"),
         ])
         .unwrap();
-        let bad_port = config(&[DATABASE, SECRET, ("APP_HEALTH_PORT", "70000")]).unwrap_err();
+        let bad_port = config(&[DATABASE, SECRET, ("APP_HEALTH_PORT", "70000")])
+            .unwrap()
+            .workers
+            .health_port()
+            .unwrap_err();
         let bad_delay = config(&[DATABASE, SECRET, ("APP_SHUTDOWN_DELAY_SECS", "-1")]).unwrap_err();
 
         assert_eq!(defaults.http.shutdown_delay, Duration::ZERO);
-        assert_eq!(defaults.workers.health_port, None);
+        assert_eq!(defaults.workers.health_port().unwrap(), None);
         assert_eq!(set.http.shutdown_delay, Duration::from_secs(5));
-        assert_eq!(set.workers.health_port, Some(8081));
+        assert_eq!(set.workers.health_port().unwrap(), Some(8081));
         assert!(
             bad_port
                 .to_string()

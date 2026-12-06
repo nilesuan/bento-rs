@@ -67,6 +67,10 @@ impl DeliverDueNotifications {
     /// no try counted. A worker told to stop thus waits for one send at
     /// most, not for a batch, which may take up to its lease.
     pub async fn execute_until(&self, stop: impl Fn() -> bool) -> Result<DeliveryReport, AppError> {
+        if stop() {
+            return Ok(DeliveryReport::default());
+        }
+
         let send_budget = (Self::LEASE - Self::UPDATE_RESERVE)
             .to_std()
             .expect("positive send budget");
@@ -107,12 +111,24 @@ impl DeliverDueNotifications {
                 Ok(()) => notification.record_delivery(self.clock.now()),
                 Err(err) => notification.record_failure(&err, self.clock.now()),
             }
-            if !self
+            match self
                 .notifications
                 .update(&notification, lease, self.clock.now())
-                .await?
+                .await
             {
-                continue;
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    // This send was already attempted. Keep its lease so a
+                    // failed save does not make it immediately deliverable.
+                    if let Err(release_error) = self.give_back(due).await {
+                        tracing::warn!(
+                            ?release_error,
+                            "could not release all untouched notifications"
+                        );
+                    }
+                    return Err(error);
+                }
             }
             // The reason stays in `last_error`, out of the log: a mail
             // server's reply often repeats the recipient's address.
@@ -151,22 +167,32 @@ impl DeliverDueNotifications {
         notifications: impl Iterator<Item = Notification>,
     ) -> Result<usize, AppError> {
         let mut given_back = 0;
+        let mut errors = Vec::new();
         for mut notification in notifications {
             let lease = notification.next_attempt_at();
             let now = self.clock.now();
             // A lease that ends now: due again at once.
             notification.lease(now);
-            if self.notifications.update(&notification, lease, now).await? {
-                given_back += 1;
+            match self.notifications.update(&notification, lease, now).await {
+                Ok(true) => given_back += 1,
+                Ok(false) => {}
+                Err(error) => errors.push(error),
             }
         }
-        Ok(given_back)
+        if errors.is_empty() {
+            Ok(given_back)
+        } else {
+            Err(AppError::internal(format!(
+                "released {given_back} untouched notifications; release errors: {errors:?}"
+            )))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
+    use chrono::{DateTime, Utc};
     use kernel::SystemClock;
     use notifications_domain::{DeliveryError, Email};
     use notifications_infrastructure::{InMemoryMailbox, InMemoryNotificationRepository};
@@ -236,6 +262,111 @@ mod tests {
         );
         assert_eq!(worker.execute().await.unwrap().attempted(), 0);
         assert!(mailbox.take().is_empty());
+    }
+
+    #[derive(Default)]
+    struct FailingOutbox(InMemoryNotificationRepository);
+
+    #[async_trait]
+    impl NotificationRepository for FailingOutbox {
+        async fn insert(&self, notification: &Notification) -> Result<(), AppError> {
+            self.0.insert(notification).await
+        }
+
+        async fn claim_due(
+            &self,
+            now: DateTime<Utc>,
+            lease_until: DateTime<Utc>,
+            limit: u32,
+        ) -> Result<Vec<Notification>, AppError> {
+            self.0.claim_due(now, lease_until, limit).await
+        }
+
+        async fn update(
+            &self,
+            notification: &Notification,
+            lease: DateTime<Utc>,
+            now: DateTime<Utc>,
+        ) -> Result<bool, AppError> {
+            if notification.attempts() > 0 {
+                return Err(AppError::internal("saving the delivery failed"));
+            }
+            let Message::Email(email) = notification.message();
+            if email.to().as_str() == "grace@example.com" {
+                return Err(AppError::internal("releasing the lease failed"));
+            }
+            self.0.update(notification, lease, now).await
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_before_claim_leaves_the_outbox_untouched() {
+        let outbox = Arc::new(FailingOutbox::default());
+        QueueEmail::new(outbox.clone(), Arc::new(SystemClock))
+            .execute(QueueEmailInput {
+                to: "grace@example.com".to_owned(),
+                subject: "Hello".to_owned(),
+                body: "Hi".to_owned(),
+            })
+            .await
+            .unwrap();
+        let due_at = outbox.0.all()[0].next_attempt_at();
+        let mailbox = Arc::new(InMemoryMailbox::default());
+        let deliver =
+            DeliverDueNotifications::new(outbox.clone(), mailbox.clone(), Arc::new(SystemClock));
+
+        assert_eq!(
+            deliver.execute_until(|| true).await.unwrap(),
+            DeliveryReport::default()
+        );
+        assert_eq!(outbox.0.all()[0].next_attempt_at(), due_at);
+        assert!(mailbox.take().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_releases_untouched_notifications_even_if_one_release_fails() {
+        let outbox = Arc::new(FailingOutbox::default());
+        // Give the rows distinct due times to fix the order in which they are claimed.
+        let now = SystemClock.now() - TimeDelta::minutes(1);
+        for (to, offset) in ["ada@example.com", "grace@example.com", "edsger@example.com"]
+            .into_iter()
+            .zip(0..3)
+        {
+            let enqueue = QueueEmail::new(
+                outbox.clone(),
+                Arc::new(kernel::FixedClock(now + TimeDelta::seconds(offset))),
+            );
+            enqueue
+                .execute(QueueEmailInput {
+                    to: to.to_owned(),
+                    subject: "Hello".to_owned(),
+                    body: "Hi".to_owned(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let mailbox = Arc::new(InMemoryMailbox::default());
+        let deliver =
+            DeliverDueNotifications::new(outbox.clone(), mailbox.clone(), Arc::new(SystemClock));
+        let error = deliver.execute().await.unwrap_err();
+
+        assert_eq!(
+            std::error::Error::source(&error).unwrap().to_string(),
+            "saving the delivery failed"
+        );
+        let sent = mailbox.take();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].to().as_str(), "ada@example.com");
+        let now = SystemClock.now();
+        for notification in outbox.0.all() {
+            let Message::Email(email) = notification.message();
+            assert_eq!(notification.attempts(), 0);
+            assert_eq!(
+                notification.is_due(now),
+                email.to().as_str() == "edsger@example.com"
+            );
+        }
     }
 
     struct Unreachable;
