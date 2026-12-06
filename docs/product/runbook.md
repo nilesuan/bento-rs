@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-05 |
+| Last reviewed | 2026-12-06 |
 | Review trigger | After an incident or an exercise, and when a command, a log line, an adapter, a dependency or the operator role changes |
 | Related work | [Build and deployment](build-and-deployment.md), [threat model](threat-model.md), [known issues](known-issues.md) |
 
@@ -128,7 +128,7 @@ A job that died because "for 24 hours, workers that do not know the job kind …
 | The blob store | Uploads and downloads fail with 500. `files:DeleteContent` jobs are retried, then die. With `FILES_STORAGE=local`, `serve` and `work` do not start while they cannot write in `FILES_LOCAL_DIR`, a full volume included | On a full volume, free space or grow it first: no worker starts to delete contents until then. Afterwards, RB-05 |
 | The mail provider | Emails are queued, and retried after 1, 2, 4 and 8 minutes, so an outage over about 15 minutes fails them. A refusal fails one at once | Optionally, switch `MAIL_TRANSPORT` to a second provider, and restart the workers. Afterwards, RB-06 |
 | SQS or RabbitMQ | With RabbitMQ, `serve` and `work` do not start; `migrate`, `grant-role`, `attach-policy` and `detach-policy` do, since they queue no job. A running C-WORK's readiness answers 503 while its claims fail. Queuing fails, leaving deleted files' contents behind: "could not queue the removal of a deleted file's content; it is left behind" | Afterwards, delete the keys that those warnings name ([KI-07](known-issues.md)) |
-| The identity provider | `serve` does not start; `work` and the other commands do, since they check no token. Running instances keep the keys they have, and refuse a token signed with another key (401) | Wait |
+| The identity provider | `serve` does not start; `work` and the other commands do, since they check no token. Running instances keep the keys they have, and answer a token signed with another key, such as one the provider rotated to, with 500 until they can fetch the keys again | Wait |
 
 Do not restart or add instances while Postgres or RabbitMQ is down, or, with `FILES_STORAGE=local`, while `FILES_LOCAL_DIR` cannot be written, nor `serve` instances while the identity provider is down: new ones cannot start, and running ones recover by themselves. So liveness must use `/health/live`. While only the identity provider is down, `work` instances start, and may be restarted or added, for a change of `MAIL_TRANSPORT` for example.
 
@@ -200,9 +200,8 @@ RB-03 on every instance is the check: the probes and sign-in answer 200, errors 
 
 - The template has no incident process: a project links its own. Record each change with its time, and after each use update the exercise record and any step that differed.
 - **Findings, open for the Maintainer:**
-  - a failed email is never sent again ([`notification.rs`](../../modules/notifications/domain/src/notification.rs#L117), [DEBT-01](tech-debt.md));
-  - nothing ends every session at once: a new `AUTH_JWT_SECRET` leaves refresh tokens working ([`config.rs`](../../shared/platform/src/config.rs#L374-L376));
-  - nothing records who changed roles or policies ([access use cases](../../modules/access/application/src)).
+  - a failed email is never sent again ([`notification.rs`](../../modules/notifications/domain/src/notification.rs#L127-L137), [DEBT-01](tech-debt.md));
+  - nothing ends every session at once: a new `AUTH_JWT_SECRET` leaves refresh tokens working ([`config.rs`](../../shared/platform/src/config.rs#L398-L400)).
 
 ## Exercise record
 
