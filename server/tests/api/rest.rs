@@ -319,6 +319,8 @@ async fn once_stopping_only_readiness_fails_and_every_request_is_still_served() 
     let ready = app.get("/health/ready").await;
     assert_eq!(ready.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(ready.body["status"], "stopping");
+    // Plain JSON, as the probes always answer, not a problem.
+    assert_eq!(ready.content_type.as_deref(), Some("application/json"));
     assert_eq!(app.get("/health/live").await.status, StatusCode::OK);
     let me = app.get_as(&ada, "/api/v1/users/me").await;
     assert_eq!(me.status, StatusCode::OK, "{me:?}");
