@@ -8,7 +8,8 @@ src/main.rs            the commands (serve, work, migrate, grant-role, attach-po
 src/modules.rs         which adapter implements each port (Modules::postgres, Modules::in_memory, wire),
                        and what each module declares: migrations(), catalog(), feature_catalog(), job_catalog()
 src/bridges/           one module's port, answered with another module's contract
-src/app.rs             HTTP router, middleware, health probes
+src/app.rs             HTTP router, middleware
+src/health.rs          the health probes, for serve and for work (APP_HEALTH_PORT), and the Heartbeat of the job and notification workers
 src/auth.rs            middleware: access token and address -> kernel::Actor for each request
 src/attempts.rs        the identity module's limits on attempts: settings -> AttemptLimits, where they are counted,
                        and the identity.attempts.refused metric
@@ -22,6 +23,8 @@ tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
 tests/commands.rs      serve and work stop at start where they cannot store files, or reach a service they use; the other commands still run
 tests/mail_transport.rs  each start that uses MAIL_TRANSPORT=log warns, once, that no email is sent
+tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue
+tests/support/         what the tests that run the binary share: a database of their own, requests over TCP
 ```
 
 ## Commands
@@ -42,6 +45,7 @@ tests/mail_transport.rs  each start that uses MAIL_TRANSPORT=log warns, once, th
 - **An adapter that configuration chooses** is built in `main.rs`, from a setting in `platform::config` ([shared/AGENTS.md](../shared/AGENTS.md)).
 - **`serve` and `work` check at start what they cannot work without**, such as writing in `FILES_LOCAL_DIR` (`check_file_storage`), and stop with an error that says how to fix it, rather than fail at each request. The one-off commands (`migrate`, `grant-role` and the policy commands) also run in a read-only container without a volume: never make them check, create or write what they do not use, and keep constructors such as `LocalBlobStore::new` from touching it.
 - **A command reaches, as it starts, only the services it uses**, so that access can be repaired, and jobs run, through an outage of the rest. `serve` checks tokens and queues jobs: it reaches the identity provider and RabbitMQ as it starts, and does not start without them. `work` reaches RabbitMQ, not the provider. `grant-role` and the policy commands reach neither. `Command::checks_tokens` and `Command::uses_job_queue` in `main.rs` say which; an adapter that reaches its service when it is made has a constructor that does not, for the others (`OidcTokens::new`, `RabbitJobQueue::new`). A new command says what it uses, and a new adapter that reaches a service as it is made gets such a constructor.
+- **The job and notification worker loops** each hold `Heartbeat::running()`'s guard, and beat each time round, within the bound its heartbeat was made with: liveness fails otherwise. The retention sweeper has no heartbeat. A change that makes a round take longer moves that bound with it ([ADR 0044](../docs/adr/0044-drain-probe-workers-and-name-the-commit.md)).
 - **End-to-end tests** run the whole application with in-memory adapters:
   - start with `TestApp::in_memory()`;
   - then use `sign_up`, `admin`, `grant`, `get_as`, `post_as`, `graphql_as`, `run_jobs` and `emails`;

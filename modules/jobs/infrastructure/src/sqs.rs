@@ -9,8 +9,9 @@ use aws_sdk_sqs::{
 use chrono::{DateTime, TimeDelta, Utc};
 use jobs_domain::{ClaimedJob, JobQueue, Lease, QueuedJob};
 use kernel::{AppError, Clock};
+use tokio::time::{Instant, timeout_at};
 
-use crate::message::Body;
+use crate::{CLAIM_BUDGET, message::Body};
 
 /// The longest SQS delays a message before it can be received: 15 minutes.
 const LONGEST_DELAY_SECS: i64 = 900;
@@ -23,16 +24,26 @@ const MOST_PER_RECEIVE: u32 = 10;
 /// and can miss a message.
 const RECEIVE_WAIT_SECS: i32 = 1;
 
+/// What a claim that ran out of [`CLAIM_BUDGET`] before it took a job
+/// fails with.
+fn out_of_time() -> AppError {
+    AppError::internal(format!(
+        "SQS did not answer a claim within {}s",
+        CLAIM_BUDGET.as_secs()
+    ))
+}
+
 /// A job queue on Amazon SQS, or on another service with its API, such as
 /// ElasticMQ or LocalStack. The queue must be a standard queue: FIFO queues
 /// cannot delay one message.
 ///
 /// Each job is a message, whose body holds the job as JSON.
 ///
-/// - **A claim** receives messages, which SQS hides for the lease (their
-///   visibility timeout). A job's tries are those made before its message
-///   was sent, which the message holds, and the times SQS has handed the
-///   message out since, which counts the tries whose worker stopped.
+/// - **A claim** takes 45 seconds at most, retries included. It receives
+///   messages, which SQS hides for the lease (their visibility timeout). A
+///   job's tries are those made before its message was sent, which the
+///   message holds, and the times SQS has handed the message out since,
+///   which counts the tries whose worker stopped.
 /// - **Completing** deletes the message. **Giving a job back** sends it
 ///   again, with its tries, its error and its wait, then deletes the message
 ///   it came in.
@@ -158,9 +169,11 @@ impl JobQueue for SqsJobQueue {
         limit: u32,
     ) -> Result<Vec<ClaimedJob>, AppError> {
         let mut claimed = Vec::new();
+        // Every request of the claim, retries included, ends by then.
+        let deadline = Instant::now() + CLAIM_BUDGET;
         // One receive for each ten jobs wanted, at most: a job that arrives
         // early takes a place without a claim, and waits for the next.
-        for _ in 0..limit.div_ceil(MOST_PER_RECEIVE) {
+        'receive: for _ in 0..limit.div_ceil(MOST_PER_RECEIVE) {
             let wanted = (limit - u32::try_from(claimed.len()).map_err(AppError::internal)?)
                 .min(MOST_PER_RECEIVE);
             // What is left of the lease when this receive is sent: SQS hides
@@ -170,7 +183,7 @@ impl JobQueue for SqsJobQueue {
             if wanted == 0 || hidden == 0 {
                 break;
             }
-            let received = match self
+            let receive = self
                 .client
                 .receive_message()
                 .queue_url(&self.queue_url)
@@ -178,15 +191,18 @@ impl JobQueue for SqsJobQueue {
                 .visibility_timeout(hidden)
                 .wait_time_seconds(RECEIVE_WAIT_SECS)
                 .message_system_attribute_names(MessageSystemAttributeName::ApproximateReceiveCount)
-                .send()
+                .send();
+            let received = match timeout_at(deadline, receive)
                 .await
+                .map_err(|_| out_of_time())
+                .and_then(|result| result.map_err(AppError::internal))
             {
                 Ok(received) => received,
-                Err(err) if claimed.is_empty() => return Err(AppError::internal(err)),
+                Err(err) if claimed.is_empty() => return Err(err),
                 // The jobs already received are hidden, and counted as
                 // tried: they run now rather than come back after the lease.
                 Err(err) => {
-                    tracing::warn!(error = %err, "a receive failed; the claim keeps what it took");
+                    tracing::warn!(error = ?err, "a receive failed; the claim keeps what it took");
                     break;
                 }
             };
@@ -194,15 +210,22 @@ impl JobQueue for SqsJobQueue {
             for message in messages {
                 // One message that cannot be sent on does not cost the
                 // others their claim: it comes back when its lease runs out.
-                match self.take(message, now, lease_until).await {
-                    Ok(Some(job)) => claimed.push(job),
-                    Ok(None) => {}
-                    Err(err) => tracing::warn!(
+                match timeout_at(deadline, self.take(message, now, lease_until)).await {
+                    Ok(Ok(Some(job))) => claimed.push(job),
+                    Ok(Ok(None)) => {}
+                    Ok(Err(err)) => tracing::warn!(
                         error = %err,
                         message.id = message.message_id(),
                         "a job that arrived early could not be sent again; it comes back when \
                          its lease runs out"
                     ),
+                    // The messages of this receive not taken yet come back
+                    // when their lease runs out.
+                    Err(_) if claimed.is_empty() => return Err(out_of_time()),
+                    Err(_) => {
+                        tracing::warn!("a claim ran out of time; it keeps what it took");
+                        break 'receive;
+                    }
                 }
             }
             if messages.len() < wanted as usize {

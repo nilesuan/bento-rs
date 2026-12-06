@@ -16,7 +16,8 @@ Each can be on without the others, and switching between backends is a matter of
 - **The notification worker** counts deliveries: `notifications.deliveries`, by `outcome` (`sent`, `retrying`, `failed`).
 - **The limits on attempts** count what they refuse: `identity.attempts.refused`, by `flow` (`sign_in`, `sign_up`, `password_reset`, `email_verification`, `client_credentials`), never by address or account. A rise in one flow is someone guessing passwords or sending emails in bulk, or a limit too low for your users ([ADR 0038](../adr/0038-limit-attempts.md)).
 - **Every try of a background job is a span**, `job <kind>` (`job files:DeleteContent`), of kind consumer, with `job.id`, `job.kind`, `job.attempt` and `job.outcome`. It starts a trace of its own, linked to the trace of the request that queued the job, so that hours of retries do not stretch that request's trace. Its duration goes into `jobs.try.duration`, a histogram in seconds, by `job.kind` and `outcome` (`done`, `retried`, `dead`). A job that dies is logged at `ERROR`, and reaches Sentry: as `job <kind>` when a try killed it.
-- **The service** is named in every export: `service.name` (`bento`, or `OTEL_SERVICE_NAME`) and `service.version` (the binary's version), with anything in `OTEL_RESOURCE_ATTRIBUTES`.
+- **The service** is named in every export: `service.name` (`bento`, or `OTEL_SERVICE_NAME`) and `service.version` (the binary's version), with anything in `OTEL_RESOURCE_ATTRIBUTES`, which wins over the binary's own.
+- **The commit** the binary was built from is `vcs.ref.head.revision`, OpenTelemetry's [convention](https://opentelemetry.io/docs/specs/semconv/registry/attributes/vcs/) for it, when the build named it, as the image's does: [below](#name-the-commit). At start, the log's `starting` line names the version and the commit.
 
 Exporting adds no work to requests: batches leave from background threads. A backend that does not answer gets the export again, up to 3 times. Then the batch is dropped, and a warning and an error go to stdout. On shutdown, the server sends what is still pending, giving each signal up to 5 seconds.
 
@@ -44,8 +45,19 @@ OpenTelemetry's settings are [its standard variables](https://opentelemetry.io/d
 | `OTEL_BSP_SCHEDULE_DELAY`, `OTEL_BLRP_SCHEDULE_DELAY` | `5000`, `1000` | How long spans and log records wait to be sent in a batch, in milliseconds |
 | `SENTRY_DSN` | unset: Sentry is off | The Sentry project to report to. Keep it in your secret store, as it lets anyone send events to the project; it never reaches the logs. It must be `https://`, unless Sentry runs on this machine |
 | `SENTRY_ENVIRONMENT` | `production` (`development` in debug builds) | Such as `production` or `staging` |
-| `SENTRY_RELEASE` | `bento@<version>` | The release that issues are attributed to |
+| `SENTRY_RELEASE` | `bento@<version>`, and `bento@<version>+<commit>` when the build named its commit | The release that issues are attributed to |
 | `RUST_LOG` | `info,sqlx::postgres::notice=warn` | What is logged, and so what stdout, OpenTelemetry and Sentry get |
+
+## Name the commit
+
+Two builds of one version are told apart by their commit. The binary reads it from `GIT_COMMIT` when it is compiled, not when it runs:
+
+```sh
+docker build --build-arg GIT_COMMIT=$(git rev-parse HEAD) -t bento .   # as CI and the release workflow do
+GIT_COMMIT=$(git rev-parse HEAD) cargo build --release -p server         # without Docker
+```
+
+Then every export carries `vcs.ref.head.revision` with the commit, Sentry's release is `bento@<version>+<commit>`, and the log's `starting` line has `version` and `commit`. Without it, as with `cargo run`, the binary names no commit (`commit` is `unknown` in that line), and the release stays `bento@<version>`. `service.version` stays the version either way, so that backends keep a release's builds together. Datadog reads the commit from `vcs.ref.head.revision`; add `vcs.repository.url.full=<repository URL>` to `OTEL_RESOURCE_ATTRIBUTES` if your backend links commits to code.
 
 ## Try it on your machine
 
