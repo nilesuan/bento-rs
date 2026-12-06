@@ -317,4 +317,121 @@ mod tests {
             assert_eq!(refused.unwrap_err().code(), code);
         }
     }
+
+    /// What a service account inherits, found by following the URNs that
+    /// the records name, as the guide to calling the API from another
+    /// service says: from its own records to its groups, their roles, the
+    /// roles' policies, and each edit of those policies. A group's records
+    /// show none of the last two.
+    #[tokio::test]
+    async fn a_principals_records_lead_to_all_it_inherits() {
+        let harness = Harness::new().await;
+        let admin = harness.user_with(&["admin"]).await;
+        let robot = harness
+            .service_account_with(&[])
+            .await
+            .service_account_id()
+            .unwrap();
+        let use_cases = &harness.use_cases;
+        let allow = |action: &str| json!({ "Statement": { "Effect": "Allow", "Action": action, "Resource": "*" } });
+        harness
+            .put_policy_as(&admin, "Billing", allow("orders:GetOrder"))
+            .await;
+        use_cases
+            .put_role
+            .execute(&admin, "billing", "")
+            .await
+            .unwrap();
+        use_cases
+            .attach_role_policy
+            .execute(&admin, "billing", "Billing")
+            .await
+            .unwrap();
+        use_cases
+            .put_group
+            .execute(&admin, "ops", "")
+            .await
+            .unwrap();
+        use_cases
+            .assign_group_role
+            .execute(&admin, "ops", "billing")
+            .await
+            .unwrap();
+        use_cases
+            .add_group_member
+            .execute(&admin, "ops", robot)
+            .await
+            .unwrap();
+        harness
+            .put_policy_as(&admin, "Billing", allow("orders:CancelOrder"))
+            .await;
+        use_cases
+            .attach_role_policy
+            .execute(&admin, "service", "Billing")
+            .await
+            .unwrap();
+        let on = |urn: &str| ChangeFilter {
+            resource: Some(urn.to_owned()),
+            ..ChangeFilter::default()
+        };
+        let actions = |listed: &[(String, String, Option<String>)]| {
+            listed
+                .iter()
+                .map(|(action, ..)| action.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let own = ChangeFilter {
+            principal: Some(robot),
+            ..ChangeFilter::default()
+        };
+        let own = listed(&harness, &admin, own).await;
+        assert_eq!(actions(&own), ["access:AddGroupMember"]);
+        assert_eq!(own[0].1, "urn:bento::access:group/ops", "names its group");
+
+        let group = listed(&harness, &admin, on(own[0].1.as_str())).await;
+        assert_eq!(
+            actions(&group),
+            [
+                "access:AddGroupMember",
+                "access:AssignGroupRole",
+                "access:PutGroup"
+            ],
+            "neither the role's policies nor the policy's edits"
+        );
+        assert_eq!(
+            group[1].1, "urn:bento::access:role/billing",
+            "names the group's role"
+        );
+
+        let role = listed(&harness, &admin, on(group[1].1.as_str())).await;
+        assert_eq!(
+            actions(&role),
+            [
+                "access:AssignGroupRole",
+                "access:AttachRolePolicy",
+                "access:PutRole"
+            ]
+        );
+        let policy = role[1].2.clone().expect("names the role's policy");
+        assert_eq!(policy, "urn:bento::access:policy/Billing");
+
+        let service = listed(&harness, &admin, on("urn:bento::access:role/service")).await;
+        assert_eq!(
+            service[0].2.as_deref(),
+            Some(policy.as_str()),
+            "every service account holds `service` without a record of its own"
+        );
+
+        assert_eq!(
+            actions(&listed(&harness, &admin, on(policy.as_str())).await),
+            [
+                "access:AttachRolePolicy",
+                "access:PutPolicy",
+                "access:AttachRolePolicy",
+                "access:PutPolicy"
+            ],
+            "each edit of the policy, and each role it was attached to"
+        );
+    }
 }
