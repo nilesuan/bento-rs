@@ -2,11 +2,15 @@
 
 use std::time::Duration;
 
-use kernel::{AppError, Direction, PageRequest, TimeAndId};
+use kernel::{AppError, Author, Change, ChangeFilter, Direction, Page, PageRequest, TimeAndId};
 use sqlx::{
-    PgPool, Postgres, QueryBuilder,
+    PgConnection, PgPool, Postgres, QueryBuilder,
     migrate::{MigrateError, Migrator},
     postgres::PgPoolOptions,
+    types::{
+        Uuid,
+        chrono::{DateTime, Utc},
+    },
 };
 
 /// A module's database, as its Postgres adapters see it: a writer, and a
@@ -117,6 +121,114 @@ pub fn push_page(
         ))
         .push_bind(i64::from(page.fetch()));
     Ok(())
+}
+
+/// The columns of a module's table of changes, `<module>.changes`, which
+/// each module that records changes creates alike (ADR 0041).
+const CHANGE_COLUMNS: &str =
+    "id, changed_at, actor_kind, actor_id, action, resource, related, principal_id";
+
+/// Saves `change` in `table`, a module's table of changes, on `conn`: the
+/// transaction of the write it records, so that both commit or neither
+/// does. `table` is a name from code, such as `access.changes`, never from
+/// a request.
+pub async fn record_change(
+    conn: &mut PgConnection,
+    table: &'static str,
+    change: &Change,
+) -> Result<(), AppError> {
+    let mut query =
+        QueryBuilder::<Postgres>::new(format!("INSERT INTO {table} ({CHANGE_COLUMNS}) VALUES ("));
+    query
+        .separated(", ")
+        .push_bind(change.id)
+        .push_bind(change.at)
+        .push_bind(change.by.kind())
+        .push_bind(change.by.id())
+        .push_bind(change.action.as_str())
+        .push_bind(change.resource.as_str())
+        .push_bind(change.related.as_deref())
+        .push_bind(change.principal);
+    query.push(")");
+    query
+        .build()
+        .execute(conn)
+        .await
+        .map_err(AppError::internal)?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct ChangeRow {
+    id: Uuid,
+    changed_at: DateTime<Utc>,
+    actor_kind: String,
+    actor_id: Option<Uuid>,
+    action: String,
+    resource: String,
+    related: Option<String>,
+    principal_id: Option<Uuid>,
+}
+
+impl ChangeRow {
+    fn into_change(self) -> Result<Change, AppError> {
+        let by = Author::from_parts(&self.actor_kind, self.actor_id).ok_or_else(|| {
+            AppError::internal(format!(
+                "the change {} has the actor kind {:?} with the id {:?}",
+                self.id, self.actor_kind, self.actor_id
+            ))
+        })?;
+        Ok(Change {
+            id: self.id,
+            at: self.changed_at,
+            by,
+            action: self.action,
+            resource: self.resource,
+            related: self.related,
+            principal: self.principal_id,
+        })
+    }
+}
+
+/// The changes in `table` that `filter` lists, the newest first, a page at
+/// a time. Each filter has its index: `(actor_id, changed_at, id)`, and so
+/// on; a resource is looked for in `resource` and in `related`.
+pub async fn list_changes(
+    pool: &PgPool,
+    table: &'static str,
+    filter: &ChangeFilter,
+    page: &PageRequest,
+) -> Result<Page<Change>, AppError> {
+    let mut query = QueryBuilder::<Postgres>::new(format!("SELECT {CHANGE_COLUMNS} FROM {table}"));
+    let mut filtered = false;
+    let mut and = |query: &mut QueryBuilder<Postgres>| {
+        query.push(if filtered { " AND " } else { " WHERE " });
+        filtered = true;
+    };
+    if let Some(actor) = filter.actor {
+        and(&mut query);
+        query.push("actor_id = ").push_bind(actor);
+    }
+    if let Some(principal) = filter.principal {
+        and(&mut query);
+        query.push("principal_id = ").push_bind(principal);
+    }
+    if let Some(resource) = &filter.resource {
+        and(&mut query);
+        query
+            .push("(resource = ")
+            .push_bind(resource.clone())
+            .push(" OR related = ")
+            .push_bind(resource.clone())
+            .push(")");
+    }
+    push_page(&mut query, page, ("changed_at", "id"), filtered)?;
+    let rows = query
+        .build_query_as::<ChangeRow>()
+        .fetch_all(pool)
+        .await
+        .map_err(AppError::internal)?;
+    page.try_page(rows, ChangeRow::into_change, Change::sort_key)
 }
 
 #[cfg(test)]

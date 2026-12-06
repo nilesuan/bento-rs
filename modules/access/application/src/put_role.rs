@@ -4,7 +4,7 @@ use access_domain::{
     Role, RoleName, RoleRepository,
     authorization::{self, PUT_ROLE},
 };
-use kernel::{Actor, AppError, Authorizer};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 
 use crate::RoleView;
 
@@ -16,11 +16,20 @@ use crate::RoleView;
 pub struct PutRole {
     authorizer: Arc<dyn Authorizer>,
     roles: Arc<dyn RoleRepository>,
+    clock: Arc<dyn Clock>,
 }
 
 impl PutRole {
-    pub fn new(authorizer: Arc<dyn Authorizer>, roles: Arc<dyn RoleRepository>) -> Self {
-        Self { authorizer, roles }
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        roles: Arc<dyn RoleRepository>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            authorizer,
+            roles,
+            clock,
+        }
     }
 
     pub async fn execute(
@@ -38,9 +47,16 @@ impl PutRole {
                 role.describe(description)?;
                 role
             }
-            None => Role::create(name, description)?,
+            None => Role::create(name.clone(), description)?,
         };
-        self.roles.save(&role).await?;
+        let change = Change::new(
+            actor,
+            PUT_ROLE,
+            authorization::role(name.as_str()),
+            self.clock.now(),
+        );
+        self.roles.save(&role, &change).await?;
+        change.trace();
         Ok(RoleView::from(&role))
     }
 }

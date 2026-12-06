@@ -4,7 +4,7 @@ use access_domain::{
     PolicyName, PolicyRepository, RoleName, RoleRepository,
     authorization::{self, ATTACH_ROLE_POLICY, POLICY_NAME},
 };
-use kernel::{Actor, AppError, Authorizer, Clock};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 
 use crate::lookup::{existing_policy, existing_role};
 
@@ -46,7 +46,17 @@ impl AttachRolePolicy {
         let policy = PolicyName::parse(policy)?;
         existing_role(self.roles.as_ref(), &role).await?;
         existing_policy(self.policies.as_ref(), &policy).await?;
-        self.roles.attach(&role, &policy, self.clock.now()).await
+        let change = Change::new(
+            actor,
+            ATTACH_ROLE_POLICY,
+            authorization::role(role.as_str()),
+            self.clock.now(),
+        )
+        .related(authorization::policy(policy.as_str()));
+        if self.roles.attach(&role, &policy, &change).await? {
+            change.trace();
+        }
+        Ok(())
     }
 }
 

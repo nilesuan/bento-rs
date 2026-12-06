@@ -4,7 +4,7 @@ use access_domain::{
     AccessError, Principal, RoleName, RoleRepository,
     authorization::{self, REVOKE_ROLE},
 };
-use kernel::{Actor, AppError, Authorizer};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 
 use crate::lookup::existing_role;
 
@@ -16,11 +16,20 @@ use crate::lookup::existing_role;
 pub struct RevokeRole {
     authorizer: Arc<dyn Authorizer>,
     roles: Arc<dyn RoleRepository>,
+    clock: Arc<dyn Clock>,
 }
 
 impl RevokeRole {
-    pub fn new(authorizer: Arc<dyn Authorizer>, roles: Arc<dyn RoleRepository>) -> Self {
-        Self { authorizer, roles }
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        roles: Arc<dyn RoleRepository>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            authorizer,
+            roles,
+            clock,
+        }
     }
 
     pub async fn execute(
@@ -37,7 +46,17 @@ impl RevokeRole {
             return Err(AccessError::ImplicitRole.into());
         }
         existing_role(self.roles.as_ref(), &role).await?;
-        self.roles.revoke(principal.id(), &role).await
+        let change = Change::new(
+            actor,
+            REVOKE_ROLE,
+            authorization::role(role.as_str()),
+            self.clock.now(),
+        )
+        .principal(principal.id());
+        if self.roles.revoke(principal.id(), &role, &change).await? {
+            change.trace();
+        }
+        Ok(())
     }
 }
 

@@ -4,20 +4,21 @@ use std::{
 };
 
 use access_domain::{
-    AccessError, CallerPolicies, GrantRepository, Group, GroupId, GroupName, GroupRepository,
-    Member, Policy, PolicyName, PolicyRepository, PolicySource, Role, RoleId, RoleName,
-    RoleRepository,
+    AccessError, CallerPolicies, ChangeLog, GrantRepository, Group, GroupId, GroupName,
+    GroupRepository, Member, Policy, PolicyName, PolicyRepository, PolicySource, Role, RoleId,
+    RoleName, RoleRepository,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use kernel::{AppError, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
 use uuid::Uuid;
 
 use crate::postgres::member_sort_key;
 
 /// The access ports kept in memory: [`PolicyRepository`],
-/// [`RoleRepository`], [`GroupRepository`] and [`PolicySource`] over one
-/// shared state. For tests
+/// [`RoleRepository`], [`GroupRepository`], [`PolicySource`] and
+/// [`ChangeLog`] over one shared state, which each write changes and records
+/// under one lock. For tests
 /// and for running the server without a database. Starts empty, like a
 /// fresh database; `InstallBuiltIns` adds the built-ins. Behaves like
 /// [`PgAccessStore`](crate::PgAccessStore); the contract tests in
@@ -39,6 +40,8 @@ struct State {
     /// When each member was added to each group.
     members: BTreeMap<(GroupName, Uuid), DateTime<Utc>>,
     principal_policies: BTreeSet<(Uuid, PolicyName)>,
+    /// The record of every change, in the order made.
+    changes: Vec<Change>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +98,20 @@ impl InMemoryAccessStore {
 }
 
 impl State {
+    /// Records `change` if the write is to change anything, before the
+    /// write, as Postgres does in the write's transaction: a record whose
+    /// id is taken fails, as the primary key does there, and the write must
+    /// not then happen. Returns `changed`.
+    fn record(&mut self, change: &Change, changed: bool) -> Result<bool, AppError> {
+        if changed {
+            if self.changes.iter().any(|recorded| recorded.id == change.id) {
+                return Err(AppError::internal("a change with this id is recorded"));
+            }
+            self.changes.push(change.clone());
+        }
+        Ok(changed)
+    }
+
     fn group(&self, name: &GroupName) -> Option<Group> {
         let stored = self.groups.get(name)?;
         let roles = self
@@ -164,7 +181,7 @@ impl PolicyRepository for InMemoryAccessStore {
         Ok(self.read().policies.get(name).cloned())
     }
 
-    async fn save(&self, policy: &Policy) -> Result<(), AppError> {
+    async fn save(&self, policy: &Policy, change: &Change) -> Result<(), AppError> {
         let mut state = self.write();
         let stored = state.policies.get(policy.name());
         same_id(stored.map(Policy::id), policy.id())?;
@@ -186,11 +203,17 @@ impl PolicyRepository for InMemoryAccessStore {
             ),
             None => policy.clone(),
         };
+        state.record(change, true)?;
         state.policies.insert(policy.name().clone(), policy);
         Ok(())
     }
 
-    async fn install(&self, policy: &Policy, roles: &[RoleName]) -> Result<(), AppError> {
+    async fn install(
+        &self,
+        policy: &Policy,
+        roles: &[RoleName],
+        change: &Change,
+    ) -> Result<(), AppError> {
         let mut state = self.write();
         if state.policies.contains_key(policy.name()) {
             return Err(AppError::internal("policy already exists"));
@@ -198,6 +221,7 @@ impl PolicyRepository for InMemoryAccessStore {
         if roles.iter().any(|role| !state.roles.contains_key(role)) {
             return Err(AccessError::UnknownRole.into());
         }
+        state.record(change, true)?;
         state.policies.insert(policy.name().clone(), policy.clone());
         state.attachments.extend(
             roles
@@ -207,7 +231,7 @@ impl PolicyRepository for InMemoryAccessStore {
         Ok(())
     }
 
-    async fn delete(&self, name: &PolicyName) -> Result<(), AppError> {
+    async fn delete(&self, name: &PolicyName, change: &Change) -> Result<bool, AppError> {
         let mut state = self.write();
         let in_use = state.attachments.iter().any(|(_, policy)| policy == name)
             || state
@@ -221,19 +245,23 @@ impl PolicyRepository for InMemoryAccessStore {
         if in_use {
             return Err(AccessError::PolicyInUse.into());
         }
+        let exists = state.policies.contains_key(name);
+        state.record(change, exists)?;
         state.policies.remove(name);
-        Ok(())
+        Ok(exists)
     }
 
-    async fn retire(&self, name: &PolicyName) -> Result<(), AppError> {
+    async fn retire(&self, name: &PolicyName, change: &Change) -> Result<bool, AppError> {
         let mut state = self.write();
+        let exists = state.policies.contains_key(name);
+        state.record(change, exists)?;
         state.attachments.retain(|(_, policy)| policy != name);
         state.group_policies.retain(|(_, policy)| policy != name);
         state
             .principal_policies
             .retain(|(_, policy)| policy != name);
         state.policies.remove(name);
-        Ok(())
+        Ok(exists)
     }
 
     async fn policies_of(&self, principal_id: Uuid) -> Result<Vec<Policy>, AppError> {
@@ -250,23 +278,31 @@ impl PolicyRepository for InMemoryAccessStore {
         &self,
         principal_id: Uuid,
         policy: &PolicyName,
-        _at: DateTime<Utc>,
-    ) -> Result<(), AppError> {
+        change: &Change,
+    ) -> Result<bool, AppError> {
         let mut state = self.write();
         if !state.policies.contains_key(policy) {
             return Err(AccessError::UnknownPolicy.into());
         }
-        state
-            .principal_policies
-            .insert((principal_id, policy.clone()));
-        Ok(())
+        let link = (principal_id, policy.clone());
+        let new = !state.principal_policies.contains(&link);
+        state.record(change, new)?;
+        state.principal_policies.insert(link);
+        Ok(new)
     }
 
-    async fn detach_from(&self, principal_id: Uuid, policy: &PolicyName) -> Result<(), AppError> {
-        self.write()
-            .principal_policies
-            .remove(&(principal_id, policy.clone()));
-        Ok(())
+    async fn detach_from(
+        &self,
+        principal_id: Uuid,
+        policy: &PolicyName,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut state = self.write();
+        let link = (principal_id, policy.clone());
+        let held = state.principal_policies.contains(&link);
+        state.record(change, held)?;
+        state.principal_policies.remove(&link);
+        Ok(held)
     }
 }
 
@@ -285,7 +321,7 @@ impl RoleRepository for InMemoryAccessStore {
         Ok(self.read().role(name))
     }
 
-    async fn save(&self, role: &Role) -> Result<(), AppError> {
+    async fn save(&self, role: &Role, change: &Change) -> Result<(), AppError> {
         let mut state = self.write();
         let stored = state.roles.get(role.name());
         same_id(stored.map(|stored| stored.id), role.id())?;
@@ -293,6 +329,7 @@ impl RoleRepository for InMemoryAccessStore {
             stored.map(|stored| stored.built_in_revision),
             role.built_in_revision(),
         )?;
+        state.record(change, true)?;
         state
             .roles
             .insert(role.name().clone(), StoredRole::of(role));
@@ -303,7 +340,7 @@ impl RoleRepository for InMemoryAccessStore {
         &self,
         role: &Role,
         policies: &[PolicyName],
-        _at: DateTime<Utc>,
+        change: &Change,
     ) -> Result<(), AppError> {
         let mut state = self.write();
         let stored = state.roles.get(role.name());
@@ -318,6 +355,7 @@ impl RoleRepository for InMemoryAccessStore {
         {
             return Err(AccessError::UnknownPolicy.into());
         }
+        state.record(change, true)?;
         state
             .roles
             .insert(role.name().clone(), StoredRole::of(role));
@@ -329,21 +367,23 @@ impl RoleRepository for InMemoryAccessStore {
         Ok(())
     }
 
-    async fn delete(&self, name: &RoleName) -> Result<(), AppError> {
+    async fn delete(&self, name: &RoleName, change: &Change) -> Result<bool, AppError> {
         let mut state = self.write();
+        let exists = state.roles.contains_key(name);
+        state.record(change, exists)?;
         state.roles.remove(name);
         state.attachments.retain(|(role, _)| role != name);
         state.assignments.retain(|(_, role)| role != name);
         state.group_roles.retain(|(_, role)| role != name);
-        Ok(())
+        Ok(exists)
     }
 
     async fn attach(
         &self,
         role: &RoleName,
         policy: &PolicyName,
-        _at: DateTime<Utc>,
-    ) -> Result<(), AppError> {
+        change: &Change,
+    ) -> Result<bool, AppError> {
         let mut state = self.write();
         if !state.roles.contains_key(role) {
             return Err(AccessError::UnknownRole.into());
@@ -351,15 +391,25 @@ impl RoleRepository for InMemoryAccessStore {
         if !state.policies.contains_key(policy) {
             return Err(AccessError::UnknownPolicy.into());
         }
-        state.attachments.insert((role.clone(), policy.clone()));
-        Ok(())
+        let link = (role.clone(), policy.clone());
+        let new = !state.attachments.contains(&link);
+        state.record(change, new)?;
+        state.attachments.insert(link);
+        Ok(new)
     }
 
-    async fn detach(&self, role: &RoleName, policy: &PolicyName) -> Result<(), AppError> {
-        self.write()
-            .attachments
-            .remove(&(role.clone(), policy.clone()));
-        Ok(())
+    async fn detach(
+        &self,
+        role: &RoleName,
+        policy: &PolicyName,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut state = self.write();
+        let link = (role.clone(), policy.clone());
+        let held = state.attachments.contains(&link);
+        state.record(change, held)?;
+        state.attachments.remove(&link);
+        Ok(held)
     }
 
     async fn roles_of(&self, principal_id: Uuid) -> Result<Vec<Role>, AppError> {
@@ -376,21 +426,31 @@ impl RoleRepository for InMemoryAccessStore {
         &self,
         principal_id: Uuid,
         role: &RoleName,
-        _at: DateTime<Utc>,
-    ) -> Result<(), AppError> {
+        change: &Change,
+    ) -> Result<bool, AppError> {
         let mut state = self.write();
         if !state.roles.contains_key(role) {
             return Err(AccessError::UnknownRole.into());
         }
-        state.assignments.insert((principal_id, role.clone()));
-        Ok(())
+        let link = (principal_id, role.clone());
+        let new = !state.assignments.contains(&link);
+        state.record(change, new)?;
+        state.assignments.insert(link);
+        Ok(new)
     }
 
-    async fn revoke(&self, principal_id: Uuid, role: &RoleName) -> Result<(), AppError> {
-        self.write()
-            .assignments
-            .remove(&(principal_id, role.clone()));
-        Ok(())
+    async fn revoke(
+        &self,
+        principal_id: Uuid,
+        role: &RoleName,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut state = self.write();
+        let link = (principal_id, role.clone());
+        let held = state.assignments.contains(&link);
+        state.record(change, held)?;
+        state.assignments.remove(&link);
+        Ok(held)
     }
 }
 
@@ -409,12 +469,13 @@ impl GroupRepository for InMemoryAccessStore {
         Ok(self.read().group(name))
     }
 
-    async fn save(&self, group: &Group) -> Result<(), AppError> {
+    async fn save(&self, group: &Group, change: &Change) -> Result<(), AppError> {
         let mut state = self.write();
         same_id(
             state.groups.get(group.name()).map(|stored| stored.id),
             group.id(),
         )?;
+        state.record(change, true)?;
         state.groups.insert(
             group.name().clone(),
             StoredGroup {
@@ -425,77 +486,109 @@ impl GroupRepository for InMemoryAccessStore {
         Ok(())
     }
 
-    async fn delete(&self, name: &GroupName) -> Result<(), AppError> {
+    async fn delete(&self, name: &GroupName, change: &Change) -> Result<bool, AppError> {
         let mut state = self.write();
+        let exists = state.groups.contains_key(name);
+        state.record(change, exists)?;
         state.groups.remove(name);
         state.group_roles.retain(|(group, _)| group != name);
         state.group_policies.retain(|(group, _)| group != name);
         state.members.retain(|(group, _), _| group != name);
-        Ok(())
+        Ok(exists)
     }
 
     async fn assign_role(
         &self,
         group: &GroupName,
         role: &RoleName,
-        _at: DateTime<Utc>,
-    ) -> Result<(), AppError> {
+        change: &Change,
+    ) -> Result<bool, AppError> {
         let mut state = self.write();
         state.known_group(group)?;
         if !state.roles.contains_key(role) {
             return Err(AccessError::UnknownRole.into());
         }
-        state.group_roles.insert((group.clone(), role.clone()));
-        Ok(())
+        let link = (group.clone(), role.clone());
+        let new = !state.group_roles.contains(&link);
+        state.record(change, new)?;
+        state.group_roles.insert(link);
+        Ok(new)
     }
 
-    async fn revoke_role(&self, group: &GroupName, role: &RoleName) -> Result<(), AppError> {
-        self.write()
-            .group_roles
-            .remove(&(group.clone(), role.clone()));
-        Ok(())
+    async fn revoke_role(
+        &self,
+        group: &GroupName,
+        role: &RoleName,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut state = self.write();
+        let link = (group.clone(), role.clone());
+        let held = state.group_roles.contains(&link);
+        state.record(change, held)?;
+        state.group_roles.remove(&link);
+        Ok(held)
     }
 
     async fn attach_policy(
         &self,
         group: &GroupName,
         policy: &PolicyName,
-        _at: DateTime<Utc>,
-    ) -> Result<(), AppError> {
+        change: &Change,
+    ) -> Result<bool, AppError> {
         let mut state = self.write();
         state.known_group(group)?;
         if !state.policies.contains_key(policy) {
             return Err(AccessError::UnknownPolicy.into());
         }
-        state.group_policies.insert((group.clone(), policy.clone()));
-        Ok(())
+        let link = (group.clone(), policy.clone());
+        let new = !state.group_policies.contains(&link);
+        state.record(change, new)?;
+        state.group_policies.insert(link);
+        Ok(new)
     }
 
-    async fn detach_policy(&self, group: &GroupName, policy: &PolicyName) -> Result<(), AppError> {
-        self.write()
-            .group_policies
-            .remove(&(group.clone(), policy.clone()));
-        Ok(())
+    async fn detach_policy(
+        &self,
+        group: &GroupName,
+        policy: &PolicyName,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut state = self.write();
+        let link = (group.clone(), policy.clone());
+        let held = state.group_policies.contains(&link);
+        state.record(change, held)?;
+        state.group_policies.remove(&link);
+        Ok(held)
     }
 
     async fn add_member(
         &self,
         group: &GroupName,
         principal_id: Uuid,
-        at: DateTime<Utc>,
-    ) -> Result<(), AppError> {
+        change: &Change,
+    ) -> Result<bool, AppError> {
         let mut state = self.write();
         state.known_group(group)?;
-        state
-            .members
-            .entry((group.clone(), principal_id))
-            .or_insert(at);
-        Ok(())
+        let key = (group.clone(), principal_id);
+        let new = !state.members.contains_key(&key);
+        state.record(change, new)?;
+        // Adding again keeps the time it was first added.
+        state.members.entry(key).or_insert(change.at);
+        Ok(new)
     }
 
-    async fn remove_member(&self, group: &GroupName, principal_id: Uuid) -> Result<(), AppError> {
-        self.write().members.remove(&(group.clone(), principal_id));
-        Ok(())
+    async fn remove_member(
+        &self,
+        group: &GroupName,
+        principal_id: Uuid,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut state = self.write();
+        let key = (group.clone(), principal_id);
+        let member = state.members.contains_key(&key);
+        state.record(change, member)?;
+        state.members.remove(&key);
+        Ok(member)
     }
 
     async fn members(
@@ -527,9 +620,39 @@ impl GroupRepository for InMemoryAccessStore {
 }
 
 #[async_trait]
+impl ChangeLog for InMemoryAccessStore {
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError> {
+        let state = self.read();
+        let changes = state
+            .changes
+            .iter()
+            .filter(|change| filter.matches(change))
+            .cloned();
+        page.read(changes, Change::sort_key)
+    }
+}
+
+#[async_trait]
 impl GrantRepository for InMemoryAccessStore {
-    async fn forget(&self, principal_id: Uuid) -> Result<(), AppError> {
+    async fn forget(&self, principal_id: Uuid, change: &Change) -> Result<bool, AppError> {
         let mut state = self.write();
+        let held = state
+            .assignments
+            .iter()
+            .any(|(holder, _)| *holder == principal_id)
+            || state
+                .members
+                .keys()
+                .any(|(_, member)| *member == principal_id)
+            || state
+                .principal_policies
+                .iter()
+                .any(|(holder, _)| *holder == principal_id);
+        state.record(change, held)?;
         state
             .assignments
             .retain(|(holder, _)| *holder != principal_id);
@@ -539,7 +662,7 @@ impl GrantRepository for InMemoryAccessStore {
         state
             .principal_policies
             .retain(|(holder, _)| *holder != principal_id);
-        Ok(())
+        Ok(held)
     }
 }
 

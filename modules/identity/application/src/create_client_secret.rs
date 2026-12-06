@@ -4,7 +4,7 @@ use identity_domain::{
     ClientSecret, ClientSecretRepository,
     authorization::{self, CREATE_CLIENT_SECRET},
 };
-use kernel::{Actor, AppError, Authorizer, Clock};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 use uuid::Uuid;
 
 use crate::{ClientSecretView, IdentityPorts, NewClientSecret};
@@ -16,7 +16,7 @@ use crate::{ClientSecretView, IdentityPorts, NewClientSecret};
 ///
 /// Needs `identity:CreateClientSecret` on `urn:bento::identity:service-account/<id>`:
 /// the built-in `IdentitySelfService` policy lets every service account
-/// create its own.
+/// create its own. Records who created it, and when (ADR 0041).
 #[derive(Clone)]
 pub struct CreateClientSecret {
     authorizer: Arc<dyn Authorizer>,
@@ -39,21 +39,17 @@ impl CreateClientSecret {
         service_account_id: Uuid,
         lifetime_days: Option<u32>,
     ) -> Result<NewClientSecret, AppError> {
+        let account = authorization::service_account(service_account_id);
         self.authorizer
-            .authorize(
-                actor,
-                &CREATE_CLIENT_SECRET.on(authorization::service_account(service_account_id)),
-            )
+            .authorize(actor, &CREATE_CLIENT_SECRET.on(&account))
             .await?;
         let now = self.clock.now();
         let (secret, value) = ClientSecret::issue(service_account_id, lifetime_days, now)?;
-        self.secrets.insert(&secret, now).await?;
-        tracing::info!(
-            service_account.id = %service_account_id,
-            client_secret.id = %secret.id(),
-            expires_at = %secret.expires_at(),
-            "client secret created"
-        );
+        let change = Change::new(actor, CREATE_CLIENT_SECRET, account, now)
+            .related(authorization::client_secret(secret.id()))
+            .principal(service_account_id);
+        self.secrets.insert(&secret, &change).await?;
+        change.trace();
         Ok(NewClientSecret {
             service_account_id,
             secret: ClientSecretView::from(&secret),

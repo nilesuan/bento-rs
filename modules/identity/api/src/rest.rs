@@ -9,7 +9,7 @@ use identity_application::{IdentityUseCases, Session};
 use kernel::PageRequest;
 use serde::Deserialize;
 use uuid::Uuid;
-use web::{ApiResult, CurrentActor, Json, PageDto, Path, Query};
+use web::{ApiResult, ChangeDto, ChangeQuery, CurrentActor, Json, PageDto, Path, Query};
 
 use crate::{
     dto::{
@@ -53,6 +53,9 @@ use crate::{
 /// - `GET    /api/v1/service-accounts/{id}/secrets` its secrets that work, without the secrets (`identity:ListClientSecrets`)
 /// - `POST   /api/v1/service-accounts/{id}/secrets` creates one, returned this once (`identity:CreateClientSecret`, 201)
 /// - `DELETE /api/v1/service-accounts/{id}/secrets/{secret}` revokes one (`identity:RevokeClientSecret`, 204)
+/// - `GET    /api/v1/identity/changes?actor&principal&resource&limit&after&before` who created
+///   and deleted service accounts, and created and revoked their secrets, and when, the newest
+///   first (`identity:ListChanges`)
 pub fn router(use_cases: IdentityUseCases) -> Router {
     Router::new()
         .route("/api/v1/auth/token", post(oauth::token))
@@ -72,6 +75,7 @@ pub fn router(use_cases: IdentityUseCases) -> Router {
             "/api/v1/service-accounts/{id}/secrets/{secret}",
             delete(revoke_client_secret),
         )
+        .route("/api/v1/identity/changes", get(list_changes))
         .route("/api/v1/auth/sign-up", post(sign_up))
         .route("/api/v1/auth/sign-in", post(sign_in))
         .route("/api/v1/auth/refresh", post(refresh))
@@ -219,6 +223,19 @@ async fn list_service_accounts(
         .execute(&actor, page)
         .await?;
     Ok(Json(PageDto::new(accounts)))
+}
+
+async fn list_changes(
+    State(use_cases): State<IdentityUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Query(query): Query<ChangeQuery>,
+) -> ApiResult<Json<PageDto<ChangeDto>>> {
+    let changes = use_cases
+        .service_accounts()?
+        .list_changes
+        .execute(&actor, &query.filter(), query.page()?)
+        .await?;
+    Ok(Json(PageDto::new(changes)))
 }
 
 async fn create_service_account(
