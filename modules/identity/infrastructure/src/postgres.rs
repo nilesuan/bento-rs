@@ -102,6 +102,19 @@ impl CredentialRepository for PgCredentialRepository {
         .map_err(AppError::internal)?;
         Ok(result.rows_affected() == 1)
     }
+
+    async fn delete(&self, user_id: Uuid) -> Result<(), AppError> {
+        // Under the user's lock, as a password reset sets the credential,
+        // so that one it sets just before is deleted too.
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        lock_user(&mut tx, user_id).await?;
+        sqlx::query("DELETE FROM identity.credentials WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::internal)?;
+        tx.commit().await.map_err(AppError::internal)
+    }
 }
 
 /// [`RefreshTokenRepository`] over `identity.refresh_tokens`.
@@ -254,6 +267,17 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         .map_err(AppError::internal)?;
         tx.commit().await.map_err(AppError::internal)?;
         Ok(sessions.into_iter().map(SessionId::from_uuid).collect())
+    }
+
+    async fn delete_all(&self, user_id: Uuid) -> Result<(), AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        lock_user(&mut tx, user_id).await?;
+        sqlx::query("DELETE FROM identity.refresh_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::internal)?;
+        tx.commit().await.map_err(AppError::internal)
     }
 }
 
@@ -413,6 +437,15 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
         .map_err(AppError::internal)?;
         Ok(())
     }
+
+    async fn delete_all(&self, user_id: Uuid) -> Result<(), AppError> {
+        sqlx::query("DELETE FROM identity.one_time_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .execute(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        Ok(())
+    }
 }
 
 /// [`ExternalIdentityRepository`] over `identity.external_identities`.
@@ -466,5 +499,14 @@ impl ExternalIdentityRepository for PgExternalIdentityRepository {
         .fetch_one(self.db.writer())
         .await
         .map_err(AppError::internal)
+    }
+
+    async fn unlink_all(&self, user_id: Uuid) -> Result<(), AppError> {
+        sqlx::query("DELETE FROM identity.external_identities WHERE user_id = $1")
+            .bind(user_id)
+            .execute(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        Ok(())
     }
 }

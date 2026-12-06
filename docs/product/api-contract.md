@@ -10,7 +10,7 @@
 | Version | 0.1 |
 | Last reviewed | 2026-12-05 |
 | Review trigger | When a route, a GraphQL field, a wire type, an error code, authentication, a limit or the compatibility policy changes: at least when `server/schema.graphql`, an `api` crate, `server/src/app.rs`, `server/src/auth.rs` or `shared/web` changes |
-| Related work | [Architecture](../architecture.md); ADRs [0008](../adr/0008-identity-module.md), [0009](../adr/0009-access-module.md), [0015](../adr/0015-identity-providers.md), [0025](../adr/0025-service-accounts.md); [PRD](prd.md), [non-functional requirements](nonfunctional-requirements.md), [threat model](threat-model.md), [known issues](known-issues.md), [technical debt](tech-debt.md); [SECURITY.md](../../SECURITY.md) |
+| Related work | [Architecture](../architecture.md); ADRs [0008](../adr/0008-identity-module.md), [0009](../adr/0009-access-module.md), [0015](../adr/0015-identity-providers.md), [0025](../adr/0025-service-accounts.md), [0042](../adr/0042-erase-a-user-in-every-module.md); [PRD](prd.md), [non-functional requirements](nonfunctional-requirements.md), [threat model](threat-model.md), [known issues](known-issues.md), [technical debt](tech-debt.md); [SECURITY.md](../../SECURITY.md) |
 
 ## Contract identity
 
@@ -91,6 +91,7 @@ The third column is the action that the use case asks for ([what they may do](..
 | `GET /users/me` | `me` | Signed in; `users:GetUser` (own) | 200 | — |
 | `GET /users/{id}` | `user` | `users:GetUser` (own, support); hidden | 200 | 404 `users.not_found` |
 | `GET /users` | `users` | `users:ListUsers` (support) | 200 page | — |
+| `DELETE /users/{id}` | `deleteUser` | `users:DeleteUser`; readers 403 | 204 (GraphQL: `true`) once the account is gone; a `users:EraseUserData` job erases the rest of the user's data in every module ([erasing a user](../architecture.md#erasing-a-user)) | 404 `users.not_found` |
 
 ### Access
 
@@ -226,17 +227,18 @@ No rate limits ([KI-02](known-issues.md)) and no CORS headers ([KI-03](known-iss
 No route reads an `Idempotency-Key` header.
 
 - **Safe to repeat:** every `GET` and GraphQL query; `PUT` of a policy, role or rollout; attach, detach, assign, revoke, revoking a client secret, and sign-out (204 again); sign-in (another session), and the token endpoint (another access token); resending verification and requesting a password reset (maybe another email).
-- **Safe, with another answer:** a second delete of a policy, role, file, service account or dead job, or retry of a dead job, gets 404, a second creation of a service account 409 `identity.service_account_name_taken`, and a second cancel 409 `orders.already_cancelled`. Either means it was done.
+- **Safe, with another answer:** a second delete of a policy, role, file, service account, user or dead job, or retry of a dead job, gets 404, a second creation of a service account 409 `identity.service_account_name_taken`, and a second cancel 409 `orders.already_cancelled`. Either means it was done.
 - **Not safe:** verifying an email or resetting a password (422 `identity.invalid_link`: sign in to find out; a reset saves the password and ends every session in one transaction, so if the new password signs in, the reset is complete); refreshing (a reuse revokes the session: refresh once at a time); sign-up (409: sign in instead); placing an order, reordering and uploading; creating a client secret (another secret: list first, and revoke the one that was not stored). Lists may lag behind writes, so an item missing from one does not prove that the write failed: list again once longer than the replicas lag has passed, and only then send the write again.
 - After a 500 or the timeout's 503, a write may have taken effect: the timeout does not undo what was committed.
 
 ### Consistency
 
 - Lists may lag behind writes when they read from a replica ([databases](../architecture.md#databases-and-caches-per-module)).
-- Access tokens this server signs stop at once when their session ends, at sign-out, a password reset or a reused refresh token, when the client secret that bought them is revoked, and when their service account is deleted. A revoked token gets the 401 of an expired one ([ADR 0026](../adr/0026-revoke-access-tokens.md)). There are two exceptions. A token without `sid`, signed by an instance of an earlier release during the rollout, stops only when it expires or its principal is deleted. And with more than one instance, a token stops at once everywhere only when they share a cache server; without one, only on the instance that revoked it ([KI-20](known-issues.md)). A provider's tokens work until they expire ([tokens are not revoked](../guides/use-an-identity-provider.md#tokens-are-not-revoked)).
+- Access tokens this server signs stop at once when their session ends, at sign-out, a password reset or a reused refresh token, when the client secret that bought them is revoked, when their service account is deleted, and when their user is deleted, once the job that erases the user's data has run, normally within seconds. A revoked token gets the 401 of an expired one ([ADR 0026](../adr/0026-revoke-access-tokens.md)). There are two exceptions. A token without `sid`, signed by an instance of an earlier release during the rollout, stops only when it expires or its principal is deleted. And with more than one instance, a token stops at once everywhere only when they share a cache server; without one, only on the instance that revoked it ([KI-20](known-issues.md)). A provider's tokens work until they expire ([tokens are not revoked](../guides/use-an-identity-provider.md#tokens-are-not-revoked)).
 - A request with an access token that this server signed, unexpired, fails with 500 while the list of revoked tokens cannot be read, rather than let a revoked token in. A token that is forged, expired, or claims a life over an hour gets its 401 without asking the list, and a provider's token never asks it. Requests without a token, signing in and refreshing among them, are not affected, except a refresh with a token revoked in the last hour, which lists its session again and fails with 500 too.
 - After a restart of an instance that keeps the list in memory, or once its Redis has lost its data, every access token issued before gets one 401, and the client refreshes.
 - Sign-up is not one transaction: if it fails after creating the user, a repeat gets 409, and a password reset repairs the account ([sign_up.rs](../../modules/identity/application/src/sign_up.rs)).
+- Deleting a user answers once their account is gone; the rest of their data goes when the erasure job runs ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)). Until then, admins can still read it, and their tokens still work, though most of what they ask is not found. Behind an identity provider, a token of theirs that is still good makes them a new, empty account with the same id: delete them at the provider first ([guide](../guides/use-an-identity-provider.md#delete-a-user)).
 - Role, policy and rollout changes apply from the next request. Emails may arrive twice ([notifications](../architecture.md#notifications)).
 
 ## Errors and recovery

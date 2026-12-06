@@ -6,6 +6,7 @@
 mod actor;
 mod authorization;
 mod clock;
+mod erasure;
 mod error;
 mod features;
 mod jobs;
@@ -19,6 +20,7 @@ pub use authorization::{
     denied, urn,
 };
 pub use clock::{Clock, FixedClock, SystemClock};
+pub use erasure::{ErasedUser, UserEraser};
 pub use error::{AppError, ErrorKind};
 pub use features::{Feature, FeatureFlags};
 pub use jobs::{Job, JobHandler, JobKind, Jobs, NewJob};

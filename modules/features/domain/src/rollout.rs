@@ -61,6 +61,18 @@ impl Rollout {
         &self.users
     }
 
+    /// The same rollout without `user` among its named users, as when that
+    /// user is deleted.
+    #[must_use]
+    pub fn without(&self, user: Uuid) -> Self {
+        let mut users = self.users.clone();
+        users.remove(&user);
+        Self {
+            users,
+            ..self.clone()
+        }
+    }
+
     /// Whether it includes no one.
     pub fn is_off(&self) -> bool {
         !self.everyone && self.percent == 0 && self.users.is_empty()
@@ -137,6 +149,17 @@ mod tests {
         ] {
             assert!(!off.includes(FEATURE, &caller));
         }
+    }
+
+    #[test]
+    fn a_rollout_without_a_user_keeps_the_rest() {
+        let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
+        let rollout = Rollout::new(false, 10, [ada, bob]).unwrap();
+
+        let without = rollout.without(ada);
+
+        assert_eq!(without, Rollout::new(false, 10, [bob]).unwrap());
+        assert_eq!(without.without(ada), without, "once is enough");
     }
 
     #[test]

@@ -1,8 +1,10 @@
-//! Files use cases, one file each, and the handlers of the module's jobs.
+//! Files use cases, one file each, the handlers of the module's jobs, and
+//! [`EraseOwnerFiles`], which erases a deleted user's files.
 
 mod delete_content;
 mod delete_file;
 mod download_file;
+mod erase_owner;
 mod get_file;
 mod list_files;
 mod upload_file;
@@ -11,11 +13,12 @@ mod view;
 use std::sync::Arc;
 
 use files_domain::{BlobStore, FileRepository, jobs::DELETE_CONTENT};
-use kernel::{Authorizer, Clock, JobHandler, JobKind, Jobs};
+use kernel::{Authorizer, Clock, JobHandler, JobKind, Jobs, UserEraser};
 
 pub use delete_content::DeleteContent;
 pub use delete_file::DeleteFile;
 pub use download_file::DownloadFile;
+pub use erase_owner::EraseOwnerFiles;
 pub use get_file::GetFile;
 pub use list_files::ListFiles;
 pub use upload_file::{UploadFile, UploadFileInput};
@@ -31,6 +34,7 @@ pub struct FilesUseCases {
     pub list_files: ListFiles,
     pub delete_file: DeleteFile,
     pub delete_content: DeleteContent,
+    erase_owner_files: EraseOwnerFiles,
 }
 
 impl FilesUseCases {
@@ -49,8 +53,9 @@ impl FilesUseCases {
             get_file: GetFile::new(authorizer.clone(), files.clone()),
             download_file: DownloadFile::new(authorizer.clone(), files.clone(), blobs.clone()),
             list_files: ListFiles::new(authorizer.clone(), files.clone()),
-            delete_file: DeleteFile::new(authorizer, files, jobs),
+            delete_file: DeleteFile::new(authorizer, files.clone(), jobs.clone()),
             delete_content: DeleteContent::new(blobs),
+            erase_owner_files: EraseOwnerFiles::new(files, jobs),
         }
     }
 
@@ -59,6 +64,12 @@ impl FilesUseCases {
     /// worker.
     pub fn job_handlers(&self) -> Vec<(JobKind, Arc<dyn JobHandler>)> {
         vec![(DELETE_CONTENT, Arc::new(self.delete_content.clone()))]
+    }
+
+    /// What erases a deleted user's data in the module: `server` gives it
+    /// to the users module (ADR 0042).
+    pub fn user_eraser(&self) -> Arc<dyn UserEraser> {
+        Arc::new(self.erase_owner_files.clone())
     }
 }
 

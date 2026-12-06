@@ -39,6 +39,8 @@ Database readers see every table; "No API" means only they do.
 | Caller's IP address | Connection, or `APP_CLIENT_IP_HEADER` | `request:SourceIp` policies | Memory, per request; not logged | None | None | The request | Not kept |
 | Logs, traces, metrics, error reports | Server, workers | Operations | stdout; OTLP and Sentry if set | Backend operators | OTLP vendor; Sentry | Per backend | Per backend |
 
+Deleting a user also erases each category above that holds their id or address, in every module, except what [deletion](#lifecycle-and-user-expectations) lists as staying ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)). The deletion method column gives the other ways.
+
 ## Lifecycle and user expectations
 
 **Collection.** Sign-up asks for an address, a name and a password; a provider's first token supplies address and name, once ([guide](../guides/use-an-identity-provider.md#users-and-their-identities)). No user interface: no notice or consent.
@@ -51,15 +53,15 @@ Database readers see every table; "No API" means only they do.
 
 | What | Can it be deleted? |
 |---|---|
-| A user | No. Nothing in the API, commands or repositories deletes a user, so their credential, sessions, link tokens, provider link, orders and emails stay too. Only SQL removes them, schema by schema (no foreign key crosses modules; [KI-16](known-issues.md)) |
-| A session | It can be ended, not deleted: by sign-out, by a used token coming back, or, for all of them, by a password reset. The rows stay; its access tokens stop at once |
-| An email-link token | It is used or it expires; it is never deleted. A successful reset voids the user's other reset links |
+| A user | Yes, by an admin, over REST (`DELETE /api/v1/users/{id}`) or GraphQL (`deleteUser`); no one else by default, the user included ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)). The account goes at once. A `users:EraseUserData` job erases the rest, module by module: their access tokens stop, then their credential, sessions, link tokens and provider links, roles, group memberships and attached policies, their place in rollouts, orders, files (records, and contents by a `files:DeleteContent` job each) and every email addressed to them, pending or sent. It is tried 20 times, over six to twelve hours, then waits as a dead job, with the user's id and address, until an admin retries or deletes it. Behind an identity provider, delete the user there first, and here once their last token has expired: a token still good makes them a new, empty account with the same id. Stay: backups, emails in mailboxes and the email provider's records, logs and telemetry, the account at the provider, and the id of a deleted admin in the rollouts they changed last. A record of who changed access, such as the one KI-15 calls for, is kept too: it is the evidence of who held which permissions, and holds only ids, which nothing here links to a person once the account is gone, but which backups, logs and, behind a provider, the provider's subject still can. A project that must erase it does so in its own eraser |
+| A session | It can be ended, not deleted: by sign-out, by a used token coming back, or, for all of them, by a password reset. The rows stay; its access tokens stop at once. All of a user's are deleted with the user |
+| An email-link token | It is used or it expires, and is deleted only with its user. A successful reset voids the user's other reset links |
 | A file | Yes, by its owner or an admin, over REST (`DELETE /api/v1/files/{id}`) or GraphQL: the record at once, the content by a `files:DeleteContent` job (up to 10 tries, growing waits). Content stays if the job cannot be queued (logged, with the key) or dies (it waits as a dead job), or if an upload fails after storing it and its clean-up fails too. Nothing sweeps it ([KI-07](known-issues.md)) |
-| A notification | No. Pending, sent and failed emails stay, with their addresses ([KI-05](known-issues.md)). Since #32 only a pending email keeps its body and its link ([KI-04](known-issues.md)) |
+| A notification | Only with its recipient: deleting a user deletes every email addressed to them until then, in any letter case, and not those of a new account with the address. Otherwise pending, sent and failed emails stay, with their addresses ([KI-05](known-issues.md)). Since #32 only a pending email keeps its body and its link ([KI-04](known-issues.md)) |
 | A dead job | Yes, by an admin, with `DELETE /api/v1/jobs/dead/{id}` or over GraphQL. Retrying one queues it again and deletes the row |
-| An order | No. It can be cancelled |
-| A role assignment | Yes. An admin revokes it, or it goes with its role |
-| A user in a rollout | Yes, when an admin replaces the rollout's list |
+| An order | Only with its customer, when the user is deleted. Otherwise it can be cancelled |
+| A role assignment | Yes. An admin revokes it, or it goes with its role or its user. So do a user's group memberships and the policies attached to them |
+| A user in a rollout | Yes, when an admin replaces the rollout's list, or when the user is deleted |
 | A cache entry | It expires after 10 minutes |
 | Logs, traces and error reports | Each backend keeps them as long as it is set to |
 
@@ -78,13 +80,13 @@ Database readers see every table; "No API" means only they do.
 |---|---|---|---|---|
 | Laws and roles; legal basis; processor agreements and transfers ([email guide](../guides/send-email.md) lists EU endpoints); notice and choices; breaches; special categories and children's data | The project's legal advice | The project | Pending | Its records, agreements, notice, procedures |
 | Retention for each table and backend | The [roadmap](roadmap.md) | The project; the Maintainer for a template job | Pending: no scheduled deletion ([KI-05](known-issues.md)) | Tested jobs |
-| Requests from people: access, correction, export, deletion | Legal advice | The project; the Maintainer for tooling | Pending: none exists ([KI-16](known-issues.md)) | A tested procedure |
+| Requests from people: access, correction, export, deletion | Legal advice | The project; the Maintainer for tooling | Deletion: an admin deletes the user, and every module erases them (#PR, [ADR 0042](../adr/0042-erase-a-user-in-every-module.md)); the project decides who asks, how the request is checked, and what it must keep. Access, correction and export: pending | Deletion: `a_deleted_user_leaves_nothing_behind_in_any_module`, and each module's contract checks of erasure, in Postgres too. Others: a tested procedure |
 | Whether sent emails keep their bodies | [THR-06](threat-model.md), [KI-04](known-issues.md) | Maintainer | Decided by #32: they do not | `a_body_is_kept_only_until_the_email_is_sent_or_given_up` |
 | Email tracking, which routes link tokens through the provider | Provider settings | The project | Pending | Those settings |
 
 ## Verification and exceptions
 
-Passed in CI run 47364609118 ([test report](test-report.md)): `files_are_private_to_their_owner` and `only_admins_see_dead_jobs_until_a_policy_shares_them` (access), `deleting_a_file_queues_a_job_that_removes_its_content` (deletion), `debug_output_redacts_secrets` (redaction). NFR-08: NOT RUN, reviewed only. N/A, as none exists: retention jobs, deletion propagation, export, backup expiry. A project with deletion duties keeps a list to reapply after restores. No exceptions.
+Passed in CI run 47364609118 ([test report](test-report.md)): `files_are_private_to_their_owner` and `only_admins_see_dead_jobs_until_a_policy_shares_them` (access), `deleting_a_file_queues_a_job_that_removes_its_content` (deletion), `debug_output_redacts_secrets` (redaction). NFR-08: NOT RUN, reviewed only. N/A, as none exists: retention jobs, export, backup expiry. Deletion propagation: `a_deleted_user_leaves_nothing_behind_in_any_module` and the erasers' contract checks, NOT RUN in CI yet (passed locally on 2026-12-06, before the pull request). A project with deletion duties keeps a list to reapply after restores. No exceptions.
 
 ## Data used by engineering assistants
 
@@ -104,7 +106,7 @@ N/A: no real data ([SECURITY.md](../../SECURITY.md) covers template flaws); each
 
 ## Operational privacy records
 
-N/A: the template keeps none; a deletion request today needs SQL in every schema and the blob store.
+N/A: the template keeps none. A deletion is logged with the user's id and the id of the admin who asked, never the address; a project that must record the requests it answered keeps that record itself.
 
 ## Data acquired through a transaction
 

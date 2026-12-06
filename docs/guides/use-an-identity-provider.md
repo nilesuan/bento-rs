@@ -138,7 +138,7 @@ Any provider that signs JWTs with a published public key works the same way: set
 
 - **A user is their identity at the provider**: the issuer and the subject, never the email address. Linking by address would let anyone who controls that address somewhere else take the account. So a second identity with an address that is already taken, such as the same person signing in through another connection, is refused with `users.email_taken` (409). Link the identities in the provider, as most allow, or here (see [Bring existing users along](#bring-existing-users-along)).
 - **A new user needs an email address**, or the call is refused with `identity.email_required` (403). An address that the provider says it has not confirmed (`email_verified` false) is refused with `identity.email_unverified` (403). A token that says nothing about it is taken as it comes: providers that leave the claim out, such as Entra ID, set addresses themselves.
-- **The address and the name are copied once**, when the user is created. Changes at the provider do not reach the users module, and users deleted there stay here.
+- **The address and the name are copied once**, when the user is created. Changes at the provider do not reach the users module, and users deleted there stay here until an admin deletes them here too ([Delete a user](#delete-a-user)).
 - **The user's ID comes from their identity**: a UUID made from the issuer and the subject. A new user's first calls, even simultaneous ones, make one user.
 - **The provider's scopes, groups and roles are not read.** What a caller may do is decided by this API's policies ([ADR 0009](../adr/0009-access-module.md)): give roles with `bento grant-role` or `PUT /api/v1/users/{id}/roles/{role}`.
 
@@ -170,6 +170,12 @@ Going back to `builtin` works the other way round: the users are still here, and
 
 The API checks a provider's token by itself, so the token keeps working until it expires, even after its user has signed out or been blocked at the provider. The tokens this server signs are different: their sessions can be ended, which stops them at once ([ADR 0026](../adr/0026-revoke-access-tokens.md)). Keep tokens short-lived, an hour or less, as Firebase's and Cognito's are by default. Roles and policies, by contrast, apply from the next request.
 
+## Delete a user
+
+Delete them at the provider first, then here, with `DELETE /api/v1/users/{id}` or the `deleteUser` mutation, once the last token the provider gave them has expired ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)).
+
+The order matters because this server cannot stop the provider's tokens. Deleting a user here deletes their account, and a job then erases what every module holds about them, their link to the provider included. A token of theirs that is still good after that is a first call again: it makes them a new account, empty, with the same ID, since the ID comes from their identity. Deleted at the provider first, they get no new token, and once the last one has expired, nothing brings them back. If one did, delete them here again.
+
 ## Keys and outages
 
 - The keys are refetched when they are an hour old, and when a token names a key the API has not seen, at most once a minute, so the provider can rotate its keys without warning. A key that the provider withdraws stops working once the keys are refetched.
@@ -196,4 +202,4 @@ End-to-end tests start the app against `identity_infrastructure::testing::FakePr
 
 - More than one provider at a time, or a provider and passwords together. One provider can bring many: Firebase, Auth0, Cognito and Okta sign people in with Google, Apple, GitHub or SAML themselves.
 - Tokens that name no user, such as machine-to-machine (client credentials) tokens. They are refused only because they carry no email address: the API cannot tell them from a user's token otherwise. Don't add an email claim to them at the provider (with a mapper, a hook or an action), or each client becomes a user. This server's own service accounts are unavailable behind a provider too, so programs cannot call the API yet ([call the API from another service](call-the-api-from-another-service.md#behind-an-identity-provider)).
-- Copying profile changes from the provider, and removing users whom the provider deleted.
+- Copying profile changes from the provider, and removing users whom the provider deleted: an admin deletes them here too.

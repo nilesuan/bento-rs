@@ -3,7 +3,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use identity_domain::{
     CredentialRepository, IdentityError, RefreshTokenRepository, RefreshTokenState, RevokedTokens,
-    SessionId, TokenHash,
+    SessionId, TokenHash, UserAccounts,
 };
 use kernel::{AppError, Clock};
 
@@ -25,10 +25,14 @@ use crate::{
 /// cannot answer. Should listing its access tokens fail then, any of its
 /// refresh tokens that comes back while they may still work lists them
 /// again.
+///
+/// A session ends with its account: once the user is deleted, their refresh
+/// tokens are refused, even before the erasure of their data deletes them.
 #[derive(Clone)]
 pub struct RefreshSession {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
     credentials: Arc<dyn CredentialRepository>,
+    accounts: Arc<dyn UserAccounts>,
     revoked: Arc<dyn RevokedTokens>,
     clock: Arc<dyn Clock>,
     sessions: SessionIssuer,
@@ -39,6 +43,7 @@ impl RefreshSession {
         Self {
             refresh_tokens: ports.refresh_tokens.clone(),
             credentials: ports.credentials.clone(),
+            accounts: ports.accounts.clone(),
             revoked: ports.revoked_tokens.clone(),
             clock: ports.clock.clone(),
             sessions: SessionIssuer::new(ports, settings),
@@ -86,6 +91,10 @@ impl RefreshSession {
                 return Err(IdentityError::InvalidRefreshToken.into());
             }
         }
+        // The user was deleted: their session went with their account.
+        if self.accounts.find(token.user_id()).await?.is_none() {
+            return Err(IdentityError::InvalidRefreshToken.into());
+        }
         // Two requests with the same token: only one may win. The loser is
         // treated as a reuse.
         if !self.refresh_tokens.mark_used(&hash, now).await? {
@@ -131,6 +140,22 @@ mod tests {
         assert_eq!(third.user_id, first.user_id);
         assert_ne!(second.refresh_token, first.refresh_token);
         assert_ne!(third.refresh_token, second.refresh_token);
+    }
+
+    #[tokio::test]
+    async fn the_session_of_a_deleted_user_ends_with_their_account() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await;
+        harness.users.remove(ada.user_id);
+
+        let err = harness
+            .accounts
+            .refresh_session
+            .execute(&ada.refresh_token)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), "identity.invalid_refresh_token");
     }
 
     #[tokio::test]

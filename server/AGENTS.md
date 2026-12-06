@@ -6,7 +6,8 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 src/main.rs            the commands (serve, work, migrate, grant-role, attach-policy, detach-policy),
                        and the adapters that configuration chooses: blob_store, email_sender, job_queue
 src/modules.rs         which adapter implements each port (Modules::postgres, Modules::in_memory, wire),
-                       and what each module declares: migrations(), catalog(), feature_catalog(), job_catalog()
+                       what each module declares: migrations(), catalog(), feature_catalog(), job_catalog(),
+                       and the modules' UserErasers, in the order a deleted user's data is erased (erasers in wire)
 src/bridges/           one module's port, answered with another module's contract
 src/app.rs             HTTP router, middleware, health probes
 src/auth.rs            middleware: access token and address -> kernel::Actor for each request
@@ -35,6 +36,7 @@ tests/commands.rs      serve and work stop at start where they cannot store file
 - **No business rule lives here.** `server` chooses, wires and translates. A rule belongs in a module's domain or use cases.
 - **A bridge translates and delegates, nothing more.** It is tested in its own file, against the module it calls.
 - **A new module, feature, kind of job or migration** is registered here: follow "Add a module" in [modules/AGENTS.md](../modules/AGENTS.md#add-a-module). The server does not start while a kind of job has no handler.
+- **Every module that keeps users' data has its `UserEraser` in `erasers`**, and identity's comes first, so that a deleted user's tokens stop before the rest is erased ([ADR 0042](../docs/adr/0042-erase-a-user-in-every-module.md)). Only `tests/api/erasure.rs` would notice a module left out, and only for the data it creates: add yours to it.
 - **An adapter that configuration chooses** is built in `main.rs`, from a setting in `platform::config` ([shared/AGENTS.md](../shared/AGENTS.md)).
 - **`serve` and `work` check at start what they cannot work without**, such as writing in `FILES_LOCAL_DIR` (`check_file_storage`), and stop with an error that says how to fix it, rather than fail at each request. The one-off commands (`migrate`, `grant-role` and the policy commands) also run in a read-only container without a volume: never make them check, create or write what they do not use, and keep constructors such as `LocalBlobStore::new` from touching it.
 - **End-to-end tests** run the whole application with in-memory adapters:

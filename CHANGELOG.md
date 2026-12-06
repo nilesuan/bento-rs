@@ -75,6 +75,13 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - [run the image](docs/guides/run-the-image.md) checks a signature, and runs the image read-only, without capabilities or new privileges, in Docker and in Kubernetes.
 
   CI's jobs now get a token that can only read.
+- **Deleting a user erases their data in every module** ([ADR 0042](docs/adr/0042-erase-a-user-in-every-module.md), [KI-16](docs/product/known-issues.md)):
+  - admins delete a user with `DELETE /api/v1/users/{id}` (204) or the `deleteUser` mutation, which ask for the new action `users:DeleteUser`. No built-in policy allows it, so users may not delete themselves; [the ADR](docs/adr/0042-erase-a-user-in-every-module.md) has the policy that would let them;
+  - the account goes at once, and a `users:EraseUserData` job, tried up to 20 times, then kept as a dead job, asks each module's new `kernel::UserEraser` to erase what it holds: identity stops the user's access tokens, then deletes their credential, sessions, email-link tokens and provider links; access, their roles, groups and policies; features, their place in rollouts; orders, their orders; files, their files and contents; notifications, every email addressed to them until then, and not a new account's with the same address. A refresh token stops working as soon as the account is gone;
+  - a new migration indexes the outbox by `lower(recipient)`, concurrently;
+  - behind an identity provider, delete the user at the provider first, and here once their last token has expired ([guide](docs/guides/use-an-identity-provider.md#delete-a-user)).
+
+  A project made from an earlier commit copies the change whole: the new port and its fake in `shared/kernel`, the users module's use case, job and routes, each module's eraser and the port method it uses, the migration, and the wiring in `server/src/modules.rs`. Each of its own modules that keeps a user's id or address must then add an eraser, idempotent and using only the id, the address and the time of deletion, and list it in `erasers` in `server/src/modules.rs`, after identity's; otherwise that module keeps a deleted user's data ([add a module](docs/guides/add-a-module.md#6-erase-a-deleted-users-data)). A module copied from `orders` should keep its `EraseCustomerOrders`, renamed (#PR)
 
 ### Changed
 

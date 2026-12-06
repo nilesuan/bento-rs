@@ -28,6 +28,17 @@ pub trait NotificationRepository: Send + Sync {
         lease_until: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<bool, AppError>;
+
+    /// Deletes every email addressed to `address`, in any letter case,
+    /// created at `until` or before, whatever its status: its recipient was
+    /// deleted then. Later ones are another account's, made since with the
+    /// same address. One being sent at that moment may still go, but its
+    /// outcome is not saved. Returns how many there were.
+    async fn delete_addressed_to(
+        &self,
+        address: &str,
+        until: DateTime<Utc>,
+    ) -> Result<u64, AppError>;
 }
 
 /// Hands emails to a mail server. Implemented in

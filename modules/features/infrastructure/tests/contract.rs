@@ -18,6 +18,7 @@ kernel::contract_tests! {
         keeps_a_rollout_as_it_was_set,
         setting_a_rollout_again_replaces_it,
         lists_every_state_by_name,
+        a_deleted_user_leaves_every_rollout_that_named_them,
     ];
 
     #[tokio::test]
@@ -103,5 +104,52 @@ async fn lists_every_state_by_name(store: &dyn FeatureStore) {
     assert_eq!(
         names,
         ["billing:Refunds", "files:Thumbnails", "orders:Reorder"]
+    );
+}
+
+async fn a_deleted_user_leaves_every_rollout_that_named_them(store: &dyn FeatureStore) {
+    let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
+    let named = state(
+        "orders:Reorder",
+        Rollout::new(false, 10, [ada, bob]).expect("valid"),
+    );
+    let only_ada = state(
+        "files:Thumbnails",
+        Rollout::new(false, 0, [ada]).expect("valid"),
+    );
+    let without_ada = state(
+        "billing:Refunds",
+        Rollout::new(false, 0, [bob]).expect("valid"),
+    );
+    for set in [&named, &only_ada, &without_ada] {
+        store.save(set).await.expect("save");
+    }
+    let at = named.updated_at + TimeDelta::minutes(5);
+
+    store.forget_user(ada, at).await.expect("forget");
+    store
+        .forget_user(ada, at + TimeDelta::minutes(1))
+        .await
+        .expect("forgetting twice changes nothing");
+
+    let by_the_system = |set: &FeatureState, users| FeatureState {
+        rollout: Rollout::new(false, set.rollout.percent(), users).expect("valid"),
+        updated_at: at,
+        updated_by: None,
+        ..set.clone()
+    };
+    assert_eq!(
+        store.find("orders:Reorder").await.expect("find"),
+        Some(by_the_system(&named, vec![bob])),
+        "the rest of the rollout stays"
+    );
+    assert_eq!(
+        store.find("files:Thumbnails").await.expect("find"),
+        Some(by_the_system(&only_ada, vec![]))
+    );
+    assert_eq!(
+        store.find("billing:Refunds").await.expect("find"),
+        Some(without_ada),
+        "a rollout that did not name them is left as it was"
     );
 }

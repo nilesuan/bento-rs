@@ -102,6 +102,15 @@ impl UserRepository for PgUserRepository {
             .map_err(AppError::internal)?;
         page.try_page(users, UserRow::into_user, sort_key)
     }
+
+    async fn delete(&self, id: UserId) -> Result<bool, AppError> {
+        let result = sqlx::query("DELETE FROM users.users WHERE id = $1")
+            .bind(id.as_uuid())
+            .execute(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 /// A user's place in the list: when they registered, then their id.

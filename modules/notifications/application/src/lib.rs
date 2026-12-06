@@ -2,17 +2,20 @@
 //!
 //! Other modules queue messages through the public contract
 //! ([`NotifierService`]); `server` runs [`DeliverDueNotifications`] on a timer.
+//! [`EraseRecipient`] erases a deleted user's emails.
 
 mod deliver_due;
+mod erase_recipient;
 mod notifier;
 mod queue_email;
 
 use std::sync::Arc;
 
-use kernel::Clock;
+use kernel::{Clock, UserEraser};
 use notifications_domain::{EmailSender, NotificationRepository};
 
 pub use deliver_due::{DeliverDueNotifications, DeliveryReport};
+pub use erase_recipient::EraseRecipient;
 pub use notifier::NotifierService;
 pub use queue_email::{QueueEmail, QueueEmailInput};
 
@@ -21,6 +24,7 @@ pub use queue_email::{QueueEmail, QueueEmailInput};
 pub struct NotificationsUseCases {
     pub queue_email: QueueEmail,
     pub deliver_due: DeliverDueNotifications,
+    erase_recipient: EraseRecipient,
 }
 
 impl NotificationsUseCases {
@@ -31,7 +35,14 @@ impl NotificationsUseCases {
     ) -> Self {
         Self {
             queue_email: QueueEmail::new(notifications.clone(), clock.clone()),
-            deliver_due: DeliverDueNotifications::new(notifications, email, clock),
+            deliver_due: DeliverDueNotifications::new(notifications.clone(), email, clock),
+            erase_recipient: EraseRecipient::new(notifications),
         }
+    }
+
+    /// What erases a deleted user's data in the module: `server` gives it
+    /// to the users module (ADR 0042).
+    pub fn user_eraser(&self) -> Arc<dyn UserEraser> {
+        Arc::new(self.erase_recipient.clone())
     }
 }

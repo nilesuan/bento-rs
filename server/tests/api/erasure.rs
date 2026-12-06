@@ -1,0 +1,320 @@
+//! Deleting a user, over REST and GraphQL: who may, and that every module
+//! then erases what it held about them (ADR 0042).
+
+use axum::http::StatusCode;
+use identity_infrastructure::testing::FakeProvider;
+use serde_json::{Value, json};
+
+use crate::support::{PASSWORD, TestApp, TestUser};
+
+fn user_uri(user: &TestUser) -> String {
+    format!("/api/v1/users/{}", user.id)
+}
+
+async fn dead_jobs(app: &TestApp, admin: &TestUser) -> Value {
+    let listed = app.get_as(admin, "/api/v1/jobs/dead").await;
+    assert_eq!(listed.status, StatusCode::OK, "{listed:?}");
+    listed.body["items"].clone()
+}
+
+#[tokio::test]
+async fn only_admins_delete_users_and_others_learn_nothing_new() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    let support = app.user_with_role("support@example.com", "support").await;
+    let admin = app.admin("admin@example.com").await;
+
+    let herself = app.delete_as(&ada, &user_uri(&ada)).await;
+    assert_eq!(herself.status, StatusCode::FORBIDDEN, "{herself:?}");
+    assert_eq!(herself.body["code"], "authorization.denied");
+    let by_support = app.delete_as(&support, &user_uri(&ada)).await;
+    assert_eq!(
+        by_support.status,
+        StatusCode::FORBIDDEN,
+        "may read, not delete"
+    );
+    let by_bob = app.delete_as(&bob, &user_uri(&ada)).await;
+    assert_eq!(by_bob.status, StatusCode::NOT_FOUND, "{by_bob:?}");
+    assert_eq!(by_bob.body["code"], "users.not_found");
+    let anonymous = app
+        .send(axum::http::Method::DELETE, &user_uri(&ada), None, None)
+        .await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    let deleted = app.delete_as(&admin, &user_uri(&ada)).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+    assert_eq!(deleted.body, Value::Null);
+    let again = app.delete_as(&admin, &user_uri(&ada)).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+    assert_eq!(again.body["code"], "users.not_found");
+    assert_eq!(
+        app.get_as(&admin, &user_uri(&ada)).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn the_graphql_mutation_deletes_users_for_admins_only() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let admin = app.admin("admin@example.com").await;
+    let mutation = "mutation($id: UUID!) { deleteUser(id: $id) }";
+
+    let refused = app
+        .graphql_as(&ada, mutation, json!({ "id": ada.id }))
+        .await;
+    let error = &refused["errors"][0]["extensions"];
+    assert_eq!(error["code"], "FORBIDDEN", "{refused}");
+    assert_eq!(error["reason"], "authorization.denied");
+
+    let deleted = app
+        .graphql_as(&admin, mutation, json!({ "id": ada.id }))
+        .await;
+    assert!(deleted.get("errors").is_none(), "{deleted}");
+    assert_eq!(deleted["data"]["deleteUser"], true);
+    assert_eq!(app.run_jobs().await, 1, "the erasure");
+    assert_eq!(
+        app.sign_in("ada@example.com", PASSWORD).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn an_account_made_again_with_the_address_keeps_what_is_its_own() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let old = app.sign_up("ada@example.com").await;
+    let deleted = app.delete_as(&admin, &user_uri(&old)).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+
+    // Before the erasure has run.
+    let new = app.sign_up("ada@example.com").await;
+    assert_ne!(new.id, old.id);
+    assert_eq!(app.run_jobs().await, 1, "the erasure of the old account");
+
+    let token = app.emailed_token("ada@example.com", "verify-email").await;
+    let verified = app
+        .post("/api/v1/auth/verify-email", json!({ "token": token }))
+        .await;
+    assert_eq!(verified.status, StatusCode::NO_CONTENT, "{verified:?}");
+    assert_eq!(
+        app.get_as(&new, "/api/v1/users/me").await.body["id"],
+        new.id.as_str()
+    );
+    assert_eq!(
+        app.get_as(&old, "/api/v1/users/me").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_user_leaves_nothing_behind_in_any_module() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    // Identity: a session, an email link to verify the address, and one to
+    // reset the password still in the outbox.
+    let ada = app.sign_up("ada@example.com").await;
+    let verify = app.emailed_token("ada@example.com", "verify-email").await;
+    let reset = app
+        .post(
+            "/api/v1/auth/request-password-reset",
+            json!({ "email": "ada@example.com" }),
+        )
+        .await;
+    assert_eq!(reset.status, StatusCode::ACCEPTED, "{reset:?}");
+    // Access: a role, a group and a policy of her own.
+    app.give_role(ada.uuid(), "support").await;
+    app.put_json_as(&admin, "/api/v1/groups/ops", json!({}))
+        .await;
+    for member in [&ada, &bob] {
+        let added = app
+            .put_as(&admin, &format!("/api/v1/groups/ops/members/{}", member.id))
+            .await;
+        assert_eq!(added.status, StatusCode::NO_CONTENT, "{added:?}");
+    }
+    let policy = app
+        .put_json_as(
+            &admin,
+            "/api/v1/policies/AdasOwn",
+            json!({ "document": { "Statement": { "Effect": "Allow", "Action": "users:ListUsers", "Resource": "*" } } }),
+        )
+        .await;
+    assert_eq!(policy.status, StatusCode::OK, "{policy:?}");
+    let attached = app
+        .put_as(
+            &admin,
+            &format!("/api/v1/users/{}/policies/AdasOwn", ada.id),
+        )
+        .await;
+    assert_eq!(attached.status, StatusCode::NO_CONTENT, "{attached:?}");
+    // Features: a rollout that names her.
+    let rollout = app
+        .put_json_as(
+            &admin,
+            "/api/v1/features/orders:Reorder",
+            json!({ "users": [ada.id, bob.id] }),
+        )
+        .await;
+    assert_eq!(rollout.status, StatusCode::OK, "{rollout:?}");
+    // Orders and files.
+    let order = app
+        .post_as(&ada, "/api/v1/orders", json!({ "totalCents": 4200 }))
+        .await;
+    assert_eq!(order.status, StatusCode::CREATED, "{order:?}");
+    let file = app
+        .upload_as(
+            &ada,
+            "/api/v1/files?name=notes.txt",
+            Some("text/plain"),
+            b"hello",
+        )
+        .await;
+    assert_eq!(file.status, StatusCode::CREATED, "{file:?}");
+    // Her session works, on the access token she has now.
+    let ada = app.refresh(&ada).await;
+    assert_eq!(
+        app.get_as(&ada, "/api/v1/users/me").await.status,
+        StatusCode::OK
+    );
+
+    let deleted = app.delete_as(&admin, &user_uri(&ada)).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+    assert_eq!(
+        app.run_jobs().await,
+        2,
+        "the erasure, then the removal of her file's content"
+    );
+
+    assert_eq!(dead_jobs(&app, &admin).await, json!([]), "nothing failed");
+    // Users.
+    assert_eq!(
+        app.get_as(&admin, &user_uri(&ada)).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let listed = app.get_as(&admin, "/api/v1/users").await;
+    assert!(
+        listed.body["items"]
+            .as_array()
+            .expect("a page")
+            .iter()
+            .all(|user| user["id"] != ada.id.as_str()),
+        "{listed:?}"
+    );
+    // Identity: no token, no password and no link of hers works.
+    let token = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(token.status, StatusCode::UNAUTHORIZED, "{token:?}");
+    let refreshed = app
+        .post(
+            "/api/v1/auth/refresh",
+            json!({ "refreshToken": ada.refresh_token }),
+        )
+        .await;
+    assert_eq!(refreshed.status, StatusCode::UNAUTHORIZED, "{refreshed:?}");
+    assert_eq!(
+        app.sign_in("ada@example.com", PASSWORD).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let verified = app
+        .post("/api/v1/auth/verify-email", json!({ "token": verify }))
+        .await;
+    assert_eq!(
+        verified.body["code"], "identity.invalid_link",
+        "{verified:?}"
+    );
+    // Notifications: the reset email was never sent.
+    let emails = app.emails().await;
+    assert!(
+        emails
+            .iter()
+            .all(|email| !email.body().contains("/reset-password?token=")),
+        "the reset link was not sent"
+    );
+    // Access: out of the group, and her policy is attached to no one.
+    let members = app.get_as(&admin, "/api/v1/groups/ops/members").await;
+    assert_eq!(members.status, StatusCode::OK, "{members:?}");
+    let member_ids: Vec<&Value> = members.body["items"]
+        .as_array()
+        .expect("a page")
+        .iter()
+        .map(|member| &member["id"])
+        .collect();
+    assert_eq!(member_ids, [&json!(bob.id)], "{members:?}");
+    let dropped = app.delete_as(&admin, "/api/v1/policies/AdasOwn").await;
+    assert_eq!(dropped.status, StatusCode::NO_CONTENT, "{dropped:?}");
+    // Features.
+    let features = app.get_as(&admin, "/api/v1/features").await;
+    let reorder = features
+        .body
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|feature| feature["name"] == "orders:Reorder")
+        .expect("declared");
+    assert_eq!(reorder["rollout"]["users"], json!([bob.id]));
+    // Orders and files.
+    let order_id = order.body["id"].as_str().expect("an id");
+    assert_eq!(
+        app.get_as(&admin, &format!("/api/v1/orders/{order_id}"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let file_id = file.body["id"].as_str().expect("an id");
+    assert_eq!(
+        app.get_as(&admin, &format!("/api/v1/files/{file_id}"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    // Bob kept his.
+    assert_eq!(
+        app.get_as(&bob, "/api/v1/users/me").await.status,
+        StatusCode::OK
+    );
+}
+
+/// Behind a provider, this server cannot stop the provider's tokens: one
+/// that is still good after its user was deleted here makes them a new,
+/// empty account, with the same id. So a user is deleted at the provider
+/// first, and here once their last token has expired.
+#[tokio::test]
+async fn behind_a_provider_a_live_token_brings_a_deleted_user_back_empty() {
+    let provider = FakeProvider::start().await;
+    let app = TestApp::with_provider(&provider).await;
+    let ada = TestUser::with_token("ada@example.com", provider.token("ada"));
+    let me = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(me.status, StatusCode::OK, "{me:?}");
+    let id = me.body["id"].as_str().expect("an id").to_owned();
+    let admin = TestUser::with_token("root@example.com", provider.token("root"));
+    let root = app.get_as(&admin, "/api/v1/users/me").await;
+    app.give_role(
+        root.body["id"]
+            .as_str()
+            .expect("an id")
+            .parse()
+            .expect("a UUID"),
+        "admin",
+    )
+    .await;
+    let upload = app
+        .upload_as(
+            &ada,
+            "/api/v1/files?name=notes.txt",
+            Some("text/plain"),
+            b"hello",
+        )
+        .await;
+    assert_eq!(upload.status, StatusCode::CREATED, "{upload:?}");
+
+    let deleted = app.delete_as(&admin, &format!("/api/v1/users/{id}")).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+    assert_eq!(app.run_jobs().await, 2);
+
+    let back = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(back.status, StatusCode::OK, "{back:?}");
+    assert_eq!(back.body["id"], id.as_str(), "the same id");
+    let files = app.get_as(&ada, "/api/v1/files").await;
+    assert_eq!(files.body["items"], json!([]), "but nothing of before");
+}

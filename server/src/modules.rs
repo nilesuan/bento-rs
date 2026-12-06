@@ -14,8 +14,8 @@ use files_application::FilesUseCases;
 use files_domain::{BlobStore, FileRepository};
 use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepository};
 use identity_application::{
-    IdentityPorts, IdentityUseCases, MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, ProviderPorts,
-    ServiceAccountDirectoryService, SessionSettings,
+    EraseUserIdentity, IdentityPorts, IdentityStores, IdentityUseCases, MAX_ACCESS_TOKEN_TTL,
+    MAX_REFRESH_TOKEN_TTL, ProviderPorts, ServiceAccountDirectoryService, SessionSettings,
 };
 use identity_domain::{
     ClientSecretRepository, CredentialRepository, ExternalIdentityRepository,
@@ -48,7 +48,7 @@ use platform::{
     resources::Resources,
 };
 use sqlx::migrate::Migrator;
-use users_application::{UserDirectoryService, UserRegistryService, UsersUseCases};
+use users_application::{UserDirectoryService, UserErasers, UserRegistryService, UsersUseCases};
 use users_contracts::{UserDirectory, UserRegistry};
 use users_domain::UserRepository;
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
@@ -122,7 +122,8 @@ pub fn feature_catalog() -> anyhow::Result<FeatureCatalog> {
 /// module with jobs: add its `jobs::JOBS` here, and its `job_handlers()` in
 /// `Modules::wire`.
 pub fn job_catalog() -> anyhow::Result<JobCatalog> {
-    JobCatalog::new(files_domain::jobs::JOBS.iter().copied())
+    let jobs = [files_domain::jobs::JOBS, users_domain::jobs::JOBS];
+    JobCatalog::new(jobs.into_iter().flatten().copied())
         .map_err(anyhow::Error::msg)
         .context("the modules' job declarations are inconsistent")
 }
@@ -454,8 +455,14 @@ impl Modules {
         );
         let flags: Arc<dyn FeatureFlags> = features.flags.clone();
 
-        // users
-        let users = UsersUseCases::new(authorizer.clone(), adapters.users, clock.clone());
+        // users: deleting one queues a job that erases their data in every
+        // module, through the erasers collected below.
+        let users = UsersUseCases::new(
+            authorizer.clone(),
+            adapters.users,
+            queue.clone(),
+            clock.clone(),
+        );
         let user_registry: Arc<dyn UserRegistry> =
             Arc::new(UserRegistryService::new(users.register_user.clone()));
 
@@ -482,17 +489,22 @@ impl Modules {
             queue,
             clock.clone(),
         );
-        let mut job_handlers = Handlers::default();
-        job_handlers.add(files.job_handlers())?;
-        job_handlers.check(&jobs.catalog)?;
 
         // identity: its accounts are the users module's users, its emails
         // go to the notifications module's outbox, and a deleted service
         // account's grants are taken away by the access module, through
         // bridges. It keeps the accounts, or an identity provider does.
-        let grants = Arc::new(AccessPrincipalGrants::new(Arc::new(
-            AccessGrantsService::new(adapters.grants),
-        )));
+        let access_grants = Arc::new(AccessGrantsService::new(adapters.grants));
+        let grants = Arc::new(AccessPrincipalGrants::new(access_grants.clone()));
+        // What identity keeps about a user, under either way of keeping
+        // the accounts: a project may have moved from one to the other.
+        let identity_eraser = Arc::new(EraseUserIdentity::new(IdentityStores {
+            credentials: adapters.credentials.clone(),
+            refresh_tokens: adapters.refresh_tokens.clone(),
+            one_time_tokens: adapters.one_time_tokens.clone(),
+            external_identities: adapters.external_identities.clone(),
+            revoked_tokens: adapters.revoked_tokens.clone(),
+        }));
         let accounts = Arc::new(UsersAccounts::new(user_directory.clone(), user_registry));
         let identity = match &settings.authentication {
             Authentication::Builtin {
@@ -545,6 +557,23 @@ impl Modules {
                 })
             }
         };
+
+        // A deleted user's data is erased by every module that holds some,
+        // in this order: identity first, so that their tokens stop before
+        // the rest is erased (ADR 0042). Adding a module that keeps data
+        // about users: add its user_eraser() here.
+        let erasers: UserErasers = vec![
+            ("identity", identity_eraser),
+            ("access", access_grants),
+            ("features", features.user_eraser()),
+            ("orders", orders.user_eraser()),
+            ("files", files.user_eraser()),
+            ("notifications", notifications.user_eraser()),
+        ];
+        let mut job_handlers = Handlers::default();
+        job_handlers.add(files.job_handlers())?;
+        job_handlers.add(users.job_handlers(erasers))?;
+        job_handlers.check(&jobs.catalog)?;
 
         Ok(Self {
             users,

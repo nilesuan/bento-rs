@@ -50,6 +50,16 @@ impl FileRepository for InMemoryFileRepository {
         files.remove(index);
         Ok(())
     }
+
+    async fn some_of_owner(&self, owner_id: OwnerId, limit: u32) -> Result<Vec<File>, AppError> {
+        let files = self.files.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(files
+            .iter()
+            .filter(|file| file.owner_id() == owner_id)
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .cloned()
+            .collect())
+    }
 }
 
 /// [`BlobStore`] kept in memory, for tests and for running the server

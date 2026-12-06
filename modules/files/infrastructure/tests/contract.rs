@@ -28,6 +28,7 @@ mod records {
             a_new_file_does_not_move_the_next_page,
             deletes_files,
             deleting_a_missing_file_is_not_found,
+            finds_some_of_an_owners_files_up_to_a_limit,
         ];
 
         #[tokio::test]
@@ -198,6 +199,35 @@ mod records {
             .expect_err("no such file");
 
         assert_eq!(err.code(), "files.not_found");
+    }
+
+    async fn finds_some_of_an_owners_files_up_to_a_limit(files: &dyn FileRepository) {
+        let ada = owner();
+        let now = Utc::now();
+        let mut adas: Vec<File> = (0..3)
+            .map(|minutes| file_at(ada, "a.txt", now - TimeDelta::minutes(minutes)))
+            .collect();
+        for file in &adas {
+            files.insert(file).await.expect("insert");
+        }
+        files
+            .insert(&file_at(owner(), "b.txt", now))
+            .await
+            .expect("insert another owner's");
+        let by_id = |mut found: Vec<File>| {
+            found.sort_by_key(|file| file.id().as_uuid());
+            found
+        };
+        adas.sort_by_key(|file| file.id().as_uuid());
+
+        let two = files.some_of_owner(ada, 2).await.expect("some");
+        let all = files.some_of_owner(ada, 10).await.expect("all");
+        let none = files.some_of_owner(owner(), 10).await.expect("none");
+
+        assert_eq!(two.len(), 2);
+        assert!(two.iter().all(|file| adas.contains(file)), "only hers");
+        assert_eq!(by_id(all), adas);
+        assert!(none.is_empty());
     }
 }
 

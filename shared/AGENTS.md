@@ -4,9 +4,9 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 
 - **`kernel`** holds what every module needs, with no I/O, framework or async runtime (rule 2):
   - `Actor`, `AppError`, `Clock`, pages, and `kernel::urn`;
-  - the ports `Authorizer`, `FeatureFlags` and `Jobs`.
+  - the ports `Authorizer`, `FeatureFlags` and `Jobs`, and `UserEraser`, which each module with users' data implements.
 
-  Each of those ports has a fake in `kernel::testing` (`FakeAuthorizer`, `FakeFeatures`, `FakeJobs`) for use-case tests: change the fake with the port. What only two modules share is a contract and a bridge instead (rule 3).
+  Each of those ports has a fake in `kernel::testing` (`FakeAuthorizer`, `FakeFeatures`, `FakeJobs`, `FakeUserEraser`) for use-case tests: change the fake with the port. What only two modules share is a contract and a bridge instead (rule 3).
 - **`platform`** holds what touches the outside world: configuration, telemetry, databases and caches.
   - A new setting is a field of `Config`, read once at startup. Give it a line and its default in `.env.example`, and a row in the [configuration table](../docs/architecture.md#configuration).
   - A setting that holds a secret shows `<redacted>` in `Debug` (rule 14).

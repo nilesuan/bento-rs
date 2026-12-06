@@ -20,7 +20,7 @@ The [decision records](adr/) explain why each of these choices was made.
 | `notifications` | Sends messages for other modules: email today, over SMTP or through a provider's API (Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend), with room for SMS and push. An outbox makes delivery reliable. | Yes. |
 | `files` | Files that users upload and download. Records live in Postgres; contents live in a directory or in S3 (`FILES_STORAGE`), behind a port. | Yes, if you store files; delete it otherwise. |
 | `jobs` | **Background jobs**: work that modules queue through `kernel::Jobs`, which a worker runs with a timeout, tries again after longer and longer waits, and keeps for admins to retry or delete when it dies. Jobs wait in Postgres, SQS or RabbitMQ (`JOBS_QUEUE`), behind a port; dead jobs stay in Postgres. | Yes. |
-| `users` | Who the users are: email, name. Other modules refer to users by id. | Usually; extend it. |
+| `users` | Who the users are: email, name. Other modules refer to users by id. Deleting a user erases what every module holds about them ([Erasing a user](#erasing-a-user)). | Usually; extend it. |
 | `orders` | An example business module: private data, ownership, and policies with conditions. | Delete it once you have your own. |
 
 The first three are named after what they manage, not after the verbs "authenticate" and "authorize". "Authorization" is also a reserved word in PostgreSQL, so it could not name the module's schema without quoting every query. Identity and access are the usual halves of identity and access management (IAM).
@@ -30,7 +30,7 @@ The first three are named after what they manage, not after the verbs "authentic
 | Crate | Role |
 | --- | --- |
 | `server` | The binary and **composition root**: wires modules to adapters, bridges modules to each other, builds the router and the GraphQL schema, owns startup, shutdown and health. |
-| `shared/kernel` | What every module agrees on: `AppError`/`ErrorKind`, `Actor` (who is calling), `Authorizer` (the port that decides what they may do), `FeatureFlags` (the port that says which features are on for them), `Jobs` and `JobHandler` (the port that queues background jobs, and what runs them), `Clock`, and the pages of lists (`PageRequest`, `Page`, `Cursor`). No I/O. |
+| `shared/kernel` | What every module agrees on: `AppError`/`ErrorKind`, `Actor` (who is calling), `Authorizer` (the port that decides what they may do), `FeatureFlags` (the port that says which features are on for them), `Jobs` and `JobHandler` (the port that queues background jobs, and what runs them), `UserEraser` (what each module erases when a user is deleted), `Clock`, and the pages of lists (`PageRequest`, `Page`, `Cursor`). No I/O. |
 | `shared/platform` | Runtime plumbing: configuration, telemetry (stdout, OpenTelemetry, Sentry), each module's database (a writer and a reader) and cache (the `Cache` port, in memory or Redis), and the migration runner. |
 | `shared/web` | Transport helpers: problem-details errors, GraphQL error mapping, extractors, the caller (`CurrentActor`, `graphql_actor`), and the `Costly` guard. |
 | `modules/<m>/contracts` | What the module offers other modules: traits and plain data types, which only `server`'s bridges use. Optional. |
@@ -167,7 +167,7 @@ Every link between modules is a bridge:
 
 Identity writes its own emails: `EmailIdentityMailer`, in its infrastructure, puts the words and links together and posts the result to identity's `EmailOutbox`, which the bridge hands to the notifications module. A new email changes identity only.
 
-What every module needs is a port in the shared kernel instead, implemented by one module, which `server` hands to all of them: `kernel::Authorizer`, implemented by the access module (`PolicyAuthorizer`), and `kernel::FeatureFlags`, by the features module (`RolloutFlags`). In return, each module declares what can be asked of it (`MODULE_ACCESS`) and what it is releasing (`FEATURES`), which `server::modules::catalog()` and `feature_catalog()` collect. No module depends on `access` or `features`.
+What every module needs is a port in the shared kernel instead, implemented by one module, which `server` hands to all of them: `kernel::Authorizer`, implemented by the access module (`PolicyAuthorizer`), and `kernel::FeatureFlags`, by the features module (`RolloutFlags`). In return, each module declares what can be asked of it (`MODULE_ACCESS`) and what it is releasing (`FEATURES`), which `server::modules::catalog()` and `feature_catalog()` collect. No module depends on `access` or `features`. The other way round, each module that keeps users' data implements `kernel::UserEraser`, and `server` hands them all to the users module, which runs them when a user is deleted ([Erasing a user](#erasing-a-user)).
 
 Calls between modules carry no actor: the calling module has already decided that its caller may do what it is doing. They are synchronous, and there is no transaction across modules, so a use case that writes to two modules must survive a failure between the two writes (sign-up does; see [ADR 0008](adr/0008-identity-module.md)). Asynchronous integration events between modules are not included yet.
 
@@ -260,7 +260,7 @@ The first five are global: the authorizer sets them, and a use case cannot forge
 
 | Module | Actions | Resources |
 | --- | --- | --- |
-| `users` | `GetUser`, `ListUsers` | `urn:bento::users:user/<id>` |
+| `users` | `GetUser`, `ListUsers`, `DeleteUser` | `urn:bento::users:user/<id>` |
 | `orders` | `PlaceOrder`, `GetOrder`, `ListOrders`, `CancelOrder` | `urn:bento::orders:order/<id>` |
 | `files` | `UploadFile`, `GetFile` (the record and the content), `ListFiles`, `DeleteFile` | `urn:bento::files:file/<id>` |
 | `features` | `ListFeatures`, `UpdateFeature`, `ListEnabledFeatures` | `urn:bento::features:feature/<name>` |
@@ -365,11 +365,34 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 - **Downloads cannot act as pages.** `GET /api/v1/files/{id}/content` answers with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, so an uploaded HTML or SVG file is saved, not run. It also carries `Cache-Control: private, no-store`, so no shared cache keeps a copy.
 - **Names** are what downloads are saved as: 1 to 255 characters, with no slashes, control characters or text-direction overrides (which can make `invoice‮fdp.exe` display as `invoiceexe.pdf`). Non-ASCII names reach the browser through `filename*` (RFC 8187).
 
+## Erasing a user
+
+An admin deletes a user with `DELETE /api/v1/users/{id}` or the `deleteUser` mutation (`users:DeleteUser`, which no built-in policy allows, so only `AdministratorAccess` does). Their account goes at once, and a `users:EraseUserData` job erases what every module holds about them ([ADR 0042](adr/0042-erase-a-user-in-every-module.md)).
+
+- **Each module erases its own data**, through its `kernel::UserEraser`, which gets the user's id, their address and when the account was deleted, and nothing else. `server` lists the erasers in the order they run (`erasers` in `src/modules.rs`):
+
+  | Module | Erases |
+  | --- | --- |
+  | `identity` | First, it refuses every access token issued to the user until then. Then it deletes their credential, sessions, email-link tokens and links to a provider |
+  | `access` | Their roles, group memberships and attached policies |
+  | `features` | Their id, from every rollout that names it |
+  | `orders` | Their orders |
+  | `files` | Their files' records; their contents, by a `files:DeleteContent` job each |
+  | `notifications` | Every email addressed to them until then, pending or sent; not those of a new account with the same address |
+
+- **The job finishes the erasure, whatever fails.** It asks every module, even after one fails, and then fails the try if any did. The next try asks them all again, and each eraser is idempotent. The job is tried 20 times, over six to twelve hours, then waits as a dead job for an admin to retry.
+- **No eraser needs another module's data**, which may be gone already. Identity goes first, so the user's tokens stop before the rest is erased.
+- **Users may not delete themselves** by default: a stolen token could then erase an account for good. A policy on `authenticated` that allows `users:DeleteUser` on `urn:bento::users:user/${principal:Id}` lets them.
+- **Behind an identity provider**, delete the user at the provider first, and here once their last token has expired: a token that is still good makes them a new, empty account with the same id ([guide](guides/use-an-identity-provider.md#delete-a-user)).
+- **What stays:** backups, sent emails in mailboxes and at the email provider, logs and telemetry, the address in a dead erasure job until an admin retries or deletes it, and the id of a deleted admin in the rollouts they changed last (`updated_by`).
+
+A new module that keeps users' data adds an eraser ([add a module](guides/add-a-module.md#6-erase-a-deleted-users-data)).
+
 ## Composition root
 
 `server` is the only crate that sees everything:
 
-- `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(resources, email, blobs, job_queue, settings, clock)` in production, where `resources` holds each module's database and cache, and `Modules::in_memory(email, clock)` for tests and demos (`Modules::in_memory_with(settings, email, clock)` for other settings, such as an identity provider's). `Settings::authentication` says who keeps the accounts: this server, which signs its own tokens, or an identity provider, whose keys `OidcTokens` fetches before the modules start. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), `feature_catalog()` every feature the modules declare (`FEATURES`), `job_catalog()` every kind of job (`JOBS`), with each module's `job_handlers()`, and `migrations()` lists every module by name, with its migrations.
+- `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(resources, email, blobs, job_queue, settings, clock)` in production, where `resources` holds each module's database and cache, and `Modules::in_memory(email, clock)` for tests and demos (`Modules::in_memory_with(settings, email, clock)` for other settings, such as an identity provider's). `Settings::authentication` says who keeps the accounts: this server, which signs its own tokens, or an identity provider, whose keys `OidcTokens` fetches before the modules start. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), `feature_catalog()` every feature the modules declare (`FEATURES`), `job_catalog()` every kind of job (`JOBS`), with each module's `job_handlers()`, `wire` the modules' `UserEraser`s, in the order they run, and `migrations()` lists every module by name, with its migrations.
 - `src/bridges/` answers one module's ports with another module's contracts, one file per module whose ports it answers.
 - `src/app.rs` mounts each module's REST router, `/graphql` and the health probes, and adds middleware.
 - `src/auth.rs` is the middleware that turns a request's access token and address into its `Actor`.
@@ -388,6 +411,7 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 - **Lists seek, never skip.** A list is ordered by a unique key, its time and then its id, and an index in that order lets Postgres go straight to the cursor (`(customer_id, placed_at, id)` for a customer's orders). `platform::database::push_page` writes the condition, the order and the limit ([Lists](#lists)).
 - **Identity stores hashes.** Passwords use Argon2id; refresh and email-link tokens use SHA-256. The notifications outbox keeps an email's body, which may hold a verification or reset link, until the email is sent or given up on, and then empties it. Anyone who can read a pending email's body can use its link.
 - **File contents are not in Postgres.** They are in the blob store (`FILES_STORAGE`); the files table holds each file's key into it.
+- **Deleting a user erases them in every schema**, and their files' contents in the blob store, each module its own ([Erasing a user](#erasing-a-user)).
 
 ## Databases and caches per module
 
@@ -474,6 +498,7 @@ Metrics use OpenTelemetry's API, which only adapters and `server` may use. Every
 | `GET` | `/api/v1/users/me` | signed in | The caller |
 | `GET` | `/api/v1/users/{id}` | `users:GetUser`: yourself | Get a user |
 | `GET` | `/api/v1/users?limit&after&before` | `users:ListUsers` | A page of users ([Lists](#lists)) |
+| `DELETE` | `/api/v1/users/{id}` | `users:DeleteUser`: admins only | Delete a user: the account at once, the rest of their data in every module by a job (204; [Erasing a user](#erasing-a-user)) |
 | `GET` | `/api/v1/policies` | `access:ListPolicies` | List policies |
 | `GET` | `/api/v1/policies/{name}` | `access:GetPolicy` | Get a policy |
 | `PUT` | `/api/v1/policies/{name}` | `access:PutPolicy` | Create a policy, or replace its description and document |
@@ -628,6 +653,7 @@ These are deliberate gaps, each a good first decision record and pull request:
 - Service accounts that sign in without a shared secret, with `private_key_jwt`, mutual TLS or workload identity federation; and behind an identity provider, its machine-to-machine tokens as principals.
 - SMS and push notifications (the channel and sender ports are ready for them), email templates in HTML, and bounces that providers report after sending, through their webhooks.
 - Deleting old rows: expired tokens and delivered notifications are kept for now, and dead jobs until an admin deletes them.
+- Around erasing a user: users deleting themselves, which needs a fresh sign-in or another confirmation first; exporting a user's data; erasing them at an identity provider, or by itself when the provider deletes them; and erasing what backups hold.
 - Asynchronous integration events between modules.
 - Other brokers for jobs, such as Azure Service Bus or NATS JetStream: each is an adapter of `JobQueue` that passes its contract. Jobs that recur on a schedule, a job's progress, and cancelling a job in flight.
 - An OpenAPI document for the REST API.

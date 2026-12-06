@@ -58,7 +58,7 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 
 1. **Declare it** in the module's `domain/src/features.rs`, and add it to `FEATURES`: `pub const EXPORT_ORDERS: Feature = Feature::new("orders:ExportOrders", "What turning it on changes.");`. A module's first feature also needs `pub mod features;` in `domain/src/lib.rs`, and its `FEATURES` in `feature_catalog()` in `server/src/modules.rs`.
 2. **Ask in the use case**, never in a handler, resolver or adapter. The use case takes `features: Arc<dyn FeatureFlags>`, which `server` passes to the module's `<Module>UseCases::new`, and starts with `self.features.require(actor, EXPORT_ORDERS).await?`. To change only part of what it does, branch on `self.features.is_on(actor, EXPORT_ORDERS).await`, and leave the code for off as it was.
-3. **Test both sides** with `kernel::testing::FakeFeatures`: for a use case gated by `require`, check that `off()` returns `feature.unavailable` before any other work, and that `on(&[EXPORT_ORDERS])` lets the use case proceed. For an `is_on` branch, check that off preserves the use case’s existing behaviour and still does its usual work. End to end, an admin turns the feature on first (`PUT /api/v1/features/orders:ExportOrders`), as in `server/tests/api/features.rs`.
+3. **Test both sides** with `kernel::testing::FakeFeatures`, `off()` and `on(&[EXPORT_ORDERS])`, as [testing](../docs/testing.md#writing-tests) says. End to end, an admin turns the feature on first (`PUT /api/v1/features/orders:ExportOrders`), as in `server/tests/api/features.rs`.
 4. **Release it** at run time. An admin sets who it is on for with `PUT /api/v1/features/{name}`: `{"users": ["<id>"]}`, then `{"percent": 10}`, then `{"everyone": true}`; `{}` turns it off. Changes apply from the next request. Clients learn what is on for them from `GET /api/v1/features/enabled`.
 5. **Remove it** once it is on for everyone and has proved itself: delete the feature and its checks, and keep the code for on. Its name stays retired.
 
@@ -70,6 +70,10 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 4. **Test** the use case with `kernel::testing::FakeJobs` (`enqueued()`), the handler on its own with `kernel::Job::new(…)`, and end to end with `app.run_jobs()`, as `server/tests/api/jobs.rs` does.
 
 Never `tokio::spawn` work from a use case. Jobs wait in Postgres, or in SQS or RabbitMQ (`JOBS_QUEUE`); whichever it is, count on neither order nor a single run. Jobs that die wait for an admin at `/api/v1/jobs/dead`. Walkthrough with code: [docs/guides/run-work-in-the-background.md](../docs/guides/run-work-in-the-background.md); design: [ADR 0019](../docs/adr/0019-background-jobs.md).
+
+## Erase a user's data
+
+A module that keeps user data erases it when a user is deleted, with an idempotent `kernel::UserEraser` in `server`'s `erasers` ([guide](../docs/guides/add-a-module.md#6-erase-a-deleted-users-data)).
 
 ## Add or swap an adapter
 

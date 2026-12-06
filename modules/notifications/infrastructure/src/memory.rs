@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use kernel::AppError;
-use notifications_domain::{Notification, NotificationRepository};
+use notifications_domain::{Message, Notification, NotificationRepository};
 
 /// [`NotificationRepository`] kept in memory, for tests and for running the
 /// server without a database. Behaves like
@@ -81,5 +81,23 @@ impl NotificationRepository for InMemoryNotificationRepository {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    async fn delete_addressed_to(
+        &self,
+        address: &str,
+        until: DateTime<Utc>,
+    ) -> Result<u64, AppError> {
+        let address = address.to_lowercase();
+        let mut notifications = self
+            .notifications
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let before = notifications.len();
+        notifications.retain(|notification| {
+            let Message::Email(email) = notification.message();
+            email.to().as_str().to_lowercase() != address || notification.created_at() > until
+        });
+        Ok(u64::try_from(before - notifications.len()).unwrap_or(u64::MAX))
     }
 }

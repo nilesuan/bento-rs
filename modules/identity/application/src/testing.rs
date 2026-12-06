@@ -87,6 +87,10 @@ impl RefreshTokenRepository for IssuedRefreshTokens {
     ) -> Result<Vec<SessionId>, AppError> {
         self.inner.revoke_all(user_id, at, issued_since).await
     }
+
+    async fn delete_all(&self, user_id: Uuid) -> Result<(), AppError> {
+        self.inner.delete_all(user_id).await
+    }
 }
 
 /// Stands in for the users module.
@@ -103,6 +107,11 @@ impl Accounts {
         let id = Uuid::now_v7();
         self.add_with_id(id, email);
         id
+    }
+
+    /// Deletes a user, as an admin would in the users module.
+    pub fn remove(&self, id: Uuid) {
+        self.0.lock().unwrap().retain(|account| account.id != id);
     }
 
     pub fn add_with_id(&self, id: Uuid, email: &str) {

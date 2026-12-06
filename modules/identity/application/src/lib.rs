@@ -14,12 +14,16 @@
 //! accounts do. Programs cannot call the API behind a provider until its
 //! tokens are mapped to principals: the provider's machine-to-machine tokens
 //! name no user, and are refused.
+//!
+//! When a user is deleted, [`EraseUserIdentity`] stops their tokens and
+//! erases what the module keeps about them, whoever keeps the accounts.
 
 mod authenticate;
 mod create_client_secret;
 mod create_service_account;
 mod delete_service_account;
 mod directory;
+mod erase_user;
 mod get_service_account;
 mod issue_service_token;
 mod links;
@@ -50,6 +54,7 @@ pub use create_client_secret::CreateClientSecret;
 pub use create_service_account::CreateServiceAccount;
 pub use delete_service_account::DeleteServiceAccount;
 pub use directory::ServiceAccountDirectoryService;
+pub use erase_user::{EraseUserIdentity, IdentityStores};
 pub use get_service_account::GetServiceAccount;
 pub use issue_service_token::IssueServiceToken;
 pub use list_client_secrets::ListClientSecrets;

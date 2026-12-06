@@ -51,6 +51,11 @@ impl CredentialRepository for InMemoryCredentialRepository {
         credentials.insert(credential.user_id(), credential.clone());
         Ok(true)
     }
+
+    async fn delete(&self, user_id: Uuid) -> Result<(), AppError> {
+        lock(&self.credentials).remove(&user_id);
+        Ok(())
+    }
 }
 
 /// [`RefreshTokenRepository`] kept in memory.
@@ -115,6 +120,11 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
             }
         }
         Ok(sessions)
+    }
+
+    async fn delete_all(&self, user_id: Uuid) -> Result<(), AppError> {
+        lock(&self.tokens).retain(|_, token| token.user_id() != user_id);
+        Ok(())
     }
 }
 
@@ -213,6 +223,11 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
             });
         Ok(())
     }
+
+    async fn delete_all(&self, user_id: Uuid) -> Result<(), AppError> {
+        lock(&self.tokens).retain(|_, token| token.user_id() != user_id);
+        Ok(())
+    }
 }
 
 /// [`ExternalIdentityRepository`] kept in memory.
@@ -234,5 +249,10 @@ impl ExternalIdentityRepository for InMemoryExternalIdentityRepository {
         _at: DateTime<Utc>,
     ) -> Result<Uuid, AppError> {
         Ok(*lock(&self.links).entry(identity.clone()).or_insert(user_id))
+    }
+
+    async fn unlink_all(&self, user_id: Uuid) -> Result<(), AppError> {
+        lock(&self.links).retain(|_, linked| *linked != user_id);
+        Ok(())
     }
 }

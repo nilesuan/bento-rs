@@ -213,6 +213,127 @@ async fn identities_are_linked_once(store: &dyn ExternalIdentityRepository) {
     }
 }
 
+async fn deleting_a_credential_leaves_the_others(store: &dyn CredentialRepository) {
+    let now = SystemClock.now();
+    let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
+    for user_id in [ada, bob] {
+        let credential = Credential::new(user_id, PasswordHash::from_phc("$argon2id$one"), now);
+        assert!(store.insert(&credential).await.expect("insert"));
+    }
+
+    store.delete(ada).await.expect("delete");
+    store
+        .delete(ada)
+        .await
+        .expect("deleting twice changes nothing");
+    store.delete(Uuid::now_v7()).await.expect("deleting none");
+
+    assert_eq!(store.find(ada).await.expect("find"), None);
+    assert!(store.find(bob).await.expect("find").is_some());
+    let again = Credential::new(ada, PasswordHash::from_phc("$argon2id$two"), now);
+    assert!(
+        store.insert(&again).await.expect("insert again"),
+        "nothing of the deleted one is left to keep a new one out"
+    );
+}
+
+async fn deleting_a_users_refresh_tokens_ends_every_session(store: &dyn RefreshTokenRepository) {
+    let now = SystemClock.now();
+    let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
+    let issue = |user_id, session| {
+        RefreshToken::issue(
+            SecretToken::generate().hash(),
+            session,
+            user_id,
+            now,
+            TimeDelta::days(30),
+        )
+    };
+    let session = SessionId::new();
+    let used = issue(ada, session);
+    let current = issue(ada, session);
+    let other_session = issue(ada, SessionId::new());
+    let bobs = issue(bob, SessionId::new());
+    for token in [&used, &current, &other_session, &bobs] {
+        store.insert(token).await.expect("insert");
+    }
+    assert!(store.mark_used(used.hash(), now).await.expect("mark used"));
+
+    store.delete_all(ada).await.expect("delete all");
+    store
+        .delete_all(ada)
+        .await
+        .expect("deleting twice changes nothing");
+
+    for token in [&used, &current, &other_session] {
+        assert_eq!(store.find(token.hash()).await.expect("find"), None);
+    }
+    assert_eq!(store.find(bobs.hash()).await.expect("find"), Some(bobs));
+}
+
+async fn deleting_a_users_one_time_tokens_leaves_the_others(store: &dyn OneTimeTokenRepository) {
+    let now = SystemClock.now();
+    let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
+    let issue = |user_id, purpose| {
+        OneTimeToken::issue(SecretToken::generate().hash(), user_id, purpose, now)
+    };
+    let verify = issue(ada, TokenPurpose::VerifyEmail);
+    let reset = issue(ada, TokenPurpose::ResetPassword);
+    let bobs = issue(bob, TokenPurpose::VerifyEmail);
+    for token in [&verify, &reset, &bobs] {
+        store.insert(token).await.expect("insert");
+    }
+    assert!(store.mark_used(reset.hash(), now).await.expect("mark used"));
+
+    store.delete_all(ada).await.expect("delete all");
+    store
+        .delete_all(ada)
+        .await
+        .expect("deleting twice changes nothing");
+
+    assert_eq!(store.find(verify.hash()).await.expect("find"), None);
+    assert_eq!(
+        store.find(reset.hash()).await.expect("find"),
+        None,
+        "used or not"
+    );
+    assert_eq!(store.find(bobs.hash()).await.expect("find"), Some(bobs));
+}
+
+async fn unlinking_an_account_frees_its_identities(store: &dyn ExternalIdentityRepository) {
+    let now = SystemClock.now();
+    let identity = |issuer: &str, subject: &str| ExternalIdentity {
+        issuer: issuer.to_owned(),
+        subject: subject.to_owned(),
+    };
+    let ada = identity("https://issuer.example", "ada");
+    let ada_elsewhere = identity("https://other.example", "ada-1");
+    let bob = identity("https://issuer.example", "bob");
+    let (adas_account, bobs_account) = (Uuid::now_v7(), Uuid::now_v7());
+    store.link(&ada, adas_account, now).await.expect("link");
+    store
+        .link(&ada_elsewhere, adas_account, now)
+        .await
+        .expect("link");
+    store.link(&bob, bobs_account, now).await.expect("link");
+
+    store.unlink_all(adas_account).await.expect("unlink");
+    store
+        .unlink_all(adas_account)
+        .await
+        .expect("unlinking twice changes nothing");
+
+    assert_eq!(store.find(&ada).await.expect("find"), None);
+    assert_eq!(store.find(&ada_elsewhere).await.expect("find"), None);
+    assert_eq!(store.find(&bob).await.expect("find"), Some(bobs_account));
+    let fresh = Uuid::now_v7();
+    assert_eq!(
+        store.link(&ada, fresh, now).await.expect("link again"),
+        fresh,
+        "the identity can be linked to a new account"
+    );
+}
+
 /// The two ports of the service-account store, which both adapters
 /// implement on one store.
 trait ServiceAccountStore: ServiceAccountRepository + ClientSecretRepository {}
@@ -370,7 +491,7 @@ mod credentials {
     use super::*;
 
     kernel::contract_tests! {
-        checks: [credentials_round_trip];
+        checks: [credentials_round_trip, deleting_a_credential_leaves_the_others];
 
         #[tokio::test]
         in_memory() => InMemoryCredentialRepository::default();
@@ -385,7 +506,10 @@ mod refresh_tokens {
     use super::*;
 
     kernel::contract_tests! {
-        checks: [refresh_tokens_rotate_and_revoke];
+        checks: [
+            refresh_tokens_rotate_and_revoke,
+            deleting_a_users_refresh_tokens_ends_every_session,
+        ];
 
         #[tokio::test]
         in_memory() => InMemoryRefreshTokenRepository::default();
@@ -400,7 +524,10 @@ mod one_time_tokens {
     use super::*;
 
     kernel::contract_tests! {
-        checks: [one_time_tokens_work_once];
+        checks: [
+            one_time_tokens_work_once,
+            deleting_a_users_one_time_tokens_leaves_the_others,
+        ];
 
         #[tokio::test]
         in_memory() => InMemoryOneTimeTokenRepository::default();
@@ -415,7 +542,7 @@ mod external_identities {
     use super::*;
 
     kernel::contract_tests! {
-        checks: [identities_are_linked_once];
+        checks: [identities_are_linked_once, unlinking_an_account_frees_its_identities];
 
         #[tokio::test]
         in_memory() => InMemoryExternalIdentityRepository::default();

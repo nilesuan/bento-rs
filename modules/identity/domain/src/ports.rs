@@ -23,6 +23,10 @@ pub trait CredentialRepository: Send + Sync {
     /// nothing, if the user has one already: a password reset may have set
     /// it while sign-up was still running, and it must not be replaced.
     async fn insert(&self, credential: &Credential) -> Result<bool, AppError>;
+
+    /// Deletes the user's credential, if they have one: their account was
+    /// deleted.
+    async fn delete(&self, user_id: Uuid) -> Result<(), AppError>;
 }
 
 /// Where refresh tokens are kept (Postgres and in-memory).
@@ -55,6 +59,11 @@ pub trait RefreshTokenRepository: Send + Sync {
         at: DateTime<Utc>,
         issued_since: DateTime<Utc>,
     ) -> Result<Vec<SessionId>, AppError>;
+
+    /// Deletes every token of every session of the user, whose account was
+    /// deleted. It waits for a token of the user that is being stored, as
+    /// `insert` waits for it, so that one stored just before is deleted too.
+    async fn delete_all(&self, user_id: Uuid) -> Result<(), AppError>;
 }
 
 /// Where the tokens in email links are kept (Postgres and in-memory).
@@ -85,6 +94,10 @@ pub trait OneTimeTokenRepository: Send + Sync {
         purpose: TokenPurpose,
         at: DateTime<Utc>,
     ) -> Result<(), AppError>;
+
+    /// Deletes every token of the user, used or not, for any purpose: their
+    /// account was deleted.
+    async fn delete_all(&self, user_id: Uuid) -> Result<(), AppError>;
 }
 
 /// Hashes and checks passwords: Argon2id, slow on purpose.
@@ -206,6 +219,11 @@ pub trait ExternalIdentityRepository: Send + Sync {
         user_id: Uuid,
         at: DateTime<Utc>,
     ) -> Result<Uuid, AppError>;
+
+    /// Unlinks every identity linked to the account `user_id`, which was
+    /// deleted. The provider's user is then a stranger: their next call
+    /// with a token makes a new account.
+    async fn unlink_all(&self, user_id: Uuid) -> Result<(), AppError>;
 }
 
 /// Where service accounts are kept (Postgres and in-memory).

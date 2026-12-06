@@ -314,6 +314,13 @@ type Mutation {
 	"""
 	revokeClientSecret(serviceAccountId: UUID!, secretId: UUID!): Boolean!
 	"""
+	Deletes a user, and erases what every module holds about them: their
+	sessions, roles, orders, files and emails. Their account goes at
+	once, and the rest in the background. Needs `users:DeleteUser`,
+	which only admins have by default. Returns true.
+	"""
+	deleteUser(id: UUID!): Boolean!
+	"""
 	Places an order for the signed-in user.
 	"""
 	placeOrder(input: PlaceOrderInput!): Order!

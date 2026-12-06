@@ -217,4 +217,22 @@ impl NotificationRepository for PgNotificationRepository {
         .map_err(AppError::internal)?;
         Ok(result.rows_affected() == 1)
     }
+
+    async fn delete_addressed_to(
+        &self,
+        address: &str,
+        until: DateTime<Utc>,
+    ) -> Result<u64, AppError> {
+        // On notifications_recipient_idx. Only emails have an address.
+        let result = sqlx::query(
+            "DELETE FROM notifications.notifications \
+             WHERE channel = 'email' AND lower(recipient) = lower($1) AND created_at <= $2",
+        )
+        .bind(address)
+        .bind(until)
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(result.rows_affected())
+    }
 }

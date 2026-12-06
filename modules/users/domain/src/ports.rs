@@ -19,4 +19,8 @@ pub trait UserRepository: Send + Sync {
     /// A page of users, newest first: by when they registered, then by id
     /// ([`TimeAndId`](kernel::TimeAndId)).
     async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError>;
+
+    /// Deletes the user. Returns whether there was one: deleting a user who
+    /// is gone already changes nothing.
+    async fn delete(&self, id: UserId) -> Result<bool, AppError>;
 }

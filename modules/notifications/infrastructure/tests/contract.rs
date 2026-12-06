@@ -21,6 +21,7 @@ kernel::contract_tests! {
         does_not_claim_what_is_not_due,
         rejects_stale_results,
         rejects_results_saved_after_the_lease,
+        deletes_every_email_addressed_to_someone,
     ];
 
     #[tokio::test]
@@ -191,4 +192,52 @@ async fn rejects_results_saved_after_the_lease(outbox: &dyn NotificationReposito
             .await
             .expect("reject a save after the lease")
     );
+}
+
+async fn deletes_every_email_addressed_to_someone(outbox: &dyn NotificationRepository) {
+    let deleted_at = SystemClock.now();
+    let pending = email_at("ada@example.com", deleted_at - TimeDelta::minutes(2));
+    let sent = email_at("Ada@Example.com", deleted_at - TimeDelta::minutes(1));
+    let bobs = email_at("bob@example.com", deleted_at - TimeDelta::minutes(1));
+    let new_adas = email_at("ada@example.com", deleted_at + TimeDelta::seconds(1));
+    for notification in [&pending, &sent, &bobs, &new_adas] {
+        outbox.insert(notification).await.expect("insert");
+    }
+    let now = SystemClock.now();
+    let lease = now + TimeDelta::minutes(5);
+    for mut claimed in outbox.claim_due(now, lease, 10).await.expect("claim") {
+        if claimed.id() == sent.id() {
+            claimed.record_delivery(now);
+            assert!(outbox.update(&claimed, lease, now).await.expect("update"));
+        }
+    }
+
+    assert_eq!(
+        outbox
+            .delete_addressed_to("ada@example.com", deleted_at)
+            .await
+            .expect("delete"),
+        2,
+        "sent or not, in any letter case, until she was deleted"
+    );
+    assert_eq!(
+        outbox
+            .delete_addressed_to("ada@example.com", deleted_at)
+            .await
+            .expect("delete again"),
+        0
+    );
+
+    let after = lease + TimeDelta::minutes(1);
+    let mut left: Vec<_> = outbox
+        .claim_due(after, after + TimeDelta::minutes(5), 10)
+        .await
+        .expect("claim")
+        .iter()
+        .map(Notification::id)
+        .collect();
+    left.sort();
+    let mut kept = vec![bobs.id(), new_adas.id()];
+    kept.sort();
+    assert_eq!(left, kept, "bob's, and the new account's with her address");
 }
