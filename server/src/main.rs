@@ -136,6 +136,14 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
+    let health_port = if matches!(command, Command::Work) {
+        config
+            .workers
+            .health_port()
+            .context("reading configuration")?
+    } else {
+        None
+    };
     if matches!(command, Command::Serve | Command::Work) {
         check_file_storage(config)?;
     }
@@ -172,7 +180,7 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
         }
         Command::Work => {
             let modules = modules(config, &resources).await?;
-            work(&modules, resources, config).await
+            work(&modules, resources, config, health_port).await
         }
     }
 }
@@ -347,10 +355,15 @@ async fn stop_workers(workers: Vec<(&'static str, JoinHandle<()>)>) -> anyhow::R
 /// a database does not answer, or the job worker has not reached its queue
 /// yet or could not the last time it tried. Readiness answers 503 from the
 /// signal on, and the probes are answered until the workers have stopped.
-async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyhow::Result<()> {
+async fn work(
+    modules: &Modules,
+    resources: Resources,
+    config: &Config,
+    health_port: Option<u16>,
+) -> anyhow::Result<()> {
     // Bound before the workers start, so that a port in use stops the
     // command before it claims anything.
-    let listener = match config.workers.health_port {
+    let listener = match health_port {
         Some(port) => {
             let addr = SocketAddr::new(config.http.host, port);
             let listener = TcpListener::bind(addr)
