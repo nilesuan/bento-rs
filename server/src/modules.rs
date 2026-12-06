@@ -15,19 +15,19 @@ use files_application::FilesUseCases;
 use files_domain::{BlobStore, FileRepository};
 use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepository};
 use identity_application::{
-    IdentityPorts, IdentityUseCases, MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, ProviderPorts,
-    ProviderSettings, ServiceAccountDirectoryService, SessionSettings,
+    AttemptLimits, IdentityPorts, IdentityUseCases, MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL,
+    ProviderPorts, ProviderSettings, ServiceAccountDirectoryService, SessionSettings,
 };
 use identity_domain::{
-    ChangeLog as IdentityChangeLog, ClientSecretRepository, CredentialRepository,
+    AttemptLimiter, ChangeLog as IdentityChangeLog, ClientSecretRepository, CredentialRepository,
     ExternalIdentityRepository, OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository,
     RevokedTokens, ServiceAccountRepository,
 };
 use identity_infrastructure::{
-    Argon2PasswordHasher, EmailIdentityMailer, InMemoryCredentialRepository,
-    InMemoryExternalIdentityRepository, InMemoryOneTimeTokenRepository,
-    InMemoryRefreshTokenRepository, InMemoryRevokedTokens, InMemoryServiceAccountStore,
-    JwtAccessTokens, OidcSettings, OidcTokens, PgCredentialRepository,
+    Argon2PasswordHasher, EmailIdentityMailer, InMemoryAttemptLimiter,
+    InMemoryCredentialRepository, InMemoryExternalIdentityRepository,
+    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, InMemoryRevokedTokens,
+    InMemoryServiceAccountStore, JwtAccessTokens, OidcSettings, OidcTokens, PgCredentialRepository,
     PgExternalIdentityRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository,
     PgServiceAccountStore, RedisRevokedTokens,
 };
@@ -44,7 +44,7 @@ use orders_domain::{CustomerDirectory, OrderRepository};
 use orders_infrastructure::{CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository};
 use platform::{
     cache::{Cache, MemoryCache, RedisCache},
-    config::{AuthConfig, Config},
+    config::{AttemptLimitsConfig, AuthConfig, Config},
     database::Database,
     resources::Resources,
 };
@@ -55,6 +55,7 @@ use users_domain::UserRepository;
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
 
 use crate::{
+    attempts::{CountedAttempts, attempt_limiter, attempt_limits},
     bridges::{
         access::UsersAndServiceAccounts,
         identity::{AccessPrincipalGrants, NotificationsEmailOutbox, UsersAccounts},
@@ -171,6 +172,9 @@ pub enum Authentication {
     /// their access tokens.
     Builtin {
         sessions: SessionSettings,
+        /// How often the account flows and the token endpoint may be
+        /// tried (`AUTH_LIMIT_*`).
+        attempts: AttemptLimits,
         /// Signs access tokens. At least 32 bytes.
         jwt_secret: String,
         jwt_issuer: String,
@@ -222,18 +226,22 @@ fn retention(period: std::time::Duration) -> TimeDelta {
 impl Settings {
     pub fn from_config(config: &Config) -> anyhow::Result<Self> {
         let authentication = match &config.auth {
-            AuthConfig::Builtin(auth) => Authentication::Builtin {
-                sessions: SessionSettings {
-                    access_token_ttl: access_token_ttl(auth.access_token_ttl)?,
-                    refresh_token_ttl: refresh_token_ttl(auth.refresh_token_ttl)?,
-                    token_retention: retention(auth.token_retention),
-                },
-                jwt_secret: auth.jwt_secret.clone().context(
+            AuthConfig::Builtin(auth) => {
+                let jwt_secret = auth.jwt_secret.clone().context(
                     "missing required environment variable AUTH_JWT_SECRET: every command but \
                      `migrate` signs or checks access tokens",
-                )?,
-                jwt_issuer: auth.jwt_issuer.clone(),
-            },
+                )?;
+                Authentication::Builtin {
+                    sessions: SessionSettings {
+                        access_token_ttl: access_token_ttl(auth.access_token_ttl)?,
+                        refresh_token_ttl: refresh_token_ttl(auth.refresh_token_ttl)?,
+                        token_retention: retention(auth.token_retention),
+                    },
+                    attempts: attempt_limits(&auth.limits, &jwt_secret)?,
+                    jwt_secret,
+                    jwt_issuer: auth.jwt_issuer.clone(),
+                }
+            }
             AuthConfig::Oidc(oidc) => Authentication::Provider {
                 tokens: OidcSettings {
                     issuer: oidc.issuer.clone(),
@@ -260,13 +268,16 @@ impl Settings {
     }
 
     /// For tests and demos: this server keeps the accounts, and signs
-    /// tokens with a secret that is public. Never use it to serve real
-    /// users.
+    /// tokens with a secret that is public, with the default limits on
+    /// attempts. Never use it to serve real users.
     pub fn for_tests() -> Self {
+        let jwt_secret = "a public secret, for tests and demos only";
         Self {
             authentication: Authentication::Builtin {
                 sessions: SessionSettings::default(),
-                jwt_secret: "a public secret, for tests and demos only".to_owned(),
+                attempts: attempt_limits(&AttemptLimitsConfig::default(), jwt_secret)
+                    .expect("the default limits are valid"),
+                jwt_secret: jwt_secret.to_owned(),
                 jwt_issuer: "bento".to_owned(),
             },
             web_url: "http://localhost:3000".to_owned(),
@@ -274,6 +285,15 @@ impl Settings {
             email_retention: TimeDelta::days(30),
             dead_job_retention: TimeDelta::days(90),
         }
+    }
+
+    /// The same settings, with the limits on attempts that `limits` sets.
+    /// Does nothing when an identity provider keeps the accounts.
+    pub fn with_attempt_limits(mut self, limits: impl FnOnce(&mut AttemptLimits)) -> Self {
+        if let Authentication::Builtin { attempts, .. } = &mut self.authentication {
+            limits(attempts);
+        }
+        self
     }
 
     /// The same settings, with `provider` keeping the accounts, and
@@ -331,14 +351,16 @@ struct Adapters {
     client_secrets: Arc<dyn ClientSecretRepository>,
     identity_changes: Arc<dyn IdentityChangeLog>,
     revoked_tokens: Arc<dyn RevokedTokens>,
+    attempts: Arc<dyn AttemptLimiter>,
     job_queue: Arc<dyn JobQueue>,
     dead_jobs: Arc<dyn DeadJobRepository>,
 }
 
 impl Modules {
     /// Production wiring: each module's Postgres stores on its database,
-    /// and its cache, from `resources`; revoked access tokens on the
-    /// identity module's cache server, or in memory without one; Argon2
+    /// and its cache, from `resources`; revoked access tokens, and the
+    /// counts of attempts, on the identity module's cache server, or in
+    /// memory without one; Argon2
     /// with the recommended settings, `email` to send email, `blobs` to
     /// keep file contents and `job_queue` for jobs to wait in (dead jobs
     /// stay in the jobs module's database). Installs the built-in roles and
@@ -355,6 +377,7 @@ impl Modules {
             |module: &str| -> anyhow::Result<Database> { Ok(resources.module(module)?.database) };
         let access = PgAccessStore::new(database("access")?);
         let identity = database("identity")?;
+        let identity_cache = resources.module("identity")?.cache_server;
         let service_accounts = PgServiceAccountStore::new(identity.clone());
         let adapters = Adapters {
             users: Arc::new(PgUserRepository::new(database("users")?)),
@@ -379,8 +402,8 @@ impl Modules {
             service_accounts: Arc::new(service_accounts.clone()),
             identity_changes: Arc::new(service_accounts.clone()),
             client_secrets: Arc::new(service_accounts),
-            revoked_tokens: revoked_tokens(resources.module("identity")?.cache_server, &*clock)
-                .await,
+            attempts: attempt_limiter(identity_cache.clone()),
+            revoked_tokens: revoked_tokens(identity_cache, &*clock).await,
             job_queue,
             dead_jobs: Arc::new(PgDeadJobRepository::new(database("jobs")?)),
         };
@@ -449,6 +472,7 @@ impl Modules {
             identity_changes: Arc::new(service_accounts.clone()),
             client_secrets: Arc::new(service_accounts),
             revoked_tokens: Arc::new(InMemoryRevokedTokens::default()),
+            attempts: Arc::new(InMemoryAttemptLimiter::default()),
             job_queue: Arc::new(InMemoryJobQueue::default()),
             dead_jobs: Arc::new(InMemoryDeadJobRepository::default()),
         };
@@ -604,6 +628,7 @@ impl Modules {
         let identity = match &settings.authentication {
             Authentication::Builtin {
                 sessions,
+                attempts,
                 jwt_secret,
                 jwt_issuer,
             } => {
@@ -627,9 +652,11 @@ impl Modules {
                         changes: adapters.identity_changes,
                         grants,
                         revoked_tokens: adapters.revoked_tokens,
+                        attempts: Arc::new(CountedAttempts::new(adapters.attempts)),
                         clock,
                     },
                     *sessions,
+                    attempts,
                 )
             }
             Authentication::Provider {

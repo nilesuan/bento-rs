@@ -7,6 +7,9 @@
 //!   [`PgServiceAccountStore`] or [`InMemoryServiceAccountStore`].
 //! - Revoked access tokens: [`RedisRevokedTokens`], shared by every
 //!   instance, or [`InMemoryRevokedTokens`].
+//! - The counts of attempts that the account flows and the token endpoint
+//!   are limited by: [`RedisAttemptLimiter`], shared by every instance, or
+//!   [`InMemoryAttemptLimiter`].
 //! - Emails: [`EmailIdentityMailer`] writes them and posts them to the
 //!   `EmailOutbox` port.
 //!
@@ -14,6 +17,7 @@
 //! `PrincipalGrants`) are implemented in `server`, which bridges modules:
 //! this crate depends on no other module.
 
+mod attempts;
 mod jwt;
 mod mailer;
 mod memory;
@@ -25,6 +29,7 @@ mod service_accounts;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+pub use attempts::{InMemoryAttemptLimiter, RedisAttemptLimiter};
 pub use jwt::{AccessTokenSetupError, JwtAccessTokens};
 pub use mailer::EmailIdentityMailer;
 pub use memory::{
