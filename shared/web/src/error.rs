@@ -125,7 +125,11 @@ fn graphql_code(kind: ErrorKind) -> &'static str {
 /// `error` as an error, whose type and causes let error trackers such as
 /// Sentry tell one failure from another, and in `details` in full, since
 /// a JSON log keeps only an error's message.
-fn log_if_internal(err: &AppError) {
+///
+/// [`ApiError`] and [`graphql_error`] call it. A route that answers in a
+/// form of its own, as OAuth's token endpoint does, calls it before it
+/// answers an internal error.
+pub fn log_if_internal(err: &AppError) {
     if err.kind() == ErrorKind::Internal {
         match err.source() {
             Some(source) => tracing::error!(error = source, details = ?source, "internal error"),

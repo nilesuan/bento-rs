@@ -92,10 +92,13 @@ impl IdentityQuery {
 /// provider keeps the accounts, each fails with `identity.provider_managed`.
 ///
 /// The fields that hash or check a password, or send an email, are
-/// [`Costly`]: an HTTP request runs one of them, as over REST. Only the
-/// fields limited by ADR 0038 count toward attempt limits. Reset completion
-/// is exempt. A refusal sets `TOO_MANY_REQUESTS`, `identity.too_many_attempts`
-/// and `retryAfter` (seconds) on the field error.
+/// [`Costly`]: an HTTP request runs one of them, as over REST. Of them,
+/// `signUp`, `signIn`, `resendEmailVerification` and `requestPasswordReset`
+/// count as attempts, held to the same limits as over REST; `resetPassword`
+/// does not, as its token cannot be guessed (ADR 0038). Past a limit, the
+/// field fails with `TOO_MANY_REQUESTS`, `identity.too_many_attempts` and
+/// `retryAfter`, the seconds to wait, in a 200 response, as every GraphQL
+/// error is.
 pub struct IdentityMutation {
     use_cases: IdentityUseCases,
 }

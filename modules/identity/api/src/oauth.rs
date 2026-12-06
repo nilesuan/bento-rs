@@ -4,12 +4,10 @@
 //!
 //! It speaks OAuth, not this API's dialect: a form-encoded request, and a
 //! response with OAuth's field names and errors (section 5), which OAuth
-//! client libraries expect, a refusal past the limit on attempts included.
-//! Internal failures, including an unavailable attempt limiter, use standard
-//! HTTP 500 problem details.
-//! Only a server that keeps its own accounts has it; behind an identity
-//! provider it answers `identity.provider_managed`, as the other
-//! `/api/v1/auth` routes do.
+//! client libraries expect, a refusal past the limit on attempts and an
+//! internal failure included. Only a server that keeps its own accounts
+//! has it; behind an identity provider it answers
+//! `identity.provider_managed`, as the other `/api/v1/auth` routes do.
 
 use std::time::Duration;
 
@@ -20,8 +18,9 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use identity_application::IdentityUseCases;
+use kernel::{AppError, ErrorKind};
 use serde::{Deserialize, Serialize};
-use web::{ApiError, Bytes, CurrentActor, Json, retry_after_secs};
+use web::{ApiError, Bytes, CurrentActor, Json, log_if_internal, retry_after_secs};
 
 /// The form a client posts. Not `Debug`: it holds the secret.
 #[derive(Default, Deserialize)]
@@ -65,6 +64,19 @@ impl OAuthError {
             error: "invalid_client",
             description: "the client id or the client secret is wrong, or the secret has \
                           expired or was revoked",
+        }
+    }
+
+    /// Something failed that the client cannot fix, such as a store or the
+    /// counts of attempts not answering. RFC 6749 defines `server_error`
+    /// for the authorization endpoint only (section 4.1.2.1), as it does
+    /// `temporarily_unavailable`: this endpoint answers with it so that
+    /// every answer keeps OAuth's form. The cause is logged, never sent.
+    fn server_error() -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            error: "server_error",
+            description: "internal error",
         }
     }
 }
@@ -151,13 +163,23 @@ pub(crate) async fn token(
             }),
         )
             .into_response(),
-        Err(err) if err.code() == "identity.invalid_client" => {
-            OAuthError::invalid_client().into_response()
+        Err(err) => refusal(err),
+    }
+}
+
+/// What a token request that failed gets, in OAuth's form: the client's
+/// credentials refused, too many attempts from its address, or an internal
+/// failure, logged here as every internal error is, with its cause. The
+/// use case returns nothing else; anything new needs its OAuth answer here.
+fn refusal(err: AppError) -> Response {
+    match err.code() {
+        "identity.invalid_client" => OAuthError::invalid_client().into_response(),
+        "identity.too_many_attempts" => too_many_attempts(err.retry_after()),
+        _ if err.kind() == ErrorKind::Internal => {
+            log_if_internal(&err);
+            OAuthError::server_error().into_response()
         }
-        Err(err) if err.code() == "identity.too_many_attempts" => {
-            too_many_attempts(err.retry_after())
-        }
-        Err(err) => ApiError(err).into_response(),
+        _ => ApiError(err).into_response(),
     }
 }
 
@@ -254,7 +276,69 @@ fn basic_credentials(headers: &HeaderMap) -> Result<Option<(String, String)>, OA
 
 #[cfg(test)]
 mod tests {
+    use axum::body::to_bytes;
+    use serde_json::{Value, json};
+
     use super::*;
+
+    /// The status, headers and JSON body of `response`.
+    async fn read(response: Response) -> (StatusCode, HeaderMap, Value) {
+        let (parts, body) = response.into_parts();
+        let body = to_bytes(body, usize::MAX).await.expect("a body");
+        let body = serde_json::from_slice(&body).expect("JSON");
+        (parts.status, parts.headers, body)
+    }
+
+    /// As when the attempts cannot be counted: `IssueServiceToken` then
+    /// fails with an internal error (its test
+    /// `no_token_is_issued_while_attempts_cannot_be_counted`).
+    #[tokio::test]
+    async fn an_internal_failure_is_a_server_error_in_oauths_form_without_its_cause() {
+        let cause = "attempts: the cache server at 10.0.0.7 timed out";
+
+        let (status, headers, body) = read(refusal(AppError::internal(cause))).await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        assert!(!headers.contains_key(header::WWW_AUTHENTICATE));
+        assert_eq!(
+            body,
+            json!({ "error": "server_error", "error_description": "internal error" })
+        );
+    }
+
+    #[tokio::test]
+    async fn too_many_attempts_is_a_429_in_oauths_form_that_says_how_long_to_wait() {
+        let err = AppError::too_many_requests(
+            "identity.too_many_attempts",
+            "too many attempts",
+            Duration::from_millis(1_500),
+        );
+
+        let (status, headers, body) = read(refusal(err)).await;
+
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(headers[header::RETRY_AFTER], "2");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(body["error"], "temporarily_unavailable");
+        assert!(
+            body.get("code").is_none(),
+            "OAuth's form, not problem details"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_credentials_are_an_invalid_client_that_asks_for_basic() {
+        let err = AppError::unauthorized("identity.invalid_client", "no such client");
+
+        let (status, headers, body) = read(refusal(err)).await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(headers[header::WWW_AUTHENTICATE], r#"Basic realm="bento""#);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(body["error"], "invalid_client");
+    }
 
     fn headers(pairs: &[(header::HeaderName, &str)]) -> HeaderMap {
         let mut headers = HeaderMap::new();

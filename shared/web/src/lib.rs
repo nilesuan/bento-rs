@@ -2,6 +2,8 @@
 //!
 //! - [`ApiError`] turns a [`kernel::AppError`] into an RFC 9457 problem
 //!   details response; [`graphql_error`] turns it into a GraphQL error.
+//!   Both log an internal error with its cause, as [`log_if_internal`]
+//!   does for a route that answers in a form of its own.
 //! - [`Json`], [`Path`], [`Query`] and [`Bytes`] replace axum's extractors
 //!   so that bad input is rejected in that same format. Always use these.
 //! - [`CurrentActor`] and [`graphql_actor`] give handlers and resolvers the
@@ -20,6 +22,6 @@ mod page;
 
 pub use actor::{CurrentActor, graphql_actor};
 pub use costly::{Costly, CostlyCalls};
-pub use error::{ApiError, ApiResult, graphql_error, retry_after_secs};
+pub use error::{ApiError, ApiResult, graphql_error, log_if_internal, retry_after_secs};
 pub use extract::{Bytes, Json, Path, Query};
 pub use page::{PageDto, connection, graphql_page};

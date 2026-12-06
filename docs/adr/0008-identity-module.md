@@ -6,7 +6,7 @@
 - Amended by [0015](0015-identity-providers.md): an identity provider can keep the accounts instead (`AUTH_PROVIDER=oidc`)
 - Amended by [0025](0025-service-accounts.md): programs sign in as service accounts, trading a client secret for an access token at an OAuth token endpoint
 - Amended by [0026](0026-revoke-access-tokens.md): signing out, a password reset and a reused refresh token stop the session's access tokens at once, through a list of revoked tokens in Redis that every token is checked against
-- Amended by [0038](0038-limit-attempts.md): the identity module limits sign-in, sign-up, password-reset link requests, verification-link resends and client-credentials token requests, per address and, where applicable, per account
+- Amended by [0038](0038-limit-attempts.md): the identity module limits signing in, signing up, asking for a reset link or a new verification link, and asking for a token, per address, and signing in and the two links also per email or user. Refreshing, signing out, verifying an address and completing a reset are not limited: each takes a token that cannot be guessed
 
 ## Context
 
