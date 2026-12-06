@@ -1,9 +1,8 @@
 //! Deleting a user, over REST and GraphQL: who may, and that every module
 //! then erases what it held about them (ADR 0042).
 
-use std::time::Duration;
-
 use axum::http::StatusCode;
+use chrono::TimeDelta;
 use files_application::UploadFileInput;
 use identity_infrastructure::testing::FakeProvider;
 use kernel::Actor;
@@ -20,11 +19,12 @@ fn user_uri(user: &TestUser) -> String {
 
 /// How long after the erasure's first pass the last is due: a minute after
 /// the longest a request or a try of a job may run.
-fn until_the_last_pass() -> Duration {
+fn until_the_last_pass() -> TimeDelta {
     let longest_try = server::job_catalog()
         .expect("the modules' jobs")
         .longest_timeout();
-    Settings::for_tests().request_timeout.max(longest_try) + Duration::from_secs(60)
+    let longest_run = Settings::for_tests().request_timeout.max(longest_try);
+    TimeDelta::from_std(longest_run).expect("a short time") + TimeDelta::minutes(1)
 }
 
 /// Runs the erasure's last pass, and what it queues: moves the clock on
@@ -420,13 +420,13 @@ async fn what_lands_after_the_first_pass_the_last_one_erases() {
         .await;
     assert_eq!(rollout.status, StatusCode::OK, "{rollout:?}");
 
-    app.advance(until_the_last_pass() - Duration::from_secs(5));
+    app.advance(until_the_last_pass() - TimeDelta::seconds(5));
     assert_eq!(
         app.run_jobs().await,
         0,
         "the last pass waits until such requests have ended"
     );
-    app.advance(Duration::from_secs(5));
+    app.advance(TimeDelta::seconds(5));
     assert_eq!(
         app.run_jobs().await,
         2,

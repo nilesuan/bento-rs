@@ -415,6 +415,10 @@ mod tests {
             }
             self.inner.delete_all(user_id).await
         }
+
+        async fn delete_expired(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+            self.inner.delete_expired(before, limit).await
+        }
     }
 
     #[tokio::test]

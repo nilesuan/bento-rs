@@ -24,6 +24,7 @@ kernel::contract_tests! {
         rejects_results_saved_after_the_lease,
         deletes_every_email_addressed_to_someone,
         checks_a_claim_right_before_each_send,
+        deletes_what_was_settled_first_and_nothing_pending,
     ];
 
     #[tokio::test]
@@ -325,4 +326,86 @@ async fn deletes_every_email_addressed_to_someone(outbox: &dyn NotificationRepos
     ];
     kept.sort();
     assert_eq!(left, kept, "the account each is about is kept too");
+}
+
+/// Sent and failed notifications are deleted once settled before the time
+/// given, a batch at a time; pending ones never are.
+async fn deletes_what_was_settled_first_and_nothing_pending(outbox: &dyn NotificationRepository) {
+    let now = SystemClock.now();
+    // An outcome is saved only while its lease holds, by the store's clock
+    // too: the leases end in the real future.
+    let (first_lease, second_lease) = (now + TimeDelta::minutes(5), now + TimeDelta::minutes(6));
+    let settle = |mut notification: Notification, lease| async move {
+        let Message::Email(email) = notification.message().clone();
+        match email.to().as_str() {
+            "sent@example.com" => notification.record_delivery(now),
+            "failed@example.com" => {
+                notification.record_failure(&DeliveryError::permanent("no such mailbox"), now);
+            }
+            "busy@example.com" => {
+                notification.record_failure(&DeliveryError::temporary("busy"), now);
+            }
+            // Still held by its worker.
+            _ => return,
+        }
+        assert!(
+            outbox
+                .update(&notification, lease, now)
+                .await
+                .expect("update")
+        );
+    };
+
+    outbox
+        .insert(&email_at("sent@example.com", now))
+        .await
+        .expect("insert");
+    for claimed in outbox.claim_due(now, first_lease, 10).await.expect("claim") {
+        settle(claimed, first_lease).await;
+    }
+    for to in ["failed@example.com", "busy@example.com", "held@example.com"] {
+        outbox.insert(&email_at(to, now)).await.expect("insert");
+    }
+    for claimed in outbox
+        .claim_due(now, second_lease, 10)
+        .await
+        .expect("claim")
+    {
+        settle(claimed, second_lease).await;
+    }
+
+    let delete = |before, limit| outbox.delete_settled(before, limit);
+    assert_eq!(
+        delete(first_lease, 10).await.expect("delete"),
+        0,
+        "settled by the end of its lease, not before"
+    );
+    let after_both = second_lease + TimeDelta::seconds(1);
+    assert_eq!(delete(after_both, 1).await.expect("delete"), 1);
+    assert_eq!(
+        delete(second_lease, 10).await.expect("delete"),
+        0,
+        "the one settled first went first"
+    );
+    assert_eq!(delete(after_both, 10).await.expect("delete"), 1);
+    let much_later = second_lease + TimeDelta::days(365);
+    assert_eq!(
+        delete(much_later, 10).await.expect("delete"),
+        0,
+        "never a pending one"
+    );
+
+    let pending = outbox
+        .claim_due(much_later, much_later + TimeDelta::minutes(5), 10)
+        .await
+        .expect("claim");
+    let mut recipients: Vec<String> = pending
+        .iter()
+        .map(|notification| {
+            let Message::Email(email) = notification.message();
+            email.to().as_str().to_owned()
+        })
+        .collect();
+    recipients.sort();
+    assert_eq!(recipients, ["busy@example.com", "held@example.com"]);
 }

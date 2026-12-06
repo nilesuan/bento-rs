@@ -1,6 +1,6 @@
 use std::{
     num::NonZeroU32,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -18,7 +18,8 @@ use kernel::{Actor, Clock, NewJob, SystemClock};
 use notifications_domain::Email;
 use notifications_infrastructure::InMemoryMailbox;
 use serde_json::{Value, json};
-use server::{App, ClientIp, Modules, Settings, Worker};
+use server::{App, ClientIp, Modules, Settings, Sweeper, Swept, Worker};
+use tokio::sync::watch;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -44,14 +45,14 @@ pub struct TestApp {
     blobs: InMemoryBlobStore,
 }
 
-/// The test app's clock: the system's, moved on by what a test has
-/// [advanced](TestApp::advance) it.
-#[derive(Default)]
+/// The app's clock: the real time, moved forward as far as a test asks
+/// ([`TestApp::advance`]).
+#[derive(Debug, Default)]
 struct TestClock(Mutex<TimeDelta>);
 
 impl Clock for TestClock {
     fn now(&self) -> DateTime<Utc> {
-        SystemClock.now() + *self.0.lock().expect("not poisoned")
+        SystemClock.now() + *self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -209,16 +210,23 @@ impl TestApp {
         &self.modules
     }
 
-    /// Moves the app's clock on by `by`, as time passing would: jobs that
-    /// wait until then are due.
-    pub fn advance(&self, by: Duration) {
-        let by = TimeDelta::from_std(by).expect("a short time");
-        *self.clock.0.lock().expect("not poisoned") += by;
+    /// Moves the app's clock `by` further into the future, as time passing
+    /// would: jobs that wait until then are due. Access tokens issued
+    /// before may expire: sign in again.
+    pub fn advance(&self, by: TimeDelta) {
+        *self.clock.0.lock().unwrap_or_else(PoisonError::into_inner) += by;
     }
 
     /// Whether no file's content is stored.
     pub fn no_file_content(&self) -> bool {
         self.blobs.is_empty()
+    }
+
+    /// Deletes what is kept past its retention period, as the server's
+    /// sweeper does every hour, and returns what it deleted.
+    pub async fn sweep(&self) -> Swept {
+        let (_running, shutdown) = watch::channel(false);
+        Sweeper::new(&self.modules).sweep(&shutdown).await
     }
 
     pub async fn get(&self, uri: &str) -> TestResponse {

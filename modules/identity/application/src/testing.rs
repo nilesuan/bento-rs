@@ -91,6 +91,10 @@ impl RefreshTokenRepository for IssuedRefreshTokens {
     async fn delete_all(&self, user_id: Uuid) -> Result<(), AppError> {
         self.inner.delete_all(user_id).await
     }
+
+    async fn delete_expired(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+        self.inner.delete_expired(before, limit).await
+    }
 }
 
 /// Stands in for the users module.

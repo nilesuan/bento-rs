@@ -59,6 +59,13 @@ pub trait NotificationRepository: Send + Sync {
         address: &str,
         until: DateTime<Utc>,
     ) -> Result<u64, AppError>;
+
+    /// Deletes up to `limit` notifications that were sent or given up on
+    /// before `before` (see [`Notification::settled_by`]), those settled
+    /// first first, and returns how many it deleted. Never a pending one.
+    /// Callers that run at once delete different notifications, and none
+    /// waits for one another holds.
+    async fn delete_settled(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError>;
 }
 
 /// Hands emails to a mail server. Implemented in

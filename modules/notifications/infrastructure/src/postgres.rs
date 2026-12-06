@@ -267,4 +267,27 @@ impl NotificationRepository for PgNotificationRepository {
         .map_err(AppError::internal)?;
         Ok(result.rows_affected())
     }
+
+    async fn delete_settled(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+        // A settled notification's next_attempt_at is the end of its last
+        // lease (Notification::settled_by), which notifications_settled_idx
+        // orders. The status test is the index's, word for word.
+        let deleted = sqlx::query(
+            "WITH settled AS ( \
+                 SELECT id FROM notifications.notifications \
+                 WHERE status IN ('sent', 'failed') AND next_attempt_at < $1 \
+                 ORDER BY next_attempt_at \
+                 LIMIT $2 \
+                 FOR UPDATE SKIP LOCKED \
+             ) \
+             DELETE FROM notifications.notifications USING settled \
+             WHERE notifications.notifications.id = settled.id",
+        )
+        .bind(before)
+        .bind(i64::from(limit))
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(deleted.rows_affected())
+    }
 }

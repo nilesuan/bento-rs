@@ -21,6 +21,7 @@
 mod authenticate;
 mod create_client_secret;
 mod create_service_account;
+mod delete_expired_tokens;
 mod delete_service_account;
 mod directory;
 mod erase_user;
@@ -52,6 +53,7 @@ use kernel::{AppError, Authorizer, Clock};
 pub use authenticate::Authenticate;
 pub use create_client_secret::CreateClientSecret;
 pub use create_service_account::CreateServiceAccount;
+pub use delete_expired_tokens::{DeleteExpiredTokens, DeletedTokens};
 pub use delete_service_account::DeleteServiceAccount;
 pub use directory::ServiceAccountDirectoryService;
 pub use erase_user::{EraseUserIdentity, IdentityStores};
@@ -115,6 +117,8 @@ pub struct IdentityUseCases {
     accounts: Option<AccountUseCases>,
     /// `None` when an identity provider keeps the accounts.
     service_accounts: Option<ServiceAccountUseCases>,
+    /// `None` when an identity provider keeps the accounts.
+    delete_expired_tokens: Option<DeleteExpiredTokens>,
 }
 
 impl IdentityUseCases {
@@ -125,6 +129,7 @@ impl IdentityUseCases {
             authenticate: Authenticate::new(ports),
             accounts: Some(AccountUseCases::new(ports, settings)),
             service_accounts: Some(ServiceAccountUseCases::new(ports, settings)),
+            delete_expired_tokens: Some(DeleteExpiredTokens::new(ports, settings)),
         }
     }
 
@@ -137,6 +142,7 @@ impl IdentityUseCases {
             authenticate: Authenticate::with_provider(ports),
             accounts: None,
             service_accounts: None,
+            delete_expired_tokens: None,
         }
     }
 
@@ -155,6 +161,13 @@ impl IdentityUseCases {
         self.service_accounts
             .as_ref()
             .ok_or_else(|| IdentityError::ProviderManaged.into())
+    }
+
+    /// The sweep of the tokens that stopped working long ago, which
+    /// `server` runs every hour; `None` when an identity provider keeps the
+    /// accounts, since this server then issues no tokens.
+    pub fn delete_expired_tokens(&self) -> Option<&DeleteExpiredTokens> {
+        self.delete_expired_tokens.as_ref()
     }
 }
 

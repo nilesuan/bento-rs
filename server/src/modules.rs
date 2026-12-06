@@ -177,6 +177,10 @@ pub struct Settings {
     /// erasure of a deleted user's data runs again once the requests that
     /// were running have ended (ADR 0042).
     pub request_timeout: Duration,
+    /// How long an email is kept once it was sent or given up on.
+    pub email_retention: TimeDelta,
+    /// How long a dead job waits for an admin before it is forgotten.
+    pub dead_job_retention: TimeDelta,
 }
 
 /// Who keeps the accounts, and signs the tokens that callers send
@@ -224,6 +228,12 @@ fn refresh_token_ttl(duration: std::time::Duration) -> anyhow::Result<TimeDelta>
     })
 }
 
+/// A retention period from the configuration, which keeps each to ten
+/// years at most (`platform::config::MAX_RETENTION_DAYS`).
+fn retention(period: std::time::Duration) -> TimeDelta {
+    TimeDelta::from_std(period).expect("platform::config keeps retention periods to ten years")
+}
+
 impl Settings {
     pub fn from_config(config: &Config) -> anyhow::Result<Self> {
         let authentication = match &config.auth {
@@ -231,6 +241,7 @@ impl Settings {
                 sessions: SessionSettings {
                     access_token_ttl: access_token_ttl(auth.access_token_ttl)?,
                     refresh_token_ttl: refresh_token_ttl(auth.refresh_token_ttl)?,
+                    token_retention: retention(auth.token_retention),
                 },
                 jwt_secret: auth.jwt_secret.clone().context(
                     "missing required environment variable AUTH_JWT_SECRET: every command but \
@@ -253,6 +264,8 @@ impl Settings {
             authentication,
             web_url: config.http.web_url.clone(),
             request_timeout: config.http.request_timeout,
+            email_retention: retention(config.mail.retention),
+            dead_job_retention: retention(config.jobs.dead_retention),
         })
     }
 
@@ -268,6 +281,8 @@ impl Settings {
             },
             web_url: "http://localhost:3000".to_owned(),
             request_timeout: Duration::from_secs(30),
+            email_retention: TimeDelta::days(30),
+            dead_job_retention: TimeDelta::days(90),
         }
     }
 
@@ -424,8 +439,12 @@ impl Modules {
 
         // notifications: bridges queue other modules' messages through its
         // contract.
-        let notifications =
-            NotificationsUseCases::new(adapters.notifications, adapters.email, clock.clone());
+        let notifications = NotificationsUseCases::new(
+            adapters.notifications,
+            adapters.email,
+            clock.clone(),
+            settings.email_retention,
+        );
         let notifier: Arc<dyn Notifier> =
             Arc::new(NotifierService::new(notifications.queue_email.clone()));
 
@@ -491,6 +510,7 @@ impl Modules {
             adapters.dead_jobs,
             job_catalog()?,
             clock.clone(),
+            settings.dead_job_retention,
         );
         let queue: Arc<dyn Jobs> = Arc::new(TracedJobs::new(jobs.enqueue_job.clone()));
 

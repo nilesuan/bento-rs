@@ -128,7 +128,7 @@ The secret store holds two entries: `current`, which every copy of the service u
 
 1. **Get an access token** with `current`, and keep the `id` of `current` and of `previous`, if any.
 2. **List its secrets:** `GET /api/v1/service-accounts/{id}/secrets`. It lists the working secrets, newest first, with when each expires and was last used, but never the secrets themselves.
-3. **Finish an unfinished switch.** If `previous` is set, an earlier run stopped after it stored the new secret. Wait until every copy of the service uses `current` (step 7), then revoke `previous` (`DELETE /api/v1/service-accounts/{id}/secrets/{secret}`; a second revocation answers 204 again) and clear it.
+3. **Finish an unfinished switch.** If `previous` is set, an earlier run stopped after it stored the new secret. Wait until every copy of the service uses `current` (step 7), then revoke `previous` (`DELETE /api/v1/service-accounts/{id}/secrets/{secret}`) and clear it. A second revocation answers 204 again, and 404 `identity.unknown_client_secret` once the secret is deleted, `AUTH_TOKEN_RETENTION_DAYS` (30 days by default) after it stopped working: both mean it is done.
 4. **Revoke every listed secret that is neither `current` nor `previous`.** An earlier run that stopped after creating a secret and before storing it leaves one behind, and only two can work at once.
 5. **Create the next secret:** `POST /api/v1/service-accounts/{id}/secrets`. A third answers 409 `identity.too_many_client_secrets`.
 6. **Store it** as `current`, and the old secret as `previous`, in one write.
