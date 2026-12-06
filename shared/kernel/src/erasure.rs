@@ -17,8 +17,9 @@ use uuid::Uuid;
 use crate::AppError;
 
 /// A user whose data is being erased, as their account named them before
-/// it was deleted. The account is gone by the time an eraser runs, so this
-/// is all that is left to find their data by.
+/// it was deleted. Deletion can fail, and a valid provider token can recreate
+/// the account. Find the data using this value alone, whether or not an
+/// account currently exists.
 ///
 /// Its `Debug` output leaves out the address: personal data never reaches
 /// the logs.
@@ -49,6 +50,15 @@ impl fmt::Debug for ErasedUser {
             .field("until", &self.until)
             .finish()
     }
+}
+
+/// Held by a writer until its account-dependent write finishes.
+pub type UserPermit = Box<dyn Send>;
+
+#[async_trait]
+pub trait ActiveUsers: Send + Sync {
+    /// Keep a live account from being deleted until the permit drops.
+    async fn admit(&self, id: Uuid) -> Result<Option<UserPermit>, AppError>;
 }
 
 /// Erases what one module holds about a user who was deleted: their rows,

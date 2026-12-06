@@ -512,6 +512,7 @@ impl Modules {
         // files: records and contents, each behind its own port; contents
         // are removed by a job.
         let files = FilesUseCases::new(
+            user_directory.clone(),
             authorizer.clone(),
             adapters.files,
             adapters.blobs,
@@ -527,13 +528,16 @@ impl Modules {
         let grants = Arc::new(AccessPrincipalGrants::new(access_grants.clone()));
         // What identity keeps about a user, under either way of keeping
         // the accounts: a project may have moved from one to the other.
-        let identity_eraser = Arc::new(EraseUserIdentity::new(IdentityStores {
-            credentials: adapters.credentials.clone(),
-            refresh_tokens: adapters.refresh_tokens.clone(),
-            one_time_tokens: adapters.one_time_tokens.clone(),
-            external_identities: adapters.external_identities.clone(),
-            revoked_tokens: adapters.revoked_tokens.clone(),
-        }));
+        let identity_eraser = Arc::new(
+            EraseUserIdentity::new(IdentityStores {
+                credentials: adapters.credentials.clone(),
+                refresh_tokens: adapters.refresh_tokens.clone(),
+                one_time_tokens: adapters.one_time_tokens.clone(),
+                external_identities: adapters.external_identities.clone(),
+                revoked_tokens: adapters.revoked_tokens.clone(),
+            })
+            .with_request_timeout(settings.request_timeout)?,
+        );
         let accounts = Arc::new(UsersAccounts::new(user_directory.clone(), user_registry));
         let identity = match &settings.authentication {
             Authentication::Builtin {
@@ -618,7 +622,14 @@ impl Modules {
         let longest_run = settings.request_timeout.max(jobs.catalog.longest_timeout());
         let mut job_handlers = Handlers::default();
         job_handlers.add(files.job_handlers())?;
-        job_handlers.add(users.job_handlers(erasers, longest_run))?;
+        job_handlers.add(users.job_handlers(
+            Arc::new(TimedEraser {
+                inner: users.account_eraser(),
+                budget: users_domain::jobs::ERASE_USER_DATA.timeout() / 4,
+            }),
+            erasers,
+            longest_run,
+        ))?;
         job_handlers.check(&jobs.catalog)?;
 
         Ok(Self {
@@ -707,7 +718,10 @@ mod tests {
         }
         let next = Arc::new(kernel::testing::FakeUserEraser::new());
         let handler = users_application::EraseUserData::new(
-            Arc::new(InMemoryUserRepository::default()),
+            Arc::new(TimedEraser {
+                inner: Arc::new(Stalled),
+                budget: Duration::from_millis(1),
+            }),
             Arc::new(kernel::testing::FakeJobs::new()),
             Arc::new(kernel::SystemClock),
             vec![

@@ -214,45 +214,63 @@ async fn checks_a_claim_right_before_each_send(outbox: &dyn NotificationReposito
     );
     assert!(
         outbox
-            .still_claimed(hers.id(), lease, now)
+            .admit_delivery(hers.id(), lease, now)
             .await
             .expect("check")
+            .is_some()
     );
 
     // Hers, though queued after the cutoff: by a request that was still
     // running when her account went.
-    let erased = outbox
-        .delete_addressed_to(ada, "ada@example.com", now - TimeDelta::minutes(1))
+    let permit = outbox
+        .admit_delivery(hers.id(), lease, now)
         .await
-        .expect("erase");
-
+        .expect("admit the current claim")
+        .expect("the claim holds");
+    let mut deleting = std::pin::pin!(outbox.delete_addressed_to(
+        ada,
+        "ada@example.com",
+        now - TimeDelta::minutes(1)
+    ));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut deleting)
+            .await
+            .is_err(),
+        "erasure must wait for the admitted send"
+    );
+    drop(permit);
+    let erased = deleting.await.expect("erase");
     assert_eq!(erased, 1, "only hers, claimed as it is");
     assert!(
-        !outbox
-            .still_claimed(hers.id(), lease, now)
+        outbox
+            .admit_delivery(hers.id(), lease, now)
             .await
-            .expect("check"),
+            .expect("check")
+            .is_none(),
         "deleted, so no worker starts to send it"
     );
     assert!(
         outbox
-            .still_claimed(new_accounts.id(), lease, now)
+            .admit_delivery(new_accounts.id(), lease, now)
             .await
-            .expect("check"),
+            .expect("check")
+            .is_some(),
         "the new account's, with her address, is still there"
     );
     assert!(
-        !outbox
-            .still_claimed(new_accounts.id(), lease + TimeDelta::seconds(1), now)
+        outbox
+            .admit_delivery(new_accounts.id(), lease + TimeDelta::seconds(1), now)
             .await
-            .expect("check"),
+            .expect("check")
+            .is_none(),
         "not under another claim"
     );
     assert!(
-        !outbox
-            .still_claimed(new_accounts.id(), lease, lease)
+        outbox
+            .admit_delivery(new_accounts.id(), lease, lease)
             .await
-            .expect("check"),
+            .expect("check")
+            .is_none(),
         "nor once the lease has run out"
     );
 }

@@ -8,11 +8,20 @@ use users_domain::{Email, User, UserError, UserId, UserRepository};
 /// without a database. Behaves like [`PgUserRepository`](crate::PgUserRepository).
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryUserRepository {
+    admissions: Arc<tokio::sync::RwLock<()>>,
     users: Arc<RwLock<Vec<User>>>,
 }
 
 #[async_trait]
 impl UserRepository for InMemoryUserRepository {
+    async fn admit(&self, id: UserId) -> Result<Option<kernel::UserPermit>, AppError> {
+        let permit = self.admissions.clone().read_owned().await;
+        Ok(self
+            .find_by_id(id)
+            .await?
+            .map(|_| Box::new(permit) as kernel::UserPermit))
+    }
+
     async fn insert(&self, user: &User) -> Result<(), AppError> {
         let mut users = self.users.write().unwrap_or_else(PoisonError::into_inner);
         if users.iter().any(|existing| existing.id() == user.id()) {
@@ -51,6 +60,7 @@ impl UserRepository for InMemoryUserRepository {
     }
 
     async fn delete(&self, id: UserId) -> Result<bool, AppError> {
+        let _exclusive = self.admissions.write().await;
         let mut users = self.users.write().unwrap_or_else(PoisonError::into_inner);
         let before = users.len();
         users.retain(|user| user.id() != id);

@@ -194,7 +194,13 @@ mod orders {
         cancelled.cancel(now).expect("cancel");
         orders.update(&cancelled).await.expect("update");
 
-        assert_eq!(orders.delete_by_customer(ada).await.expect("delete"), 2);
+        for _ in 0..100 {
+            orders
+                .insert(&Order::place(ada, 1_000, now).expect("valid"))
+                .await
+                .expect("insert");
+        }
+        assert_eq!(orders.delete_by_customer(ada).await.expect("delete"), 102);
         assert_eq!(
             orders.delete_by_customer(ada).await.expect("delete again"),
             0,

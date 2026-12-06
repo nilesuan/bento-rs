@@ -64,6 +64,11 @@ impl SignIn {
             return Err(IdentityError::InvalidCredentials.into());
         }
 
+        let _permit = self
+            .accounts
+            .admit(credential.user_id())
+            .await?
+            .ok_or(IdentityError::InvalidCredentials)?;
         let session_id = SessionId::new();
         let session = self
             .sessions

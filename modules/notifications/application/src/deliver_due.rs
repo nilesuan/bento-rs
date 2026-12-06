@@ -81,16 +81,17 @@ impl DeliverDueNotifications {
             }
             // Erasing its recipient may have deleted it since the claim
             // (ADR 0042): send it only if it is still there, and still ours.
-            if !self
+            let Some(permit) = self
                 .notifications
-                .still_claimed(notification.id(), lease, self.clock.now())
+                .admit_delivery(notification.id(), lease, self.clock.now())
                 .await?
-            {
+            else {
                 continue;
-            }
+            };
             let outcome = match notification.message() {
                 Message::Email(email) => self.email.send(email, deadline).await,
             };
+            drop(permit);
             match outcome {
                 Ok(()) => notification.record_delivery(self.clock.now()),
                 Err(err) => notification.record_failure(&err, self.clock.now()),

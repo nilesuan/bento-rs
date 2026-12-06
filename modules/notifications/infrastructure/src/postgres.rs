@@ -221,15 +221,13 @@ impl NotificationRepository for PgNotificationRepository {
         Ok(result.rows_affected() == 1)
     }
 
-    async fn still_claimed(
+    async fn admit_delivery(
         &self,
         id: NotificationId,
         lease_until: DateTime<Utc>,
         now: DateTime<Utc>,
-    ) -> Result<bool, AppError> {
-        // FOR UPDATE: a deletion that holds the row is waited for, and then
-        // the row is gone. The lock lasts as long as this statement, not the
-        // send that follows.
+    ) -> Result<Option<Box<dyn Send>>, AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         let claimed = sqlx::query(
             "SELECT 1 FROM notifications.notifications \
              WHERE id = $1 AND status = 'pending' AND next_attempt_at = $2 \
@@ -239,10 +237,10 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(id.as_uuid())
         .bind(lease_until)
         .bind(now)
-        .fetch_optional(self.db.writer())
+        .fetch_optional(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        Ok(claimed.is_some())
+        Ok(claimed.map(|_| Box::new(tx) as Box<dyn Send>))
     }
 
     async fn delete_addressed_to(

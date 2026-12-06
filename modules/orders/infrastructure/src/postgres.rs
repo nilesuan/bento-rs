@@ -128,12 +128,23 @@ impl OrderRepository for PgOrderRepository {
     }
 
     async fn delete_by_customer(&self, customer_id: CustomerId) -> Result<u64, AppError> {
-        let result = sqlx::query("DELETE FROM orders.orders WHERE customer_id = $1")
+        // Each batch commits independently; a timed-out try keeps its progress.
+        let mut deleted = 0;
+        loop {
+            let batch = sqlx::query(
+                "DELETE FROM orders.orders WHERE id IN (\
+                 SELECT id FROM orders.orders WHERE customer_id = $1 ORDER BY placed_at, id LIMIT 100)",
+            )
             .bind(customer_id.as_uuid())
             .execute(self.db.writer())
             .await
-            .map_err(AppError::internal)?;
-        Ok(result.rows_affected())
+            .map_err(AppError::internal)?
+            .rows_affected();
+            if batch == 0 {
+                return Ok(deleted);
+            }
+            deleted += batch;
+        }
     }
 }
 

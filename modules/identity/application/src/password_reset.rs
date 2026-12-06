@@ -33,6 +33,9 @@ impl RequestPasswordReset {
         let Some(account) = self.accounts.find_by_email(email).await? else {
             return Ok(());
         };
+        let Some(_permit) = self.accounts.admit(account.id).await? else {
+            return Ok(());
+        };
         let token = issue_link_token(
             &*self.one_time_tokens,
             &*self.clock,
@@ -71,6 +74,7 @@ impl fmt::Debug for ResetPasswordInput {
 /// one: this is how such accounts are repaired.
 #[derive(Clone)]
 pub struct ResetPassword {
+    accounts: Arc<dyn UserAccounts>,
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
     revoked: Arc<dyn RevokedTokens>,
@@ -81,6 +85,7 @@ pub struct ResetPassword {
 impl ResetPassword {
     pub fn new(ports: &IdentityPorts) -> Self {
         Self {
+            accounts: ports.accounts.clone(),
             one_time_tokens: ports.one_time_tokens.clone(),
             refresh_tokens: ports.refresh_tokens.clone(),
             revoked: ports.revoked_tokens.clone(),
@@ -98,6 +103,11 @@ impl ResetPassword {
             .find(&hash)
             .await?
             .filter(|token| token.is_usable_for(TokenPurpose::ResetPassword, now))
+            .ok_or(IdentityError::InvalidLink)?;
+        let _permit = self
+            .accounts
+            .admit(token.user_id())
+            .await?
             .ok_or(IdentityError::InvalidLink)?;
         let password_hash = self.passwords.hash(&password).await?;
         self.one_time_tokens

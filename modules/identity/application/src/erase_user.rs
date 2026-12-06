@@ -28,12 +28,8 @@ pub struct IdentityStores {
 /// first, so that nothing the user does with a token they still hold
 /// outlasts the erasure of the rest (ADR 0042).
 ///
-/// A request that was past its check of the account when the user was
-/// deleted may still save a session or an email link afterwards, and a
-/// link saved so may set a password. The erasure's last pass, once such
-/// requests have ended, deletes them. The tokens of links go before the
-/// passwords, so that a reset that runs while this does either finds its
-/// link gone or sets a password that is then deleted.
+/// Session issuance and password resets hold a live account through their
+/// writes. Link tokens go before credentials so retries are idempotent.
 ///
 /// The access tokens stop at once, as a deleted service account's do
 /// (ADR 0026): they name the user, and are refused until they expire.
@@ -42,11 +38,25 @@ pub struct IdentityStores {
 #[derive(Clone)]
 pub struct EraseUserIdentity {
     stores: IdentityStores,
+    revocation_ttl: chrono::TimeDelta,
 }
 
 impl EraseUserIdentity {
     pub fn new(stores: IdentityStores) -> Self {
-        Self { stores }
+        Self {
+            stores,
+            revocation_ttl: REVOCATION_TTL,
+        }
+    }
+
+    /// Cover the full lifetime of a token minted by an already running
+    /// request, including one served by an older build during rollout.
+    pub fn with_request_timeout(mut self, timeout: std::time::Duration) -> Result<Self, AppError> {
+        self.revocation_ttl = chrono::TimeDelta::from_std(timeout)
+            .ok()
+            .and_then(|window| REVOCATION_TTL.checked_add(&window))
+            .ok_or_else(|| AppError::internal("request timeout exceeds revocation range"))?;
+        Ok(self)
     }
 }
 
@@ -57,7 +67,7 @@ impl UserEraser for EraseUserIdentity {
         // fails afterwards; the next try deletes the rest.
         self.stores
             .revoked_tokens
-            .revoke_principal(user.id, REVOCATION_TTL)
+            .revoke_principal(user.id, self.revocation_ttl)
             .await?;
         self.stores.refresh_tokens.delete_all(user.id).await?;
         self.stores.one_time_tokens.delete_all(user.id).await?;
@@ -156,6 +166,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revocation_outlasts_a_token_minted_at_the_request_deadline() {
+        use chrono::TimeDelta;
+        use identity_domain::SessionId;
+        struct Revocation(Mutex<Option<TimeDelta>>);
+        #[async_trait]
+        impl RevokedTokens for Revocation {
+            async fn revoke_principal(&self, _: Uuid, ttl: TimeDelta) -> Result<(), AppError> {
+                *self.0.lock().unwrap() = Some(ttl);
+                Ok(())
+            }
+            async fn revoke_sessions(&self, _: &[SessionId], _: TimeDelta) -> Result<(), AppError> {
+                unreachable!()
+            }
+            async fn is_revoked(
+                &self,
+                _: Uuid,
+                _: Option<SessionId>,
+                _: DateTime<Utc>,
+            ) -> Result<bool, AppError> {
+                unreachable!()
+            }
+        }
+        let list = Arc::new(Revocation(Mutex::new(None)));
+        let eraser = EraseUserIdentity::new(IdentityStores {
+            revoked_tokens: list.clone(),
+            ..stores(&Harness::new(), &Arc::default())
+        })
+        .with_request_timeout(std::time::Duration::from_secs(300))
+        .unwrap();
+        eraser.erase_user(&erased(Uuid::now_v7())).await.unwrap();
+        assert!(
+            list.0.lock().unwrap().unwrap() >= crate::MAX_ACCESS_TOKEN_TTL + TimeDelta::minutes(6)
+        );
+    }
+
+    #[tokio::test]
     async fn changes_nothing_while_the_list_of_revoked_tokens_cannot_answer() {
         let harness = Harness::new();
         let ada = harness.sign_up("ada@example.com").await;
@@ -228,6 +274,10 @@ mod tests {
 
     #[async_trait]
     impl UserAccounts for FoundThenDeleted {
+        async fn admit(&self, id: Uuid) -> Result<Option<kernel::UserPermit>, AppError> {
+            self.0.users.admit(id).await
+        }
+
         async fn register(&self, email: &str, name: &str) -> Result<Account, AppError> {
             self.0.users.register(email, name).await
         }
@@ -263,7 +313,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_second_run_deletes_the_session_that_a_refresh_saved_after_the_first() {
+    async fn refresh_cannot_save_a_session_after_deletion() {
         let harness = Harness::new();
         let ada = harness.sign_up("ada@example.com").await;
         let meanwhile = meanwhile(&harness);
@@ -282,28 +332,19 @@ mod tests {
 
         // Past its check of her account when she is deleted, and the
         // erasure's first pass runs.
-        let late = refresh.execute(&ada.refresh_token).await.unwrap();
-        let saved = TokenHash::of(&late.refresh_token);
-        assert!(
-            ports.refresh_tokens.find(&saved).await.unwrap().is_some(),
-            "saved after the first pass"
+        assert_eq!(
+            refresh
+                .execute(&ada.refresh_token)
+                .await
+                .unwrap_err()
+                .code(),
+            "identity.invalid_refresh_token"
         );
-        assert!(
-            !harness.works(&late.access_token).await,
-            "refused all the same"
-        );
-
-        meanwhile
-            .eraser
-            .erase_user(&erased(ada.user_id))
-            .await
-            .unwrap();
-
-        assert_eq!(ports.refresh_tokens.find(&saved).await.unwrap(), None);
+        assert!(!harness.works(&ada.access_token).await);
     }
 
     #[tokio::test]
-    async fn a_second_run_deletes_the_reset_link_saved_after_the_first_and_the_password_it_set() {
+    async fn reset_request_cannot_save_a_link_after_deletion() {
         let harness = Harness::new();
         let ada = harness.sign_up("ada@example.com").await;
         let meanwhile = meanwhile(&harness);
@@ -318,48 +359,15 @@ mod tests {
         .request_password_reset;
 
         // Past its check of her account when she is deleted, and the
-        // erasure's first pass runs; then the link is followed.
+        // erasure's first pass runs; admission must refuse the stale lookup.
         request.execute("ada@example.com").await.unwrap();
-        let link = harness
-            .mailer
-            .last_link("reset-password", "ada@example.com")
-            .expect("a reset link, saved after the first pass");
-        harness
-            .accounts
-            .reset_password
-            .execute(ResetPasswordInput {
-                token: link.clone(),
-                password: "a brand new passphrase".to_owned(),
-            })
-            .await
-            .unwrap();
-        assert!(
-            ports.credentials.find(ada.user_id).await.unwrap().is_some(),
-            "a password for an account that is gone"
-        );
         assert!(
             harness
-                .sign_in("ada@example.com", "a brand new passphrase")
-                .await
-                .is_err(),
-            "which signs no one in"
+                .mailer
+                .last_link("reset-password", "ada@example.com")
+                .is_none()
         );
-
-        meanwhile
-            .eraser
-            .erase_user(&erased(ada.user_id))
-            .await
-            .unwrap();
-
-        assert_eq!(ports.credentials.find(ada.user_id).await.unwrap(), None);
-        assert_eq!(
-            ports
-                .one_time_tokens
-                .find(&TokenHash::of(&link))
-                .await
-                .unwrap(),
-            None
-        );
+        assert!(ports.credentials.find(ada.user_id).await.unwrap().is_none());
     }
 
     /// The tokens of email links, one of which is followed just before the
@@ -406,12 +414,15 @@ mod tests {
         async fn delete_all(&self, user_id: Uuid) -> Result<(), AppError> {
             let link = self.link.lock().unwrap().take();
             if let Some(token) = link {
-                self.reset
+                let err = self
+                    .reset
                     .execute(ResetPasswordInput {
                         token,
                         password: "a brand new passphrase".to_owned(),
                     })
-                    .await?;
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code(), "identity.invalid_link");
             }
             self.inner.delete_all(user_id).await
         }

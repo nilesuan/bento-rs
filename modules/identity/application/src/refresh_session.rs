@@ -107,6 +107,11 @@ impl RefreshSession {
             .find(token.user_id())
             .await?
             .is_some_and(|credential| credential.is_email_verified());
+        let _permit = self
+            .accounts
+            .admit(token.user_id())
+            .await?
+            .ok_or(IdentityError::InvalidRefreshToken)?;
         self.sessions
             .issue(token.user_id(), token.session_id(), email_verified)
             .await

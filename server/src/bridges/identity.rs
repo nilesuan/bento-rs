@@ -37,6 +37,10 @@ fn account(user: UserSummary) -> Account {
 
 #[async_trait]
 impl UserAccounts for UsersAccounts {
+    async fn admit(&self, id: Uuid) -> Result<Option<kernel::UserPermit>, AppError> {
+        self.directory.admit(id).await
+    }
+
     async fn register(&self, email: &str, name: &str) -> Result<Account, AppError> {
         self.registry.register_user(email, name).await.map(account)
     }

@@ -9,12 +9,21 @@ use uuid::Uuid;
 /// [`UserRepository`] backed by the `users.users` table.
 #[derive(Debug, Clone)]
 pub struct PgUserRepository {
+    lifecycle: sqlx::PgPool,
     db: Database,
 }
 
 impl PgUserRepository {
     pub fn new(db: impl Into<Database>) -> Self {
-        Self { db: db.into() }
+        let db = db.into();
+        // Neither permits nor a deletion waiting on them may occupy the
+        // connections needed by the admitted writes to finish.
+        let writer = db.writer();
+        let lifecycle = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(writer.options().get_max_connections())
+            .acquire_timeout(writer.options().get_acquire_timeout())
+            .connect_lazy_with((*writer.connect_options()).clone());
+        Self { db, lifecycle }
     }
 }
 
@@ -49,6 +58,16 @@ impl UserRow {
 
 #[async_trait]
 impl UserRepository for PgUserRepository {
+    async fn admit(&self, id: UserId) -> Result<Option<kernel::UserPermit>, AppError> {
+        let mut tx = self.lifecycle.begin().await.map_err(AppError::internal)?;
+        let row = sqlx::query("SELECT id FROM users.users WHERE id = $1 FOR KEY SHARE")
+            .bind(id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(AppError::internal)?;
+        Ok(row.map(|_| Box::new(tx) as kernel::UserPermit))
+    }
+
     async fn insert(&self, user: &User) -> Result<(), AppError> {
         sqlx::query(
             "INSERT INTO users.users (id, email, name, created_at) VALUES ($1, $2, $3, $4)",
@@ -106,7 +125,7 @@ impl UserRepository for PgUserRepository {
     async fn delete(&self, id: UserId) -> Result<bool, AppError> {
         let result = sqlx::query("DELETE FROM users.users WHERE id = $1")
             .bind(id.as_uuid())
-            .execute(self.db.writer())
+            .execute(&self.lifecycle)
             .await
             .map_err(AppError::internal)?;
         Ok(result.rows_affected() > 0)

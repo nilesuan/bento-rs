@@ -30,6 +30,18 @@ pub(crate) struct UserToErase {
 /// name, which errors and logs give.
 pub type UserErasers = Vec<(&'static str, Arc<dyn UserEraser>)>;
 
+/// Deletes the account itself; the server bounds this step separately from
+/// each module so an unavailable account store cannot consume their budget.
+pub struct EraseAccount(pub Arc<dyn UserRepository>);
+
+#[async_trait]
+impl UserEraser for EraseAccount {
+    async fn erase_user(&self, user: &ErasedUser) -> Result<(), AppError> {
+        self.0.delete(UserId::from_uuid(user.id)).await?;
+        Ok(())
+    }
+}
+
 /// Runs `users:EraseUserData` jobs, which [`DeleteUser`](crate::DeleteUser)
 /// queues: deletes the account, if it is still there, then asks every
 /// module's [`UserEraser`] to erase what it holds about the user, in the
@@ -43,14 +55,13 @@ pub type UserErasers = Vec<(&'static str, Arc<dyn UserEraser>)>;
 /// erased stays erased.
 ///
 /// It runs twice. A request or a job that began while the account existed
-/// may still write for the user after the first pass: an upload that was
-/// storing its content, an order past its check of the customer, a refresh
-/// past its check of the account. So the first pass, once it has
+/// may still write for the user after the first pass: an order past its check of the customer
+/// or an email already on its way to the outbox. So the first pass, once it has
 /// succeeded, queues the last, which takes the same steps once they have
 /// all ended: the longest a request or a job may run, and a minute, later
 /// (ADR 0042). The erasure ends when the last pass succeeds.
 pub struct EraseUserData {
-    users: Arc<dyn UserRepository>,
+    account: Arc<dyn UserEraser>,
     jobs: Arc<dyn Jobs>,
     clock: Arc<dyn Clock>,
     erasers: UserErasers,
@@ -67,7 +78,7 @@ impl EraseUserData {
     /// stopped: the request timeout, or the longest timeout of a kind of
     /// job, whichever is longer.
     pub fn new(
-        users: Arc<dyn UserRepository>,
+        account: Arc<dyn UserEraser>,
         jobs: Arc<dyn Jobs>,
         clock: Arc<dyn Clock>,
         erasers: UserErasers,
@@ -78,7 +89,7 @@ impl EraseUserData {
             .and_then(|run| run.checked_add(&Self::MARGIN))
             .unwrap_or(TimeDelta::MAX);
         Self {
-            users,
+            account,
             jobs,
             clock,
             erasers,
@@ -114,7 +125,7 @@ impl JobHandler for EraseUserData {
         let mut failed = Vec::new();
         // Deleted already, unless the use case failed after queuing this,
         // or, behind an identity provider, a token made it again.
-        if let Err(err) = self.users.delete(UserId::from_uuid(user.id)).await {
+        if let Err(err) = self.account.erase_user(&user).await {
             tracing::warn!(
                 user.id = %user.id,
                 error = ?err,
@@ -217,7 +228,7 @@ mod tests {
         erasers: UserErasers,
     ) -> EraseUserData {
         EraseUserData::new(
-            users,
+            Arc::new(EraseAccount(users)),
             jobs.clone(),
             Arc::new(FixedClock(NOW.parse().unwrap())),
             erasers,
@@ -366,6 +377,10 @@ mod tests {
 
     #[async_trait]
     impl UserRepository for AccountsDown {
+        async fn admit(&self, _: UserId) -> Result<Option<kernel::UserPermit>, AppError> {
+            Err(down())
+        }
+
         async fn insert(&self, _: &User) -> Result<(), AppError> {
             Err(down())
         }

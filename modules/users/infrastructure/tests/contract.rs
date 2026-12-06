@@ -25,6 +25,7 @@ kernel::contract_tests! {
         a_new_user_does_not_move_the_next_page,
         users_registered_in_one_microsecond_are_listed_by_id,
         deleting_a_user_forgets_them_and_frees_their_email,
+        deletion_waits_for_admitted_writes,
     ];
 
     #[tokio::test]
@@ -45,6 +46,21 @@ fn user_at(email: &str, at: DateTime<Utc>) -> User {
 
 fn user(email: &str) -> User {
     user_at(email, SystemClock.now())
+}
+
+async fn deletion_waits_for_admitted_writes(users: &dyn UserRepository) {
+    let ada = user("ada@example.com");
+    users.insert(&ada).await.expect("register");
+    let permit = users.admit(ada.id()).await.expect("admit").expect("live");
+    let mut delete = Box::pin(users.delete(ada.id()));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut delete)
+            .await
+            .is_err()
+    );
+    drop(permit);
+    assert!(delete.await.expect("delete"));
+    assert!(users.admit(ada.id()).await.expect("check").is_none());
 }
 
 async fn stores_and_finds_users(users: &dyn UserRepository) {

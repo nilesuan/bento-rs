@@ -30,19 +30,14 @@ pub trait NotificationRepository: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<bool, AppError>;
 
-    /// Whether the notification may be sent now: it is still in the outbox,
-    /// pending, and the claim that leased it until `lease_until` still holds
-    /// at `now`. Checked under the notification's lock, as a write would
-    /// be, so that it waits for a [`delete_addressed_to`](Self::delete_addressed_to)
-    /// that is deleting it, and then finds it gone. A worker asks right
-    /// before each send: once a deletion has returned, no worker starts to
-    /// send what it deleted.
-    async fn still_claimed(
+    /// Admit a pending, unexpired claim. Hold the returned guard through
+    /// the send; deletion of this notification waits for the guard to drop.
+    async fn admit_delivery(
         &self,
         id: NotificationId,
         lease_until: DateTime<Utc>,
         now: DateTime<Utc>,
-    ) -> Result<bool, AppError>;
+    ) -> Result<Option<Box<dyn Send>>, AppError>;
 
     /// Deletes the emails of a user being erased, whatever their status,
     /// claimed ones included: those about the account `account_id`, to
@@ -51,7 +46,7 @@ pub trait NotificationRepository: Send + Sync {
     /// made at `until` or before. Another account's are kept, even with the
     /// same address: someone who signed up again with it keeps theirs. A
     /// worker that claimed one of them before checks it right before it
-    /// sends it ([`still_claimed`](Self::still_claimed)), so none begins to
+    /// sends it ([`admit_delivery`](Self::admit_delivery)), so none begins to
     /// be sent once this has returned. Returns how many there were.
     async fn delete_addressed_to(
         &self,

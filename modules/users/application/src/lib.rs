@@ -18,7 +18,7 @@ use users_domain::{UserRepository, jobs::ERASE_USER_DATA};
 
 pub use delete_user::DeleteUser;
 pub use directory::{UserDirectoryService, UserRegistryService};
-pub use erase_user_data::{EraseUserData, UserErasers};
+pub use erase_user_data::{EraseAccount, EraseUserData, UserErasers};
 pub use get_user::GetUser;
 pub use list_users::ListUsers;
 pub use register_user::{RegisterUser, RegisterUserInput};
@@ -60,6 +60,10 @@ impl UsersUseCases {
         }
     }
 
+    pub fn account_eraser(&self) -> Arc<dyn kernel::UserEraser> {
+        Arc::new(EraseAccount(self.users.clone()))
+    }
+
     /// The handler of each kind of job the module runs, as
     /// `users_domain::jobs::JOBS` lists them: `server` gives them to the
     /// worker. `erasers` erase a deleted user's data in every module, and
@@ -68,13 +72,14 @@ impl UsersUseCases {
     /// what was running when the account went has ended (ADR 0042).
     pub fn job_handlers(
         &self,
+        account: Arc<dyn kernel::UserEraser>,
         erasers: UserErasers,
         longest_run: Duration,
     ) -> Vec<(JobKind, Arc<dyn JobHandler>)> {
         vec![(
             ERASE_USER_DATA,
             Arc::new(EraseUserData::new(
-                self.users.clone(),
+                account,
                 self.jobs.clone(),
                 self.clock.clone(),
                 erasers,

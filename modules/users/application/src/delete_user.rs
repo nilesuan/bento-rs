@@ -128,6 +128,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl UserRepository for SlowLookup {
+        async fn admit(&self, id: UserId) -> Result<Option<kernel::UserPermit>, AppError> {
+            self.users.admit(id).await
+        }
+
         async fn insert(&self, user: &User) -> Result<(), AppError> {
             self.users.insert(user).await
         }

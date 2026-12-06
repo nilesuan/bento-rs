@@ -352,7 +352,7 @@ async fn behind_a_provider_a_live_token_brings_a_deleted_user_back_empty() {
 
 /// A request that was running when a user was deleted may still write for
 /// them after the erasure's first pass: an order past its check of the
-/// customer, an upload storing its content, an email on its way to the
+/// customer, an email on its way to the
 /// outbox, a rollout an admin was changing. The last pass, due once such
 /// requests have ended, erases what they wrote.
 #[tokio::test]
@@ -384,7 +384,7 @@ async fn what_lands_after_the_first_pass_the_last_one_erases() {
         .execute(&as_her, PlaceOrderInput { total_cents: 100 })
         .await
         .expect("past its check of the customer");
-    let file = modules
+    let rejected = modules
         .files
         .upload_file
         .execute(
@@ -396,7 +396,9 @@ async fn what_lands_after_the_first_pass_the_last_one_erases() {
             },
         )
         .await
-        .expect("storing its content");
+        .expect_err("owner removed before upload commits");
+    assert_eq!(rejected.kind(), kernel::ErrorKind::NotFound);
+    assert!(app.no_file_content());
     // Emails about her account, and to her address alone.
     for account_id in [Some(ada.uuid()), None] {
         modules
@@ -427,20 +429,13 @@ async fn what_lands_after_the_first_pass_the_last_one_erases() {
         "the last pass waits until such requests have ended"
     );
     app.advance(Duration::from_secs(5));
-    assert_eq!(
-        app.run_jobs().await,
-        2,
-        "the last pass, then the removal of the file's content"
-    );
+    assert_eq!(app.run_jobs().await, 1, "the last pass");
 
     assert_eq!(dead_jobs(&app, &admin).await, json!([]), "nothing failed");
-    for uri in [
-        format!("/api/v1/orders/{}", order.id),
-        format!("/api/v1/files/{}", file.id),
-    ] {
-        let found = app.get_as(&admin, &uri).await;
-        assert_eq!(found.status, StatusCode::NOT_FOUND, "{uri}: {found:?}");
-    }
+    let found = app
+        .get_as(&admin, &format!("/api/v1/orders/{}", order.id))
+        .await;
+    assert_eq!(found.status, StatusCode::NOT_FOUND, "{found:?}");
     assert!(app.no_file_content());
     assert!(
         app.emails()
