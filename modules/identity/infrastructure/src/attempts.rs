@@ -80,8 +80,8 @@ impl AttemptLimiter for InMemoryAttemptLimiter {
         _flow: AttemptFlow,
         limits: &[AttemptLimit],
     ) -> Result<Attempt, AppError> {
-        let now = Instant::now();
         let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
         windows.prune(now);
         let full = limits
             .iter()
@@ -135,9 +135,9 @@ for i, key in ipairs(KEYS) do
       left = tonumber(ARGV[2 * i])
       redis.call('PEXPIRE', key, left)
     end
-    if left > wait then
-      wait = left
-    end
+    -- Zero is a live key on its last millisecond, not an allowed attempt.
+    -- Keep its expiry as it is; only the returned wait needs to be positive.
+    wait = math.max(wait, left, 1)
   end
 end
 if wait > 0 then
@@ -232,6 +232,34 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379; run with --include-ignored"]
+    async fn a_full_key_with_zero_ttl_refuses_without_changing_the_window() {
+        let connection = platform::cache::redis_connection("redis://localhost:6379").unwrap();
+        let cache = RedisCache::new("attempt script test", connection.clone(), connection);
+        // Simulate the last millisecond deterministically; a real key may
+        // expire before the script sees it. Any write fails the check.
+        let script = format!(
+            r"
+local redis = {{ call = function(command)
+  if command == 'GET' then return '1' end
+  if command == 'PTTL' then return 0 end
+  error('unexpected write: ' .. command)
+end }}
+{ATTEMPT}"
+        );
+        let mut command = redis::cmd("EVAL");
+        command
+            .arg(script)
+            .arg(1)
+            .arg("test:attempts")
+            .arg(1)
+            .arg(1000);
+
+        let retry_after_ms: i64 = cache.command(command).await.unwrap();
+        assert_eq!(retry_after_ms, 1);
+    }
 
     #[tokio::test]
     async fn closed_windows_are_forgotten_as_the_map_grows() {

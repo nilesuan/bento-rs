@@ -74,7 +74,8 @@ The third column is the action that the use case asks for ([what they may do](..
 - The request is form-encoded: `grant_type=client_credentials`, with the credentials in HTTP Basic, or as `client_id` and `client_secret` in the form, not both.
 - Fields are snake_case, and there is no refresh token.
 - Behind an identity provider, it answers 404 `identity.provider_managed` in problem details, as the other `/auth` routes do.
-- Every other error is `{"error", "error_description"}`, not problem details, with `Cache-Control: no-store`, an internal failure's included:
+- If bearer-token authentication fails internally before the handler runs, `resolve_actor` returns HTTP 500 problem details.
+- OAuth protocol and issuance errors produced by the token handler use `{"error", "error_description"}` with `Cache-Control: no-store`:
 
 | `error` | Status | When |
 |---|---|---|
@@ -314,7 +315,7 @@ WWW-Authenticate: Bearer error="invalid_token"
   "detail": "sign in to do this", "code": "authentication.required" }
 ```
 
-**A limit: `POST /api/v1/auth/sign-in` at an email tried 10 times in the last 15 minutes.**
+**A limit: `POST /api/v1/auth/sign-in` for an email that has reached ten attempts in its current 15-minute window.**
 
 ```http
 HTTP/1.1 429 Too Many Requests
