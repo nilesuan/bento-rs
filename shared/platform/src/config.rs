@@ -578,12 +578,18 @@ impl FromStr for TransportKind {
     }
 }
 
+/// The largest `FILES_MAX_BYTES`: 2,147,483,647 bytes, 2 GiB less one, the
+/// largest `Int` that GraphQL allows (32 bits), so that a file's
+/// `sizeBytes` can always be sent.
+pub const MAX_FILES_MAX_BYTES: usize = i32::MAX as usize;
+
 /// The files module: where uploads are kept, and how large they may be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilesConfig {
     pub storage: FileStorage,
-    /// The largest upload accepted, in bytes. An upload is held in memory
-    /// while it is stored.
+    /// The largest upload accepted, in bytes, at most
+    /// [`MAX_FILES_MAX_BYTES`]. An upload is held in memory while it is
+    /// stored.
     pub max_bytes: usize,
 }
 
@@ -768,8 +774,7 @@ impl Config {
                         endpoint: env.optional("FILES_S3_ENDPOINT"),
                     }),
                 },
-                // 10 MiB.
-                max_bytes: env.parse_or("FILES_MAX_BYTES", "10485760")?,
+                max_bytes: env.files_max_bytes()?,
             },
             jobs: JobsConfig {
                 queue: match env.parse_or("JOBS_QUEUE", "postgres")? {
@@ -1059,6 +1064,23 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
                 reason: "expected `true` or `false`".to_owned(),
             }),
         }
+    }
+
+    /// `FILES_MAX_BYTES`, 10 MiB by default, and at most
+    /// [`MAX_FILES_MAX_BYTES`].
+    fn files_max_bytes(&self) -> Result<usize, ConfigError> {
+        let max_bytes: usize = self.parse_or("FILES_MAX_BYTES", "10485760")?;
+        if max_bytes > MAX_FILES_MAX_BYTES {
+            return Err(ConfigError::Invalid {
+                name: "FILES_MAX_BYTES",
+                value: max_bytes.to_string(),
+                reason: format!(
+                    "at most {MAX_FILES_MAX_BYTES} bytes (2 GiB less one byte): GraphQL sends a \
+                     file's size as an Int, which holds 32 bits"
+                ),
+            });
+        }
+        Ok(max_bytes)
     }
 
     /// `JOBS_SQS_QUEUE_URL`, the URL of a standard queue: a FIFO queue
@@ -2233,6 +2255,23 @@ mod tests {
             insecure("http://abc123@localhost:9000/42").is_ok(),
             "on this machine"
         );
+    }
+
+    #[test]
+    fn uploads_are_at_most_what_graphql_can_count() {
+        let max_bytes = |value: &str| {
+            config(&[DATABASE, SECRET, ("FILES_MAX_BYTES", value)])
+                .map(|config| config.files.max_bytes)
+        };
+
+        assert_eq!(max_bytes("2147483647").unwrap(), 2_147_483_647);
+        for too_large in ["2147483648", "18446744073709551615"] {
+            let err = max_bytes(too_large).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Invalid { name: "FILES_MAX_BYTES", reason, .. } if reason.contains("at most 2147483647")),
+                "{err}"
+            );
+        }
     }
 
     #[test]

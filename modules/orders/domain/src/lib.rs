@@ -11,5 +11,5 @@ mod order;
 mod ports;
 
 pub use error::OrderError;
-pub use order::{CustomerId, Order, OrderId, OrderStatus};
+pub use order::{CustomerId, MAX_TOTAL_CENTS, Order, OrderId, OrderStatus};
 pub use ports::{CustomerDirectory, OrderRepository};
