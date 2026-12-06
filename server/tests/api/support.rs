@@ -8,7 +8,7 @@ use access_application::Principal;
 use axum::{
     Router,
     body::Body,
-    http::{HeaderMap, HeaderName, Method, Request, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
 };
 use http_body_util::BodyExt;
 use identity_infrastructure::testing::FakeProvider;
@@ -130,7 +130,32 @@ impl TestApp {
         Self::with_settings(&Settings::for_tests().with_provider(provider.settings())).await
     }
 
+    /// The app, letting web apps on `origins` call it from a browser.
+    pub async fn with_cors(origins: &[&str]) -> Self {
+        Self::with_request_timeout_and_cors(Duration::from_secs(30), origins).await
+    }
+
+    /// The app, with explicit timeout and CORS settings.
+    pub async fn with_request_timeout_and_cors(
+        request_timeout: Duration,
+        origins: &[&str],
+    ) -> Self {
+        let origins = origins
+            .iter()
+            .map(|origin| HeaderValue::from_str(origin).expect("an origin"))
+            .collect();
+        Self::build(&Settings::for_tests(), request_timeout, origins).await
+    }
+
     async fn with_settings(settings: &Settings) -> Self {
+        Self::build(settings, Duration::from_secs(30), Vec::new()).await
+    }
+
+    async fn build(
+        settings: &Settings,
+        request_timeout: Duration,
+        cors_allowed_origins: Vec<HeaderValue>,
+    ) -> Self {
         let mailbox = InMemoryMailbox::default();
         let modules =
             Modules::in_memory_with(settings, Arc::new(mailbox.clone()), Arc::new(SystemClock))
@@ -139,9 +164,10 @@ impl TestApp {
         let router = App {
             modules: modules.clone(),
             resources: None,
-            request_timeout: Duration::from_secs(30),
+            request_timeout,
             client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
             max_upload_bytes: MAX_UPLOAD_BYTES,
+            cors_allowed_origins,
         }
         .router();
         Self {
