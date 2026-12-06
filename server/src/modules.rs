@@ -444,7 +444,8 @@ impl Modules {
                 revision = BUILT_INS_REVISION,
                 "built-in roles and policies that a later revision of them wrote are left as \
                  they are, with what they allow: a newer build runs, or ran. To withdraw what \
-                 one of its policies allows, detach it (bento detach-policy) or roll forward"
+                 one of its policies allows, detach it from every role (bento detach-policy), \
+                 group, user and service account it is attached to, or roll forward"
             );
         }
         if !installed.stale.is_empty() {

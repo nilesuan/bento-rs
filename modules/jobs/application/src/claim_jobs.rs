@@ -125,7 +125,7 @@ impl ClaimJobs {
         let since = queued.passed_over_at().unwrap_or(now);
         if now - since >= UNKNOWN_KIND_PATIENCE {
             let reason = format!(
-                "for {} hours, only workers that do not know the job kind {} met it: retry it \
+                "for {} hours, workers that do not know the job kind {} passed it over: retry it \
                  once one that knows the kind runs",
                 UNKNOWN_KIND_PATIENCE.num_hours(),
                 queued.kind()
@@ -325,8 +325,58 @@ mod tests {
         );
         assert_eq!(
             dead[0].error,
-            "for 24 hours, only workers that do not know the job kind files:Gone met it: retry \
-             it once one that knows the kind runs"
+            "for 24 hours, workers that do not know the job kind files:Gone passed it over: \
+             retry it once one that knows the kind runs"
+        );
+    }
+
+    /// Only a try that ends gives the job back, and forgets when it was
+    /// passed over. One that never ends, as when its worker stops, leaves
+    /// the day counted from the first pass-over, and the dead job's tries
+    /// show it.
+    #[tokio::test]
+    async fn a_try_that_never_ends_leaves_the_day_counted_from_the_first_pass_over() {
+        const REPORT: JobKind = JobKind::new("reports:Build");
+        let jobs = Jobs::new();
+        let newer = QueuedJob::new(JobId::generate(), REPORT.name(), "{}", at(0), at(0), None);
+        jobs.queue.push(&newer).await.unwrap();
+        assert!(
+            jobs.at(at(0))
+                .claim_jobs
+                .execute(10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let knowing = jobs
+            .knowing(at(15), REPORT)
+            .claim_jobs
+            .execute(10)
+            .await
+            .unwrap();
+        assert_eq!(knowing.len(), 1, "a try that never ends");
+        let lease = 300 + 60; // SEND_RECEIPT's timeout, then the grace
+
+        let older = jobs
+            .at(at(15 + lease))
+            .claim_jobs
+            .execute(10)
+            .await
+            .unwrap();
+        assert!(older.is_empty());
+        assert!(jobs.dead_jobs().await.is_empty(), "passed over again");
+        let day = UNKNOWN_KIND_PATIENCE.num_seconds();
+        jobs.at(at(day)).claim_jobs.execute(10).await.unwrap();
+
+        let dead = jobs.dead_jobs().await;
+        assert_eq!(dead.len(), 1, "a day after the first pass-over");
+        assert_eq!((dead[0].attempts, dead[0].died_at), (1, at(day)));
+        assert!(
+            dead[0].error.starts_with(
+                "for 24 hours, workers that do not know the job kind reports:Build passed it over"
+            ),
+            "{}",
+            dead[0].error
         );
     }
 

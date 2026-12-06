@@ -80,7 +80,7 @@ The migrations hold every type, null rule, check and index: [users](../../module
 | `jobs.jobs.payload` | JSON of at most 64 KiB, for a declared `kind`. By rule, ids and never secrets ([guide](../guides/run-work-in-the-background.md#3-queue-jobs-from-a-use-case)) |
 | `jobs.jobs.run_at`, `lease` | A claim moves `run_at` to the end of the lease (the longest timeout plus a minute) and sets `lease`; only that lease can end the try |
 | `jobs.jobs.last_error`, `jobs.dead_jobs.error` | Cut to 2,000 characters |
-| `jobs.jobs.passed_over_at` | When a worker that does not know the job's kind first gave it back untried; null otherwise, and again once a worker that knows the kind tries it. A day after it, the job dies ([ADR 0040](../adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)) |
+| `jobs.jobs.passed_over_at` | When a worker that does not know the job's kind first gave it back untried; null otherwise. A worker that knows the kind clears it when its try fails and gives the job back (`retry`). A try that never ends, as when its worker stops, leaves it, so the day still counts from the first pass-over. A day after it, the job dies ([ADR 0040](../adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)) |
 | `orders.orders.customer_id` | A user who existed when the order was placed |
 
 ## Integrity and access

@@ -334,6 +334,9 @@ pub fn retry_delay(id: JobId, attempts: u32) -> TimeDelta {
 /// to outlast a rollout, and a rollback until the newer release runs again.
 /// After that, the next worker to meet it keeps it as a dead job, where an
 /// admin sees it and can retry it once a worker that knows the kind runs.
+/// A try by a worker that knows the kind starts the count again only once
+/// it ends and gives the job back ([`JobQueue::retry`](crate::JobQueue::retry)):
+/// one that never ends, as when its worker stops, does not.
 pub const UNKNOWN_KIND_PATIENCE: TimeDelta = TimeDelta::hours(24);
 
 /// How long a job waits after a worker that does not know its kind passes
