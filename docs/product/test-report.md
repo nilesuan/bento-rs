@@ -21,7 +21,7 @@
   - Local: an Apple M1 laptop with 8 cores, on macOS, with rustc 1.100.1 and the services of [docker-compose.yml](../../docker-compose.yml).
   - Data: every test makes its own. Fast tests use in-memory adapters. Service-backed tests make a scratch schema, bucket or queue, and remove it afterwards.
 - **Test dates and operators:**
-  - CI ran on 2026-12-04 (UTC), started by pushes to the pull requests.
+  - CI ran from 2026-12-04 to 2026-12-06 (UTC), started by pushes to the pull requests and, since the stack merged, to `main`.
   - The local runs were on 2026-12-05, by the coding agent ([agent involvement](#agent-involvement-and-evidence-origin)).
 - **Strategy and requirement baseline:** [testing.md](../testing.md); FR-01 to FR-21 in the [PRD](prd.md); NFR-01 to NFR-17 in the [nonfunctional requirements](nonfunctional-requirements.md).
 

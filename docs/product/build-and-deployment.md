@@ -137,7 +137,7 @@ Before deploying a release that retires a built-in policy, freeze its attachment
 
 ## Integration and release identities
 
-The candidate is `main`: since the stack merged on 2026-12-05, and since 2026-12-06 with every fix decided that day, at `f437cd4` ([status](status.md)). There is no merge queue: a squash or a rebase gives `main` commits other than those tested on the pull request, and the CI run on each push to `main` qualifies them ([delivery plan](delivery-plan.md)). No artifact is distributed: projects copy the repository. There is no tag yet: the release will be `v0.1.0`, its GitHub release and a [changelog](../../CHANGELOG.md) section. A flag's feature reaches users only when an admin turns it on.
+The candidate is `main`: since the stack merged on 2026-12-05, and since `f437cd4`, on 2026-12-06, with every fix decided that day ([status](status.md)). There is no merge queue: a squash or a rebase gives `main` commits other than those tested on the pull request, and the CI run on each push to `main` qualifies them ([delivery plan](delivery-plan.md)). No artifact is distributed: projects copy the repository. There is no tag yet: the release will be `v0.1.0`, its GitHub release and a [changelog](../../CHANGELOG.md) section. A flag's feature reaches users only when an admin turns it on.
 
 ## Adopt the platform walkthrough
 
