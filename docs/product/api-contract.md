@@ -200,7 +200,7 @@ N/A: no events, webhooks or GraphQL subscriptions (`EmptySubscription` in [graph
 
 - **A route that takes JSON needs a body**, `{}` at least, with `Content-Type: application/json`, or it answers 422 `request.invalid_body`. Unknown fields are ignored, except by a rollout and the orders routes, whose body and query refuse them with 422 so that a stale `customerId` or a misspelt filter fails rather than act for the caller ([extract.rs](../../shared/web/src/extract.rs)).
 - **REST reads the input before authorizing**: a malformed request gets 422 even from a caller who would be refused, and a path id that is not a UUID gets 422 `request.invalid_path`, not 404.
-- **Units and names:** times are RFC 3339, in UTC. `totalCents` is a whole number of cents from 1 to 2,147,483,647, in a currency that each project defines; `sizeBytes` is in bytes, `expiresIn` in seconds, `percent` 0 to 100. Names are camelCase, and enum values upper case (`PLACED`), except at the token endpoint, which speaks OAuth: snake_case (`expires_in`).
+- **Units and names:** times are RFC 3339, in UTC. `totalCents` is a whole number of cents, in a currency that each project defines: from 1 to 2,147,483,647 for an order placed since #39 ([findings](#findings)); `sizeBytes` is in bytes, `expiresIn` in seconds, `percent` 0 to 100. Names are camelCase, and enum values upper case (`PLACED`), except at the token endpoint, which speaks OAuth: snake_case (`expires_in`).
 - **Email addresses are trimmed and lowercased**, so two that differ only in case are one account.
 - **Defaults and nulls:** a left-out `description` is `""`, and a left-out rollout field empty. A feature's `updatedAt` is null if its rollout was never set.
 
@@ -339,23 +339,10 @@ Checked against `c615b15`:
 - [architecture.md](../architecture.md) line 348 left the download's `Cache-Control` out. Lines 430 and 492 promised problem details for malformed requests and `no-store` on token responses, both true over REST only. #16 corrects all three.
 - The invalid role name message ([error.rs](../../modules/access/domain/src/error.rs#L6)) omits the limit of 63 that [role.rs](../../modules/access/domain/src/role.rs#L17) enforces ([DEBT-09](tech-debt.md)).
 - [ADR 0006](../adr/0006-one-error-model.md) lists six error kinds (line 13); the [kernel's error.rs](../../shared/kernel/src/error.rs) has seven, with `TooLarge` ([DEBT-09](tech-debt.md)).
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:19226efdbc642be2bd916e7629e6ec98c03159da9629a569cfb38061ea3a11a9 -->
-
-- #39 keeps GraphQL's signed 32-bit `Int` for `totalCents`, `expiresIn` and `sizeBytes`. Placing or reordering above 2,147,483,647 cents returns HTTP 422 over REST or a `BAD_USER_INPUT` field error over GraphQL, both with reason `orders.total_too_large`. Startup refuses `FILES_MAX_BYTES` above 2,147,483,647, and access tokens already cap `expiresIn` at 3,600 seconds.
-
-### GraphQL Int rollout
-
-An authorized GraphQL `order(id: …)` lookup of a stored order whose total does not fit returns an `INTERNAL_SERVER_ERROR` at the `order` field instead of returning the order. A missing or hidden order still returns null without an error. REST reads continue to return the stored total.
-
-All GraphQL order and file results fit the limit once existing oversized records have been handled and no process can create more. Before relying on that guarantee:
-
-1. Upgrade or stop every older instance and other writer that can still store oversized orders or files. Keep the upload limit in range on every active instance, including during rollback.
-2. Check for remaining rows with `SELECT count(*) FROM orders.orders WHERE total_cents > 2147483647` and `SELECT count(*) FROM files.files WHERE size_bytes > 2147483647`. These queries only report counts.
-3. Reconcile oversized orders against the original amounts and archive or remove records that cannot be represented accurately. Replace oversized files with uploads within the limit, or archive or remove the file records and their contents through the project's normal retention process. Do not truncate order totals or change file sizes without changing the underlying contents. Recheck both counts after the cleanup. Until then, order lists, cancellation responses and file queries may still encounter oversized values.
-
-<!-- /coderabbit-ai-generated:v1 -->
+- `totalCents`, `expiresIn` (`i64`) and `sizeBytes` (`u64`) are GraphQL `Int`, 32 bits by the specification ([orders](../../modules/orders/api/src/dto.rs#L45), [files](../../modules/files/api/src/dto.rs#L30), [identity](../../modules/identity/api/src/dto.rs#L108) `dto.rs`). Open question for the maintainer, in the [PRD](prd.md#open-questions-and-decision): keep `Int`, or use a 64-bit scalar. #39 keeps `Int`, and makes the server send nothing it cannot hold: it refuses an order total over 2,147,483,647 cents with `orders.total_too_large`, as placing or reordering, and does not start with a `FILES_MAX_BYTES` over 2,147,483,647. `expiresIn` is at most 3,600, the longest access token. What that leaves:
+  - Orders and files stored before #39 can hold more, and so can those that an instance of an earlier release stores while it runs, during the rollout or after a rollback: it takes any total, and files up to its `FILES_MAX_BYTES`, which it does not check.
+  - GraphQL answers such a value with a field error at its `totalCents` or `sizeBytes`, `INTERNAL_SERVER_ERROR`, which repeating does not cure, and that order or file comes back `null`, or its node in a page; the rest of the answer stands ([graphql_int](../../shared/web/src/error.rs)). It never sends a number its `Int` cannot hold. A query that does not ask for the total or the size is not affected. REST sends the value whole.
+  - So the guarantee holds for every order and file once none holds more. Once no instance of an earlier release runs, a project counts them with `SELECT count(*) FROM orders.orders WHERE total_cents > 2147483647` and `SELECT count(*) FROM files.files WHERE size_bytes > 2147483647`, and corrects each, an order against the amount it should hold and a file by replacing or removing it with its content, never by changing the number alone. It counts again after a rollback to an earlier release. Nothing in the database stops a larger value yet.
 
 ## Completion check
 

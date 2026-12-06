@@ -76,7 +76,7 @@ async fn an_order_total_graphqls_int_cannot_hold_is_refused() {
         .graphql_as(&ada, place, json!({ "total": 2_147_483_647_i64 }))
         .await;
     let over = app
-        .graphql_as(&ada, place, json!({ "total": 2_147_483_648_i64 }))
+        .graphql_response_as(&ada, place, json!({ "total": 2_147_483_648_i64 }))
         .await;
 
     assert!(largest.get("errors").is_none(), "{largest}");
@@ -84,8 +84,17 @@ async fn an_order_total_graphqls_int_cannot_hold_is_refused() {
         largest["data"]["placeOrder"]["totalCents"],
         2_147_483_647_i64
     );
-    let error = &over["errors"][0];
-    assert_eq!(error["extensions"]["code"], "BAD_USER_INPUT", "{over}");
+    assert_eq!(
+        over.status,
+        StatusCode::OK,
+        "GraphQL's errors come in a 200"
+    );
+    let error = &over.body["errors"][0];
+    assert_eq!(
+        error["extensions"]["code"], "BAD_USER_INPUT",
+        "{:?}",
+        over.body
+    );
     assert_eq!(error["extensions"]["reason"], "orders.total_too_large");
 }
 
@@ -122,11 +131,21 @@ async fn order_lookup_refuses_a_legacy_total_graphqls_int_cannot_hold() {
             assert_eq!(body["data"]["order"]["totalCents"], total);
         } else {
             assert!(body["data"]["order"].is_null(), "{body}");
-            assert_eq!(body["errors"][0]["path"], json!(["order"]));
+            assert_eq!(body["errors"][0]["path"], json!(["order", "totalCents"]));
             assert_eq!(
                 body["errors"][0]["extensions"]["code"],
                 "INTERNAL_SERVER_ERROR"
             );
+            // Only the total is refused: without it, the order comes back.
+            let without_total = schema
+                .execute(
+                    Request::new(format!(r#"{{ order(id: "{id}") {{ id }} }}"#))
+                        .data(Actor::user(customer)),
+                )
+                .await;
+            let body = serde_json::to_value(without_total).expect("serialize GraphQL response");
+            assert!(body.get("errors").is_none(), "{body}");
+            assert_eq!(body["data"]["order"]["id"], id.to_string());
         }
     }
 }

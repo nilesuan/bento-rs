@@ -2,6 +2,8 @@
 //!
 //! - [`ApiError`] turns a [`kernel::AppError`] into an RFC 9457 problem
 //!   details response; [`graphql_error`] turns it into a GraphQL error.
+//!   [`graphql_int`] sends a wider number as GraphQL's 32-bit `Int`, or a
+//!   field error when it does not fit.
 //! - [`Json`], [`Path`], [`Query`] and [`Bytes`] replace axum's extractors
 //!   so that bad input is rejected in that same format. Always use these.
 //! - [`CurrentActor`] and [`graphql_actor`] give handlers and resolvers the
@@ -20,6 +22,6 @@ mod page;
 
 pub use actor::{CurrentActor, graphql_actor};
 pub use costly::{Costly, CostlyCalls};
-pub use error::{ApiError, ApiResult, graphql_error};
+pub use error::{ApiError, ApiResult, graphql_error, graphql_int};
 pub use extract::{Bytes, Json, Path, Query};
 pub use page::{PageDto, connection, graphql_page};

@@ -1,6 +1,6 @@
 //! The wire types, shared by REST and GraphQL so the two APIs stay identical.
 
-use async_graphql::{Enum, InputObject, SimpleObject};
+use async_graphql::{ComplexObject, Enum, InputObject, SimpleObject};
 use chrono::{DateTime, Utc};
 use orders_application::{OrderStatus, OrderView, PlaceOrderInput};
 use serde::{Deserialize, Serialize};
@@ -27,15 +27,30 @@ impl From<OrderStatus> for OrderStatusDto {
 /// An order.
 #[derive(Debug, Clone, Serialize, SimpleObject)]
 #[serde(rename_all = "camelCase")]
-#[graphql(name = "Order")]
+#[graphql(name = "Order", complex)]
 pub struct OrderDto {
     pub id: Uuid,
     pub customer_id: Uuid,
-    /// The total, in cents.
+    /// The total, in cents. GraphQL reads it through the resolver below.
+    #[graphql(skip)]
     pub total_cents: i64,
     pub status: OrderStatusDto,
     pub placed_at: DateTime<Utc>,
     pub cancelled_at: Option<DateTime<Utc>>,
+}
+
+#[ComplexObject]
+impl OrderDto {
+    /// The total, in cents.
+    async fn total_cents(&self) -> async_graphql::Result<i32> {
+        // An order placed now holds at most `MAX_TOTAL_CENTS`, the largest
+        // `Int`. One stored before that limit, or by an earlier release
+        // during a rollout, may hold more: a field error here, as the
+        // GraphQL specification says, while REST sends it whole.
+        web::graphql_int(self.total_cents, || {
+            format!("the total of order {}", self.id)
+        })
+    }
 }
 
 impl From<OrderView> for OrderDto {
@@ -68,5 +83,110 @@ impl From<PlaceOrderRequest> for PlaceOrderInput {
         Self {
             total_cents: request.total_cents,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_graphql::{
+        EmptyMutation, EmptySubscription, Object, PathSegment, Schema, Value,
+        connection::{Connection, Edge},
+        value,
+    };
+    use chrono::Utc;
+    use uuid::Uuid;
+
+    use super::{OrderDto, OrderStatusDto};
+
+    fn order(total_cents: i64) -> OrderDto {
+        OrderDto {
+            id: Uuid::nil(),
+            customer_id: Uuid::nil(),
+            total_cents,
+            status: OrderStatusDto::Placed,
+            placed_at: Utc::now(),
+            cancelled_at: None,
+        }
+    }
+
+    struct Query(i64);
+
+    #[Object]
+    impl Query {
+        async fn order(&self) -> Option<OrderDto> {
+            Some(order(self.0))
+        }
+
+        /// A page of two orders, the second of which has the total.
+        async fn orders(&self) -> Connection<String, OrderDto> {
+            let mut page = Connection::new(false, false);
+            page.edges.push(Edge::new("1".to_owned(), order(1)));
+            page.edges.push(Edge::new("2".to_owned(), order(self.0)));
+            page
+        }
+    }
+
+    async fn total_cents(total_cents: i64) -> async_graphql::Response {
+        Schema::new(Query(total_cents), EmptyMutation, EmptySubscription)
+            .execute("{ order { totalCents } }")
+            .await
+    }
+
+    #[tokio::test]
+    async fn graphql_sends_a_total_its_int_holds() {
+        let response = total_cents(i64::from(i32::MAX)).await;
+
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert_eq!(
+            response.data,
+            value!({ "order": { "totalCents": 2_147_483_647 } })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stored_total_graphqls_int_cannot_hold_is_a_field_error() {
+        let over = i64::from(i32::MAX) + 1;
+
+        let response = total_cents(over).await;
+
+        assert_eq!(
+            response.data,
+            value!({ "order": null }),
+            "never a number the Int cannot hold"
+        );
+        let [error] = response.errors.as_slice() else {
+            panic!("one error: {:?}", response.errors);
+        };
+        assert_eq!(
+            error.path,
+            [
+                PathSegment::Field("order".to_owned()),
+                PathSegment::Field("totalCents".to_owned())
+            ]
+        );
+        assert_eq!(error.message, "internal error");
+        let extensions = error.extensions.as_ref().expect("extensions");
+        assert_eq!(
+            extensions.get("code"),
+            Some(&value!("INTERNAL_SERVER_ERROR"))
+        );
+        // In a page, that order alone comes back null: the rest stands.
+        let page = Schema::new(Query(over), EmptyMutation, EmptySubscription)
+            .execute("{ orders { edges { node { totalCents } } } }")
+            .await;
+        assert_eq!(
+            page.data,
+            value!({ "orders": { "edges": [
+                { "node": { "totalCents": 1 } },
+                { "node": null },
+            ] } })
+        );
+        assert_eq!(page.errors.len(), 1, "{:?}", page.errors);
+        // REST, which serializes the same type, sends it whole.
+        let Value::Object(rest) = async_graphql::to_value(order(over)).expect("serializable")
+        else {
+            panic!("an object");
+        };
+        assert_eq!(rest.get("totalCents"), Some(&value!(2_147_483_648_i64)));
     }
 }

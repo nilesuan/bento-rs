@@ -142,11 +142,11 @@ type File {
 	The media type, with any parameters: `text/plain; charset=utf-8`.
 	"""
 	contentType: String!
+	createdAt: DateTime!
 	"""
 	The size of the content, in bytes.
 	"""
 	sizeBytes: Int!
-	createdAt: DateTime!
 }
 
 type FileConnection {
@@ -492,13 +492,13 @@ An order.
 type Order {
 	id: UUID!
 	customerId: UUID!
+	status: OrderStatus!
+	placedAt: DateTime!
+	cancelledAt: DateTime
 	"""
 	The total, in cents.
 	"""
 	totalCents: Int!
-	status: OrderStatus!
-	placedAt: DateTime!
-	cancelledAt: DateTime
 }
 
 type OrderConnection {
