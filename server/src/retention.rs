@@ -61,7 +61,7 @@ impl Sweeper {
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         let mut interval = tokio::time::interval(SWEEP_INTERVAL);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
+        while !*shutdown.borrow() {
             tokio::select! {
                 _ = interval.tick() => {}
                 _ = shutdown.changed() => break,
@@ -81,7 +81,12 @@ impl Sweeper {
         if let Some(tokens) = &self.tokens {
             let result = drain(
                 shutdown,
-                || tokens.execute(),
+                || async {
+                    tokens
+                        .execute()
+                        .await
+                        .map_err(|err| (err.deleted, err.error))
+                },
                 |batch: &DeletedTokens| batch.is_full(),
                 |batch| {
                     swept.tokens.refresh_tokens += batch.refresh_tokens;
@@ -94,7 +99,7 @@ impl Sweeper {
         }
         let result = drain(
             shutdown,
-            || self.notifications.execute(),
+            || async { self.notifications.execute().await.map_err(|err| (0, err)) },
             |batch: &u64| *batch >= u64::from(DeleteOldNotifications::BATCH_SIZE),
             |batch| swept.notifications += batch,
         )
@@ -102,7 +107,7 @@ impl Sweeper {
         failed("notifications", result);
         let result = drain(
             shutdown,
-            || self.dead_jobs.execute(),
+            || async { self.dead_jobs.execute().await.map_err(|err| (0, err)) },
             |batch: &u64| *batch >= u64::from(DeleteOldDeadJobs::BATCH_SIZE),
             |batch| swept.dead_jobs += batch,
         )
@@ -125,7 +130,7 @@ impl Sweeper {
 
 /// Runs `batch` again while each comes back `full`, and hands each batch's
 /// count to `add`. It starts no batch once `shutdown` is true, and stops at
-/// the first that fails; the batches before are counted all the same.
+/// the first that fails, after counting any deletions completed in it.
 async fn drain<T, F>(
     shutdown: &watch::Receiver<bool>,
     mut batch: impl FnMut() -> F,
@@ -133,10 +138,16 @@ async fn drain<T, F>(
     mut add: impl FnMut(T),
 ) -> Result<(), AppError>
 where
-    F: Future<Output = Result<T, AppError>>,
+    F: Future<Output = Result<T, (T, AppError)>>,
 {
     while !*shutdown.borrow() {
-        let deleted = batch().await?;
+        let deleted = match batch().await {
+            Ok(deleted) => deleted,
+            Err((partial, error)) => {
+                add(partial);
+                return Err(error);
+            }
+        };
         let more = full(&deleted);
         add(deleted);
         if !more {
@@ -180,7 +191,7 @@ mod tests {
             &stopped,
             || {
                 let earlier = batches.fetch_add(1, Ordering::SeqCst);
-                async move { Ok::<_, AppError>(if earlier < 2 { 10 } else { 3 }) }
+                async move { Ok::<_, (_, AppError)>(if earlier < 2 { 10 } else { 3 }) }
             },
             |batch: &u32| *batch == 10,
             |batch| total += batch,
@@ -202,7 +213,7 @@ mod tests {
             &stopped,
             || {
                 batches += 1;
-                async { Ok::<_, AppError>(10) }
+                async { Ok::<_, (_, AppError)>(10) }
             },
             |batch: &u32| *batch == 10,
             |_| {},
@@ -214,7 +225,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stops_at_the_first_failure_and_counts_the_batches_before() {
+    async fn stops_after_counting_full_and_partial_batches_when_a_batch_fails() {
         let (_stop, stopped) = watch::channel(false);
         let batches = AtomicU32::new(0);
         let mut total = 0;
@@ -227,7 +238,7 @@ mod tests {
                     if earlier == 0 {
                         Ok(10)
                     } else {
-                        Err(AppError::internal("the database does not answer"))
+                        Err((3, AppError::internal("the database does not answer")))
                     }
                 }
             },
@@ -238,7 +249,23 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(batches.load(Ordering::SeqCst), 2);
-        assert_eq!(total, 10);
+        assert_eq!(total, 13);
+    }
+
+    #[tokio::test]
+    async fn a_worker_started_with_shutdown_set_returns_without_a_batch() {
+        let (_stop, stopped) = watch::channel(true);
+        let (outbox, dead_jobs) = (FullBatches::new(None), FullBatches::new(None));
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            sweeper(&outbox, &dead_jobs).run(stopped),
+        )
+        .await
+        .expect("an already stopped sweeper should return");
+
+        assert_eq!(outbox.batches(), 0);
+        assert_eq!(dead_jobs.batches(), 0);
     }
 
     #[tokio::test]

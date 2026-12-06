@@ -23,6 +23,13 @@ impl DeletedTokens {
     }
 }
 
+/// A store failed after zero or more stores successfully deleted their rows.
+#[derive(Debug)]
+pub struct DeleteExpiredTokensError {
+    pub deleted: DeletedTokens,
+    pub error: AppError,
+}
+
 /// Deletes the tokens that stopped working more than the retention period
 /// ago ([`SessionSettings::token_retention`]): refresh tokens and the
 /// tokens of email links once they expired, used or not, and client
@@ -61,29 +68,44 @@ impl DeleteExpiredTokens {
         }
     }
 
-    pub async fn execute(&self) -> Result<DeletedTokens, AppError> {
+    /// Stops at the first error and reports the counts from stores that
+    /// completed before it.
+    pub async fn execute(&self) -> Result<DeletedTokens, DeleteExpiredTokensError> {
         let before = self.clock.now() - self.retention;
-        Ok(DeletedTokens {
-            refresh_tokens: self
+        let mut deleted = DeletedTokens::default();
+        let result = async {
+            deleted.refresh_tokens = self
                 .refresh_tokens
                 .delete_expired(before, Self::BATCH_SIZE)
-                .await?,
-            link_tokens: self
+                .await?;
+            deleted.link_tokens = self
                 .one_time_tokens
                 .delete_expired(before, Self::BATCH_SIZE)
-                .await?,
-            client_secrets: self
+                .await?;
+            deleted.client_secrets = self
                 .client_secrets
                 .delete_stopped(before, Self::BATCH_SIZE)
-                .await?,
-        })
+                .await?;
+            Ok(())
+        }
+        .await;
+        result
+            .map(|()| deleted)
+            .map_err(|error| DeleteExpiredTokensError { deleted, error })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
-    use identity_domain::TokenHash;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use chrono::{DateTime, TimeDelta, Utc};
+    use identity_domain::{
+        OneTimeToken, OneTimeTokenRepository, PasswordHash, TokenHash, TokenPurpose,
+    };
+    use kernel::{AppError, FixedClock};
+    use uuid::Uuid;
 
     use super::{DeleteExpiredTokens, DeletedTokens};
     use crate::{SessionSettings, testing::Harness};
@@ -267,6 +289,72 @@ mod tests {
         assert_eq!((rest.refresh_tokens, rest.link_tokens), (1, 1));
         assert!(!rest.is_full());
         assert_eq!(sweep.execute().await.unwrap(), DeletedTokens::default());
+    }
+
+    #[tokio::test]
+    async fn a_later_store_failure_reports_the_refresh_tokens_already_deleted() {
+        let harness = Harness::new();
+        let session = harness.sign_up("ada@example.com").await;
+        let refresh = TokenHash::of(&session.refresh_token);
+        let mut ports = harness.ports();
+        ports.clock = Arc::new(FixedClock(
+            ports.clock.now() + lifetime() + retention() + TimeDelta::seconds(1),
+        ));
+        ports.one_time_tokens = Arc::new(UnavailableLinkStore);
+
+        let failure = DeleteExpiredTokens::new(&ports, SessionSettings::default())
+            .execute()
+            .await
+            .expect_err("the email link store failed");
+
+        assert_eq!(
+            failure.deleted,
+            DeletedTokens {
+                refresh_tokens: 1,
+                ..DeletedTokens::default()
+            }
+        );
+        assert!(ports.refresh_tokens.find(&refresh).await.unwrap().is_none());
+    }
+
+    struct UnavailableLinkStore;
+
+    #[async_trait]
+    impl OneTimeTokenRepository for UnavailableLinkStore {
+        async fn insert(&self, _: &OneTimeToken) -> Result<(), AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
+        async fn find(&self, _: &TokenHash) -> Result<Option<OneTimeToken>, AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
+        async fn mark_used(&self, _: &TokenHash, _: DateTime<Utc>) -> Result<bool, AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
+        async fn reset_password(
+            &self,
+            _: Uuid,
+            _: &TokenHash,
+            _: PasswordHash,
+            _: DateTime<Utc>,
+        ) -> Result<(), AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
+        async fn invalidate_all(
+            &self,
+            _: Uuid,
+            _: TokenPurpose,
+            _: DateTime<Utc>,
+        ) -> Result<(), AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
+        async fn delete_expired(&self, _: DateTime<Utc>, _: u32) -> Result<u64, AppError> {
+            Err(AppError::internal("email link store unavailable"))
+        }
     }
 
     #[tokio::test]
