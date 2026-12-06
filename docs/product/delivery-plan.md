@@ -87,10 +87,6 @@ One maintainer reviews and releases. A coding agent writes the pull requests. Th
 
 The [risk and dependency register](risks.md) holds the risks. The critical one for this plan is RISK-02: a change asked for in an early pull request has to be carried up through every later one. Coordination happens in the pull requests themselves: each description states what changed, why, how it was tested, and what it is stacked on.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:b87c8f5ee5906124f022013b5d0393c3fdbd29e91c8564691fc236c02ad6fd9d -->
-
 ## Ready and done
 
 - **Ready to implement:** the maintainer has asked for the change. Its scope fits one pull request, or unrelated parts are split. Questions that would change the design are answered first, and it is based on the right branch.
@@ -117,8 +113,6 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
 - Docker image.
 
 Since 2026-12-05, branch protection on `main` requires them, What changed included, since on a pull request a skipped check counts as passed ([risks](risks.md), RISK-09). It asks for no approving review, since one maintainer cannot approve their own pull request, and an admin can pass it only deliberately, with `gh pr merge --admin`.
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ## Verification and change handling
 

@@ -23,10 +23,6 @@ No date on this page is a commitment. The order of Next and Later is a forecast,
 
 ## Roadmap
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:e3e4a898398419eac6feef632b4ea98ca0d78839ec3f75c0cd905b59d786cd4b -->
-
 | Horizon | Outcome or problem | Candidate capability | Evidence and rationale | Success measure | Confidence | Dependency | Owner |
 |---|---|---|---|---|---|---|---|
 | Now | A project can start from working, tested foundations | Release 0.1.0: the initial template and the stack of pull requests ([PRD](prd.md), [delivery plan](delivery-plan.md#ordered-work)) | The maintainer's requests | Every CI check passes on the release commit. The [known issue gate](known-issues.md#known-issues) is met: KI-06 to KI-09 and KI-17 to KI-20 have recorded decisions, the other open issues are closed, and closure evidence covers every fix required for 0.1.0. The first project is created from the release | High: built and in review | The maintainer's review of the stack | Maintainer |
@@ -47,8 +43,6 @@ No date on this page is a commitment. The order of Next and Later is a forecast,
 | Later | Large files | Streaming uploads and downloads, presigned S3 URLs, and a sweeper for contents left without a record | Contents are held in memory up to `FILES_MAX_BYTES` | Evidence needed: a project's file sizes | Low | A project that needs it | Maintainer |
 | Later | Stronger accounts | Multi-factor authentication without a provider, account lockout, changing an email address, passwords and a provider together | Listed as not included | Evidence needed | Low | A project that needs it | Maintainer |
 | Later | More brokers | Other job queues, such as Azure Service Bus or NATS JetStream, as adapters that pass the contract | ADR 0020 and 0021 set the pattern | The contract passes | Low | A project that needs it | Maintainer |
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ## Commitments and boundaries
 

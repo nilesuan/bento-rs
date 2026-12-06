@@ -87,10 +87,6 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 
 ## Defects and gaps
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:d23749c37e9a750e7f7f296bacec13459a0758ffbcb0f2eab74435189d4b1615 -->
-
 | ID | Reproduction and impact | Severity | Priority | Owner | State | Evidence |
 |---|---|---|---|---|---|---|
 | DEF-01 | Three types that hold an email's body derived `Debug`, so any `{:?}` printed the link in it, and with it a working token. Found while building #6 | High | Fix before release | Maintainer | Closed: fixed in #7 | The `debug_output_leaves_out_the_body` tests |
@@ -107,8 +103,6 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | GAP-06 | Shutdown is not tested with a request or a job in flight | Low | Next release | Maintainer | Open | T-09 |
 | GAP-07 | Only Postgres 18 is tested | Low | When a project needs another version | The project | Open | [ci.yml](../../.github/workflows/ci.yml) |
 
-<!-- /coderabbit-ai-generated:v1 -->
-
 ## Quality attributes and operational checks
 
 - **Performance and capacity:** not tested. There is no target ([NFR-13](nonfunctional-requirements.md)).
@@ -119,18 +113,12 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 - **Observability:** T-10, and `server/tests/telemetry.rs` within T-03, which runs the real binary against a fake OTLP collector.
 - **Migration, rollback and restore:** N/A for the template. Each project tests its own restore ([runbook](runbook.md)).
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:7cad55ab8963d2cec15b8b0285de1dc85520bd331e79cbd399fcca8a7ae1e1de -->
-
 ## Recommendation
 
 - **Acceptance criteria met:** FR-01 to FR-17 have passing evidence on `c615b15`, and so do the gates NFR-01, NFR-02, NFR-04 to NFR-06, NFR-09 and NFR-12. NFR-07 has passing evidence for `Debug` output only: logs are not tested, and KI-12 and KI-18 are open. FR-18, NFR-03 and NFR-10 have no retained evidence: T-05 and T-09 ran locally, but their output was not kept, and shutdown with work in progress has not been run. FR-21's rules pass in #17's own CI run (T-15); its timings ran locally only. FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on review, which has not happened yet.
 - **Remaining risks:** the [known issues](known-issues.md), above all KI-02: nothing limits how often a caller may sign in or ask for an email; the [risks](risks.md).
 - **Recommendation:** ready with conditions. Release 0.1.0 after the maintainer's review, once the [release gates](status.md#blockers-and-next-actions) pass on the candidate: KI-06 to KI-09 and KI-17 to KI-20 have recorded decisions, the other open issues are closed, and closure evidence covers every fix required for 0.1.0.
 - **Actual release decision:** pending ([status](status.md)).
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ## Review assessment
 

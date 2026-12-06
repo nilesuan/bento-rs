@@ -84,15 +84,9 @@ Database readers see every table; "No API" means only they do.
 | Whether sent emails keep their bodies | [THR-06](threat-model.md), [KI-04](known-issues.md) | Maintainer | Decided by #32: they do not | `a_body_is_kept_only_until_the_email_is_sent_or_given_up` |
 | Email tracking, which routes link tokens through the provider | Provider settings | The project | Pending | Those settings |
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:db66633315cc4a99f30f6bf27b73a78343852a6da82f50f2e92ff5b4c608c56d -->
-
 ## Verification and exceptions
 
 Passed in CI run 47364609118 ([test report](test-report.md)): `files_are_private_to_their_owner` and `only_admins_see_dead_jobs_until_a_policy_shares_them` (access), `deleting_a_file_queues_a_job_that_removes_its_content` (deletion), `debug_output_redacts_secrets` (redaction). NFR-08: NOT RUN, reviewed only. Retention (#37): `the_sweep_deletes_each_kind_of_row_once_its_retention_period_has_passed`, and the contracts' deletion checks against memory and Postgres, passed in CI run [47585654609](https://github.com/nilesuan/bento-rs/actions/runs/47585654609) on `6653bf5`, 2026-12-06, and locally on `e7b93b6` and `879f822`, 2026-12-06. CI for `e7b93b6`: NOT RUN ([closure evidence](known-issues.md#closure-evidence)). N/A, as none exists: deletion propagation, export, backup expiry. A project with deletion duties keeps a list to reapply after restores. No exceptions.
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ## Data used by engineering assistants
 
