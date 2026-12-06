@@ -113,16 +113,22 @@ mod tests {
 
     #[Object]
     impl Query {
-        async fn order(&self) -> Option<OrderDto> {
-            Some(order(self.0))
+        async fn order(&self) -> web::NullableIntObject<OrderDto> {
+            web::NullableIntObject(order(self.0), "totalCents")
         }
 
         /// A page of two orders, the second of which has the total.
-        async fn orders(&self) -> Connection<String, OrderDto> {
+        async fn orders(&self) -> web::NullableIntConnection<OrderDto> {
             let mut page = Connection::new(false, false);
-            page.edges.push(Edge::new("1".to_owned(), order(1)));
-            page.edges.push(Edge::new("2".to_owned(), order(self.0)));
-            page
+            page.edges.push(Edge::new(
+                "1".to_owned(),
+                web::NullableIntObject(order(1), "totalCents"),
+            ));
+            page.edges.push(Edge::new(
+                "2".to_owned(),
+                web::NullableIntObject(order(self.0), "totalCents"),
+            ));
+            web::NullableIntConnection(page)
         }
     }
 
@@ -172,16 +178,40 @@ mod tests {
         );
         // In a page, that order alone comes back null: the rest stands.
         let page = Schema::new(Query(over), EmptyMutation, EmptySubscription)
-            .execute("{ orders { edges { node { totalCents } } } }")
+            .execute(
+                "{ orders { edges { node { status totalCents } } nodes { status totalCents } } }",
+            )
             .await;
         assert_eq!(
             page.data,
             value!({ "orders": { "edges": [
-                { "node": { "totalCents": 1 } },
+                { "node": { "status": "PLACED", "totalCents": 1 } },
                 { "node": null },
-            ] } })
+            ], "nodes": [{ "status": "PLACED", "totalCents": 1 }, null] } })
         );
-        assert_eq!(page.errors.len(), 1, "{:?}", page.errors);
+        assert_eq!(page.errors.len(), 2, "{:?}", page.errors);
+        let field = |name: &str| PathSegment::Field(name.to_owned());
+        for expected in [
+            vec![
+                field("orders"),
+                field("edges"),
+                PathSegment::Index(1),
+                field("node"),
+                field("totalCents"),
+            ],
+            vec![
+                field("orders"),
+                field("nodes"),
+                PathSegment::Index(1),
+                field("totalCents"),
+            ],
+        ] {
+            assert!(
+                page.errors.iter().any(|error| error.path == expected),
+                "{:?}",
+                page.errors
+            );
+        }
         // REST, which serializes the same type, sends it whole.
         let Value::Object(rest) = async_graphql::to_value(order(over)).expect("serializable")
         else {

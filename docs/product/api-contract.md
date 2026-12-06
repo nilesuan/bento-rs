@@ -348,10 +348,17 @@ Checked against `c615b15`:
 - [architecture.md](../architecture.md) line 348 left the download's `Cache-Control` out. Lines 430 and 492 promised problem details for malformed requests and `no-store` on token responses, both true over REST only. #16 corrects all three.
 - The invalid role name message ([error.rs](../../modules/access/domain/src/error.rs#L6)) omits the limit of 63 that [role.rs](../../modules/access/domain/src/role.rs#L17) enforces ([DEBT-09](tech-debt.md)).
 - [ADR 0006](../adr/0006-one-error-model.md) lists six error kinds (line 13); the [kernel's error.rs](../../shared/kernel/src/error.rs) has seven, with `TooLarge` ([DEBT-09](tech-debt.md)).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7e5a4de4cfd094bab0e137576ae938f56ea534078bcde4eb9fa7dd0e57e7f114 -->
+
 - `totalCents`, `expiresIn` (`i64`) and `sizeBytes` (`u64`) are GraphQL `Int`, 32 bits by the specification ([orders](../../modules/orders/api/src/dto.rs#L45), [files](../../modules/files/api/src/dto.rs#L30), [identity](../../modules/identity/api/src/dto.rs#L108) `dto.rs`). Open question for the maintainer, in the [PRD](prd.md#open-questions-and-decision): keep `Int`, or use a 64-bit scalar. #39 keeps `Int`, and makes the server send nothing it cannot hold: it refuses an order total over 2,147,483,647 cents with `orders.total_too_large`, as placing or reordering, and does not start with a `FILES_MAX_BYTES` over 2,147,483,647. `expiresIn` is at most 3,600, the longest access token. What that leaves:
   - Orders and files stored before #39 can hold more, and so can those that an instance of an earlier release stores while it runs, during the rollout or after a rollback: it takes any total, and files up to its `FILES_MAX_BYTES`, which it does not check.
-  - GraphQL answers such a value with a field error at its `totalCents` or `sizeBytes`, `INTERNAL_SERVER_ERROR`, which repeating does not cure, and that order or file comes back `null`, or its node in a page; the rest of the answer stands ([graphql_int](../../shared/web/src/error.rs)). It never sends a number its `Int` cannot hold. A query that does not ask for the total or the size is not affected. REST sends the value whole.
+  - GraphQL answers such a value with a field error at its `totalCents` or `sizeBytes`, `INTERNAL_SERVER_ERROR`, which repeating does not cure, and that order or file comes back `null`, or its nullable node in a page; the rest of the answer stands ([graphql_int](../../shared/web/src/error.rs)). It never sends a number its `Int` cannot hold. A query that does not ask for the total or the size is not affected. REST sends the value whole.
+  - A `cancelOrder` mutation can store the cancellation even if its response cannot return `totalCents`. In that case the response has a `cancelOrder.totalCents` field error and a null `cancelOrder` result. Retrying can then fail with `orders.already_cancelled`.
   - So the guarantee holds for every order and file once none holds more. Once no instance of an earlier release runs, a project counts them with `SELECT count(*) FROM orders.orders WHERE total_cents > 2147483647` and `SELECT count(*) FROM files.files WHERE size_bytes > 2147483647`, and corrects each, an order against the amount it should hold and a file by replacing or removing it with its content, never by changing the number alone. It counts again after a rollback to an earlier release. Nothing in the database stops a larger value yet.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Completion check
 

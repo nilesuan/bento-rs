@@ -1,17 +1,7 @@
 //! The same use cases over GraphQL.
 
-use std::sync::Arc;
-
-use async_graphql::Request;
 use axum::http::StatusCode;
-use chrono::Utc;
-use kernel::{Actor, SystemClock, testing::FakeAuthorizer};
-use notifications_infrastructure::InMemoryMailbox;
-use orders_application::GetOrder;
-use orders_domain::{CustomerId, Order, OrderId, OrderRepository, OrderStatus};
-use orders_infrastructure::InMemoryOrderRepository;
 use serde_json::{Value, json};
-use server::{Modules, build_schema};
 use uuid::Uuid;
 
 use crate::support::{PASSWORD, TestApp, TestUser};
@@ -100,54 +90,53 @@ async fn an_order_total_graphqls_int_cannot_hold_is_refused() {
 
 #[tokio::test]
 async fn order_lookup_refuses_a_legacy_total_graphqls_int_cannot_hold() {
-    let mut modules =
-        Modules::in_memory(Arc::new(InMemoryMailbox::default()), Arc::new(SystemClock)).await;
-    let orders = Arc::new(InMemoryOrderRepository::default());
-    modules.orders.get_order = GetOrder::new(Arc::new(FakeAuthorizer::allow_all()), orders.clone());
-    let schema = build_schema(&modules);
-    let customer = Uuid::now_v7();
+    let app = TestApp::in_memory().await;
+    let customer = app.sign_up("legacy@example.com").await;
+    let valid = app.seed_order(&customer, i64::from(i32::MAX)).await;
+    let invalid = app.seed_order(&customer, i64::from(i32::MAX) + 1).await;
+    let lookup = "query($id: UUID!) { order(id: $id) { id totalCents } }";
 
-    for total in [2_147_483_647_i64, 2_147_483_648] {
-        let id = OrderId::generate();
-        let order = Order::restore(
-            id,
-            CustomerId::from_uuid(customer),
-            total,
-            OrderStatus::Placed,
-            Utc::now(),
-            None,
-        );
-        orders.insert(&order).await.expect("seed a stored order");
-        let response = schema
-            .execute(
-                Request::new(format!(r#"{{ order(id: "{id}") {{ totalCents }} }}"#))
-                    .data(Actor::user(customer)),
-            )
-            .await;
-        let body = serde_json::to_value(response).expect("serialize GraphQL response");
+    let valid_order = app
+        .graphql_as(&customer, lookup, json!({ "id": valid }))
+        .await;
+    assert!(valid_order.get("errors").is_none(), "{valid_order}");
+    assert_eq!(valid_order["data"]["order"]["id"], valid.to_string());
+    assert_eq!(valid_order["data"]["order"]["totalCents"], i32::MAX);
 
-        if total == 2_147_483_647 {
-            assert!(body.get("errors").is_none(), "{body}");
-            assert_eq!(body["data"]["order"]["totalCents"], total);
-        } else {
-            assert!(body["data"]["order"].is_null(), "{body}");
-            assert_eq!(body["errors"][0]["path"], json!(["order", "totalCents"]));
-            assert_eq!(
-                body["errors"][0]["extensions"]["code"],
-                "INTERNAL_SERVER_ERROR"
-            );
-            // Only the total is refused: without it, the order comes back.
-            let without_total = schema
-                .execute(
-                    Request::new(format!(r#"{{ order(id: "{id}") {{ id }} }}"#))
-                        .data(Actor::user(customer)),
-                )
-                .await;
-            let body = serde_json::to_value(without_total).expect("serialize GraphQL response");
-            assert!(body.get("errors").is_none(), "{body}");
-            assert_eq!(body["data"]["order"]["id"], id.to_string());
-        }
-    }
+    let invalid_order = app
+        .graphql_as(&customer, lookup, json!({ "id": invalid }))
+        .await;
+    assert_eq!(invalid_order["data"], json!({ "order": null }));
+    let errors = invalid_order["errors"].as_array().expect("field error");
+    assert_eq!(errors.len(), 1, "{invalid_order}");
+    assert_eq!(errors[0]["path"], json!(["order", "totalCents"]));
+    assert_eq!(errors[0]["extensions"]["code"], "INTERNAL_SERVER_ERROR");
+
+    let metadata = app.graphql_as(
+        &customer,
+        "query($id: UUID!) { order(id: $id) { id ...Total @skip(if: true) } } fragment Total on Order { totalCents }",
+        json!({ "id": invalid }),
+    ).await;
+    assert!(metadata.get("errors").is_none(), "{metadata}");
+    assert_eq!(metadata["data"]["order"]["id"], invalid.to_string());
+
+    let mutation = "mutation($id: UUID!) { cancelOrder(id: $id) { id totalCents } }";
+    let cancelled = app
+        .graphql_as(&customer, mutation, json!({ "id": invalid }))
+        .await;
+    assert_eq!(cancelled["data"], json!({ "cancelOrder": null }));
+    assert_eq!(
+        cancelled["errors"][0]["path"],
+        json!(["cancelOrder", "totalCents"])
+    );
+
+    let retry = app
+        .graphql_as(&customer, mutation, json!({ "id": invalid }))
+        .await;
+    assert_eq!(
+        retry["errors"][0]["extensions"]["reason"],
+        "orders.already_cancelled"
+    );
 }
 
 #[tokio::test]

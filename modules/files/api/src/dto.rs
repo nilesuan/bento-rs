@@ -51,7 +51,9 @@ impl From<FileView> for FileDto {
 #[cfg(test)]
 mod tests {
     use async_graphql::{
-        EmptyMutation, EmptySubscription, Object, PathSegment, Schema, Value, value,
+        EmptyMutation, EmptySubscription, Object, PathSegment, Schema, Value,
+        connection::{Connection, Edge},
+        value,
     };
     use chrono::Utc;
     use uuid::Uuid;
@@ -73,20 +75,29 @@ mod tests {
 
     #[Object]
     impl Query {
-        async fn file(&self) -> Option<FileDto> {
-            Some(file(self.0))
+        async fn file(&self) -> web::NullableIntObject<FileDto> {
+            web::NullableIntObject(file(self.0), "sizeBytes")
+        }
+
+        async fn files(&self) -> web::NullableIntConnection<FileDto> {
+            let mut page = Connection::new(false, false);
+            page.edges.push(Edge::new(
+                "1".to_owned(),
+                web::NullableIntObject(file(self.0), "sizeBytes"),
+            ));
+            web::NullableIntConnection(page)
         }
     }
 
-    async fn size_bytes(size_bytes: u64) -> async_graphql::Response {
+    async fn size_bytes(size_bytes: u64, query: &str) -> async_graphql::Response {
         Schema::new(Query(size_bytes), EmptyMutation, EmptySubscription)
-            .execute("{ file { sizeBytes } }")
+            .execute(query)
             .await
     }
 
     #[tokio::test]
     async fn graphql_sends_a_size_its_int_holds() {
-        let response = size_bytes(2_147_483_647).await;
+        let response = size_bytes(2_147_483_647, "{ file { sizeBytes } }").await;
 
         assert!(response.errors.is_empty(), "{:?}", response.errors);
         assert_eq!(
@@ -97,7 +108,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stored_size_graphqls_int_cannot_hold_is_a_field_error() {
-        let response = size_bytes(2_147_483_648).await;
+        let response = size_bytes(2_147_483_648, "{ file { id sizeBytes } }").await;
 
         assert_eq!(
             response.data,
@@ -118,6 +129,28 @@ mod tests {
         assert_eq!(
             extensions.get("code"),
             Some(&value!("INTERNAL_SERVER_ERROR"))
+        );
+        let page = size_bytes(
+            2_147_483_648,
+            "{ files { edges { node { id sizeBytes } } } }",
+        )
+        .await;
+        assert_eq!(
+            page.data,
+            value!({ "files": { "edges": [{ "node": null }] } })
+        );
+        let [error] = page.errors.as_slice() else {
+            panic!("one page error: {:?}", page.errors);
+        };
+        assert_eq!(
+            error.path,
+            [
+                PathSegment::Field("files".to_owned()),
+                PathSegment::Field("edges".to_owned()),
+                PathSegment::Index(0),
+                PathSegment::Field("node".to_owned()),
+                PathSegment::Field("sizeBytes".to_owned()),
+            ]
         );
         let Value::Object(rest) =
             async_graphql::to_value(file(2_147_483_648)).expect("serializable")

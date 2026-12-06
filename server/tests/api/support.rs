@@ -10,11 +10,14 @@ use axum::{
     body::Body,
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
 };
+use chrono::Utc;
 use http_body_util::BodyExt;
 use identity_infrastructure::testing::FakeProvider;
 use kernel::{Actor, NewJob, SystemClock};
 use notifications_domain::Email;
 use notifications_infrastructure::InMemoryMailbox;
+use orders_domain::{CustomerId, Order, OrderId, OrderRepository, OrderStatus};
+use orders_infrastructure::InMemoryOrderRepository;
 use serde_json::{Value, json};
 use server::{App, ClientIp, Modules, Settings, Worker};
 use tower::ServiceExt;
@@ -36,6 +39,7 @@ pub struct TestApp {
     router: Router,
     modules: Modules,
     mailbox: InMemoryMailbox,
+    orders: Arc<InMemoryOrderRepository>,
     /// Every email delivered so far, oldest first.
     sent: Mutex<Vec<Email>>,
 }
@@ -157,10 +161,15 @@ impl TestApp {
         cors_allowed_origins: Vec<HeaderValue>,
     ) -> Self {
         let mailbox = InMemoryMailbox::default();
-        let modules =
-            Modules::in_memory_with(settings, Arc::new(mailbox.clone()), Arc::new(SystemClock))
-                .await
-                .expect("the modules start");
+        let orders = Arc::new(InMemoryOrderRepository::default());
+        let modules = Modules::in_memory_with_orders(
+            settings,
+            Arc::new(mailbox.clone()),
+            Arc::new(SystemClock),
+            orders.clone(),
+        )
+        .await
+        .expect("the modules start");
         let router = App {
             modules: modules.clone(),
             resources: None,
@@ -174,8 +183,24 @@ impl TestApp {
             router,
             modules,
             mailbox,
+            orders,
             sent: Mutex::default(),
         }
+    }
+
+    /// Seed an order as if it were stored before totals were bounded.
+    pub async fn seed_order(&self, customer: &TestUser, total_cents: i64) -> Uuid {
+        let id = OrderId::generate();
+        let order = Order::restore(
+            id,
+            CustomerId::from_uuid(customer.uuid()),
+            total_cents,
+            OrderStatus::Placed,
+            Utc::now(),
+            None,
+        );
+        self.orders.insert(&order).await.expect("seed order");
+        id.as_uuid()
     }
 
     pub async fn get(&self, uri: &str) -> TestResponse {
