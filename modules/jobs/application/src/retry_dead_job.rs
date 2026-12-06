@@ -143,6 +143,7 @@ mod tests {
             jobs.dead.clone(),
             JobCatalog::new([crate::testing::SEND_RECEIPT]).unwrap(),
             Arc::new(kernel::FixedClock(at(60))),
+            chrono::TimeDelta::days(90),
         )
         .retry_dead_job;
 

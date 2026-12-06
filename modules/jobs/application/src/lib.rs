@@ -1,9 +1,12 @@
 //! Jobs use cases, one file each. [`EnqueueJob`] is the jobs module's side
 //! of `kernel::Jobs`. [`ClaimJobs`] and [`FinishJob`] are what the server's
-//! worker runs each try with. The rest is what admins do with dead jobs.
+//! worker runs each try with. The rest is what admins do with dead jobs,
+//! and [`DeleteOldDeadJobs`], which `server` runs to forget those that no
+//! admin acted on.
 
 mod claim_jobs;
 mod delete_dead_job;
+mod delete_old_dead_jobs;
 mod enqueue_job;
 mod finish_job;
 mod get_dead_job;
@@ -13,11 +16,13 @@ mod view;
 
 use std::sync::Arc;
 
+use chrono::TimeDelta;
 use jobs_domain::{DeadJobRepository, JobCatalog, JobQueue};
 use kernel::{Authorizer, Clock};
 
 pub use claim_jobs::{Claim, ClaimJobs, LEASE_GRACE};
 pub use delete_dead_job::DeleteDeadJob;
+pub use delete_old_dead_jobs::DeleteOldDeadJobs;
 pub use enqueue_job::EnqueueJob;
 pub use finish_job::{FinishJob, Outcome};
 pub use get_dead_job::GetDeadJob;
@@ -36,6 +41,7 @@ pub struct JobsUseCases {
     pub get_dead_job: GetDeadJob,
     pub retry_dead_job: RetryDeadJob,
     pub delete_dead_job: DeleteDeadJob,
+    pub delete_old_dead_jobs: DeleteOldDeadJobs,
     /// Every kind of job the modules declare.
     pub catalog: Arc<JobCatalog>,
 }
@@ -44,13 +50,16 @@ impl JobsUseCases {
     /// `authorizer` decides what each caller may do with dead jobs: the
     /// access module's, in the server. `queue` is where jobs wait, and
     /// `dead` where those that die are kept, which may be another store.
-    /// `catalog` holds every kind of job the modules declare.
+    /// `catalog` holds every kind of job the modules declare, and
+    /// `dead_retention` is how long a dead job waits for an admin before it
+    /// is forgotten.
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
         queue: Arc<dyn JobQueue>,
         dead: Arc<dyn DeadJobRepository>,
         catalog: JobCatalog,
         clock: Arc<dyn Clock>,
+        dead_retention: TimeDelta,
     ) -> Self {
         let catalog = Arc::new(catalog);
         Self {
@@ -64,9 +73,10 @@ impl JobsUseCases {
                 queue,
                 dead.clone(),
                 catalog.clone(),
-                clock,
+                clock.clone(),
             ),
-            delete_dead_job: DeleteDeadJob::new(authorizer, dead),
+            delete_dead_job: DeleteDeadJob::new(authorizer, dead.clone()),
+            delete_old_dead_jobs: DeleteOldDeadJobs::new(dead, clock, dead_retention),
             catalog,
         }
     }
@@ -80,7 +90,7 @@ impl JobsUseCases {
 mod testing {
     use std::{sync::Arc, time::Duration};
 
-    use chrono::{DateTime, Utc};
+    use chrono::{DateTime, TimeDelta, Utc};
     use jobs_domain::JobCatalog;
     use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue};
     use kernel::{
@@ -143,6 +153,7 @@ mod testing {
                 self.dead.clone(),
                 JobCatalog::new(kinds.iter().copied()).unwrap(),
                 Arc::new(FixedClock(now)),
+                TimeDelta::days(90),
             )
         }
 

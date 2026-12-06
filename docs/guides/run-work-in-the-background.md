@@ -210,7 +210,7 @@ Jobs are not moved from one queue to another. To switch:
 
 ## When a job dies
 
-It is kept, with its payload, how many times it was tried, and its last error and causes. Admins see the jobs that died and act on them; nobody else does unless a policy allows it, since payloads can name people:
+It is kept, with its payload, how many times it was tried, and its last error and causes, for `JOBS_DEAD_RETENTION_DAYS` (90 days by default): then it is deleted, unless an admin retried or deleted it first ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)). A job that died again since a retry counts from its latest death. Admins see the jobs that died and act on them; nobody else does unless a policy allows it, since payloads can name people:
 
 | Method | Path | |
 | --- | --- | --- |

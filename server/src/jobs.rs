@@ -421,6 +421,7 @@ mod tests {
             Arc::new(InMemoryDeadJobRepository::default()),
             JobCatalog::new([WORKS, SLOW, PANICS]).unwrap(),
             Arc::new(SystemClock),
+            chrono::TimeDelta::days(90),
         );
         let counted = Arc::new(Counted::default());
         let mut handlers = Handlers::default();
@@ -510,6 +511,7 @@ mod tests {
                 dead.clone(),
                 JobCatalog::new(kinds.iter().copied()).unwrap(),
                 Arc::new(FixedClock(at)),
+                chrono::TimeDelta::days(90),
             );
             let mut handlers = Handlers::default();
             let handlers_of = kinds
