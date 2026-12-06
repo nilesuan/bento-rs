@@ -50,7 +50,7 @@ The local commands are in the [README](../../README.md) and [testing](../testing
 | Command ([`main.rs`](../../server/src/main.rs)) | Container ([C4](c4.md)) | What it does |
 |---|---|---|
 | `bento`, or `bento serve` | C-SERVE | Serves the API and the probes, and runs the workers unless `APP_RUN_WORKERS=false` |
-| `bento work` | C-WORK | Runs the job and email workers. With `APP_HEALTH_PORT`, answers the probes on that port, and nothing else |
+| `bento work` | C-WORK | Runs the background workers: jobs, email, and the sweep of old rows. With `APP_HEALTH_PORT`, answers the probes on that port, and nothing else |
 | `bento migrate` | C-CLI | Applies pending migrations |
 | `bento grant-role <email> <role>` | C-CLI | Gives a user a role: how the first admin is made |
 | `bento attach-policy` or `detach-policy <role> <policy>` | C-CLI | Repairs a lockout |
