@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use access_domain::{
     KnownPrincipals, PolicyName, PolicyRepository, Principal,
-    authorization::{ATTACH_USER_POLICY, POLICY_NAME},
+    authorization::{self, ATTACH_USER_POLICY, POLICY_NAME},
 };
-use kernel::{Actor, AppError, Authorizer, Clock};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 
 use crate::lookup::{existing_policy, known_principal};
 
@@ -53,9 +53,22 @@ impl AttachUserPolicy {
         let policy = PolicyName::parse(policy)?;
         existing_policy(self.policies.as_ref(), &policy).await?;
         known_principal(self.principals.as_ref(), principal).await?;
-        self.policies
-            .attach_to(principal.id(), &policy, self.clock.now())
-            .await
+        let change = Change::new(
+            actor,
+            ATTACH_USER_POLICY,
+            principal.resource(),
+            self.clock.now(),
+        )
+        .related(authorization::policy(policy.as_str()))
+        .principal(principal.id());
+        if self
+            .policies
+            .attach_to(principal.id(), &policy, &change)
+            .await?
+        {
+            change.trace();
+        }
+        Ok(())
     }
 }
 

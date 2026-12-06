@@ -6,7 +6,11 @@
 //! kernel = { workspace = true, features = ["testing"] }
 //! ```
 
-use std::sync::{Mutex, PoisonError};
+use std::{
+    cell::RefCell,
+    fmt,
+    sync::{Mutex, Once, PoisonError},
+};
 
 use async_trait::async_trait;
 
@@ -196,6 +200,119 @@ impl UserEraser for FakeUserEraser {
             return Err(AppError::internal("the store does not answer"));
         }
         Ok(())
+    }
+}
+
+/// Catches the `change recorded` events that [`Change::trace`](crate::Change::trace)
+/// emits on this thread while it is held, for tests that check what a use
+/// case logged. A `#[tokio::test]` runs on one thread, so it catches what
+/// the use cases it awaits log, and nothing from the tests beside it.
+///
+/// The first one makes itself the test binary's global subscriber.
+/// `tracing` asks whether anyone listens at a call site once, and keeps the
+/// answer for every thread, asking the subscriber of the thread that
+/// reaches it first: a subscriber set on one thread only would lose the
+/// event whenever another test got there first.
+pub struct TracedChanges(());
+
+thread_local! {
+    /// The actions caught on this thread, while a [`TracedChanges`] is held.
+    static CAUGHT: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+impl TracedChanges {
+    /// Starts catching them on this thread.
+    ///
+    /// # Panics
+    ///
+    /// If something else in the test binary set a global subscriber.
+    #[must_use]
+    pub fn start() -> Self {
+        static SUBSCRIBED: Once = Once::new();
+        SUBSCRIBED.call_once(|| {
+            tracing::subscriber::set_global_default(ChangeEvents)
+                .expect("no other global subscriber in a test binary that uses TracedChanges");
+            // A call site reached while it was being set asked no one.
+            tracing::callsite::rebuild_interest_cache();
+        });
+        CAUGHT.with_borrow_mut(|caught| *caught = Some(Vec::new()));
+        Self(())
+    }
+
+    /// The action of each one caught so far, oldest first.
+    pub fn actions(&self) -> Vec<String> {
+        CAUGHT.with_borrow(|caught| caught.clone().unwrap_or_default())
+    }
+}
+
+impl Drop for TracedChanges {
+    fn drop(&mut self) {
+        CAUGHT.with_borrow_mut(|caught| *caught = None);
+    }
+}
+
+/// Where [`Change::trace`](crate::Change::trace) emits its event.
+const AUDIT: &str = "kernel::audit";
+
+/// Listens to `kernel::audit` alone, and keeps the action of each
+/// `change recorded` event on a thread that holds a [`TracedChanges`].
+struct ChangeEvents;
+
+impl tracing::Subscriber for ChangeEvents {
+    fn register_callsite(
+        &self,
+        metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        if self.enabled(metadata) {
+            tracing::subscriber::Interest::always()
+        } else {
+            tracing::subscriber::Interest::never()
+        }
+    }
+
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == AUDIT
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = EventFields::default();
+        event.record(&mut fields);
+        if let (Some("change recorded"), Some(action)) = (fields.message.as_deref(), fields.action)
+        {
+            CAUGHT.with_borrow_mut(|caught| {
+                if let Some(caught) = caught {
+                    caught.push(action);
+                }
+            });
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[derive(Default)]
+struct EventFields {
+    message: Option<String>,
+    action: Option<String>,
+}
+
+impl tracing::field::Visit for EventFields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        match field.name() {
+            "message" => self.message = Some(format!("{value:?}")),
+            "action" => self.action = Some(format!("{value:?}")),
+            _ => {}
+        }
     }
 }
 

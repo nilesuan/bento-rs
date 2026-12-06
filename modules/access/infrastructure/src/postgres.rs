@@ -1,20 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use access_domain::{
-    AccessError, CallerPolicies, GrantRepository, Group, GroupId, GroupName, GroupRepository,
-    Member, Policy, PolicyDocument, PolicyId, PolicyName, PolicyRepository, PolicySource, Role,
-    RoleId, RoleName, RoleRepository,
+    AccessError, CallerPolicies, ChangeLog, GrantRepository, Group, GroupId, GroupName,
+    GroupRepository, Member, Policy, PolicyDocument, PolicyId, PolicyName, PolicyRepository,
+    PolicySource, Role, RoleId, RoleName, RoleRepository,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use kernel::{AppError, Page, PageRequest, TimeAndId};
-use platform::database::{Database, push_page};
-use sqlx::{QueryBuilder, postgres::PgDatabaseError};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId};
+use platform::database::{Database, list_changes, push_page, record_change};
+use sqlx::{Postgres, QueryBuilder, Transaction, postgres::PgDatabaseError};
 use uuid::Uuid;
 
 /// The access ports backed by Postgres: [`PolicyRepository`],
-/// [`RoleRepository`], [`GroupRepository`] and [`PolicySource`] over the
-/// tables of the `access` schema.
+/// [`RoleRepository`], [`GroupRepository`], [`PolicySource`] and
+/// [`ChangeLog`] over the tables of the `access` schema.
+///
+/// Each write runs in a transaction that also saves its [`Change`] in
+/// `access.changes`, when it changed anything (ADR 0041).
 ///
 /// Each role, policy and group has a UUID primary key, and the tables that
 /// link them hold those ids (ADR 0028). The ports name them, as admins and
@@ -31,6 +34,28 @@ impl PgAccessStore {
     pub fn new(db: impl Into<Database>) -> Self {
         Self { db: db.into() }
     }
+
+    async fn begin(&self) -> Result<Transaction<'static, Postgres>, AppError> {
+        self.db.writer().begin().await.map_err(AppError::internal)
+    }
+}
+
+/// Where the module records its changes.
+const CHANGES: &str = "access.changes";
+
+/// Saves `change` in `tx` if the write changed anything, then commits: the
+/// write and its record are saved together, or neither is. Returns
+/// `changed`.
+async fn commit(
+    mut tx: Transaction<'_, Postgres>,
+    change: &Change,
+    changed: bool,
+) -> Result<bool, AppError> {
+    if changed {
+        record_change(&mut tx, CHANGES, change).await?;
+    }
+    tx.commit().await.map_err(AppError::internal)?;
+    Ok(changed)
 }
 
 #[derive(sqlx::FromRow)]
@@ -302,7 +327,8 @@ impl PolicyRepository for PgAccessStore {
         .transpose()
     }
 
-    async fn save(&self, policy: &Policy) -> Result<(), AppError> {
+    async fn save(&self, policy: &Policy, change: &Change) -> Result<(), AppError> {
+        let mut tx = self.begin().await?;
         let saved_rows = sqlx::query(
             "INSERT INTO access.policies \
                  (id, name, description, document, built_in, created_at, updated_at) \
@@ -321,15 +347,21 @@ impl PolicyRepository for PgAccessStore {
         .bind(policy.is_built_in())
         .bind(policy.created_at())
         .bind(policy.updated_at())
-        .execute(self.db.writer())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?
         .rows_affected();
-        saved(saved_rows)
+        saved(saved_rows)?;
+        commit(tx, change, true).await.map(drop)
     }
 
-    async fn install(&self, policy: &Policy, roles: &[RoleName]) -> Result<(), AppError> {
-        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+    async fn install(
+        &self,
+        policy: &Policy,
+        roles: &[RoleName],
+        change: &Change,
+    ) -> Result<(), AppError> {
+        let mut tx = self.begin().await?;
         sqlx::query(
             "INSERT INTO access.policies \
                  (id, name, description, document, built_in, created_at, updated_at) \
@@ -353,18 +385,19 @@ impl PolicyRepository for PgAccessStore {
             ))
             .bind(role.as_str())
             .bind(policy.id().as_uuid())
-            .bind(policy.created_at())
+            .bind(change.at)
             .execute(&mut *tx)
             .await
             .map_err(unknown)?;
         }
-        tx.commit().await.map_err(AppError::internal)
+        commit(tx, change, true).await.map(drop)
     }
 
-    async fn delete(&self, name: &PolicyName) -> Result<(), AppError> {
-        sqlx::query("DELETE FROM access.policies WHERE name = $1")
+    async fn delete(&self, name: &PolicyName, change: &Change) -> Result<bool, AppError> {
+        let mut tx = self.begin().await?;
+        let deleted = sqlx::query("DELETE FROM access.policies WHERE name = $1")
             .bind(name.as_str())
-            .execute(self.db.writer())
+            .execute(&mut *tx)
             .await
             .map_err(|err| {
                 // The only foreign keys that can stop it: an attachment.
@@ -377,11 +410,12 @@ impl PolicyRepository for PgAccessStore {
                     AppError::internal(err)
                 }
             })?;
-        Ok(())
+        commit(tx, change, deleted.rows_affected() > 0).await
     }
 
-    async fn retire(&self, name: &PolicyName) -> Result<(), AppError> {
-        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+    async fn retire(&self, name: &PolicyName, change: &Change) -> Result<bool, AppError> {
+        let mut tx = self.begin().await?;
+        let mut retired = false;
         for statement in [
             concat!(
                 "DELETE FROM access.role_policies WHERE policy_id = ",
@@ -397,13 +431,16 @@ impl PolicyRepository for PgAccessStore {
             ),
             "DELETE FROM access.policies WHERE name = $1",
         ] {
-            sqlx::query(statement)
+            // The last statement's count says whether the policy was there.
+            retired = sqlx::query(statement)
                 .bind(name.as_str())
                 .execute(&mut *tx)
                 .await
-                .map_err(AppError::internal)?;
+                .map_err(AppError::internal)?
+                .rows_affected()
+                > 0;
         }
-        tx.commit().await.map_err(AppError::internal)
+        commit(tx, change, retired).await
     }
 
     async fn policies_of(&self, principal_id: Uuid) -> Result<Vec<Policy>, AppError> {
@@ -428,9 +465,10 @@ impl PolicyRepository for PgAccessStore {
         &self,
         principal_id: Uuid,
         policy: &PolicyName,
-        at: DateTime<Utc>,
-    ) -> Result<(), AppError> {
-        sqlx::query(concat!(
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.begin().await?;
+        let attached = sqlx::query(concat!(
             "INSERT INTO access.principal_policies (principal_id, policy_id, attached_at) \
              VALUES ($1, ",
             policy_id!(2),
@@ -438,24 +476,30 @@ impl PolicyRepository for PgAccessStore {
         ))
         .bind(principal_id)
         .bind(policy.as_str())
-        .bind(at)
-        .execute(self.db.writer())
+        .bind(change.at)
+        .execute(&mut *tx)
         .await
         .map_err(unknown)?;
-        Ok(())
+        commit(tx, change, attached.rows_affected() > 0).await
     }
 
-    async fn detach_from(&self, principal_id: Uuid, policy: &PolicyName) -> Result<(), AppError> {
-        sqlx::query(concat!(
+    async fn detach_from(
+        &self,
+        principal_id: Uuid,
+        policy: &PolicyName,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.begin().await?;
+        let detached = sqlx::query(concat!(
             "DELETE FROM access.principal_policies WHERE principal_id = $1 AND policy_id = ",
             policy_id!(2)
         ))
         .bind(principal_id)
         .bind(policy.as_str())
-        .execute(self.db.writer())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        Ok(())
+        commit(tx, change, detached.rows_affected() > 0).await
     }
 }
 
@@ -489,7 +533,8 @@ impl RoleRepository for PgAccessStore {
         .transpose()
     }
 
-    async fn save(&self, role: &Role) -> Result<(), AppError> {
+    async fn save(&self, role: &Role, change: &Change) -> Result<(), AppError> {
+        let mut tx = self.begin().await?;
         let saved_rows = sqlx::query(
             "INSERT INTO access.roles (id, name, description, built_in) VALUES ($1, $2, $3, $4) \
              ON CONFLICT (name) DO UPDATE SET \
@@ -500,20 +545,21 @@ impl RoleRepository for PgAccessStore {
         .bind(role.name().as_str())
         .bind(role.description())
         .bind(role.is_built_in())
-        .execute(self.db.writer())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?
         .rows_affected();
-        saved(saved_rows)
+        saved(saved_rows)?;
+        commit(tx, change, true).await.map(drop)
     }
 
     async fn install(
         &self,
         role: &Role,
         policies: &[PolicyName],
-        at: DateTime<Utc>,
+        change: &Change,
     ) -> Result<(), AppError> {
-        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        let mut tx = self.begin().await?;
         let saved_rows = sqlx::query(
             "INSERT INTO access.roles (id, name, description, built_in) VALUES ($1, $2, $3, $4) \
              ON CONFLICT (name) DO UPDATE SET \
@@ -537,32 +583,34 @@ impl RoleRepository for PgAccessStore {
             ))
             .bind(role.id().as_uuid())
             .bind(policy.as_str())
-            .bind(at)
+            .bind(change.at)
             .execute(&mut *tx)
             .await
             .map_err(unknown)?;
         }
-        tx.commit().await.map_err(AppError::internal)
+        commit(tx, change, true).await.map(drop)
     }
 
-    async fn delete(&self, name: &RoleName) -> Result<(), AppError> {
+    async fn delete(&self, name: &RoleName, change: &Change) -> Result<bool, AppError> {
+        let mut tx = self.begin().await?;
         // Attachments and assignments, to principals and groups, go with it
         // (ON DELETE CASCADE).
-        sqlx::query("DELETE FROM access.roles WHERE name = $1")
+        let deleted = sqlx::query("DELETE FROM access.roles WHERE name = $1")
             .bind(name.as_str())
-            .execute(self.db.writer())
+            .execute(&mut *tx)
             .await
             .map_err(AppError::internal)?;
-        Ok(())
+        commit(tx, change, deleted.rows_affected() > 0).await
     }
 
     async fn attach(
         &self,
         role: &RoleName,
         policy: &PolicyName,
-        at: DateTime<Utc>,
-    ) -> Result<(), AppError> {
-        sqlx::query(concat!(
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.begin().await?;
+        let attached = sqlx::query(concat!(
             "INSERT INTO access.role_policies (role_id, policy_id, attached_at) VALUES (",
             role_id!(1),
             ", ",
@@ -571,15 +619,21 @@ impl RoleRepository for PgAccessStore {
         ))
         .bind(role.as_str())
         .bind(policy.as_str())
-        .bind(at)
-        .execute(self.db.writer())
+        .bind(change.at)
+        .execute(&mut *tx)
         .await
         .map_err(unknown)?;
-        Ok(())
+        commit(tx, change, attached.rows_affected() > 0).await
     }
 
-    async fn detach(&self, role: &RoleName, policy: &PolicyName) -> Result<(), AppError> {
-        sqlx::query(concat!(
+    async fn detach(
+        &self,
+        role: &RoleName,
+        policy: &PolicyName,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.begin().await?;
+        let detached = sqlx::query(concat!(
             "DELETE FROM access.role_policies WHERE role_id = ",
             role_id!(1),
             " AND policy_id = ",
@@ -587,10 +641,10 @@ impl RoleRepository for PgAccessStore {
         ))
         .bind(role.as_str())
         .bind(policy.as_str())
-        .execute(self.db.writer())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        Ok(())
+        commit(tx, change, detached.rows_affected() > 0).await
     }
 
     async fn roles_of(&self, principal_id: Uuid) -> Result<Vec<Role>, AppError> {
@@ -615,9 +669,10 @@ impl RoleRepository for PgAccessStore {
         &self,
         principal_id: Uuid,
         role: &RoleName,
-        at: DateTime<Utc>,
-    ) -> Result<(), AppError> {
-        sqlx::query(concat!(
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.begin().await?;
+        let assigned = sqlx::query(concat!(
             "INSERT INTO access.role_assignments (principal_id, role_id, assigned_at) \
              VALUES ($1, ",
             role_id!(2),
@@ -625,24 +680,30 @@ impl RoleRepository for PgAccessStore {
         ))
         .bind(principal_id)
         .bind(role.as_str())
-        .bind(at)
-        .execute(self.db.writer())
+        .bind(change.at)
+        .execute(&mut *tx)
         .await
         .map_err(unknown)?;
-        Ok(())
+        commit(tx, change, assigned.rows_affected() > 0).await
     }
 
-    async fn revoke(&self, principal_id: Uuid, role: &RoleName) -> Result<(), AppError> {
-        sqlx::query(concat!(
+    async fn revoke(
+        &self,
+        principal_id: Uuid,
+        role: &RoleName,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.begin().await?;
+        let revoked = sqlx::query(concat!(
             "DELETE FROM access.role_assignments WHERE principal_id = $1 AND role_id = ",
             role_id!(2)
         ))
         .bind(principal_id)
         .bind(role.as_str())
-        .execute(self.db.writer())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        Ok(())
+        commit(tx, change, revoked.rows_affected() > 0).await
     }
 }
 
@@ -676,7 +737,8 @@ impl GroupRepository for PgAccessStore {
         .transpose()
     }
 
-    async fn save(&self, group: &Group) -> Result<(), AppError> {
+    async fn save(&self, group: &Group, change: &Change) -> Result<(), AppError> {
+        let mut tx = self.begin().await?;
         let saved_rows = sqlx::query(
             "INSERT INTO access.groups (id, name, description) VALUES ($1, $2, $3) \
              ON CONFLICT (name) DO UPDATE SET description = EXCLUDED.description \
@@ -685,30 +747,33 @@ impl GroupRepository for PgAccessStore {
         .bind(group.id().as_uuid())
         .bind(group.name().as_str())
         .bind(group.description())
-        .execute(self.db.writer())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?
         .rows_affected();
-        saved(saved_rows)
+        saved(saved_rows)?;
+        commit(tx, change, true).await.map(drop)
     }
 
-    async fn delete(&self, name: &GroupName) -> Result<(), AppError> {
+    async fn delete(&self, name: &GroupName, change: &Change) -> Result<bool, AppError> {
+        let mut tx = self.begin().await?;
         // Members, roles and policies go with it (ON DELETE CASCADE).
-        sqlx::query("DELETE FROM access.groups WHERE name = $1")
+        let deleted = sqlx::query("DELETE FROM access.groups WHERE name = $1")
             .bind(name.as_str())
-            .execute(self.db.writer())
+            .execute(&mut *tx)
             .await
             .map_err(AppError::internal)?;
-        Ok(())
+        commit(tx, change, deleted.rows_affected() > 0).await
     }
 
     async fn assign_role(
         &self,
         group: &GroupName,
         role: &RoleName,
-        at: DateTime<Utc>,
-    ) -> Result<(), AppError> {
-        sqlx::query(concat!(
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.begin().await?;
+        let assigned = sqlx::query(concat!(
             "INSERT INTO access.group_roles (group_id, role_id, assigned_at) VALUES (",
             group_id!(1),
             ", ",
@@ -717,15 +782,21 @@ impl GroupRepository for PgAccessStore {
         ))
         .bind(group.as_str())
         .bind(role.as_str())
-        .bind(at)
-        .execute(self.db.writer())
+        .bind(change.at)
+        .execute(&mut *tx)
         .await
         .map_err(unknown)?;
-        Ok(())
+        commit(tx, change, assigned.rows_affected() > 0).await
     }
 
-    async fn revoke_role(&self, group: &GroupName, role: &RoleName) -> Result<(), AppError> {
-        sqlx::query(concat!(
+    async fn revoke_role(
+        &self,
+        group: &GroupName,
+        role: &RoleName,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.begin().await?;
+        let revoked = sqlx::query(concat!(
             "DELETE FROM access.group_roles WHERE group_id = ",
             group_id!(1),
             " AND role_id = ",
@@ -733,19 +804,20 @@ impl GroupRepository for PgAccessStore {
         ))
         .bind(group.as_str())
         .bind(role.as_str())
-        .execute(self.db.writer())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        Ok(())
+        commit(tx, change, revoked.rows_affected() > 0).await
     }
 
     async fn attach_policy(
         &self,
         group: &GroupName,
         policy: &PolicyName,
-        at: DateTime<Utc>,
-    ) -> Result<(), AppError> {
-        sqlx::query(concat!(
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.begin().await?;
+        let attached = sqlx::query(concat!(
             "INSERT INTO access.group_policies (group_id, policy_id, attached_at) VALUES (",
             group_id!(1),
             ", ",
@@ -754,15 +826,21 @@ impl GroupRepository for PgAccessStore {
         ))
         .bind(group.as_str())
         .bind(policy.as_str())
-        .bind(at)
-        .execute(self.db.writer())
+        .bind(change.at)
+        .execute(&mut *tx)
         .await
         .map_err(unknown)?;
-        Ok(())
+        commit(tx, change, attached.rows_affected() > 0).await
     }
 
-    async fn detach_policy(&self, group: &GroupName, policy: &PolicyName) -> Result<(), AppError> {
-        sqlx::query(concat!(
+    async fn detach_policy(
+        &self,
+        group: &GroupName,
+        policy: &PolicyName,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.begin().await?;
+        let detached = sqlx::query(concat!(
             "DELETE FROM access.group_policies WHERE group_id = ",
             group_id!(1),
             " AND policy_id = ",
@@ -770,44 +848,51 @@ impl GroupRepository for PgAccessStore {
         ))
         .bind(group.as_str())
         .bind(policy.as_str())
-        .execute(self.db.writer())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        Ok(())
+        commit(tx, change, detached.rows_affected() > 0).await
     }
 
     async fn add_member(
         &self,
         group: &GroupName,
         principal_id: Uuid,
-        at: DateTime<Utc>,
-    ) -> Result<(), AppError> {
-        sqlx::query(concat!(
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.begin().await?;
+        let added = sqlx::query(concat!(
             "INSERT INTO access.group_members (group_id, principal_id, added_at) VALUES (",
             group_id!(1),
             ", $2, $3) ON CONFLICT DO NOTHING"
         ))
         .bind(group.as_str())
         .bind(principal_id)
-        .bind(at)
-        .execute(self.db.writer())
+        .bind(change.at)
+        .execute(&mut *tx)
         .await
         .map_err(unknown)?;
-        Ok(())
+        commit(tx, change, added.rows_affected() > 0).await
     }
 
-    async fn remove_member(&self, group: &GroupName, principal_id: Uuid) -> Result<(), AppError> {
-        sqlx::query(concat!(
+    async fn remove_member(
+        &self,
+        group: &GroupName,
+        principal_id: Uuid,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.begin().await?;
+        let removed = sqlx::query(concat!(
             "DELETE FROM access.group_members WHERE group_id = ",
             group_id!(1),
             " AND principal_id = $2"
         ))
         .bind(group.as_str())
         .bind(principal_id)
-        .execute(self.db.writer())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        Ok(())
+        commit(tx, change, removed.rows_affected() > 0).await
     }
 
     // From the reader: a list may lag a moment behind the writes.
@@ -856,21 +941,35 @@ impl GroupRepository for PgAccessStore {
 }
 
 #[async_trait]
+impl ChangeLog for PgAccessStore {
+    // From the reader: a list may lag a moment behind the writes.
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError> {
+        list_changes(self.db.reader(), CHANGES, filter, &page).await
+    }
+}
+
+#[async_trait]
 impl GrantRepository for PgAccessStore {
-    async fn forget(&self, principal_id: Uuid) -> Result<(), AppError> {
-        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+    async fn forget(&self, principal_id: Uuid, change: &Change) -> Result<bool, AppError> {
+        let mut tx = self.begin().await?;
+        let mut removed = 0;
         for statement in [
             "DELETE FROM access.role_assignments WHERE principal_id = $1",
             "DELETE FROM access.group_members WHERE principal_id = $1",
             "DELETE FROM access.principal_policies WHERE principal_id = $1",
         ] {
-            sqlx::query(statement)
+            removed += sqlx::query(statement)
                 .bind(principal_id)
                 .execute(&mut *tx)
                 .await
-                .map_err(AppError::internal)?;
+                .map_err(AppError::internal)?
+                .rows_affected();
         }
-        tx.commit().await.map_err(AppError::internal)
+        commit(tx, change, removed > 0).await
     }
 }
 

@@ -3,6 +3,7 @@
 //! one module per area keeps linking fast.
 
 mod access;
+mod changes;
 mod cors;
 mod erasure;
 mod features;

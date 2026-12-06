@@ -3,12 +3,12 @@
 //! database (ignored by default; see
 //! `modules/users/infrastructure/tests/contract.rs`).
 
-use chrono::TimeDelta;
+use chrono::{DateTime, TimeDelta, Utc};
 use identity_domain::{
-    ClientSecret, ClientSecretRepository, Credential, CredentialRepository, ExternalIdentity,
-    ExternalIdentityRepository, OneTimeToken, OneTimeTokenRepository, PasswordHash, RefreshToken,
-    RefreshTokenRepository, RefreshTokenState, SecretToken, ServiceAccount,
-    ServiceAccountRepository, SessionId, TokenPurpose,
+    ChangeLog, ClientSecret, ClientSecretRepository, Credential, CredentialRepository,
+    ExternalIdentity, ExternalIdentityRepository, OneTimeToken, OneTimeTokenRepository,
+    PasswordHash, RefreshToken, RefreshTokenRepository, RefreshTokenState, Revocation, SecretToken,
+    ServiceAccount, ServiceAccountRepository, SessionId, TokenPurpose,
 };
 use identity_infrastructure::{
     InMemoryCredentialRepository, InMemoryExternalIdentityRepository,
@@ -16,7 +16,7 @@ use identity_infrastructure::{
     PgCredentialRepository, PgExternalIdentityRepository, PgOneTimeTokenRepository,
     PgRefreshTokenRepository, PgServiceAccountStore,
 };
-use kernel::{Clock, PageRequest, SystemClock};
+use kernel::{Action, Actor, Change, ChangeFilter, Clock, PageRequest, SystemClock};
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -431,10 +431,33 @@ async fn unlinking_an_account_frees_its_identities(store: &dyn ExternalIdentityR
     );
 }
 
-/// The two ports of the service-account store, which both adapters
+/// The three ports of the service-account store, which both adapters
 /// implement on one store.
-trait ServiceAccountStore: ServiceAccountRepository + ClientSecretRepository {}
-impl<T: ServiceAccountRepository + ClientSecretRepository> ServiceAccountStore for T {}
+trait ServiceAccountStore: ServiceAccountRepository + ClientSecretRepository + ChangeLog {}
+impl<T: ServiceAccountRepository + ClientSecretRepository + ChangeLog> ServiceAccountStore for T {}
+
+/// The record of a change that a check makes, as the system, at `time`.
+fn change_at(time: DateTime<Utc>) -> Change {
+    Change::new(
+        &Actor::system(),
+        Action::new("identity:Test"),
+        "urn:bento::identity:test/*",
+        time,
+    )
+}
+
+/// The record of a change that a check makes now.
+fn change() -> Change {
+    change_at(SystemClock.now())
+}
+
+/// Every change that `filter` lists, the newest first.
+async fn recorded(store: &dyn ServiceAccountStore, filter: &ChangeFilter) -> Vec<Change> {
+    ChangeLog::list(store, filter, PageRequest::first(100).expect("a page"))
+        .await
+        .expect("the changes")
+        .into_items()
+}
 
 async fn service_accounts_are_kept_listed_and_deleted(store: &dyn ServiceAccountStore) {
     let now = SystemClock.now();
@@ -452,11 +475,11 @@ async fn service_accounts_are_kept_listed_and_deleted(store: &dyn ServiceAccount
         account("crm_sync", 2),
     );
     for created in [&oldest, &middle, &newest] {
-        ServiceAccountRepository::insert(store, created)
+        ServiceAccountRepository::insert(store, created, &change())
             .await
             .expect("insert");
     }
-    let taken = ServiceAccountRepository::insert(store, &account("etl", 3)).await;
+    let taken = ServiceAccountRepository::insert(store, &account("etl", 3), &change()).await;
     assert_eq!(
         taken.expect_err("the name is taken").code(),
         "identity.service_account_name_taken"
@@ -468,8 +491,7 @@ async fn service_accounts_are_kept_listed_and_deleted(store: &dyn ServiceAccount
     );
     assert_eq!(store.find(Uuid::now_v7()).await.expect("find"), None);
 
-    let first = store
-        .list(PageRequest::first(2).expect("a valid page"))
+    let first = ServiceAccountRepository::list(store, PageRequest::first(2).expect("a valid page"))
         .await
         .expect("list");
     assert_eq!(
@@ -478,12 +500,19 @@ async fn service_accounts_are_kept_listed_and_deleted(store: &dyn ServiceAccount
         "newest first"
     );
     let next = PageRequest::after(first.next_cursor().expect("more").clone(), 2);
-    let rest = store.list(next.expect("a valid page")).await.expect("list");
+    let rest = ServiceAccountRepository::list(store, next.expect("a valid page"))
+        .await
+        .expect("list");
     assert_eq!(rest.items(), [oldest]);
     assert!(!rest.has_next());
 
-    assert!(store.delete(middle.id()).await.expect("delete"));
-    assert!(!store.delete(middle.id()).await.expect("delete again"));
+    assert!(store.delete(middle.id(), &change()).await.expect("delete"));
+    assert!(
+        !store
+            .delete(middle.id(), &change())
+            .await
+            .expect("delete again")
+    );
     assert_eq!(store.find(middle.id()).await.expect("find"), None);
 }
 
@@ -492,7 +521,7 @@ async fn client_secrets_work_until_revoked_two_at_a_time(store: &dyn ServiceAcco
     let account = ServiceAccount::create("billing-worker", "", now).expect("a valid account");
     let other = ServiceAccount::create("crm-sync", "", now).expect("a valid account");
     for created in [&account, &other] {
-        ServiceAccountRepository::insert(store, created)
+        ServiceAccountRepository::insert(store, created, &change())
             .await
             .expect("insert the account");
     }
@@ -501,7 +530,9 @@ async fn client_secrets_work_until_revoked_two_at_a_time(store: &dyn ServiceAcco
             .expect("a valid secret")
             .0
     };
-    let add = |secret| async move { ClientSecretRepository::insert(store, &secret, now).await };
+    let add = |secret| async move {
+        ClientSecretRepository::insert(store, &secret, &change_at(now)).await
+    };
 
     // An expired secret neither works nor counts.
     let expired = issue(Some(1), now - TimeDelta::days(2));
@@ -525,23 +556,29 @@ async fn client_secrets_work_until_revoked_two_at_a_time(store: &dyn ServiceAcco
 
     // Only the account's own secrets are revoked, and the first revocation
     // stands.
-    let revoke = |owner, secret, at| store.revoke(owner, secret, at);
-    assert!(
-        !revoke(other.id(), first.id(), now)
+    let revoke = |owner, secret, at| async move {
+        store
+            .revoke(owner, secret, &change_at(at))
             .await
-            .expect("revoke another's")
+            .expect("revoke")
+    };
+    assert_eq!(
+        revoke(other.id(), first.id(), now).await,
+        Revocation::Unknown,
+        "another's"
     );
-    assert!(
-        !revoke(account.id(), Uuid::now_v7(), now)
-            .await
-            .expect("revoke none")
+    assert_eq!(
+        revoke(account.id(), Uuid::now_v7(), now).await,
+        Revocation::Unknown
     );
-    assert!(revoke(account.id(), first.id(), now).await.expect("revoke"));
+    assert_eq!(
+        revoke(account.id(), first.id(), now).await,
+        Revocation::Revoked
+    );
     let later = now + TimeDelta::hours(1);
-    assert!(
-        revoke(account.id(), first.id(), later)
-            .await
-            .expect("revoke again")
+    assert_eq!(
+        revoke(account.id(), first.id(), later).await,
+        Revocation::AlreadyRevoked
     );
     let revoked = store.find_by_hash(first.hash()).await.expect("find");
     assert_eq!(revoked.expect("kept").revoked_at(), Some(now));
@@ -567,14 +604,14 @@ async fn client_secrets_work_until_revoked_two_at_a_time(store: &dyn ServiceAcco
     let orphan = ClientSecret::issue(Uuid::now_v7(), None, now)
         .expect("a valid secret")
         .0;
-    let refused = ClientSecretRepository::insert(store, &orphan, now).await;
+    let refused = ClientSecretRepository::insert(store, &orphan, &change_at(now)).await;
     assert_eq!(
         refused.expect_err("no such account").code(),
         "identity.unknown_service_account"
     );
 
     store
-        .delete(account.id())
+        .delete(account.id(), &change())
         .await
         .expect("delete the account");
     assert_eq!(
@@ -584,13 +621,140 @@ async fn client_secrets_work_until_revoked_two_at_a_time(store: &dyn ServiceAcco
     );
 }
 
+/// A write and its record are saved together (ADR 0041): one that changes
+/// something records its change as given; one that changes nothing, or
+/// fails, records nothing; and one whose record cannot be saved does not
+/// happen. The records are listed the newest first, narrowed and paged.
+async fn a_write_and_its_record_are_saved_together(store: &dyn ServiceAccountStore) {
+    let now = SystemClock.now();
+    let admin = Uuid::now_v7();
+    let account = ServiceAccount::create("etl", "", now).expect("a valid account");
+    let id = account.id();
+    let (secret, _) = ClientSecret::issue(id, None, now).expect("a valid secret");
+    let resource = format!("urn:bento::identity:service-account/{id}");
+    let secret_urn = format!("urn:bento::identity:client-secret/{}", secret.id());
+    let made = |action: &'static str, seconds| {
+        Change::new(
+            &Actor::user(admin),
+            Action::new(action),
+            resource.as_str(),
+            now + TimeDelta::seconds(seconds),
+        )
+        .principal(id)
+    };
+    let created = made("identity:CreateServiceAccount", 0);
+    let issued = made("identity:CreateClientSecret", 1).related(secret_urn.as_str());
+    let revoked = made("identity:RevokeClientSecret", 2).related(secret_urn.as_str());
+    let deleted = made("identity:DeleteServiceAccount", 3);
+
+    ServiceAccountRepository::insert(store, &account, &created)
+        .await
+        .expect("insert");
+    let taken = ServiceAccount::create("etl", "", now).expect("a valid account");
+    ServiceAccountRepository::insert(store, &taken, &change())
+        .await
+        .expect_err("the name is taken");
+    let reused = ServiceAccount::create("crm", "", now).expect("a valid account");
+    let failed = ServiceAccountRepository::insert(store, &reused, &created)
+        .await
+        .expect_err("a record whose id is taken");
+    ClientSecretRepository::insert(store, &secret, &issued)
+        .await
+        .expect("insert the secret");
+    let unknown = store
+        .revoke(id, Uuid::now_v7(), &change())
+        .await
+        .expect("revoke none");
+    let revocation = store
+        .revoke(id, secret.id(), &revoked)
+        .await
+        .expect("revoke");
+    let again = store
+        .revoke(id, secret.id(), &change())
+        .await
+        .expect("revoke again");
+    assert!(store.delete(id, &deleted).await.expect("delete"));
+    assert!(
+        !store
+            .delete(id, &change())
+            .await
+            .expect("deleting a missing account changes nothing")
+    );
+
+    assert_eq!(failed.code(), "internal");
+    assert_eq!(
+        ServiceAccountRepository::find(store, reused.id())
+            .await
+            .expect("find"),
+        None,
+        "the write whose record failed was undone"
+    );
+    assert_eq!(
+        (unknown, revocation, again),
+        (
+            Revocation::Unknown,
+            Revocation::Revoked,
+            Revocation::AlreadyRevoked
+        )
+    );
+    let everything = recorded(store, &ChangeFilter::default()).await;
+    assert_eq!(
+        everything,
+        [
+            deleted.clone(),
+            revoked.clone(),
+            issued.clone(),
+            created.clone()
+        ],
+        "each record as given, the newest first, and nothing else"
+    );
+    let about_the_secret = ChangeFilter {
+        resource: Some(secret_urn),
+        ..ChangeFilter::default()
+    };
+    assert_eq!(
+        recorded(store, &about_the_secret).await,
+        [revoked.clone(), issued.clone()]
+    );
+    let by_someone_else = ChangeFilter {
+        actor: Some(Uuid::now_v7()),
+        principal: Some(id),
+        resource: None,
+    };
+    assert!(recorded(store, &by_someone_else).await.is_empty());
+    let first = ChangeLog::list(
+        store,
+        &ChangeFilter::default(),
+        PageRequest::first(3).expect("a page"),
+    )
+    .await
+    .expect("a page");
+    let rest = ChangeLog::list(
+        store,
+        &ChangeFilter::default(),
+        PageRequest::after(first.next_cursor().expect("more").clone(), 3).expect("a page"),
+    )
+    .await
+    .expect("a page");
+    let back = ChangeLog::list(
+        store,
+        &ChangeFilter::default(),
+        PageRequest::before(rest.previous_cursor().expect("before").clone(), 3).expect("a page"),
+    )
+    .await
+    .expect("a page");
+    assert_eq!(first.items(), [deleted, revoked, issued]);
+    assert_eq!(rest.items(), [created]);
+    assert_eq!(back, first, "the same page, cursors included");
+}
+
 async fn client_secrets_that_stopped_working_are_deleted_a_batch_at_a_time(
     store: &dyn ServiceAccountStore,
 ) {
     let now = SystemClock.now();
     let days_ago = |days| now - TimeDelta::days(days);
     let account = ServiceAccount::create("billing-worker", "", days_ago(100)).expect("valid");
-    ServiceAccountRepository::insert(store, &account)
+    ServiceAccountRepository::insert(store, &account, &change())
         .await
         .expect("insert the account");
     let account_id = account.id();
@@ -599,22 +763,24 @@ async fn client_secrets_that_stopped_working_are_deleted_a_batch_at_a_time(
         let secret = ClientSecret::issue(account_id, Some(days), issued_at)
             .expect("a valid secret")
             .0;
-        ClientSecretRepository::insert(store, &secret, issued_at)
+        ClientSecretRepository::insert(store, &secret, &change_at(issued_at))
             .await
             .expect("insert the secret");
         secret
     };
     let expired = add(1, days_ago(11)).await;
     let revoked = add(365, days_ago(60)).await;
-    assert!(
+    assert_eq!(
         store
-            .revoke(account.id(), revoked.id(), days_ago(5))
+            .revoke(account.id(), revoked.id(), &change_at(days_ago(5)))
             .await
-            .expect("revoke")
+            .expect("revoke"),
+        Revocation::Revoked
     );
     let lately = add(1, days_ago(2)).await;
     let working = add(90, now).await;
     let before = days_ago(3);
+    let records = recorded(store, &ChangeFilter::default()).await;
 
     assert_eq!(store.delete_stopped(before, 1).await.expect("delete"), 1);
     assert_eq!(
@@ -647,6 +813,11 @@ async fn client_secrets_that_stopped_working_are_deleted_a_batch_at_a_time(
     assert!(
         store.find(account.id()).await.expect("find").is_some(),
         "the account stays"
+    );
+    assert_eq!(
+        recorded(store, &ChangeFilter::default()).await,
+        records,
+        "the sweep records nothing, and the records of what it deleted stay"
     );
 }
 
@@ -724,6 +895,7 @@ mod service_accounts {
     kernel::contract_tests! {
         checks: [
             service_accounts_are_kept_listed_and_deleted,
+            a_write_and_its_record_are_saved_together,
             client_secrets_work_until_revoked_two_at_a_time,
             client_secrets_that_stopped_working_are_deleted_a_batch_at_a_time,
         ];

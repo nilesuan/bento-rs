@@ -34,10 +34,10 @@ pub use external::{ExternalClaims, ExternalIdentity};
 pub use one_time::{OneTimeToken, TokenPurpose};
 pub use password::{Password, PasswordHash};
 pub use ports::{
-    AccessClaims, AccessTokens, Account, ClientSecretRepository, CredentialRepository, EmailOutbox,
-    ExternalIdentityRepository, ExternalTokens, IdentityMailer, OneTimeTokenRepository,
-    OutgoingEmail, PasswordHasher, PrincipalGrants, RefreshTokenRepository, RevokedTokens,
-    ServiceAccountRepository, Subject, UserAccounts,
+    AccessClaims, AccessTokens, Account, ChangeLog, ClientSecretRepository, CredentialRepository,
+    EmailOutbox, ExternalIdentityRepository, ExternalTokens, IdentityMailer,
+    OneTimeTokenRepository, OutgoingEmail, PasswordHasher, PrincipalGrants, RefreshTokenRepository,
+    Revocation, RevokedTokens, ServiceAccountRepository, Subject, UserAccounts,
 };
 pub use service_account::{ClientSecret, ServiceAccount};
 pub use session::{RefreshToken, RefreshTokenState, SessionId};

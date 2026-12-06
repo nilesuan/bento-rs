@@ -19,6 +19,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 access-infrastructure.workspace = true
+kernel = { workspace = true, features = ["testing"] }
 tokio.workspace = true
 
 [lints]

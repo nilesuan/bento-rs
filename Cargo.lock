@@ -2919,6 +2919,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -6194,11 +6195,13 @@ version = "0.1.0"
 dependencies = [
  "async-graphql",
  "axum",
+ "chrono",
  "kernel",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -4,7 +4,7 @@ use access_domain::{
     AccessError, RoleName, RoleRepository,
     authorization::{self, DELETE_ROLE},
 };
-use kernel::{Actor, AppError, Authorizer};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 
 use crate::lookup::existing_role;
 
@@ -15,11 +15,20 @@ use crate::lookup::existing_role;
 pub struct DeleteRole {
     authorizer: Arc<dyn Authorizer>,
     roles: Arc<dyn RoleRepository>,
+    clock: Arc<dyn Clock>,
 }
 
 impl DeleteRole {
-    pub fn new(authorizer: Arc<dyn Authorizer>, roles: Arc<dyn RoleRepository>) -> Self {
-        Self { authorizer, roles }
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        roles: Arc<dyn RoleRepository>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            authorizer,
+            roles,
+            clock,
+        }
     }
 
     pub async fn execute(&self, actor: &Actor, name: &str) -> Result<(), AppError> {
@@ -33,7 +42,16 @@ impl DeleteRole {
         {
             return Err(AccessError::BuiltInRole.into());
         }
-        self.roles.delete(&name).await
+        let change = Change::new(
+            actor,
+            DELETE_ROLE,
+            authorization::role(name.as_str()),
+            self.clock.now(),
+        );
+        if self.roles.delete(&name, &change).await? {
+            change.trace();
+        }
+        Ok(())
     }
 }
 

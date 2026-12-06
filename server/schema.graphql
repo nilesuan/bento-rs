@@ -1,4 +1,78 @@
 """
+A change to who may do what: who made it, which action, on what, and
+when. Kept for good: nothing changes or deletes one.
+"""
+type Change {
+	id: UUID!
+	changedAt: DateTime!
+	actorKind: ChangeActorKind!
+	"""
+	The user or service account that made it: null for the system and
+	for anonymous callers.
+	"""
+	actorId: UUID
+	"""
+	The action, as policies name it: `access:AssignRole`.
+	"""
+	action: String!
+	"""
+	What it acted on: `urn:bento::access:role/admin`.
+	"""
+	resource: String!
+	"""
+	The other resource it linked or unlinked, if any: the policy attached
+	to a role, the client secret created.
+	"""
+	related: String
+	"""
+	The user or service account it gave something to or took something
+	from, if any.
+	"""
+	principalId: UUID
+}
+
+"""
+Who made a change: `USER`, `SERVICE_ACCOUNT`, `SYSTEM` (startup, or a
+command such as `bento grant-role`) or `ANONYMOUS`, the same in JSON and
+GraphQL.
+"""
+enum ChangeActorKind {
+	ANONYMOUS
+	USER
+	SERVICE_ACCOUNT
+	SYSTEM
+}
+
+type ChangeConnection {
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [ChangeEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [Change!]!
+}
+
+"""
+An edge in a connection.
+"""
+type ChangeEdge {
+	"""
+	The item at the end of the edge
+	"""
+	node: Change!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
+}
+
+"""
 A client secret, as it is known once handed over: when it expires and
 was last used. Never the secret, which is not kept.
 """
@@ -756,6 +830,13 @@ type Query {
 	"""
 	groupMembers(group: String!, first: Int, after: String, last: Int, before: String): GroupMemberConnection!
 	"""
+	Who changed policies, roles and groups, and what users and service
+	accounts hold, and when: the newest first, a page at a time, made by
+	`actor`, given to or taken from `principal`, or on or linking
+	`resource`, when given. Needs `access:ListChanges`.
+	"""
+	accessChanges(actor: UUID, principal: UUID, resource: String, first: Int, after: String, last: Int, before: String): ChangeConnection!
+	"""
 	The service accounts, the newest first, a page at a time: the
 	`first` ones (20, at most 100), created before the one `after`
 	names, or the `last` ones, created after the one `before` names.
@@ -773,6 +854,13 @@ type Query {
 	`identity:ListClientSecrets` on `urn:bento::identity:service-account/<id>`.
 	"""
 	clientSecrets(serviceAccountId: UUID!): [ClientSecret!]!
+	"""
+	Who created and deleted service accounts, and created and revoked
+	their client secrets, and when: the newest first, a page at a time,
+	made by `actor`, concerning the service account `principal`, or on
+	or making `resource`, when given. Needs `identity:ListChanges`.
+	"""
+	identityChanges(actor: UUID, principal: UUID, resource: String, first: Int, after: String, last: Int, before: String): ChangeConnection!
 	"""
 	Jobs that died, newest first, a page at a time: all of them, or those
 	of one `kind`, such as `files:DeleteContent` (`jobs:ListDeadJobs`).

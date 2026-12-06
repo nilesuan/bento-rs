@@ -1,0 +1,363 @@
+//! The records of who changed what callers may do, and when (ADR 0041), end
+//! to end: the access module's and the identity module's, over REST and
+//! GraphQL, for admins only.
+
+use axum::http::StatusCode;
+use serde_json::{Value, json};
+
+use crate::support::{TestApp, TestUser};
+
+/// Each record of a page, as `(actorKind, actorId, action, resource,
+/// related)`.
+fn records(items: &Value) -> Vec<(String, Value, String, String, Value)> {
+    items
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|change| {
+            (
+                change["actorKind"].as_str().expect("a kind").to_owned(),
+                change["actorId"].clone(),
+                change["action"].as_str().expect("an action").to_owned(),
+                change["resource"].as_str().expect("a resource").to_owned(),
+                change["related"].clone(),
+            )
+        })
+        .collect()
+}
+
+fn record(
+    kind: &str,
+    by: &TestUser,
+    action: &str,
+    resource: &str,
+    related: Option<&str>,
+) -> (String, Value, String, String, Value) {
+    (
+        kind.to_owned(),
+        json!(by.id),
+        action.to_owned(),
+        resource.to_owned(),
+        json!(related),
+    )
+}
+
+#[tokio::test]
+async fn admins_read_who_changed_access_and_when_over_rest() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let ada_urn = format!("urn:bento::users:user/{}", ada.id);
+    for (response, what) in [
+        (
+            app.put_as(&admin, &format!("/api/v1/users/{}/roles/support", ada.id))
+                .await,
+            "give a role",
+        ),
+        (
+            app.put_as(&admin, &format!("/api/v1/users/{}/roles/support", ada.id))
+                .await,
+            "give it again, which changes nothing",
+        ),
+        (
+            app.put_as(
+                &admin,
+                &format!("/api/v1/users/{}/policies/AccessReadOnlyAccess", ada.id),
+            )
+            .await,
+            "attach a policy",
+        ),
+        (
+            app.delete_as(&admin, &format!("/api/v1/users/{}/roles/support", ada.id))
+                .await,
+            "take the role away",
+        ),
+    ] {
+        assert_eq!(
+            response.status,
+            StatusCode::NO_CONTENT,
+            "{what}: {response:?}"
+        );
+    }
+
+    let by_admin = app
+        .get_as(
+            &admin,
+            &format!("/api/v1/access/changes?actor={}", admin.id),
+        )
+        .await;
+    assert_eq!(by_admin.status, StatusCode::OK, "{by_admin:?}");
+    assert_eq!(
+        records(&by_admin.body["items"]),
+        [
+            record(
+                "USER",
+                &admin,
+                "access:RevokeRole",
+                "urn:bento::access:role/support",
+                None
+            ),
+            record(
+                "USER",
+                &admin,
+                "access:AttachUserPolicy",
+                &ada_urn,
+                Some("urn:bento::access:policy/AccessReadOnlyAccess")
+            ),
+            record(
+                "USER",
+                &admin,
+                "access:AssignRole",
+                "urn:bento::access:role/support",
+                None
+            ),
+        ]
+    );
+    let latest = &by_admin.body["items"][0];
+    assert_eq!(latest["principalId"], json!(ada.id));
+    assert!(latest["changedAt"].is_string());
+    assert!(latest["id"].is_string());
+
+    // `bento grant-role`, as `app.admin` gives the role, acts as the system.
+    let given_to_admin = app
+        .get_as(
+            &admin,
+            &format!("/api/v1/access/changes?principal={}", admin.id),
+        )
+        .await;
+    assert_eq!(
+        records(&given_to_admin.body["items"]),
+        [(
+            "SYSTEM".to_owned(),
+            Value::Null,
+            "access:AssignRole".to_owned(),
+            "urn:bento::access:role/admin".to_owned(),
+            Value::Null
+        )]
+    );
+    let about_ada = app
+        .get_as(
+            &admin,
+            &format!("/api/v1/access/changes?resource={ada_urn}&limit=1"),
+        )
+        .await;
+    assert_eq!(records(&about_ada.body["items"]).len(), 1);
+    assert_eq!(about_ada.body["nextCursor"], Value::Null);
+
+    // A page at a time, the newest first, the built-ins installed at
+    // startup last.
+    let first = app.get_as(&admin, "/api/v1/access/changes?limit=2").await;
+    let next = first.body["nextCursor"].as_str().expect("more");
+    let second = app
+        .get_as(
+            &admin,
+            &format!("/api/v1/access/changes?limit=2&after={next}"),
+        )
+        .await;
+    assert_eq!(
+        records(&first.body["items"])[0].2,
+        "access:RevokeRole",
+        "the newest first"
+    );
+    assert_ne!(first.body["items"][1]["id"], second.body["items"][0]["id"]);
+
+    for (caller, status) in [
+        (Some(&ada), StatusCode::FORBIDDEN),
+        (None, StatusCode::UNAUTHORIZED),
+    ] {
+        let refused = match caller {
+            Some(user) => app.get_as(user, "/api/v1/access/changes").await,
+            None => app.get("/api/v1/access/changes").await,
+        };
+        assert_eq!(refused.status, status, "{refused:?}");
+    }
+    let bad = app
+        .get_as(&admin, "/api/v1/access/changes?actor=not-a-uuid")
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad:?}");
+    assert_eq!(bad.body["code"], "request.invalid_query");
+}
+
+#[tokio::test]
+async fn admins_read_who_managed_service_accounts_over_rest() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let created = app
+        .post_as(
+            &admin,
+            "/api/v1/service-accounts",
+            json!({ "name": "etl", "description": "" }),
+        )
+        .await;
+    let id = created.body["id"].as_str().expect("an id").to_owned();
+    let secret = app
+        .post_as(
+            &admin,
+            &format!("/api/v1/service-accounts/{id}/secrets"),
+            json!({}),
+        )
+        .await;
+    let secret_id = secret.body["id"].as_str().expect("an id").to_owned();
+    let revoked = app
+        .delete_as(
+            &admin,
+            &format!("/api/v1/service-accounts/{id}/secrets/{secret_id}"),
+        )
+        .await;
+    assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{revoked:?}");
+    let given = app
+        .put_as(
+            &admin,
+            &format!("/api/v1/service-accounts/{id}/roles/support"),
+        )
+        .await;
+    assert_eq!(given.status, StatusCode::NO_CONTENT, "{given:?}");
+    let deleted = app
+        .delete_as(&admin, &format!("/api/v1/service-accounts/{id}"))
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+
+    let changes = app.get_as(&admin, "/api/v1/identity/changes").await;
+    assert_eq!(changes.status, StatusCode::OK, "{changes:?}");
+    let account = format!("urn:bento::identity:service-account/{id}");
+    let client_secret = format!("urn:bento::identity:client-secret/{secret_id}");
+    assert_eq!(
+        records(&changes.body["items"]),
+        [
+            record(
+                "USER",
+                &admin,
+                "identity:DeleteServiceAccount",
+                &account,
+                None
+            ),
+            record(
+                "USER",
+                &admin,
+                "identity:RevokeClientSecret",
+                &account,
+                Some(&client_secret)
+            ),
+            record(
+                "USER",
+                &admin,
+                "identity:CreateClientSecret",
+                &account,
+                Some(&client_secret)
+            ),
+            record(
+                "USER",
+                &admin,
+                "identity:CreateServiceAccount",
+                &account,
+                None
+            ),
+        ]
+    );
+    assert!(
+        changes.body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .all(|change| change["principalId"] == json!(id)),
+        "{changes:?}"
+    );
+    let about_the_secret = app
+        .get_as(
+            &admin,
+            &format!("/api/v1/identity/changes?resource={client_secret}"),
+        )
+        .await;
+    assert_eq!(records(&about_the_secret.body["items"]).len(), 2);
+    let its_grants = app
+        .get_as(&admin, &format!("/api/v1/access/changes?principal={id}"))
+        .await;
+    assert_eq!(
+        records(&its_grants.body["items"]),
+        [
+            record(
+                "USER",
+                &admin,
+                "identity:DeleteServiceAccount",
+                &account,
+                None
+            ),
+            record(
+                "USER",
+                &admin,
+                "access:AssignRole",
+                "urn:bento::access:role/support",
+                None
+            ),
+        ],
+        "access records taking away what it was given"
+    );
+    let refused = app.get_as(&ada, "/api/v1/identity/changes").await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{refused:?}");
+}
+
+#[tokio::test]
+async fn admins_read_changes_over_graphql_too() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    app.graphql_as(
+        &admin,
+        "mutation($id: UUID!) { assignRole(userId: $id, role: \"support\") }",
+        json!({ "id": ada.id }),
+    )
+    .await;
+    app.graphql_as(
+        &admin,
+        "mutation { createServiceAccount(input: { name: \"etl\", description: \"\" }) { id } }",
+        json!({}),
+    )
+    .await;
+    let query = "query($actor: UUID) {
+        accessChanges(actor: $actor, first: 1) {
+            edges { node { actorKind actorId action resource principalId } }
+            pageInfo { hasNextPage }
+        }
+        identityChanges(actor: $actor) {
+            edges { node { actorKind action resource principalId } }
+        }
+    }";
+
+    let response = app
+        .graphql_as(&admin, query, json!({ "actor": admin.id }))
+        .await;
+
+    assert_eq!(response["errors"], Value::Null, "{response}");
+    assert_eq!(
+        response["data"]["accessChanges"]["edges"][0]["node"],
+        json!({
+            "actorKind": "USER",
+            "actorId": admin.id,
+            "action": "access:AssignRole",
+            "resource": "urn:bento::access:role/support",
+            "principalId": ada.id,
+        })
+    );
+    assert_eq!(
+        response["data"]["accessChanges"]["pageInfo"]["hasNextPage"], false,
+        "the admin made one change here"
+    );
+    let created = &response["data"]["identityChanges"]["edges"][0]["node"];
+    assert_eq!(created["action"], "identity:CreateServiceAccount");
+    assert_eq!(
+        created["resource"],
+        format!(
+            "urn:bento::identity:service-account/{}",
+            created["principalId"].as_str().expect("an id")
+        )
+    );
+
+    let refused = app.graphql_as(&ada, query, json!({})).await;
+    let errors = refused["errors"].as_array().expect("errors");
+    assert_eq!(errors.len(), 2, "{refused}");
+    for error in errors {
+        assert_eq!(error["extensions"]["code"], "FORBIDDEN", "{refused}");
+        assert_eq!(error["extensions"]["reason"], "authorization.denied");
+    }
+}
