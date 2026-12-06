@@ -8,6 +8,7 @@ mod erasure;
 mod features;
 mod files;
 mod graphql;
+mod http;
 mod identity;
 mod jobs;
 mod provider;
