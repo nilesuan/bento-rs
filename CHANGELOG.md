@@ -150,7 +150,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - `modules/identity/infrastructure/src/attempts.rs`, and its checks in `tests/contract.rs`;
   - the actor that `rest.rs`, `graphql.rs` and `oauth.rs` in `modules/identity/api/src` pass, and the 429 of `oauth.rs`;
   - `AttemptLimitsConfig` in `shared/platform/src/config.rs`, the `AUTH_LIMIT_*` lines of `.env.example`, `server/src/attempts.rs`, and in `server/src/modules.rs` the `attempts` of `Authentication::Builtin` and of `Adapters`, chosen with `attempt_limiter` and wrapped in `CountedAttempts`;
-  - then it runs `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema`, since the mutations' descriptions changed. (#PR)
+  - then it runs `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema`, since the mutations' descriptions changed. (#42)
 
 ### Required action
 
