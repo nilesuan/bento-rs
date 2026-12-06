@@ -1,4 +1,10 @@
-use std::sync::Arc;
+use std::{
+    future::{pending, poll_fn},
+    pin::pin,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
 
 use chrono::TimeDelta;
 use kernel::{AppError, Clock};
@@ -42,6 +48,9 @@ impl DeliverDueNotifications {
     /// long a batch may keep the worker.
     pub const LEASE: TimeDelta = TimeDelta::minutes(5);
 
+    /// Maximum time spent returning an untouched batch during shutdown.
+    pub const RETURN_TIMEOUT: Duration = Duration::from_secs(5);
+
     // Leave time for the outbox write after the send finishes or times out.
     const UPDATE_RESERVE: TimeDelta = TimeDelta::seconds(5);
 
@@ -58,17 +67,18 @@ impl DeliverDueNotifications {
     }
 
     pub async fn execute(&self) -> Result<DeliveryReport, AppError> {
-        self.execute_until(|| false).await
+        self.execute_until(|| false, |_| pending()).await
     }
 
-    /// As [`execute`](Self::execute), but stops between two emails once
-    /// `stop` says so: the email in hand is sent and its outcome saved, and
-    /// the rest of the batch is given back to the outbox, due at once, with
-    /// no try counted, even when that outcome cannot be saved. Told to stop
-    /// before it begins, it claims nothing. A worker told to stop thus
-    /// waits for one send at most, not for a batch, which may take up to
-    /// its lease.
-    pub async fn execute_until(&self, stop: impl Fn() -> bool) -> Result<DeliveryReport, AppError> {
+    /// Stops between emails when `stop` is true. The caller supplies a timer
+    /// that resolves after the given duration. It starts only when returning
+    /// untouched rows, and bounds the whole return phase. Rows still leased
+    /// when that phase stops can be retried once their leases expire.
+    pub async fn execute_until<F: Future<Output = ()>>(
+        &self,
+        stop: impl Fn() -> bool,
+        timer: impl FnOnce(Duration) -> F,
+    ) -> Result<DeliveryReport, AppError> {
         // As when the worker's poll and its stop come at once.
         if stop() {
             return Ok(DeliveryReport::default());
@@ -87,7 +97,7 @@ impl DeliverDueNotifications {
         let mut due = due.into_iter();
         while let Some(mut notification) = due.next() {
             if stop() {
-                self.give_back(std::iter::once(notification).chain(due))
+                self.give_back(std::iter::once(notification).chain(due), timer)
                     .await?;
                 break;
             }
@@ -119,7 +129,7 @@ impl DeliverDueNotifications {
                     // goes back even so, rather than wait for its lease; the
                     // email in hand was tried, so it keeps its own.
                     if stop()
-                        && let Err(also) = self.give_back(due).await
+                        && let Err(also) = self.give_back(due, timer).await
                     {
                         tracing::warn!(
                             error = ?also,
@@ -163,21 +173,31 @@ impl DeliverDueNotifications {
     /// Gives `notifications`, claimed and not tried, back to the outbox:
     /// each one's lease ends now, so it is due at once, and no try is
     /// counted. One whose lease has run out meanwhile is due already, and
-    /// is left as it is. It stops at the first update that fails, leaving
-    /// the rest to their lease: the outbox most likely cannot be reached
-    /// then, and each update may wait seconds for a connection, which a
-    /// stopping worker does not have.
-    async fn give_back(
+    /// is left as it is. It stops at the first failed update or when the
+    /// shared deadline expires, leaving the rest to their leases.
+    async fn give_back<F: Future<Output = ()>>(
         &self,
         notifications: impl Iterator<Item = Notification>,
+        timer: impl FnOnce(Duration) -> F,
     ) -> Result<(), AppError> {
+        let mut deadline = pin!(timer(Self::RETURN_TIMEOUT));
         let mut given_back = 0;
         for mut notification in notifications {
             let lease = notification.next_attempt_at();
             let now = self.clock.now();
             // A lease that ends now: due again at once.
             notification.lease(now);
-            if self.notifications.update(&notification, lease, now).await? {
+            let mut update = pin!(self.notifications.update(&notification, lease, now));
+            let released = poll_fn(|cx| {
+                if deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(AppError::internal(
+                        "timed out returning the notification batch",
+                    )));
+                }
+                update.as_mut().poll(cx)
+            })
+            .await?;
+            if released {
                 given_back += 1;
             }
         }
@@ -332,7 +352,10 @@ mod tests {
         );
 
         let report = deliver
-            .execute_until(|| stop.load(std::sync::atomic::Ordering::SeqCst))
+            .execute_until(
+                || stop.load(std::sync::atomic::Ordering::SeqCst),
+                tokio::time::sleep,
+            )
             .await
             .unwrap();
 
@@ -391,7 +414,10 @@ mod tests {
             Arc::new(SystemClock),
         );
 
-        let report = deliver.execute_until(|| true).await.unwrap();
+        let report = deliver
+            .execute_until(|| true, tokio::time::sleep)
+            .await
+            .unwrap();
 
         assert_eq!(report.attempted(), 0);
     }
@@ -400,7 +426,8 @@ mod tests {
     /// that broke.
     struct FailsTheFirstUpdate {
         outbox: Arc<InMemoryNotificationRepository>,
-        failed: std::sync::atomic::AtomicBool,
+        updates: std::sync::atomic::AtomicUsize,
+        stalled: Option<Arc<tokio::sync::Notify>>,
     }
 
     #[async_trait]
@@ -424,8 +451,16 @@ mod tests {
             lease_until: chrono::DateTime<chrono::Utc>,
             now: chrono::DateTime<chrono::Utc>,
         ) -> Result<bool, AppError> {
-            if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                return Err(AppError::internal("the connection broke"));
+            let update = self
+                .updates
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match (update, &self.stalled) {
+                (0, _) => return Err(AppError::internal("the connection broke")),
+                (2, Some(stalled)) => {
+                    stalled.notify_one();
+                    return pending().await;
+                }
+                _ => {}
             }
             self.outbox.update(notification, lease_until, now).await
         }
@@ -433,16 +468,32 @@ mod tests {
 
     #[tokio::test]
     async fn told_to_stop_it_gives_the_rest_back_even_when_the_email_in_hand_is_not_saved() {
+        assert_failed_save(false).await;
+    }
+
+    #[tokio::test]
+    async fn the_batch_return_deadline_keeps_prior_releases_and_the_original_save_error() {
+        assert_failed_save(true).await;
+    }
+
+    async fn assert_failed_save(stall: bool) {
         let outbox = Arc::new(InMemoryNotificationRepository::default());
-        for to in ["ada@example.com", "grace@example.com", "edsger@example.com"] {
+        for to in [
+            "ada@example.com",
+            "grace@example.com",
+            "edsger@example.com",
+            "alan@example.com",
+        ] {
             queue(&outbox, to).await;
         }
         let mailbox = InMemoryMailbox::default();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stalled = stall.then(|| Arc::new(tokio::sync::Notify::new()));
         let deliver = DeliverDueNotifications::new(
             Arc::new(FailsTheFirstUpdate {
                 outbox: outbox.clone(),
-                failed: false.into(),
+                updates: 0.into(),
+                stalled: stalled.clone(),
             }),
             Arc::new(StopsAtTheFirst {
                 mailbox: mailbox.clone(),
@@ -452,23 +503,44 @@ mod tests {
         );
 
         let saving = deliver
-            .execute_until(|| stop.load(std::sync::atomic::Ordering::SeqCst))
-            .await;
+            .execute_until(
+                || stop.load(std::sync::atomic::Ordering::SeqCst),
+                |_| async move {
+                    if let Some(stalled) = stalled {
+                        stalled.notified().await;
+                    } else {
+                        pending::<()>().await;
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
 
-        assert!(saving.is_err(), "{saving:?}");
+        assert_eq!(
+            std::error::Error::source(&saving).unwrap().to_string(),
+            "the connection broke"
+        );
         assert_eq!(mailbox.take().len(), 1);
         let now = SystemClock.now();
         let (due, leased): (Vec<_>, Vec<_>) = outbox
             .all()
             .into_iter()
             .partition(|stored| stored.is_due(now));
-        assert_eq!(due.len(), 2, "the rest are given back, due at once");
+        assert_eq!(
+            due.len(),
+            if stall { 1 } else { 3 },
+            "completed returns remain due"
+        );
         assert!(
             due.iter().all(|stored| stored.attempts() == 0),
             "with no try counted"
         );
         // It was sent: it is tried again once its lease runs out, as an
         // email cut short.
-        assert_eq!(leased.len(), 1, "the email in hand keeps its lease");
+        assert_eq!(
+            leased.len(),
+            if stall { 3 } else { 1 },
+            "the attempted email and unfinished returns keep their leases"
+        );
     }
 }

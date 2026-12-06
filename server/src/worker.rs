@@ -29,7 +29,8 @@ pub fn notification_heartbeat() -> Heartbeat {
 /// Delivers queued notifications until `shutdown` turns true, beating
 /// `heartbeat` each time round. Then it sends the email in hand, gives the
 /// rest of its batch back to the outbox, due at once, and returns: it
-/// waits for one send at most, not for a batch. `bento serve` runs it
+/// finishes the send in hand and allows up to five seconds to return
+/// the batch. `bento serve` runs it
 /// beside the HTTP server. Each instance runs one; leases in the outbox
 /// keep them from sending the same notification twice.
 pub async fn deliver_notifications(
@@ -66,7 +67,10 @@ async fn deliver_batch(
     deliveries: &Deliveries,
     shutdown: &watch::Receiver<bool>,
 ) -> Option<DeliveryReport> {
-    match deliver.execute_until(|| *shutdown.borrow()).await {
+    match deliver
+        .execute_until(|| *shutdown.borrow(), tokio::time::sleep)
+        .await
+    {
         Ok(report) => {
             deliveries.count(&report);
             if report.attempted() > 0 {
