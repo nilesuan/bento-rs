@@ -659,6 +659,7 @@ async fn client_secrets_that_stopped_working_are_deleted_a_batch_at_a_time(
     let lately = add(1, days_ago(2)).await;
     let working = add(90, now).await;
     let before = days_ago(3);
+    let records = recorded(store, &ChangeFilter::default()).await;
 
     assert_eq!(store.delete_stopped(before, 1).await.expect("delete"), 1);
     assert_eq!(
@@ -691,6 +692,11 @@ async fn client_secrets_that_stopped_working_are_deleted_a_batch_at_a_time(
     assert!(
         store.find(account.id()).await.expect("find").is_some(),
         "the account stays"
+    );
+    assert_eq!(
+        recorded(store, &ChangeFilter::default()).await,
+        records,
+        "the sweep records nothing, and the records of what it deleted stay"
     );
 }
 
