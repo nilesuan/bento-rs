@@ -336,9 +336,11 @@ async fn stop_workers(workers: Vec<(&'static str, JoinHandle<()>)>) -> anyhow::R
 
 /// Runs the background workers, and nothing else, until Ctrl-C or SIGTERM.
 async fn work(modules: &Modules, config: &Config) -> anyhow::Result<()> {
+    // Before the workers start, so that a signal from then on stops them.
+    let shutdown = shutdown_signal();
     let (stop, stopped) = watch::channel(false);
     let workers = start_workers(modules, config, &stopped);
-    shutdown_signal().await;
+    shutdown.await;
     stop.send_replace(true);
     stop_workers(workers).await?;
     tracing::info!("stopped");
@@ -357,6 +359,8 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
         );
     }
 
+    // Before the workers start, so that a signal from then on stops them.
+    let shutdown = shutdown_signal();
     let (stop, stopped) = watch::channel(false);
     let workers = if config.workers.with_server {
         start_workers(&modules, config, &stopped)
@@ -391,7 +395,7 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
             .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        shutdown_signal().await;
+        shutdown.await;
         stop.send_replace(true);
     })
     .await
@@ -445,34 +449,70 @@ async fn detach_policy(modules: &Modules, role: &str, policy: &str) -> anyhow::R
     Ok(())
 }
 
-/// Resolves on Ctrl-C or SIGTERM, so in-flight requests can finish.
-async fn shutdown_signal() {
-    let ctrl_c = async {
+/// Resolves on Ctrl-C or SIGTERM, so in-flight requests and tries can
+/// finish. On Unix, both are listened for from this call on, not from the
+/// first wait: `serve` and `work` call it before they start anything,
+/// since a signal that nothing listens for ends the process on the spot.
+fn shutdown_signal() -> impl Future<Output = ()> {
+    #[cfg(unix)]
+    let (interrupt, terminate) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        let listen = |kind, name: &str| {
+            signal(kind)
+                .inspect_err(|err| tracing::error!(error = %err, "cannot listen for {name}"))
+                .ok()
+        };
+        (
+            listen(SignalKind::interrupt(), "Ctrl-C"),
+            listen(SignalKind::terminate(), "SIGTERM"),
+        )
+    };
+    async move {
+        #[cfg(unix)]
+        {
+            /// Resolves when `signal` comes; never when it is not listened
+            /// for.
+            async fn received(signal: Option<tokio::signal::unix::Signal>) {
+                match signal {
+                    Some(mut signal) => {
+                        signal.recv().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            }
+            tokio::select! {
+                () = received(interrupt) => {}
+                () = received(terminate) => {}
+            }
+        }
+        #[cfg(not(unix))]
         if let Err(err) = tokio::signal::ctrl_c().await {
             tracing::error!(error = %err, "cannot listen for Ctrl-C");
             std::future::pending::<()>().await;
         }
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                sigterm.recv().await;
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "cannot listen for SIGTERM");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {}
-        () = terminate => {}
+        tracing::info!("shutting down");
     }
-    tracing::info!("shutting down");
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{process::Command, time::Duration};
+
+    use super::shutdown_signal;
+
+    #[tokio::test]
+    async fn listens_for_sigterm_from_the_call_on() {
+        let shutdown = shutdown_signal();
+        // Sent before the first wait: were it listened for only from then,
+        // it would end this process.
+        let sent = Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(sent.success(), "SIGTERM was not sent");
+
+        tokio::time::timeout(Duration::from_secs(10), shutdown)
+            .await
+            .expect("the signal was heard");
+    }
 }

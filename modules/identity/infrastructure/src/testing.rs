@@ -75,6 +75,10 @@ struct State {
     jwks_requests: usize,
     discovery: bool,
     up: bool,
+    /// Where the key set is, which the discovery document names.
+    keys_path: String,
+    /// Whether requests for the key set are answered.
+    keys_up: bool,
     /// Publishes an empty key set.
     withdrawn: bool,
 }
@@ -89,12 +93,15 @@ impl State {
                 "200 OK",
                 json!({
                     "issuer": self.issuer,
-                    "jwks_uri": format!("{}/jwks", self.issuer),
+                    "jwks_uri": format!("{}{}", self.issuer, self.keys_path),
                     "id_token_signing_alg_values_supported": ["ES256"],
                 })
                 .to_string(),
             ),
-            "/jwks" => {
+            _ if path == self.keys_path && !self.keys_up => {
+                ("503 Service Unavailable", "{}".to_owned())
+            }
+            _ if path == self.keys_path => {
                 self.jwks_requests += 1;
                 let mut keys: Vec<Value> = self.keys.iter().map(TestKey::jwk).collect();
                 keys.extend(self.extra.iter().cloned());
@@ -129,6 +136,8 @@ impl FakeProvider {
             jwks_requests: 0,
             discovery: true,
             up: true,
+            keys_path: "/jwks".to_owned(),
+            keys_up: true,
             withdrawn: false,
         }));
         let server = tokio::spawn(serve(listener, state.clone()));
@@ -148,7 +157,7 @@ impl FakeProvider {
     }
 
     pub fn jwks_url(&self) -> String {
-        format!("{}/jwks", self.issuer)
+        format!("{}{}", self.issuer, self.state().keys_path)
     }
 
     /// The settings that trust this provider, for [`AUDIENCE`].
@@ -241,6 +250,20 @@ impl FakeProvider {
     /// Answers requests for its discovery document with a 404 from now on.
     pub fn go_down_for_discovery(&self) {
         self.state().discovery = false;
+    }
+
+    /// Answers requests for its key set with a 503 from now on, and those
+    /// for its discovery document as before.
+    pub fn go_down_for_keys(&self) {
+        self.state().keys_up = false;
+    }
+
+    /// Publishes its key set at `path` from now on, where it answers, and
+    /// names it in its discovery document. The old path answers 404.
+    pub fn move_keys(&self, path: &str) {
+        let mut state = self.state();
+        state.keys_path = path.to_owned();
+        state.keys_up = true;
     }
 }
 

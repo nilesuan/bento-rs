@@ -352,6 +352,8 @@ fn work_runs_while_the_provider_is_down_and_serve_does_not_start() {
         }
     });
     let deadline = Instant::now() + Duration::from_secs(60);
+    // `work` listens for SIGTERM before it starts its workers, and so
+    // before it logs this: a SIGTERM from then on stops it cleanly.
     loop {
         match read.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(line) if line.contains("running background jobs") => break,
