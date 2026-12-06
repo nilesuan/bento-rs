@@ -119,7 +119,7 @@ KI-04 is fixed by #32: sent and failed emails keep no body. What follows is abou
 ## Customer and operational implications
 
 There are no customers. A project made from the template inherits each issue above and should:
-- handle KI-02 before it faces the internet;
+- configure [gateway limits for the rest of the API](../guides/new-project.md#4-configure-sign-in-and-email) before it faces the internet;
 - handle KI-05, KI-15 and KI-16 before it holds real users' data;
 - roll forward rather than back (KI-14).
 
@@ -130,13 +130,14 @@ Three behaviours to plan for in operations ([runbook](runbook.md)):
 
 <!-- coderabbit-ai-generated:v1 -->
 
-<!-- coderabbit-ai-generated-section:v1:16bdd227d1a8e3454efa50ebf7d5043a23da99400ecb6df8ee6d40cc47bfa3b0 -->
+<!-- coderabbit-ai-generated-section:v1:1ed79cbb5aae88333943c9a641385d5795557dbb90ea8a6a13c758f1c2866312 -->
 
 ## Closure evidence
 
 | Issue | Fixed by | Evidence |
 |---|---|---|
 | KI-01 | #18: `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot` | Built and run locally on 2026-12-05: `bento migrate` applied the migrations, and `bento serve` answered both probes with 200, signed a user up, and stopped on SIGTERM. CI's Docker image job passed on #18, on `6ca786f`, in run [47418463010](https://github.com/nilesuan/bento-rs/actions/runs/47418463010), 2026-12-04 |
+| KI-02 | [#42](https://github.com/nilesuan/bento-rs/pull/42): limit attempts on built-in identity flows and refuse requests when counting fails | `an_account_tried_too_often_is_refused_over_rest_and_graphql`, `an_address_that_tries_too_often_is_refused_whatever_it_tries`, `an_inbox_gets_only_so_many_links` and `no_token_is_issued_while_attempts_cannot_be_counted` passed in CI run [47589409686](https://github.com/nilesuan/bento-rs/actions/runs/47589409686/job/145892072669) for `ea6e184` (#42), 2026-12-06. That run predates the merge with #40 |
 | KI-03 | #41: `APP_CORS_ALLOWED_ORIGINS` enables CORS for the listed origins | The config test verified exact origins and rejected wildcards and invalid entries. Four API tests verified REST and GraphQL preflights without a token, exposed response headers on success and on 401 responses, no CORS permission for unlisted origins, and no CORS headers when the setting is unset. All five passed in CI run [47585960539](https://github.com/nilesuan/bento-rs/actions/runs/47585960539/job/145880991627) on `e1a553f` (#41), 2026-12-06. Live browser smoke test: NOT RUN in CI or for this repair |
 | KI-10 | #20: `web::Bytes` limits the body, `read_operations` the batch, and the `web::Costly` guard the fields that check a password or send an email | `a_request_runs_one_costly_field_whatever_its_aliases`, `a_batch_tries_one_password`, `a_batch_holds_up_to_ten_operations`, `a_body_over_two_megabytes_is_refused_unread`, `a_body_that_is_not_graphql_gets_a_problem_response`: passed in CI run [47420804788](https://github.com/nilesuan/bento-rs/actions/runs/47420804788) on `4a415fa` (#20), 2026-12-04 |
 | KI-11 | #19: `JwtAccessTokens::new` refuses the published example, and `.env.example` holds no secret | `the_published_example_secret_is_refused`, passed in CI run [47419320308](https://github.com/nilesuan/bento-rs/actions/runs/47419320308) on `2e03803` (#19), 2026-12-04. Run locally on 2026-12-05: with the old example, `bento` stops before serving and says how to make a secret; with none, it names `AUTH_JWT_SECRET`; the quick start's generated secret serves |
@@ -150,10 +151,10 @@ The defects fixed within the stack are in the [test report](test-report.md#defec
 
 ## Security exceptions and remaining exposure
 
-No security exception has been granted. KI-02 and KI-13 stay open and visible until they are fixed or a decision is recorded above. No vulnerability has been reported, so there is no vulnerability register yet ([maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop)).
+No security exception has been granted. KI-13 stays open and visible until it is fixed or a decision is recorded above. No vulnerability has been reported, so there is no vulnerability register yet ([maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop)).
 
 ## Completion check
 
 - [x] Known issues have reproducible evidence, impact, owners, and workarounds where available.
 - [ ] Risk acceptance is explicit, scoped, authorized, and time-bounded. No decision has been made yet.
-- [x] Fixes and closure have verification evidence: KI-01, KI-10, KI-11 and KI-21, the issues fixed so far, have theirs in [Closure evidence](#closure-evidence).
+- [x] Fixes and closure have verification evidence: the issues fixed so far have theirs in [Closure evidence](#closure-evidence).

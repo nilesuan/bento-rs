@@ -219,7 +219,7 @@ N/A: no events, webhooks or GraphQL subscriptions (`EmptySubscription` in [graph
 | GraphQL body and batch | JSON, up to 2,097,152 bytes, axum's default; a batch of up to 10 operations ([graphql.rs](../../server/src/graphql.rs)) | 413 `request.too_large` or `graphql.batch_too_long` |
 | GraphQL costly fields | One per HTTP request, across aliases and a batch's operations: `signUp`, `signIn`, `resendEmailVerification`, `requestPasswordReset` and `resetPassword` | A field error, `BAD_USER_INPUT`, reason `graphql.too_many_costly_fields` |
 | GraphQL depth and complexity | 10 and 1,000 per operation, introspection included ([graphql.rs](../../server/src/graphql.rs)) | An error without extensions |
-| Request time | `APP_REQUEST_TIMEOUT_SECS`, 30 seconds by default | 503, empty body |
+| Request time | `APP_REQUEST_TIMEOUT_SECS`, 30 seconds by default | 503 `request.timeout` |
 | Attempts, with built-in accounts | In a window of `AUTH_LIMIT_WINDOW_SECS`, 15 minutes by default, from a key's first attempt: sign-ins 50 per address and 10 per email; sign-ups 20 per address; reset links 10 per address and 3 per email; new verification links 10 per address and 3 per user; tokens 300 per address. An address is an IPv4 address or an IPv6 /64; an email counts whether or not an account has it. REST and GraphQL count together. A refused attempt counts nothing ([ADR 0038](../adr/0038-limit-attempts.md)) | Over REST, 429 `identity.too_many_attempts` with `Retry-After`. Over GraphQL, a 200 with an error whose `extensions.code` is `TOO_MANY_REQUESTS`, with `extensions.retryAfter`. At the token endpoint, 429 with `Retry-After` and OAuth's `temporarily_unavailable` |
 | Input, in each module's `domain` crate | Email address up to 254 bytes. User name 1 to 100 characters, password 12 to 128, file name 1 to 255, media type up to 255, role name 1 to 63, service account name 1 to 63, policy name 1 to 128, description up to 1,000, a client secret's life 1 to 365 days (90 by default), two working client secrets per service account; the crates set the characters allowed. No text takes a control character, and so no NUL, except that a description may hold line breaks and tabs; an email address also refuses `<>"(),;:[]\`, which could give it a display name or a second address. Policy document 16,384 bytes ([document.rs](../../modules/access/domain/src/document.rs)); rollout 1,000 users ([rollout.rs](../../modules/features/domain/src/rollout.rs)) | 422, the module's code |
 
@@ -250,8 +250,15 @@ No route reads an `Idempotency-Key` header.
 
 - Branch on `code` or `extensions.reason`, never on the message, which may change.
 - GraphQL errors come in a 200 response, without `WWW-Authenticate`. Those raised before any resolver runs (parsing, validation, depth, complexity) have no extensions.
-- Not problem details: an unknown path (404), a wrong method (405) and the timeout's 503, all with empty bodies ([open question](prd.md#open-questions-and-decision)). Since #20, a `POST /graphql` body that is not a GraphQL request gets a 422 problem.
 - Correlation: the `x-request-id` of every response ([telemetry](../architecture.md#telemetry)).
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:69a4e4d2e68c70dfcba466cc1ac9d147c445ad4cd8d2341ec25eadd16e7dfb55 -->
+
+REST errors normally use problem details. If a database check fails, `GET /health/ready` returns 503 with `{"status":"unavailable"}` as ordinary JSON (`application/json`). OAuth token errors keep their own format. Since #40, an unknown path (404 `request.unknown_route`), a wrong method (405 `request.method_not_allowed`, with `Allow`) and the timeout (503 `request.timeout`) return problem details, where their bodies were previously empty. A wrong method at the token endpoint is not a token request, so it gets the 405 problem, not an OAuth error. Since #20, a `POST /graphql` body that is not a GraphQL request gets a 422 problem.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 | Error or failure | Meaning | Client action | Retry conditions |
 |---|---|---|---|
@@ -265,6 +272,8 @@ No route reads an `Idempotency-Key` header.
 | 403 `authorization.denied` | No policy allows it, or one denies it; `detail` names the action and resource | Do not repeat; an admin can change the caller's roles | After that |
 | 403 `identity.email_required`, `identity.email_unverified` | The provider's token has no address, or an unconfirmed one | Confirm it at the provider; get a new token | With a new token |
 | 404 `<module>.not_found`, `access.unknown_*`, `features.unknown_feature` | Absent, or hidden from the caller | Treat it as absent | After it is created |
+| 404 `request.unknown_route` | No route has the path | Fix the path | Never unchanged |
+| 405 `request.method_not_allowed` | The route does not take the method; `Allow` lists those it takes | Use one of them | Never unchanged |
 | 404 `feature.unavailable` | Off for the caller | Hide what needs it; `GET /api/v1/features/enabled` lists what is on | After an admin turns it on |
 | 404 `identity.provider_managed` | A provider keeps the accounts | Use the provider | Never |
 | 409 `users.email_taken` | Another user has the address | Sign in, or reset the password | Never unchanged |
@@ -273,7 +282,7 @@ No route reads an `Idempotency-Key` header.
 | 400 or 401 from `/auth/token`: `invalid_request`, `unsupported_grant_type`, `invalid_scope`, `invalid_client` | OAuth's errors ([service accounts](#service-accounts)) | Fix the request; for `invalid_client`, check the stored secret and alert a person | Never unchanged |
 | 409 `orders.already_cancelled`, `access.built_in_*`, `access.policy_in_use` | The state forbids the change | Read it. Detach a policy before deleting it; built-ins cannot change | After the state changes |
 | 409 `access.changed_concurrently` | Another request created a role, a policy or a group of the same name at the same moment | Try again: the `PUT` then updates it | At once |
-| 500 `internal`, or `server_error` from `/auth/token`; 503 with an empty body | A bug or an outage, logged with its cause; or the timeout. The limited identity flows also answer 500 while their counts cannot be had | Repeat a read with backoff; check before repeating a write | With backoff |
+| 500 `internal`, or `server_error` from `/auth/token`; 503 `request.timeout` | A bug or an outage, logged with its cause; or the timeout. The limited identity flows also answer 500 while their counts cannot be had | Repeat a read with backoff; check before repeating a write | With backoff |
 
 `identity.invalid_token` (401) never reaches clients, and nor does `identity.invalid_client`: the token endpoint answers OAuth's `invalid_client` in its place.
 
