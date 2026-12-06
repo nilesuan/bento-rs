@@ -3,6 +3,7 @@
 //! one module per area keeps linking fast.
 
 mod access;
+mod built_ins;
 mod features;
 mod files;
 mod graphql;

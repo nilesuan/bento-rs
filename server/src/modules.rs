@@ -84,8 +84,8 @@ pub struct Modules {
 
 /// What each module declares about authorization: the actions, resource
 /// types and condition keys its policies may name, and the policies it
-/// ships. Adding a module with use cases that authorize: add its
-/// `authorization::MODULE_ACCESS` here.
+/// ships, at [`BUILT_INS_REVISION`]. Adding a module with use cases that
+/// authorize: add its `authorization::MODULE_ACCESS` here.
 pub fn catalog() -> anyhow::Result<Catalog> {
     Catalog::new([
         access_domain::authorization::MODULE_ACCESS,
@@ -97,9 +97,24 @@ pub fn catalog() -> anyhow::Result<Catalog> {
         jobs_domain::authorization::MODULE_ACCESS,
     ])
     .and_then(|catalog| catalog.retiring(RETIRED_BUILT_IN_POLICIES))
+    .map(|catalog| catalog.at_revision(BUILT_INS_REVISION))
     .map_err(anyhow::Error::msg)
     .context("the modules' authorization declarations are inconsistent")
 }
+
+/// The revision of the built-in roles and policies that this code ships.
+/// Each one stored records the revision that last wrote it, and a build
+/// leaves what a later revision wrote as it is: an older release, during a
+/// rollout or after a rollback, does not put back its own versions
+/// ([ADR 0040](../../docs/adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)).
+///
+/// Raise it by one in the pull request that changes a built-in role or
+/// policy: its name, description, document or roles. The test `built_ins`
+/// (`server/tests/api/built_ins.rs`) fails until you do, then writes
+/// `server/built-ins.json`: run
+/// `UPDATE_SNAPSHOTS=1 cargo test -p server --test api built_ins`. A
+/// revision is fixed once it is on `main`, from which releases are built.
+pub const BUILT_INS_REVISION: u32 = 1;
 
 /// The built-in policies that the code no longer ships, by name, never to
 /// be reused. The next start detaches each from every role, group and
@@ -421,6 +436,15 @@ impl Modules {
                 "built-in roles and policies that this build does not know are left as they \
                  are: a newer build made them. If the code dropped them, retire them by name \
                  (RETIRED_BUILT_IN_POLICIES, access_domain::authorization::RETIRED_ROLES)"
+            );
+        }
+        if !installed.newer.is_empty() {
+            tracing::warn!(
+                newer = ?installed.newer,
+                revision = BUILT_INS_REVISION,
+                "built-in roles and policies that a later revision of them wrote are left as \
+                 they are, with what they allow: a newer build runs, or ran. To withdraw what \
+                 one of its policies allows, detach it (bento detach-policy) or roll forward"
             );
         }
         if !installed.stale.is_empty() {

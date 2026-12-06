@@ -46,6 +46,18 @@ struct StoredRole {
     id: RoleId,
     description: String,
     built_in: bool,
+    built_in_revision: Option<u32>,
+}
+
+impl StoredRole {
+    fn of(role: &Role) -> Self {
+        Self {
+            id: role.id(),
+            description: role.description().to_owned(),
+            built_in: role.is_built_in(),
+            built_in_revision: role.built_in_revision(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +71,15 @@ struct StoredGroup {
 fn same_id<Id: PartialEq>(stored: Option<Id>, saved: Id) -> Result<(), AppError> {
     match stored {
         Some(stored) if stored != saved => Err(AccessError::ChangedConcurrently.into()),
+        _ => Ok(()),
+    }
+}
+
+/// What a later revision of the built-ins wrote, an earlier one may not
+/// overwrite, as in Postgres. None counts as earlier than any.
+fn not_older(stored: Option<Option<u32>>, saved: Option<u32>) -> Result<(), AppError> {
+    match stored {
+        Some(stored) if stored > saved => Err(AccessError::ChangedConcurrently.into()),
         _ => Ok(()),
     }
 }
@@ -127,6 +148,7 @@ impl State {
             name.clone(),
             stored.description.clone(),
             stored.built_in,
+            stored.built_in_revision,
             policies,
         ))
     }
@@ -146,6 +168,10 @@ impl PolicyRepository for InMemoryAccessStore {
         let mut state = self.write();
         let stored = state.policies.get(policy.name());
         same_id(stored.map(Policy::id), policy.id())?;
+        not_older(
+            stored.map(Policy::built_in_revision),
+            policy.built_in_revision(),
+        )?;
         let policy = match stored {
             // An upsert keeps the first creation time, as in Postgres.
             Some(stored) => Policy::restore(
@@ -154,6 +180,7 @@ impl PolicyRepository for InMemoryAccessStore {
                 policy.description().to_owned(),
                 policy.document().clone(),
                 policy.is_built_in(),
+                policy.built_in_revision(),
                 stored.created_at(),
                 policy.updated_at(),
             ),
@@ -260,18 +287,15 @@ impl RoleRepository for InMemoryAccessStore {
 
     async fn save(&self, role: &Role) -> Result<(), AppError> {
         let mut state = self.write();
-        same_id(
-            state.roles.get(role.name()).map(|stored| stored.id),
-            role.id(),
+        let stored = state.roles.get(role.name());
+        same_id(stored.map(|stored| stored.id), role.id())?;
+        not_older(
+            stored.map(|stored| stored.built_in_revision),
+            role.built_in_revision(),
         )?;
-        state.roles.insert(
-            role.name().clone(),
-            StoredRole {
-                id: role.id(),
-                description: role.description().to_owned(),
-                built_in: role.is_built_in(),
-            },
-        );
+        state
+            .roles
+            .insert(role.name().clone(), StoredRole::of(role));
         Ok(())
     }
 
@@ -282,9 +306,11 @@ impl RoleRepository for InMemoryAccessStore {
         _at: DateTime<Utc>,
     ) -> Result<(), AppError> {
         let mut state = self.write();
-        same_id(
-            state.roles.get(role.name()).map(|stored| stored.id),
-            role.id(),
+        let stored = state.roles.get(role.name());
+        same_id(stored.map(|stored| stored.id), role.id())?;
+        not_older(
+            stored.map(|stored| stored.built_in_revision),
+            role.built_in_revision(),
         )?;
         if policies
             .iter()
@@ -292,14 +318,9 @@ impl RoleRepository for InMemoryAccessStore {
         {
             return Err(AccessError::UnknownPolicy.into());
         }
-        state.roles.insert(
-            role.name().clone(),
-            StoredRole {
-                id: role.id(),
-                description: role.description().to_owned(),
-                built_in: role.is_built_in(),
-            },
-        );
+        state
+            .roles
+            .insert(role.name().clone(), StoredRole::of(role));
         state.attachments.extend(
             policies
                 .iter()

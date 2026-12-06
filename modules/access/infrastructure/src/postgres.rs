@@ -40,6 +40,7 @@ struct PolicyRow {
     description: String,
     document: String,
     built_in: bool,
+    built_in_revision: Option<i32>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -60,6 +61,7 @@ impl PolicyRow {
             self.description,
             document,
             self.built_in,
+            revision(self.built_in_revision)?,
             self.created_at,
             self.updated_at,
         ))
@@ -70,7 +72,7 @@ impl PolicyRow {
 macro_rules! policy_columns {
     () => {
         "p.id, p.name, p.description, p.document::text AS document, p.built_in, \
-         p.created_at, p.updated_at"
+         p.built_in_revision, p.created_at, p.updated_at"
     };
 }
 
@@ -80,6 +82,7 @@ struct RoleRow {
     name: String,
     description: String,
     built_in: bool,
+    built_in_revision: Option<i32>,
     policies: Vec<String>,
 }
 
@@ -95,6 +98,7 @@ impl RoleRow {
             role_name(&self.name)?,
             self.description,
             self.built_in,
+            revision(self.built_in_revision)?,
             policies,
         ))
     }
@@ -104,7 +108,7 @@ impl RoleRow {
 /// macro, so that `concat!` keeps every query a literal.
 macro_rules! role_columns {
     () => {
-        "r.id, r.name, r.description, r.built_in, \
+        "r.id, r.name, r.description, r.built_in, r.built_in_revision, \
          COALESCE((SELECT array_agg(p.name ORDER BY p.name COLLATE \"C\") \
              FROM access.role_policies rp JOIN access.policies p ON p.id = rp.policy_id \
              WHERE rp.role_id = r.id), '{}') AS policies"
@@ -200,6 +204,7 @@ struct CallerRow {
     description: Option<String>,
     document: Option<String>,
     built_in: Option<bool>,
+    built_in_revision: Option<i32>,
     created_at: Option<DateTime<Utc>>,
     updated_at: Option<DateTime<Utc>>,
 }
@@ -212,6 +217,7 @@ impl CallerRow {
             description: self.description?,
             document: self.document?,
             built_in: self.built_in?,
+            built_in_revision: self.built_in_revision,
             created_at: self.created_at?,
             updated_at: self.updated_at?,
         })
@@ -229,6 +235,23 @@ fn policy_name(name: &str) -> Result<PolicyName, AppError> {
 
 fn corrupt(reason: String) -> AppError {
     AppError::internal(reason)
+}
+
+/// The revision of the built-ins stored in a row.
+fn revision(stored: Option<i32>) -> Result<Option<u32>, AppError> {
+    stored
+        .map(|revision| {
+            u32::try_from(revision)
+                .map_err(|_| corrupt(format!("access has the invalid revision {revision}")))
+        })
+        .transpose()
+}
+
+/// A revision of the built-ins, as a row stores it.
+fn revision_column(revision: Option<u32>) -> Result<Option<i32>, AppError> {
+    revision
+        .map(|revision| i32::try_from(revision).map_err(AppError::internal))
+        .transpose()
 }
 
 /// Postgres's code for a null in a `NOT NULL` column.
@@ -263,7 +286,8 @@ fn unknown(err: sqlx::Error) -> AppError {
 
 /// What saving a role, a policy or a group did. A name is unique: when
 /// another id holds it, the upsert updates nothing, as for a request that
-/// lost a race to create it.
+/// lost a race to create it. Nor does it overwrite a role or policy that a
+/// later revision of the built-ins wrote.
 fn saved(rows: u64) -> Result<(), AppError> {
     if rows == 0 {
         Err(AccessError::ChangedConcurrently.into())
@@ -303,22 +327,30 @@ impl PolicyRepository for PgAccessStore {
     }
 
     async fn save(&self, policy: &Policy) -> Result<(), AppError> {
+        // A later revision of the built-ins wrote what an earlier one may
+        // not overwrite: one that reads it first leaves it, and this keeps
+        // a build that started at the same moment from doing so.
         let saved_rows = sqlx::query(
             "INSERT INTO access.policies \
-                 (id, name, description, document, built_in, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4::json, $5, $6, $7) \
+                 (id, name, description, document, built_in, built_in_revision, created_at, \
+                  updated_at) \
+             VALUES ($1, $2, $3, $4::json, $5, $6, $7, $8) \
              ON CONFLICT (name) DO UPDATE SET \
                  description = EXCLUDED.description, \
                  document = EXCLUDED.document, \
                  built_in = EXCLUDED.built_in, \
+                 built_in_revision = EXCLUDED.built_in_revision, \
                  updated_at = EXCLUDED.updated_at \
-             WHERE access.policies.id = EXCLUDED.id",
+             WHERE access.policies.id = EXCLUDED.id \
+                 AND COALESCE(access.policies.built_in_revision, -1) \
+                     <= COALESCE(EXCLUDED.built_in_revision, -1)",
         )
         .bind(policy.id().as_uuid())
         .bind(policy.name().as_str())
         .bind(policy.description())
         .bind(policy.document().to_value().to_string())
         .bind(policy.is_built_in())
+        .bind(revision_column(policy.built_in_revision())?)
         .bind(policy.created_at())
         .bind(policy.updated_at())
         .execute(self.db.writer())
@@ -332,14 +364,16 @@ impl PolicyRepository for PgAccessStore {
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         sqlx::query(
             "INSERT INTO access.policies \
-                 (id, name, description, document, built_in, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4::json, $5, $6, $7)",
+                 (id, name, description, document, built_in, built_in_revision, created_at, \
+                  updated_at) \
+             VALUES ($1, $2, $3, $4::json, $5, $6, $7, $8)",
         )
         .bind(policy.id().as_uuid())
         .bind(policy.name().as_str())
         .bind(policy.description())
         .bind(policy.document().to_value().to_string())
         .bind(policy.is_built_in())
+        .bind(revision_column(policy.built_in_revision())?)
         .bind(policy.created_at())
         .bind(policy.updated_at())
         .execute(&mut *tx)
@@ -491,15 +525,20 @@ impl RoleRepository for PgAccessStore {
 
     async fn save(&self, role: &Role) -> Result<(), AppError> {
         let saved_rows = sqlx::query(
-            "INSERT INTO access.roles (id, name, description, built_in) VALUES ($1, $2, $3, $4) \
+            "INSERT INTO access.roles (id, name, description, built_in, built_in_revision) \
+             VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT (name) DO UPDATE SET \
-                 description = EXCLUDED.description, built_in = EXCLUDED.built_in \
-             WHERE access.roles.id = EXCLUDED.id",
+                 description = EXCLUDED.description, built_in = EXCLUDED.built_in, \
+                 built_in_revision = EXCLUDED.built_in_revision \
+             WHERE access.roles.id = EXCLUDED.id \
+                 AND COALESCE(access.roles.built_in_revision, -1) \
+                     <= COALESCE(EXCLUDED.built_in_revision, -1)",
         )
         .bind(role.id().as_uuid())
         .bind(role.name().as_str())
         .bind(role.description())
         .bind(role.is_built_in())
+        .bind(revision_column(role.built_in_revision())?)
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?
@@ -515,15 +554,20 @@ impl RoleRepository for PgAccessStore {
     ) -> Result<(), AppError> {
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         let saved_rows = sqlx::query(
-            "INSERT INTO access.roles (id, name, description, built_in) VALUES ($1, $2, $3, $4) \
+            "INSERT INTO access.roles (id, name, description, built_in, built_in_revision) \
+             VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT (name) DO UPDATE SET \
-                 description = EXCLUDED.description, built_in = EXCLUDED.built_in \
-             WHERE access.roles.id = EXCLUDED.id",
+                 description = EXCLUDED.description, built_in = EXCLUDED.built_in, \
+                 built_in_revision = EXCLUDED.built_in_revision \
+             WHERE access.roles.id = EXCLUDED.id \
+                 AND COALESCE(access.roles.built_in_revision, -1) \
+                     <= COALESCE(EXCLUDED.built_in_revision, -1)",
         )
         .bind(role.id().as_uuid())
         .bind(role.name().as_str())
         .bind(role.description())
         .bind(role.is_built_in())
+        .bind(revision_column(role.built_in_revision())?)
         .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?
@@ -908,13 +952,14 @@ impl PolicySource for PgAccessStore {
              ) \
              SELECT 'group' AS kind, name, NULL::uuid AS id, NULL::text AS description, \
                  NULL::text AS document, NULL::boolean AS built_in, \
+                 NULL::integer AS built_in_revision, \
                  NULL::timestamptz AS created_at, NULL::timestamptz AS updated_at \
              FROM caller_groups \
              UNION ALL \
-             SELECT 'role', name, NULL, NULL, NULL, NULL, NULL, NULL FROM caller_roles \
+             SELECT 'role', name, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM caller_roles \
              UNION ALL \
              SELECT 'policy', p.name, p.id, p.description, p.document::text, p.built_in, \
-                 p.created_at, p.updated_at \
+                 p.built_in_revision, p.created_at, p.updated_at \
              FROM caller_policies c JOIN access.policies p ON p.id = c.policy_id",
         )
         .bind(principal_id)

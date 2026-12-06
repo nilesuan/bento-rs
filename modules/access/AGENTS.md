@@ -17,7 +17,7 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
   - A variable's value, such as `${principal:Id}`, always matches literally. `principal:Role` and `principal:Group` hold lists, so neither can be a variable.
 - **Built-in roles and policies come from the code.** `InstallBuiltIns` runs at startup:
   - it creates what is missing, a role or policy with its attachments in one transaction, and updates what changed;
-  - it retires only what the code names, never to be reused ([ADR 0032](../../docs/adr/0032-retire-built-ins-by-name.md)): a policy in `RETIRED_BUILT_IN_POLICIES` (`server/src/modules.rs`) is detached everywhere and deleted, a role in `RETIRED_ROLES` kept as an ordinary role. A built-in it neither ships nor retires, which a newer build made, is left as it is;
+  - it retires only what the code names, never to be reused ([ADR 0032](../../docs/adr/0032-retire-built-ins-by-name.md)): a policy in `RETIRED_BUILT_IN_POLICIES` (`server/src/modules.rs`) is detached everywhere and deleted, a role in `RETIRED_ROLES` kept as an ordinary role. A built-in that a newer build made, or that a later `BUILT_INS_REVISION` wrote (ADR 0040), is left as it is;
   - it attaches a built-in policy to its `attach_to` roles only when it creates one of them, so a policy that an admin detached stays detached;
   - admins cannot write a policy under a built-in name (`access.built_in_policy`).
 - **Changes apply from the caller's next request**, since nothing caches a decision. A cache would let a removed permission outlive its removal.

@@ -15,6 +15,7 @@ src/graphql.rs         the GraphQL schema, merged from every module
 src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
 src/worker.rs          background delivery of queued notifications
 schema.graphql         GraphQL schema snapshot (generated, committed)
+built-ins.json         the built-in roles and policies, and their revision, BUILT_INS_REVISION (generated, committed)
 tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
 tests/commands.rs      serve and work stop at start where they cannot store files; the one-off commands still run
@@ -27,6 +28,7 @@ tests/commands.rs      serve and work stop at start where they cannot store file
 | Run only the background workers (jobs, email) | `cargo run -p server -- work` |
 | Give a user a role (the first admin) | `cargo run -p server -- grant-role ada@example.com admin` |
 | Repair access after a lockout | `cargo run -p server -- attach-policy admin AdministratorAccess`, or `detach-policy <role> <policy>` |
+| Update `built-ins.json`, once `BUILT_INS_REVISION` is raised | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api built_ins` |
 | Read the emails the server sent | <http://localhost:8025> (Mailpit, started by `docker compose up -d`) |
 | See the traces, metrics and logs | `docker compose --profile observability up -d`, run the server with `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`, then open Grafana at <http://localhost:3001> |
 
@@ -43,3 +45,4 @@ tests/commands.rs      serve and work stop at start where they cannot store file
 
   A new route or GraphQL field gets a test there, for REST and for GraphQL.
 - **`schema.graphql`** is rewritten by `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` when the GraphQL schema changes. Never edit it by hand.
+- **`BUILT_INS_REVISION`** (`src/modules.rs`) goes up by one in any pull request that changes a built-in role or policy, in any module: an older build leaves what a later revision wrote ([ADR 0040](../docs/adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)). The test `built_ins` refuses built-ins that changed under the same revision, and then writes `built-ins.json` with `UPDATE_SNAPSHOTS=1`. Never edit that file by hand.

@@ -21,5 +21,8 @@ pub use app::App;
 pub use auth::ClientIp;
 pub use graphql::{AppSchema, Mutation, Query, build_schema};
 pub use jobs::{Handlers, JOB_POLL_INTERVAL, TracedJobs, Worker};
-pub use modules::{Authentication, Modules, Settings, job_catalog, migrations, module_names};
+pub use modules::{
+    Authentication, BUILT_INS_REVISION, Modules, Settings, catalog, job_catalog, migrations,
+    module_names,
+};
 pub use worker::{POLL_INTERVAL, deliver_notifications};
