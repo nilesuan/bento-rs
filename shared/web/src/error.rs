@@ -56,9 +56,12 @@ impl IntoResponse for ApiError {
 }
 
 /// A wait in whole seconds, rounded up, and at least one: a client that
-/// waits that long is not refused for waiting too little.
+/// waits that long is not refused for waiting too little. A wait past
+/// `u64::MAX` seconds, which no limit makes, is `u64::MAX`.
 pub fn retry_after_secs(wait: Duration) -> u64 {
-    let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    let secs = wait
+        .as_secs()
+        .saturating_add(u64::from(wait.subsec_nanos() > 0));
     secs.max(1)
 }
 
@@ -161,6 +164,7 @@ mod tests {
         assert_eq!(retry_after_secs(Duration::from_millis(90_001)), 91);
         assert_eq!(retry_after_secs(Duration::from_millis(1)), 1);
         assert_eq!(retry_after_secs(Duration::ZERO), 1);
+        assert_eq!(retry_after_secs(Duration::MAX), u64::MAX);
     }
 
     #[tokio::test]
