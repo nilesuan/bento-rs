@@ -4,13 +4,15 @@
 //! both shows that the adapters can replace each other.
 
 use access_domain::{
-    CallerPolicies, GrantRepository, Group, GroupName, GroupRepository, Member, Policy,
+    CallerPolicies, ChangeLog, GrantRepository, Group, GroupName, GroupRepository, Member, Policy,
     PolicyDocument, PolicyName, PolicyRepository, PolicySource, Role, RoleId, RoleName,
     RoleRepository,
 };
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
-use chrono::TimeDelta;
-use kernel::{AppError, Clock, PageRequest, SystemClock, TimeAndId};
+use chrono::{DateTime, TimeDelta, Utc};
+use kernel::{
+    Action, Actor, AppError, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeAndId,
+};
 use platform::testing::with_read_only_reader;
 use serde_json::json;
 use sqlx::PgPool;
@@ -30,6 +32,8 @@ kernel::contract_tests! {
         a_role_is_installed_with_its_policies_or_not_at_all,
         what_groups_and_principal_policies_give_a_caller,
         forgetting_a_principal_takes_away_what_it_was_given,
+        a_write_and_its_record_are_saved_together,
+        lists_changes_newest_first_narrowed_and_paged,
     ];
 
     #[tokio::test]
@@ -40,14 +44,47 @@ kernel::contract_tests! {
     postgres(pool: PgPool) => PgAccessStore::new(with_read_only_reader(pool));
 }
 
-/// The five ports, which both adapters implement on one store.
+/// The six ports, which both adapters implement on one store.
 trait AccessStore:
-    PolicyRepository + RoleRepository + GroupRepository + GrantRepository + PolicySource
+    PolicyRepository + RoleRepository + GroupRepository + GrantRepository + PolicySource + ChangeLog
 {
 }
 impl<T> AccessStore for T where
-    T: PolicyRepository + RoleRepository + GroupRepository + GrantRepository + PolicySource
+    T: PolicyRepository
+        + RoleRepository
+        + GroupRepository
+        + GrantRepository
+        + PolicySource
+        + ChangeLog
 {
+}
+
+/// The record of a change that a check makes, as the system, at `time`.
+fn change_at(time: DateTime<Utc>) -> Change {
+    Change::new(
+        &Actor::system(),
+        Action::new("access:Test"),
+        "urn:bento::access:test/*",
+        time,
+    )
+}
+
+/// The record of a change that a check makes now.
+fn change() -> Change {
+    change_at(SystemClock.now())
+}
+
+/// The ids of the changes that `filter` lists on `page`, in its order.
+async fn listed(store: &dyn AccessStore, filter: &ChangeFilter, page: PageRequest) -> Vec<Change> {
+    ChangeLog::list(store, filter, page)
+        .await
+        .expect("the changes")
+        .into_items()
+}
+
+/// Every change that `filter` lists, the newest first.
+async fn recorded(store: &dyn AccessStore, filter: &ChangeFilter) -> Vec<Change> {
+    listed(store, filter, PageRequest::first(100).expect("a page")).await
 }
 
 fn policy_name(name: &str) -> PolicyName {
@@ -66,7 +103,7 @@ async fn save_groups(store: &dyn GroupRepository, names: &[&str]) {
     for name in names {
         let group =
             Group::create(group_name(name), &format!("The {name} group.")).expect("a group");
-        GroupRepository::save(store, &group)
+        GroupRepository::save(store, &group, &change())
             .await
             .expect("save the group");
     }
@@ -74,7 +111,7 @@ async fn save_groups(store: &dyn GroupRepository, names: &[&str]) {
 
 async fn save_policies(store: &dyn PolicyRepository, names: &[&str]) {
     for name in names {
-        PolicyRepository::save(store, &policy(name, "orders:GetOrder"))
+        PolicyRepository::save(store, &policy(name, "orders:GetOrder"), &change())
             .await
             .expect("save the policy");
     }
@@ -114,7 +151,7 @@ async fn save_roles(store: &dyn RoleRepository, names: &[&str]) {
         } else {
             Role::create(name, &description).expect("a role")
         };
-        RoleRepository::save(store, &role)
+        RoleRepository::save(store, &role, &change())
             .await
             .expect("save the role");
     }
@@ -136,7 +173,7 @@ async fn policies_round_trip(store: &dyn AccessStore) {
         SystemClock.now(),
     )
     .expect("valid boundary policy");
-    PolicyRepository::save(store, &edge)
+    PolicyRepository::save(store, &edge, &change())
         .await
         .expect("save boundary policy");
     assert_eq!(
@@ -146,13 +183,13 @@ async fn policies_round_trip(store: &dyn AccessStore) {
             .as_ref(),
         Some(&edge)
     );
-    PolicyRepository::delete(store, edge.name())
+    PolicyRepository::delete(store, edge.name(), &change())
         .await
         .expect("delete boundary policy");
     let initial = policy("Atomic", "orders:*");
     let role = role_name("initial");
     assert!(
-        PolicyRepository::install(store, &initial, std::slice::from_ref(&role))
+        PolicyRepository::install(store, &initial, std::slice::from_ref(&role), &change())
             .await
             .is_err()
     );
@@ -163,7 +200,7 @@ async fn policies_round_trip(store: &dyn AccessStore) {
             .is_none()
     );
     save_roles(store, &["initial"]).await;
-    PolicyRepository::install(store, &initial, std::slice::from_ref(&role))
+    PolicyRepository::install(store, &initial, std::slice::from_ref(&role), &change())
         .await
         .expect("retry install");
     assert!(
@@ -175,14 +212,16 @@ async fn policies_round_trip(store: &dyn AccessStore) {
             .contains(initial.name())
     );
     store
-        .detach(&role, initial.name())
+        .detach(&role, initial.name(), &change())
         .await
         .expect("detach initial role");
-    PolicyRepository::delete(store, initial.name())
+    PolicyRepository::delete(store, initial.name(), &change())
         .await
         .expect("delete test policy");
     let mut team = policy("Team", "orders:GetOrder");
-    PolicyRepository::save(store, &team).await.expect("insert");
+    PolicyRepository::save(store, &team, &change())
+        .await
+        .expect("insert");
     assert_eq!(
         PolicyRepository::find(store, team.name())
             .await
@@ -194,7 +233,9 @@ async fn policies_round_trip(store: &dyn AccessStore) {
     let later = team.created_at() + TimeDelta::seconds(5);
     let replacement = policy("Other", "orders:*").document().clone();
     team.revise("Revised.", replacement, later).expect("revise");
-    PolicyRepository::save(store, &team).await.expect("upsert");
+    PolicyRepository::save(store, &team, &change())
+        .await
+        .expect("upsert");
     let stored = PolicyRepository::find(store, team.name())
         .await
         .expect("find")
@@ -205,7 +246,7 @@ async fn policies_round_trip(store: &dyn AccessStore) {
     // Byte order, not the database locale's: upper case before lower case,
     // `-` and `_` where their bytes put them.
     for name in ["beta-1", "alpha", "Zeta", "Beta_2"] {
-        PolicyRepository::save(store, &policy(name, "orders:GetOrder"))
+        PolicyRepository::save(store, &policy(name, "orders:GetOrder"), &change())
             .await
             .expect("insert");
     }
@@ -217,10 +258,10 @@ async fn policies_round_trip(store: &dyn AccessStore) {
         .collect();
     assert_eq!(names, ["Beta_2", "Team", "Zeta", "alpha", "beta-1"]);
 
-    PolicyRepository::delete(store, &policy_name("alpha"))
+    PolicyRepository::delete(store, &policy_name("alpha"), &change())
         .await
         .expect("delete");
-    PolicyRepository::delete(store, &policy_name("alpha"))
+    PolicyRepository::delete(store, &policy_name("alpha"), &change())
         .await
         .expect("deleting a missing policy changes nothing");
     assert_eq!(
@@ -239,24 +280,30 @@ async fn ids_last_and_a_name_has_one(store: &dyn AccessStore) {
     let admin = || Role::built_in(role_name("admin"), "Built in.");
     let team = policy("Team", "orders:GetOrder");
     let ops = Group::create(group_name("ops"), "Operations.").expect("a group");
-    RoleRepository::save(store, &auditor).await.expect("save");
+    RoleRepository::save(store, &auditor, &change())
+        .await
+        .expect("save");
     for _ in 0..2 {
-        RoleRepository::save(store, &admin())
+        RoleRepository::save(store, &admin(), &change())
             .await
             .expect("a built-in has one id, so two instances can install it at once");
     }
-    PolicyRepository::save(store, &team).await.expect("save");
-    GroupRepository::save(store, &ops).await.expect("save");
+    PolicyRepository::save(store, &team, &change())
+        .await
+        .expect("save");
+    GroupRepository::save(store, &ops, &change())
+        .await
+        .expect("save");
     let (ada, now) = (Uuid::now_v7(), SystemClock.now());
     store
-        .assign(ada, auditor.name(), now)
+        .assign(ada, auditor.name(), &change_at(now))
         .await
         .expect("assign");
     store
-        .attach_to(ada, team.name(), now)
+        .attach_to(ada, team.name(), &change_at(now))
         .await
         .expect("attach");
-    GroupRepository::add_member(store, ops.name(), ada, now)
+    GroupRepository::add_member(store, ops.name(), ada, &change_at(now))
         .await
         .expect("add");
 
@@ -282,12 +329,14 @@ async fn ids_last_and_a_name_has_one(store: &dyn AccessStore) {
         RoleRepository::save(
             store,
             &Role::create(role_name("auditor"), "Another.").expect("a role"),
+            &change(),
         )
         .await,
-        PolicyRepository::save(store, &policy("Team", "orders:*")).await,
+        PolicyRepository::save(store, &policy("Team", "orders:*"), &change()).await,
         GroupRepository::save(
             store,
             &Group::create(group_name("ops"), "Another.").expect("a group"),
+            &change(),
         )
         .await,
     ];
@@ -320,13 +369,15 @@ async fn ids_last_and_a_name_has_one(store: &dyn AccessStore) {
 async fn roles_and_attachments(store: &dyn AccessStore) {
     save_roles(store, &["support", "a_team", "ab"]).await;
     let mut built_in = Role::built_in(role_name("admin"), "Built in.");
-    RoleRepository::save(store, &built_in).await.expect("save");
+    RoleRepository::save(store, &built_in, &change())
+        .await
+        .expect("save");
     built_in.sync_built_in(None);
-    RoleRepository::save(store, &built_in)
+    RoleRepository::save(store, &built_in, &change())
         .await
         .expect("an upsert changes the built-in flag");
     for name in ["Read", "Write"] {
-        PolicyRepository::save(store, &policy(name, "orders:GetOrder"))
+        PolicyRepository::save(store, &policy(name, "orders:GetOrder"), &change())
             .await
             .expect("save");
     }
@@ -338,7 +389,10 @@ async fn roles_and_attachments(store: &dyn AccessStore) {
     let now = SystemClock.now();
 
     for policy in [&write, &read, &read] {
-        store.attach(&support, policy, now).await.expect("attach");
+        store
+            .attach(&support, policy, &change_at(now))
+            .await
+            .expect("attach");
     }
 
     let roles = RoleRepository::list(store).await.expect("list");
@@ -360,32 +414,38 @@ async fn roles_and_attachments(store: &dyn AccessStore) {
         )
     );
     let unknown_role = store
-        .attach(&role_name("wizard"), &read, now)
+        .attach(&role_name("wizard"), &read, &change_at(now))
         .await
         .expect_err("no such role");
     assert_eq!(unknown_role.code(), "access.unknown_role");
     let unknown_policy = store
-        .attach(&support, &policy_name("Missing"), now)
+        .attach(&support, &policy_name("Missing"), &change_at(now))
         .await
         .expect_err("no such policy");
     assert_eq!(unknown_policy.code(), "access.unknown_policy");
-    let in_use = PolicyRepository::delete(store, &read)
+    let in_use = PolicyRepository::delete(store, &read, &change())
         .await
         .expect_err("attached");
     assert_eq!(in_use.code(), "access.policy_in_use");
 
-    store.detach(&support, &read).await.expect("detach");
     store
-        .detach(&support, &read)
+        .detach(&support, &read, &change())
+        .await
+        .expect("detach");
+    store
+        .detach(&support, &read, &change())
         .await
         .expect("detaching twice changes nothing");
-    PolicyRepository::delete(store, &read)
+    PolicyRepository::delete(store, &read, &change())
         .await
         .expect("no longer in use");
     let ada = Uuid::now_v7();
-    store.assign(ada, &support, now).await.expect("assign");
+    store
+        .assign(ada, &support, &change_at(now))
+        .await
+        .expect("assign");
 
-    RoleRepository::delete(store, &support)
+    RoleRepository::delete(store, &support, &change())
         .await
         .expect("delete the role");
 
@@ -394,34 +454,34 @@ async fn roles_and_attachments(store: &dyn AccessStore) {
         None
     );
     assert!(store.roles_of(ada).await.expect("roles of").is_empty());
-    PolicyRepository::delete(store, &write)
+    PolicyRepository::delete(store, &write, &change())
         .await
         .expect("its attachments went with the role");
-    RoleRepository::delete(store, &support)
+    RoleRepository::delete(store, &support, &change())
         .await
         .expect("deleting a missing role changes nothing");
 }
 
 async fn assignments(store: &dyn AccessStore) {
     save_roles(store, &["support", "billing"]).await;
-    PolicyRepository::save(store, &policy("Read", "orders:GetOrder"))
+    PolicyRepository::save(store, &policy("Read", "orders:GetOrder"), &change())
         .await
         .expect("save");
     let now = SystemClock.now();
     store
-        .attach(&role_name("billing"), &policy_name("Read"), now)
+        .attach(&role_name("billing"), &policy_name("Read"), &change_at(now))
         .await
         .expect("attach");
     let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
 
     for role in ["support", "billing", "support"] {
         store
-            .assign(ada, &role_name(role), now)
+            .assign(ada, &role_name(role), &change_at(now))
             .await
             .expect("assign");
     }
     let unknown = store
-        .assign(ada, &role_name("wizard"), now)
+        .assign(ada, &role_name("wizard"), &change_at(now))
         .await
         .expect_err("no such role");
 
@@ -433,11 +493,11 @@ async fn assignments(store: &dyn AccessStore) {
     assert!(store.roles_of(bob).await.expect("roles of").is_empty());
 
     store
-        .revoke(ada, &role_name("support"))
+        .revoke(ada, &role_name("support"), &change())
         .await
         .expect("revoke");
     store
-        .revoke(ada, &role_name("support"))
+        .revoke(ada, &role_name("support"), &change())
         .await
         .expect("revoking twice changes nothing");
     assert_eq!(store.roles_of(ada).await.expect("roles of").len(), 1);
@@ -447,7 +507,7 @@ async fn the_policies_of_a_caller(store: &dyn AccessStore) {
     save_roles(store, &["support", "billing", "authenticated", "anonymous"]).await;
     let now = SystemClock.now();
     for name in ["Shared", "Billing", "Everyone", "Public"] {
-        PolicyRepository::save(store, &policy(name, "orders:GetOrder"))
+        PolicyRepository::save(store, &policy(name, "orders:GetOrder"), &change())
             .await
             .expect("save");
     }
@@ -459,14 +519,14 @@ async fn the_policies_of_a_caller(store: &dyn AccessStore) {
         ("anonymous", "Public"),
     ] {
         store
-            .attach(&role_name(role), &policy_name(policy), now)
+            .attach(&role_name(role), &policy_name(policy), &change_at(now))
             .await
             .expect("attach");
     }
     let ada = Uuid::now_v7();
     for role in ["support", "billing"] {
         store
-            .assign(ada, &role_name(role), now)
+            .assign(ada, &role_name(role), &change_at(now))
             .await
             .expect("assign");
     }
@@ -534,17 +594,17 @@ async fn groups_with_roles_and_policies(store: &dyn AccessStore) {
         .expect("find")
         .expect("saved");
     described.describe("Operations.").expect("describe");
-    GroupRepository::save(store, &described)
+    GroupRepository::save(store, &described, &change())
         .await
         .expect("update");
 
     for role in ["support", "billing", "support"] {
-        GroupRepository::assign_role(store, &ops, &role_name(role), now)
+        GroupRepository::assign_role(store, &ops, &role_name(role), &change_at(now))
             .await
             .expect("assign");
     }
     for policy in ["Write", "Read", "Read"] {
-        GroupRepository::attach_policy(store, &ops, &policy_name(policy), now)
+        GroupRepository::attach_policy(store, &ops, &policy_name(policy), &change_at(now))
             .await
             .expect("attach");
     }
@@ -570,44 +630,55 @@ async fn groups_with_roles_and_policies(store: &dyn AccessStore) {
     );
     for (result, code) in [
         (
-            GroupRepository::assign_role(store, &group_name("nobody"), &role_name("support"), now)
-                .await,
+            GroupRepository::assign_role(
+                store,
+                &group_name("nobody"),
+                &role_name("support"),
+                &change_at(now),
+            )
+            .await,
             "access.unknown_group",
         ),
         (
-            GroupRepository::assign_role(store, &ops, &role_name("wizard"), now).await,
+            GroupRepository::assign_role(store, &ops, &role_name("wizard"), &change_at(now)).await,
             "access.unknown_role",
         ),
         (
-            GroupRepository::attach_policy(store, &group_name("nobody"), &policy_name("Read"), now)
-                .await,
+            GroupRepository::attach_policy(
+                store,
+                &group_name("nobody"),
+                &policy_name("Read"),
+                &change_at(now),
+            )
+            .await,
             "access.unknown_group",
         ),
         (
-            GroupRepository::attach_policy(store, &ops, &policy_name("Missing"), now).await,
+            GroupRepository::attach_policy(store, &ops, &policy_name("Missing"), &change_at(now))
+                .await,
             "access.unknown_policy",
         ),
         (
-            PolicyRepository::delete(store, &policy_name("Read")).await,
+            PolicyRepository::delete(store, &policy_name("Read"), &change()).await,
             "access.policy_in_use",
         ),
     ] {
         assert_eq!(result.expect_err(code).code(), code);
     }
 
-    GroupRepository::revoke_role(store, &ops, &role_name("billing"))
+    GroupRepository::revoke_role(store, &ops, &role_name("billing"), &change())
         .await
         .expect("revoke");
-    GroupRepository::revoke_role(store, &ops, &role_name("billing"))
+    GroupRepository::revoke_role(store, &ops, &role_name("billing"), &change())
         .await
         .expect("revoking twice changes nothing");
-    GroupRepository::detach_policy(store, &ops, &policy_name("Write"))
+    GroupRepository::detach_policy(store, &ops, &policy_name("Write"), &change())
         .await
         .expect("detach");
-    GroupRepository::detach_policy(store, &ops, &policy_name("Write"))
+    GroupRepository::detach_policy(store, &ops, &policy_name("Write"), &change())
         .await
         .expect("detaching twice changes nothing");
-    RoleRepository::delete(store, &role_name("support"))
+    RoleRepository::delete(store, &role_name("support"), &change())
         .await
         .expect("delete a role the group holds");
     let group = GroupRepository::find(store, &ops)
@@ -617,18 +688,20 @@ async fn groups_with_roles_and_policies(store: &dyn AccessStore) {
     assert!(group.roles().is_empty(), "a deleted role leaves its groups");
     assert_eq!(group.policies(), [policy_name("Read")]);
 
-    GroupRepository::add_member(store, &ops, Uuid::now_v7(), now)
+    GroupRepository::add_member(store, &ops, Uuid::now_v7(), &change_at(now))
         .await
         .expect("add");
-    GroupRepository::delete(store, &ops).await.expect("delete");
-    GroupRepository::delete(store, &ops)
+    GroupRepository::delete(store, &ops, &change())
+        .await
+        .expect("delete");
+    GroupRepository::delete(store, &ops, &change())
         .await
         .expect("deleting a missing group changes nothing");
     assert_eq!(
         GroupRepository::find(store, &ops).await.expect("find"),
         None
     );
-    PolicyRepository::delete(store, &policy_name("Read"))
+    PolicyRepository::delete(store, &policy_name("Read"), &change())
         .await
         .expect("its attachments went with the group");
     let members = GroupRepository::members(store, &ops, PageRequest::default())
@@ -648,21 +721,36 @@ async fn pages_through_group_members_both_ways(store: &dyn AccessStore) {
             principal_id: Uuid::now_v7(),
             added_at: now - TimeDelta::minutes(minutes_ago),
         };
-        GroupRepository::add_member(store, &ops, member.principal_id, member.added_at)
-            .await
-            .expect("add");
+        GroupRepository::add_member(
+            store,
+            &ops,
+            member.principal_id,
+            &change_at(member.added_at),
+        )
+        .await
+        .expect("add");
         all.push(member);
     }
     all.sort_by_key(|member| TimeAndId::new(member.added_at, member.principal_id));
-    GroupRepository::add_member(store, &ops, all[4].principal_id, now)
+    GroupRepository::add_member(store, &ops, all[4].principal_id, &change_at(now))
         .await
         .expect("adding twice changes nothing, the time included");
-    GroupRepository::add_member(store, &group_name("billing"), all[0].principal_id, now)
-        .await
-        .expect("another group's member");
-    let unknown = GroupRepository::add_member(store, &group_name("nobody"), Uuid::now_v7(), now)
-        .await
-        .expect_err("no such group");
+    GroupRepository::add_member(
+        store,
+        &group_name("billing"),
+        all[0].principal_id,
+        &change_at(now),
+    )
+    .await
+    .expect("another group's member");
+    let unknown = GroupRepository::add_member(
+        store,
+        &group_name("nobody"),
+        Uuid::now_v7(),
+        &change_at(now),
+    )
+    .await
+    .expect_err("no such group");
     assert_eq!(unknown.code(), "access.unknown_group");
     let page = |request: Result<PageRequest, AppError>| async {
         GroupRepository::members(store, &ops, request.expect("a valid page"))
@@ -700,10 +788,10 @@ async fn pages_through_group_members_both_ways(store: &dyn AccessStore) {
         .map(|group| group.name().to_string())
         .collect();
     assert_eq!(groups, ["billing", "ops"]);
-    GroupRepository::remove_member(store, &ops, all[0].principal_id)
+    GroupRepository::remove_member(store, &ops, all[0].principal_id, &change())
         .await
         .expect("remove");
-    GroupRepository::remove_member(store, &ops, all[0].principal_id)
+    GroupRepository::remove_member(store, &ops, all[0].principal_id, &change())
         .await
         .expect("removing twice changes nothing");
     assert_eq!(
@@ -721,12 +809,12 @@ async fn policies_attached_to_a_principal(store: &dyn AccessStore) {
 
     for policy in ["Write", "Read", "Read"] {
         store
-            .attach_to(ada, &policy_name(policy), now)
+            .attach_to(ada, &policy_name(policy), &change_at(now))
             .await
             .expect("attach");
     }
     let unknown = store
-        .attach_to(ada, &policy_name("Missing"), now)
+        .attach_to(ada, &policy_name("Missing"), &change_at(now))
         .await
         .expect_err("no such policy");
 
@@ -749,20 +837,20 @@ async fn policies_attached_to_a_principal(store: &dyn AccessStore) {
             .expect("policies of")
             .is_empty()
     );
-    let in_use = PolicyRepository::delete(store, &policy_name("Read"))
+    let in_use = PolicyRepository::delete(store, &policy_name("Read"), &change())
         .await
         .expect_err("attached to ada");
     assert_eq!(in_use.code(), "access.policy_in_use");
 
     store
-        .detach_from(ada, &policy_name("Read"))
+        .detach_from(ada, &policy_name("Read"), &change())
         .await
         .expect("detach");
     store
-        .detach_from(ada, &policy_name("Read"))
+        .detach_from(ada, &policy_name("Read"), &change())
         .await
         .expect("detaching twice changes nothing");
-    PolicyRepository::delete(store, &policy_name("Read"))
+    PolicyRepository::delete(store, &policy_name("Read"), &change())
         .await
         .expect("no longer in use");
 }
@@ -775,21 +863,24 @@ async fn a_retired_policy_leaves_every_attachment(store: &dyn AccessStore) {
     for policy in ["Old", "Kept"] {
         let policy = policy_name(policy);
         store
-            .attach(&role_name("support"), &policy, now)
+            .attach(&role_name("support"), &policy, &change_at(now))
             .await
             .expect("attach to the role");
-        GroupRepository::attach_policy(store, &group_name("ops"), &policy, now)
+        GroupRepository::attach_policy(store, &group_name("ops"), &policy, &change_at(now))
             .await
             .expect("attach to the group");
         store
-            .attach_to(ada, &policy, now)
+            .attach_to(ada, &policy, &change_at(now))
             .await
             .expect("attach to ada");
     }
 
-    store.retire(&policy_name("Old")).await.expect("retire");
     store
-        .retire(&policy_name("Old"))
+        .retire(&policy_name("Old"), &change())
+        .await
+        .expect("retire");
+    store
+        .retire(&policy_name("Old"), &change())
         .await
         .expect("retiring a missing policy changes nothing");
 
@@ -837,7 +928,7 @@ async fn what_groups_and_principal_policies_give_a_caller(store: &dyn AccessStor
         ("auditor", "Audit"),
     ] {
         store
-            .attach(&role_name(role), &policy_name(policy), now)
+            .attach(&role_name(role), &policy_name(policy), &change_at(now))
             .await
             .expect("attach");
     }
@@ -846,31 +937,36 @@ async fn what_groups_and_principal_policies_give_a_caller(store: &dyn AccessStor
         ("finance", "billing"),
         ("unused", "auditor"),
     ] {
-        GroupRepository::assign_role(store, &group_name(group), &role_name(role), now)
+        GroupRepository::assign_role(store, &group_name(group), &role_name(role), &change_at(now))
             .await
             .expect("assign");
     }
     for (group, policy) in [("ops", "Ops"), ("finance", "Finance"), ("ops", "Support")] {
-        GroupRepository::attach_policy(store, &group_name(group), &policy_name(policy), now)
-            .await
-            .expect("attach");
+        GroupRepository::attach_policy(
+            store,
+            &group_name(group),
+            &policy_name(policy),
+            &change_at(now),
+        )
+        .await
+        .expect("attach");
     }
     let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
     for group in ["ops", "finance"] {
-        GroupRepository::add_member(store, &group_name(group), ada, now)
+        GroupRepository::add_member(store, &group_name(group), ada, &change_at(now))
             .await
             .expect("add");
     }
     store
-        .assign(ada, &role_name("support"), now)
+        .assign(ada, &role_name("support"), &change_at(now))
         .await
         .expect("assign");
     store
-        .attach_to(ada, &policy_name("Own"), now)
+        .attach_to(ada, &policy_name("Own"), &change_at(now))
         .await
         .expect("attach to ada");
     store
-        .attach_to(bob, &policy_name("Other"), now)
+        .attach_to(bob, &policy_name("Other"), &change_at(now))
         .await
         .expect("attach to bob");
 
@@ -911,6 +1007,9 @@ async fn what_groups_and_principal_policies_give_a_caller(store: &dyn AccessStor
     );
 }
 
+/// Forgetting a principal takes away all it was given, and saves one record
+/// of it, as given, in the same transaction (ADR 0041); forgetting it again
+/// records nothing, and a forgetting whose record fails does not happen.
 async fn forgetting_a_principal_takes_away_what_it_was_given(store: &dyn AccessStore) {
     save_roles(store, &["support"]).await;
     save_groups(store, &["ops"]).await;
@@ -918,24 +1017,42 @@ async fn forgetting_a_principal_takes_away_what_it_was_given(store: &dyn AccessS
     let (gone, kept, now) = (Uuid::now_v7(), Uuid::now_v7(), SystemClock.now());
     for principal in [gone, kept] {
         store
-            .assign(principal, &role_name("support"), now)
+            .assign(principal, &role_name("support"), &change_at(now))
             .await
             .expect("assign");
-        GroupRepository::add_member(store, &group_name("ops"), principal, now)
+        GroupRepository::add_member(store, &group_name("ops"), principal, &change_at(now))
             .await
             .expect("add");
         store
-            .attach_to(principal, &policy_name("Read"), now)
+            .attach_to(principal, &policy_name("Read"), &change_at(now))
             .await
             .expect("attach");
     }
+    let deleted = Change::new(
+        &Actor::user(Uuid::now_v7()),
+        Action::new("identity:DeleteServiceAccount"),
+        format!("urn:bento::identity:service-account/{gone}"),
+        now + TimeDelta::seconds(1),
+    )
+    .principal(gone);
+    let before = recorded(store, &ChangeFilter::default()).await.len();
 
-    store.forget(gone).await.expect("forget");
-    store
-        .forget(gone)
+    assert!(store.forget(gone, &deleted).await.expect("forget"));
+    assert!(
+        !store
+            .forget(gone, &change())
+            .await
+            .expect("forgetting twice changes nothing")
+    );
+    let taken = store
+        .forget(kept, &deleted)
         .await
-        .expect("forgetting twice changes nothing");
+        .expect_err("a record whose id is taken");
 
+    assert_eq!(taken.code(), "internal");
+    let changes = recorded(store, &ChangeFilter::default()).await;
+    assert_eq!(changes.len(), before + 1, "one record for all it held");
+    assert_eq!(changes[0], deleted, "the record comes back as given");
     let held = |principal| async move {
         store
             .policies_for(Some(principal), &RoleName::authenticated())
@@ -963,7 +1080,7 @@ async fn a_role_is_installed_with_its_policies_or_not_at_all(store: &dyn AccessS
 
     let broken = Role::built_in(role_name("auditor"), "Reads everything.");
     assert_eq!(
-        RoleRepository::install(store, &broken, &[read.clone(), missing], now)
+        RoleRepository::install(store, &broken, &[read.clone(), missing], &change_at(now))
             .await
             .expect_err("a policy that does not exist")
             .code(),
@@ -978,16 +1095,208 @@ async fn a_role_is_installed_with_its_policies_or_not_at_all(store: &dyn AccessS
     );
 
     let auditor = Role::built_in(role_name("auditor"), "Reads everything.");
-    RoleRepository::install(store, &auditor, &[read.clone(), write.clone()], now)
-        .await
-        .expect("install");
-    RoleRepository::install(store, &auditor, std::slice::from_ref(&read), now)
-        .await
-        .expect("a second instance installs it too");
+    RoleRepository::install(
+        store,
+        &auditor,
+        &[read.clone(), write.clone()],
+        &change_at(now),
+    )
+    .await
+    .expect("install");
+    RoleRepository::install(
+        store,
+        &auditor,
+        std::slice::from_ref(&read),
+        &change_at(now),
+    )
+    .await
+    .expect("a second instance installs it too");
     let stored = RoleRepository::find(store, auditor.name())
         .await
         .expect("find")
         .expect("installed");
     assert!(stored.is_built_in());
     assert_eq!(stored.policies(), [read, write]);
+}
+
+/// A write and its record are saved together (ADR 0041): a write that
+/// changes something records its change as given; one that changes
+/// nothing, or fails, records nothing; and one whose record cannot be saved
+/// does not happen.
+async fn a_write_and_its_record_are_saved_together(store: &dyn AccessStore) {
+    save_roles(store, &["support"]).await;
+    let everything = ChangeFilter::default();
+    let before = recorded(store, &everything).await.len();
+    let (admin, ada, bob) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let support = role_name("support");
+    let given = Change::new(
+        &Actor::user(admin),
+        Action::new("access:AssignRole"),
+        "urn:bento::access:role/support",
+        SystemClock.now(),
+    )
+    .related("urn:bento::access:group/ops")
+    .principal(ada);
+
+    assert!(store.assign(ada, &support, &given).await.expect("assign"));
+    assert!(
+        !store
+            .assign(ada, &support, &change())
+            .await
+            .expect("assigning twice changes nothing")
+    );
+    let unknown = store
+        .assign(ada, &role_name("wizard"), &change())
+        .await
+        .expect_err("no such role");
+    PolicyRepository::save(store, &policy("Read", "orders:GetOrder"), &change())
+        .await
+        .expect("save");
+    assert!(
+        store
+            .attach(&support, &policy_name("Read"), &change())
+            .await
+            .expect("attach")
+    );
+    let in_use = PolicyRepository::delete(store, &policy_name("Read"), &change())
+        .await
+        .expect_err("attached");
+    assert!(
+        !RoleRepository::delete(store, &role_name("nobody"), &change())
+            .await
+            .expect("deleting a missing role changes nothing")
+    );
+    let taken = store
+        .assign(bob, &support, &given)
+        .await
+        .expect_err("a record whose id is taken");
+
+    assert_eq!(unknown.code(), "access.unknown_role");
+    assert_eq!(in_use.code(), "access.policy_in_use");
+    assert_eq!(taken.code(), "internal");
+    assert!(
+        store.roles_of(bob).await.expect("roles of").is_empty(),
+        "the write whose record failed was undone"
+    );
+    let changes = recorded(store, &everything).await;
+    assert_eq!(
+        changes.len(),
+        before + 3,
+        "the assignment, the policy and the attachment"
+    );
+    assert_eq!(changes[2], given, "the record comes back as given");
+}
+
+/// Changes are listed the newest first, a page at a time both ways, and
+/// narrowed by who made them, whom they gave something to or took it from,
+/// and what they acted on or linked.
+async fn lists_changes_newest_first_narrowed_and_paged(store: &dyn AccessStore) {
+    let now = SystemClock.now();
+    let earlier = now - TimeDelta::hours(1);
+    for name in ["support", "billing"] {
+        let role = Role::create(role_name(name), "").expect("a role");
+        RoleRepository::save(store, &role, &change_at(earlier))
+            .await
+            .expect("save");
+    }
+    PolicyRepository::save(
+        store,
+        &policy("Read", "orders:GetOrder"),
+        &change_at(earlier),
+    )
+    .await
+    .expect("save");
+    let (admin, robot, ada, bob) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    let (by_admin, by_robot) = (Actor::user(admin), Actor::service_account(robot));
+    let made = |actor: &Actor, action: &'static str, resource: &str, minutes_ago: i64| {
+        Change::new(
+            actor,
+            Action::new(action),
+            resource,
+            now - TimeDelta::minutes(minutes_ago),
+        )
+    };
+    let (support, billing, read) = (
+        role_name("support"),
+        role_name("billing"),
+        policy_name("Read"),
+    );
+    let (support_urn, billing_urn, read_urn) = (
+        "urn:bento::access:role/support",
+        "urn:bento::access:role/billing",
+        "urn:bento::access:policy/Read",
+    );
+    let ada_urn = format!("urn:bento::users:user/{ada}");
+    let c1 = made(&by_admin, "access:AssignRole", support_urn, 4).principal(ada);
+    let c2 = made(&by_robot, "access:AttachRolePolicy", billing_urn, 3).related(read_urn);
+    let c3 = made(&by_admin, "access:AttachUserPolicy", &ada_urn, 2)
+        .related(read_urn)
+        .principal(ada);
+    let c4 = made(&by_admin, "access:RevokeRole", support_urn, 1).principal(ada);
+    let c5 = made(&by_admin, "access:AssignRole", billing_urn, 0).principal(bob);
+    assert!(store.assign(ada, &support, &c1).await.expect("assign"));
+    assert!(store.attach(&billing, &read, &c2).await.expect("attach"));
+    assert!(store.attach_to(ada, &read, &c3).await.expect("attach"));
+    assert!(store.revoke(ada, &support, &c4).await.expect("revoke"));
+    assert!(store.assign(bob, &billing, &c5).await.expect("assign"));
+    let ids = |changes: &[Change]| changes.iter().map(|change| change.id).collect::<Vec<_>>();
+    let narrowed = |actor, principal, resource: Option<&str>| ChangeFilter {
+        actor,
+        principal,
+        resource: resource.map(ToOwned::to_owned),
+    };
+
+    let everything = recorded(store, &ChangeFilter::default()).await;
+    assert_eq!(everything.len(), 8, "the two roles, the policy, and five");
+    assert_eq!(ids(&everything[..5]), [c5.id, c4.id, c3.id, c2.id, c1.id]);
+    for (filter, expected) in [
+        (
+            narrowed(Some(admin), None, None),
+            vec![c5.id, c4.id, c3.id, c1.id],
+        ),
+        (narrowed(Some(robot), None, None), vec![c2.id]),
+        (narrowed(None, Some(ada), None), vec![c4.id, c3.id, c1.id]),
+        (narrowed(None, None, Some(support_urn)), vec![c4.id, c1.id]),
+        (narrowed(None, None, Some(read_urn)), vec![c3.id, c2.id]),
+        (narrowed(None, None, Some(ada_urn.as_str())), vec![c3.id]),
+        (narrowed(Some(admin), None, Some(read_urn)), vec![c3.id]),
+        (narrowed(Some(admin), Some(bob), None), vec![c5.id]),
+        (narrowed(Some(Uuid::now_v7()), None, None), vec![]),
+    ] {
+        assert_eq!(ids(&recorded(store, &filter).await), expected, "{filter:?}");
+    }
+
+    let admins = narrowed(Some(admin), None, None);
+    let first = ChangeLog::list(store, &admins, PageRequest::first(2).expect("a page"))
+        .await
+        .expect("a page");
+    let second = ChangeLog::list(
+        store,
+        &admins,
+        PageRequest::after(first.next_cursor().expect("more").clone(), 2).expect("a page"),
+    )
+    .await
+    .expect("a page");
+    let back = ChangeLog::list(
+        store,
+        &admins,
+        PageRequest::before(second.previous_cursor().expect("before").clone(), 2).expect("a page"),
+    )
+    .await
+    .expect("a page");
+
+    assert_eq!(ids(first.items()), [c5.id, c4.id]);
+    assert_eq!(ids(second.items()), [c3.id, c1.id]);
+    assert_eq!(second.next_cursor(), None, "the last page");
+    assert_eq!(back, first, "the same page, cursors included");
+    assert_eq!(
+        listed(store, &admins, PageRequest::last(1).expect("a page")).await,
+        [c1],
+        "the oldest"
+    );
 }

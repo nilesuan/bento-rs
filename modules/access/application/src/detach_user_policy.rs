@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use access_domain::{
     KnownPrincipals, PolicyName, PolicyRepository, Principal,
-    authorization::{DETACH_USER_POLICY, POLICY_NAME},
+    authorization::{self, DETACH_USER_POLICY, POLICY_NAME},
 };
-use kernel::{Actor, AppError, Authorizer};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 
 use crate::lookup::{existing_policy, known_principal};
 
@@ -19,6 +19,7 @@ pub struct DetachUserPolicy {
     authorizer: Arc<dyn Authorizer>,
     policies: Arc<dyn PolicyRepository>,
     principals: Arc<dyn KnownPrincipals>,
+    clock: Arc<dyn Clock>,
 }
 
 impl DetachUserPolicy {
@@ -26,11 +27,13 @@ impl DetachUserPolicy {
         authorizer: Arc<dyn Authorizer>,
         policies: Arc<dyn PolicyRepository>,
         principals: Arc<dyn KnownPrincipals>,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             authorizer,
             policies,
             principals,
+            clock,
         }
     }
 
@@ -47,7 +50,22 @@ impl DetachUserPolicy {
         let policy = PolicyName::parse(policy)?;
         existing_policy(self.policies.as_ref(), &policy).await?;
         known_principal(self.principals.as_ref(), principal).await?;
-        self.policies.detach_from(principal.id(), &policy).await
+        let change = Change::new(
+            actor,
+            DETACH_USER_POLICY,
+            principal.resource(),
+            self.clock.now(),
+        )
+        .related(authorization::policy(policy.as_str()))
+        .principal(principal.id());
+        if self
+            .policies
+            .detach_from(principal.id(), &policy, &change)
+            .await?
+        {
+            change.trace();
+        }
+        Ok(())
     }
 }
 
