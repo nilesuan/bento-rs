@@ -18,7 +18,7 @@ use identity_infrastructure::{
     InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, InMemoryRevokedTokens,
     InMemoryServiceAccountStore, JwtAccessTokens,
 };
-use kernel::{Actor, AppError, Clock, FixedClock, SystemClock, testing::FakeAuthorizer};
+use kernel::{Actor, AppError, Change, Clock, FixedClock, SystemClock, testing::FakeAuthorizer};
 use uuid::Uuid;
 
 use crate::{
@@ -218,20 +218,30 @@ impl IdentityMailer for Mailer {
 }
 
 /// Stands in for the access module: keeps the ids of the service accounts
-/// whose grants it was told to forget.
+/// whose grants it was told to forget, with the record of each.
 #[derive(Default)]
-pub struct Grants(Mutex<Vec<Uuid>>);
+pub struct Grants(Mutex<Vec<(Uuid, Change)>>);
 
 impl Grants {
     pub fn forgotten(&self) -> Vec<Uuid> {
-        self.0.lock().unwrap().clone()
+        self.0.lock().unwrap().iter().map(|(id, _)| *id).collect()
+    }
+
+    /// The records it was given, in order.
+    pub fn changes(&self) -> Vec<Change> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, change)| change.clone())
+            .collect()
     }
 }
 
 #[async_trait]
 impl PrincipalGrants for Grants {
-    async fn forget(&self, id: Uuid) -> Result<(), AppError> {
-        self.0.lock().unwrap().push(id);
+    async fn forget(&self, id: Uuid, change: &Change) -> Result<(), AppError> {
+        self.0.lock().unwrap().push((id, change.clone()));
         Ok(())
     }
 }
@@ -305,6 +315,7 @@ impl Harness {
             authorizer: authorizer.clone(),
             service_accounts: Arc::new(store.clone()),
             client_secrets: Arc::new(store.clone()),
+            changes: Arc::new(store.clone()),
             grants: grants.clone(),
             revoked_tokens: Arc::new(InMemoryRevokedTokens::default()),
             clock: Arc::new(FixedClock(now)),

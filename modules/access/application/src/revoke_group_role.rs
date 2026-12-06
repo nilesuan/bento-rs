@@ -4,7 +4,7 @@ use access_domain::{
     AccessError, GroupName, GroupRepository, RoleName, RoleRepository,
     authorization::{self, GROUP_NAME, REVOKE_GROUP_ROLE},
 };
-use kernel::{Actor, AppError, Authorizer};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 
 use crate::lookup::{existing_group, existing_role};
 
@@ -17,6 +17,7 @@ pub struct RevokeGroupRole {
     authorizer: Arc<dyn Authorizer>,
     groups: Arc<dyn GroupRepository>,
     roles: Arc<dyn RoleRepository>,
+    clock: Arc<dyn Clock>,
 }
 
 impl RevokeGroupRole {
@@ -24,11 +25,13 @@ impl RevokeGroupRole {
         authorizer: Arc<dyn Authorizer>,
         groups: Arc<dyn GroupRepository>,
         roles: Arc<dyn RoleRepository>,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             authorizer,
             groups,
             roles,
+            clock,
         }
     }
 
@@ -44,7 +47,17 @@ impl RevokeGroupRole {
         }
         existing_group(self.groups.as_ref(), &group).await?;
         existing_role(self.roles.as_ref(), &role).await?;
-        self.groups.revoke_role(&group, &role).await
+        let change = Change::new(
+            actor,
+            REVOKE_GROUP_ROLE,
+            authorization::role(role.as_str()),
+            self.clock.now(),
+        )
+        .related(authorization::group(group.as_str()));
+        if self.groups.revoke_role(&group, &role, &change).await? {
+            change.trace();
+        }
+        Ok(())
     }
 }
 

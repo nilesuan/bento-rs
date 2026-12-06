@@ -34,6 +34,10 @@ pub const LIST_USER_GROUPS: Action = Action::new("access:ListUserGroups");
 pub const ATTACH_USER_POLICY: Action = Action::new("access:AttachUserPolicy");
 pub const DETACH_USER_POLICY: Action = Action::new("access:DetachUserPolicy");
 pub const LIST_USER_POLICIES: Action = Action::new("access:ListUserPolicies");
+/// Reading who changed policies, roles and groups, and what principals
+/// hold (ADR 0041). Only `AdministratorAccess` allows it out of the box: the
+/// records name every principal that holds anything.
+pub const LIST_CHANGES: Action = Action::new("access:ListChanges");
 
 /// The policy that an `access:Attach…Policy` or `access:Detach…Policy`
 /// request attaches or detaches, so that a policy can let someone hand out
@@ -51,6 +55,8 @@ pub const ALL_POLICIES: &str = kernel::urn!("access", "policy", "*");
 pub const ALL_ROLES: &str = kernel::urn!("access", "role", "*");
 /// Every group, for listing.
 pub const ALL_GROUPS: &str = kernel::urn!("access", "group", "*");
+/// Every record of a change, for listing.
+pub const ALL_CHANGES: &str = kernel::urn!("access", "change", "*");
 
 /// `urn:bento::access:policy/<name>`.
 pub fn policy(name: &str) -> String {
@@ -151,8 +157,9 @@ pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
         ATTACH_USER_POLICY,
         DETACH_USER_POLICY,
         LIST_USER_POLICIES,
+        LIST_CHANGES,
     ],
-    resource_types: &["policy", "role", "group"],
+    resource_types: &["policy", "role", "group", "change"],
     condition_keys: &[POLICY_NAME, GROUP_NAME],
     policies: &[
         BuiltInPolicy {

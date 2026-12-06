@@ -4,7 +4,7 @@ use access_domain::{
     GroupName, GroupRepository, PolicyName, PolicyRepository,
     authorization::{self, DETACH_GROUP_POLICY, POLICY_NAME},
 };
-use kernel::{Actor, AppError, Authorizer};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 
 use crate::lookup::{existing_group, existing_policy};
 
@@ -17,6 +17,7 @@ pub struct DetachGroupPolicy {
     authorizer: Arc<dyn Authorizer>,
     groups: Arc<dyn GroupRepository>,
     policies: Arc<dyn PolicyRepository>,
+    clock: Arc<dyn Clock>,
 }
 
 impl DetachGroupPolicy {
@@ -24,11 +25,13 @@ impl DetachGroupPolicy {
         authorizer: Arc<dyn Authorizer>,
         groups: Arc<dyn GroupRepository>,
         policies: Arc<dyn PolicyRepository>,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             authorizer,
             groups,
             policies,
+            clock,
         }
     }
 
@@ -41,7 +44,17 @@ impl DetachGroupPolicy {
         let policy = PolicyName::parse(policy)?;
         existing_group(self.groups.as_ref(), &group).await?;
         existing_policy(self.policies.as_ref(), &policy).await?;
-        self.groups.detach_policy(&group, &policy).await
+        let change = Change::new(
+            actor,
+            DETACH_GROUP_POLICY,
+            authorization::group(group.as_str()),
+            self.clock.now(),
+        )
+        .related(authorization::policy(policy.as_str()));
+        if self.groups.detach_policy(&group, &policy, &change).await? {
+            change.trace();
+        }
+        Ok(())
     }
 }
 

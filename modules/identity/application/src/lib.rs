@@ -24,6 +24,7 @@ mod directory;
 mod get_service_account;
 mod issue_service_token;
 mod links;
+mod list_changes;
 mod list_client_secrets;
 mod list_service_accounts;
 mod password_reset;
@@ -40,9 +41,10 @@ mod verify_email;
 use std::sync::Arc;
 
 use identity_domain::{
-    AccessTokens, ClientSecretRepository, CredentialRepository, ExternalIdentityRepository,
-    ExternalTokens, IdentityError, IdentityMailer, OneTimeTokenRepository, PasswordHasher,
-    PrincipalGrants, RefreshTokenRepository, RevokedTokens, ServiceAccountRepository, UserAccounts,
+    AccessTokens, ChangeLog, ClientSecretRepository, CredentialRepository,
+    ExternalIdentityRepository, ExternalTokens, IdentityError, IdentityMailer,
+    OneTimeTokenRepository, PasswordHasher, PrincipalGrants, RefreshTokenRepository, RevokedTokens,
+    ServiceAccountRepository, UserAccounts,
 };
 use kernel::{AppError, Authorizer, Clock};
 
@@ -54,6 +56,7 @@ pub use delete_service_account::DeleteServiceAccount;
 pub use directory::ServiceAccountDirectoryService;
 pub use get_service_account::GetServiceAccount;
 pub use issue_service_token::IssueServiceToken;
+pub use list_changes::ListChanges;
 pub use list_client_secrets::ListClientSecrets;
 pub use list_service_accounts::ListServiceAccounts;
 pub use password_reset::{RequestPasswordReset, ResetPassword, ResetPasswordInput};
@@ -84,6 +87,9 @@ pub struct IdentityPorts {
     pub authorizer: Arc<dyn Authorizer>,
     pub service_accounts: Arc<dyn ServiceAccountRepository>,
     pub client_secrets: Arc<dyn ClientSecretRepository>,
+    /// The records of who created and deleted service accounts, and
+    /// created and revoked their secrets (ADR 0041).
+    pub changes: Arc<dyn ChangeLog>,
     /// What deleted service accounts were given to do, to take away.
     pub grants: Arc<dyn PrincipalGrants>,
     /// The access tokens refused before they expire. Every instance of the
@@ -179,6 +185,7 @@ pub struct ServiceAccountUseCases {
     pub create_client_secret: CreateClientSecret,
     pub revoke_client_secret: RevokeClientSecret,
     pub issue_service_token: IssueServiceToken,
+    pub list_changes: ListChanges,
 }
 
 impl ServiceAccountUseCases {
@@ -192,6 +199,7 @@ impl ServiceAccountUseCases {
             create_client_secret: CreateClientSecret::new(ports),
             revoke_client_secret: RevokeClientSecret::new(ports),
             issue_service_token: IssueServiceToken::new(ports, settings),
+            list_changes: ListChanges::new(ports),
         }
     }
 }

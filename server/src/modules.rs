@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use access_application::{AccessGrantsService, AccessPorts, AccessUseCases};
 use access_domain::{
-    Catalog, GrantRepository, GroupRepository, PolicyRepository, PolicySource, RoleRepository,
+    Catalog, ChangeLog as AccessChangeLog, GrantRepository, GroupRepository, PolicyRepository,
+    PolicySource, RoleRepository,
 };
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
 use anyhow::Context;
@@ -18,9 +19,9 @@ use identity_application::{
     ProviderSettings, ServiceAccountDirectoryService, SessionSettings,
 };
 use identity_domain::{
-    ClientSecretRepository, CredentialRepository, ExternalIdentityRepository,
-    OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository, RevokedTokens,
-    ServiceAccountRepository,
+    ChangeLog as IdentityChangeLog, ClientSecretRepository, CredentialRepository,
+    ExternalIdentityRepository, OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository,
+    RevokedTokens, ServiceAccountRepository,
 };
 use identity_infrastructure::{
     Argon2PasswordHasher, EmailIdentityMailer, InMemoryCredentialRepository,
@@ -287,6 +288,7 @@ struct Adapters {
     groups: Arc<dyn GroupRepository>,
     grants: Arc<dyn GrantRepository>,
     policy_source: Arc<dyn PolicySource>,
+    access_changes: Arc<dyn AccessChangeLog>,
     credentials: Arc<dyn CredentialRepository>,
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
@@ -294,6 +296,7 @@ struct Adapters {
     external_identities: Arc<dyn ExternalIdentityRepository>,
     service_accounts: Arc<dyn ServiceAccountRepository>,
     client_secrets: Arc<dyn ClientSecretRepository>,
+    identity_changes: Arc<dyn IdentityChangeLog>,
     revoked_tokens: Arc<dyn RevokedTokens>,
     job_queue: Arc<dyn JobQueue>,
     dead_jobs: Arc<dyn DeadJobRepository>,
@@ -333,6 +336,7 @@ impl Modules {
             roles: Arc::new(access.clone()),
             groups: Arc::new(access.clone()),
             grants: Arc::new(access.clone()),
+            access_changes: Arc::new(access.clone()),
             policy_source: Arc::new(access),
             credentials: Arc::new(PgCredentialRepository::new(identity.clone())),
             refresh_tokens: Arc::new(PgRefreshTokenRepository::new(identity.clone())),
@@ -340,6 +344,7 @@ impl Modules {
             passwords: Arc::new(Argon2PasswordHasher::recommended()),
             external_identities: Arc::new(PgExternalIdentityRepository::new(identity)),
             service_accounts: Arc::new(service_accounts.clone()),
+            identity_changes: Arc::new(service_accounts.clone()),
             client_secrets: Arc::new(service_accounts),
             revoked_tokens: revoked_tokens(resources.module("identity")?.cache_server, &*clock)
                 .await,
@@ -384,6 +389,7 @@ impl Modules {
             roles: Arc::new(access.clone()),
             groups: Arc::new(access.clone()),
             grants: Arc::new(access.clone()),
+            access_changes: Arc::new(access.clone()),
             policy_source: Arc::new(access),
             credentials: Arc::new(credentials.clone()),
             refresh_tokens: Arc::new(refresh.clone()),
@@ -391,6 +397,7 @@ impl Modules {
             passwords: Arc::new(Argon2PasswordHasher::insecure_fast()),
             external_identities: Arc::new(InMemoryExternalIdentityRepository::default()),
             service_accounts: Arc::new(service_accounts.clone()),
+            identity_changes: Arc::new(service_accounts.clone()),
             client_secrets: Arc::new(service_accounts),
             revoked_tokens: Arc::new(InMemoryRevokedTokens::default()),
             job_queue: Arc::new(InMemoryJobQueue::default()),
@@ -433,6 +440,7 @@ impl Modules {
                 roles: adapters.roles,
                 groups: adapters.groups,
                 source: adapters.policy_source,
+                changes: adapters.access_changes,
                 principals: Arc::new(UsersAndServiceAccounts::new(
                     user_directory.clone(),
                     service_account_directory,
@@ -557,6 +565,7 @@ impl Modules {
                         authorizer,
                         service_accounts: adapters.service_accounts,
                         client_secrets: adapters.client_secrets,
+                        changes: adapters.identity_changes,
                         grants,
                         revoked_tokens: adapters.revoked_tokens,
                         clock,

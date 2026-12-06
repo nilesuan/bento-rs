@@ -4,7 +4,7 @@ use access_domain::{
     GroupName, GroupRepository,
     authorization::{self, REMOVE_GROUP_MEMBER},
 };
-use kernel::{Actor, AppError, Authorizer};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 use uuid::Uuid;
 
 use crate::lookup::existing_group;
@@ -18,11 +18,20 @@ use crate::lookup::existing_group;
 pub struct RemoveGroupMember {
     authorizer: Arc<dyn Authorizer>,
     groups: Arc<dyn GroupRepository>,
+    clock: Arc<dyn Clock>,
 }
 
 impl RemoveGroupMember {
-    pub fn new(authorizer: Arc<dyn Authorizer>, groups: Arc<dyn GroupRepository>) -> Self {
-        Self { authorizer, groups }
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        groups: Arc<dyn GroupRepository>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            authorizer,
+            groups,
+            clock,
+        }
     }
 
     pub async fn execute(
@@ -36,7 +45,21 @@ impl RemoveGroupMember {
             .await?;
         let group = GroupName::parse(group)?;
         existing_group(self.groups.as_ref(), &group).await?;
-        self.groups.remove_member(&group, member_id).await
+        let change = Change::new(
+            actor,
+            REMOVE_GROUP_MEMBER,
+            authorization::group(group.as_str()),
+            self.clock.now(),
+        )
+        .principal(member_id);
+        if self
+            .groups
+            .remove_member(&group, member_id, &change)
+            .await?
+        {
+            change.trace();
+        }
+        Ok(())
     }
 }
 
