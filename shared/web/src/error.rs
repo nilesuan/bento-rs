@@ -37,18 +37,7 @@ impl IntoResponse for ApiError {
         let err = self.0;
         log_if_internal(&err);
         let status = status_for(err.kind());
-        let problem = Problem {
-            problem_type: "about:blank",
-            title: status.canonical_reason().unwrap_or("Error"),
-            status: status.as_u16(),
-            detail: err.message(),
-            code: err.code(),
-        };
-        let mut response = (status, axum::Json(problem)).into_response();
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/problem+json"),
-        );
+        let mut response = problem(status, err.code(), err.message());
         if status == StatusCode::UNAUTHORIZED {
             // RFC 6750: a 401 names the scheme that would succeed.
             response
@@ -57,6 +46,28 @@ impl IntoResponse for ApiError {
         }
         response
     }
+}
+
+/// A problem details response with our stable `code`, for what goes wrong
+/// in HTTP itself, before any use case runs, and that no [`ErrorKind`]
+/// names: a method that a route does not take (405), or a request that ran
+/// out of time (503). Everything else is an [`AppError`], answered through
+/// [`ApiError`]. The code follows the same rules (`request.timeout`): once
+/// shipped, it never changes.
+pub fn problem(status: StatusCode, code: &str, detail: &str) -> Response {
+    let problem = Problem {
+        problem_type: "about:blank",
+        title: status.canonical_reason().unwrap_or("Error"),
+        status: status.as_u16(),
+        detail,
+        code,
+    };
+    let mut response = (status, axum::Json(problem)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
+    response
 }
 
 /// Turns an [`AppError`] into a GraphQL error. `extensions.code` follows the

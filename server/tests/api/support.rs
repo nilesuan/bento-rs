@@ -147,17 +147,31 @@ impl TestApp {
 
     /// The app, letting web apps on `origins` call it from a browser.
     pub async fn with_cors(origins: &[&str]) -> Self {
+        Self::with_request_timeout_and_cors(Duration::from_secs(30), origins).await
+    }
+
+    /// The app, with explicit timeout and CORS settings.
+    pub async fn with_request_timeout_and_cors(
+        request_timeout: Duration,
+        origins: &[&str],
+    ) -> Self {
         let origins = origins
             .iter()
             .map(|origin| HeaderValue::from_str(origin).expect("an origin"))
             .collect();
-        Self::build(&Settings::for_tests(), origins).await
+        let settings = Settings {
+            request_timeout,
+            ..Settings::for_tests()
+        };
+        Self::build(&settings, origins).await
     }
 
     async fn with_settings(settings: &Settings) -> Self {
         Self::build(settings, Vec::new()).await
     }
 
+    /// The app, whose requests time out after `settings.request_timeout`,
+    /// as the erasure of a deleted user's data expects.
     async fn build(settings: &Settings, cors_allowed_origins: Vec<HeaderValue>) -> Self {
         let mailbox = InMemoryMailbox::default();
         let clock = Arc::new(TestClock::default());
