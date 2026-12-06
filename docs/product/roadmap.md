@@ -23,9 +23,13 @@ No date on this page is a commitment. The order of Next and Later is a forecast,
 
 ## Roadmap
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e3e4a898398419eac6feef632b4ea98ca0d78839ec3f75c0cd905b59d786cd4b -->
+
 | Horizon | Outcome or problem | Candidate capability | Evidence and rationale | Success measure | Confidence | Dependency | Owner |
 |---|---|---|---|---|---|---|---|
-| Now | A project can start from working, tested foundations | Release 0.1.0: the initial template and the stack of pull requests ([PRD](prd.md), [delivery plan](delivery-plan.md#ordered-work)) | The maintainer's requests | Every CI check passes on the release commit; the first project is created from it | High: built and in review | The maintainer's review of the stack | Maintainer |
+| Now | A project can start from working, tested foundations | Release 0.1.0: the initial template and the stack of pull requests ([PRD](prd.md), [delivery plan](delivery-plan.md#ordered-work)) | The maintainer's requests | Every CI check passes on the release commit. The [known issue gate](known-issues.md#known-issues) is met: KI-06 to KI-09 and KI-17 to KI-20 have recorded decisions, the other open issues are closed, and closure evidence covers every fix required for 0.1.0. The first project is created from the release | High: built and in review | The maintainer's review of the stack | Maintainer |
 | Now | A deployment rolls out, rolls back and stops safely | Workers leave job kinds they do not know, and an older build leaves newer built-ins alone (KI-14); a delay before shutdown while readiness answers 503; a health signal for `bento work`; the commit beside the version; commands that repair access start while a provider is down. Decided on 2026-12-06 | [PRD](prd.md#open-questions-and-decision) | A rollback and a rollout pass a test each | High: decided, in progress | None | Maintainer |
 | Now | Clients know what the API promises | Problem details for every error; GraphQL `Int` values that fit 32 bits; a written compatibility policy ([ADR 0037](../adr/0037-what-the-api-promises-its-clients.md)) and versioning policy ([ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md)). Decided on 2026-12-06 | [API contract](api-contract.md); [PRD](prd.md#open-questions-and-decision) | Every error answer has a body; no value overflows `Int` | High: decided, in progress | None | Maintainer |
 | Now | A project need not add its own attempt limits or CORS before it faces the internet | Limits on sign-in, sign-up, the emails and the token endpoint; CORS, off until a setting lists the origins. Moved from Next on 2026-12-06 | architecture.md says those endpoints need it before they face the internet; [threat model](threat-model.md); KI-02, KI-03 | A project exposes the API with no attempt limit or CORS of its own to add. TLS in front, and the rest of the deployment's work in the [threat model](threat-model.md), stay the project's | High: decided, in progress | None | Maintainer |
@@ -43,6 +47,8 @@ No date on this page is a commitment. The order of Next and Later is a forecast,
 | Later | Large files | Streaming uploads and downloads, presigned S3 URLs, and a sweeper for contents left without a record | Contents are held in memory up to `FILES_MAX_BYTES` | Evidence needed: a project's file sizes | Low | A project that needs it | Maintainer |
 | Later | Stronger accounts | Multi-factor authentication without a provider, account lockout, changing an email address, passwords and a provider together | Listed as not included | Evidence needed | Low | A project that needs it | Maintainer |
 | Later | More brokers | Other job queues, such as Azure Service Bus or NATS JetStream, as adapters that pass the contract | ADR 0020 and 0021 set the pattern | The contract passes | Low | A project that needs it | Maintainer |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Commitments and boundaries
 

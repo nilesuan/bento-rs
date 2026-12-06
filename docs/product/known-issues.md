@@ -25,7 +25,13 @@ The issues below were found in the candidate for 0.1.0, `c615b15` with #16 and #
 
 ## Known issues
 
-The maintainer decided on 2026-12-06 to fix KI-02, KI-03, KI-05 and KI-13 to KI-16 before 0.1.0 ([PRD](prd.md#open-questions-and-decision)). Each other open issue needs a decision before 0.1.0; its row gives the target proposed so far.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a19166e5589456c5e981c1b7e54bc97c4d0f93cde95c654de13aef4bd18b1faf -->
+
+The maintainer decided on 2026-12-06 to fix KI-02, KI-03, KI-05 and KI-13 to KI-16 before 0.1.0 ([PRD](prd.md#open-questions-and-decision)). Those fixes must merge and have [closure evidence](#closure-evidence) before tagging 0.1.0. Record a maintainer decision for KI-06 to KI-09 and KI-17 to KI-20 under [Risk decision](#risk-decision) before 0.1.0; each row keeps its proposed target until the decision is recorded. If a decision calls for a fix before 0.1.0, that fix also needs closure evidence.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 | ID | Symptom and affected users | Reproduction or evidence | Severity | Priority | Workaround | Owner | Target resolution |
 |---|---|---|---|---|---|---|---|
