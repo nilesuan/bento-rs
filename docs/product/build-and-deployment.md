@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-05 |
+| Last reviewed | 2026-12-06 |
 | Review trigger | When the toolchain, the lockfile, the Dockerfile, the CI workflow, the binary's commands, configuration, migrations or recovery steps change, and when a project records its own hosting |
 | Related work | [Configuration](../architecture.md#configuration), [runbook](runbook.md), [test report](test-report.md), [known issues](known-issues.md) |
 
@@ -129,15 +129,15 @@ Before deploying a release that retires a built-in policy, freeze its attachment
 
 ## Evidence and maintenance
 
-- **Evidence.** CI run 47364609118 passed on `c615b15` (#14) on 2026-12-04, as on each lower pull request (T-06). Its test `the_binary_exports_traces_metrics_and_logs_over_otlp` starts the binary against Postgres, migrating at start, and gets 200 from both probes. Shutdown: T-09, run locally, since CI ends the binary with SIGKILL. Since ADR 0044, `server/tests/probes.rs` sends SIGTERM to `serve` and `work`, and runs with the Postgres tests, in CI too: CI run 47586386375 passed on `812ba7c` (#44) on 2026-12-06, and CI run 47612674064, with `--include-ignored`, on `526f2c4`, with the review's changes until then, on 2026-12-06. Its later changes, and main's merges, passed locally on `d4e9d86` on 2026-12-06: the workspace, and the server's probe and command tests with `--include-ignored`, as the jobs adapters' did on `bb00a67`; CI has NOT RUN on `d4e9d86`. Deployment and rollback: NOT RUN.
+- **Evidence.** CI run 47364609118 passed on `c615b15` (#14) on 2026-12-04, as on each lower pull request (T-06). Its test `the_binary_exports_traces_metrics_and_logs_over_otlp` starts the binary against Postgres, migrating at start, and gets 200 from both probes. Shutdown: T-09, run locally, since CI ends the binary with SIGKILL. Since ADR 0044, `server/tests/probes.rs` sends SIGTERM to `serve` and `work`, and runs with the Postgres tests, in CI too: CI run 47586386375 passed on `812ba7c` (#44) on 2026-12-06, and CI run 47612674064, with `--include-ignored`, on `526f2c4`, with the review's changes until then, on 2026-12-06. Its later changes, and main's merges, passed locally on `d4e9d86` on 2026-12-06: the workspace, and the server's probe and command tests with `--include-ignored`, as the jobs adapters' did on `bb00a67`. On `main`, #44 is `50c9b32`: its CI run, [47618145960](https://github.com/nilesuan/bento-rs/actions/runs/47618145960), passed them with `--include-ignored` on 2026-12-06, `serve_answers_readiness_with_503_and_serves_until_the_delay_ends`, `work_answers_the_probes_on_its_own_port_and_nothing_else` and `work_is_not_ready_while_it_cannot_reach_the_job_queue` among them. Since #36, tests run an older catalog of built-ins, and an older worker, against what a newer release wrote and queued ([KI-14's closure evidence](known-issues.md#closure-evidence)). Deployment and rollback: NOT RUN.
 - **Findings, open for the Maintainer** (the stop and rollout questions are also in the [PRD](prd.md#open-questions-and-decision)):
-  - CI checks no licences, and no crate outside the binary, and `main` does not require its jobs ([`ci.yml`](../../.github/workflows/ci.yml));
+  - CI checks no licences, and no crate outside the binary ([`ci.yml`](../../.github/workflows/ci.yml)). `main` requires its six jobs since 2026-12-05, with no review, and not for admins ([RISK-09](risks.md));
   - the release workflow has never run, since nothing is tagged ([`release.yml`](../../.github/workflows/release.yml));
   - a rollback to an image from before #32 demotes a newer built-in role, and blocks rolling forward ([failure and recovery](#failure-and-recovery), [KI-14](known-issues.md)).
 
 ## Integration and release identities
 
-The candidate is `c615b15` with this documentation (#16) and #17, which changes the CI workflow, `xtask` and documentation, and nothing in the binary. There is no merge queue: a squash or a rebase gives `main` commits other than those tested on the pull request, and the CI run on each push to `main` qualifies them ([delivery plan](delivery-plan.md)). No artifact is distributed: projects copy the repository. There is no tag yet: the release will be `v0.1.0`, its GitHub release and a [changelog](../../CHANGELOG.md) section. A flag's feature reaches users only when an admin turns it on.
+The candidate is `main`: since the stack merged on 2026-12-05, and since 2026-12-06 with every fix decided that day, at `f437cd4` ([status](status.md)). There is no merge queue: a squash or a rebase gives `main` commits other than those tested on the pull request, and the CI run on each push to `main` qualifies them ([delivery plan](delivery-plan.md)). No artifact is distributed: projects copy the repository. There is no tag yet: the release will be `v0.1.0`, its GitHub release and a [changelog](../../CHANGELOG.md) section. A flag's feature reaches users only when an admin turns it on.
 
 ## Adopt the platform walkthrough
 
