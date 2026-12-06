@@ -130,6 +130,10 @@ Three behaviours to plan for in operations ([runbook](runbook.md)):
 
 ## Closure evidence
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:52e55f4ab231665f903a14a1186dea0bfe4d7f0f9fc6dc3b42996f2f4ca6cff1 -->
+
 | Issue | Fixed by | Evidence |
 |---|---|---|
 | KI-01 | #18: `rust:1-slim-trixie` and `gcr.io/distroless/cc-debian13:nonroot` | Built and run locally on 2026-12-05: `bento migrate` applied the migrations, and `bento serve` answered both probes with 200, signed a user up, and stopped on SIGTERM. CI's Docker image job passed on #18, on `6ca786f`, in run [47418463010](https://github.com/nilesuan/bento-rs/actions/runs/47418463010), 2026-12-04 |
@@ -138,6 +142,9 @@ Three behaviours to plan for in operations ([runbook](runbook.md)):
 | KI-04 | #32: `Notification::record_delivery`, and `record_failure` when it gives up, empty the body, and the Postgres outbox writes it back with the outcome | `the_body_is_kept_only_while_it_may_be_sent`, and against Postgres `a_body_is_kept_only_until_the_email_is_sent_or_given_up`, which reads the column. Passed in CI run [47567243359](https://github.com/nilesuan/bento-rs/actions/runs/47567243359) on `c57de0e` (#32), 2026-12-05, and locally on `0dd03e5` |
 | KI-12 | #32: `LogEmailSender` logs `to` and `subject` | Read in the code at `76228cd` on 2026-12-06. No test reads the log, so no CI run covers it: NOT RUN in CI, and NOT RUN against a running server |
 | KI-21 | #30: `LocalBlobStore::check_writable` creates the directory if it is missing, writes a new file in it and removes it, and syncs the directory, as an upload does; `serve` and `work` call it before they connect to anything. `LocalBlobStore::new` touches nothing, so the other commands neither create nor write it | `serve_and_work_stop_at_once_when_files_cannot_be_written`, `one_off_commands_run_where_files_cannot_be_written`, `a_directory_that_cannot_be_written_fails`, `a_directory_that_cannot_be_read_fails` and `a_new_store_touches_nothing_and_the_check_creates_its_directory`. The image built from #30, run read-only on 2026-12-05: without a volume, `serve` and `work` stopped at once, naming `FILES_LOCAL_DIR` and "Read-only file system", while `migrate` applied the migrations and `grant-role` got through startup to its own error; with a volume, `serve` answered both probes with 200 and left the volume empty. The tests passed in CI run [47553592143](https://github.com/nilesuan/bento-rs/actions/runs/47553592143) on `d9f56a3` (#30), 2026-12-05, whose image scan failed on the base's libssl, fixed by #33 |
+| KI-15 | #43: access and identity save audit records in the same transaction as the recorded change and expose them to admins | The access and identity repository contracts and the REST and GraphQL audit history tests passed on `90f7323` in CI run [47586278833](https://github.com/nilesuan/bento-rs/actions/runs/47586278833), 2026-12-06. Mixed version rollout and log delivery verification: NOT RUN. |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 The defects fixed within the stack are in the [test report](test-report.md#defects-and-gaps).
 

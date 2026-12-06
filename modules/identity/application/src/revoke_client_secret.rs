@@ -53,14 +53,14 @@ impl RevokeClientSecret {
         if revocation == Revocation::Unknown {
             return Err(IdentityError::UnknownClientSecret.into());
         }
+        if revocation == Revocation::Revoked {
+            change.trace();
+        }
         // Once the secret is known to be the service account's: revoking
         // it again, if this fails, does this again.
         self.revoked
             .revoke_sessions(&[SessionId::from_uuid(secret_id)], REVOCATION_TTL)
             .await?;
-        if revocation == Revocation::Revoked {
-            change.trace();
-        }
         Ok(())
     }
 }
@@ -121,6 +121,23 @@ mod tests {
             buy(first.value.clone()).await,
             buy(second.value.clone()).await,
         );
+
+        let error = harness
+            .with_revocations_unreachable()
+            .service_accounts()
+            .unwrap()
+            .revoke_client_secret
+            .execute(&harness.admin(), id, first.secret.id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), kernel::ErrorKind::Internal);
+        assert!(harness.works(&bought).await);
+        let refused = harness
+            .service_accounts
+            .issue_service_token
+            .execute(&id.to_string(), &first.value)
+            .await;
+        assert_eq!(refused.unwrap_err().code(), "identity.invalid_client");
 
         harness
             .service_accounts

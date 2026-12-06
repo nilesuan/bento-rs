@@ -10,6 +10,10 @@ One box, separate compartments: every module owns its code and its data, and no 
 
 ## What you get
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:65dae2ae91675a6598bbb10220506ba83520ff99d78f02b37c171869f091919f -->
+
 - **One binary, many modules.** Each module is a set of crates, one per layer: `contracts`, `domain`, `application`, `infrastructure`, `api`. The `server` crate wires them into a single `bento` binary.
 - **Dependency inversion, enforced.** The domain declares ports (traits), infrastructure implements them, and only `server` chooses the implementations. `cargo test` fails when a dependency points the wrong way or a framework leaks into an inner layer.
 - **Adapters you can swap.** Each port has one contract suite that every adapter of it must pass: in memory, Postgres, a local directory, S3. Passing it is what lets one adapter replace another.
@@ -19,7 +23,7 @@ One box, separate compartments: every module owns its code and its data, and no 
 - **Accounts and sign-in.** Sign-up, sign-in, email verification and password reset. Passwords are hashed with Argon2id; sessions are 15-minute JWT access tokens and refresh tokens that rotate on every use, and a stolen refresh token that gets used twice ends the session. Signing out stops the session's access tokens at once: on every instance when they share a Redis (`CACHE_URL`), and only on the one that took it when they do not.
 - **Service accounts for other programs.** A program trades a client secret for a 15-minute access token, with OAuth's client credentials grant, so any OAuth library can sign it in. Secrets expire, and the program rotates its own. Like users, service accounts hold roles, join groups and have policies attached, and an admin can take a secret back at once, with the access tokens it bought.
 - **Or your identity provider.** Let Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak keep the accounts instead, with a few environment variables (`AUTH_PROVIDER=oidc`) and no code. The API checks their tokens against the provider's published keys, and creates each user on their first call.
-- **IAM-style policies.** Who may do what to which resources, under which conditions, in the JSON grammar of AWS IAM, and everything else denied. Resources are named by URNs, such as `urn:bento::orders:order/<id>`, and a policy may put wildcards in any part. Every use case asks before it acts, except the sign-in and account flows that prove who is calling, so REST and GraphQL enforce the same rules. Admins write policies and attach them to roles, groups, users and service accounts at run time, changes apply from the next request, each is recorded with who made it and when, and other people's data looks like it does not exist (404).
+- **IAM-style policies.** Who may do what to which resources, under which conditions, in the JSON grammar of AWS IAM, and everything else denied. Resources are named by URNs, such as `urn:bento::orders:order/<id>`, and a policy may put wildcards in any part. Every use case asks before it acts, except the sign-in and account flows that prove who is calling, so REST and GraphQL enforce the same rules. Admins write policies and attach them to roles, groups, users and service accounts at run time, changes apply from the next request, and other people's data looks like it does not exist (404). The release that introduced audit recording saves who made each covered change and when. During a rollout or rollback, instances running the earlier release still accept writes without recording them. See [ADR 0041](docs/adr/0041-record-changes-to-who-may-do-what.md).
 - **Feature flags, off by default.** Merge a feature before it is ready, then release it from the API, to named users, a share of users or everyone, and turn it off again without a deploy. A feature that is off does not exist for the caller, and one whose state cannot be read is off.
 - **Email that gets delivered.** Messages go into an outbox in Postgres, and a background worker sends them and retries failures. They go over SMTP, or through the API of Mailgun, Mailchimp Transactional, SendGrid, Postmark or Resend, chosen by one environment variable. Mailpit catches them in development. SMS and push have a place to plug in.
 - **Background jobs that survive failures.** Modules queue work as jobs, and a worker runs them with a timeout, tries them again after longer and longer waits, with jitter, and keeps the jobs that die for an admin to retry or delete. Jobs wait in Postgres, SQS or RabbitMQ, chosen by one environment variable, and `bento work` runs the workers apart from the API.
@@ -30,6 +34,8 @@ One box, separate compartments: every module owns its code and its data, and no 
 - **Production basics.** Configuration from the environment, structured logs (pretty or JSON), request IDs, timeouts, health probes, graceful shutdown, and a distroless Docker image of about 100 MB, built from pinned images, scanned in CI, and published signed, with an SBOM, from a version tag ([run the image](docs/guides/run-the-image.md)).
 - **Fast tests.** In-memory adapters, an in-memory mailbox and cheap password hashing in tests mean `cargo test` needs no database or mail server and finishes in seconds. CI also runs the Postgres, S3, SQS, RabbitMQ and Redis tests.
 - **AI-first.** [AGENTS.md](AGENTS.md), decision records, step-by-step guides, issue templates that double as prompts, and checks that say how to fix what they catch.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Quick start
 

@@ -61,7 +61,11 @@ What must be answered after the fact: who made a change (a user, a service accou
 
 - **Kept for good.** Nothing updates or deletes a record: no port has a method for it, and no job sweeps the tables. A trail that expires loses the evidence of what is found late, and a stolen credential is often found months after it was used. The tables grow by one row for each change to access or to a service account, which admins make by hand, not users by the request. A project that must delete records after a time, or for a person, decides how, and records that decision in an ADR of its own.
 
-- **No author columns on the existing tables.** The records answer who created, changed or deleted each policy, role, group, link and service account, and when: the oldest record of a resource names its creator, and the newest its last change. Columns such as `created_by` and `updated_by` would answer less, and disagree with the records sooner or later:
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e9d8bee97198e1b3fc3f0379b1224db053807e35343b7cb1b41ee2696fea016b -->
+
+- **No author columns on the existing tables.** The records show who made each recorded change and when. They identify a creator only when creation was recorded. An existing resource may have no creation record, so its oldest record may name an updater. The newest record shows the last recorded change. Columns such as `created_by` and `updated_by` would answer less, and disagree with the records sooner or later:
   - a deleted row takes its columns with it, while the record of its deletion stays;
   - `updated_by` keeps only the last author, and the records keep every one;
   - the link tables, such as `role_assignments`, have one row per link, which a removal deletes: only a record keeps who took a role away;
@@ -74,6 +78,8 @@ What must be answered after the fact: who made a change (a user, a service accou
   - **Database triggers.** A trigger does not know the actor or the action, unless each transaction sets them first, which the in-memory adapters cannot mirror and which a forgotten setting turns into a wrong record.
   - **The logs alone.** A log is sampled, filtered and kept for weeks, and a project may send it nowhere. The event is a copy, not the record.
   - **The caller's address and user agent in the record.** They are personal data, and the request's logs, which the event is tied to, already hold what the project chose to keep of them.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Consequences
 

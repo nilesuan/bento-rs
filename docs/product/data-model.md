@@ -53,6 +53,10 @@ The migrations hold every type, null rule, check and index: [users](../../module
 - **Times** are `timestamptz` in UTC, truncated to microseconds by `SystemClock`, so that a time reads back as written ([`clock.rs`](../../shared/kernel/src/clock.rs)).
 - **Enumerations** are `text` with a `CHECK`: a new value needs a migration and a change to the adapter's mapping. **Money** is `orders.total_cents`, with no currency.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c5e014b7420466a644463d74ea1beee640c542bac46bf2223bb8a1e5275059b8 -->
+
 | Entity and field | Rule or meaning beyond the SQL |
 |---|---|
 | `users.users.email` | Trimmed and lower-cased before the unique check; at most 254 bytes |
@@ -68,7 +72,7 @@ The migrations hold every type, null rule, check and index: [users](../../module
 | `identity.client_secrets.revoked_at` | Set once: revoking again keeps the first time |
 | `identity.client_secrets.last_used_at` | Set at each exchange for an access token |
 | `access.policies.document` | Canonical form, in `json` because `jsonb` would reorder it. Names only what modules declare (`MODULE_ACCESS`) |
-| `access.changes`, `identity.changes` | One row per change that changed something, saved in the change's transaction. `actor_kind` is `user`, `service_account`, `system` (startup and the `bento` commands) or `anonymous`; `actor_id` is null exactly for the last two. `action` is the action the use case asked for. `resource` is what it acted on, and `related` the other resource it linked, by URN; `principal_id` is whom it gave something to or took it from, or the service account concerned. No secret, hash or name: ids and URNs only |
+| `access.changes`, `identity.changes` | One row per change that changed something, saved in the change's transaction. `actor_kind` is `user`, `service_account`, `system` (startup and the `bento` commands) or `anonymous`; `actor_id` is null exactly for the last two. `action` is the action the use case asked for. `resource` is what it acted on, and `related` the other resource it linked, by URN; `principal_id` is whom it gave something to or took it from, or the service account concerned. Records store IDs and URNs and have no separate resource name fields. URNs may include names, such as `urn:bento::access:role/support`. No secrets or hashes are stored in these records |
 | `access.role_assignments` | The user or service account existed when assigned. `principal_id` holds either's id. The implicit roles, `authenticated`, `service` and `anonymous`, are never assigned |
 | `access.group_members`, `access.principal_policies` | The user or service account existed when added, or when the policy was attached. `principal_id` is not checked against the users or identity module afterwards. Deleting a service account deletes its rows here and in `role_assignments` |
 | `access.group_roles` | The implicit roles are never given to a group |
@@ -82,6 +86,8 @@ The migrations hold every type, null rule, check and index: [users](../../module
 | `jobs.jobs.run_at`, `lease` | A claim moves `run_at` to the end of the lease (the longest timeout plus a minute) and sets `lease`; only that lease can end the try |
 | `jobs.jobs.last_error`, `jobs.dead_jobs.error` | Cut to 2,000 characters |
 | `orders.orders.customer_id` | A user who existed when the order was placed |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Integrity and access
 
