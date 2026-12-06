@@ -410,6 +410,7 @@ mod dead_jobs {
             pages_through_dead_jobs_of_a_kind_both_ways,
             a_new_dead_job_does_not_move_the_next_page,
             forgets_those_that_died_before_a_time_the_first_first,
+            passes_over_the_kinds_it_keeps_however_old,
         ];
 
         #[tokio::test]
@@ -421,6 +422,7 @@ mod dead_jobs {
     }
 
     const DELETE_CONTENT: &str = "files:DeleteContent";
+    const ERASE_USER_DATA: &str = "users:EraseUserData";
 
     fn dead_at(kind: &str, died_at: DateTime<Utc>) -> DeadJob {
         dead(
@@ -461,7 +463,7 @@ mod dead_jobs {
 
         assert_eq!(
             dead_jobs
-                .delete_died_before(before, 1)
+                .delete_died_before(before, &[], 1)
                 .await
                 .expect("delete"),
             1
@@ -476,14 +478,14 @@ mod dead_jobs {
         dead_jobs.insert(&died_again).await.expect("insert");
         assert_eq!(
             dead_jobs
-                .delete_died_before(before, 10)
+                .delete_died_before(before, &[], 10)
                 .await
                 .expect("delete"),
             1
         );
         assert_eq!(
             dead_jobs
-                .delete_died_before(before, 10)
+                .delete_died_before(before, &[], 10)
                 .await
                 .expect("delete"),
             0
@@ -493,6 +495,40 @@ mod dead_jobs {
             .await
             .expect("list");
         assert_eq!(left.items(), [died_again, lately]);
+    }
+
+    async fn passes_over_the_kinds_it_keeps_however_old(dead_jobs: &dyn DeadJobRepository) {
+        let now = SystemClock.now();
+        let days_ago = |days| now - TimeDelta::days(days);
+        let erasure = dead_at(ERASE_USER_DATA, days_ago(3650));
+        let other = dead_at(DELETE_CONTENT, days_ago(100));
+        for job in [&erasure, &other] {
+            dead_jobs.insert(job).await.expect("insert");
+        }
+        let before = days_ago(90);
+        let kept = [ERASE_USER_DATA, "orders:SendReceipt"];
+
+        assert_eq!(
+            dead_jobs
+                .delete_died_before(before, &kept, 1)
+                .await
+                .expect("delete"),
+            1,
+            "one kept takes no place in a batch, though it died first"
+        );
+        assert_eq!(dead_jobs.find(other.id()).await.expect("find"), None);
+        assert_eq!(
+            dead_jobs
+                .delete_died_before(before, &kept, 10)
+                .await
+                .expect("delete"),
+            0
+        );
+        assert_eq!(
+            dead_jobs.find(erasure.id()).await.expect("find"),
+            Some(erasure),
+            "kept, however old"
+        );
     }
 
     async fn keeps_finds_and_deletes_dead_jobs(dead_jobs: &dyn DeadJobRepository) {

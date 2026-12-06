@@ -179,7 +179,8 @@ pub struct Settings {
     pub request_timeout: Duration,
     /// How long an email is kept once it was sent or given up on.
     pub email_retention: TimeDelta,
-    /// How long a dead job waits for an admin before it is forgotten.
+    /// How long a dead job waits for an admin before it is forgotten,
+    /// unless its kind is never swept.
     pub dead_job_retention: TimeDelta,
 }
 

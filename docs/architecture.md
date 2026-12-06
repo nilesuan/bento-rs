@@ -353,7 +353,7 @@ Work that can wait, or that must outlast a failure of what it calls, is a job ([
 - **A claim is a try, and a lease.** The job is due again when the lease runs out, so the job of a worker that stops runs again, and that try counts.
 - **At least once.** A job can run twice: when it is queued twice, or when a worker finishes after its lease ran out. Handlers are idempotent. A job's id is the same on every try, for use as an idempotency key. Order is best effort.
 - **The error decides.** An `Internal` error (an outage, a timeout, a panic) is tried again: 15 seconds later, then twice as long after each failure, up to an hour, each wait cut by up to half (jitter), up to the kind's number of tries (10 by default). Any other error kills the job at once.
-- **Dead jobs are kept** in `jobs.dead_jobs` (the dead-letter queue), with their payload, tries and last error, until an admin retries or deletes them (`/api/v1/jobs/dead`), or for `JOBS_DEAD_RETENTION_DAYS` (90 by default), after which they are deleted ([Data](#data)). Retrying queues the same job, with all its tries ahead of it.
+- **Dead jobs are kept** in `jobs.dead_jobs` (the dead-letter queue), with their payload, tries and last error, until an admin retries or deletes them (`/api/v1/jobs/dead`), or for `JOBS_DEAD_RETENTION_DAYS` (90 by default), after which they are deleted ([Data](#data)). A kind declared `never_swept()`, such as an erasure's, waits for an admin however long that takes. Retrying queues the same job, with all its tries ahead of it.
 - **Each try is a trace of its own**, a consumer span `job <kind>` linked to the trace that queued the job, and its duration is recorded in `jobs.try.duration`.
 
 ## Files
@@ -387,7 +387,7 @@ An admin deletes a user with `DELETE /api/v1/users/{id}` or the `deleteUser` mut
 - **No claimed email is sent once erased.** A worker takes the row's lock of each email it claimed right before it sends it, checks that the email is still there, and keeps the lock until the send has ended: an erasure that comes meanwhile waits for the send.
 - **Users may not delete themselves** by default: a stolen token could then erase an account for good. A policy on `authenticated` that allows `users:DeleteUser` on `urn:bento::users:user/${principal:Id}` lets them.
 - **Behind an identity provider**, delete the user at the provider first, and here once their last token has expired: a token that is still good makes the account again, with the same id, empty once the erasure has ended ([guide](guides/use-an-identity-provider.md#delete-a-user)).
-- **What stays:** backups, sent emails in mailboxes and at the email provider, logs and telemetry, the address in a dead erasure job until an admin retries or deletes it, and the id of a deleted admin in the rollouts they changed last (`updated_by`).
+- **What stays:** backups, sent emails in mailboxes and at the email provider, logs and telemetry, the address in a dead erasure job until an admin retries or deletes it, however long that takes, and the id of a deleted admin in the rollouts they changed last (`updated_by`).
 
 A new module that keeps users' data adds an eraser ([add a module](guides/add-a-module.md#6-erase-a-deleted-users-data)).
 
@@ -425,7 +425,7 @@ A new module that keeps users' data adds an eraser ([add a module](guides/add-a-
   | Emails sent or given up on | `MAIL_RETENTION_DAYS` (30) | the last try |
   | Dead jobs | `JOBS_DEAD_RETENTION_DAYS` (90) | they died |
 
-  Each use case deletes up to 1000 rows that no other instance holds (`FOR UPDATE SKIP LOCKED`), and the sweeper runs it again while its batch is full, so instances share a backlog and never wait for each other. It logs how many rows it deleted from each table, never what they held. A reused refresh token is caught until its row is deleted; after that it is refused as unknown, without ending its session. Users, orders, files, credentials, rollouts and grants are kept until someone deletes them, or the user they belong to ([Erasing a user](#erasing-a-user)).
+  Each use case deletes up to 1000 rows that no other instance holds (`FOR UPDATE SKIP LOCKED`), and the sweeper runs it again while its batch is full, so instances share a backlog and never wait for each other. It logs how many rows it deleted from each table, never what they held. A reused refresh token is caught until its row is deleted; after that it is refused as unknown, without ending its session. Users, orders, files, credentials, rollouts and grants are kept until someone deletes them, or the user they belong to ([Erasing a user](#erasing-a-user)). So is the dead job of an erasure, `users:EraseUserData` or `files:EraseOwnerFiles`, until an admin retries or deletes it: it is all that is left to finish the erasure.
 
 ## Databases and caches per module
 
@@ -655,7 +655,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `AWS_ENDPOINT_URL_SQS` | unset (AWS) | A service other than AWS that speaks the SQS API: `http://localhost:9324` for ElasticMQ, or LocalStack |
 | `JOBS_RABBITMQ_URL` | required for `rabbitmq` | The broker, `amqp://` or `amqps://`, whose path is the virtual host: `amqp://bento:bento@localhost:5672` for the RabbitMQ of `docker-compose.yml`. It usually holds a password, so it is never logged |
 | `JOBS_RABBITMQ_QUEUE` | `bento-jobs` | The quorum queue that jobs wait in, which the server declares when it starts if it does not exist |
-| `JOBS_DEAD_RETENTION_DAYS` | `90` | How long a dead job waits for an admin to retry or delete it before it is deleted, in days from 1 to 3650 |
+| `JOBS_DEAD_RETENTION_DAYS` | `90` | How long a dead job waits for an admin to retry or delete it before it is deleted, in days from 1 to 3650; an erasure's waits however long it takes |
 | `CACHE_URL` | unset (memory) | The central cache server: `redis://host:6379/0`, or `rediss://` for TLS, which any server reached over a network should use, since `redis://` sends its password and entries in clear. It also keeps the list of revoked access tokens, unless `IDENTITY_CACHE_URL` names another: required with more than one instance, and best set to `maxmemory-policy noeviction` |
 | `CACHE_READ_URL` | unset | A replica of it, to read from |
 | `<MODULE>_DATABASE_URL`, `<MODULE>_DATABASE_READ_URL`, `<MODULE>_CACHE_URL`, `<MODULE>_CACHE_READ_URL` | unset | A module's own database, replica, cache and cache replica, for it alone: `FILES_DATABASE_URL` ([above](#databases-and-caches-per-module)) |

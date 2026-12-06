@@ -170,11 +170,16 @@ impl DeadJobRepository for InMemoryDeadJobRepository {
         Ok(false)
     }
 
-    async fn delete_died_before(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+    async fn delete_died_before(
+        &self,
+        before: DateTime<Utc>,
+        kept: &[&str],
+        limit: u32,
+    ) -> Result<u64, AppError> {
         let mut jobs = self.jobs.write().unwrap_or_else(PoisonError::into_inner);
         let mut old: Vec<(DateTime<Utc>, JobId)> = jobs
             .values()
-            .filter(|job| job.died_at() < before)
+            .filter(|job| job.died_at() < before && !kept.contains(&job.kind()))
             .map(|job| (job.died_at(), job.id()))
             .collect();
         old.sort_unstable();

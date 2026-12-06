@@ -100,7 +100,7 @@ AUTH=$(mktemp) && printf 'authorization: Bearer %s\n' "$TOKEN" > "$AUTH" && unse
 2. Inspect one: `curl -s "$API/api/v1/jobs/dead/<id>" -H @"$AUTH" | jq` shows its payload, attempts and `error`. A 404 with `jobs.not_found`: it was retried or deleted already.
 3. Fix the cause first: RB-07, a setting, or a defect.
 4. Retry: `curl -s -o /dev/null -w '%{http_code}\n' -X POST "$API/api/v1/jobs/dead/<id>/retry" -H @"$AUTH"` prints 202, and the job has all its tries again. A 500: the queue did not take it (RB-07).
-5. Or delete a job that must never run: `curl -s -o /dev/null -w '%{http_code}\n' -X DELETE "$API/api/v1/jobs/dead/<id>" -H @"$AUTH"` prints 204, for good. For `files:DeleteContent`, remove the key from the store first ([KI-07](known-issues.md)). Deleting a `users:EraseUserData` or `files:EraseOwnerFiles` job leaves what it had left to erase: retry it instead, once the cause is fixed.
+5. Or delete a job that must never run: `curl -s -o /dev/null -w '%{http_code}\n' -X DELETE "$API/api/v1/jobs/dead/<id>" -H @"$AUTH"` prints 204, for good. For `files:DeleteContent`, remove the key from the store first ([KI-07](known-issues.md)). Deleting a `users:EraseUserData` or `files:EraseOwnerFiles` job leaves what it had left to erase: retry it instead, once the cause is fixed. Those two wait for you however long that takes; the sweep deletes the others `JOBS_DEAD_RETENTION_DAYS` after they died, a `files:DeleteContent` job with the only record of its key.
 
 A job that died because "no module declares the job kind … any more" ran on an older worker: retry it once every worker declares the kind.
 

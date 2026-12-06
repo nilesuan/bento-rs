@@ -40,7 +40,8 @@ pub struct Config {
 pub struct JobsConfig {
     pub queue: JobQueueConfig,
     /// How long a dead job is kept, unless an admin retries or deletes it
-    /// first (`JOBS_DEAD_RETENTION_DAYS`, 90 days by default).
+    /// first (`JOBS_DEAD_RETENTION_DAYS`, 90 days by default). One of a
+    /// kind that is never swept is kept until an admin does.
     pub dead_retention: Duration,
 }
 
