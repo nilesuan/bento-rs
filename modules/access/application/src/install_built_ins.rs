@@ -26,8 +26,11 @@ use kernel::{AppError, BuiltInPolicy, Clock};
 /// - Each records the revision of the built-ins that last wrote it
 ///   ([`Catalog::revision`]). One that a later revision wrote, or a role
 ///   that a later revision retired, is left as it is too, and reported: an
-///   older build does not put its own version back. What this revision
-///   ships, an older one wrote, is stamped with this revision.
+///   older build does not put its own version back. A policy that a later
+///   revision retired is the exception: retiring deleted it, so it is
+///   created again, as a missing one is, until that revision retires it
+///   again at its next start. What this revision ships, an older one
+///   wrote, is stamped with this revision.
 /// - A role or a policy that an admin made under a built-in name stops the
 ///   install: taking it over could silently widen what its holders may do.
 #[derive(Clone)]
@@ -575,6 +578,10 @@ mod tests {
         assert!(again.is_empty() && again.newer.is_empty(), "{again:?}");
     }
 
+    /// A newer build retired a policy that the older one ships, and deleted
+    /// it, with the attachment an admin made: nothing is left to record the
+    /// later revision on. The older build creates it again on its own roles
+    /// only, until the newer one starts again and retires it again.
     #[tokio::test]
     async fn a_rollback_recreates_a_deleted_policy_with_its_default_roles() {
         let harness = Harness::new().await;
