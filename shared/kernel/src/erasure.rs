@@ -17,8 +17,10 @@ use uuid::Uuid;
 use crate::AppError;
 
 /// A user whose data is being erased, as their account named them before
-/// it was deleted. The account is gone by the time an eraser runs, so this
-/// is all that is left to find their data by.
+/// it was deleted. The account may still be there when an eraser runs: the
+/// job asks every module even when deleting the account failed, and behind
+/// an identity provider a token that still works makes it again. So find
+/// the user's data by this alone, whether or not the account is there.
 ///
 /// Its `Debug` output leaves out the address: personal data never reaches
 /// the logs.
