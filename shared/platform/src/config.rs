@@ -112,6 +112,11 @@ pub struct HttpConfig {
     /// which is right only when nothing sits in front of the server.
     /// Policies test the result as `request:SourceIp`.
     pub client_ip_header: Option<String>,
+    /// The web apps on other origins that may call the API from a browser
+    /// (`APP_CORS_ALLOWED_ORIGINS`), each as browsers send it in `Origin`:
+    /// `https://app.example.com`, `http://localhost:3000`. Empty, the
+    /// default, CORS is off, and browsers refuse such calls.
+    pub cors_allowed_origins: Vec<String>,
 }
 
 impl HttpConfig {
@@ -679,6 +684,7 @@ impl Config {
                 ),
                 web_url: env.parse_or("APP_WEB_URL", "http://localhost:3000")?,
                 client_ip_header: env.optional("APP_CLIENT_IP_HEADER"),
+                cors_allowed_origins: env.origins("APP_CORS_ALLOWED_ORIGINS")?,
             },
             database: DatabaseConfig {
                 central: database,
@@ -801,6 +807,56 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
     /// The value, or `default` if the variable is unset or blank.
     fn optional_or(&self, name: &str, default: &str) -> String {
         self.optional(name).unwrap_or_else(|| default.to_owned())
+    }
+
+    /// Origins separated by commas, each written as browsers send it in
+    /// `Origin`, which is what they are compared with: lowercase, without
+    /// a default port or a trailing slash. Never `*`: each origin is named.
+    fn origins(&self, name: &'static str) -> Result<Vec<String>, ConfigError> {
+        let Some(value) = self.optional(name) else {
+            return Ok(Vec::new());
+        };
+        let invalid = |reason: String| ConfigError::Invalid {
+            name,
+            value: value.clone(),
+            reason,
+        };
+        let mut origins = Vec::new();
+        for origin in value.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+            if origin == "*" {
+                return Err(invalid(
+                    "`*` would let every website call the API from its visitors' browsers: \
+                     list each origin, such as https://app.example.com"
+                        .to_owned(),
+                ));
+            }
+            let url = reqwest::Url::parse(origin).ok().filter(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.has_host()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.path() == "/"
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            });
+            let serialized = url.map(|url| url.origin().ascii_serialization());
+            match serialized {
+                Some(serialized) if serialized == origin => origins.push(serialized),
+                Some(serialized) => {
+                    return Err(invalid(format!(
+                        "{origin:?} is not written as browsers send it: write {serialized:?}"
+                    )));
+                }
+                None => {
+                    return Err(invalid(format!(
+                        "{origin:?} is not an origin: a scheme, http or https, and a host, \
+                         with a port if it is not the scheme's, and nothing after them, such \
+                         as https://app.example.com"
+                    )));
+                }
+            }
+        }
+        Ok(origins)
     }
 
     /// What OpenTelemetry exports, if anything: see [`OtelConfig`].
@@ -1257,6 +1313,7 @@ mod tests {
         assert_eq!(config.http.request_timeout, Duration::from_secs(30));
         assert_eq!(config.http.web_url, "http://localhost:3000");
         assert_eq!(config.http.client_ip_header, None);
+        assert!(config.http.cors_allowed_origins.is_empty(), "CORS is off");
         assert_eq!(config.database.max_connections, 10);
         assert!(config.database.run_migrations);
         assert_eq!(config.cache, None);
@@ -2139,6 +2196,49 @@ mod tests {
             insecure("http://abc123@localhost:9000/42").is_ok(),
             "on this machine"
         );
+    }
+
+    #[test]
+    fn cors_allows_the_origins_it_is_given_exactly() {
+        let origins = |value: &str| {
+            config(&[DATABASE, SECRET, ("APP_CORS_ALLOWED_ORIGINS", value)])
+                .map(|config| config.http.cors_allowed_origins)
+        };
+
+        assert_eq!(
+            origins(" https://app.example.com, http://localhost:3000 ,").unwrap(),
+            ["https://app.example.com", "http://localhost:3000"]
+        );
+        assert!(origins(" ").unwrap().is_empty(), "blank is unset: off");
+        for (value, says) in [
+            ("*", "list each origin"),
+            ("https://app.example.com, *", "list each origin"),
+            // Browsers send neither a trailing slash, nor a default port,
+            // nor capitals: such an entry would never match.
+            (
+                "https://app.example.com/",
+                r#"write "https://app.example.com""#,
+            ),
+            (
+                "https://app.example.com:443",
+                r#"write "https://app.example.com""#,
+            ),
+            (
+                "https://App.Example.com",
+                r#"write "https://app.example.com""#,
+            ),
+            ("app.example.com", "is not an origin"),
+            ("https://app.example.com/path", "is not an origin"),
+            ("https://user@app.example.com", "is not an origin"),
+            ("ftp://app.example.com", "is not an origin"),
+            ("null", "is not an origin"),
+        ] {
+            let err = origins(value).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Invalid { name: "APP_CORS_ALLOWED_ORIGINS", reason, .. } if reason.contains(says)),
+                "{value}: {err}"
+            );
+        }
     }
 
     #[test]
