@@ -1,6 +1,10 @@
-//! The binary's commands where files cannot be written, as in a read-only
-//! container without a volume: `serve` and `work` refuse to start, and say
-//! why, while the one-off commands, which store no files, still run.
+//! The binary's commands where what they do not use is missing. Where files
+//! cannot be written, as in a read-only container without a volume, `serve`
+//! and `work` refuse to start, and say why, while the one-off commands, which
+//! store no files, still run. While the identity provider or RabbitMQ is
+//! down, `serve`, which checks tokens and queues jobs, refuses to start, and
+//! so does `work` without RabbitMQ, while `work` without the provider, and the
+//! commands that repair access without either, still run.
 
 #![cfg(unix)]
 
@@ -9,46 +13,63 @@ mod database;
 
 use std::{
     fs,
+    io::{BufRead, BufReader},
+    net::{Ipv4Addr, TcpListener},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Child, Command, Output, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
 };
 
 use database::Database;
+
+const JWT_SECRET: (&str, &str) = ("AUTH_JWT_SECRET", "commands-test-only-0123456789abcdef");
 
 /// The binary, run in `dir` with only these variables. The settings that
 /// choose a backend are given, so that a `.env` above `dir`, which the
 /// binary would read for what is not set, changes nothing that matters.
 fn bento(args: &[&str], database: &str, dir: &Path, files: &Path) -> Output {
-    bento_with(
-        args,
-        database,
-        dir,
-        files,
-        Some("commands-test-only-0123456789abcdef"),
-    )
+    bento_with(args, database, dir, files, &[JWT_SECRET])
 }
 
-/// As [`bento`], with this `AUTH_JWT_SECRET`, or none.
+/// As [`bento`], with `env` instead of its `AUTH_JWT_SECRET`. `env` may
+/// set again what [`bento`] sets.
 fn bento_with(
     args: &[&str],
     database: &str,
     dir: &Path,
     files: &Path,
-    jwt_secret: Option<&str>,
+    env: &[(&str, &str)],
 ) -> Output {
+    command(args, database, dir, files, env)
+        .output()
+        .expect("the binary runs")
+}
+
+/// The command that [`bento_with`] runs.
+fn command(
+    args: &[&str],
+    database: &str,
+    dir: &Path,
+    files: &Path,
+    env: &[(&str, &str)],
+) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_bento"));
-    command.env_clear().current_dir(dir).envs([
-        ("DATABASE_URL", database),
-        ("MAIL_TRANSPORT", "log"),
-        ("FILES_STORAGE", "local"),
-        ("FILES_LOCAL_DIR", files.to_str().expect("a UTF-8 path")),
-        ("JOBS_QUEUE", "postgres"),
-    ]);
-    if let Some(secret) = jwt_secret {
-        command.env("AUTH_JWT_SECRET", secret);
-    }
-    command.args(args).output().expect("the binary runs")
+    command
+        .env_clear()
+        .current_dir(dir)
+        .envs([
+            ("DATABASE_URL", database),
+            ("MAIL_TRANSPORT", "log"),
+            ("FILES_STORAGE", "local"),
+            ("FILES_LOCAL_DIR", files.to_str().expect("a UTF-8 path")),
+            ("JOBS_QUEUE", "postgres"),
+        ])
+        .envs(env.iter().copied())
+        .args(args);
+    command
 }
 
 /// A new directory of the test's own, that this process cannot write, and
@@ -157,7 +178,7 @@ fn migrate_needs_no_jwt_secret_and_the_other_commands_do() {
     let dir = tempfile::tempdir().expect("a directory");
     let files = dir.path().join("files");
 
-    let migrate = bento_with(&["migrate"], &database.url, dir.path(), &files, None);
+    let migrate = bento_with(&["migrate"], &database.url, dir.path(), &files, &[]);
     let stderr = String::from_utf8_lossy(&migrate.stderr);
     assert!(migrate.status.success(), "{stderr}");
 
@@ -166,9 +187,211 @@ fn migrate_needs_no_jwt_secret_and_the_other_commands_do() {
         &database.url,
         dir.path(),
         &files,
-        None,
+        &[],
     );
     let stderr = String::from_utf8_lossy(&grant.stderr);
     assert!(!grant.status.success(), "{stderr}");
     assert!(stderr.contains("AUTH_JWT_SECRET"), "{stderr}");
+}
+
+/// `host:port` on this machine, where nothing listens: a connection to it
+/// is refused at once.
+fn refused() -> String {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+    let address = listener.local_addr().expect("a bound address");
+    drop(listener);
+    address.to_string()
+}
+
+/// A free port on this machine, so that a `serve` that started by mistake
+/// would not take another's.
+fn free_port() -> String {
+    refused().rsplit(':').next().expect("a port").to_owned()
+}
+
+/// An identity provider and a RabbitMQ that refuse every connection.
+struct Down {
+    issuer: String,
+    broker: String,
+}
+
+impl Down {
+    fn new() -> Self {
+        Self {
+            issuer: format!("http://{}", refused()),
+            broker: format!("amqp://{}", refused()),
+        }
+    }
+
+    /// The provider keeps the accounts.
+    fn provider(&self) -> [(&str, &str); 3] {
+        [
+            ("AUTH_PROVIDER", "oidc"),
+            ("AUTH_OIDC_ISSUER", &self.issuer),
+            ("AUTH_OIDC_AUDIENCE", "bento"),
+        ]
+    }
+
+    /// Jobs wait in RabbitMQ.
+    fn broker(&self) -> [(&str, &str); 2] {
+        [
+            ("JOBS_QUEUE", "rabbitmq"),
+            ("JOBS_RABBITMQ_URL", &self.broker),
+        ]
+    }
+}
+
+/// Whether `child` succeeded, and what it wrote on stderr, once it ends,
+/// within a minute. Killed if it is still running then.
+fn ended(mut child: Child) -> (bool, String) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().expect("its status").is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("it is still running after a minute");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().expect("its output");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// `command` run until it ends, with only its stderr kept.
+fn run_to_the_end(mut command: Command) -> (bool, String) {
+    ended(
+        command
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the binary runs"),
+    )
+}
+
+#[test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+fn the_commands_that_repair_access_run_while_the_provider_and_rabbitmq_are_down() {
+    let database = Database::create(
+        "outage",
+        &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+    );
+    let dir = tempfile::tempdir().expect("a directory");
+    let files = dir.path().join("files");
+    let down = Down::new();
+    let env: Vec<_> = down.provider().into_iter().chain(down.broker()).collect();
+    let run = |args: &[&str]| bento_with(args, &database.url, dir.path(), &files, &env);
+
+    let migrate = run(&["migrate"]);
+    let stderr = String::from_utf8_lossy(&migrate.stderr);
+    assert!(migrate.status.success(), "{stderr}");
+
+    // Admins locked out, and back in.
+    for (args, said) in [
+        (
+            ["detach-policy", "admin", "AdministratorAccess"],
+            "AdministratorAccess is detached from admin",
+        ),
+        (
+            ["attach-policy", "admin", "AdministratorAccess"],
+            "AdministratorAccess is attached to admin",
+        ),
+    ] {
+        let output = run(&args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: {stderr}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(said), "{args:?}: {stdout}");
+    }
+
+    // Through startup to its own error: nobody has signed up.
+    let grant = run(&["grant-role", "nobody@example.com", "admin"]);
+    let stderr = String::from_utf8_lossy(&grant.stderr);
+    assert!(
+        stderr.contains(r#"no user has the email "nobody@example.com""#),
+        "{stderr}"
+    );
+}
+
+#[test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+fn work_runs_while_the_provider_is_down_and_serve_does_not_start() {
+    let database = Database::create(
+        "outage_work",
+        &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+    );
+    let dir = tempfile::tempdir().expect("a directory");
+    let files = dir.path().join("files");
+    let down = Down::new();
+    let port = free_port();
+    let mut env = vec![("LOG_FORMAT", "json"), ("APP_PORT", port.as_str())];
+    env.extend(down.provider());
+
+    // It checks tokens: no instance takes requests without the keys.
+    let (started, stderr) =
+        run_to_the_end(command(&["serve"], &database.url, dir.path(), &files, &env));
+    assert!(!started, "serve started");
+    assert!(
+        stderr.contains("setting up the identity provider"),
+        "{stderr}"
+    );
+
+    let mut work = command(&["work"], &database.url, dir.path(), &files, &env)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary runs");
+    let (lines, read) = mpsc::channel();
+    let stdout = work.stdout.take().expect("its stdout");
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if lines.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    // `work` listens for SIGTERM before it starts its workers, and so
+    // before it logs this: a SIGTERM from then on stops it cleanly.
+    loop {
+        match read.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) if line.contains("running background jobs") => break,
+            Ok(_) => {}
+            Err(_) => {
+                let _ = work.kill();
+                let (_, stderr) = ended(work);
+                panic!("work never ran its workers: {stderr}");
+            }
+        }
+    }
+    let killed = Command::new("kill")
+        .args(["-TERM", &work.id().to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(killed.success());
+    let (stopped, stderr) = ended(work);
+    assert!(stopped, "work did not stop cleanly: {stderr}");
+}
+
+#[test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+fn serve_and_work_do_not_start_while_rabbitmq_is_down() {
+    let database = Database::create(
+        "outage_queue",
+        &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+    );
+    let dir = tempfile::tempdir().expect("a directory");
+    let files = dir.path().join("files");
+    let down = Down::new();
+    let port = free_port();
+    let mut env = vec![JWT_SECRET, ("APP_PORT", port.as_str())];
+    env.extend(down.broker());
+
+    for args in ["serve", "work"] {
+        let (started, stderr) =
+            run_to_the_end(command(&[args], &database.url, dir.path(), &files, &env));
+        assert!(!started, "{args} started");
+        assert!(stderr.contains("JOBS_RABBITMQ_URL"), "{args}: {stderr}");
+    }
 }
