@@ -54,7 +54,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 ///   RabbitMQ counted.
 /// - **Completing** acknowledges the message. **Giving a job back** sends it
 ///   again, with its tries, its error and its time, then acknowledges the
-///   message it came in.
+///   message it came in. **Passing it over** does the same, without the try
+///   that the claim counted.
 /// - **A worker that is too late** changes nothing: its job is back in the
 ///   queue already. So is the job of a channel that closed, and giving it
 ///   back is then an error, rather than a second copy.
@@ -426,6 +427,28 @@ impl JobQueue for RabbitJobQueue {
         run_at: DateTime<Utc>,
         error: &str,
     ) -> Result<(), AppError> {
+        self.send_back(job, &Body::retried(job.job(), run_at, error))
+            .await
+    }
+
+    async fn pass_over(
+        &self,
+        job: &ClaimedJob,
+        run_at: DateTime<Utc>,
+        since: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        // A new message, which RabbitMQ counts from nothing, without the try
+        // this claim counted.
+        self.send_back(job, &Body::passed_over(job.job(), run_at, since))
+            .await
+    }
+}
+
+impl RabbitJobQueue {
+    /// Ends `job`'s claim by sending `body`, the job as it goes back, then
+    /// acknowledging the message it came in: what giving a job back and
+    /// passing it over share.
+    async fn send_back(&self, job: &ClaimedJob, body: &Body) -> Result<(), AppError> {
         // A lease that ran out: the job is back in the queue already.
         let Some(acker) = self.settle(job.lease()) else {
             return Ok(());
@@ -435,13 +458,12 @@ impl JobQueue for RabbitJobQueue {
         if !acker.usable() {
             return Err(channel_closed());
         }
-        let body = Body::of(job.job(), run_at, Some(error));
         // Sent before the message it came in is acknowledged: if this stops
         // in between, the job runs twice rather than never. Given up on when
         // the lease runs out, opening a connection included, so that the
         // delivery goes back then, as it would had this not been called.
         let lease_until = job.job().run_at();
-        if let Err(err) = self.publish_by(&body, lease_until).await {
+        if let Err(err) = self.publish_by(body, lease_until).await {
             // Held for the rest of its lease, if any is left.
             self.hold(job.lease().as_str().to_owned(), acker, lease_until);
             return Err(err);
@@ -452,9 +474,9 @@ impl JobQueue for RabbitJobQueue {
             .map_err(AppError::internal)?;
         if !acked {
             tracing::warn!(
-                retry_at = %run_at,
+                due_at = %body.run_at,
                 "the channel that a job came on closed while it was sent again: RabbitMQ has \
-                 put it back as well, so it runs now, and again at its retry"
+                 put it back as well, so it runs now, and again when it is due"
             );
         }
         Ok(())

@@ -16,6 +16,7 @@
 //!   which the access application layer implements.
 
 pub mod authorization;
+mod built_in;
 mod catalog;
 mod condition;
 mod document;
@@ -29,6 +30,7 @@ mod ports;
 mod principal;
 mod role;
 
+pub use built_in::Synced;
 pub use catalog::Catalog;
 pub use document::{Effect, PolicyDocument, VERSION};
 pub use error::AccessError;

@@ -24,7 +24,7 @@ impl PgJobQueue {
 
 macro_rules! job_columns {
     () => {
-        "id, kind, payload, run_at, attempts, enqueued_at, last_error, trace"
+        "id, kind, payload, run_at, attempts, enqueued_at, last_error, trace, passed_over_at"
     };
 }
 
@@ -38,6 +38,7 @@ struct JobRow {
     enqueued_at: DateTime<Utc>,
     last_error: Option<String>,
     trace: Option<String>,
+    passed_over_at: Option<DateTime<Utc>>,
 }
 
 impl JobRow {
@@ -51,6 +52,7 @@ impl JobRow {
             self.enqueued_at,
             self.last_error,
             self.trace,
+            self.passed_over_at,
         ))
     }
 }
@@ -61,7 +63,7 @@ impl JobQueue for PgJobQueue {
         sqlx::query(concat!(
             "INSERT INTO jobs.jobs (",
             job_columns!(),
-            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING"
+            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING"
         ))
         .bind(job.id().as_uuid())
         .bind(job.kind())
@@ -71,6 +73,7 @@ impl JobQueue for PgJobQueue {
         .bind(job.enqueued_at())
         .bind(job.last_error())
         .bind(job.trace())
+        .bind(job.passed_over_at())
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
@@ -136,13 +139,36 @@ impl JobQueue for PgJobQueue {
         error: &str,
     ) -> Result<(), AppError> {
         sqlx::query(
-            "UPDATE jobs.jobs SET run_at = $3, last_error = $4, lease = NULL \
+            "UPDATE jobs.jobs \
+             SET run_at = $3, last_error = $4, passed_over_at = NULL, lease = NULL \
              WHERE id = $1 AND lease = $2",
         )
         .bind(job.job().id().as_uuid())
         .bind(lease(job)?)
         .bind(run_at)
         .bind(error)
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(())
+    }
+
+    async fn pass_over(
+        &self,
+        job: &ClaimedJob,
+        run_at: DateTime<Utc>,
+        since: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        // The claim counted a try, which this takes back.
+        sqlx::query(
+            "UPDATE jobs.jobs \
+             SET run_at = $3, attempts = attempts - 1, passed_over_at = $4, lease = NULL \
+             WHERE id = $1 AND lease = $2",
+        )
+        .bind(job.job().id().as_uuid())
+        .bind(lease(job)?)
+        .bind(run_at)
+        .bind(since)
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;

@@ -1,7 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
-use chrono::TimeDelta;
-use jobs_domain::{ClaimedJob, DeadJobRepository, JobCatalog, JobQueue};
+use chrono::{DateTime, TimeDelta, Utc};
+use jobs_domain::{
+    ClaimedJob, DeadJobRepository, JobCatalog, JobQueue, UNKNOWN_KIND_PATIENCE, pass_over_delay,
+};
 use kernel::{AppError, Clock, Job, JobKind};
 
 use crate::finish_job::bury;
@@ -9,6 +11,10 @@ use crate::finish_job::bury;
 /// How much longer than the longest try a lease lasts: time for a worker
 /// to end a try that has timed out.
 pub const LEASE_GRACE: Duration = Duration::from_secs(60);
+
+/// How many claims one [`ClaimJobs::execute`] makes at most while each
+/// finds only jobs it sets aside.
+const MOST_CLAIMS: usize = 10;
 
 /// Claims due jobs for a worker, for one try each.
 #[derive(Clone)]
@@ -39,52 +45,127 @@ impl ClaimJobs {
     /// [`LEASE_GRACE`] more. The jobs of a worker that stops are claimed
     /// again when their leases run out.
     ///
-    /// Returns the jobs to run. A job of a kind that no module declares any
-    /// more, or one claimed more often than its kind allows tries because a
-    /// worker stopped during its last try, is kept as a dead job instead.
+    /// Returns the jobs to run. Others are set aside:
+    /// - a job of a kind that this catalog does not hold is passed over,
+    ///   untried, for a worker that knows its kind, such as a newer
+    ///   release's during a rollout. Once workers have passed it over for
+    ///   [`UNKNOWN_KIND_PATIENCE`], as when no running release knows the
+    ///   kind, it is kept as a dead job instead;
+    /// - a job claimed more often than its kind allows tries, because a
+    ///   worker stopped during its last try, is kept as a dead job.
+    ///
+    /// While a claim finds only jobs that it sets aside, this claims again,
+    /// so that jobs it cannot run do not crowd out those it can. Each claim
+    /// leases its jobs from the time it is made, however long setting aside
+    /// the jobs of the one before took. The first claim that holds a job to
+    /// run is the last: a later one would make that job wait, and could
+    /// claim it again once its lease ran out. Its lease covers its try while
+    /// setting aside the rest of its own claim takes less than
+    /// [`LEASE_GRACE`].
     pub async fn execute(&self, limit: u32) -> Result<Vec<Claim>, AppError> {
-        let now = self.clock.now();
         let lease = TimeDelta::from_std(self.catalog.longest_timeout() + LEASE_GRACE)
             .map_err(AppError::internal)?;
-        let claimed = self.queue.claim(now, now + lease, limit).await?;
-        let mut claims = Vec::with_capacity(claimed.len());
-        for job in claimed {
-            let queued = job.job();
-            let reason = match self.catalog.find(queued.kind()) {
-                Some(kind) if queued.attempts() <= kind.max_attempts() => {
-                    claims.push(Claim { job, kind });
-                    continue;
+        let mut claims = Vec::new();
+        if limit == 0 {
+            return Ok(claims);
+        }
+        for _ in 0..MOST_CLAIMS {
+            let now = self.clock.now();
+            let claimed = self.queue.claim(now, now + lease, limit).await?;
+            if claimed.is_empty() {
+                break;
+            }
+            for job in claimed {
+                match self.catalog.find(job.job().kind()) {
+                    Some(kind) if job.job().attempts() <= kind.max_attempts() => {
+                        claims.push(Claim { job, kind });
+                    }
+                    Some(kind) => self.out_of_tries(&job, kind, now).await,
+                    None => self.pass_over(&job, now).await,
                 }
-                Some(kind) => {
-                    let before = queued
-                        .last_error()
-                        .map(|error| format!(" The try before it failed: {error}"))
-                        .unwrap_or_default();
-                    format!(
-                        "out of tries: the last of its {} tries never ended, as when its \
-                         worker stops.{before}",
-                        kind.max_attempts()
-                    )
-                }
-                None => format!("no module declares the job kind {} any more", queued.kind()),
-            };
-            // This claim runs nothing: the job was tried one time fewer.
-            let tries = queued.attempts().saturating_sub(1);
-            match bury(&*self.queue, &*self.dead, &job, tries, &reason, now).await {
-                Ok(()) => tracing::error!(
-                    error = %reason,
-                    job.id = %queued.id(),
-                    job.kind = queued.kind(),
-                    "the job died; an admin can retry it"
-                ),
-                Err(err) => tracing::error!(
-                    error = ?err,
-                    job.id = %queued.id(),
-                    "could not keep a dead job; it will be claimed again"
-                ),
+            }
+            if !claims.is_empty() {
+                break;
             }
         }
         Ok(claims)
+    }
+
+    /// Keeps `job` as a dead job: it was claimed again after the last try
+    /// its `kind` allows, which never ended.
+    async fn out_of_tries(&self, job: &ClaimedJob, kind: JobKind, now: DateTime<Utc>) {
+        let before = job
+            .job()
+            .last_error()
+            .map(|error| format!(" The try before it failed: {error}"))
+            .unwrap_or_default();
+        let reason = format!(
+            "out of tries: the last of its {} tries never ended, as when its worker stops.\
+             {before}",
+            kind.max_attempts()
+        );
+        self.bury(job, &reason, now).await;
+    }
+
+    /// Leaves `job`, of a kind that this catalog does not hold, for a worker
+    /// that knows the kind, untried. Once workers have passed it over for
+    /// [`UNKNOWN_KIND_PATIENCE`], keeps it as a dead job instead.
+    async fn pass_over(&self, job: &ClaimedJob, now: DateTime<Utc>) {
+        let queued = job.job();
+        let since = queued.passed_over_at().unwrap_or(now);
+        if now - since >= UNKNOWN_KIND_PATIENCE {
+            let reason = format!(
+                "for {} hours, workers that do not know the job kind {} passed it over: retry it \
+                 once one that knows the kind runs",
+                UNKNOWN_KIND_PATIENCE.num_hours(),
+                queued.kind()
+            );
+            self.bury(job, &reason, now).await;
+            return;
+        }
+        let due_at = now + pass_over_delay(now - since);
+        match self.queue.pass_over(job, due_at, since).await {
+            Ok(()) if queued.passed_over_at().is_none() => tracing::warn!(
+                job.id = %queued.id(),
+                job.kind = queued.kind(),
+                due_at = %due_at,
+                "this release does not know the job's kind, and leaves it for one that does. \
+                 It dies if none takes it within a day"
+            ),
+            Ok(()) => tracing::debug!(
+                job.id = %queued.id(),
+                job.kind = queued.kind(),
+                due_at = %due_at,
+                "passed over a job of a kind this release does not know, again"
+            ),
+            Err(err) => tracing::warn!(
+                error = ?err,
+                job.id = %queued.id(),
+                job.kind = queued.kind(),
+                "could not pass over a job of a kind this release does not know; it is claimed \
+                 again when its lease runs out"
+            ),
+        }
+    }
+
+    /// Keeps `job` as a dead job, because of `reason`.
+    async fn bury(&self, job: &ClaimedJob, reason: &str, now: DateTime<Utc>) {
+        let queued = job.job();
+        // This claim runs nothing: the job was tried one time fewer.
+        let tries = queued.attempts().saturating_sub(1);
+        match bury(&*self.queue, &*self.dead, job, tries, reason, now).await {
+            Ok(()) => tracing::error!(
+                error = %reason,
+                job.id = %queued.id(),
+                job.kind = queued.kind(),
+                "the job died; an admin can retry it"
+            ),
+            Err(err) => tracing::error!(
+                error = ?err,
+                job.id = %queued.id(),
+                "could not keep a dead job; it will be claimed again"
+            ),
+        }
     }
 }
 
@@ -114,11 +195,129 @@ impl Claim {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use jobs_domain::{JobId, QueuedJob};
-    use kernel::{Actor, PageRequest};
 
     use super::*;
-    use crate::testing::{Jobs, at, enqueue, internal};
+    use crate::testing::{DELETE_CONTENT, Jobs, SEND_RECEIPT, at, enqueue, internal};
+
+    /// Reads `first` once, then `later`: as if setting aside what the first
+    /// claim took had taken that long, one write for each job.
+    struct Slow {
+        read: AtomicBool,
+        first: DateTime<Utc>,
+        later: DateTime<Utc>,
+    }
+
+    impl Clock for Slow {
+        fn now(&self) -> DateTime<Utc> {
+            if self.read.swap(true, Ordering::SeqCst) {
+                self.later
+            } else {
+                self.first
+            }
+        }
+    }
+
+    /// `ClaimJobs` on `jobs`' queue, with a clock that reads `first`, then
+    /// `later`.
+    fn slow(jobs: &Jobs, first: DateTime<Utc>, later: DateTime<Utc>) -> ClaimJobs {
+        ClaimJobs::new(
+            jobs.queue.clone(),
+            jobs.dead.clone(),
+            Arc::new(JobCatalog::new([DELETE_CONTENT, SEND_RECEIPT]).unwrap()),
+            Arc::new(Slow {
+                read: AtomicBool::new(false),
+                first,
+                later,
+            }),
+        )
+    }
+
+    /// Queues a job of a kind that no worker here knows, due at `run_at`.
+    async fn unknown(jobs: &Jobs, run_at: DateTime<Utc>) {
+        let job = QueuedJob::new(
+            JobId::generate(),
+            "reports:Build",
+            "{}",
+            run_at,
+            run_at,
+            None,
+        );
+        jobs.queue.push(&job).await.unwrap();
+    }
+
+    /// However long the first claim took to set its jobs aside, the next
+    /// one leases its jobs from the time it claims them, so that their
+    /// leases have not run out before their tries start.
+    #[tokio::test]
+    async fn a_later_claim_leases_from_the_time_it_claims() {
+        let jobs = Jobs::new();
+        for seconds in [-5, -4, -3] {
+            unknown(&jobs, at(seconds)).await;
+        }
+        let ours = enqueue(&jobs, at(-1)).await;
+        let lease = 300 + 60; // SEND_RECEIPT's timeout, then the grace
+
+        let claims = slow(&jobs, at(0), at(1_000)).execute(3).await.unwrap();
+
+        assert_eq!(claims.len(), 1);
+        assert_eq!(
+            claims[0].job().id(),
+            ours,
+            "claimed after three passed over"
+        );
+        let again = jobs
+            .at(at(1_000 + lease - 1))
+            .claim_jobs
+            .execute(10)
+            .await
+            .unwrap();
+        assert!(
+            again.iter().all(|claim| claim.job().id() != ours),
+            "leased until {lease} seconds after it was claimed"
+        );
+    }
+
+    /// The claim that holds a job to run is the last: a later one, once
+    /// setting jobs aside had outlasted that job's lease, would claim the
+    /// job again, and kill it on its last try while the worker runs it.
+    #[tokio::test]
+    async fn a_claim_that_holds_a_job_to_run_is_the_last() {
+        let jobs = Jobs::new();
+        let ours = enqueue(&jobs, at(-400)).await;
+        let lease = 300 + 60; // SEND_RECEIPT's timeout, then the grace
+        // Its first try never ends: its lease runs out at -40.
+        jobs.at(at(-400)).claim_jobs.execute(10).await.unwrap();
+        unknown(&jobs, at(-50)).await;
+
+        // Passing over the other job outlasts the lease of the last try.
+        let claims = slow(&jobs, at(0), at(lease + 1)).execute(2).await.unwrap();
+
+        let claimed: Vec<_> = claims.iter().map(|claim| claim.job().id()).collect();
+        assert_eq!(claimed, [ours]);
+        assert_eq!(claims[0].job().attempt(), 2, "DELETE_CONTENT's last try");
+        let dead = jobs.dead_jobs().await;
+        assert!(dead.is_empty(), "killed while it runs: {dead:?}");
+    }
+
+    #[tokio::test]
+    async fn a_mixed_round_returns_runnable_work_before_scanning_again() {
+        let jobs = Jobs::new();
+        let first = enqueue(&jobs, at(-3)).await;
+        unknown(&jobs, at(-2)).await;
+        let next = enqueue(&jobs, at(-1)).await;
+
+        let claims = slow(&jobs, at(0), at(1_000)).execute(2).await.unwrap();
+
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].job().id(), first);
+        assert_eq!(claims[0].job().attempt(), 1);
+        let claims = jobs.at(at(0)).claim_jobs.execute(2).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].job().id(), next);
+    }
 
     #[tokio::test]
     async fn leases_jobs_for_the_longest_timeout_and_a_minute() {
@@ -175,26 +374,143 @@ mod tests {
         );
     }
 
+    /// During a rollout, an older release's worker meets a job that a newer
+    /// release queued, of a kind the older one does not know.
     #[tokio::test]
-    async fn a_job_of_a_kind_no_module_declares_any_more_dies_when_claimed() {
+    async fn a_worker_without_a_kinds_handler_leaves_its_jobs_for_one_with_it() {
+        const REPORT: JobKind = JobKind::new("reports:Build");
+        let jobs = Jobs::new();
+        let newer = QueuedJob::new(JobId::generate(), REPORT.name(), "{}", at(0), at(0), None);
+        jobs.queue.push(&newer).await.unwrap();
+
+        let older = jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
+
+        assert!(older.is_empty());
+        assert!(jobs.dead_jobs().await.is_empty(), "left, not killed");
+        assert!(
+            jobs.knowing(at(14), REPORT)
+                .claim_jobs
+                .execute(10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "due again 15 seconds later"
+        );
+        let claims = jobs
+            .knowing(at(15), REPORT)
+            .claim_jobs
+            .execute(10)
+            .await
+            .unwrap();
+        assert_eq!(claims[0].job().id(), newer.id().as_uuid());
+        assert_eq!(claims[0].job().attempt(), 1, "passing it over was no try");
+    }
+
+    /// After a rollback, no running release knows the kind: the job ends
+    /// where admins see it, a day after a worker first passed it over.
+    #[tokio::test]
+    async fn a_job_of_a_kind_no_worker_knows_dies_after_a_day() {
         let jobs = Jobs::new();
         let gone = QueuedJob::new(JobId::generate(), "files:Gone", "{}", at(0), at(0), None);
         jobs.queue.push(&gone).await.unwrap();
+        let (mut now, mut claims) = (0, 0);
+        // Passed over at 0, then due again after as long as it has waited
+        // since, from 15 seconds to 5 minutes.
+        while jobs.dead_jobs().await.is_empty() {
+            let claimed = jobs.at(at(now)).claim_jobs.execute(10).await.unwrap();
+            assert!(claimed.is_empty());
+            claims += 1;
+            assert!(claims < 300, "one claim every 5 minutes at most");
+            now += pass_over_delay(TimeDelta::seconds(now)).num_seconds();
+        }
 
-        let claimed = jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
-
-        assert!(claimed.is_empty());
-        let dead = jobs
-            .at(at(0))
-            .list_dead_jobs
-            .execute(&Actor::system(), None, PageRequest::default())
-            .await
-            .unwrap()
-            .into_items();
+        let dead = jobs.dead_jobs().await;
         assert_eq!(dead[0].id, gone.id().as_uuid());
+        assert_eq!(dead[0].attempts, 0, "never tried");
+        assert!(
+            (86_400..=86_400 + 300).contains(&(dead[0].died_at.timestamp() - 1_800_000_000)),
+            "{}",
+            dead[0].died_at
+        );
         assert_eq!(
             dead[0].error,
-            "no module declares the job kind files:Gone any more"
+            "for 24 hours, workers that do not know the job kind files:Gone passed it over: \
+             retry it once one that knows the kind runs"
         );
+    }
+
+    /// Only a try that ends gives the job back, and forgets when it was
+    /// passed over. One that never ends, as when its worker stops, leaves
+    /// the day counted from the first pass-over, and the dead job's tries
+    /// show it.
+    #[tokio::test]
+    async fn a_try_that_never_ends_leaves_the_day_counted_from_the_first_pass_over() {
+        const REPORT: JobKind = JobKind::new("reports:Build");
+        let jobs = Jobs::new();
+        let newer = QueuedJob::new(JobId::generate(), REPORT.name(), "{}", at(0), at(0), None);
+        jobs.queue.push(&newer).await.unwrap();
+        assert!(
+            jobs.at(at(0))
+                .claim_jobs
+                .execute(10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let knowing = jobs
+            .knowing(at(15), REPORT)
+            .claim_jobs
+            .execute(10)
+            .await
+            .unwrap();
+        assert_eq!(knowing.len(), 1, "a try that never ends");
+        let lease = 300 + 60; // SEND_RECEIPT's timeout, then the grace
+
+        let older = jobs
+            .at(at(15 + lease))
+            .claim_jobs
+            .execute(10)
+            .await
+            .unwrap();
+        assert!(older.is_empty());
+        assert!(jobs.dead_jobs().await.is_empty(), "passed over again");
+        let day = UNKNOWN_KIND_PATIENCE.num_seconds();
+        jobs.at(at(day)).claim_jobs.execute(10).await.unwrap();
+
+        let dead = jobs.dead_jobs().await;
+        assert_eq!(dead.len(), 1, "a day after the first pass-over");
+        assert_eq!((dead[0].attempts, dead[0].died_at), (1, at(day)));
+        assert!(
+            dead[0].error.starts_with(
+                "for 24 hours, workers that do not know the job kind reports:Build passed it over"
+            ),
+            "{}",
+            dead[0].error
+        );
+    }
+
+    #[tokio::test]
+    async fn jobs_it_passes_over_do_not_crowd_out_those_it_can_run() {
+        let jobs = Jobs::new();
+        for seconds in [-5, -4, -3] {
+            let other = QueuedJob::new(
+                JobId::generate(),
+                "reports:Build",
+                "{}",
+                at(seconds),
+                at(seconds),
+                None,
+            );
+            jobs.queue.push(&other).await.unwrap();
+        }
+        let ours = [enqueue(&jobs, at(-2)).await, enqueue(&jobs, at(-1)).await];
+
+        let worker = jobs.at(at(0));
+        let claims = worker.claim_jobs.execute(2).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].job().id(), ours[0], "behind three it passed over");
+        let next = worker.claim_jobs.execute(2).await.unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].job().id(), ours[1]);
     }
 }

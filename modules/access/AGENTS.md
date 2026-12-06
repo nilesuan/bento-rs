@@ -16,9 +16,9 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
   - In a pattern, `*` matches any run of characters, and `?` any one.
   - A variable's value, such as `${principal:Id}`, always matches literally. `principal:Role` and `principal:Group` hold lists, so neither can be a variable.
 - **Built-in roles and policies come from the code.** `InstallBuiltIns` runs at startup:
-  - it creates what is missing, a role or policy with its attachments in one transaction, and updates what changed;
-  - it retires only what the code names, never to be reused ([ADR 0032](../../docs/adr/0032-retire-built-ins-by-name.md)): a policy in `RETIRED_BUILT_IN_POLICIES` (`server/src/modules.rs`) is detached everywhere and deleted, a role in `RETIRED_ROLES` kept as an ordinary role. What it neither ships nor retires stays;
-  - it attaches a built-in policy to its `attach_to` roles only when it creates one of them, so a policy that an admin detached stays detached;
+  - it creates what is missing, with its attachments in one transaction, and updates what changed;
+  - it retires only what the code names, never to be reused ([ADR 0032](../../docs/adr/0032-retire-built-ins-by-name.md)): a policy in `RETIRED_BUILT_IN_POLICIES` (`server/src/modules.rs`) is detached everywhere and deleted, a role in `RETIRED_ROLES` kept as an ordinary one. What it neither ships nor retires, or later revisions wrote, stays;
+  - it attaches a built-in policy to its `attach_to` roles only when it creates one of them, so what an admin detached stays detached;
   - admins cannot write a policy under a built-in name (`access.built_in_policy`).
 - **Changes apply from the caller's next request.** Never cache a decision: it could outlive a removed permission.
 - **Every change is recorded** ([ADR 0041](../../docs/adr/0041-record-changes-to-who-may-do-what.md)): each write saves the use case's `kernel::Change` in its transaction, or returns `false` and saves none.

@@ -17,6 +17,7 @@ use crate::{
 pub struct Catalog {
     modules: Vec<ModuleAccess>,
     retired_policies: Vec<&'static str>,
+    revision: u32,
 }
 
 impl Catalog {
@@ -62,7 +63,26 @@ impl Catalog {
         Ok(Self {
             modules,
             retired_policies: Vec::new(),
+            revision: 0,
         })
+    }
+
+    /// The same catalog, whose built-in roles and policies are `revision` of
+    /// them: a number that the code raises whenever one of them changes, so
+    /// that a later build's are a higher one. Each stored built-in records
+    /// the revision that wrote it, and an older build, during a rollout or
+    /// after a rollback, leaves what a later revision wrote as it is.
+    /// 0 unless given.
+    #[must_use]
+    pub fn at_revision(mut self, revision: u32) -> Self {
+        self.revision = revision;
+        self
+    }
+
+    /// The revision of the built-in roles and policies that this build
+    /// ships ([`Catalog::at_revision`]).
+    pub fn revision(&self) -> u32 {
+        self.revision
     }
 
     /// The built-in policies that the code no longer ships, by name:
