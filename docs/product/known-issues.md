@@ -86,9 +86,9 @@ The maintainer decided on 2026-12-06 to fix KI-02, KI-03, KI-05 and KI-13 to KI-
   - Failed sign-ins show as 401 answers on the sign-in route, in the request metrics and traces; they are not logged as events of their own.
   - Sessions end when a refresh token is reused.
 - **Proposed decision:** decide in an ADR whether the template ships a limit on the auth endpoints, before the first project faces the internet.
-- **Actual authorized decision and date:** the template ships a limit, before 0.1.0, as the maintainer asked on 2026-12-06 ([PRD](prd.md#open-questions-and-decision)). In progress, in a pull request of its own with its ADR.
-- **Review or expiry:** when that pull request merges.
-- **Resolution owner and due date:** Maintainer, 0.1.0.
+- **Actual authorized decision and date:** the template ships a limit, before 0.1.0, as the maintainer asked on 2026-12-06 ([PRD](prd.md#open-questions-and-decision)). Done in #42: the identity use cases limit how often each flow is tried, per address and, where there is one, per email or user ([ADR 0038](../adr/0038-limit-attempts.md)).
+- **Review or expiry:** none: fixed.
+- **Resolution owner and due date:** Maintainer, done.
 
 ### KI-04 and KI-05, kept rows
 
