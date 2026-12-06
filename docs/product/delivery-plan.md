@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-05 |
+| Last reviewed | 2026-12-06 |
 | Review trigger | When a pull request is added to, merged from or dropped from the release, or a gate changes |
 | Related work | [PRD](prd.md), [roadmap](roadmap.md), [risks](risks.md), [status](status.md), [test report](test-report.md), [open pull requests](https://github.com/nilesuan/bento-rs/pulls) |
 
@@ -27,7 +27,7 @@
 
 ## Ordered work
 
-Each pull request is based on the one before it, so each holds every change below it. Unrelated fixes went into pull requests of their own (#7 and #9), as the maintainer asked. Effort was not estimated or tracked.
+Each pull request of the stack is based on the one before it, so each holds every change below it. Unrelated fixes went into pull requests of their own (#7 and #9), as the maintainer asked. Since the stack merged, each pull request is based on `main` and squash-merged into it, and its CI run on `main` is in the [test report](test-report.md#ci-runs-on-main-since-the-stack). Effort was not estimated or tracked.
 
 | Step | Deliverable | Owner | Dependency | Estimate and confidence | Acceptance evidence |
 |---|---|---|---|---|---|
@@ -64,7 +64,22 @@ Each pull request is based on the one before it, so each holds every change belo
 | 30 | #32 fixes from the review of #1: sent emails keep no link (KI-04) and the `log` transport logs no body (KI-12); refused control characters; an older build leaves a newer one's built-ins (ADR 0032, part of KI-14); sign-in, session lifetime, `migrate` without the JWT secret; the exceptions to rules 6 and 13 (ADRs 0033, 0034) | Maintainer | #30 | Merged, 2026-12-05 | CI on the pull request |
 | 31 | #33 the image runs on distroless without OpenSSL, which bento never used, and CI and a release start its binary (ADR 0035) | Maintainer | #32 | Merged, 2026-12-05 | CI on the pull request |
 | Merge | Merge the stack from the top down, with merge commits: each pull request into the one below it, then #1, which then holds the whole stack with the fixes for KI-01 (#18), KI-11 (#19), KI-10 (#20), KI-21 (#30), and KI-04 and KI-12 (#32), and the image's scan passing again (#33), into `main`. #26 rewrites migrations that #1 to #25 add, so they reach `main` together ([ADR 0027](../adr/0027-merged-means-on-the-default-branch.md)): merging #1 first would put the old migrations on `main`, and the check would then refuse #26 | Maintainer | Every review | Done on 2026-12-05, 22:01 UTC: `main` is `ce0be9a` | CI passes on each pull request as it is merged, and on `main` after #1 ([test report](test-report.md)) |
-| Release | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Merge | Unknown | The tag and the release on GitHub |
+| 32 | #34 docs: the stack is on `main`, and `main` is protected | Maintainer | `main` | Merged, 2026-12-05 | CI on the pull request and on `main` |
+| 33 | #46 fix: a warning at each start with `MAIL_TRANSPORT=log`, which sends no email (KI-12) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
+| 34 | #41 CORS, off until a setting lists the allowed origins (KI-03) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
+| 35 | #40 every error answers in problem details | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
+| 36 | #35 docs: version numbers, the API's promise to clients, and the decisions of 2026-12-06 (ADRs 0036, 0037) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
+| 37 | #37 deleting what the modules keep once its retention period has passed (KI-05, ADR 0039) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
+| 38 | #43 a record of who changed who may do what, and when (KI-15, ADR 0041) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
+| 39 | #39 fix: GraphQL gets only the values its `Int` can hold; five fields nullable | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
+| 40 | #38 fix: a provider's address only if it says it confirmed it (KI-13, ADR 0043) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
+| 41 | #45 fix: `bento work` starts while the identity provider is down, and the commands that repair access while it or RabbitMQ is | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
+| 42 | #42 limits on sign-in, sign-up, email and token attempts (KI-02, ADR 0038) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
+| 43 | #44 drain before stopping, probes for `bento work`, and the build's commit (ADR 0044) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
+| 44 | #36 fix: an older release leaves a newer one's jobs and built-ins (KI-14, ADR 0040) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
+| 45 | #47 erasing a user and their data in every module (KI-16, ADR 0042) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
+| 46 | #48 docs: the roadmap plans the OpenAPI document (KI-08) | Maintainer | `main` | Merged, 2026-12-06 | CI on `main` |
+| Release | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Merge, and steps 32 to 46 | Unknown | The tag and the release on GitHub |
 | First project | The first project made from 0.1.0 | Maintainer | Release | Unknown | The project builds and passes CI after `cargo xtask rename` |
 
 **#15 and #31 were not part of the stack.** #15 added the Claude Code GitHub workflows, and #31 made the review check a pull request's head and base before it queues. Both were squash-merged into `main` on 2026-12-05, before the stack. Since 2026-12-05 the review workflow is turned off, and only the maintainer starts Claude in GitHub, until the maintainer decides otherwise ([AI-assisted delivery](ai-assisted-delivery.md#enforcement-design)).
@@ -76,6 +91,7 @@ Each pull request is based on the one before it, so each holds every change belo
 | Milestone | Entry condition | Exit evidence | Target date or range | Decision owner |
 |---|---|---|---|---|
 | The stack is complete | Every requested capability has a pull request | #1 to #14, #16 and #17 open, each with CI passing | Reached on 2026-12-05. The fixes before 0.1.0 follow it | Maintainer |
+| The fixes decided on 2026-12-06 are merged | The maintainer's decisions on the known issues and the PRD's questions | #35 to #47 merged, each passing CI on `main` ([test report](test-report.md#ci-runs-on-main-since-the-stack)) | Reached on 2026-12-06 | Maintainer |
 | Release 0.1.0 | The stack is reviewed and merged in order; the release gates below pass on `main` | A `v0.1.0` tag, a GitHub release and a dated section in the [changelog](../../CHANGELOG.md) | Not set | Maintainer |
 | The first project | 0.1.0 released | A repository created from the template that builds and passes CI | Not set | Maintainer |
 
@@ -85,11 +101,7 @@ One maintainer reviews and releases. A coding agent writes the pull requests. Th
 
 ## Risks and coordination
 
-The [risk and dependency register](risks.md) holds the risks. The critical one for this plan is RISK-02: a change asked for in an early pull request has to be carried up through every later one. Coordination happens in the pull requests themselves: each description states what changed, why, how it was tested, and what it is stacked on.
-
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:b87c8f5ee5906124f022013b5d0393c3fdbd29e91c8564691fc236c02ad6fd9d -->
+The [risk and dependency register](risks.md) holds the risks. The critical one for this plan was RISK-02: a change asked for in an early pull request had to be carried up through every later one. It closed when the stack merged, on 2026-12-05. Coordination happens in the pull requests themselves: each description states what changed, why, how it was tested, and what it is based on.
 
 ## Ready and done
 
@@ -118,11 +130,9 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
 
 Since 2026-12-05, branch protection on `main` requires them, What changed included, since on a pull request a skipped check counts as passed ([risks](risks.md), RISK-09). It asks for no approving review, since one maintainer cannot approve their own pull request, and an admin can pass it only deliberately, with `gh pr merge --admin`.
 
-<!-- /coderabbit-ai-generated:v1 -->
-
 ## Verification and change handling
 
-[testing.md](../testing.md) holds the test approach, and the [test report](test-report.md) the evidence for this release. A change in scope arrives as a request from the maintainer, and becomes a new pull request at the top of the stack. A fix to something earlier in the stack goes in the pull request where the defect was introduced, and is carried up. A fix unrelated to the stack goes in a pull request of its own. Commitments are revisited at each milestone.
+[testing.md](../testing.md) holds the test approach, and the [test report](test-report.md) the evidence for this release. A change in scope arrives as a request from the maintainer, and becomes a pull request of its own, based on `main`, and squash-merged into it once its CI passes. Until the stack merged, on 2026-12-05, a change became a new pull request at the top of the stack, and a fix to something earlier in it went in the pull request where the defect was introduced, and was carried up. Commitments are revisited at each milestone.
 
 ## Planned agent contribution
 

@@ -8,20 +8,20 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-05 |
+| Last reviewed | 2026-12-06 |
 | Review trigger | When the candidate changes: a new commit on a pull request in the stack, or the merge onto `main` |
 | Related work | [Testing](../testing.md), [PRD](prd.md), [nonfunctional requirements](nonfunctional-requirements.md), [known issues](known-issues.md), [delivery plan](delivery-plan.md) |
 
 ## Run identity and scope
 
-- **Product, release, revision and build:** bento-rs, the candidate for 0.1.0. The candidate is `c615b15`, the head of `feat/jobs-rabbitmq` (#14), which holds every code change in the stack. #16 changes documentation only, and its CI run passed ([below](#ci-runs-of-the-stack)). #17 changes the CI workflow, `xtask` and documentation, so it is part of the candidate too: its revision is the head of `ci/test-what-changed`. T-01 to T-14 are results for `c615b15`. T-15, and #17's own CI run, are for #17's head. #18 to #20 change code after `c615b15`: the image's base, the refusal of the example secret and the limits on `/graphql`. The candidate is therefore the head of the stack, and the evidence for those changes is each pull request's own CI run, listed below, pending for #19 and #20. Their new tests were run locally, as their descriptions report.
+- **Product, release, revision and build:** bento-rs, the candidate for 0.1.0. The candidate is `c615b15`, the head of `feat/jobs-rabbitmq` (#14), which holds every code change in the stack. #16 changes documentation only, and its CI run passed ([below](#ci-runs-of-the-stack)). #17 changes the CI workflow, `xtask` and documentation, so it is part of the candidate too: its revision is the head of `ci/test-what-changed`. T-01 to T-14 are results for `c615b15`. T-15, and #17's own CI run, are for #17's head. #18 to #20 change code after `c615b15`: the image's base, the refusal of the example secret and the limits on `/graphql`. The candidate was therefore the head of the stack, and the evidence for those changes is each pull request's own CI run, listed below. Since the stack merged on 2026-12-05, the candidate is `main`, which has held every fix decided on 2026-12-06 since #47 merged that day, at `f437cd4`. Each merged with a CI run on `main` that checks everything ([below](#ci-runs-on-main-since-the-stack)). Those runs repeat the checks of T-01 to T-04 on `main`; the other results below were not run again there.
 - **Environment, tool versions, configuration and data:**
   - CI: GitHub Actions on `ubuntu-latest`, with rustc 1.100.1 (stable) for the lint and test jobs, and rustc 1.94.1 for the minimum-version job.
   - CI's services: Postgres 18 (`postgres:18-alpine`), S3Mock 5 for S3, ElasticMQ 1.7.1 for SQS, RabbitMQ 4.4.1 and Valkey 9 for Redis ([ci.yml](../../.github/workflows/ci.yml)).
   - Local: an Apple M1 laptop with 8 cores, on macOS, with rustc 1.100.1 and the services of [docker-compose.yml](../../docker-compose.yml).
   - Data: every test makes its own. Fast tests use in-memory adapters. Service-backed tests make a scratch schema, bucket or queue, and remove it afterwards.
 - **Test dates and operators:**
-  - CI ran on 2026-12-04 (UTC), started by pushes to the pull requests.
+  - CI ran from 2026-12-04 to 2026-12-06 (UTC), started by pushes to the pull requests and, since the stack merged, to `main`.
   - The local runs were on 2026-12-05, by the coding agent ([agent involvement](#agent-involvement-and-evidence-origin)).
 - **Strategy and requirement baseline:** [testing.md](../testing.md); FR-01 to FR-21 in the [PRD](prd.md); NFR-01 to NFR-17 in the [nonfunctional requirements](nonfunctional-requirements.md).
 
@@ -85,11 +85,31 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | #1, holding the whole stack | `ecad5b5` | [47571125239](https://github.com/nilesuan/bento-rs/actions/runs/47571125239), 2026-12-05 21:25 | 6 of 6 pass, with `main`'s commits |
 | `main` after #1 merged | `ce0be9a` | [47574506679](https://github.com/nilesuan/bento-rs/actions/runs/47574506679), 2026-12-05 22:01 | 6 of 6 pass, the image's build, start and scan among them |
 
+### CI runs on main since the stack
+
+Since the stack, each pull request is squash-merged into `main`: #34, then the fixes decided on 2026-12-06, then #48, which plans the OpenAPI document. Each push ran CI on `main`, which checks everything ([ADR 0022](../adr/0022-check-what-a-change-affects.md)): the six checks, and the whole workspace's tests against the five services, `--include-ignored`. Each pull request's own runs, and its local runs, are in its description, and for a known issue in its [closure evidence](known-issues.md#closure-evidence).
+
+| Pull request | Commit on `main` | Run (UTC; 2026-12-06 unless dated) | Result | Tests that show the change |
+|---|---|---|---|---|
+| #34 the stack is on `main`, which is protected (docs) | `c6ca27e` | [47579801062](https://github.com/nilesuan/bento-rs/actions/runs/47579801062), 2026-12-05 22:57 | 6 of 6 pass; 803 tests passed, 0 failed | Docs only |
+| #46 a WARN at each start with `MAIL_TRANSPORT=log` (KI-12) | `9bea13e` | [47587443857](https://github.com/nilesuan/bento-rs/actions/runs/47587443857), 00:22 | 6 of 6 pass; 804 tests passed, 0 failed | `each_start_that_uses_the_log_transport_warns_once` |
+| #41 CORS for listed origins (KI-03) | `5f55dce` | [47588299750](https://github.com/nilesuan/bento-rs/actions/runs/47588299750), 00:32 | 6 of 6 pass; 809 tests passed, 0 failed | [KI-03's closure evidence](known-issues.md#closure-evidence) |
+| #40 every error in problem details | `43800e1` | [47589655603](https://github.com/nilesuan/bento-rs/actions/runs/47589655603), 00:47 | 6 of 6 pass; 812 tests passed, 0 failed | `a_path_that_no_route_has_is_a_problem`, `a_method_that_a_route_does_not_take_is_a_problem_that_lists_those_it_takes`, `a_request_that_runs_out_of_time_is_a_problem` |
+| #35 versioning, the API's promise, and the decisions (docs) | `f99223b` | [47593905841](https://github.com/nilesuan/bento-rs/actions/runs/47593905841), 01:36 | 6 of 6 pass; 812 tests passed, 0 failed | Docs only |
+| #37 retention (KI-05) | `c47a196` | [47598768181](https://github.com/nilesuan/bento-rs/actions/runs/47598768181), 02:32 | 6 of 6 pass; 843 tests passed, 0 failed | [KI-05's closure evidence](known-issues.md#closure-evidence) |
+| #43 records of changes to access (KI-15) | `bf40c64` | [47610416089](https://github.com/nilesuan/bento-rs/actions/runs/47610416089), 04:53 | 6 of 6 pass; 866 tests passed, 0 failed | [KI-15's closure evidence](known-issues.md#closure-evidence) |
+| #39 GraphQL `Int` values that fit 32 bits; five fields nullable, a breaking change | `7d24741` | [47613560797](https://github.com/nilesuan/bento-rs/actions/runs/47613560797), 05:32 | 6 of 6 pass; 882 tests passed, 0 failed | `graphql_sends_a_total_its_int_holds`, `graphql_sends_a_size_its_int_holds`, `a_stored_total_graphqls_int_cannot_hold_is_a_field_error`, `a_stored_size_graphqls_int_cannot_hold_is_a_field_error`, `refuses_a_total_graphql_cannot_send`, `uploads_are_at_most_what_graphql_can_count`, `the_object_is_null_however_its_failed_int_is_asked_for` |
+| #38 only confirmed provider addresses (KI-13) | `b47e76e` | [47614429280](https://github.com/nilesuan/bento-rs/actions/runs/47614429280), 05:43 | 6 of 6 pass; 886 tests passed, 0 failed | [KI-13's closure evidence](known-issues.md#closure-evidence) |
+| #45 commands that run without the provider or RabbitMQ | `3519925` | [47615673106](https://github.com/nilesuan/bento-rs/actions/runs/47615673106), 05:59 | 6 of 6 pass; 902 tests passed, 0 failed | `the_commands_that_repair_access_run_while_the_provider_and_rabbitmq_are_down`, `work_runs_while_the_provider_is_down_and_serve_does_not_start`, `serve_and_work_do_not_start_while_rabbitmq_is_down`, `made_with_new_it_reaches_the_provider_only_at_the_first_token`, `a_queue_made_with_new_reaches_the_broker_only_when_first_used` |
+| #42 attempt limits (KI-02) | `3c0a19c` | [47616977663](https://github.com/nilesuan/bento-rs/actions/runs/47616977663), 06:15 | 6 of 6 pass; 954 tests passed, 0 failed | [KI-02's closure evidence](known-issues.md#closure-evidence) |
+| #44 drain before stopping, probes for `bento work`, the build's commit | `50c9b32` | [47618145960](https://github.com/nilesuan/bento-rs/actions/runs/47618145960), 06:29 | 6 of 6 pass; 978 tests passed, 0 failed | `draining_stops_readiness_at_once_and_returns_after_the_delay`, `serve_answers_readiness_with_503_and_serves_until_the_delay_ends`, `once_stopping_only_readiness_fails_and_every_request_is_still_served`, `work_answers_the_probes_on_its_own_port_and_nothing_else`, `work_is_not_ready_while_it_cannot_reach_the_job_queue`, `liveness_fails_when_a_loop_stalls_or_ends`, `told_to_stop_it_sends_the_email_in_hand_and_gives_the_rest_back_due_at_once`, `the_resource_names_the_commit_only_when_the_build_did`, `sentrys_release_is_the_version_and_the_build_its_commit` |
+| #36 an older release leaves a newer one's jobs and built-ins (KI-14) | `9122da5` | [47619140719](https://github.com/nilesuan/bento-rs/actions/runs/47619140719), 06:41 | 6 of 6 pass; 1009 tests passed, 0 failed | [KI-14's closure evidence](known-issues.md#closure-evidence) |
+| #47 erase a user and their data in every module (KI-16) | `f437cd4` | [47620098848](https://github.com/nilesuan/bento-rs/actions/runs/47620098848), 06:52 | 6 of 6 pass; 1072 tests passed, 0 failed | [KI-16's closure evidence](known-issues.md#closure-evidence) |
+| #48 docs: the roadmap plans the OpenAPI document (KI-08) | `d06d492` | [47622056768](https://github.com/nilesuan/bento-rs/actions/runs/47622056768), 07:16 | 6 of 6 pass; 1072 tests passed, 0 failed | None: it changes the roadmap only |
+
+What these runs do not cover: a rollout and a rollback against a deployment, a drain behind a real load balancer, attempt limits against a running server, and CORS in a browser: NOT RUN.
+
 ## Defects and gaps
-
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:d23749c37e9a750e7f7f296bacec13459a0758ffbcb0f2eab74435189d4b1615 -->
 
 | ID | Reproduction and impact | Severity | Priority | Owner | State | Evidence |
 |---|---|---|---|---|---|---|
@@ -97,40 +117,32 @@ T-10 to T-13 were run during the work on each pull request. They were not repeat
 | DEF-02 | A local image build could ship code compiled from another checkout. The build cache is shared on the machine, and Cargo skips a crate whose files are older than its last build. CI was not affected | Medium | Fix before release | Maintainer | Closed: fixed in #9 | The description of #9 |
 | DEF-03 | A job that RabbitMQ had back after a nack or a consumer timeout was not counted as a try, so it could run without end | High | Fix before release | Maintainer | Closed: fixed in #14 before it was pushed | `every_time_rabbitmq_has_a_job_back_counts_as_a_try` |
 | DEF-04 | The image's runtime base, `gcr.io/distroless/cc-debian12`, is no longer updated by its publisher | High | Fix before release | Maintainer | Fixed by #18 | [Known issues](known-issues.md), KI-01 |
-| DEF-05 | Found by reading the code while writing #16, and not reproduced: `/graphql` read any body and any batch (KI-10, fixed by #20); the example secret was accepted (KI-11, fixed by #19); the `log` mail transport logs bodies (KI-12); an absent `email_verified` counts as confirmed (KI-13); rolling back changes access data (KI-14) | High to Medium | Fix KI-13 and KI-14 before 0.1.0, as decided on 2026-12-06, each with closure evidence | Maintainer | Open | [Known issues](known-issues.md) |
+| DEF-05 | Found by reading the code while writing #16, and not reproduced: `/graphql` read any body and any batch (KI-10, fixed by #20); the example secret was accepted (KI-11, fixed by #19); the `log` mail transport logged bodies (KI-12, fixed by #32); an absent `email_verified` counted as confirmed (KI-13, fixed by #38); rolling back changed access data (KI-14, fixed by #36) | High to Medium | Fix KI-13 and KI-14 before 0.1.0, as decided on 2026-12-06, each with closure evidence | Maintainer | Closed: each is fixed | [Known issues](known-issues.md) |
 | DEF-06 | Found the same way: GraphQL's token responses, GraphiQL and suggestions (KI-17); `Debug` details in error logs (KI-18); a race between verifying an address and a password reset (KI-19); two crates without `build.rs` (DEBT-07) | Low | Record decisions for KI-17 to KI-19 before 0.1.0; DEBT-07 later | Maintainer | Open | [Known issues](known-issues.md), [technical debt](tech-debt.md) |
 | GAP-01 | AWS is not tested: ElasticMQ stands in for SQS and S3Mock for S3. Differences in limits, permissions and errors would go unseen | Medium | Before a project deploys on AWS | The project | Open | [testing.md](../testing.md) |
 | GAP-02 | The identity providers are tested through a fake OIDC provider, not through Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak | Medium | Before a project uses one | The project | Open | [provider.rs](../../server/tests/api/provider.rs) |
 | GAP-03 | The mail providers' APIs are tested against fakes, and SMTP against Mailpit | Low | Before a project uses one | The project | Open | The notifications tests |
 | GAP-04 | Telemetry was checked by hand against otel-lgtm and a fake Sentry DSN only, not against a hosted backend | Low | Before a project uses one | The project | Open | T-10 |
 | GAP-05 | No load, soak, fuzz or security testing. Dependabot watches `main`, which has none of the stack's new dependencies yet, and nothing checks the branches | Medium | Before a project faces the internet | Maintainer | Open | [Risks](risks.md), RISK-05 |
-| GAP-06 | Shutdown is not tested with a request or a job in flight | Low | Next release | Maintainer | Open | T-09 |
+| GAP-06 | Shutdown is not tested with a request or a job in flight at the signal. Since #44, CI stops `serve` and `work` with SIGTERM (`server/tests/probes.rs`), a test checks that requests are served while readiness answers 503, and the notification worker's stop is tested with an email in hand | Low | Next release | Maintainer | Open | T-09; [CI runs on main](#ci-runs-on-main-since-the-stack) |
 | GAP-07 | Only Postgres 18 is tested | Low | When a project needs another version | The project | Open | [ci.yml](../../.github/workflows/ci.yml) |
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ## Quality attributes and operational checks
 
 - **Performance and capacity:** not tested. There is no target ([NFR-13](nonfunctional-requirements.md)).
 - **Accessibility:** N/A. The template has no user interface.
 - **Security:** the authentication, session and authorization tests pass (T-03), including refresh-token reuse, tokens from another issuer, policies with conditions, and data hidden as 404. The image is scanned with Grype on each change that can change it (#28, above): that covers Debian's packages and the crates in the binary, and nothing else. No penetration test or fuzzing has been run. The [threat model](threat-model.md) is a design review, not a test.
-- **Compatibility:** builds on the latest stable. Rust 1.94.1, the floor since #21, is unverified for #21's dependencies: T-02 built `c615b15`, before #21 changed them, and #21's minimum-version result is pending. Postgres 18 and RabbitMQ 4.4.1 are the versions tested.
+- **Compatibility:** builds on the latest stable. Rust 1.94.1, the floor since #21, checks the workspace with #21's dependencies in CI's minimum-version job: on #21 (run [47421816857](https://github.com/nilesuan/bento-rs/actions/runs/47421816857)), and on each push to `main` since, the last on `50c9b32` (run [47618145960](https://github.com/nilesuan/bento-rs/actions/runs/47618145960)), with rustc 1.94.1. Postgres 18 and RabbitMQ 4.4.1 are the versions tested.
 - **Data integrity:** every Postgres adapter passes its port's contract (T-03). Migrations run from an empty database in every CI run. Upgrading from an earlier release is N/A for the first one.
 - **Observability:** T-10, and `server/tests/telemetry.rs` within T-03, which runs the real binary against a fake OTLP collector.
 - **Migration, rollback and restore:** N/A for the template. Each project tests its own restore ([runbook](runbook.md)).
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:7cad55ab8963d2cec15b8b0285de1dc85520bd331e79cbd399fcca8a7ae1e1de -->
-
 ## Recommendation
 
-- **Acceptance criteria met:** FR-01 to FR-17 have passing evidence on `c615b15`, and so do the gates NFR-01, NFR-02, NFR-04 to NFR-06, NFR-09 and NFR-12. NFR-07 has passing evidence for `Debug` output only: logs are not tested, and KI-12 and KI-18 are open. FR-18, NFR-03 and NFR-10 have no retained evidence: T-05 and T-09 ran locally, but their output was not kept, and shutdown with work in progress has not been run. FR-21's rules pass in #17's own CI run (T-15); its timings ran locally only. FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on review, which has not happened yet.
-- **Remaining risks:** the [known issues](known-issues.md), above all KI-02: nothing limits how often a caller may sign in or ask for an email; the [risks](risks.md).
+- **Acceptance criteria met:** FR-01 to FR-17 have passing evidence on `c615b15`, and so do the gates NFR-01, NFR-02, NFR-04 to NFR-06, NFR-09 and NFR-12. NFR-07 has passing evidence for `Debug` output only: logs are not tested, and KI-18 is open; KI-12 was fixed by #32. FR-18, NFR-03 and NFR-10 have no retained evidence: T-05 and T-09 ran locally, but their output was not kept. Since #44, CI sends SIGTERM to `serve` and `work` on `main`, with no email or job in hand; the notification worker's stop with an email in hand is tested by telling it to stop, as SIGTERM does, not by the signal itself ([nonfunctional requirements](nonfunctional-requirements.md)). A job in progress at the signal has not been run. FR-21's rules pass in #17's own CI run (T-15); its timings ran locally only. FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on review, which has not happened yet.
+- **Remaining risks:** the [known issues](known-issues.md): KI-06 to KI-09 and KI-17 to KI-20 until they are decided; the [risks](risks.md).
 - **Recommendation:** ready with conditions. Release 0.1.0 after the maintainer's review, once the [release gates](status.md#blockers-and-next-actions) pass on the candidate: KI-06 to KI-09 and KI-17 to KI-20 have recorded decisions, the other open issues are closed, and closure evidence covers every fix required for 0.1.0.
 - **Actual release decision:** pending ([status](status.md)).
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ## Review assessment
 

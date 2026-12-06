@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-05 |
+| Last reviewed | 2026-12-06 |
 | Review trigger | When an agent's access, tools or instructions change; when a control below is added; after an agent-caused incident |
 | Related work | [AGENTS.md](../../AGENTS.md), [CLAUDE.md](../../CLAUDE.md), [CONTRIBUTING.md](../../CONTRIBUTING.md), [delivery plan](delivery-plan.md#planned-agent-contribution), [test report](test-report.md#agent-involvement-and-evidence-origin) |
 
@@ -43,7 +43,7 @@ Standing authorization covers the routine work. Anything beyond it needs a new d
 | Edit files | Inside the repository | The same | Standing | The pull request's diff |
 | Run builds, tests, linters and local services | The developer machine | The same | Standing | The pull request's "Tests" section |
 | Commit | Feature branches only; Conventional Commits | The local Git configuration | Standing | The history |
-| Push, and open pull requests | Feature branches, each stacked on the one before | The GitHub CLI's credentials | Standing; each pull request says what it is stacked on | Every pull request of the stack |
+| Push, and open pull requests | Feature branches, each based on `main`; until the stack merged, on 2026-12-05, each stacked on the one before | The GitHub CLI's credentials | Standing; each pull request says what it is based on | Every pull request |
 | Look things up outside | Public documentation and registries, with generic clients and no personal details | Instruction only | Standing | Sources cited in ADRs and pull requests |
 | Merge, push to `main`, or delete a branch | Not allowed | Instruction only: the credentials allow it. Since 2026-12-05, `main` requires CI's checks, so a failing change merges only with `--admin` | The maintainer, alone | None |
 | Change the repository's settings | Not allowed | Instruction only | The maintainer, alone | None |
@@ -74,7 +74,7 @@ Shell commands, scripts and subagents are alternate routes to every action above
 
 ## Decision binding
 
-Each request becomes a pull request, whose description states what changed, why, how it was tested, and what it is stacked on. The maintainer's review of that pull request, at its head commit, is the decision. A commit pushed after the review needs the review again.
+Each request becomes a pull request, whose description states what changed, why, how it was tested, and what it is based on. The maintainer's review of that pull request, at its head commit, is the decision. A commit pushed after the review needs the review again.
 
 ## Verification and recovery
 
@@ -120,14 +120,14 @@ None.
   - The same agent writes the code and its tests, so their errors can be correlated. Contract suites that run against every adapter, experiments against real services, and the maintainer's review are what break that correlation.
   - A failing check is fixed in the code, never weakened (AGENTS.md).
 - **Fix and re-review:**
-  - A defect is fixed in the pull request that introduced it, and carried up the stack.
+  - A defect is fixed in the pull request that introduced it while that is open, and once it is on `main`, in a pull request of its own. Until the stack merged, on 2026-12-05, such a fix was carried up the stack.
   - An unrelated fix goes in a pull request of its own, as #7 and #9 did.
   - After a fix, the agent reruns the checks, and the maintainer reviews again.
 - **Who decides:** only the maintainer approves and merges. An agent's summary, score or statement that something is done is not approval, and not evidence that a test passed.
 
 ## Adoption evidence
 
-An agent wrote every pull request of the stack ([delivery plan](delivery-plan.md#ordered-work)). Each one's CI run is on the pull request, and the [test report](test-report.md#ci-runs-of-the-stack) lists them, up to #16. #17's run is on #17 itself, since it changes the workflow, and #18's is pending there. Review is still pending, so their quality after review is not known yet. No throughput, cost or rework is measured, and the handbook's adoption scorecard has not been used. The [assumptions log](assumptions.md) records the belief behind this way of working (ASM-03) and how to test it.
+An agent wrote every pull request of the stack ([delivery plan](delivery-plan.md#ordered-work)), and #34 to #47 after it, as their descriptions say. Each one's CI run is on the pull request, and the [test report](test-report.md#ci-runs-of-the-stack) lists the stack's; since the stack, it lists each one's run on `main` too ([test report](test-report.md#ci-runs-on-main-since-the-stack)). The review of #1 led to the fixes of #32, and the security review is still pending, so their quality after that review is not known yet. No throughput, cost or rework is measured, and the handbook's adoption scorecard has not been used. The [assumptions log](assumptions.md) records the belief behind this way of working (ASM-03) and how to test it.
 
 ## Completion check
 

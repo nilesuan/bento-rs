@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-05 |
+| Last reviewed | 2026-12-06 |
 | Review trigger | When the audience, the intended outcome or the template's shape (one binary, modules, REST and GraphQL) changes |
 | Related work | [PRD](prd.md), [assumptions](assumptions.md), [risks](risks.md), [status](status.md), [ADR index](../adr/README.md) |
 
@@ -50,7 +50,7 @@ The evidence is the maintainer's own need: a starting point for "future projects
 | New projects start from the template | Projects created from it that reach their first deployment | 0 | Not set | Each year | Maintainer |
 | A new project reaches working code quickly | Time from creating the repository to a new use case passing CI | Not measured | Not set | Each new project | Maintainer |
 | Agents' changes fit the codebase | Agent pull requests merged without structural rework, as a share of agent pull requests | Not measured | Not set | Each release | Maintainer |
-| The template stays healthy | The CI checks on `main` pass | Passing on every open pull request ([test report](test-report.md)) | All checks pass | Continuous | Maintainer |
+| The template stays healthy | The CI checks on `main` pass | Passing on `main` at each push since the stack merged, the last on `d06d492`, 2026-12-06, in run [47622056768](https://github.com/nilesuan/bento-rs/actions/runs/47622056768) ([test report](test-report.md#ci-runs-on-main-since-the-stack)) | All checks pass | Continuous | Maintainer |
 
 ## Scope and constraints
 
@@ -71,7 +71,7 @@ The evidence is the maintainer's own need: a starting point for "future projects
 
 ## Decision
 
-Proceed. On 2026-12-04 the maintainer asked for a boilerplate "that will be used for future projects", and then for each module and adapter in turn. The build is under way as stacked pull requests ([delivery plan](delivery-plan.md)). Next review: the release decision for 0.1.0.
+Proceed. On 2026-12-04 the maintainer asked for a boilerplate "that will be used for future projects", and then for each module and adapter in turn. The build was stacked pull requests, merged into `main` on 2026-12-05, then the fixes decided on 2026-12-06, merged that day ([delivery plan](delivery-plan.md)). Next review: the release decision for 0.1.0.
 
 ## Completion check
 
