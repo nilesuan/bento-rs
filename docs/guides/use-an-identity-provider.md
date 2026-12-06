@@ -172,9 +172,9 @@ The API checks a provider's token by itself, so the token keeps working until it
 
 ## Delete a user
 
-Delete them at the provider first, then here, with `DELETE /api/v1/users/{id}` or the `deleteUser` mutation, once the last token the provider gave them has expired ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)).
+Delete them at the provider first, then here, with `DELETE /api/v1/users/{id}` or the `deleteUser` mutation, once the last token the provider gave them has expired and requests authenticated with it have finished ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)).
 
-The order matters because this server cannot stop the provider's tokens. Deleting a user here deletes their account, and a job then erases what every module holds about them, their link to the provider included. A token of theirs that is still good after that is a first call again: it makes them a new account, empty, with the same ID, since the ID comes from their identity. Deleted at the provider first, they get no new token, and once the last one has expired, nothing brings them back. If one did, delete them here again.
+The order matters because this server cannot stop the provider's tokens. Deleting a user here deletes their account, and a job then erases what every module holds about them, their link to the provider included. A token of theirs that is still good after that is a first call again: it makes them an account with the same ID, since the ID comes from their identity. Deleted at the provider first, they get no new token, and once the last one has expired and in-flight requests have finished, nothing brings them back. If one did, delete them here again.
 
 ## Keys and outages
 

@@ -87,6 +87,9 @@ impl ResendEmailVerification {
             return Ok(());
         };
 
+        let Some(_permit) = self.accounts.admit(account.id).await? else {
+            return Ok(());
+        };
         let token = issue_link_token(
             &*self.one_time_tokens,
             &*self.clock,

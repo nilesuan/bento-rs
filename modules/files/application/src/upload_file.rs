@@ -28,6 +28,7 @@ pub struct UploadFileInput {
 /// content that no record points to, never a record without content.
 #[derive(Clone)]
 pub struct UploadFile {
+    owners: Arc<dyn kernel::ActiveUsers>,
     authorizer: Arc<dyn Authorizer>,
     files: Arc<dyn FileRepository>,
     blobs: Arc<dyn BlobStore>,
@@ -36,12 +37,14 @@ pub struct UploadFile {
 
 impl UploadFile {
     pub fn new(
+        owners: Arc<dyn kernel::ActiveUsers>,
         authorizer: Arc<dyn Authorizer>,
         files: Arc<dyn FileRepository>,
         blobs: Arc<dyn BlobStore>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
+            owners,
             authorizer,
             files,
             blobs,
@@ -75,6 +78,18 @@ impl UploadFile {
             .await?;
 
         self.blobs.put(file.blob_key(), input.content).await?;
+        // Acquire after blob I/O. If deletion won, the record has never
+        // been submitted, so its content is safe to remove.
+        let admission = self.owners.admit(owner_id.as_uuid()).await;
+        let _permit = match admission {
+            Ok(Some(permit)) => permit,
+            missed => {
+                self.blobs.delete(file.blob_key()).await?;
+                return Err(missed
+                    .err()
+                    .unwrap_or_else(|| files_domain::FileError::NotFound.into()));
+            }
+        };
         if let Err(err) = self.files.insert(&file).await {
             if FileInsertNotSaved::is_reported_by(&err) {
                 if let Err(cleanup) = self.blobs.delete(file.blob_key()).await {
@@ -115,12 +130,57 @@ mod tests {
         }
     }
 
+    struct Live;
+    #[async_trait]
+    impl kernel::ActiveUsers for Live {
+        async fn admit(&self, _: Uuid) -> Result<Option<kernel::UserPermit>, AppError> {
+            Ok(Some(Box::new(())))
+        }
+    }
+
     fn upload(
         authorizer: Arc<FakeAuthorizer>,
         files: Arc<dyn FileRepository>,
         blobs: &Arc<InMemoryBlobStore>,
     ) -> UploadFile {
-        UploadFile::new(authorizer, files, blobs.clone(), Arc::new(clock()))
+        UploadFile::new(
+            Arc::new(Live),
+            authorizer,
+            files,
+            blobs.clone(),
+            Arc::new(clock()),
+        )
+    }
+
+    #[tokio::test]
+    async fn removes_uploaded_content_when_the_owner_is_gone_at_commit() {
+        struct Gone(Arc<InMemoryBlobStore>);
+        #[async_trait]
+        impl kernel::ActiveUsers for Gone {
+            async fn admit(&self, _: Uuid) -> Result<Option<kernel::UserPermit>, AppError> {
+                assert!(!self.0.is_empty(), "the blob write has finished");
+                Ok(None)
+            }
+        }
+        let files = Arc::new(InMemoryFileRepository::default());
+        let blobs = Arc::new(InMemoryBlobStore::default());
+        let upload = UploadFile::new(
+            Arc::new(Gone(blobs.clone())),
+            Arc::new(FakeAuthorizer::allow_all()),
+            files.clone(),
+            blobs.clone(),
+            Arc::new(clock()),
+        );
+        let id = Uuid::now_v7();
+        assert!(upload.execute(&user(id), input(None)).await.is_err());
+        assert!(blobs.is_empty());
+        assert!(
+            files
+                .some_of_owner(OwnerId::from_uuid(id), 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

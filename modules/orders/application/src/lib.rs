@@ -85,6 +85,13 @@ mod testing {
 
     #[async_trait]
     impl CustomerDirectory for KnownCustomers {
+        async fn admit(&self, id: CustomerId) -> Result<Option<kernel::UserPermit>, AppError> {
+            Ok(self
+                .exists(id)
+                .await?
+                .then(|| Box::new(()) as kernel::UserPermit))
+        }
+
         async fn exists(&self, id: CustomerId) -> Result<bool, AppError> {
             Ok(self.0.contains(&id.as_uuid()))
         }

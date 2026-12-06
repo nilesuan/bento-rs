@@ -37,6 +37,10 @@ fn account(user: UserSummary) -> Account {
 
 #[async_trait]
 impl UserAccounts for UsersAccounts {
+    async fn admit(&self, id: Uuid) -> Result<Option<kernel::UserPermit>, AppError> {
+        self.directory.admit(id).await
+    }
+
     async fn register(&self, email: &str, name: &str) -> Result<Account, AppError> {
         self.registry.register_user(email, name).await.map(account)
     }
@@ -79,6 +83,7 @@ impl EmailOutbox for NotificationsEmailOutbox {
     async fn send(&self, email: OutgoingEmail) -> Result<(), AppError> {
         self.notifier
             .send_email(EmailMessage {
+                account_id: Some(email.account_id),
                 to: email.to,
                 subject: email.subject,
                 body: email.body,
@@ -190,6 +195,7 @@ mod tests {
 
         outbox
             .send(OutgoingEmail {
+                account_id: Uuid::now_v7(),
                 to: "ada@example.com".to_owned(),
                 subject: "Confirm your email address".to_owned(),
                 body: "Hi Ada".to_owned(),

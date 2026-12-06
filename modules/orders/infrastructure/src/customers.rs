@@ -37,6 +37,10 @@ impl CachedCustomerDirectory {
 
 #[async_trait]
 impl CustomerDirectory for CachedCustomerDirectory {
+    async fn admit(&self, id: CustomerId) -> Result<Option<kernel::UserPermit>, AppError> {
+        self.inner.admit(id).await
+    }
+
     async fn exists(&self, id: CustomerId) -> Result<bool, AppError> {
         let key = Self::key(id);
         match self.cache.get(&key).await {
@@ -69,6 +73,13 @@ mod tests {
 
     #[async_trait]
     impl CustomerDirectory for Counting {
+        async fn admit(&self, id: CustomerId) -> Result<Option<kernel::UserPermit>, AppError> {
+            Ok(self
+                .exists(id)
+                .await?
+                .then(|| Box::new(()) as kernel::UserPermit))
+        }
+
         async fn exists(&self, _id: CustomerId) -> Result<bool, AppError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(true)

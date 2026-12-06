@@ -58,6 +58,9 @@ impl DeleteUser {
                 UserError::NotFound.into(),
             )
             .await?;
+        // Sample before the lookup: even a concurrent deletion after the read
+        // cannot move this legacy email cutoff into the next account.
+        let deleted_at = self.clock.now();
         let user = self
             .users
             .find_by_id(UserId::from_uuid(id))
@@ -70,7 +73,7 @@ impl DeleteUser {
         let erase = UserToErase {
             user_id: id,
             email: user.email().as_str().to_owned(),
-            deleted_at: self.clock.now(),
+            deleted_at,
         };
         self.jobs
             .enqueue(NewJob::new(ERASE_USER_DATA, &erase)?)

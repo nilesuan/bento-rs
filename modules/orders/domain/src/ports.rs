@@ -35,5 +35,8 @@ pub trait OrderRepository: Send + Sync {
 /// the answers.
 #[async_trait]
 pub trait CustomerDirectory: Send + Sync {
+    /// Authoritative check for placement; holds the account until insert finishes.
+    async fn admit(&self, id: CustomerId) -> Result<Option<kernel::UserPermit>, AppError>;
+
     async fn exists(&self, id: CustomerId) -> Result<bool, AppError>;
 }

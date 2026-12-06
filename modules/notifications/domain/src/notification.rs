@@ -82,6 +82,7 @@ impl DeliveryError {
 /// A message on its way to someone, with the history of its delivery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notification {
+    account_id: Option<Uuid>,
     id: NotificationId,
     message: Message,
     status: NotificationStatus,
@@ -99,6 +100,7 @@ impl Notification {
     /// A new notification, due at once.
     pub fn new(message: Message, now: DateTime<Utc>) -> Self {
         Self {
+            account_id: None,
             id: NotificationId::generate(),
             message,
             status: NotificationStatus::Pending,
@@ -153,6 +155,7 @@ impl Notification {
         sent_at: Option<DateTime<Utc>>,
     ) -> Self {
         Self {
+            account_id: None,
             id,
             message,
             status,
@@ -162,6 +165,15 @@ impl Notification {
             next_attempt_at,
             sent_at,
         }
+    }
+
+    pub fn for_account(mut self, id: Option<Uuid>) -> Self {
+        self.account_id = id;
+        self
+    }
+
+    pub fn account_id(&self) -> Option<Uuid> {
+        self.account_id
     }
 
     pub fn id(&self) -> NotificationId {

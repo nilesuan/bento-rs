@@ -27,7 +27,7 @@ impl EraseRecipient {
 impl UserEraser for EraseRecipient {
     async fn erase_user(&self, user: &ErasedUser) -> Result<(), AppError> {
         self.notifications
-            .delete_addressed_to(&user.email, user.deleted_at)
+            .delete_addressed_to(user.id, &user.email, user.deleted_at)
             .await?;
         Ok(())
     }
@@ -47,6 +47,7 @@ mod tests {
     async fn queue(outbox: &Arc<InMemoryNotificationRepository>, to: &str, at: DateTime<Utc>) {
         QueueEmail::new(outbox.clone(), Arc::new(FixedClock(at)))
             .execute(QueueEmailInput {
+                account_id: None,
                 to: to.to_owned(),
                 subject: "Confirm your email address".to_owned(),
                 body: "https://app.example/verify?token=secret".to_owned(),

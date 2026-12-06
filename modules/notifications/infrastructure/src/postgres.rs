@@ -26,12 +26,13 @@ impl PgNotificationRepository {
 macro_rules! columns {
     () => {
         "id, channel, recipient, subject, body, status, attempts, last_error, \
-         created_at, next_attempt_at, sent_at"
+         created_at, next_attempt_at, sent_at, account_id"
     };
 }
 
 #[derive(sqlx::FromRow)]
 struct NotificationRow {
+    account_id: Option<Uuid>,
     id: Uuid,
     channel: String,
     recipient: String,
@@ -75,7 +76,8 @@ impl NotificationRow {
             self.created_at,
             self.next_attempt_at,
             self.sent_at,
-        ))
+        )
+        .for_account(self.account_id))
     }
 }
 
@@ -93,12 +95,19 @@ fn attempts(notification: &Notification) -> Result<i32, AppError> {
 
 #[async_trait]
 impl NotificationRepository for PgNotificationRepository {
+    async fn admit_delivery(&self, n: &Notification) -> Result<Option<Box<dyn Send>>, AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        let row = sqlx::query("SELECT id FROM notifications.notifications WHERE id = $1 AND status = 'pending' AND next_attempt_at = $2 AND next_attempt_at > clock_timestamp() FOR UPDATE")
+            .bind(n.id().as_uuid()).bind(n.next_attempt_at()).fetch_optional(&mut *tx).await.map_err(AppError::internal)?;
+        Ok(row.map(|_| Box::new(tx) as Box<dyn Send>))
+    }
+
     async fn insert(&self, notification: &Notification) -> Result<(), AppError> {
         let Message::Email(email) = notification.message();
         sqlx::query(concat!(
             "INSERT INTO notifications.notifications (",
             columns!(),
-            ") VALUES ($1, 'email', $2, $3, $4, $5, $6, $7, $8, $9, $10)"
+            ") VALUES ($1, 'email', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"
         ))
         .bind(notification.id().as_uuid())
         .bind(email.to().as_str())
@@ -110,6 +119,7 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(notification.created_at())
         .bind(notification.next_attempt_at())
         .bind(notification.sent_at())
+        .bind(notification.account_id())
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
@@ -220,16 +230,18 @@ impl NotificationRepository for PgNotificationRepository {
 
     async fn delete_addressed_to(
         &self,
+        account_id: uuid::Uuid,
         address: &str,
         until: DateTime<Utc>,
     ) -> Result<u64, AppError> {
         // On notifications_recipient_idx. Only emails have an address.
         let result = sqlx::query(
             "DELETE FROM notifications.notifications \
-             WHERE channel = 'email' AND lower(recipient) = lower($1) AND created_at <= $2",
+             WHERE channel = 'email' AND lower(recipient) = lower($1) AND (account_id = $3 OR (account_id IS NULL AND created_at <= $2))",
         )
         .bind(address)
         .bind(until)
+        .bind(account_id)
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;

@@ -22,6 +22,7 @@ impl Notifier for NotifierService {
     async fn send_email(&self, message: EmailMessage) -> Result<(), AppError> {
         self.queue_email
             .execute(QueueEmailInput {
+                account_id: message.account_id,
                 to: message.to,
                 subject: message.subject,
                 body: message.body,

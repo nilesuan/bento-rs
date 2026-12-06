@@ -202,6 +202,10 @@ mod tests {
 
     #[async_trait]
     impl UserRepository for Racing {
+        async fn admit(&self, id: UserId) -> Result<Option<kernel::UserPermit>, AppError> {
+            self.inner.admit(id).await
+        }
+
         async fn insert(&self, user: &User) -> Result<(), AppError> {
             self.let_the_winner_in().await?;
             self.inner.insert(user).await

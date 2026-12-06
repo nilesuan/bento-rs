@@ -22,6 +22,7 @@ kernel::contract_tests! {
         rejects_stale_results,
         rejects_results_saved_after_the_lease,
         deletes_every_email_addressed_to_someone,
+        erasure_waits_for_a_send_and_invalidates_the_claim,
     ];
 
     #[tokio::test]
@@ -194,6 +195,51 @@ async fn rejects_results_saved_after_the_lease(outbox: &dyn NotificationReposito
     );
 }
 
+async fn erasure_waits_for_a_send_and_invalidates_the_claim(outbox: &dyn NotificationRepository) {
+    let now = SystemClock.now();
+    let owner = uuid::Uuid::now_v7();
+    let old = email_at("ada@example.com", now).for_account(Some(owner));
+    let new = email_at("ada@example.com", now).for_account(Some(uuid::Uuid::now_v7()));
+    for email in [&old, &new] {
+        outbox.insert(email).await.expect("insert");
+    }
+    let rows = outbox
+        .claim_due(now, now + TimeDelta::minutes(5), 2)
+        .await
+        .expect("claim");
+    let claim = rows.iter().find(|n| n.id() == old.id()).expect("old claim");
+    let sending = outbox
+        .admit_delivery(claim)
+        .await
+        .expect("check claim")
+        .expect("claimed");
+    // The old account's request queued late; the timestamp alone would miss it.
+    let mut erase =
+        Box::pin(outbox.delete_addressed_to(owner, "ada@example.com", now - TimeDelta::minutes(1)));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut erase)
+            .await
+            .is_err()
+    );
+    drop(sending);
+    assert_eq!(erase.await.expect("erase"), 1);
+    assert!(
+        outbox
+            .admit_delivery(claim)
+            .await
+            .expect("recheck")
+            .is_none()
+    );
+    let kept = rows.iter().find(|n| n.id() == new.id()).expect("new claim");
+    assert!(
+        outbox
+            .admit_delivery(kept)
+            .await
+            .expect("recheck")
+            .is_some()
+    );
+}
+
 async fn deletes_every_email_addressed_to_someone(outbox: &dyn NotificationRepository) {
     let deleted_at = SystemClock.now();
     let pending = email_at("ada@example.com", deleted_at - TimeDelta::minutes(2));
@@ -214,7 +260,7 @@ async fn deletes_every_email_addressed_to_someone(outbox: &dyn NotificationRepos
 
     assert_eq!(
         outbox
-            .delete_addressed_to("ada@example.com", deleted_at)
+            .delete_addressed_to(uuid::Uuid::nil(), "ada@example.com", deleted_at)
             .await
             .expect("delete"),
         2,
@@ -222,7 +268,7 @@ async fn deletes_every_email_addressed_to_someone(outbox: &dyn NotificationRepos
     );
     assert_eq!(
         outbox
-            .delete_addressed_to("ada@example.com", deleted_at)
+            .delete_addressed_to(uuid::Uuid::nil(), "ada@example.com", deleted_at)
             .await
             .expect("delete again"),
         0

@@ -483,6 +483,7 @@ impl Modules {
         // files: records and contents, each behind its own port; contents
         // are removed by a job.
         let files = FilesUseCases::new(
+            user_directory.clone(),
             authorizer.clone(),
             adapters.files,
             adapters.blobs,

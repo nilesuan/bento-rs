@@ -47,6 +47,16 @@ impl fmt::Debug for ErasedUser {
     }
 }
 
+/// Held until an admitted write completes. Dropping it releases the account row.
+pub type UserPermit = Box<dyn Send>;
+
+/// Admits writes only while the account exists. Its deletion waits for all
+/// outstanding permits before any module starts erasing dependent records.
+#[async_trait]
+pub trait ActiveUsers: Send + Sync {
+    async fn admit(&self, id: Uuid) -> Result<Option<UserPermit>, AppError>;
+}
+
 /// Erases what one module holds about a user who was deleted: their rows,
 /// their place in other rows, and what can still act for them, such as
 /// sessions. A module that holds data about users implements it in its

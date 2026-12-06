@@ -24,7 +24,7 @@ pub struct UserSummary {
 
 /// Lets other modules look users up.
 #[async_trait]
-pub trait UserDirectory: Send + Sync {
+pub trait UserDirectory: kernel::ActiveUsers {
     /// The user with this id, or `None` if there is none.
     async fn find_user(&self, id: Uuid) -> Result<Option<UserSummary>, AppError>;
 

@@ -9,6 +9,9 @@ use crate::{DeliveryError, Email, Notification};
 /// implementation must behave the same.
 #[async_trait]
 pub trait NotificationRepository: Send + Sync {
+    /// Recheck the claim before sending. Erasure waits until the send guard drops.
+    async fn admit_delivery(&self, n: &Notification) -> Result<Option<Box<dyn Send>>, AppError>;
+
     async fn insert(&self, notification: &Notification) -> Result<(), AppError>;
 
     /// Takes up to `limit` notifications that are due at `now`, oldest
@@ -29,13 +32,11 @@ pub trait NotificationRepository: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<bool, AppError>;
 
-    /// Deletes every email addressed to `address`, in any letter case,
-    /// created at `until` or before, whatever its status: its recipient was
-    /// deleted then. Later ones are another account's, made since with the
-    /// same address. One being sent at that moment may still go, but its
-    /// outcome is not saved. Returns how many there were.
+    /// Delete the account's emails, including leased ones. For untagged
+    /// legacy mail, match the address and cutoff. Active sends finish first.
     async fn delete_addressed_to(
         &self,
+        account_id: uuid::Uuid,
         address: &str,
         until: DateTime<Utc>,
     ) -> Result<u64, AppError>;

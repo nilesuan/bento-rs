@@ -10,6 +10,7 @@ use notifications_domain::{Message, Notification, NotificationRepository};
 /// [`PgNotificationRepository`](crate::PgNotificationRepository).
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryNotificationRepository {
+    delivery: Arc<tokio::sync::RwLock<()>>,
     notifications: Arc<Mutex<Vec<Notification>>>,
 }
 
@@ -25,6 +26,23 @@ impl InMemoryNotificationRepository {
 
 #[async_trait]
 impl NotificationRepository for InMemoryNotificationRepository {
+    async fn admit_delivery(&self, n: &Notification) -> Result<Option<Box<dyn Send>>, AppError> {
+        let guard = self.delivery.clone().read_owned().await;
+        let rows = self
+            .notifications
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(rows
+            .iter()
+            .any(|row| {
+                row.id() == n.id()
+                    && row.status() == notifications_domain::NotificationStatus::Pending
+                    && row.next_attempt_at() == n.next_attempt_at()
+                    && row.next_attempt_at() > Utc::now()
+            })
+            .then(|| Box::new(guard) as Box<dyn Send>))
+    }
+
     async fn insert(&self, notification: &Notification) -> Result<(), AppError> {
         self.notifications
             .lock()
@@ -85,9 +103,11 @@ impl NotificationRepository for InMemoryNotificationRepository {
 
     async fn delete_addressed_to(
         &self,
+        account_id: uuid::Uuid,
         address: &str,
         until: DateTime<Utc>,
     ) -> Result<u64, AppError> {
+        let _exclusive = self.delivery.write().await;
         let address = address.to_lowercase();
         let mut notifications = self
             .notifications
@@ -96,7 +116,10 @@ impl NotificationRepository for InMemoryNotificationRepository {
         let before = notifications.len();
         notifications.retain(|notification| {
             let Message::Email(email) = notification.message();
-            email.to().as_str().to_lowercase() != address || notification.created_at() > until
+            email.to().as_str().to_lowercase() != address
+                || notification
+                    .account_id()
+                    .map_or(notification.created_at() > until, |id| id != account_id)
         });
         Ok(u64::try_from(before - notifications.len()).unwrap_or(u64::MAX))
     }

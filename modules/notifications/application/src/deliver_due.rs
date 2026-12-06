@@ -77,9 +77,16 @@ impl DeliverDueNotifications {
             if std::time::Instant::now() >= deadline {
                 break;
             }
+            let Some(guard) = self.notifications.admit_delivery(&notification).await? else {
+                continue;
+            };
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
             let outcome = match notification.message() {
                 Message::Email(email) => self.email.send(email, deadline).await,
             };
+            drop(guard);
             match outcome {
                 Ok(()) => notification.record_delivery(self.clock.now()),
                 Err(err) => notification.record_failure(&err, self.clock.now()),
@@ -133,6 +140,7 @@ mod tests {
     async fn queue(outbox: &Arc<InMemoryNotificationRepository>, to: &str) {
         QueueEmail::new(outbox.clone(), Arc::new(SystemClock))
             .execute(QueueEmailInput {
+                account_id: None,
                 to: to.to_owned(),
                 subject: "Hello".to_owned(),
                 body: "Hi".to_owned(),
