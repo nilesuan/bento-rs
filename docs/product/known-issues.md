@@ -128,7 +128,7 @@ KI-04 is fixed by #32: sent and failed emails keep no body. What follows is abou
 
 There are no customers. A project made from the template inherits each issue above and should:
 - handle KI-02 before it faces the internet;
-- handle KI-15 and KI-16 before it holds real users' data;
+- handle KI-16 before it holds real users' data;
 - roll forward rather than back (KI-14).
 
 Three behaviours to plan for in operations ([runbook](runbook.md)):
