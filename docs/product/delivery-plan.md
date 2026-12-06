@@ -73,7 +73,7 @@ Each pull request of the stack is based on the one before it, so each holds ever
 | 38 | #43 a record of who changed who may do what, and when (KI-15, ADR 0041) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
 | 39 | #39 fix: GraphQL gets only the values its `Int` can hold; five fields nullable | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
 | 40 | #38 fix: a provider's address only if it says it confirmed it (KI-13, ADR 0043) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
-| 41 | #45 fix: `bento work` and the commands that repair access run while the identity provider or RabbitMQ is down | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
+| 41 | #45 fix: `bento work` starts while the identity provider is down, and the commands that repair access while it or RabbitMQ is | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
 | 42 | #42 limits on sign-in, sign-up, email and token attempts (KI-02, ADR 0038) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
 | 43 | #44 drain before stopping, probes for `bento work`, and the build's commit (ADR 0044) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
 | 44 | #36 fix: an older release leaves a newer one's jobs and built-ins (KI-14, ADR 0040) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
