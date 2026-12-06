@@ -261,6 +261,47 @@ end }}
         assert_eq!(retry_after_ms, 1);
     }
 
+    #[test]
+    fn a_caller_held_up_at_the_lock_waits_no_longer_than_a_window() {
+        let limiter = InMemoryAttemptLimiter::default();
+        let window = TimeDelta::seconds(10);
+        let limit = AttemptLimit {
+            key: AttemptKeys::derived_from(b"a secret").principal(AttemptFlow::SignIn, Uuid::nil()),
+            limit: Limit {
+                max: NonZeroU32::MIN,
+                window,
+            },
+        };
+        let mut windows = limiter.windows.lock().unwrap();
+        let held_up = {
+            let limiter = limiter.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(limiter.attempt(AttemptFlow::SignIn, &[limit]))
+            })
+        };
+        // Meanwhile, another attempt gets the lock first, and fills a window
+        // that it opens now.
+        std::thread::sleep(Duration::from_millis(200));
+        windows.open.insert(
+            limit.key,
+            Window {
+                count: 1,
+                ends: Instant::now() + Duration::from_secs(10),
+            },
+        );
+        drop(windows);
+
+        let attempt = held_up.join().unwrap().unwrap();
+
+        assert!(
+            matches!(attempt, Attempt::Refused { retry_after } if retry_after <= window),
+            "the wait counts from when the windows are read: {attempt:?}"
+        );
+    }
+
     #[tokio::test]
     async fn closed_windows_are_forgotten_as_the_map_grows() {
         let limiter = InMemoryAttemptLimiter::default();
