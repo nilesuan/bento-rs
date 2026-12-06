@@ -1,8 +1,8 @@
 //! The bento binary.
 //!
 //! - `bento` (or `bento serve`) serves the API, and runs the background
-//!   workers (jobs, and the email outbox) unless `APP_RUN_WORKERS` is
-//!   `false`. Told to stop, it answers readiness with 503 for
+//!   workers (jobs, the email outbox, and the sweep of old rows) unless
+//!   `APP_RUN_WORKERS` is `false`. Told to stop, it answers readiness with 503 for
 //!   `APP_SHUTDOWN_DELAY_SECS` while it still serves, then stops accepting
 //!   connections and finishes the requests in flight.
 //! - `bento work` runs only the background workers, for deployments that
@@ -40,8 +40,8 @@ use platform::{
     telemetry::{self, Service},
 };
 use server::{
-    App, ClientIp, Health, Heartbeat, Modules, Settings, Worker, deliver_notifications, migrations,
-    module_names, notification_heartbeat,
+    App, ClientIp, Health, Heartbeat, Modules, Settings, Sweeper, Worker, deliver_notifications,
+    migrations, module_names, notification_heartbeat,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
@@ -308,9 +308,10 @@ fn blob_store(config: &Config) -> anyhow::Result<Arc<dyn BlobStore>> {
 }
 
 /// The background workers, running until `stopped` turns true: the one
-/// that runs the modules' jobs, and the one that delivers the email
-/// outbox, with the heartbeat of each. Each instance may run them; leases
-/// keep two instances from doing the same work.
+/// that runs the modules' jobs, the one that delivers the email outbox,
+/// and the one that deletes what is kept past its retention period. Each
+/// instance may run them; leases and skipped locks keep two instances from
+/// doing the same work.
 fn start_workers(
     modules: &Modules,
     config: &Config,
@@ -336,6 +337,10 @@ fn start_workers(
                 stopped.clone(),
                 notifications,
             )),
+        ),
+        (
+            "the retention sweeper",
+            tokio::spawn(Sweeper::new(modules).run(stopped.clone())),
         ),
     ];
     (workers, heartbeats)

@@ -144,6 +144,55 @@ async fn refresh_tokens_rotate_and_revoke(store: &dyn RefreshTokenRepository) {
     );
 }
 
+async fn expired_refresh_tokens_are_deleted_a_batch_at_a_time(store: &dyn RefreshTokenRepository) {
+    let now = SystemClock.now();
+    let user_id = Uuid::now_v7();
+    let session = SessionId::new();
+    // Each lives 30 days from when it was issued, `days_ago`.
+    let issued = |days_ago| {
+        RefreshToken::issue(
+            SecretToken::generate().hash(),
+            session,
+            user_id,
+            now - TimeDelta::days(days_ago),
+            TimeDelta::days(30),
+        )
+    };
+    let (oldest, older, lately, live) = (issued(40), issued(35), issued(31), issued(0));
+    for token in [&lately, &oldest, &live, &older] {
+        store.insert(token).await.expect("insert");
+    }
+    let before = now - TimeDelta::days(2);
+
+    assert_eq!(store.delete_expired(before, 1).await.expect("delete"), 1);
+    assert_eq!(
+        store.find(oldest.hash()).await.expect("find"),
+        None,
+        "the first to expire goes first"
+    );
+    assert!(store.find(older.hash()).await.expect("find").is_some());
+    assert_eq!(store.delete_expired(before, 10).await.expect("delete"), 1);
+    assert_eq!(store.delete_expired(before, 10).await.expect("delete"), 0);
+    for kept in [&lately, &live] {
+        assert_eq!(
+            store.find(kept.hash()).await.expect("find"),
+            Some(kept.clone())
+        );
+    }
+
+    // A revoked session stays revoked while any of its tokens is kept.
+    store
+        .revoke_session(session, now)
+        .await
+        .expect("revoke the session");
+    assert_eq!(store.delete_expired(now, 10).await.expect("delete"), 1);
+    assert!(store.find(live.hash()).await.expect("find").is_some());
+    assert!(
+        store.insert(&issued(0)).await.is_err(),
+        "the session is still revoked"
+    );
+}
+
 async fn one_time_tokens_work_once(store: &dyn OneTimeTokenRepository) {
     let now = SystemClock.now();
     let user_id = Uuid::now_v7();
@@ -184,6 +233,54 @@ async fn one_time_tokens_work_once(store: &dyn OneTimeTokenRepository) {
         .expect("find")
         .expect("stored");
     assert!(other_purpose.is_usable_for(TokenPurpose::VerifyEmail, now));
+}
+
+async fn expired_one_time_tokens_are_deleted_a_batch_at_a_time(store: &dyn OneTimeTokenRepository) {
+    let now = SystemClock.now();
+    let user_id = Uuid::now_v7();
+    // A reset link lives an hour, an address's 48 hours.
+    let issued = |purpose, hours_ago| {
+        OneTimeToken::issue(
+            SecretToken::generate().hash(),
+            user_id,
+            purpose,
+            now - TimeDelta::hours(hours_ago),
+        )
+    };
+    let oldest = issued(TokenPurpose::ResetPassword, 30);
+    let older = issued(TokenPurpose::VerifyEmail, 72);
+    let lately = issued(TokenPurpose::ResetPassword, 2);
+    let live = issued(TokenPurpose::VerifyEmail, 0);
+    for token in [&lately, &older, &live, &oldest] {
+        store.insert(token).await.expect("insert");
+    }
+    assert!(
+        store
+            .mark_used(older.hash(), now - TimeDelta::hours(71))
+            .await
+            .expect("use")
+    );
+    let before = now - TimeDelta::minutes(90);
+
+    assert_eq!(store.delete_expired(before, 1).await.expect("delete"), 1);
+    assert_eq!(
+        store.find(oldest.hash()).await.expect("find"),
+        None,
+        "the first to expire goes first"
+    );
+    assert!(store.find(older.hash()).await.expect("find").is_some());
+    assert_eq!(
+        store.delete_expired(before, 10).await.expect("delete"),
+        1,
+        "used or not"
+    );
+    assert_eq!(store.delete_expired(before, 10).await.expect("delete"), 0);
+    for kept in [&lately, &live] {
+        assert_eq!(
+            store.find(kept.hash()).await.expect("find"),
+            Some(kept.clone())
+        );
+    }
 }
 
 async fn identities_are_linked_once(store: &dyn ExternalIdentityRepository) {
@@ -366,6 +463,72 @@ async fn client_secrets_work_until_revoked_two_at_a_time(store: &dyn ServiceAcco
     );
 }
 
+async fn client_secrets_that_stopped_working_are_deleted_a_batch_at_a_time(
+    store: &dyn ServiceAccountStore,
+) {
+    let now = SystemClock.now();
+    let days_ago = |days| now - TimeDelta::days(days);
+    let account = ServiceAccount::create("billing-worker", "", days_ago(100)).expect("valid");
+    ServiceAccountRepository::insert(store, &account)
+        .await
+        .expect("insert the account");
+    let account_id = account.id();
+    // Each is added when it is issued, as it would have been.
+    let add = |days, issued_at| async move {
+        let secret = ClientSecret::issue(account_id, Some(days), issued_at)
+            .expect("a valid secret")
+            .0;
+        ClientSecretRepository::insert(store, &secret, issued_at)
+            .await
+            .expect("insert the secret");
+        secret
+    };
+    let expired = add(1, days_ago(11)).await;
+    let revoked = add(365, days_ago(60)).await;
+    assert!(
+        store
+            .revoke(account.id(), revoked.id(), days_ago(5))
+            .await
+            .expect("revoke")
+    );
+    let lately = add(1, days_ago(2)).await;
+    let working = add(90, now).await;
+    let before = days_ago(3);
+
+    assert_eq!(store.delete_stopped(before, 1).await.expect("delete"), 1);
+    assert_eq!(
+        store.find_by_hash(expired.hash()).await.expect("find"),
+        None,
+        "the first to stop goes first"
+    );
+    assert!(
+        store
+            .find_by_hash(revoked.hash())
+            .await
+            .expect("find")
+            .is_some()
+    );
+    assert_eq!(
+        store.delete_stopped(before, 10).await.expect("delete"),
+        1,
+        "revoked before, though it had not expired"
+    );
+    assert_eq!(store.delete_stopped(before, 10).await.expect("delete"), 0);
+    for kept in [&lately, &working] {
+        assert!(
+            store
+                .find_by_hash(kept.hash())
+                .await
+                .expect("find")
+                .is_some()
+        );
+    }
+    assert!(
+        store.find(account.id()).await.expect("find").is_some(),
+        "the account stays"
+    );
+}
+
 mod credentials {
     use super::*;
 
@@ -385,7 +548,10 @@ mod refresh_tokens {
     use super::*;
 
     kernel::contract_tests! {
-        checks: [refresh_tokens_rotate_and_revoke];
+        checks: [
+            refresh_tokens_rotate_and_revoke,
+            expired_refresh_tokens_are_deleted_a_batch_at_a_time,
+        ];
 
         #[tokio::test]
         in_memory() => InMemoryRefreshTokenRepository::default();
@@ -400,7 +566,10 @@ mod one_time_tokens {
     use super::*;
 
     kernel::contract_tests! {
-        checks: [one_time_tokens_work_once];
+        checks: [
+            one_time_tokens_work_once,
+            expired_one_time_tokens_are_deleted_a_batch_at_a_time,
+        ];
 
         #[tokio::test]
         in_memory() => InMemoryOneTimeTokenRepository::default();
@@ -433,6 +602,7 @@ mod service_accounts {
         checks: [
             service_accounts_are_kept_listed_and_deleted,
             client_secrets_work_until_revoked_two_at_a_time,
+            client_secrets_that_stopped_working_are_deleted_a_batch_at_a_time,
         ];
 
         #[tokio::test]

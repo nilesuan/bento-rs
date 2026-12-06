@@ -443,6 +443,7 @@ mod tests {
             Arc::new(InMemoryDeadJobRepository::default()),
             JobCatalog::new([WORKS, SLOW, PANICS]).unwrap(),
             Arc::new(SystemClock),
+            chrono::TimeDelta::days(90),
         );
         let counted = Arc::new(Counted::default());
         let mut handlers = Handlers::default();

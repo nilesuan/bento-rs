@@ -11,6 +11,10 @@ use std::{
     time::Duration,
 };
 
+/// The longest a retention period may be: ten years, so that it is always
+/// a date away from now.
+pub const MAX_RETENTION_DAYS: u32 = 3650;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub http: HttpConfig,
@@ -30,10 +34,14 @@ pub struct Config {
     pub workers: WorkersConfig,
 }
 
-/// The jobs module: where jobs wait for a worker.
+/// The jobs module: where jobs wait for a worker, and how long dead ones
+/// wait for an admin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobsConfig {
     pub queue: JobQueueConfig,
+    /// How long a dead job is kept, unless an admin retries or deletes it
+    /// first (`JOBS_DEAD_RETENTION_DAYS`, 90 days by default).
+    pub dead_retention: Duration,
 }
 
 /// Where jobs wait for a worker: `JOBS_QUEUE`. Dead jobs stay in the jobs
@@ -411,6 +419,10 @@ pub struct BuiltinAuthConfig {
     pub access_token_ttl: Duration,
     /// How long a session lasts without being used.
     pub refresh_token_ttl: Duration,
+    /// How long a refresh token, an email link's token or a client secret
+    /// is kept once it stopped working (`AUTH_TOKEN_RETENTION_DAYS`, 30
+    /// days by default).
+    pub token_retention: Duration,
 }
 
 /// Written by hand so the secret never reaches the logs.
@@ -421,6 +433,7 @@ impl fmt::Debug for BuiltinAuthConfig {
             .field("jwt_issuer", &self.jwt_issuer)
             .field("access_token_ttl", &self.access_token_ttl)
             .field("refresh_token_ttl", &self.refresh_token_ttl)
+            .field("token_retention", &self.token_retention)
             .finish()
     }
 }
@@ -474,6 +487,9 @@ pub struct MailConfig {
     pub transport: MailTransport,
     /// The sender, such as `Shop <no-reply@shop.example>` (`MAIL_FROM`).
     pub from: String,
+    /// How long an email is kept once it was sent or given up on
+    /// (`MAIL_RETENTION_DAYS`, 30 days by default).
+    pub retention: Duration,
 }
 
 /// How email leaves the server (`MAIL_TRANSPORT`).
@@ -726,6 +742,7 @@ impl Config {
                     refresh_token_ttl: Duration::from_secs(
                         env.parse_or("AUTH_REFRESH_TOKEN_TTL_SECS", "2592000")?,
                     ),
+                    token_retention: env.days("AUTH_TOKEN_RETENTION_DAYS", "30")?,
                 }),
                 AuthProvider::Oidc => AuthConfig::Oidc(OidcConfig {
                     issuer: env.non_blank("AUTH_OIDC_ISSUER")?,
@@ -756,6 +773,7 @@ impl Config {
                     TransportKind::Log => MailTransport::Log,
                 },
                 from: env.parse_or("MAIL_FROM", "no-reply@example.com")?,
+                retention: env.days("MAIL_RETENTION_DAYS", "30")?,
             },
             files: FilesConfig {
                 storage: match env.parse_or("FILES_STORAGE", "local")? {
@@ -782,6 +800,7 @@ impl Config {
                         queue: env.optional_or("JOBS_RABBITMQ_QUEUE", "bento-jobs"),
                     },
                 },
+                dead_retention: env.days("JOBS_DEAD_RETENTION_DAYS", "90")?,
             },
             workers: WorkersConfig {
                 with_server: env.parse_or("APP_RUN_WORKERS", "true")?,
@@ -1129,6 +1148,20 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
         Ok(ModuleConfig { database, cache })
     }
 
+    /// A retention period: a whole number of days, from 1 to
+    /// [`MAX_RETENTION_DAYS`], or `default`.
+    fn days(&self, name: &'static str, default: &str) -> Result<Duration, ConfigError> {
+        let days: u32 = self.parse_or(name, default)?;
+        if !(1..=MAX_RETENTION_DAYS).contains(&days) {
+            return Err(ConfigError::Invalid {
+                name,
+                value: days.to_string(),
+                reason: format!("expected a number of days from 1 to {MAX_RETENTION_DAYS}"),
+            });
+        }
+        Ok(Duration::from_secs(u64::from(days) * 24 * 60 * 60))
+    }
+
     fn parse_or<T>(&self, name: &'static str, default: &str) -> Result<T, ConfigError>
     where
         T: FromStr,
@@ -1316,6 +1349,7 @@ mod tests {
         assert_eq!(auth.jwt_issuer, "bento");
         assert_eq!(auth.access_token_ttl, Duration::from_secs(15 * 60));
         assert_eq!(auth.refresh_token_ttl, Duration::from_secs(30 * 24 * 3600));
+        assert_eq!(auth.token_retention, Duration::from_secs(30 * 24 * 3600));
         assert_eq!(
             config.mail.transport,
             MailTransport::Smtp {
@@ -1323,6 +1357,7 @@ mod tests {
             }
         );
         assert_eq!(config.mail.from, "no-reply@example.com");
+        assert_eq!(config.mail.retention, Duration::from_secs(30 * 24 * 3600));
         assert_eq!(
             config.files,
             FilesConfig {
@@ -1333,6 +1368,10 @@ mod tests {
             }
         );
         assert_eq!(config.jobs.queue, JobQueueConfig::Postgres);
+        assert_eq!(
+            config.jobs.dead_retention,
+            Duration::from_secs(90 * 24 * 3600)
+        );
         assert_eq!(
             config.workers,
             WorkersConfig {
@@ -1482,6 +1521,40 @@ mod tests {
                 .starts_with("invalid value \"-1\" for APP_SHUTDOWN_DELAY_SECS"),
             "{bad_delay}"
         );
+    }
+
+    #[test]
+    fn retention_periods_are_whole_days_from_one_to_ten_years() {
+        let longer = config(&[
+            DATABASE,
+            SECRET,
+            ("AUTH_TOKEN_RETENTION_DAYS", "1"),
+            ("MAIL_RETENTION_DAYS", "365"),
+            ("JOBS_DEAD_RETENTION_DAYS", "3650"),
+        ])
+        .unwrap();
+        let AuthConfig::Builtin(auth) = &longer.auth else {
+            panic!("this server keeps the accounts by default");
+        };
+        let days = |days: u64| Duration::from_secs(days * 24 * 3600);
+        assert_eq!(auth.token_retention, days(1));
+        assert_eq!(longer.mail.retention, days(365));
+        assert_eq!(longer.jobs.dead_retention, days(3650));
+
+        for name in [
+            "AUTH_TOKEN_RETENTION_DAYS",
+            "MAIL_RETENTION_DAYS",
+            "JOBS_DEAD_RETENTION_DAYS",
+        ] {
+            for value in ["0", "3651", "-1", "a week", "4294967296"] {
+                let err = config(&[DATABASE, SECRET, (name, value)]).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .starts_with(&format!("invalid value {value:?} for {name}")),
+                    "{err}"
+                );
+            }
+        }
     }
 
     #[test]

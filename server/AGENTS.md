@@ -15,6 +15,7 @@ src/observability.rs   middleware: each request's span, its duration metric and 
 src/graphql.rs         the GraphQL schema, merged from every module
 src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
 src/worker.rs          background delivery of queued notifications
+src/retention.rs       the Sweeper: every hour, runs each module's use case that deletes what it keeps past its retention period
 schema.graphql         GraphQL schema snapshot (generated, committed)
 tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
@@ -28,7 +29,7 @@ tests/support/         what the tests that run the binary share: a database of t
 
 | What | Command |
 | --- | --- |
-| Run only the background workers (jobs, email) | `cargo run -p server -- work` |
+| Run only the background workers (jobs, email, the sweep of old rows) | `cargo run -p server -- work` |
 | Give a user a role (the first admin) | `cargo run -p server -- grant-role ada@example.com admin` |
 | Repair access after a lockout | `cargo run -p server -- attach-policy admin AdministratorAccess`, or `detach-policy <role> <policy>` |
 | Read the emails the server sent | <http://localhost:8025> (Mailpit, started by `docker compose up -d`) |
@@ -44,7 +45,8 @@ tests/support/         what the tests that run the binary share: a database of t
 - **A loop that `bento work` runs** holds `Heartbeat::running()`'s guard, and beats each time round, within the bound its heartbeat was made with: its liveness probe fails otherwise. A change that makes a round take longer moves that bound with it ([ADR 0044](../docs/adr/0044-drain-probe-workers-and-name-the-commit.md)).
 - **End-to-end tests** run the whole application with in-memory adapters:
   - start with `TestApp::in_memory()`;
-  - then use `sign_up`, `admin`, `grant`, `get_as`, `post_as`, `graphql_as`, `run_jobs` and `emails`.
+  - then use `sign_up`, `admin`, `grant`, `get_as`, `post_as`, `graphql_as`, `run_jobs` and `emails`;
+  - `advance(by)` moves the app's clock on, and `sweep()` deletes what is past its retention period, as the `Sweeper` does.
 
   A new route or GraphQL field gets a test there, for REST and for GraphQL.
 - **`schema.graphql`** is rewritten by `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` when the GraphQL schema changes. Never edit it by hand.

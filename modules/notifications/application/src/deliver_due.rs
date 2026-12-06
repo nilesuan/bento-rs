@@ -404,6 +404,14 @@ mod tests {
         ) -> Result<bool, AppError> {
             Err(AppError::internal("the outbox cannot be reached"))
         }
+
+        async fn delete_settled(
+            &self,
+            _: chrono::DateTime<chrono::Utc>,
+            _: u32,
+        ) -> Result<u64, AppError> {
+            Err(AppError::internal("the outbox cannot be reached"))
+        }
     }
 
     #[tokio::test]
@@ -463,6 +471,14 @@ mod tests {
                 _ => {}
             }
             self.outbox.update(notification, lease_until, now).await
+        }
+
+        async fn delete_settled(
+            &self,
+            before: chrono::DateTime<chrono::Utc>,
+            limit: u32,
+        ) -> Result<u64, AppError> {
+            self.outbox.delete_settled(before, limit).await
         }
     }
 

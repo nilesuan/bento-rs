@@ -1,6 +1,6 @@
 use std::{
     num::NonZeroU32,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -10,13 +10,15 @@ use axum::{
     body::Body,
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
 };
+use chrono::{DateTime, TimeDelta, Utc};
 use http_body_util::BodyExt;
 use identity_infrastructure::testing::FakeProvider;
-use kernel::{Actor, NewJob, SystemClock};
+use kernel::{Actor, Clock, NewJob, SystemClock};
 use notifications_domain::Email;
 use notifications_infrastructure::InMemoryMailbox;
 use serde_json::{Value, json};
-use server::{App, ClientIp, Health, Modules, Settings, Worker};
+use server::{App, ClientIp, Health, Modules, Settings, Sweeper, Swept, Worker};
+use tokio::sync::watch;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -40,6 +42,17 @@ pub struct TestApp {
     mailbox: InMemoryMailbox,
     /// Every email delivered so far, oldest first.
     sent: Mutex<Vec<Email>>,
+    clock: Arc<TestClock>,
+}
+
+/// The app's clock: the real time, moved forward as far as a test asks.
+#[derive(Debug, Default)]
+struct TestClock(Mutex<TimeDelta>);
+
+impl Clock for TestClock {
+    fn now(&self) -> DateTime<Utc> {
+        SystemClock.now() + *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// A response with its body parsed as JSON (`Value::Null` when empty).
@@ -159,10 +172,10 @@ impl TestApp {
         cors_allowed_origins: Vec<HeaderValue>,
     ) -> Self {
         let mailbox = InMemoryMailbox::default();
-        let modules =
-            Modules::in_memory_with(settings, Arc::new(mailbox.clone()), Arc::new(SystemClock))
-                .await
-                .expect("the modules start");
+        let clock = Arc::new(TestClock::default());
+        let modules = Modules::in_memory_with(settings, Arc::new(mailbox.clone()), clock.clone())
+            .await
+            .expect("the modules start");
         let health = Health::default();
         let router = App {
             modules: modules.clone(),
@@ -179,6 +192,7 @@ impl TestApp {
             health,
             mailbox,
             sent: Mutex::default(),
+            clock,
         }
     }
 
@@ -187,6 +201,19 @@ impl TestApp {
     /// when the server stops accepting connections.
     pub fn begin_stopping(&self) {
         self.health.stop();
+    }
+
+    /// Moves the app's clock `by` further into the future. Access tokens
+    /// issued before may expire: sign in again.
+    pub fn advance(&self, by: TimeDelta) {
+        *self.clock.0.lock().unwrap_or_else(PoisonError::into_inner) += by;
+    }
+
+    /// Deletes what is kept past its retention period, as the server's
+    /// sweeper does every hour, and returns what it deleted.
+    pub async fn sweep(&self) -> Swept {
+        let (_running, shutdown) = watch::channel(false);
+        Sweeper::new(&self.modules).sweep(&shutdown).await
     }
 
     pub async fn get(&self, uri: &str) -> TestResponse {
