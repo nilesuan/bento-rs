@@ -136,7 +136,7 @@ Before deploying a release that retires a built-in policy, freeze its attachment
   - readiness does not fail before the listener closes ([`main.rs`](../../server/src/main.rs#L347));
   - `bento work` has no health signal ([`main.rs`](../../server/src/main.rs#L292));
   - telemetry carries the version, not the commit ([`main.rs`](../../server/src/main.rs#L101-L102));
-  - a rollback demotes a newer built-in role, and blocks rolling forward ([`install_built_ins.rs`](../../modules/access/application/src/install_built_ins.rs#L92-L104), [KI-14](known-issues.md)).
+  - a rollback to an image from before #32 demotes a newer built-in role, and blocks rolling forward ([failure and recovery](#failure-and-recovery), [KI-14](known-issues.md)).
 
 ## Integration and release identities
 
