@@ -141,12 +141,12 @@ KI-04 is fixed by #32: sent and failed emails keep no body. What follows is abou
 
 There are no customers. A project made from the template inherits each issue above and should:
 - configure [gateway limits for the rest of the API](../guides/new-project.md#4-configure-sign-in-and-email) before it faces the internet;
-- give each module of its own that keeps users' data an eraser, or deleting a user leaves that data behind ([add a module](../guides/add-a-module.md#6-erase-a-deleted-users-data)), and behind an identity provider, [delete the user there first](../guides/use-an-identity-provider.md#delete-a-user) and wait until their last provider-issued token expires before deleting the local user (KI-16);
+- give each module of its own that keeps users' data an eraser, or deleting a user leaves that data behind ([add a module](../guides/add-a-module.md#6-erase-a-deleted-users-data)), and behind an identity provider, delete a user there first, and here once the last token it gave them has expired ([use an identity provider](../guides/use-an-identity-provider.md#delete-a-user)) (KI-16);
 - withdraw what a newer release's built-ins allow by detaching the policy, since a rollback no longer does, and start no older instance while a release that retires a built-in policy rolls out (KI-14, [ADR 0040](../adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)).
 
 Four behaviours to plan for in operations ([runbook](runbook.md)):
 - with `AUTH_PROVIDER=oidc`, `bento serve` does not start while the provider's keys cannot be fetched, so a provider outage also blocks new API instances. Since #45, `bento work` and the commands that repair access start without the provider;
-- with a cache server for the identity module (`IDENTITY_CACHE_URL`, or `CACHE_URL`), every request with an access token fails with 500 while it does not answer, and since #42 so do signing in, signing up, asking for an emailed link and asking for a token, unless their limits are set to `0`;
+- with a cache server for the identity module (`IDENTITY_CACHE_URL`, or `CACHE_URL`), every request with an access token fails with 500 while it does not answer, and since #42 so do signing in, signing up, asking for an emailed link and asking for a token, unless their limits are set to `0`, though over GraphQL signing in, signing up and asking for a reset answer HTTP 200 with an `INTERNAL_SERVER_ERROR` error;
 - with RabbitMQ, a job held longer than the broker's consumer timeout returns to the queue ([guide](../guides/run-work-in-the-background.md#rabbitmq));
 - with `FILES_STORAGE=local`, `serve` and `work` do not start while they cannot write in `FILES_LOCAL_DIR`, such as in a read-only container without a volume ([guide](../guides/run-the-image.md#2-run-it-with-docker)).
 

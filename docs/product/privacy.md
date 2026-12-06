@@ -120,6 +120,6 @@ N/A: no user interface, notice or consent state; each project writes its notice 
 
 ## Completion check
 
-- [ ] Each data category has a necessary purpose, owner, retention rule, and deletion method. Since #37 tokens, emails and dead jobs have both, and since #47 deleting a user queues erasure across modules. As described under [Deletion](#lifecycle-and-user-expectations), file content can remain indefinitely if its dead deletion job is swept before an admin retries it. The other categories have no retention rule, and the records of changes are kept for good ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)).
+- [ ] Each data category has a necessary purpose, owner, retention rule, and deletion method. Since #37 tokens, emails and dead jobs have both, and since #47 deleting a user starts a job that erases what every module holds about them, but what [deletion](#lifecycle-and-user-expectations) lists as staying, such as the records of changes, kept for good ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)), and a file's content whose `files:DeleteContent` job died and was swept. The other categories have no retention rule.
 - [ ] Downstream systems, telemetry, backups, and restores are covered. Backups and restores are left to each project.
 - [x] Applicable obligations and unresolved decisions have responsible owners.
