@@ -54,10 +54,14 @@ impl ClaimJobs {
     /// - a job claimed more often than its kind allows tries, because a
     ///   worker stopped during its last try, is kept as a dead job.
     ///
-    /// When a round only finds jobs it sets aside, claim again so those
-    /// jobs do not crowd out runnable work. Each round leases from its own
-    /// claim time. Return the first runnable batch without claiming again
-    /// so a later round cannot reclaim it before dispatch.
+    /// While a claim finds only jobs that it sets aside, this claims again,
+    /// so that jobs it cannot run do not crowd out those it can. Each claim
+    /// leases its jobs from the time it is made, however long setting aside
+    /// the jobs of the one before took. The first claim that holds a job to
+    /// run is the last: a later one would make that job wait, and could
+    /// claim it again once its lease ran out. Its lease covers its try while
+    /// setting aside the rest of its own claim takes less than
+    /// [`LEASE_GRACE`].
     pub async fn execute(&self, limit: u32) -> Result<Vec<Claim>, AppError> {
         let lease = TimeDelta::from_std(self.catalog.longest_timeout() + LEASE_GRACE)
             .map_err(AppError::internal)?;
@@ -274,6 +278,28 @@ mod tests {
             again.iter().all(|claim| claim.job().id() != ours),
             "leased until {lease} seconds after it was claimed"
         );
+    }
+
+    /// The claim that holds a job to run is the last: a later one, once
+    /// setting jobs aside had outlasted that job's lease, would claim the
+    /// job again, and kill it on its last try while the worker runs it.
+    #[tokio::test]
+    async fn a_claim_that_holds_a_job_to_run_is_the_last() {
+        let jobs = Jobs::new();
+        let ours = enqueue(&jobs, at(-400)).await;
+        let lease = 300 + 60; // SEND_RECEIPT's timeout, then the grace
+        // Its first try never ends: its lease runs out at -40.
+        jobs.at(at(-400)).claim_jobs.execute(10).await.unwrap();
+        unknown(&jobs, at(-50)).await;
+
+        // Passing over the other job outlasts the lease of the last try.
+        let claims = slow(&jobs, at(0), at(lease + 1)).execute(2).await.unwrap();
+
+        let claimed: Vec<_> = claims.iter().map(|claim| claim.job().id()).collect();
+        assert_eq!(claimed, [ours]);
+        assert_eq!(claims[0].job().attempt(), 2, "DELETE_CONTENT's last try");
+        let dead = jobs.dead_jobs().await;
+        assert!(dead.is_empty(), "killed while it runs: {dead:?}");
     }
 
     #[tokio::test]
