@@ -28,11 +28,11 @@ pub fn notification_heartbeat() -> Heartbeat {
 
 /// Delivers queued notifications until `shutdown` turns true, beating
 /// `heartbeat` each time round. Then it sends the email in hand, gives the
-/// rest of its batch back to the outbox, due at once, and returns: it
-/// finishes the send in hand and allows up to five seconds to return
-/// the batch. `bento serve` runs it
-/// beside the HTTP server. Each instance runs one; leases in the outbox
-/// keep them from sending the same notification twice.
+/// rest of its batch back to the outbox, due at once, within
+/// `DeliverDueNotifications::RETURN_TIMEOUT`, and returns: it waits for one
+/// send at most, not for a batch. `bento serve` runs it beside the HTTP
+/// server. Each instance runs one; leases in the outbox keep them from
+/// sending the same notification twice.
 pub async fn deliver_notifications(
     deliver: DeliverDueNotifications,
     mut shutdown: watch::Receiver<bool>,
@@ -124,12 +124,18 @@ impl Deliveries {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use async_trait::async_trait;
-    use kernel::{Clock, SystemClock};
+    use chrono::{DateTime, Utc};
+    use kernel::{AppError, Clock, SystemClock};
     use notifications_application::{QueueEmail, QueueEmailInput};
-    use notifications_domain::{DeliveryError, Email, EmailSender};
+    use notifications_domain::{
+        DeliveryError, Email, EmailSender, Notification, NotificationRepository,
+    };
     use notifications_infrastructure::{InMemoryMailbox, InMemoryNotificationRepository};
     use opentelemetry::metrics::MeterProvider as _;
     use opentelemetry_sdk::metrics::{
@@ -198,6 +204,104 @@ mod tests {
             .filter(|stored| stored.is_due(now))
             .count();
         assert_eq!(due, 2, "the rest is given back, due at once");
+    }
+
+    /// The in-memory outbox, which stops answering after two updates, as a
+    /// database cut off mid-query does: its third update never ends.
+    struct StopsAnswering {
+        outbox: Arc<InMemoryNotificationRepository>,
+        updates: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl NotificationRepository for StopsAnswering {
+        async fn insert(&self, notification: &Notification) -> Result<(), AppError> {
+            self.outbox.insert(notification).await
+        }
+
+        async fn claim_due(
+            &self,
+            now: DateTime<Utc>,
+            lease_until: DateTime<Utc>,
+            limit: u32,
+        ) -> Result<Vec<Notification>, AppError> {
+            self.outbox.claim_due(now, lease_until, limit).await
+        }
+
+        async fn update(
+            &self,
+            notification: &Notification,
+            lease_until: DateTime<Utc>,
+            now: DateTime<Utc>,
+        ) -> Result<bool, AppError> {
+            if self.updates.fetch_add(1, Ordering::SeqCst) >= 2 {
+                std::future::pending::<()>().await;
+            }
+            self.outbox.update(notification, lease_until, now).await
+        }
+
+        async fn delete_settled(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+            self.outbox.delete_settled(before, limit).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn told_to_stop_it_gives_the_batch_back_for_five_seconds_at_most() {
+        let outbox = Arc::new(InMemoryNotificationRepository::default());
+        let queue = QueueEmail::new(outbox.clone(), Arc::new(SystemClock));
+        for to in [
+            "ada@example.com",
+            "grace@example.com",
+            "edsger@example.com",
+            "alan@example.com",
+        ] {
+            queue
+                .execute(QueueEmailInput {
+                    to: to.to_owned(),
+                    subject: "Hello".to_owned(),
+                    body: "Hi".to_owned(),
+                })
+                .await
+                .unwrap();
+        }
+        let mailbox = InMemoryMailbox::default();
+        let (stop, stopped) = watch::channel(false);
+        // The first update saves the email in hand, the second gives one
+        // back, and the third never ends.
+        let deliver = DeliverDueNotifications::new(
+            Arc::new(StopsAnswering {
+                outbox: outbox.clone(),
+                updates: AtomicUsize::new(0),
+            }),
+            Arc::new(StopsTheWorker {
+                mailbox: mailbox.clone(),
+                stop,
+            }),
+            Arc::new(SystemClock),
+        );
+        let started = tokio::time::Instant::now();
+
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            deliver_notifications(deliver, stopped, notification_heartbeat()),
+        )
+        .await
+        .expect("it returned");
+
+        let took = started.elapsed();
+        let bound = DeliverDueNotifications::RETURN_TIMEOUT;
+        assert!(
+            took >= bound && took < bound + Duration::from_secs(1),
+            "{took:?}"
+        );
+        assert_eq!(mailbox.take().len(), 1, "the email in hand, and no other");
+        let now = SystemClock.now();
+        let due = outbox
+            .all()
+            .iter()
+            .filter(|stored| stored.is_due(now))
+            .count();
+        assert_eq!(due, 1, "the one given back; two keep their leases");
     }
 
     #[test]

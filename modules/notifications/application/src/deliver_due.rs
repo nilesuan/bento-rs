@@ -48,7 +48,9 @@ impl DeliverDueNotifications {
     /// long a batch may keep the worker.
     pub const LEASE: TimeDelta = TimeDelta::minutes(5);
 
-    /// Maximum time spent returning an untouched batch during shutdown.
+    /// How long a worker told to stop may take to give the rest of its
+    /// batch back. What it has not given back by then is due once its
+    /// lease runs out.
     pub const RETURN_TIMEOUT: Duration = Duration::from_secs(5);
 
     // Leave time for the outbox write after the send finishes or times out.
@@ -70,10 +72,19 @@ impl DeliverDueNotifications {
         self.execute_until(|| false, |_| pending()).await
     }
 
-    /// Stops between emails when `stop` is true. The caller supplies a timer
-    /// that resolves after the given duration. It starts only when returning
-    /// untouched rows, and bounds the whole return phase. Rows still leased
-    /// when that phase stops can be retried once their leases expire.
+    /// As [`execute`](Self::execute), but stops between two emails once
+    /// `stop` says so: the email in hand is sent and its outcome saved, and
+    /// the rest of the batch is given back to the outbox, due at once, with
+    /// no try counted, even when that outcome cannot be saved. Told to stop
+    /// before it begins, it claims nothing. A worker told to stop thus
+    /// waits for one send at most, not for a batch, which may take up to
+    /// its lease.
+    ///
+    /// Giving the rest back takes [`RETURN_TIMEOUT`](Self::RETURN_TIMEOUT)
+    /// at most, as `timer` measures it: `timer(duration)` ends once
+    /// `duration` has passed, as `tokio::time::sleep` does. The caller
+    /// brings the timer, since this layer has none (rule 2), and the
+    /// outbox's port takes no deadline.
     pub async fn execute_until<F: Future<Output = ()>>(
         &self,
         stop: impl Fn() -> bool,
@@ -173,8 +184,11 @@ impl DeliverDueNotifications {
     /// Gives `notifications`, claimed and not tried, back to the outbox:
     /// each one's lease ends now, so it is due at once, and no try is
     /// counted. One whose lease has run out meanwhile is due already, and
-    /// is left as it is. It stops at the first failed update or when the
-    /// shared deadline expires, leaving the rest to their leases.
+    /// is left as it is. It stops at the first update that fails, and once
+    /// `timer` ends, [`RETURN_TIMEOUT`](Self::RETURN_TIMEOUT) after it
+    /// began, leaving the rest to their leases: the outbox most likely
+    /// cannot be reached, or does not answer, and a stopping worker has no
+    /// time to wait for it.
     async fn give_back<F: Future<Output = ()>>(
         &self,
         notifications: impl Iterator<Item = Notification>,
@@ -190,9 +204,10 @@ impl DeliverDueNotifications {
             let mut update = pin!(self.notifications.update(&notification, lease, now));
             let released = poll_fn(|cx| {
                 if deadline.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(Err(AppError::internal(
-                        "timed out returning the notification batch",
-                    )));
+                    return Poll::Ready(Err(AppError::internal(format!(
+                        "the rest of the batch was not given back within {:?}",
+                        Self::RETURN_TIMEOUT
+                    ))));
                 }
                 update.as_mut().poll(cx)
             })
@@ -431,7 +446,8 @@ mod tests {
     }
 
     /// The in-memory outbox, whose first update fails, as on a connection
-    /// that broke.
+    /// that broke. With `stalled`, its third never ends, as with a database
+    /// that stops answering, and it tells `stalled` so.
     struct FailsTheFirstUpdate {
         outbox: Arc<InMemoryNotificationRepository>,
         updates: std::sync::atomic::AtomicUsize,
@@ -488,10 +504,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_batch_return_deadline_keeps_prior_releases_and_the_original_save_error() {
+    async fn giving_back_ends_with_the_timer_and_leaves_the_rest_to_their_leases() {
         assert_failed_save(true).await;
     }
 
+    /// Told to stop, the save of the email in hand fails, and the rest of
+    /// the batch is given back. With `stall`, the outbox stops answering
+    /// after one is given back, and the timer ends as it does.
     async fn assert_failed_save(stall: bool) {
         let outbox = Arc::new(InMemoryNotificationRepository::default());
         for to in [
@@ -545,7 +564,7 @@ mod tests {
         assert_eq!(
             due.len(),
             if stall { 1 } else { 3 },
-            "completed returns remain due"
+            "those given back are due at once"
         );
         assert!(
             due.iter().all(|stored| stored.attempts() == 0),
@@ -556,7 +575,7 @@ mod tests {
         assert_eq!(
             leased.len(),
             if stall { 3 } else { 1 },
-            "the attempted email and unfinished returns keep their leases"
+            "the email in hand, and those not given back, keep their leases"
         );
     }
 }

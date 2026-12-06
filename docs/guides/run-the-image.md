@@ -77,9 +77,11 @@ spec:
       # The API never calls Kubernetes.
       automountServiceAccountToken: false
       # Stopping takes APP_SHUTDOWN_DELAY_SECS (5 in the image), then up to
-      # APP_REQUEST_TIMEOUT_SECS (30) for the requests in flight, then up to
-      # 17 seconds to send the last telemetry: 5 for each OpenTelemetry
-      # signal, then 2 for Sentry. With workers, size for their waits too.
+      # APP_REQUEST_TIMEOUT_SECS (30) for the requests in flight. The
+      # workers, which this pod runs too, stop meanwhile, a job in hand
+      # within its kind's timeout (60 seconds by default). Then up to 17
+      # seconds go to the last telemetry: 5 for each OpenTelemetry signal,
+      # then 2 for Sentry. With APP_RUN_WORKERS=false, 55 is enough.
       terminationGracePeriodSeconds: 80
       securityContext:
         runAsNonRoot: true
@@ -111,7 +113,7 @@ spec:
             limits: { memory: 512Mi }
 ```
 
-- **Stopping.** On SIGTERM, the server answers `/health/ready` with 503 for `APP_SHUTDOWN_DELAY_SECS`, which the image sets to 5, while it still serves every request; then it stops accepting connections and finishes those in flight ([ADR 0044](../adr/0044-drain-probe-workers-and-name-the-commit.md)). Kubernetes takes the pod out of its Service as it sends SIGTERM, and the delay covers the seconds that kube-proxy and the ingress take to notice. A load balancer that checks the pods itself needs a delay of at least its check interval times its unhealthy threshold. For HTTP alone, allow the shutdown delay plus `APP_REQUEST_TIMEOUT_SECS`, then add 20 seconds for telemetry (55 seconds with the defaults). Workers stop in parallel with HTTP. From the signal, an in-progress send can take up to 30 seconds over SMTP or 15 seconds through an API. After saving the outcome, the worker spends at most 5 seconds returning untouched emails; any still leased are retried when their leases expire. The claim and outcome save are separate database operations and may add time. With workers, take the largest of the HTTP allowance before telemetry, the longest job timeout, and the notification allowance (30 seconds to send plus 5 to return, with headroom for database waits), then add 20 seconds. The example uses 80 seconds for the default 60-second job timeout. A pod killed sooner loses no queued work, but cuts off the requests it still serves. A job or an email cut short is tried again once its lease runs out, and an email cut short may then be sent twice.
+- **Stopping.** On SIGTERM, the server answers `/health/ready` with 503 for `APP_SHUTDOWN_DELAY_SECS`, which the image sets to 5, while it still serves every request; then it stops accepting connections and finishes those in flight ([ADR 0044](../adr/0044-drain-probe-workers-and-name-the-commit.md)). Kubernetes takes the pod out of its Service as it sends SIGTERM, and the delay covers the seconds that kube-proxy and the ingress take to notice. A load balancer that checks the pods itself needs a delay of at least its check interval times its unhealthy threshold. The workers beside the server are told to stop at the signal, and stop while it drains: the job worker ends the jobs in hand, each within its kind's timeout, 60 seconds by default; the notification worker sends the email in hand, within 30 seconds of the signal over SMTP and 15 through an API, then gives the rest of its batch back, due at once, within 5 seconds. Keep `terminationGracePeriodSeconds` above the longest of these waits, plus 20 seconds for the last telemetry and the outbox's writes, which take milliseconds while the database answers: the delay plus `APP_REQUEST_TIMEOUT_SECS`; and, while the pod runs the workers, 35 seconds for the email in hand (20 through an API) and the longest job's timeout. With the defaults that is 80, or 55 with `APP_RUN_WORKERS=false`; Kubernetes' default, 30, is too short. A pod killed sooner loses no queued work, but cuts off the requests it still serves. A job or an email cut short is tried again once its lease runs out, and an email cut short may then be sent twice.
 
 - **Files.** With more than one replica, keep files in S3. A volume belongs to one pod, so a file uploaded through one replica would be missing from the others.
 - **Revoked tokens.** With more than one replica, set `CACHE_URL` or `IDENTITY_CACHE_URL`, so that a sign-out reaches every replica ([KI-20](../product/known-issues.md)).
@@ -121,9 +123,9 @@ spec:
   ```yaml
       spec:
         # The longest job may take its kind's timeout, 60 seconds by
-        # default. In parallel, allow 30 seconds for the send in hand
-        # and 5 to return the batch, plus separate claim or save waits.
-        # Add 20 seconds for telemetry to the longer allowance.
+        # default, and the email in hand 30 seconds, then 5 to give the
+        # rest of its batch back; then up to 17 seconds go to the last
+        # telemetry. A try cut short runs again once its lease runs out.
         terminationGracePeriodSeconds: 80
         containers:
           - name: bento-work

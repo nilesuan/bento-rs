@@ -25,7 +25,7 @@ The options:
 ## Decision
 
 - **`bento serve` drains before it stops.** On SIGTERM or Ctrl-C:
-  1. the workers beside it are told to stop, and end what they have in hand meanwhile: the job worker claims nothing more and ends its tries; the notification worker sends the email in hand and gives the rest of its batch back to the outbox, due at once, rather than finish a batch that may take up to its 5-minute lease. `bento work`'s workers stop the same way;
+  1. the workers beside it are told to stop, and end what they have in hand meanwhile: the job worker claims nothing more and ends its tries; the notification worker sends the email in hand and gives the rest of its batch back to the outbox, due at once, within 5 seconds, rather than finish a batch that may take up to its 5-minute lease. What it has not given back by then waits for its lease. The use case takes the timer from its caller, since the application layer has none, and the outbox's port takes no deadline. `bento work`'s workers stop the same way;
   2. `/health/ready` answers 503 (`{"status": "stopping"}`), and every other route answers as before, for `APP_SHUTDOWN_DELAY_SECS`;
   3. the server stops accepting connections, finishes the requests in flight, and exits as before.
 
@@ -44,7 +44,7 @@ The options:
 
 ## Consequences
 
-- A rollout behind a load balancer no longer refuses the requests sent in its first seconds. Stopping takes the delay longer, so a grace period must cover the delay, then the request timeout, then telemetry's flush, up to 17 seconds: `terminationGracePeriodSeconds` of 55 for `serve` with the defaults, and 80 for `work`, whose longest job may take 60. `serve` runs the workers by default, and then needs as much as `work` for its jobs, unless they run in `work` ([run the image](../guides/run-the-image.md#3-run-it-in-kubernetes)). The notification worker waits for one send at most, 30 seconds over SMTP, which fits in either.
+- A rollout behind a load balancer no longer refuses the requests sent in its first seconds. Stopping takes the delay longer, so a grace period must cover the delay, then the request timeout, then telemetry's flush, up to 17 seconds: `terminationGracePeriodSeconds` of 55 for `serve` with the defaults, and 80 for `work`, whose longest job may take 60. `serve` runs the workers by default, and then needs as much as `work` for its jobs, unless they run in `work` ([run the image](../guides/run-the-image.md#3-run-it-in-kubernetes)). The notification worker waits for one send at most, 30 seconds from the signal over SMTP, then up to 5 seconds to give the rest of its batch back: 35 seconds, which a grace period must cover too when the delay plus the request timeout is shorter.
 - A worker that stalls, or cannot reach its queue, shows in Kubernetes, which restarts it or holds its rollout. A loop that waits longer than its bound for a good reason would be restarted: such a wait, such as a longer batch lease, must move the bound with it.
 - The worker's readiness follows its claims: while every slot runs a long job, it does not claim, and its readiness keeps the last answer.
 - A platform that probes only by running a command, such as ECS's container health checks or Docker's `HEALTHCHECK`, can probe neither `serve` nor `work`: the image has no shell or HTTP client. A `bento` subcommand that calls the listener would close that gap, for both, later.
