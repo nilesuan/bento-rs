@@ -61,3 +61,4 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md) | Leave what a newer release queued or wrote: pass jobs over, and record which revision wrote each built-in | accepted |
 | [0041](0041-record-changes-to-who-may-do-what.md) | Record each change to who may do what, with its author, in the module's schema and the change's transaction | accepted |
 | [0043](0043-only-confirmed-provider-addresses.md) | Use only the addresses a provider says it has confirmed, unless the operator vouches for every address it sends | accepted |
+| [0044](0044-drain-probe-workers-and-name-the-commit.md) | Drain before stopping, probe the workers on a port of their own, and name the build's commit | accepted |

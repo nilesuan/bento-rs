@@ -336,6 +336,27 @@ async fn health_probes_answer() {
 }
 
 #[tokio::test]
+async fn once_stopping_only_readiness_fails_and_every_request_is_still_served() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+
+    app.begin_stopping();
+
+    let ready = app.get("/health/ready").await;
+    assert_eq!(ready.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ready.body["status"], "stopping");
+    // Plain JSON, as the probes always answer, not a problem.
+    assert_eq!(ready.content_type.as_deref(), Some("application/json"));
+    assert_eq!(app.get("/health/live").await.status, StatusCode::OK);
+    let me = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(me.status, StatusCode::OK, "{me:?}");
+    let me = app.graphql_as(&ada, "{ me { email } }", json!({})).await;
+    assert_eq!(me["data"]["me"]["email"], "ada@example.com", "{me}");
+    let grace = app.sign_up("grace@example.com").await;
+    assert!(!grace.access_token.is_empty());
+}
+
+#[tokio::test]
 async fn every_response_carries_a_request_id() {
     let app = TestApp::in_memory().await;
 

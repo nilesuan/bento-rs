@@ -19,7 +19,15 @@ pub use postgres::{PgDeadJobRepository, PgJobQueue};
 pub use rabbitmq::RabbitJobQueue;
 pub use sqs::SqsJobQueue;
 
+use std::time::Duration;
+
 use sqlx::migrate::Migrator;
+
+/// How long a claim on SQS or RabbitMQ may go on taking jobs, retries
+/// included: once it runs out, the claim takes no more, and returns those
+/// it took, or fails. The server's job worker goes round after each claim,
+/// and counts as stuck once it has not for a minute.
+const CLAIM_BUDGET: Duration = Duration::from_secs(45);
 
 /// The jobs module's migrations (`migrations/`, embedded at compile time).
 /// Schema and history table come from `sqlx.toml`.

@@ -29,6 +29,14 @@ COPY . .
 # stay compiled. `sharing=locked` makes a second build wait for the cache
 # rather than build from files touched before the first one finished. The
 # binary is copied out of the cache within the same step.
+#
+# GIT_COMMIT is the commit the image is built from, which the binary
+# reports to OpenTelemetry (`vcs.ref.head.revision`) and in Sentry's
+# release: `--build-arg GIT_COMMIT=$(git rev-parse HEAD)`, as CI and the
+# release workflow pass it. Left out, the binary names no commit. It is
+# declared just before the build, so that a new commit leaves the layers
+# above cached.
+ARG GIT_COMMIT=""
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/target,sharing=locked \
     find . -path ./target -prune -o -type f -exec touch {} + \
@@ -56,10 +64,16 @@ COPY --from=build /usr/local/bin/bento /usr/local/bin/bento
 # Owned by the nonroot user (65532), so a volume mounted on /data/files
 # starts out writable: `docker run -v bento-files:/data/files …`.
 COPY --from=build --chown=65532:65532 /data /data
+# On SIGTERM, `bento serve` answers readiness with 503 for 5 seconds while
+# it still serves, so that load balancers stop sending it requests before
+# it stops accepting them (APP_SHUTDOWN_DELAY_SECS; 0 outside the image).
 ENV APP_HOST=0.0.0.0 \
     APP_PORT=8080 \
+    APP_SHUTDOWN_DELAY_SECS=5 \
     LOG_FORMAT=json \
     FILES_LOCAL_DIR=/data/files
 EXPOSE 8080
-# `bento` serves the API; `bento migrate` applies migrations and exits.
+# `bento` serves the API; `bento migrate` applies migrations and exits;
+# `bento work` runs the workers, and answers its probes on APP_HEALTH_PORT
+# when that is set.
 ENTRYPOINT ["/usr/local/bin/bento"]

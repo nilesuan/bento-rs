@@ -13,8 +13,11 @@ use std::{
 
 #[path = "support/database.rs"]
 mod database;
+#[path = "support/http.rs"]
+mod http;
 
 use database::Database;
+use http::{free_port, get};
 
 /// An export the collector received.
 #[derive(Debug, Clone)]
@@ -104,33 +107,6 @@ impl Drop for Server {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .and_then(|listener| listener.local_addr())
-        .expect("a free port")
-        .port()
-}
-
-/// `GET path` on the server: its status code, or `None` while it does not
-/// answer before `deadline`. Reads only the status line, so that a server
-/// that keeps the connection open cannot hold the test.
-fn get(port: u16, path: &str, deadline: Instant) -> Option<u16> {
-    let left = deadline.checked_duration_since(Instant::now())?;
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&address, left).ok()?;
-    let left = deadline.checked_duration_since(Instant::now())?;
-    stream.set_read_timeout(Some(left)).ok()?;
-    stream.set_write_timeout(Some(left)).ok()?;
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
-    )
-    .ok()?;
-    let mut status_line = String::new();
-    BufReader::new(stream).read_line(&mut status_line).ok()?;
-    status_line.split_whitespace().nth(1)?.parse().ok()
 }
 
 fn contains(haystack: &[u8], needle: &str) -> bool {

@@ -84,8 +84,31 @@ pub struct Service {
     /// unless `OTEL_SERVICE_NAME` says otherwise, and with the version,
     /// Sentry's release (`bento@0.1.0`) unless `SENTRY_RELEASE` does.
     pub name: &'static str,
+    /// The crate's version: `service.version`.
     pub version: &'static str,
+    /// The commit the binary was built from, when the build said
+    /// (`GIT_COMMIT`): OpenTelemetry's `vcs.ref.head.revision`, and the
+    /// build in Sentry's release (`bento@0.1.0+<commit>`). Two builds of
+    /// one version are told apart by it. `None` in a build without it,
+    /// such as `cargo run`'s.
+    pub commit: Option<&'static str>,
 }
+
+impl Service {
+    /// Sentry's release, unless `SENTRY_RELEASE` names another:
+    /// `<name>@<version>`, and `+<commit>` when the build names its commit,
+    /// as Sentry writes a build of a version.
+    fn release(&self) -> String {
+        match self.commit {
+            Some(commit) => format!("{}@{}+{commit}", self.name, self.version),
+            None => format!("{}@{}", self.name, self.version),
+        }
+    }
+}
+
+/// The OpenTelemetry semantic convention for the revision that a program
+/// was built from: in Git, the commit's full hash.
+const VCS_REVISION: &str = "vcs.ref.head.revision";
 
 /// How long stopping waits for each exporter to send what it holds.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -375,21 +398,26 @@ impl sentry::TransportFactory for NoRedirects {
     }
 }
 
-/// What every signal says it comes from: `service.name` and
-/// `service.version`, the SDK's own attributes, and those of
-/// `OTEL_RESOURCE_ATTRIBUTES`, such as `deployment.environment.name`.
-/// `OTEL_SERVICE_NAME` names the service over all of them, as the
-/// specification says.
+/// What every signal says it comes from: `service.name`,
+/// `service.version` and, when the build named it, the commit
+/// ([`VCS_REVISION`]); the SDK's own attributes; and those of
+/// `OTEL_RESOURCE_ATTRIBUTES`, such as `deployment.environment.name`, which
+/// win over the code's. `OTEL_SERVICE_NAME` names the service over all of
+/// them, as the specification says.
 fn resource(service_name: Option<&str>, service: Service) -> Resource {
     let detectors: [Box<dyn ResourceDetector>; 2] = [
         Box::new(TelemetryResourceDetector),
         Box::new(EnvResourceDetector::new()),
     ];
+    let mut attributes = vec![
+        KeyValue::new("service.name", service.name),
+        KeyValue::new("service.version", service.version),
+    ];
+    if let Some(commit) = service.commit {
+        attributes.push(KeyValue::new(VCS_REVISION, commit));
+    }
     let resource = Resource::builder_empty()
-        .with_attributes([
-            KeyValue::new("service.name", service.name),
-            KeyValue::new("service.version", service.version),
-        ])
+        .with_attributes(attributes)
         .with_detectors(&detectors);
     match service_name {
         Some(name) => resource.with_service_name(name.to_owned()),
@@ -419,7 +447,7 @@ fn start_sentry(
         config
             .release
             .clone()
-            .unwrap_or_else(|| format!("{}@{}", service.name, service.version))
+            .unwrap_or_else(|| service.release())
             .into(),
     );
     options.environment = config.environment.clone().map(Into::into);
@@ -547,7 +575,10 @@ mod tests {
     const SERVICE: Service = Service {
         name: "bento",
         version: "1.2.3",
+        commit: None,
     };
+    /// A build that named its commit.
+    const COMMIT: &str = "3f2a9c1d5e7b8a6c4d2e0f1a3b5c7d9e1f2a4b6c";
     /// A caller's trace, as W3C Trace Context writes it.
     const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
 
@@ -983,6 +1014,41 @@ mod tests {
                 .map(|value| value.to_string()),
             Some("orders-eu".to_owned())
         );
+    }
+
+    #[test]
+    fn the_resource_names_the_commit_only_when_the_build_did() {
+        let read = |resource: &Resource| {
+            resource
+                .get(&VCS_REVISION.into())
+                .map(|value| value.to_string())
+        };
+
+        let built = Service {
+            commit: Some(COMMIT),
+            ..SERVICE
+        };
+        assert_eq!(read(&resource(None, built)).as_deref(), Some(COMMIT));
+        assert_eq!(
+            resource(None, built)
+                .get(&"service.version".into())
+                .map(|value| value.to_string())
+                .as_deref(),
+            Some("1.2.3"),
+            "the version stays the version"
+        );
+        assert_eq!(read(&resource(None, SERVICE)), None);
+    }
+
+    #[test]
+    fn sentrys_release_is_the_version_and_the_build_its_commit() {
+        let built = Service {
+            commit: Some(COMMIT),
+            ..SERVICE
+        };
+
+        assert_eq!(built.release(), format!("bento@1.2.3+{COMMIT}"));
+        assert_eq!(SERVICE.release(), "bento@1.2.3");
     }
 
     #[test]
