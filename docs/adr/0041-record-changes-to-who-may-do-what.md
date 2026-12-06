@@ -45,7 +45,7 @@ What must be answered after the fact: who made a change (a user, a service accou
   | Create or delete a service account | `identity:CreateServiceAccount`, `identity:DeleteServiceAccount` | the service account | | the service account |
   | Create or revoke a client secret | `identity:CreateClientSecret`, `identity:RevokeClientSecret` | the service account | the secret, `urn:bento::identity:client-secret/<id>` | the service account |
   | Take away all that a deleted principal held, in access (`GrantRepository::forget`; see the amendment) | the deleting use case's: `identity:DeleteServiceAccount` | the principal | | the principal |
-  | Install the built-ins at startup | `access:PutRole`, `access:PutPolicy`, `access:DeletePolicy` (retiring) | the role or policy | | |
+  | Install the built-ins at startup | `access:PutRole`, `access:PutPolicy`, `access:DeletePolicy` (retiring) | the role or policy: no record names an attachment that installing makes, or that retiring takes away | | |
 
   The resource is what the use case asked the authorizer about, except where that was a collection: a new service account is named by its own URN. `client-secret` is a resource type of identity's `MODULE_ACCESS`, so that its URN is one a policy could name.
 
