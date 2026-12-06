@@ -200,7 +200,7 @@ Probes and `GET /graphql` are left out; a failed GraphQL operation answers 200 a
 ## Security signal completeness
 
 - **Recorded:** status codes, 401 and 403 included; token refusals (`DEBUG`); good tokens without an account; new identity provider users; rollout changes with `by`; built-in roles and policies brought in step at startup; each change to who may do what, with who made it, saved in `access.changes` and `identity.changes` and logged as `change recorded` ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)).
-- **Not recorded:** refused sign-ins, sign-ups, password resets, reused refresh tokens, and denials as events. The CLI repairs are recorded as the system's changes: only the host's logs say who ran them. No caller address is kept, so an incident's scope needs the proxy's logs. Rate limiting is [not included](../architecture.md#not-included-yet).
+- **Not recorded:** refused sign-ins, sign-ups, password resets, reused refresh tokens, and denials as events. The CLI repairs are recorded as the system's changes, without who ran them. Only the host's logs can name the operator, where a project keeps them; no document asks it to. No caller address is kept, so an incident's scope needs the proxy's logs. Rate limiting is [not included](../architecture.md#not-included-yet).
 - Sampled traces and filtered logs do not suffice for audit. No detection or evidence plan exists ([threat model](threat-model.md), [SECURITY.md](../../SECURITY.md)).
 
 ## Completion check

@@ -49,7 +49,7 @@ What must be answered after the fact: who made a change (a user, a service accou
 
   The resource is what the use case asked the authorizer about, except where that was a collection: a new service account is named by its own URN. `client-secret` is a resource type of identity's `MODULE_ACCESS`, so that its URN is one a policy could name.
 
-- **The system as the actor** for what no request does: installing the built-ins at startup, and the commands `bento grant-role`, `attach-policy` and `detach-policy`, which run as `Actor::system()`. The record does not say which operator ran a command: the host's own logs do.
+- **The system as the actor** for what no request does: installing the built-ins at startup, and the commands `bento grant-role`, `attach-policy` and `detach-policy`, which run as `Actor::system()`. The record does not say which operator ran a command: only the host's own logs can, where a project keeps them.
 
 - **Not recorded:**
   - sign-ups, sign-ins, sessions and the exchange of a secret for a token, which change who is calling, not what they may do; a secret's `last_used_at` keeps its last exchange;
