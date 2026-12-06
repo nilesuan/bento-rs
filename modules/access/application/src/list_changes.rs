@@ -434,4 +434,94 @@ mod tests {
             "each edit of the policy, and each role it was attached to"
         );
     }
+
+    /// Deleting a group or a role takes it from everyone who held it, in one
+    /// record that names only the group or the role: the members' own
+    /// records do not show what they lost, and the group's or role's do.
+    #[tokio::test]
+    async fn deleting_a_group_or_a_role_is_one_record_that_names_no_principal() {
+        let harness = Harness::new().await;
+        let admin = harness.user_with(&["admin"]).await;
+        let robot_actor = harness.service_account_with(&[]).await;
+        let robot = robot_actor.service_account_id().unwrap();
+        let ada = harness.user_with(&[]).await.user_id().unwrap();
+        let use_cases = &harness.use_cases;
+        use_cases
+            .put_group
+            .execute(&admin, "ops", "")
+            .await
+            .unwrap();
+        for member in [robot, ada] {
+            use_cases
+                .add_group_member
+                .execute(&admin, "ops", member)
+                .await
+                .unwrap();
+        }
+        use_cases
+            .put_role
+            .execute(&admin, "billing", "")
+            .await
+            .unwrap();
+        use_cases
+            .assign_role
+            .execute(&admin, Principal::ServiceAccount(robot), "billing")
+            .await
+            .unwrap();
+
+        use_cases.delete_group.execute(&admin, "ops").await.unwrap();
+        use_cases
+            .delete_role
+            .execute(&admin, "billing")
+            .await
+            .unwrap();
+
+        let groups = use_cases
+            .list_user_groups
+            .execute(&admin, Principal::ServiceAccount(robot))
+            .await
+            .unwrap();
+        assert!(groups.is_empty(), "it lost the group");
+        assert_eq!(harness.roles_of(&robot_actor).await, ["service"]);
+        let deletions: Vec<_> = use_cases
+            .list_changes
+            .execute(
+                &admin,
+                &ChangeFilter::default(),
+                PageRequest::first(100).unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_items()
+            .into_iter()
+            .filter(|change| change.action.starts_with("access:Delete"))
+            .map(|change| (change.action, change.resource, change.principal))
+            .collect();
+        assert_eq!(
+            deletions,
+            [
+                (
+                    "access:DeleteRole".to_owned(),
+                    "urn:bento::access:role/billing".to_owned(),
+                    None
+                ),
+                (
+                    "access:DeleteGroup".to_owned(),
+                    "urn:bento::access:group/ops".to_owned(),
+                    None
+                ),
+            ],
+            "one record each, though two members lost the group"
+        );
+        let own = ChangeFilter {
+            principal: Some(robot),
+            ..ChangeFilter::default()
+        };
+        let own: Vec<_> = listed(&harness, &admin, own)
+            .await
+            .into_iter()
+            .map(|(action, ..)| action)
+            .collect();
+        assert_eq!(own, ["access:AssignRole", "access:AddGroupMember"]);
+    }
 }
