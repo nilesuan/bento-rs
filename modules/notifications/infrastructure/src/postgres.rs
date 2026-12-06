@@ -237,7 +237,7 @@ impl NotificationRepository for PgNotificationRepository {
         // On notifications_recipient_idx. Only emails have an address.
         let result = sqlx::query(
             "DELETE FROM notifications.notifications \
-             WHERE channel = 'email' AND lower(recipient) = lower($1) AND (account_id = $3 OR (account_id IS NULL AND created_at <= $2))",
+             WHERE channel = 'email' AND (account_id = $3 OR (account_id IS NULL AND lower(recipient) = lower($1) AND created_at <= $2))",
         )
         .bind(address)
         .bind(until)

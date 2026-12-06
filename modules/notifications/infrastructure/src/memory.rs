@@ -116,10 +116,13 @@ impl NotificationRepository for InMemoryNotificationRepository {
         let before = notifications.len();
         notifications.retain(|notification| {
             let Message::Email(email) = notification.message();
-            email.to().as_str().to_lowercase() != address
-                || notification
-                    .account_id()
-                    .map_or(notification.created_at() > until, |id| id != account_id)
+            match notification.account_id() {
+                Some(id) => id != account_id,
+                None => {
+                    email.to().as_str().to_lowercase() != address
+                        || notification.created_at() > until
+                }
+            }
         });
         Ok(u64::try_from(before - notifications.len()).unwrap_or(u64::MAX))
     }

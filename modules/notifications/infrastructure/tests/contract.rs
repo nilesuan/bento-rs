@@ -198,7 +198,7 @@ async fn rejects_results_saved_after_the_lease(outbox: &dyn NotificationReposito
 async fn erasure_waits_for_a_send_and_invalidates_the_claim(outbox: &dyn NotificationRepository) {
     let now = SystemClock.now();
     let owner = uuid::Uuid::now_v7();
-    let old = email_at("ada@example.com", now).for_account(Some(owner));
+    let old = email_at("previous@example.com", now).for_account(Some(owner));
     let new = email_at("ada@example.com", now).for_account(Some(uuid::Uuid::now_v7()));
     for email in [&old, &new] {
         outbox.insert(email).await.expect("insert");

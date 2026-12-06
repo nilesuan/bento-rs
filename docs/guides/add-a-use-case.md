@@ -24,7 +24,7 @@ pub const UPDATE_USER: Action = Action::new("users:UpdateUser");
 ```rust
 pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
     module: "users",
-    actions: &[GET_USER, LIST_USERS, UPDATE_USER],
+    actions: &[GET_USER, LIST_USERS, DELETE_USER, UPDATE_USER],
     // ...
 ```
 

@@ -55,6 +55,7 @@ impl FilesUseCases {
                 authorizer.clone(),
                 files.clone(),
                 blobs.clone(),
+                jobs.clone(),
                 clock,
             ),
             get_file: GetFile::new(authorizer.clone(), files.clone()),
@@ -70,7 +71,13 @@ impl FilesUseCases {
     /// `files_domain::jobs::JOBS` lists them: `server` gives them to the
     /// worker.
     pub fn job_handlers(&self) -> Vec<(JobKind, Arc<dyn JobHandler>)> {
-        vec![(DELETE_CONTENT, Arc::new(self.delete_content.clone()))]
+        vec![
+            (DELETE_CONTENT, Arc::new(self.delete_content.clone())),
+            (
+                files_domain::jobs::ERASE_OWNER_FILES,
+                Arc::new(self.erase_owner_files.clone()),
+            ),
+        ]
     }
 
     /// What erases a deleted user's data in the module: `server` gives it

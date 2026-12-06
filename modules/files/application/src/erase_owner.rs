@@ -31,22 +31,39 @@ impl EraseOwnerFiles {
 #[async_trait]
 impl UserEraser for EraseOwnerFiles {
     async fn erase_user(&self, user: &ErasedUser) -> Result<(), AppError> {
-        let owner = OwnerId::from_uuid(user.id);
-        loop {
-            let files = self.files.some_of_owner(owner, BATCH).await?;
-            if files.is_empty() {
-                return Ok(());
-            }
-            for file in files {
-                self.jobs.enqueue(removal_of(&file)?).await?;
-                match self.files.delete(file.id()).await {
-                    Ok(()) => {}
-                    // Gone already: another try of the job got there first.
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(err) => return Err(err),
-                }
+        self.batch(OwnerId::from_uuid(user.id)).await
+    }
+}
+
+#[async_trait]
+impl kernel::JobHandler for EraseOwnerFiles {
+    async fn handle(&self, job: &kernel::Job) -> Result<(), AppError> {
+        self.batch(OwnerId::from_uuid(job.payload()?)).await
+    }
+}
+
+impl EraseOwnerFiles {
+    async fn batch(&self, owner: OwnerId) -> Result<(), AppError> {
+        let files = self.files.some_of_owner(owner, BATCH + 1).await?;
+        let more = files.len() > BATCH as usize;
+        for file in files.into_iter().take(BATCH as usize) {
+            self.jobs.enqueue(removal_of(&file)?).await?;
+            match self.files.delete(file.id()).await {
+                Ok(()) => {}
+                // Gone already: another try of the job got there first.
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
             }
         }
+        if more {
+            self.jobs
+                .enqueue(kernel::NewJob::new(
+                    files_domain::jobs::ERASE_OWNER_FILES,
+                    &owner.as_uuid(),
+                )?)
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -83,11 +100,38 @@ mod tests {
 
         eraser.erase_user(&erased(ada)).await.unwrap();
 
+        let batch = jobs.enqueued();
+        let continuation = batch.last().unwrap();
+        assert_eq!(continuation.kind(), files_domain::jobs::ERASE_OWNER_FILES);
+        assert_eq!(
+            files
+                .some_of_owner(OwnerId::from_uuid(ada), BATCH)
+                .await
+                .unwrap()
+                .len(),
+            5
+        );
+        kernel::JobHandler::handle(
+            &eraser,
+            &kernel::Job::new(
+                Uuid::now_v7(),
+                continuation.kind(),
+                continuation.payload(),
+                1,
+                chrono::Utc::now(),
+            ),
+        )
+        .await
+        .unwrap();
         for file in &hers {
             assert_eq!(files.find_by_id(file.id()).await.unwrap(), None);
         }
         assert_eq!(files.find_by_id(his.id()).await.unwrap(), Some(his.clone()));
-        let queued = jobs.enqueued();
+        let queued: Vec<_> = jobs
+            .enqueued()
+            .into_iter()
+            .filter(|j| j.kind() == DELETE_CONTENT)
+            .collect();
         assert_eq!(queued.len(), hers.len(), "one job for each content");
         assert!(queued.iter().all(|job| job.kind() == DELETE_CONTENT));
         assert!(
@@ -96,7 +140,7 @@ mod tests {
         );
 
         eraser.erase_user(&erased(ada)).await.unwrap();
-        assert_eq!(jobs.enqueued().len(), hers.len(), "nothing more to do");
+        assert_eq!(jobs.enqueued().len(), hers.len() + 1, "nothing more to do");
     }
 
     #[tokio::test]

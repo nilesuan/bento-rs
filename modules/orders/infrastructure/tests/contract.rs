@@ -228,6 +228,7 @@ mod customers {
 
     kernel::contract_tests! {
         checks: [
+            admission_tracks_live_customers_and_forwards_the_permit,
             a_customer_exists_when_the_user_does,
             someone_who_signs_up_later_is_a_customer_from_then_on,
         ];
@@ -247,7 +248,7 @@ mod customers {
 
     /// The customers someone has vouched for: who has signed up.
     #[derive(Default)]
-    struct Known(RwLock<HashSet<Uuid>>);
+    struct Known(RwLock<HashSet<Uuid>>, Arc<()>);
 
     #[async_trait]
     impl CustomerDirectory for Known {
@@ -255,7 +256,7 @@ mod customers {
             Ok(self
                 .exists(id)
                 .await?
-                .then(|| Box::new(()) as kernel::UserPermit))
+                .then(|| Box::new(self.1.clone()) as kernel::UserPermit))
         }
 
         async fn exists(&self, id: CustomerId) -> Result<bool, AppError> {
@@ -284,6 +285,45 @@ mod customers {
             self.known.0.write().expect("not poisoned").insert(id);
             CustomerId::from_uuid(id)
         }
+    }
+
+    async fn admission_tracks_live_customers_and_forwards_the_permit(customers: &Customers) {
+        let id = Uuid::now_v7();
+        let ada = CustomerId::from_uuid(id);
+        assert!(
+            customers
+                .directory
+                .admit(ada)
+                .await
+                .expect("check admission")
+                .is_none()
+        );
+        customers.sign_up(id);
+        assert!(
+            customers
+                .directory
+                .exists(ada)
+                .await
+                .expect("look up customer")
+        );
+        let permit = customers
+            .directory
+            .admit(ada)
+            .await
+            .expect("check admission")
+            .expect("live");
+        assert_eq!(Arc::strong_count(&customers.known.1), 2);
+        drop(permit);
+        assert_eq!(Arc::strong_count(&customers.known.1), 1);
+        customers.known.0.write().expect("not poisoned").remove(&id);
+        assert!(
+            customers
+                .directory
+                .admit(ada)
+                .await
+                .expect("check admission")
+                .is_none()
+        );
     }
 
     async fn a_customer_exists_when_the_user_does(customers: &Customers) {

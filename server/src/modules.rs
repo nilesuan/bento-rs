@@ -62,6 +62,21 @@ use crate::{
     jobs::{Handlers, TracedJobs},
 };
 
+/// Enforce the per-module deadline here, where the async runtime is available.
+struct TimedEraser {
+    inner: Arc<dyn kernel::UserEraser>,
+    budget: std::time::Duration,
+}
+
+#[async_trait::async_trait]
+impl kernel::UserEraser for TimedEraser {
+    async fn erase_user(&self, user: &kernel::ErasedUser) -> Result<(), kernel::AppError> {
+        tokio::time::timeout(self.budget, self.inner.erase_user(user))
+            .await
+            .map_err(kernel::AppError::internal)?
+    }
+}
+
 /// Every module's use cases, wired to concrete adapters.
 ///
 /// Adding a module: build its use cases in [`Modules::wire`], add a field
@@ -571,6 +586,19 @@ impl Modules {
             ("files", files.user_eraser()),
             ("notifications", notifications.user_eraser()),
         ];
+        // Reserve half the overall attempt for deleting the user and worker
+        // overhead. One stalled module cannot consume the remaining slots.
+        let slots = u32::try_from(erasers.len())?.max(1);
+        let budget = users_domain::jobs::ERASE_USER_DATA.timeout() / 2 / slots;
+        let erasers = erasers
+            .into_iter()
+            .map(|(name, inner)| {
+                (
+                    name,
+                    Arc::new(TimedEraser { inner, budget }) as Arc<dyn kernel::UserEraser>,
+                )
+            })
+            .collect();
         let mut job_handlers = Handlers::default();
         job_handlers.add(files.job_handlers())?;
         job_handlers.add(users.job_handlers(erasers))?;
@@ -649,6 +677,48 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_stalled_eraser_releases_the_job_to_run_the_next_module() {
+        use kernel::{ErasedUser, Job, JobHandler, UserEraser};
+        struct Stalled;
+        #[async_trait::async_trait]
+        impl UserEraser for Stalled {
+            async fn erase_user(&self, _: &ErasedUser) -> Result<(), kernel::AppError> {
+                std::future::pending().await
+            }
+        }
+        let next = Arc::new(kernel::testing::FakeUserEraser::new());
+        let handler = users_application::EraseUserData::new(
+            Arc::new(InMemoryUserRepository::default()),
+            vec![
+                (
+                    "stalled",
+                    Arc::new(TimedEraser {
+                        inner: Arc::new(Stalled),
+                        budget: Duration::from_millis(1),
+                    }),
+                ),
+                ("next", next.clone()),
+            ],
+        );
+        let id = uuid::Uuid::now_v7();
+        let job = Job::new(
+            id,
+            users_domain::jobs::ERASE_USER_DATA,
+            format!(
+                r#"{{"userId":"{id}","email":"ada@example.com","deletedAt":"2026-01-01T00:00:00Z"}}"#
+            ),
+            1,
+            chrono::Utc::now(),
+        );
+        let err = tokio::time::timeout(Duration::from_secs(2), handler.handle(&job))
+            .await
+            .expect("job did not stall")
+            .unwrap_err();
+        assert_eq!(err.kind(), kernel::ErrorKind::Internal);
+        assert_eq!(next.erased().len(), 1);
+    }
 
     #[test]
     fn an_access_token_may_live_an_hour_at_most() {

@@ -32,6 +32,7 @@ pub struct UploadFile {
     authorizer: Arc<dyn Authorizer>,
     files: Arc<dyn FileRepository>,
     blobs: Arc<dyn BlobStore>,
+    jobs: Arc<dyn kernel::Jobs>,
     clock: Arc<dyn Clock>,
 }
 
@@ -41,6 +42,7 @@ impl UploadFile {
         authorizer: Arc<dyn Authorizer>,
         files: Arc<dyn FileRepository>,
         blobs: Arc<dyn BlobStore>,
+        jobs: Arc<dyn kernel::Jobs>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
@@ -48,8 +50,16 @@ impl UploadFile {
             authorizer,
             files,
             blobs,
+            jobs,
             clock,
         }
+    }
+
+    async fn retry_discard(&self, file: &File) -> Result<(), AppError> {
+        self.jobs.enqueue(crate::delete_content::removal_of(file)?).await.inspect_err(|err| {
+            tracing::error!(key = %file.blob_key(), error = ?err, "could not queue cleanup of an unreferenced blob");
+        })?;
+        Ok(())
     }
 
     pub async fn execute(
@@ -84,7 +94,10 @@ impl UploadFile {
         let _permit = match admission {
             Ok(Some(permit)) => permit,
             missed => {
-                self.blobs.delete(file.blob_key()).await?;
+                if let Err(storage) = self.blobs.delete(file.blob_key()).await {
+                    self.retry_discard(&file).await?;
+                    return Err(storage);
+                }
                 return Err(missed
                     .err()
                     .unwrap_or_else(|| files_domain::FileError::NotFound.into()));
@@ -92,12 +105,8 @@ impl UploadFile {
         };
         if let Err(err) = self.files.insert(&file).await {
             if FileInsertNotSaved::is_reported_by(&err) {
-                if let Err(cleanup) = self.blobs.delete(file.blob_key()).await {
-                    tracing::warn!(
-                        key = %file.blob_key(),
-                        error = ?cleanup,
-                        "could not remove the content of a file whose record was not saved"
-                    );
+                if self.blobs.delete(file.blob_key()).await.is_err() {
+                    self.retry_discard(&file).await?;
                 }
             } else {
                 tracing::warn!(
@@ -148,6 +157,7 @@ mod tests {
             authorizer,
             files,
             blobs.clone(),
+            Arc::new(kernel::testing::FakeJobs::new()),
             Arc::new(clock()),
         )
     }
@@ -169,6 +179,7 @@ mod tests {
             Arc::new(FakeAuthorizer::allow_all()),
             files.clone(),
             blobs.clone(),
+            Arc::new(kernel::testing::FakeJobs::new()),
             Arc::new(clock()),
         );
         let id = Uuid::now_v7();
@@ -317,6 +328,43 @@ mod tests {
         async fn some_of_owner(&self, _: OwnerId, _: u32) -> Result<Vec<File>, AppError> {
             Ok(Vec::new())
         }
+    }
+
+    #[tokio::test]
+    async fn queues_cleanup_if_compensating_delete_fails() {
+        use files_domain::BlobKey;
+        struct CannotDelete;
+        #[async_trait]
+        impl BlobStore for CannotDelete {
+            async fn put(&self, _: &BlobKey, _: Vec<u8>) -> Result<(), AppError> {
+                Ok(())
+            }
+            async fn get(&self, _: &BlobKey) -> Result<Option<Vec<u8>>, AppError> {
+                Ok(None)
+            }
+            async fn delete(&self, _: &BlobKey) -> Result<(), AppError> {
+                Err(AppError::internal("unavailable"))
+            }
+        }
+        let jobs = Arc::new(kernel::testing::FakeJobs::new());
+        let uploader = UploadFile::new(
+            Arc::new(Live),
+            Arc::new(FakeAuthorizer::allow_all()),
+            Arc::new(BrokenRepository::default()),
+            Arc::new(CannotDelete),
+            jobs.clone(),
+            Arc::new(clock()),
+        );
+        let err = uploader
+            .execute(&user(Uuid::now_v7()), input(None))
+            .await
+            .unwrap_err();
+        assert!(FileInsertNotSaved::is_reported_by(&err));
+        assert_eq!(jobs.enqueued().len(), 1);
+        assert_eq!(
+            jobs.enqueued()[0].kind(),
+            files_domain::jobs::DELETE_CONTENT
+        );
     }
 
     #[tokio::test]
