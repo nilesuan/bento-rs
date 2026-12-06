@@ -345,7 +345,8 @@ fn taken(kind: &str, name: &str) -> AppError {
 
 #[cfg(test)]
 mod tests {
-    use kernel::{Action, ModuleAccess, SystemClock};
+    use access_domain::ChangeLog;
+    use kernel::{Action, Author, ChangeFilter, ModuleAccess, PageRequest, SystemClock};
     use serde_json::json;
 
     use super::*;
@@ -574,6 +575,18 @@ mod tests {
         )
     }
 
+    /// Every change recorded, the newest first.
+    async fn records(harness: &Harness) -> Vec<Change> {
+        ChangeLog::list(
+            &harness.store,
+            &ChangeFilter::default(),
+            PageRequest::first(100).unwrap(),
+        )
+        .await
+        .unwrap()
+        .into_items()
+    }
+
     /// A rollback, or an older instance that starts during a rollout: the
     /// older build leaves the newer document as it is, and the newer one
     /// finds it as it left it.
@@ -585,10 +598,12 @@ mod tests {
         older().execute().await.unwrap();
         let upgrade = newer().execute().await.unwrap();
         assert_eq!(upgrade.updated, ["urn:bento::access:policy/ReportsRead"]);
+        let recorded = records(&harness).await;
 
         let rollback = older().execute().await.unwrap();
 
         assert!(rollback.is_empty(), "{rollback:?}");
+        assert_eq!(records(&harness).await, recorded, "it wrote nothing");
         assert!(
             rollback
                 .newer
@@ -635,6 +650,16 @@ mod tests {
         assert!(harness.policies_of("support").await.is_empty());
 
         assert_eq!(older().execute().await.unwrap().created, [policy]);
+        let recreated = &records(&harness).await[0];
+        assert_eq!(
+            (
+                recreated.by,
+                recreated.action.as_str(),
+                recreated.resource.as_str()
+            ),
+            (Author::System, "access:PutPolicy", policy),
+            "the recreation is recorded"
+        );
         assert_eq!(harness.policies_of("support").await, ["ReportsRead"]);
         assert_eq!(harness.policies_of("admin").await, ["AdministratorAccess"]);
         assert_eq!(newer().execute().await.unwrap().removed, [policy]);
@@ -650,6 +675,7 @@ mod tests {
             .execute()
             .await
             .unwrap();
+        let before = records(&harness).await.len();
 
         let unchanged = install(&harness, catalog_with(REPORTS_V1).at_revision(2))
             .execute()
@@ -657,6 +683,21 @@ mod tests {
             .unwrap();
 
         assert!(unchanged.is_empty(), "{unchanged:?}");
+        // A stamp is a write, recorded as the install's others are.
+        let recorded = records(&harness).await;
+        let stamps = &recorded[..recorded.len() - before];
+        assert!(
+            stamps
+                .iter()
+                .any(|change| change.action == "access:PutPolicy"
+                    && change.resource == "urn:bento::access:policy/ReportsRead"),
+            "{stamps:?}"
+        );
+        assert!(
+            stamps.iter().all(|change| change.by == Author::System
+                && ["access:PutRole", "access:PutPolicy"].contains(&change.action.as_str())),
+            "{stamps:?}"
+        );
         let stored =
             PolicyRepository::find(&harness.store, &PolicyName::parse("ReportsRead").unwrap())
                 .await

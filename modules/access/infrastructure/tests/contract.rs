@@ -1181,6 +1181,8 @@ async fn what_a_later_revision_of_the_built_ins_wrote_stays(store: &dyn AccessSt
     retired.sync_built_in(None, 2);
     older_role.sync_built_in(Some("Older staff."), 2);
 
+    let everything = ChangeFilter::default();
+    let before = recorded(store, &everything).await;
     for refused in [
         PolicyRepository::save(store, &older_policy, &change()).await,
         RoleRepository::save(store, &older_role, &change()).await,
@@ -1192,6 +1194,11 @@ async fn what_a_later_revision_of_the_built_ins_wrote_stays(store: &dyn AccessSt
             "access.changed_concurrently"
         );
     }
+    assert_eq!(
+        recorded(store, &everything).await,
+        before,
+        "a write that a later revision refused records nothing"
+    );
     let kept = PolicyRepository::find(store, newer.name())
         .await
         .expect("find")
