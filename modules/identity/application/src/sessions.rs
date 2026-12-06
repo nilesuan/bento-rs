@@ -29,7 +29,8 @@ pub const MAX_REFRESH_TOKEN_TTL: TimeDelta = TimeDelta::days(3650);
 /// request that raced the revocation, and clocks that differ a little.
 pub(crate) const REVOCATION_TTL: TimeDelta = TimeDelta::seconds(60 * 60 + 60);
 
-/// How long tokens live. `server` reads them from the configuration.
+/// How long tokens live, and are kept once they stop working. `server`
+/// reads them from the configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionSettings {
     /// How long an access token works, unless its session ends, its client
@@ -41,6 +42,12 @@ pub struct SessionSettings {
     /// How long a session lasts without being used. At most
     /// [`MAX_REFRESH_TOKEN_TTL`].
     pub refresh_token_ttl: TimeDelta,
+    /// How long a refresh token, an email link's token or a client secret
+    /// is kept once it stopped working, before [`DeleteExpiredTokens`]
+    /// deletes it (ADR 0039).
+    ///
+    /// [`DeleteExpiredTokens`]: crate::DeleteExpiredTokens
+    pub token_retention: TimeDelta,
 }
 
 impl Default for SessionSettings {
@@ -48,6 +55,7 @@ impl Default for SessionSettings {
         Self {
             access_token_ttl: TimeDelta::minutes(15),
             refresh_token_ttl: TimeDelta::days(30),
+            token_retention: TimeDelta::days(30),
         }
     }
 }

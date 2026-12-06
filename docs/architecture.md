@@ -195,7 +195,7 @@ sequenceDiagram
 
 ### Who is calling
 
-- **Signing in** returns an access token and a refresh token. The access token is a JWT (HS256) that lives 15 minutes and carries the user's id and its session's, so checking it needs no database query: its signature, its expiry, and one Redis command that asks whether its session has ended, which refuses it at once ([ADR 0026](adr/0026-revoke-access-tokens.md)). The refresh token is a random secret, stored only as a SHA-256 hash, that buys a new pair once: using it again revokes the whole session ([ADR 0008](adr/0008-identity-module.md)).
+- **Signing in** returns an access token and a refresh token. The access token is a JWT (HS256) that lives 15 minutes and carries the user's id and its session's, so checking it needs no database query: its signature, its expiry, and one Redis command that asks whether its session has ended, which refuses it at once ([ADR 0026](adr/0026-revoke-access-tokens.md)). The refresh token is a random secret, stored only as a SHA-256 hash, that buys a new pair once: using it again revokes the whole session ([ADR 0008](adr/0008-identity-module.md)), until the token is deleted, `AUTH_TOKEN_RETENTION_DAYS` after it expired ([Data](#data)).
 - **Or an identity provider keeps the accounts** (`AUTH_PROVIDER=oidc`): clients sign in with Firebase, Auth0, Cognito, Entra ID, Okta, Keycloak or another OpenID Connect provider, and send its token. Identity checks the token against the provider's published keys, which it caches, and finds the user linked to the token's issuer and subject, creating the user on their first call. Users are never linked by email address. The account flows answer 404 `identity.provider_managed` ([ADR 0015](adr/0015-identity-providers.md), [guide](guides/use-an-identity-provider.md)).
 - **Programs sign in as service accounts**, with OAuth 2.0's client credentials grant ([ADR 0025](adr/0025-service-accounts.md), [guide](guides/call-the-api-from-another-service.md)).
   - At `POST /api/v1/auth/token`, a service account trades its id and a client secret for an access token of the usual kind, whose `sub` and `client_id` name it. There is no refresh token.
@@ -341,6 +341,7 @@ The notifications module offers `notifications_contracts::Notifier`, which other
 - A failed delivery is retried after 1, 2, 4, 8 minutes, up to 5 attempts, then marked failed. A refusal fails at once: an SMTP 5xx reply, an HTTP 4xx other than 408, 420, 425 and 429, or a recipient that Mailchimp rejects. The reason is kept in `last_error`.
 - Each batch is claimed with `FOR UPDATE SKIP LOCKED` and a 5-minute lease, so several instances can run workers side by side, and a notification held by a worker that crashed is retried when its lease ends.
 - Delivery is at least once: a crash between sending and recording can send an email twice.
+- An email sent or given up on is deleted `MAIL_RETENTION_DAYS` later (30 by default), with its address ([Data](#data)). A pending one is kept however old.
 
 Email goes out through SMTP (`MAIL_TRANSPORT=smtp`), which is Mailpit in development (`docker compose up -d`, inbox at <http://localhost:8025>). It can also go through a provider's HTTP API (`mailgun`, `mailchimp`, `sendgrid`, `postmark` or `resend`, with `MAIL_API_KEY`), or be left unsent, with its recipient and subject in the log (`log`). Every transport sends the same emails and sorts failures by the same rule ([ADR 0016](adr/0016-email-providers.md), [guide](guides/send-email.md)). A notification has a channel (`Message::Email` today); SMS or push is a new channel, a sender port and an adapter ([ADR 0010](adr/0010-notifications-module.md)).
 
@@ -352,7 +353,7 @@ Work that can wait, or that must outlast a failure of what it calls, is a job ([
 - **A claim is a try, and a lease.** The job is due again when the lease runs out, so the job of a worker that stops runs again, and that try counts.
 - **At least once.** A job can run twice: when it is queued twice, or when a worker finishes after its lease ran out. Handlers are idempotent. A job's id is the same on every try, for use as an idempotency key. Order is best effort.
 - **The error decides.** An `Internal` error (an outage, a timeout, a panic) is tried again: 15 seconds later, then twice as long after each failure, up to an hour, each wait cut by up to half (jitter), up to the kind's number of tries (10 by default). Any other error kills the job at once.
-- **Dead jobs are kept** in `jobs.dead_jobs` (the dead-letter queue), with their payload, tries and last error, until an admin retries or deletes them (`/api/v1/jobs/dead`). Retrying queues the same job, with all its tries ahead of it.
+- **Dead jobs are kept** in `jobs.dead_jobs` (the dead-letter queue), with their payload, tries and last error, until an admin retries or deletes them (`/api/v1/jobs/dead`), or for `JOBS_DEAD_RETENTION_DAYS` (90 by default), after which they are deleted ([Data](#data)). Retrying queues the same job, with all its tries ahead of it.
 - **Each try is a trace of its own**, a consumer span `job <kind>` linked to the trace that queued the job, and its duration is recorded in `jobs.try.duration`.
 
 ## Files
@@ -376,7 +377,8 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 - `src/graphql.rs` merges each module's query and mutation objects into one schema (`MergedObject`).
 - `src/jobs.rs` holds `TracedJobs`, the `kernel::Jobs` that every module gets, and the `Worker` that runs their jobs.
 - `src/worker.rs` delivers queued notifications in the background.
-- `src/main.rs` reads configuration, picks the email transport, the file storage and the job queue, connects every module to its database and cache, migrates, then serves (`bento`), runs only the background workers (`bento work`), only migrates (`bento migrate`), gives a user a role (`bento grant-role <email> <role>`), or attaches a policy to a role or detaches it (`bento attach-policy <role> <policy>`, `bento detach-policy <role> <policy>`).
+- `src/retention.rs` holds the `Sweeper`, which deletes what the modules keep past its retention period ([Data](#data)).
+- `src/main.rs` reads configuration, picks the email transport, the file storage and the job queue, connects every module to its database and cache, migrates, then serves (`bento`), runs only the background workers (`bento work`: jobs, the email outbox and the sweep of old rows), only migrates (`bento migrate`), gives a user a role (`bento grant-role <email> <role>`), or attaches a policy to a role or detaches it (`bento attach-policy <role> <policy>`, `bento detach-policy <role> <policy>`).
 
 ## Data
 
@@ -388,6 +390,16 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 - **Lists seek, never skip.** A list is ordered by a unique key, its time and then its id, and an index in that order lets Postgres go straight to the cursor (`(customer_id, placed_at, id)` for a customer's orders). `platform::database::push_page` writes the condition, the order and the limit ([Lists](#lists)).
 - **Identity stores hashes.** Passwords use Argon2id; refresh and email-link tokens use SHA-256. The notifications outbox keeps an email's body, which may hold a verification or reset link, until the email is sent or given up on, and then empties it. Anyone who can read a pending email's body can use its link.
 - **File contents are not in Postgres.** They are in the blob store (`FILES_STORAGE`); the files table holds each file's key into it.
+- **What stopped being needed is deleted after a retention period** ([ADR 0039](adr/0039-delete-rows-past-their-retention-period.md)). Each module deletes its own rows, through a use case that only the system runs, and the `Sweeper` (`server/src/retention.rs`), a background worker, runs them as each instance starts and every hour:
+
+  | Rows | Deleted once this long has passed | Since |
+  | --- | --- | --- |
+  | Refresh tokens and email links' tokens, used or not | `AUTH_TOKEN_RETENTION_DAYS` (30) | they expired |
+  | Client secrets | `AUTH_TOKEN_RETENTION_DAYS` (30) | they expired or were revoked |
+  | Emails sent or given up on | `MAIL_RETENTION_DAYS` (30) | the last try |
+  | Dead jobs | `JOBS_DEAD_RETENTION_DAYS` (90) | they died |
+
+  Each use case deletes up to 1000 rows that no other instance holds (`FOR UPDATE SKIP LOCKED`), and the sweeper runs it again while its batch is full, so instances share a backlog and never wait for each other. It logs how many rows it deleted from each table, never what they held. A reused refresh token is caught until its row is deleted; after that it is refused as unknown, without ending its session. Users, orders, files, credentials, rollouts and grants are kept until someone deletes them.
 
 ## Databases and caches per module
 
@@ -589,6 +601,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `AUTH_JWT_ISSUER` | `bento` | The `iss` claim of access tokens |
 | `AUTH_ACCESS_TOKEN_TTL_SECS` | `900` | Access-token lifetime, at most `3600`, which is how long a revocation is kept ([ADR 0026](adr/0026-revoke-access-tokens.md)) |
 | `AUTH_REFRESH_TOKEN_TTL_SECS` | `2592000` | How long a session lasts unused (30 days); at most 315360000, ten years, or the server does not start |
+| `AUTH_TOKEN_RETENTION_DAYS` | `30` | How long a refresh token or an email link's token is kept once it expired, and a client secret once it expired or was revoked, in days from 1 to 3650. A reused refresh token, or a sign-out with an old one, ends its session only until then ([Data](#data)) |
 | `AUTH_OIDC_ISSUER` | required for `oidc` | The identity provider, exactly as its tokens' `iss` says. Its discovery document is `<issuer>/.well-known/openid-configuration` |
 | `AUTH_OIDC_AUDIENCE` | required for `oidc` | This API, as the provider knows it: what a token's audience must hold |
 | `AUTH_OIDC_AUDIENCE_CLAIM`, `AUTH_OIDC_SUBJECT_CLAIM`, `AUTH_OIDC_EMAIL_CLAIM`, `AUTH_OIDC_EMAIL_VERIFIED_CLAIM`, `AUTH_OIDC_NAME_CLAIM` | `aud`, `sub`, `email`, `email_verified`, `name` | The claims of the provider's tokens that hold the audience, the user, their email address, whether it is verified, and their name: `client_id` for Cognito's access tokens, `oid` for Entra ID, `uid` for Okta |
@@ -600,6 +613,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `MAIL_MAILGUN_DOMAIN` | required for `mailgun` | The sending domain set up at Mailgun |
 | `MAIL_POSTMARK_STREAM` | `outbound` | Postmark's message stream |
 | `MAIL_FROM` | `no-reply@example.com` | The sender, such as `Shop <no-reply@shop.example>`, on a domain the provider has verified |
+| `MAIL_RETENTION_DAYS` | `30` | How long an email is kept, with its address, once it was sent or given up on, in days from 1 to 3650 |
 | `FILES_STORAGE` | `local` | Where file contents are kept: `local` (a directory) or `s3` |
 | `FILES_LOCAL_DIR` | `data/files` | The directory, for `local`. `serve` and `work` create it at startup if it is missing, and do not start unless they can write in it; the other commands neither create it nor write in it (the Docker image uses `/data/files`: mount a volume there). With more than one instance, it must be shared |
 | `FILES_S3_BUCKET` | required for `s3` | The bucket |
@@ -607,13 +621,14 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `FILES_S3_ENDPOINT` | unset (AWS) | A service other than AWS that speaks the S3 API: `http://localhost:9090` for the S3Mock of `docker-compose.yml`, or MinIO, Garage, R2 |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | unset | Credentials and region for `s3` and `sqs`, read as the AWS SDKs read them. Unset on AWS, the instance, task or pod role is used |
 | `FILES_MAX_BYTES` | `10485760` | The largest upload, in bytes (10 MiB). Uploads are held in memory while they are stored |
-| `APP_RUN_WORKERS` | `true` | Whether `bento serve` also runs the background workers: the jobs and the email outbox. `false` where `bento work` runs them apart |
+| `APP_RUN_WORKERS` | `true` | Whether `bento serve` also runs the background workers: the jobs, the email outbox and the sweep of old rows. `false` where `bento work` runs them apart |
 | `JOBS_CONCURRENCY` | `8` | How many jobs each instance runs at once |
 | `JOBS_QUEUE` | `postgres` | Where jobs wait for a worker: `postgres`, the jobs module's database, `sqs` or `rabbitmq` ([guide](guides/run-work-in-the-background.md#choosing-the-queue)). Dead jobs stay in Postgres |
 | `JOBS_SQS_QUEUE_URL` | required for `sqs` | The URL of an SQS standard queue (FIFO queues cannot delay one message): `http://localhost:9324/000000000000/bento-jobs` for the ElasticMQ of `docker-compose.yml` |
 | `AWS_ENDPOINT_URL_SQS` | unset (AWS) | A service other than AWS that speaks the SQS API: `http://localhost:9324` for ElasticMQ, or LocalStack |
 | `JOBS_RABBITMQ_URL` | required for `rabbitmq` | The broker, `amqp://` or `amqps://`, whose path is the virtual host: `amqp://bento:bento@localhost:5672` for the RabbitMQ of `docker-compose.yml`. It usually holds a password, so it is never logged |
 | `JOBS_RABBITMQ_QUEUE` | `bento-jobs` | The quorum queue that jobs wait in, which `serve` and `work` declare as they start if it does not exist |
+| `JOBS_DEAD_RETENTION_DAYS` | `90` | How long a dead job waits for an admin to retry or delete it before it is deleted, in days from 1 to 3650 |
 | `CACHE_URL` | unset (memory) | The central cache server: `redis://host:6379/0`, or `rediss://` for TLS, which any server reached over a network should use, since `redis://` sends its password and entries in clear. It also keeps the list of revoked access tokens, unless `IDENTITY_CACHE_URL` names another: required with more than one instance, and best set to `maxmemory-policy noeviction` |
 | `CACHE_READ_URL` | unset | A replica of it, to read from |
 | `<MODULE>_DATABASE_URL`, `<MODULE>_DATABASE_READ_URL`, `<MODULE>_CACHE_URL`, `<MODULE>_CACHE_READ_URL` | unset | A module's own database, replica, cache and cache replica, for it alone: `FILES_DATABASE_URL` ([above](#databases-and-caches-per-module)) |
@@ -634,7 +649,6 @@ These are deliberate gaps, each a good first decision record and pull request:
 - Passwords and an identity provider together, or more than one provider (one or the other today), copying profile changes from a provider, multi-factor authentication without one, account lockout, and changing an email address.
 - Service accounts that sign in without a shared secret, with `private_key_jwt`, mutual TLS or workload identity federation; and behind an identity provider, its machine-to-machine tokens as principals.
 - SMS and push notifications (the channel and sender ports are ready for them), email templates in HTML, and bounces that providers report after sending, through their webhooks.
-- Deleting old rows: expired tokens and delivered notifications are kept for now, and dead jobs until an admin deletes them.
 - Asynchronous integration events between modules.
 - Other brokers for jobs, such as Azure Service Bus or NATS JetStream: each is an adapter of `JobQueue` that passes its contract. Jobs that recur on a schedule, a job's progress, and cancelling a job in flight.
 - An OpenAPI document for the REST API.
