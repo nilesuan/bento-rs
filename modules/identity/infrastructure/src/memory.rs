@@ -116,6 +116,39 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
         }
         Ok(sessions)
     }
+
+    async fn delete_expired(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+        let mut tokens = lock(&self.tokens);
+        let expired = first_expired(
+            tokens
+                .values()
+                .map(|token| (token.expires_at(), *token.hash())),
+            before,
+            limit,
+        );
+        for hash in &expired {
+            tokens.remove(hash);
+        }
+        Ok(expired.len() as u64)
+    }
+}
+
+/// The keys of up to `limit` of `entries`, each an expiry and a key, that
+/// expired before `before`, those that expired first first.
+fn first_expired<K>(
+    entries: impl Iterator<Item = (DateTime<Utc>, K)>,
+    before: DateTime<Utc>,
+    limit: u32,
+) -> Vec<K> {
+    let mut expired: Vec<_> = entries
+        .filter(|(expires_at, _)| *expires_at < before)
+        .collect();
+    expired.sort_by_key(|(expires_at, _)| *expires_at);
+    expired
+        .into_iter()
+        .take(limit as usize)
+        .map(|(_, key)| key)
+        .collect()
 }
 
 /// [`OneTimeTokenRepository`] kept in memory.
@@ -212,6 +245,21 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
                 token.mark_used(at);
             });
         Ok(())
+    }
+
+    async fn delete_expired(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+        let mut tokens = lock(&self.tokens);
+        let expired = first_expired(
+            tokens
+                .values()
+                .map(|token| (token.expires_at(), *token.hash())),
+            before,
+            limit,
+        );
+        for hash in &expired {
+            tokens.remove(hash);
+        }
+        Ok(expired.len() as u64)
     }
 }
 
