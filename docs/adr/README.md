@@ -33,7 +33,7 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted |
 | [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted |
 | [0014](0014-independent-modules.md) | Keep modules independent: only the server connects them | accepted |
-| [0015](0015-identity-providers.md) | Let an identity provider keep the accounts, over OpenID Connect | accepted |
+| [0015](0015-identity-providers.md) | Let an identity provider keep the accounts, over OpenID Connect | accepted; amended by 0043 |
 | [0016](0016-email-providers.md) | Send email through a provider's HTTP API, or over SMTP | accepted |
 | [0017](0017-observability.md) | Record with `tracing`, export over OpenTelemetry, and report errors to Sentry | accepted |
 | [0018](0018-keyset-pagination.md) | Page lists by keyset, with opaque cursors | accepted |
@@ -59,3 +59,4 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0039](0039-delete-rows-past-their-retention-period.md) | Delete what the modules keep once its retention period has passed, a batch at a time, from each module's own use case | accepted; amended by 0042 |
 | [0041](0041-record-changes-to-who-may-do-what.md) | Record each change to who may do what, with its author, in the module's schema and the change's transaction | accepted |
 | [0042](0042-erase-a-user-in-every-module.md) | Erase a deleted user in every module, through a port each module implements and one job that runs them all | accepted |
+| [0043](0043-only-confirmed-provider-addresses.md) | Use only the addresses a provider says it has confirmed, unless the operator vouches for every address it sends | accepted |

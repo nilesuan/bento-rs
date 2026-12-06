@@ -8,6 +8,18 @@ use uuid::Uuid;
 
 use crate::ProviderPorts;
 
+/// What `server` reads from the configuration when an identity provider
+/// keeps the accounts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProviderSettings {
+    /// The provider confirms every address it puts in a token
+    /// (`AUTH_OIDC_EMAIL_ALWAYS_VERIFIED`), so a token that does not say
+    /// whether its address is confirmed counts as confirmed. Off by
+    /// default: such a token is refused, as one that says no is. A token
+    /// that says no is refused either way.
+    pub email_always_verified: bool,
+}
+
 /// How [`Authenticate`](crate::Authenticate) reads an identity provider's
 /// tokens: a token names one of the provider's users, and each of them has
 /// an account here, made the first time they call.
@@ -17,15 +29,17 @@ pub(crate) struct ProviderSignIn {
     identities: Arc<dyn ExternalIdentityRepository>,
     accounts: Arc<dyn UserAccounts>,
     clock: Arc<dyn Clock>,
+    settings: ProviderSettings,
 }
 
 impl ProviderSignIn {
-    pub(crate) fn new(ports: &ProviderPorts) -> Self {
+    pub(crate) fn new(ports: &ProviderPorts, settings: ProviderSettings) -> Self {
         Self {
             tokens: ports.tokens.clone(),
             identities: ports.identities.clone(),
             accounts: ports.accounts.clone(),
             clock: ports.clock.clone(),
+            settings,
         }
     }
 
@@ -56,11 +70,24 @@ impl ProviderSignIn {
             .map(str::trim)
             .filter(|email| !email.is_empty())
             .ok_or(IdentityError::EmailRequired)?;
-        // An address the provider says it has not confirmed could be
-        // anyone's. One it says nothing about is taken as it comes: some
-        // providers, such as Entra ID, leave the claim out and set
-        // addresses themselves (see the guide).
-        if claims.email_verified == Some(false) {
+        // An address the provider has not confirmed could be anyone's, and
+        // so could one it says nothing about, unless the operator says that
+        // it confirms every address it sends (see the guide).
+        let confirmed = match claims.email_verified {
+            Some(verified) => verified,
+            None if self.settings.email_always_verified => true,
+            None => {
+                // The caller cannot fix this one: the configuration can.
+                tracing::warn!(
+                    issuer = %claims.identity.issuer,
+                    "refused a new user of the identity provider, whose token does not say \
+                     whether their address is confirmed: see AUTH_OIDC_EMAIL_VERIFIED_CLAIM \
+                     and AUTH_OIDC_EMAIL_ALWAYS_VERIFIED"
+                );
+                false
+            }
+        };
+        if !confirmed {
             return Err(IdentityError::EmailUnverified.into());
         }
         let name = claims
@@ -95,7 +122,10 @@ mod tests {
     use identity_domain::{ExternalIdentity, ExternalIdentityRepository};
     use kernel::ErrorKind;
 
-    use crate::testing::{ProviderHarness, provider_claims};
+    use crate::{
+        ProviderSettings,
+        testing::{ProviderHarness, provider_claims},
+    };
 
     #[tokio::test]
     async fn a_user_of_the_provider_gets_an_account_when_they_first_call() {
@@ -210,19 +240,47 @@ mod tests {
         let mut unconfirmed = provider_claims("ada");
         unconfirmed.email_verified = Some(false);
         let mut silent = provider_claims("bob");
-        silent.email = Some("bob@example.com".to_owned());
         silent.email_verified = None;
 
+        for claims in [unconfirmed, silent] {
+            let err = harness
+                .authenticate(&harness.tokens.issue(claims))
+                .await
+                .unwrap_err();
+
+            assert_eq!(err.code(), "identity.email_unverified");
+            assert_eq!(err.kind(), ErrorKind::Forbidden);
+        }
+        assert!(
+            harness.users.all().is_empty(),
+            "a token that does not say is refused, as one that says no is"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_said_to_confirm_every_address_is_trusted_when_its_token_does_not_say() {
+        let harness = ProviderHarness::with_settings(ProviderSettings {
+            email_always_verified: true,
+        });
+        let mut silent = provider_claims("ada");
+        silent.email_verified = None;
+        let mut unconfirmed = provider_claims("bob");
+        unconfirmed.email_verified = Some(false);
+
+        let ada = harness.authenticate(&harness.tokens.issue(silent)).await;
         let err = harness
             .authenticate(&harness.tokens.issue(unconfirmed))
             .await
             .unwrap_err();
-        let bob = harness.authenticate(&harness.tokens.issue(silent)).await;
 
-        assert_eq!(err.code(), "identity.email_unverified");
-        assert_eq!(err.kind(), ErrorKind::Forbidden);
-        assert!(bob.is_ok(), "a provider that does not say is trusted");
+        assert!(ada.is_ok(), "{ada:?}");
+        assert_eq!(
+            err.code(),
+            "identity.email_unverified",
+            "a token that says no is still refused"
+        );
         assert_eq!(harness.users.all().len(), 1);
+        assert_eq!(harness.users.all()[0].email, "ada@example.com");
     }
 
     #[tokio::test]

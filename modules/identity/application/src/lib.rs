@@ -65,6 +65,7 @@ pub use list_changes::ListChanges;
 pub use list_client_secrets::ListClientSecrets;
 pub use list_service_accounts::ListServiceAccounts;
 pub use password_reset::{RequestPasswordReset, ResetPassword, ResetPasswordInput};
+pub use provider::ProviderSettings;
 pub use refresh_session::RefreshSession;
 pub use revoke_client_secret::RevokeClientSecret;
 pub use service_account_view::{
@@ -141,11 +142,11 @@ impl IdentityUseCases {
 
     /// An identity provider keeps the accounts: it signs people up and in,
     /// and callers send its tokens. Each of its users gets an account here
-    /// the first time they call. The account flows answer
-    /// `identity.provider_managed`.
-    pub fn with_provider(ports: &ProviderPorts) -> Self {
+    /// the first time they call, if the provider has confirmed their
+    /// address. The account flows answer `identity.provider_managed`.
+    pub fn with_provider(ports: &ProviderPorts, settings: ProviderSettings) -> Self {
         Self {
-            authenticate: Authenticate::with_provider(ports),
+            authenticate: Authenticate::with_provider(ports, settings),
             accounts: None,
             service_accounts: None,
             delete_expired_tokens: None,
