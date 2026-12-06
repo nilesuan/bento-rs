@@ -276,15 +276,8 @@ No route reads an `Idempotency-Key` header.
 
 - Branch on `code` or `extensions.reason`, never on the message, which may change.
 - GraphQL errors come in a 200 response, without `WWW-Authenticate`. Those raised before any resolver runs (parsing, validation, depth, complexity) have no extensions.
+- Every error status that the server's routes and middleware give comes with a problem, but for two answers: the token endpoint's own errors, which are OAuth's, and the readiness probe's 503, as `application/json`: `{"status":"unavailable"}` when a database does not answer, and, since #44, `{"status":"stopping"}` from SIGTERM on. Since #40, an unknown path (404 `request.unknown_route`), a wrong method (405 `request.method_not_allowed`, with `Allow`) and the timeout (503 `request.timeout`) are problems too, where their bodies were empty. A wrong method at the token endpoint is not a token request, so it gets the 405 problem, not an OAuth error. Since #20, a `POST /graphql` body that is not a GraphQL request gets a 422 problem. A request that hyper, the HTTP library, cannot parse, such as one whose headers are too large, gets its own 400, 414 or 431, with no body.
 - Correlation: the `x-request-id` of every response ([telemetry](../architecture.md#telemetry)).
-
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:69a4e4d2e68c70dfcba466cc1ac9d147c445ad4cd8d2341ec25eadd16e7dfb55 -->
-
-REST errors normally use problem details. If a database check fails, `GET /health/ready` returns 503 with `{"status":"unavailable"}` as ordinary JSON (`application/json`), and since #44, from SIGTERM on, 503 with `{"status":"stopping"}`, the same way. OAuth token errors keep their own format. Since #40, an unknown path (404 `request.unknown_route`), a wrong method (405 `request.method_not_allowed`, with `Allow`) and the timeout (503 `request.timeout`) return problem details, where their bodies were previously empty. A wrong method at the token endpoint is not a token request, so it gets the 405 problem, not an OAuth error. Since #20, a `POST /graphql` body that is not a GraphQL request gets a 422 problem.
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 | Error or failure | Meaning | Client action | Retry conditions |
 |---|---|---|---|
