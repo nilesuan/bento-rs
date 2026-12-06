@@ -146,7 +146,7 @@ There are no customers. A project made from the template inherits each issue abo
 
 Four behaviours to plan for in operations ([runbook](runbook.md)):
 - with `AUTH_PROVIDER=oidc`, `bento serve` does not start while the provider's keys cannot be fetched, so a provider outage also blocks new API instances. Since #45, `bento work` and the commands that repair access start without the provider;
-- with a cache server for the identity module (`IDENTITY_CACHE_URL`, or `CACHE_URL`), every request with an access token fails with 500 while it does not answer, and since #42 so do signing in, signing up, asking for an emailed link and asking for a token, unless their limits are set to `0`;
+- with a cache server for the identity module (`IDENTITY_CACHE_URL`, or `CACHE_URL`), every request with an access token fails with 500 while it does not answer, and since #42 so do signing in, signing up, asking for an emailed link and asking for a token, unless their limits are set to `0`, though over GraphQL signing in, signing up and asking for a reset answer HTTP 200 with an `INTERNAL_SERVER_ERROR` error;
 - with RabbitMQ, a job held longer than the broker's consumer timeout returns to the queue ([guide](../guides/run-work-in-the-background.md#rabbitmq));
 - with `FILES_STORAGE=local`, `serve` and `work` do not start while they cannot write in `FILES_LOCAL_DIR`, such as in a read-only container without a volume ([guide](../guides/run-the-image.md#2-run-it-with-docker)).
 
