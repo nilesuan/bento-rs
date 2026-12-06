@@ -50,6 +50,11 @@ pub enum OrderStatus {
     Cancelled,
 }
 
+/// The largest total an order may have, in cents: 2,147,483,647, the
+/// largest `Int` that GraphQL allows (32 bits), so that `totalCents` can
+/// always be sent.
+pub const MAX_TOTAL_CENTS: i64 = i32::MAX as i64;
+
 /// An order. Fields are private so every `Order` is valid: create one with
 /// [`Order::place`], change it through its methods.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +68,8 @@ pub struct Order {
 }
 
 impl Order {
-    /// Places an order. The total is in cents and must be positive.
+    /// Places an order. The total is in cents, positive and at most
+    /// [`MAX_TOTAL_CENTS`].
     pub fn place(
         customer_id: CustomerId,
         total_cents: i64,
@@ -71,6 +77,9 @@ impl Order {
     ) -> Result<Self, OrderError> {
         if total_cents <= 0 {
             return Err(OrderError::InvalidTotal);
+        }
+        if total_cents > MAX_TOTAL_CENTS {
+            return Err(OrderError::TotalTooLarge);
         }
         Ok(Self {
             id: OrderId::generate(),
@@ -165,6 +174,19 @@ mod tests {
             assert_eq!(
                 Order::place(customer(), total, now()),
                 Err(OrderError::InvalidTotal)
+            );
+        }
+    }
+
+    #[test]
+    fn the_total_fits_in_graphqls_int() {
+        let largest = Order::place(customer(), 2_147_483_647, now()).unwrap();
+
+        assert_eq!(largest.total_cents(), MAX_TOTAL_CENTS);
+        for total in [MAX_TOTAL_CENTS + 1, i64::MAX] {
+            assert_eq!(
+                Order::place(customer(), total, now()),
+                Err(OrderError::TotalTooLarge)
             );
         }
     }

@@ -612,6 +612,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `AUTH_OIDC_ISSUER` | required for `oidc` | The identity provider, exactly as its tokens' `iss` says. Its discovery document is `<issuer>/.well-known/openid-configuration` |
 | `AUTH_OIDC_AUDIENCE` | required for `oidc` | This API, as the provider knows it: what a token's audience must hold |
 | `AUTH_OIDC_AUDIENCE_CLAIM`, `AUTH_OIDC_SUBJECT_CLAIM`, `AUTH_OIDC_EMAIL_CLAIM`, `AUTH_OIDC_EMAIL_VERIFIED_CLAIM`, `AUTH_OIDC_NAME_CLAIM` | `aud`, `sub`, `email`, `email_verified`, `name` | The claims of the provider's tokens that hold the audience, the user, their email address, whether it is verified, and their name: `client_id` for Cognito's access tokens, `oid` for Entra ID, `uid` for Okta |
+| `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED` | `false` | A new user's token must say that their address is confirmed, or it is refused (`identity.email_unverified`). `true` says the provider confirms every address it sends, so a token without the claim counts as confirmed; one that says `false` is still refused. Set it only when the provider's documentation says so ([guide](guides/use-an-identity-provider.md#users-and-their-identities)) |
 | `AUTH_OIDC_JWKS_URL` | from discovery | Where the provider's keys are, for a provider without a discovery document |
 | `MAIL_TRANSPORT` | `smtp` | How email leaves: `smtp`; a provider's API, `mailgun`, `mailchimp` (Mailchimp Transactional), `sendgrid`, `postmark` or `resend`; or `log`, to log each email's recipient and subject instead of sending it ([guide](guides/send-email.md)) |
 | `MAIL_SMTP_URL` | `smtp://localhost:1025` | The SMTP server (Mailpit in development); `smtps://user:password@host:465` for a provider |
@@ -627,7 +628,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `FILES_S3_PREFIX` | empty | Put in front of every key, such as `uploads/` |
 | `FILES_S3_ENDPOINT` | unset (AWS) | A service other than AWS that speaks the S3 API: `http://localhost:9090` for the S3Mock of `docker-compose.yml`, or MinIO, Garage, R2 |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | unset | Credentials and region for `s3` and `sqs`, read as the AWS SDKs read them. Unset on AWS, the instance, task or pod role is used |
-| `FILES_MAX_BYTES` | `10485760` | The largest upload, in bytes (10 MiB). Uploads are held in memory while they are stored |
+| `FILES_MAX_BYTES` | `10485760` | The largest upload, in bytes (10 MiB). Uploads are held in memory while they are stored. At most 2147483647, 2 GiB less one byte, or the server does not start: GraphQL sends a file's `sizeBytes` as an `Int`, which holds 32 bits |
 | `APP_RUN_WORKERS` | `true` | Whether `bento serve` also runs the background workers: the jobs, the email outbox and the sweep of old rows. `false` where `bento work` runs them apart |
 | `JOBS_CONCURRENCY` | `8` | How many jobs each instance runs at once |
 | `APP_HEALTH_PORT` | unset | The port (1–65535), on `APP_HOST`, where `bento work` answers `/health/live` and `/health/ready`, and nothing else. Unset, it listens on nothing. `bento serve` answers its probes on `APP_PORT`, and ignores it |

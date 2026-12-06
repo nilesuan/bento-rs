@@ -12,10 +12,13 @@ use axum::{
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use http_body_util::BodyExt;
+use identity_application::ProviderSettings;
 use identity_infrastructure::testing::FakeProvider;
 use kernel::{Actor, Clock, NewJob, SystemClock};
 use notifications_domain::Email;
 use notifications_infrastructure::InMemoryMailbox;
+use orders_domain::{CustomerId, Order, OrderId, OrderRepository, OrderStatus};
+use orders_infrastructure::InMemoryOrderRepository;
 use serde_json::{Value, json};
 use server::{App, ClientIp, Health, Modules, Settings, Sweeper, Swept, Worker};
 use tokio::sync::watch;
@@ -40,6 +43,7 @@ pub struct TestApp {
     /// What the probes answer, as the process keeps it.
     health: Health,
     mailbox: InMemoryMailbox,
+    orders: Arc<InMemoryOrderRepository>,
     /// Every email delivered so far, oldest first.
     sent: Mutex<Vec<Email>>,
     clock: Arc<TestClock>,
@@ -145,6 +149,15 @@ impl TestApp {
         Self::with_settings(&Settings::for_tests().with_provider(provider.settings())).await
     }
 
+    /// The app, with `provider` keeping the accounts, and its tokens
+    /// trusted as `sign_in` says.
+    pub async fn with_provider_trusted(provider: &FakeProvider, sign_in: ProviderSettings) -> Self {
+        Self::with_settings(
+            &Settings::for_tests().with_provider_trusted(provider.settings(), sign_in),
+        )
+        .await
+    }
+
     /// The app, letting web apps on `origins` call it from a browser.
     pub async fn with_cors(origins: &[&str]) -> Self {
         Self::with_request_timeout_and_cors(Duration::from_secs(30), origins).await
@@ -173,9 +186,15 @@ impl TestApp {
     ) -> Self {
         let mailbox = InMemoryMailbox::default();
         let clock = Arc::new(TestClock::default());
-        let modules = Modules::in_memory_with(settings, Arc::new(mailbox.clone()), clock.clone())
-            .await
-            .expect("the modules start");
+        let orders = Arc::new(InMemoryOrderRepository::default());
+        let modules = Modules::in_memory_with_orders(
+            settings,
+            Arc::new(mailbox.clone()),
+            clock.clone(),
+            orders.clone(),
+        )
+        .await
+        .expect("the modules start");
         let health = Health::default();
         let router = App {
             modules: modules.clone(),
@@ -191,6 +210,7 @@ impl TestApp {
             modules,
             health,
             mailbox,
+            orders,
             sent: Mutex::default(),
             clock,
         }
@@ -201,6 +221,21 @@ impl TestApp {
     /// when the server stops accepting connections.
     pub fn begin_stopping(&self) {
         self.health.stop();
+    }
+
+    /// Seed an order as if it were stored before totals were bounded.
+    pub async fn seed_order(&self, customer: &TestUser, total_cents: i64) -> Uuid {
+        let id = OrderId::generate();
+        let order = Order::restore(
+            id,
+            CustomerId::from_uuid(customer.uuid()),
+            total_cents,
+            OrderStatus::Placed,
+            self.clock.now(),
+            None,
+        );
+        self.orders.insert(&order).await.expect("seed order");
+        id.as_uuid()
     }
 
     /// Moves the app's clock `by` further into the future. Access tokens

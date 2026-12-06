@@ -1,8 +1,11 @@
-use async_graphql::{Context, Object, Result, connection::Connection};
+use async_graphql::{Context, Object, Result};
 use files_application::FilesUseCases;
 use kernel::ErrorKind;
 use uuid::Uuid;
-use web::{connection, graphql_actor, graphql_error, graphql_page};
+use web::{
+    NullableIntConnection, NullableIntObject, connection, graphql_actor, graphql_error,
+    graphql_page,
+};
 
 use crate::dto::FileDto;
 
@@ -23,14 +26,18 @@ impl FilesQuery {
     /// One file's record: one of yours, or any that a policy lets you read
     /// (`files:GetFile`). Null if there is no such file you may read. Its
     /// content is at `GET /api/v1/files/{id}/content`.
-    async fn file(&self, ctx: &Context<'_>, id: Uuid) -> Result<Option<FileDto>> {
+    async fn file(
+        &self,
+        ctx: &Context<'_>,
+        id: Uuid,
+    ) -> Result<Option<NullableIntObject<FileDto>>> {
         match self
             .use_cases
             .get_file
             .execute(graphql_actor(ctx), id)
             .await
         {
-            Ok(file) => Ok(Some(file.into())),
+            Ok(file) => Ok(Some(NullableIntObject(file.into(), "sizeBytes"))),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(graphql_error(err)),
         }
@@ -49,7 +56,7 @@ impl FilesQuery {
         after: Option<String>,
         last: Option<i32>,
         before: Option<String>,
-    ) -> Result<Connection<String, FileDto>> {
+    ) -> Result<NullableIntConnection<FileDto>> {
         let page = graphql_page(first, after, last, before)?;
         let files = self
             .use_cases
@@ -57,7 +64,9 @@ impl FilesQuery {
             .execute(graphql_actor(ctx), owner_id, page)
             .await
             .map_err(graphql_error)?;
-        Ok(connection(files))
+        Ok(NullableIntConnection(connection(
+            files.map(|file| NullableIntObject(file.into(), "sizeBytes")),
+        )))
     }
 }
 
