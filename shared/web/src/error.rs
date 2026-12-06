@@ -55,13 +55,14 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// A wait in whole seconds, rounded up, with a minimum of one second.
-/// If the rounded wait exceeds the largest representable delay, returns
-/// `u64::MAX` seconds.
+/// A wait in whole seconds, rounded up, and at least one: a client that
+/// waits that long is not refused for waiting too little. A wait past
+/// `u64::MAX` seconds, which no limit makes, is `u64::MAX`.
 pub fn retry_after_secs(wait: Duration) -> u64 {
-    wait.as_secs()
-        .saturating_add(u64::from(wait.subsec_nanos() > 0))
-        .max(1)
+    let secs = wait
+        .as_secs()
+        .saturating_add(u64::from(wait.subsec_nanos() > 0));
+    secs.max(1)
 }
 
 /// A problem details response with our stable `code`, for what goes wrong
@@ -163,10 +164,6 @@ mod tests {
         assert_eq!(retry_after_secs(Duration::from_millis(90_001)), 91);
         assert_eq!(retry_after_secs(Duration::from_millis(1)), 1);
         assert_eq!(retry_after_secs(Duration::ZERO), 1);
-    }
-
-    #[test]
-    fn waits_that_cannot_be_rounded_up_are_capped() {
         assert_eq!(retry_after_secs(Duration::MAX), u64::MAX);
     }
 
