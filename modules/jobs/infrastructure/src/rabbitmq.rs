@@ -20,7 +20,7 @@ use lapin::{
 use tokio::task::AbortHandle;
 use uuid::Uuid;
 
-use crate::message::Body;
+use crate::{CLAIM_BUDGET, message::Body};
 
 /// The header that keeps a message in a quorum queue until its time, in
 /// milliseconds since the Unix epoch. RabbitMQ keeps it from 4.4 on.
@@ -44,13 +44,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// - **A job that waits** is sent with its time in the
 ///   `x-opt-delivery-time` header, and the queue keeps it until then.
-/// - **A claim** takes messages one at a time (`basic.get`), and holds them,
-///   unacknowledged, for its lease. RabbitMQ has no lease of its own: when
-///   one runs out, this rejects the message. RabbitMQ counts in the message's
-///   `x-acquired-count` each time it has it back, whether from a reject, the
-///   closed connection of a worker that stopped, or its consumer timeout. A
-///   job's tries are those made before its message was sent, which the
-///   message holds, and those RabbitMQ counted.
+/// - **A claim** asks for messages one at a time (`basic.get`), for 45
+///   seconds at most, and holds them, unacknowledged, for its lease.
+///   RabbitMQ has no lease of its own: when one runs out, this rejects the
+///   message. RabbitMQ counts in the message's `x-acquired-count` each time
+///   it has it back, whether from a reject, the closed connection of a
+///   worker that stopped, or its consumer timeout. A job's tries are those
+///   made before its message was sent, which the message holds, and those
+///   RabbitMQ counted.
 /// - **Completing** acknowledges the message. **Giving a job back** sends it
 ///   again, with its tries, its error and its time, then acknowledges the
 ///   message it came in.
@@ -178,19 +179,20 @@ impl RabbitJobQueue {
         Ok(fresh)
     }
 
-    /// [`publish`](Self::publish), given up on at `deadline`, the end of the
-    /// lease of a delivery that the job replaces: a broker short of memory
-    /// or disk holds a publisher until it recovers, and the delivery must go
-    /// back by then. A copy that the broker keeps after all runs too.
+    /// [`publish`](Self::publish), given up on at `deadline`: the end of the
+    /// lease of the delivery that the job replaces, which must go back by
+    /// then, or of the claim that took it, which its worker waits for. A
+    /// broker short of memory or disk holds a publisher until it recovers. A
+    /// copy that the broker keeps after all runs too.
     async fn publish_by(&self, body: &Body, deadline: DateTime<Utc>) -> Result<(), AppError> {
         let left = (deadline - self.clock.now()).to_std().unwrap_or_default();
         tokio::time::timeout(left, self.publish(body))
             .await
             .map_err(|_| {
-                AppError::internal(
-                    "RabbitMQ did not confirm a job before the lease of the one it replaces ran \
-                     out",
-                )
+                AppError::internal(format!(
+                    "RabbitMQ did not confirm a job within {}s",
+                    left.as_secs()
+                ))
             })?
     }
 
@@ -229,14 +231,15 @@ impl RabbitJobQueue {
         }
     }
 
-    /// What `delivery` brings a claim made at `now`: a job, held until
-    /// `lease_until`; nothing, if it holds no job; or the end of the claim,
-    /// if its job came early.
+    /// What `delivery` brings a claim made at `now`, which must end by
+    /// `ends`: a job, held until `lease_until`; nothing, if it holds no job;
+    /// or the end of the claim, if its job came early.
     async fn take(
         &self,
         delivery: Delivery,
         now: DateTime<Utc>,
         lease_until: DateTime<Utc>,
+        ends: DateTime<Utc>,
     ) -> Result<Taken, AppError> {
         let Ok(body) = serde_json::from_slice::<Body>(&delivery.data) else {
             tracing::error!(
@@ -267,9 +270,10 @@ impl RabbitJobQueue {
             // Sent again with the tries RabbitMQ counted, since it counts
             // from nothing for a new message; and before the message it came
             // in is acknowledged: if this stops in between, the job is there
-            // twice rather than never.
+            // twice rather than never. Given up on when the claim ends, too:
+            // its worker waits for it.
             let body = body.tried(returned);
-            if let Err(err) = self.publish_by(&body, lease_until).await {
+            if let Err(err) = self.publish_by(&body, lease_until.min(ends)).await {
                 give_back(&delivery.acker).await;
                 return Err(err);
             }
@@ -289,16 +293,24 @@ impl RabbitJobQueue {
     }
 
     /// Takes messages one at a time into `claimed`, until it holds `limit`,
-    /// no more are due, or one comes before its time.
+    /// no more are due, one comes before its time, or `ends` has come.
     async fn claim_into(
         &self,
         session: &Session,
         now: DateTime<Utc>,
         lease_until: DateTime<Utc>,
+        ends: DateTime<Utc>,
         limit: u32,
         claimed: &mut Vec<ClaimedJob>,
     ) -> Result<(), AppError> {
         for _ in 0..limit {
+            // Checked before each message is asked for, rather than given
+            // up on while it comes: one that came after the claim stopped
+            // waiting would stay unacknowledged until the channel closes.
+            if self.clock.now() >= ends {
+                tracing::warn!("a claim ran out of time; it keeps what it took");
+                break;
+            }
             let Some(message) = session
                 .channel
                 .basic_get(
@@ -310,7 +322,7 @@ impl RabbitJobQueue {
             else {
                 break;
             };
-            match self.take(message.delivery, now, lease_until).await? {
+            match self.take(message.delivery, now, lease_until, ends).await? {
                 Taken::Job(job) => claimed.push(job),
                 Taken::Nothing => {}
                 Taken::Early => break,
@@ -363,10 +375,13 @@ impl JobQueue for RabbitJobQueue {
         lease_until: DateTime<Utc>,
         limit: u32,
     ) -> Result<Vec<ClaimedJob>, AppError> {
+        // Measured by this queue's clock, as its leases are.
+        let ends =
+            self.clock.now() + TimeDelta::from_std(CLAIM_BUDGET).map_err(AppError::internal)?;
         let session = self.session(&self.consumer).await?;
         let mut claimed = Vec::new();
         if let Err(err) = self
-            .claim_into(&session, now, lease_until, limit, &mut claimed)
+            .claim_into(&session, now, lease_until, ends, limit, &mut claimed)
             .await
         {
             // The jobs claimed before it failed go back at once, rather than

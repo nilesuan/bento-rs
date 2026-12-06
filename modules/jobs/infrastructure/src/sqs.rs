@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use aws_sdk_sqs::{
@@ -11,7 +11,7 @@ use jobs_domain::{ClaimedJob, JobQueue, Lease, QueuedJob};
 use kernel::{AppError, Clock};
 use tokio::time::{Instant, timeout_at};
 
-use crate::message::Body;
+use crate::{CLAIM_BUDGET, message::Body};
 
 /// The longest SQS delays a message before it can be received: 15 minutes.
 const LONGEST_DELAY_SECS: i64 = 900;
@@ -23,12 +23,14 @@ const MOST_PER_RECEIVE: u32 = 10;
 /// long polling, which asks every SQS server; a short poll asks only some,
 /// and can miss a message.
 const RECEIVE_WAIT_SECS: i32 = 1;
-/// Shared by every request in a claim, including SDK retries and early
-/// messages. Leave room below the server's 60-second job heartbeat.
-const CLAIM_IO_BUDGET: Duration = Duration::from_secs(45);
 
-fn claim_timed_out() -> AppError {
-    AppError::internal("SQS claim exceeded its 45-second I/O budget")
+/// What a claim that ran out of [`CLAIM_BUDGET`] before it took a job
+/// fails with.
+fn out_of_time() -> AppError {
+    AppError::internal(format!(
+        "SQS did not answer a claim within {}s",
+        CLAIM_BUDGET.as_secs()
+    ))
 }
 
 /// A job queue on Amazon SQS, or on another service with its API, such as
@@ -37,10 +39,11 @@ fn claim_timed_out() -> AppError {
 ///
 /// Each job is a message, whose body holds the job as JSON.
 ///
-/// - **A claim** receives messages, which SQS hides for the lease (their
-///   visibility timeout). A job's tries are those made before its message
-///   was sent, which the message holds, and the times SQS has handed the
-///   message out since, which counts the tries whose worker stopped.
+/// - **A claim** takes 45 seconds at most, retries included. It receives
+///   messages, which SQS hides for the lease (their visibility timeout). A
+///   job's tries are those made before its message was sent, which the
+///   message holds, and the times SQS has handed the message out since,
+///   which counts the tries whose worker stopped.
 /// - **Completing** deletes the message. **Giving a job back** sends it
 ///   again, with its tries, its error and its wait, then deletes the message
 ///   it came in.
@@ -166,7 +169,8 @@ impl JobQueue for SqsJobQueue {
         limit: u32,
     ) -> Result<Vec<ClaimedJob>, AppError> {
         let mut claimed = Vec::new();
-        let deadline = Instant::now() + CLAIM_IO_BUDGET;
+        // Every request of the claim, retries included, ends by then.
+        let deadline = Instant::now() + CLAIM_BUDGET;
         // One receive for each ten jobs wanted, at most: a job that arrives
         // early takes a place without a claim, and waits for the next.
         'receive: for _ in 0..limit.div_ceil(MOST_PER_RECEIVE) {
@@ -190,7 +194,7 @@ impl JobQueue for SqsJobQueue {
                 .send();
             let received = match timeout_at(deadline, receive)
                 .await
-                .map_err(|_| claim_timed_out())
+                .map_err(|_| out_of_time())
                 .and_then(|result| result.map_err(AppError::internal))
             {
                 Ok(received) => received,
@@ -215,11 +219,11 @@ impl JobQueue for SqsJobQueue {
                         "a job that arrived early could not be sent again; it comes back when \
                          its lease runs out"
                     ),
-                    Err(_) if claimed.is_empty() => return Err(claim_timed_out()),
+                    // The messages not taken come back when their lease
+                    // runs out, as when a receive fails.
+                    Err(_) if claimed.is_empty() => return Err(out_of_time()),
                     Err(_) => {
-                        tracing::warn!(
-                            "SQS claim timed out handling a message; the claim keeps what it took"
-                        );
+                        tracing::warn!("a claim ran out of time; it keeps what it took");
                         break 'receive;
                     }
                 }
