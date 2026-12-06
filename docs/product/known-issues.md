@@ -174,7 +174,7 @@ The defects fixed within the stack are in the [test report](test-report.md#defec
   - fix KI-13 before 0.1.0, and the rest in later releases, as previously proposed.
 - **Mitigation and monitoring:** the workarounds in the table, until each fix merges.
 - **Proposed decision:** the earlier targets: KI-13 in the next release, KI-14 before the first project deploys, KI-15 and KI-16 later, KI-03 when a browser app on another origin needs it.
-- **Actual authorized decision and date:** fix all five before 0.1.0, as the maintainer asked on 2026-12-06 ([PRD](prd.md#open-questions-and-decision)). KI-03 is fixed by #41, and KI-13 by #38 ([closure evidence](#closure-evidence)); KI-14 to KI-16 are in progress, each in a pull request of its own. CORS stays off until a setting lists the allowed origins.
+- **Actual authorized decision and date:** fix all five before 0.1.0, as the maintainer asked on 2026-12-06 ([PRD](prd.md#open-questions-and-decision)). KI-03 is fixed by #41, KI-13 by #38 and KI-15 by #43 ([closure evidence](#closure-evidence)); KI-14 and KI-16 are in progress, each in a pull request of its own. CORS stays off until a setting lists the allowed origins.
 - **Review or expiry:** when each pull request merges.
 - **Resolution owner and due date:** Maintainer, 0.1.0.
 
