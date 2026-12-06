@@ -20,7 +20,7 @@ use std::{net::SocketAddr, sync::Arc};
 
 use access_application::Principal;
 use anyhow::{Context, bail};
-use axum::http::HeaderName;
+use axum::http::{HeaderName, HeaderValue};
 use files_domain::BlobStore;
 use files_infrastructure::{LocalBlobStore, S3BlobStore, S3Settings};
 use jobs_domain::JobQueue;
@@ -355,12 +355,29 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
                 .with_context(|| format!("APP_CLIENT_IP_HEADER {name:?} is not a header name"))?,
         ),
     };
+    let cors_allowed_origins = config
+        .http
+        .cors_allowed_origins
+        .iter()
+        .map(|origin| {
+            HeaderValue::from_str(origin).with_context(|| {
+                format!("APP_CORS_ALLOWED_ORIGINS: {origin:?} is not a header value")
+            })
+        })
+        .collect::<anyhow::Result<_>>()?;
+    if !config.http.cors_allowed_origins.is_empty() {
+        tracing::info!(
+            origins = %config.http.cors_allowed_origins.join(", "),
+            "CORS allows web apps on these origins"
+        );
+    }
     let app = App {
         modules,
         resources: Some(Arc::new(resources)),
         request_timeout: config.http.request_timeout,
         client_ip,
         max_upload_bytes: config.files.max_bytes,
+        cors_allowed_origins,
     };
     let addr = config.http.addr();
     let listener = tokio::net::TcpListener::bind(addr)

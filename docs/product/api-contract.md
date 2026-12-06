@@ -20,7 +20,7 @@
 - **Environments and base addresses:** `http://localhost:8080` in development ([README](../../README.md)), and port 8080 in the image ([Dockerfile](../../Dockerfile)). Plain HTTP, so TLS ends in front. No deployed environment is defined ([build and deployment](build-and-deployment.md)).
 - **Compatibility and deprecation policy:** partly defined. Error codes are never changed or reused ([ADR 0006](../adr/0006-one-error-model.md)), and reviewers ask whether a schema diff is "intended, and backward compatible" ([CONTRIBUTING.md](../../CONTRIBUTING.md)). Nothing defines a breaking change, deprecation or `/api/v2`: an [open question](#change-and-verification).
 
-**Each project sets** its document ID, consumers, addresses and compatibility policy, and updates this document for its [configuration](../architecture.md#configuration) (`AUTH_PROVIDER`, `AUTH_JWT_ISSUER` or `AUTH_OIDC_*`, `APP_WEB_URL`, `FILES_MAX_BYTES`, `APP_REQUEST_TIMEOUT_SECS`), built-in policies and modules ([new project](../guides/new-project.md)).
+**Each project sets** its document ID, consumers, addresses and compatibility policy, and updates this document for its [configuration](../architecture.md#configuration) (`AUTH_PROVIDER`, `AUTH_JWT_ISSUER` or `AUTH_OIDC_*`, `APP_WEB_URL`, `APP_CORS_ALLOWED_ORIGINS`, `FILES_MAX_BYTES`, `APP_REQUEST_TIMEOUT_SECS`), built-in policies and modules ([new project](../guides/new-project.md)).
 
 ## Operations
 
@@ -220,7 +220,7 @@ N/A: no events, webhooks or GraphQL subscriptions (`EmptySubscription` in [graph
 | Request time | `APP_REQUEST_TIMEOUT_SECS`, 30 seconds by default | 503, empty body |
 | Input, in each module's `domain` crate | Email address up to 254 bytes. User name 1 to 100 characters, password 12 to 128, file name 1 to 255, media type up to 255, role name 1 to 63, service account name 1 to 63, policy name 1 to 128, description up to 1,000, a client secret's life 1 to 365 days (90 by default), two working client secrets per service account; the crates set the characters allowed. No text takes a control character, and so no NUL, except that a description may hold line breaks and tabs; an email address also refuses `<>"(),;:[]\`, which could give it a display name or a second address. Policy document 16,384 bytes ([document.rs](../../modules/access/domain/src/document.rs)); rollout 1,000 users ([rollout.rs](../../modules/features/domain/src/rollout.rs)) | 422, the module's code |
 
-No rate limits ([KI-02](known-issues.md)) and no CORS headers ([KI-03](known-issues.md)): both are [not included yet](../architecture.md#not-included-yet).
+No rate limits ([KI-02](known-issues.md)): they are [not included yet](../architecture.md#not-included-yet). CORS headers only for the origins that `APP_CORS_ALLOWED_ORIGINS` lists, since #41 ([KI-03](known-issues.md)); unset, none, and browsers refuse calls from web apps on other origins. A listed origin's preflight is answered without a token. Its requests may send `Authorization`, `Content-Type`, `X-Request-Id`, `traceparent`, `tracestate` and `baggage` with `GET`, `HEAD`, `POST`, `PUT` and `DELETE`; it may read `WWW-Authenticate`, `X-Request-Id` and `Content-Disposition`, besides the headers browsers always show. No credentials: tokens go in `Authorization` ([configuration](../architecture.md#configuration)).
 
 ### Idempotency and retries
 

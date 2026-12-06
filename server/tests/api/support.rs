@@ -8,7 +8,7 @@ use access_application::Principal;
 use axum::{
     Router,
     body::Body,
-    http::{HeaderMap, HeaderName, Method, Request, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
 };
 use http_body_util::BodyExt;
 use identity_infrastructure::testing::FakeProvider;
@@ -130,7 +130,20 @@ impl TestApp {
         Self::with_settings(&Settings::for_tests().with_provider(provider.settings())).await
     }
 
+    /// The app, letting web apps on `origins` call it from a browser.
+    pub async fn with_cors(origins: &[&str]) -> Self {
+        let origins = origins
+            .iter()
+            .map(|origin| HeaderValue::from_str(origin).expect("an origin"))
+            .collect();
+        Self::build(&Settings::for_tests(), origins).await
+    }
+
     async fn with_settings(settings: &Settings) -> Self {
+        Self::build(settings, Vec::new()).await
+    }
+
+    async fn build(settings: &Settings, cors_allowed_origins: Vec<HeaderValue>) -> Self {
         let mailbox = InMemoryMailbox::default();
         let modules =
             Modules::in_memory_with(settings, Arc::new(mailbox.clone()), Arc::new(SystemClock))
@@ -142,6 +155,7 @@ impl TestApp {
             request_timeout: Duration::from_secs(30),
             client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
             max_upload_bytes: MAX_UPLOAD_BYTES,
+            cors_allowed_origins,
         }
         .router();
         Self {
