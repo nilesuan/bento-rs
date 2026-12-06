@@ -10,12 +10,14 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use platform::resources::Resources;
 use serde_json::{Value, json};
+// Tokio's, which reads the system's clock, but lets tests stop it.
+use tokio::time::Instant;
 
 /// What the probes check. The process keeps a clone, to say when it
 /// begins to stop: cloning is cheap, and every clone shares that.
@@ -52,6 +54,25 @@ impl Health {
 
     fn stopping(&self) -> bool {
         self.0.stopping.load(Ordering::Relaxed)
+    }
+
+    /// What readiness checks but the stop: the first problem it finds.
+    async fn check(&self) -> Result<(), String> {
+        if let Some(resources) = &self.0.resources {
+            tokio::time::timeout(DATABASES_ANSWER_WITHIN, resources.check_databases())
+                .await
+                .map_err(|_| {
+                    format!(
+                        "the databases did not answer within {}s",
+                        DATABASES_ANSWER_WITHIN.as_secs()
+                    )
+                })?
+                .map_err(|err| err.to_string())?;
+        }
+        for heartbeat in &self.0.loops {
+            heartbeat.reachable()?;
+        }
+        Ok(())
     }
 
     /// Begins to stop, then waits `delay`: readiness answers 503 at once,
@@ -97,37 +118,44 @@ async fn live(State(health): State<Health>) -> (StatusCode, Json<Value>) {
     (StatusCode::OK, Json(json!({ "status": "ok" })))
 }
 
+/// How long readiness waits for the databases, as long as their pools wait
+/// for a connection. One that has not answered by then is down, and the
+/// probe ends: one that waited for ever, on a database cut off mid-query,
+/// would hold `bento work`'s stop, which waits for the probes in flight.
+const DATABASES_ANSWER_WITHIN: Duration = Duration::from_secs(5);
+
 /// The process can take work: it is not stopping, every database answers,
-/// writers and readers alike, and each of its loops that depends on
-/// something, such as the job worker on its queue, has reached it, and did
-/// the last time it tried. Caches are left out: requests work without
-/// them, so a cache outage must not take every instance out of service.
+/// writers and readers alike, within [`DATABASES_ANSWER_WITHIN`], and each
+/// of its loops that depends on something, such as the job worker on its
+/// queue, has reached it, and did the last time it tried. Caches are left
+/// out: requests work without them, so a cache outage must not take every
+/// instance out of service.
 async fn ready(State(health): State<Health>) -> (StatusCode, Json<Value>) {
     if health.stopping() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "status": "stopping" })),
-        );
+        return stopping();
     }
-    if let Some(resources) = &health.0.resources
-        && let Err(err) = resources.check_databases().await
-    {
-        tracing::warn!(error = %err, "readiness check failed");
-        return unavailable();
+    let checked = health.check().await;
+    // The databases may take seconds to answer, and the process may begin
+    // to stop meanwhile: then it is not ready, whatever they said.
+    if health.stopping() {
+        return stopping();
     }
-    for heartbeat in &health.0.loops {
-        if let Err(problem) = heartbeat.reachable() {
+    match checked {
+        Ok(()) => (StatusCode::OK, Json(json!({ "status": "ok" }))),
+        Err(problem) => {
             tracing::warn!(error = problem, "readiness check failed");
-            return unavailable();
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "status": "unavailable" })),
+            )
         }
     }
-    (StatusCode::OK, Json(json!({ "status": "ok" })))
 }
 
-fn unavailable() -> (StatusCode, Json<Value>) {
+fn stopping() -> (StatusCode, Json<Value>) {
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({ "status": "unavailable" })),
+        Json(json!({ "status": "stopping" })),
     )
 }
 
@@ -255,7 +283,11 @@ impl Drop for Running {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+
     use axum::{body::Body, http::Request};
+    use platform::config::Config;
+    use tokio::sync::Notify;
     use tower::ServiceExt;
 
     use super::*;
@@ -286,7 +318,9 @@ mod tests {
         assert_eq!(status(&health, "/health/live").await.0, StatusCode::OK);
     }
 
-    #[tokio::test]
+    // The clock moves only while every task waits, so a slow machine
+    // cannot make the delay end before the test looks.
+    #[tokio::test(start_paused = true)]
     async fn draining_stops_readiness_at_once_and_returns_after_the_delay() {
         let health = Health::default();
         let delay = Duration::from_millis(300);
@@ -307,7 +341,9 @@ mod tests {
         assert!(started.elapsed() >= delay, "{:?}", started.elapsed());
     }
 
-    #[tokio::test]
+    // The clock moves only while the test sleeps, so no time passes
+    // between a beat and the probe that reads it.
+    #[tokio::test(start_paused = true)]
     async fn liveness_fails_when_a_loop_stalls_or_ends() {
         let beating = Heartbeat::new("the job worker", Duration::from_secs(60));
         let stalling = Heartbeat::new("the notification worker", Duration::from_millis(20));
@@ -404,5 +440,88 @@ mod tests {
 
         heartbeat.reached(true);
         assert_eq!(status(&health, "/health/ready").await.0, StatusCode::OK);
+    }
+
+    /// A database that takes connections and never answers a query, as one
+    /// cut off by the network mid-query, with the resources that reach it.
+    /// `queried` is told each time a query comes.
+    fn silent_database() -> (Arc<Resources>, Arc<Notify>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let queried = Arc::new(Notify::new());
+        std::thread::spawn({
+            let queried = queried.clone();
+            move || {
+                let mut open = Vec::new();
+                for socket in listener.incoming() {
+                    let Ok(mut socket) = socket else { continue };
+                    // The startup message: its length, then the rest.
+                    let mut length = [0; 4];
+                    if socket.read_exact(&mut length).is_err() {
+                        continue;
+                    }
+                    let mut startup = vec![0; u32::from_be_bytes(length) as usize - 4];
+                    if socket.read_exact(&mut startup).is_err()
+                        // Signed in, and ready for a query.
+                        || socket.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").is_err()
+                        // A query comes, and is never answered.
+                        || socket.read_exact(&mut [0]).is_err()
+                    {
+                        continue;
+                    }
+                    queried.notify_one();
+                    open.push(socket);
+                }
+            }
+        });
+        let url = format!("postgres://bento@{addr}/bento?sslmode=disable");
+        let config = Config::from_lookup(&["users"], |name| match name {
+            "DATABASE_URL" => Some(url.clone()),
+            "AUTH_JWT_SECRET" => Some("a-secret-of-at-least-thirty-two-bytes".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        (Arc::new(Resources::new(&config).unwrap()), queried)
+    }
+
+    #[tokio::test]
+    async fn readiness_fails_when_a_database_takes_the_query_and_never_answers() {
+        let (resources, queried) = silent_database();
+        let health = Health::new(Some(resources), Vec::new());
+
+        let probe = tokio::spawn(async move { status(&health, "/health/ready").await });
+        tokio::time::timeout(Duration::from_secs(30), queried.notified())
+            .await
+            .expect("the probe sends its query");
+        let (ready, body) = tokio::time::timeout(Duration::from_secs(30), probe)
+            .await
+            .expect("the probe ends, though the database never answers")
+            .unwrap();
+
+        assert_eq!(ready, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "unavailable");
+    }
+
+    #[tokio::test]
+    async fn a_probe_in_flight_when_the_process_begins_to_stop_answers_stopping() {
+        let (resources, queried) = silent_database();
+        let health = Health::new(Some(resources), Vec::new());
+
+        let probe = tokio::spawn({
+            let health = health.clone();
+            async move { status(&health, "/health/ready").await }
+        });
+        // Past its first look at the stop, the probe waits for the database.
+        tokio::time::timeout(Duration::from_secs(30), queried.notified())
+            .await
+            .expect("the probe sends its query");
+        health.stop();
+        let (ready, body) = tokio::time::timeout(Duration::from_secs(30), probe)
+            .await
+            .expect("the probe ends")
+            .unwrap();
+
+        assert_eq!(ready, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "stopping");
     }
 }

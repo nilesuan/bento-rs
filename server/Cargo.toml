@@ -77,6 +77,9 @@ http-body-util = { workspace = true, features = ["channel"] }
 identity-infrastructure = { workspace = true, features = ["testing"] }
 kernel = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
+# `test-util`: tests that stop the clock, so that what they time does not
+# hang on the machine's load.
+tokio = { workspace = true, features = ["test-util"] }
 # A tracer and a meter that keep what they record.
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tracing-opentelemetry.workspace = true
