@@ -18,7 +18,7 @@ src/retention.rs       the Sweeper: every hour, runs each module's use case that
 schema.graphql         GraphQL schema snapshot (generated, committed)
 tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
-tests/commands.rs      serve and work stop at start where they cannot store files; the one-off commands still run
+tests/commands.rs      serve and work stop at start where they cannot store files, or reach a service they use; the other commands still run
 tests/mail_transport.rs  each start that uses MAIL_TRANSPORT=log warns, once, that no email is sent
 ```
 
@@ -39,6 +39,7 @@ tests/mail_transport.rs  each start that uses MAIL_TRANSPORT=log warns, once, th
 - **A new module, feature, kind of job or migration** is registered here: follow "Add a module" in [modules/AGENTS.md](../modules/AGENTS.md#add-a-module). The server does not start while a kind of job has no handler.
 - **An adapter that configuration chooses** is built in `main.rs`, from a setting in `platform::config` ([shared/AGENTS.md](../shared/AGENTS.md)).
 - **`serve` and `work` check at start what they cannot work without**, such as writing in `FILES_LOCAL_DIR` (`check_file_storage`), and stop with an error that says how to fix it, rather than fail at each request. The one-off commands (`migrate`, `grant-role` and the policy commands) also run in a read-only container without a volume: never make them check, create or write what they do not use, and keep constructors such as `LocalBlobStore::new` from touching it.
+- **A command reaches, as it starts, only the services it uses**, so that access can be repaired, and jobs run, through an outage of the rest. `serve` checks tokens and queues jobs: it reaches the identity provider and RabbitMQ as it starts, and does not start without them. `work` reaches RabbitMQ, not the provider. `grant-role` and the policy commands reach neither. `Command::checks_tokens` and `Command::uses_job_queue` in `main.rs` say which; an adapter that reaches its service when it is made has a constructor that does not, for the others (`OidcTokens::new`, `RabbitJobQueue::new`). A new command says what it uses, and a new adapter that reaches a service as it is made gets such a constructor.
 - **End-to-end tests** run the whole application with in-memory adapters:
   - start with `TestApp::in_memory()`;
   - then use `sign_up`, `admin`, `grant`, `get_as`, `post_as`, `graphql_as`, `run_jobs` and `emails`;

@@ -3,15 +3,19 @@
 //! Firebase, Auth0, Amazon Cognito, Microsoft Entra ID, Okta, Keycloak and
 //! others.
 //!
-//! When it is made, it reads where the provider's keys are from its
-//! discovery document (`<issuer>/.well-known/openid-configuration`), and
-//! fetches them. It fetches them again when a token is signed with a key
-//! it does not know, as when the provider rotates its keys, and once they
-//! are an hour old, so that a key the provider withdraws stops working: at
-//! most once a minute, so that tokens naming made-up keys cannot make it
-//! hammer the provider. While the provider cannot be reached, it keeps the
-//! keys it has, and a token signed with a key it does not have fails with
-//! an internal error rather than making its caller anonymous.
+//! It reads where the provider's keys are from its discovery document
+//! (`<issuer>/.well-known/openid-configuration`), and fetches them: when it
+//! is made, with [`OidcTokens::discover`], so that a provider that cannot
+//! be reached stops the start; or when it first checks a token, with
+//! [`OidcTokens::new`], for a process that may never check one, which then
+//! starts while the provider is down. It fetches them again when a token
+//! is signed with a key it does not know, as when the provider rotates its
+//! keys, and once they are an hour old, so that a key the provider
+//! withdraws stops working: at most once a minute, so that tokens naming
+//! made-up keys cannot make it hammer the provider. While the provider
+//! cannot be reached, it keeps the keys it has, and a token signed with a
+//! key it does not have fails with an internal error rather than making its
+//! caller anonymous.
 
 use std::{
     collections::HashMap,
@@ -31,7 +35,10 @@ use kernel::AppError;
 use reqwest::{Url, header, redirect};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
-use tokio::{sync::Mutex, time::Instant};
+use tokio::{
+    sync::{Mutex, OnceCell},
+    time::Instant,
+};
 
 /// The signature algorithms accepted: public-key ones only, so that a key
 /// published for checking signatures can never be used to make them, as
@@ -135,7 +142,8 @@ struct KeyCache {
     /// When they were last fetched again, whether that worked or not:
     /// `None` until they are.
     refetched: Option<Instant>,
-    /// Whether the last fetch failed, so that the keys may be missing one.
+    /// Whether the keys may be missing one: none has been fetched yet, or
+    /// the last fetch failed.
     stale: bool,
 }
 
@@ -159,7 +167,9 @@ struct Key {
 /// [module documentation](self).
 pub struct OidcTokens {
     settings: OidcSettings,
-    jwks_url: Url,
+    /// Where the keys are: from the settings, or else from the discovery
+    /// document, kept once keys have come from it.
+    jwks_url: OnceCell<Url>,
     http: reqwest::Client,
     cache: RwLock<KeyCache>,
     /// One fetch of the keys at a time.
@@ -173,6 +183,39 @@ impl OidcTokens {
     /// unless the settings say, and fetches them. Fails when the settings
     /// are wrong, or when the provider cannot be reached or gives no keys.
     pub async fn discover(settings: OidcSettings) -> Result<Self, OidcSetupError> {
+        let tokens = Self::new(settings)?;
+        let jwks_url = tokens.jwks_url().await?;
+        let keys = fetch_keys(&tokens.http, &jwks_url)
+            .await
+            .map_err(|reason| OidcSetupError::Fetch {
+                url: jwks_url.to_string(),
+                reason,
+            })?
+            .keys;
+        if keys.is_empty() {
+            return Err(OidcSetupError::NoKeys {
+                url: jwks_url.to_string(),
+            });
+        }
+        // Already set when the settings name it.
+        let _ = tokens.jwks_url.set(jwks_url);
+        {
+            let mut cache = tokens.cache.write().unwrap_or_else(PoisonError::into_inner);
+            cache.keys = keys;
+            cache.fetched = Instant::now();
+            cache.stale = false;
+        }
+        Ok(tokens)
+    }
+
+    /// The same tokens, without reaching the provider until the first token
+    /// is checked: for a process that may never check one, such as
+    /// `bento work`, which then starts while the provider is down. Fails
+    /// only when the settings are wrong. The first token makes it read the
+    /// discovery document and fetch the keys; until that works, a token is
+    /// an error, never an anonymous caller, and each fetch reads the
+    /// document again, as a new start would.
+    pub fn new(settings: OidcSettings) -> Result<Self, OidcSetupError> {
         for (name, value) in [
             ("issuer", &settings.issuer),
             ("audience", &settings.audience),
@@ -204,57 +247,52 @@ impl OidcTokens {
             }))
             .build()
             .map_err(OidcSetupError::Client)?;
-
         let jwks_url = match &settings.jwks_url {
-            Some(url) => trusted_url(url)?,
-            None => {
-                let url = format!(
-                    "{}/.well-known/openid-configuration",
-                    settings.issuer.trim_end_matches('/')
-                );
-                let discovery: Discovery =
-                    get_json(&http, &trusted_url(&url)?)
-                        .await
-                        .map_err(|reason| OidcSetupError::Fetch {
-                            url: url.clone(),
-                            reason,
-                        })?;
-                if discovery.issuer != settings.issuer {
-                    return Err(OidcSetupError::IssuerMismatch {
-                        configured: settings.issuer.clone(),
-                        discovered: discovery.issuer,
-                    });
-                }
-                trusted_url(&discovery.jwks_uri)?
-            }
+            Some(url) => OnceCell::from(trusted_url(url)?),
+            None => OnceCell::new(),
         };
-        let keys = fetch_keys(&http, &jwks_url)
-            .await
-            .map_err(|reason| OidcSetupError::Fetch {
-                url: jwks_url.to_string(),
-                reason,
-            })?
-            .keys;
-        if keys.is_empty() {
-            return Err(OidcSetupError::NoKeys {
-                url: jwks_url.to_string(),
-            });
-        }
-        let now = Instant::now();
         Ok(Self {
             settings,
             jwks_url,
             http,
+            // None yet: the first token fetches them. Until a fetch ends, a
+            // token is an error, even when the one that began was given up.
             cache: RwLock::new(KeyCache {
-                keys,
-                fetched: now,
+                keys: HashMap::new(),
+                fetched: Instant::now(),
                 refetched: None,
-                stale: false,
+                stale: true,
             }),
             fetching: Mutex::new(()),
             keys_max_age: KEYS_MAX_AGE,
             refetch_after: REFETCH_AFTER,
         })
+    }
+
+    /// Where the provider's keys are: as the settings say, or where keys
+    /// last came from, or else as its discovery document says now. A URL
+    /// from the document is kept only once keys have come from it, so that
+    /// a provider that moves its keys before any could be fetched is
+    /// followed there, as a new start would.
+    async fn jwks_url(&self) -> Result<Url, OidcSetupError> {
+        if let Some(url) = self.jwks_url.get() {
+            return Ok(url.clone());
+        }
+        let url = discovery_url(&self.settings);
+        let discovery: Discovery =
+            get_json(&self.http, &trusted_url(&url)?)
+                .await
+                .map_err(|reason| OidcSetupError::Fetch {
+                    url: url.clone(),
+                    reason,
+                })?;
+        if discovery.issuer != self.settings.issuer {
+            return Err(OidcSetupError::IssuerMismatch {
+                configured: self.settings.issuer.clone(),
+                discovered: discovery.issuer,
+            });
+        }
+        trusted_url(&discovery.jwks_uri)
     }
 
     /// For tests: how long keys are used, and the least time between two
@@ -362,7 +400,8 @@ impl OidcTokens {
     }
 
     /// The key with this id, fetching the keys again if it is unknown, or
-    /// if they are old. Fails when the key is unknown and the last fetch
+    /// if they are old. Fails when the key is unknown and the keys may be
+    /// missing it, since none has been fetched yet or the last fetch
     /// failed: the provider may have rotated to it.
     async fn key(&self, kid: &str) -> Result<Option<Key>, AppError> {
         if let Some(key) = self.cached(kid, true) {
@@ -415,15 +454,31 @@ impl OidcTokens {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .refetched = Some(Instant::now());
-        let fetched = fetch_keys(&self.http, &self.jwks_url).await;
+        let (url, fetched) = match self.jwks_url().await {
+            Ok(url) => {
+                let shown = url.to_string();
+                let fetched = fetch_keys(&self.http, &url).await;
+                (shown, fetched.map(|fetched| (url, fetched)))
+            }
+            // The discovery document could not be read, or names no
+            // trusted keys.
+            Err(err) => (discovery_url(&self.settings), Err(err.to_string())),
+        };
         let mut cache = self.cache.write().unwrap_or_else(PoisonError::into_inner);
         match fetched {
-            Ok(Fetched { published, keys }) if published == 0 || !keys.is_empty() => {
+            Ok((from, Fetched { published, keys })) if published == 0 || !keys.is_empty() => {
                 if keys.is_empty() {
+                    // No key came from it: until one does, the discovery
+                    // document says where they are.
                     tracing::warn!(
-                        url = %self.jwks_url,
+                        %url,
                         "the identity provider published no keys; every token is refused until it does"
                     );
+                } else {
+                    // Keys came from it: it is where they are from now on.
+                    // Already set when the settings name it, or by an
+                    // earlier fetch.
+                    let _ = self.jwks_url.set(from);
                 }
                 cache.keys = keys;
                 cache.fetched = Instant::now();
@@ -431,14 +486,14 @@ impl OidcTokens {
             }
             Ok(_) => {
                 tracing::warn!(
-                    url = %self.jwks_url,
+                    %url,
                     "none of the identity provider's keys could be read; the ones it had are kept"
                 );
                 cache.stale = true;
             }
             Err(reason) => {
                 tracing::warn!(
-                    url = %self.jwks_url,
+                    %url,
                     %reason,
                     "could not fetch the identity provider's keys; the ones it had are kept"
                 );
@@ -453,6 +508,14 @@ impl ExternalTokens for OidcTokens {
     async fn verify(&self, token: &str) -> Result<Option<ExternalClaims>, AppError> {
         self.check(token).await
     }
+}
+
+/// Where the provider's discovery document is.
+fn discovery_url(settings: &OidcSettings) -> String {
+    format!(
+        "{}/.well-known/openid-configuration",
+        settings.issuer.trim_end_matches('/')
+    )
 }
 
 /// What this adapter reads from a discovery document.
@@ -859,6 +922,146 @@ mod tests {
         provider.go_down();
 
         assert!(verify(&tokens, &token).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn made_with_new_it_reaches_the_provider_only_at_the_first_token() {
+        let provider = FakeProvider::start().await;
+        let tokens = OidcTokens::new(provider.settings()).expect("good settings");
+        assert_eq!(provider.jwks_requests(), 0, "nothing is fetched yet");
+
+        assert!(verify(&tokens, &provider.token("ada")).await.is_some());
+        assert!(verify(&tokens, &provider.token("grace")).await.is_some());
+        assert_eq!(provider.jwks_requests(), 1, "fetched once, then kept");
+    }
+
+    #[tokio::test]
+    async fn made_with_new_while_the_provider_is_down_a_token_is_an_error_until_it_is_back() {
+        let provider = FakeProvider::start().await;
+        provider.go_down();
+        let tokens = OidcTokens::new(provider.settings())
+            .expect("made without reaching the provider")
+            .with_key_timing(KEYS_MAX_AGE, Duration::ZERO);
+        let token = provider.token("ada");
+
+        let while_down = tokens.verify(&token).await;
+        assert!(
+            while_down.is_err(),
+            "an error, never an anonymous caller: {while_down:?}"
+        );
+
+        provider.come_back();
+        assert!(verify(&tokens, &token).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn made_with_new_a_token_is_an_error_after_a_first_fetch_given_up_on() {
+        let provider = FakeProvider::start().await;
+        let tokens = OidcTokens::new(provider.settings()).expect("good settings");
+        let token = provider.token("ada");
+
+        // The first check begins to fetch the keys, and its caller gives up
+        // on it, as a request that times out, or whose client goes, does.
+        let mut first = tokens.verify(&token);
+        let polled = first
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert!(polled.is_pending(), "the fetch is under way");
+        drop(first);
+
+        // The next fetch is not due for a minute. Until one works, a token
+        // is an error, never an anonymous caller.
+        let next = tokens.verify(&token).await;
+        assert!(next.is_err(), "{next:?}");
+    }
+
+    #[tokio::test]
+    async fn discovered_it_refuses_unknown_keys_after_a_fetch_given_up_on_as_before() {
+        let provider = FakeProvider::start().await;
+        let tokens = tokens(&provider).await;
+        let made_up = TestKey::new("made-up").sign(&provider.claims("ada"));
+
+        let mut first = tokens.verify(&made_up);
+        let polled = first
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert!(polled.is_pending(), "the fetch is under way");
+        drop(first);
+
+        // It has the keys it started with: a key not among them is refused.
+        assert_eq!(verify(&tokens, &made_up).await, None);
+        assert!(verify(&tokens, &provider.token("ada")).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn made_with_new_it_follows_keys_moved_before_any_could_be_fetched() {
+        let provider = FakeProvider::start().await;
+        provider.go_down_for_keys();
+        let tokens = OidcTokens::new(provider.settings())
+            .expect("good settings")
+            .with_key_timing(KEYS_MAX_AGE, Duration::ZERO);
+        let token = provider.token("ada");
+        let while_down = tokens.verify(&token).await;
+        assert!(while_down.is_err(), "{while_down:?}");
+
+        // The provider comes back with its keys elsewhere, and its
+        // discovery document says where.
+        provider.move_keys("/keys");
+        assert!(verify(&tokens, &token).await.is_some());
+
+        // Keys came from there: it is kept, and the document not read again.
+        provider.go_down_for_discovery();
+        provider.rotate_key();
+        assert!(verify(&tokens, &provider.token("grace")).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn made_with_new_it_follows_keys_moved_after_it_found_none_published() {
+        let provider = FakeProvider::start().await;
+        provider.withdraw_every_key();
+        let tokens = OidcTokens::new(provider.settings())
+            .expect("good settings")
+            .with_key_timing(KEYS_MAX_AGE, Duration::ZERO);
+        let token = provider.token("ada");
+        assert_eq!(verify(&tokens, &token).await, None);
+
+        // No key came from there: the provider publishes its keys
+        // elsewhere, and its discovery document says where.
+        provider.move_keys("/keys");
+        provider.republish_keys();
+        assert!(verify(&tokens, &token).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn made_with_new_it_checks_the_issuer_the_provider_names_at_the_first_token() {
+        let provider = FakeProvider::start().await;
+        let tokens = OidcTokens::new(OidcSettings {
+            issuer: format!("{}/", provider.issuer()),
+            ..provider.settings()
+        })
+        .expect("made without reaching the provider");
+
+        let first = tokens.verify(&provider.token("ada")).await;
+
+        assert!(first.is_err(), "{first:?}");
+        assert_eq!(provider.jwks_requests(), 0, "no keys from that document");
+    }
+
+    #[test]
+    fn made_with_new_it_still_refuses_wrong_settings() {
+        let not_https = OidcTokens::new(OidcSettings::new("http://example.com", AUDIENCE));
+        assert!(
+            matches!(not_https, Err(OidcSetupError::Url { .. })),
+            "{:?}",
+            not_https.err()
+        );
+
+        let no_audience = OidcTokens::new(OidcSettings::new("https://example.com", " "));
+        assert!(
+            matches!(no_audience, Err(OidcSetupError::Missing("audience"))),
+            "{:?}",
+            no_audience.err()
+        );
     }
 
     #[tokio::test]

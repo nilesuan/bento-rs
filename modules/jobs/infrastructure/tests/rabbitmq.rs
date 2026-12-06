@@ -2,7 +2,8 @@
 //! that the broker keeps a job that waits until its time, and that each time
 //! it has a job back counts as a try, whether a worker stopped or not; what
 //! comes of a job that arrives before its time by this server's clock, and of
-//! a message that holds no job; and that a queue of another type is refused. Run against the RabbitMQ of
+//! a message that holds no job; that a queue of another type is refused; and
+//! that one made without connecting declares its queue when first used. Run against the RabbitMQ of
 //! `docker-compose.yml`, each in a queue of its own, and ignored by default
 //! like the contract's RabbitMQ checks.
 
@@ -245,6 +246,57 @@ async fn a_queue_of_another_type_is_refused() {
         .expect("a classic queue");
 
     let Err(err) = RabbitJobQueue::connect(RABBITMQ, name, Arc::new(SystemClock)).await else {
+        panic!("a classic queue is refused");
+    };
+
+    let cause = err.source().map(ToString::to_string).unwrap_or_default();
+    assert!(cause.contains("x-queue-type"), "{cause}");
+}
+
+#[tokio::test]
+#[ignore = "needs RabbitMQ on localhost:5672 (docker compose up -d); run with --include-ignored"]
+async fn a_queue_made_with_new_declares_its_queue_at_first_use() {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let name = format!("rabbitmq-{}", Uuid::now_v7());
+    let _scratch = Scratch(name.clone());
+    let queue = RabbitJobQueue::new(RABBITMQ, name, clock.clone());
+    let job = job_at(clock.now());
+
+    queue
+        .push(&job)
+        .await
+        .expect("connects, declares the queue, and sends");
+
+    let claimed = claim_soon(&queue, &*clock).await;
+    assert_eq!(
+        claimed
+            .iter()
+            .map(|claim| claim.job().id())
+            .collect::<Vec<_>>(),
+        [job.id()]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs RabbitMQ on localhost:5672 (docker compose up -d); run with --include-ignored"]
+async fn a_queue_made_with_new_refuses_a_queue_of_another_type_at_first_use() {
+    let name = format!("rabbitmq-{}", Uuid::now_v7());
+    let _scratch = Scratch(name.clone());
+    let (_connection, channel) = elsewhere().await;
+    channel
+        .queue_declare(
+            name.as_str().into(),
+            QueueDeclareOptions {
+                durable: true,
+                ..QueueDeclareOptions::default()
+            },
+            FieldTable::default(),
+        )
+        .await
+        .expect("a classic queue");
+    let queue = RabbitJobQueue::new(RABBITMQ, name, Arc::new(SystemClock));
+
+    let Err(err) = queue.push(&job_at(Utc::now())).await else {
         panic!("a classic queue is refused");
     };
 

@@ -52,6 +52,18 @@ enum Command {
 }
 
 impl Command {
+    /// Whether it answers requests, and so checks tokens: only `serve`.
+    /// The others start while the identity provider cannot be reached.
+    fn checks_tokens(&self) -> bool {
+        matches!(self, Self::Serve)
+    }
+
+    /// Whether it queues or claims jobs: `serve` and `work`. The others
+    /// start while the job queue cannot be reached.
+    fn uses_job_queue(&self) -> bool {
+        matches!(self, Self::Serve | Self::Work)
+    }
+
     fn from_args() -> anyhow::Result<Self> {
         let mut args = std::env::args().skip(1);
         Ok(match args.next().as_deref() {
@@ -136,23 +148,23 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
         tracing::info!("migrations applied");
     }
 
-    match command {
+    match &command {
         Command::Migrate => Ok(()),
         Command::GrantRole { email, role } => {
-            grant_role(&modules(config, &resources).await?, &email, &role).await
+            grant_role(&modules(config, &resources, &command).await?, email, role).await
         }
         Command::AttachPolicy { role, policy } => {
-            attach_policy(&modules(config, &resources).await?, &role, &policy).await
+            attach_policy(&modules(config, &resources, &command).await?, role, policy).await
         }
         Command::DetachPolicy { role, policy } => {
-            detach_policy(&modules(config, &resources).await?, &role, &policy).await
+            detach_policy(&modules(config, &resources, &command).await?, role, policy).await
         }
         Command::Serve => {
-            let modules = modules(config, &resources).await?;
+            let modules = modules(config, &resources, &command).await?;
             serve(modules, resources, config).await
         }
         Command::Work => {
-            let modules = modules(config, &resources).await?;
+            let modules = modules(config, &resources, &command).await?;
             work(&modules, config).await
         }
     }
@@ -160,15 +172,24 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
 
 /// The modules, wired to their databases and caches, and to the configured
 /// mail transport, file storage and job queue. Installs the built-in roles
-/// and policies.
-async fn modules(config: &Config, resources: &Resources) -> anyhow::Result<Modules> {
-    let settings = Settings::from_config(config)?;
+/// and policies. Reaches the identity provider and the job queue as it
+/// starts only for a `command` that uses them, so that `work` and the
+/// commands that repair access run while they are down.
+async fn modules(
+    config: &Config,
+    resources: &Resources,
+    command: &Command,
+) -> anyhow::Result<Modules> {
+    let mut settings = Settings::from_config(config)?;
+    if !command.checks_tokens() {
+        settings = settings.checking_no_tokens();
+    }
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     Modules::postgres(
         resources,
         email_sender(config)?,
         blob_store(config)?,
-        job_queue(config, resources, clock.clone()).await?,
+        job_queue(config, resources, clock.clone(), command.uses_job_queue()).await?,
         &settings,
         clock,
     )
@@ -194,16 +215,22 @@ fn check_file_storage(config: &Config) -> anyhow::Result<()> {
 
 /// Where jobs wait for a worker: `JOBS_QUEUE`. Every queue passes the same
 /// contract, so choosing another changes nothing else. Dead jobs stay in
-/// the jobs module's database whatever the queue.
+/// the jobs module's database whatever the queue. A process that `uses`
+/// it reaches RabbitMQ as it starts, and does not start while it cannot;
+/// any other reaches it only if it ever queues a job.
 async fn job_queue(
     config: &Config,
     resources: &Resources,
     clock: Arc<dyn Clock>,
+    uses: bool,
 ) -> anyhow::Result<Arc<dyn JobQueue>> {
     Ok(match &config.jobs.queue {
         JobQueueConfig::Postgres => Arc::new(PgJobQueue::new(resources.module("jobs")?.database)),
         JobQueueConfig::Sqs { queue_url } => {
             Arc::new(SqsJobQueue::from_env(queue_url.clone(), clock).await)
+        }
+        JobQueueConfig::RabbitMq { broker, queue } if !uses => {
+            Arc::new(RabbitJobQueue::new(&broker.url, queue.clone(), clock))
         }
         JobQueueConfig::RabbitMq { broker, queue } => Arc::new(
             RabbitJobQueue::connect(&broker.url, queue.clone(), clock)
@@ -325,9 +352,11 @@ async fn stop_workers(workers: Vec<(&'static str, JoinHandle<()>)>) -> anyhow::R
 
 /// Runs the background workers, and nothing else, until Ctrl-C or SIGTERM.
 async fn work(modules: &Modules, config: &Config) -> anyhow::Result<()> {
+    // Before the workers start, so that a signal from then on stops them.
+    let shutdown = shutdown_signal();
     let (stop, stopped) = watch::channel(false);
     let workers = start_workers(modules, config, &stopped);
-    shutdown_signal().await;
+    shutdown.await;
     stop.send_replace(true);
     stop_workers(workers).await?;
     tracing::info!("stopped");
@@ -346,6 +375,8 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
         );
     }
 
+    // Before the workers start, so that a signal from then on stops them.
+    let shutdown = shutdown_signal();
     let (stop, stopped) = watch::channel(false);
     let workers = if config.workers.with_server {
         start_workers(&modules, config, &stopped)
@@ -397,7 +428,7 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
             .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        shutdown_signal().await;
+        shutdown.await;
         stop.send_replace(true);
     })
     .await
@@ -451,34 +482,70 @@ async fn detach_policy(modules: &Modules, role: &str, policy: &str) -> anyhow::R
     Ok(())
 }
 
-/// Resolves on Ctrl-C or SIGTERM, so in-flight requests can finish.
-async fn shutdown_signal() {
-    let ctrl_c = async {
+/// Resolves on Ctrl-C or SIGTERM, so in-flight requests and tries can
+/// finish. On Unix, both are listened for from this call on, not from the
+/// first wait: `serve` and `work` call it before they start anything,
+/// since a signal that nothing listens for ends the process on the spot.
+fn shutdown_signal() -> impl Future<Output = ()> {
+    #[cfg(unix)]
+    let (interrupt, terminate) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        let listen = |kind, name: &str| {
+            signal(kind)
+                .inspect_err(|err| tracing::error!(error = %err, "cannot listen for {name}"))
+                .ok()
+        };
+        (
+            listen(SignalKind::interrupt(), "Ctrl-C"),
+            listen(SignalKind::terminate(), "SIGTERM"),
+        )
+    };
+    async move {
+        #[cfg(unix)]
+        {
+            /// Resolves when `signal` comes; never when it is not listened
+            /// for.
+            async fn received(signal: Option<tokio::signal::unix::Signal>) {
+                match signal {
+                    Some(mut signal) => {
+                        signal.recv().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            }
+            tokio::select! {
+                () = received(interrupt) => {}
+                () = received(terminate) => {}
+            }
+        }
+        #[cfg(not(unix))]
         if let Err(err) = tokio::signal::ctrl_c().await {
             tracing::error!(error = %err, "cannot listen for Ctrl-C");
             std::future::pending::<()>().await;
         }
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                sigterm.recv().await;
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "cannot listen for SIGTERM");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {}
-        () = terminate => {}
+        tracing::info!("shutting down");
     }
-    tracing::info!("shutting down");
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{process::Command, time::Duration};
+
+    use super::shutdown_signal;
+
+    #[tokio::test]
+    async fn listens_for_sigterm_from_the_call_on() {
+        let shutdown = shutdown_signal();
+        // Sent before the first wait: were it listened for only from then,
+        // it would end this process.
+        let sent = Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(sent.success(), "SIGTERM was not sent");
+
+        tokio::time::timeout(Duration::from_secs(10), shutdown)
+            .await
+            .expect("the signal was heard");
+    }
 }
