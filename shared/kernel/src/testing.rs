@@ -340,6 +340,10 @@ impl tracing::field::Visit for EventFields {
 /// list runs against every adapter. A constructor may `.await`, and the
 /// temporaries it makes live until the check returns, so a guard such as
 /// `tempfile::tempdir()` can be created inline.
+///
+/// xtask parses each call to find the tests it ignores, and why, which is
+/// how a pull request selects them (`ContractTests`, in
+/// `xtask/src/integrations.rs`): change that parser with this grammar.
 #[macro_export]
 macro_rules! contract_tests {
     (
