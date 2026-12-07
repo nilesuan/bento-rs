@@ -23,4 +23,4 @@ pub use job::{
     ClaimedJob, DeadJob, JobId, Lease, MAX_ERROR_CHARS, MAX_PAYLOAD_BYTES, QueuedJob,
     UNKNOWN_KIND_PATIENCE, clip_error, pass_over_delay, retry_delay,
 };
-pub use ports::{DeadJobRepository, JobQueue};
+pub use ports::{ChangeLog, DeadJobRepository, JobQueue};

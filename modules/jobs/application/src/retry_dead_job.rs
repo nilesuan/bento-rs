@@ -4,7 +4,7 @@ use jobs_domain::{
     DeadJobRepository, JobCatalog, JobId, JobQueue, JobsError, QueuedJob,
     authorization::{self, GET_DEAD_JOB, RETRY_DEAD_JOB, on_dead_job},
 };
-use kernel::{Actor, AppError, Authorizer, Clock};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 use uuid::Uuid;
 
 /// Queues a dead job again, to run as soon as a worker is free, with all
@@ -16,6 +16,11 @@ use uuid::Uuid;
 /// needed. A job that dies again is a dead job again. A job of a kind that
 /// no module declares any more fails with `jobs.kind_not_declared` (409),
 /// and stays dead.
+///
+/// The retry is recorded with the forgetting of the dead job, once the job
+/// is queued again: who retried it, and when (ADR 0049). The queue may be
+/// another service, so the two share no transaction: if forgetting fails,
+/// the request fails, and the job runs without a record of the retry.
 #[derive(Clone)]
 pub struct RetryDeadJob {
     authorizer: Arc<dyn Authorizer>,
@@ -66,19 +71,29 @@ impl RetryDeadJob {
         }
         // Queued before it stops being dead: if forgetting it fails, it is
         // shown as dead while it runs, but it is never lost.
-        self.queue
-            .push(&QueuedJob::retry_dead(&job, self.clock.now()))
-            .await?;
+        let now = self.clock.now();
+        self.queue.push(&QueuedJob::retry_dead(&job, now)).await?;
         // Only this death is forgotten: a worker may already have run the
-        // job again, and kept it as dead again, which must stay.
-        self.dead.forget(&job).await?;
+        // job again, and kept it as dead again, which must stay. The retry
+        // is recorded either way, since the job is queued again.
+        let change = Change::new(
+            actor,
+            RETRY_DEAD_JOB,
+            authorization::dead_job(job.id()),
+            now,
+        );
+        self.dead.forget_retried(&job, &change).await?;
+        change.trace();
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use kernel::testing::FakeAuthorizer;
+    use kernel::{
+        Author,
+        testing::{FakeAuthorizer, TracedChanges},
+    };
 
     use super::*;
     use crate::testing::{Jobs, at, kill};
@@ -88,13 +103,37 @@ mod tests {
         let jobs = Jobs::new();
         let id = kill(&jobs, at(0)).await;
 
+        let admin = Uuid::now_v7();
+        let traced = TracedChanges::start();
+
         jobs.at(at(60))
             .retry_dead_job
-            .execute(&Actor::user(Uuid::now_v7()), id)
+            .execute(&Actor::user(admin), id)
             .await
             .unwrap();
 
         assert!(jobs.dead_jobs().await.is_empty());
+        let [record] = jobs.records().await.try_into().expect("one record");
+        assert_eq!(
+            (
+                record.by,
+                record.action.as_str(),
+                record.resource,
+                record.at,
+                record.related,
+                record.principal,
+            ),
+            (
+                Author::User(admin),
+                "jobs:RetryDeadJob",
+                format!("urn:bento::jobs:dead-job/{id}"),
+                at(60),
+                None,
+                None,
+            ),
+            "who retried it, and when"
+        );
+        assert_eq!(traced.actions(), ["jobs:RetryDeadJob"], "and logged");
         let claims = jobs.at(at(60)).claim_jobs.execute(10).await.unwrap();
         let job = claims[0].job();
         assert_eq!((job.id(), job.attempt(), job.enqueued_at()), (id, 1, at(0)));
@@ -130,6 +169,8 @@ mod tests {
         assert_eq!(refused.code(), "authorization.denied");
         assert_eq!(hidden.code(), "jobs.not_found");
         assert_eq!(readers.dead_jobs().await.len(), 1, "still dead");
+        assert!(readers.records().await.is_empty());
+        assert!(strangers.records().await.is_empty());
     }
 
     #[tokio::test]
@@ -140,6 +181,7 @@ mod tests {
         let retry = crate::JobsUseCases::new(
             jobs.authorizer.clone(),
             jobs.queue.clone(),
+            jobs.dead.clone(),
             jobs.dead.clone(),
             JobCatalog::new([crate::testing::SEND_RECEIPT]).unwrap(),
             Arc::new(kernel::FixedClock(at(60))),
@@ -155,6 +197,7 @@ mod tests {
         assert_eq!(err.code(), "jobs.kind_not_declared");
         assert_eq!(err.kind(), kernel::ErrorKind::Conflict);
         assert_eq!(jobs.dead_jobs().await.len(), 1, "still dead");
+        assert!(jobs.records().await.is_empty());
         assert!(
             jobs.at(at(60))
                 .claim_jobs

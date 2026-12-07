@@ -1,10 +1,10 @@
 use async_trait::async_trait;
 use chrono::{DateTime, SubsecRound, Utc};
 use jobs_domain::{
-    ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease, QueuedJob,
+    ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease, QueuedJob,
 };
-use kernel::{AppError, Page, PageRequest, TimeAndId};
-use platform::database::{Database, push_page};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId};
+use platform::database::{Database, list_changes, push_page, record_change};
 use sqlx::QueryBuilder;
 use uuid::Uuid;
 
@@ -176,7 +176,11 @@ impl JobQueue for PgJobQueue {
     }
 }
 
-/// [`DeadJobRepository`] backed by the `jobs.dead_jobs` table.
+/// The module's records of changes (ADR 0049).
+const CHANGES: &str = "jobs.changes";
+
+/// [`DeadJobRepository`] backed by the `jobs.dead_jobs` table, and
+/// [`ChangeLog`] by `jobs.changes`.
 #[derive(Debug, Clone)]
 pub struct PgDeadJobRepository {
     db: Database,
@@ -276,16 +280,18 @@ impl DeadJobRepository for PgDeadJobRepository {
         page.try_page(jobs, DeadRow::into_dead, sort_key)
     }
 
-    async fn delete(&self, id: JobId) -> Result<(), AppError> {
+    async fn delete(&self, id: JobId, change: &Change) -> Result<(), AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         let deleted = sqlx::query("DELETE FROM jobs.dead_jobs WHERE id = $1")
             .bind(id.as_uuid())
-            .execute(self.db.writer())
+            .execute(&mut *tx)
             .await
             .map_err(AppError::internal)?;
         if deleted.rows_affected() == 0 {
             return Err(JobsError::NotFound.into());
         }
-        Ok(())
+        record_change(&mut tx, CHANGES, change).await?;
+        tx.commit().await.map_err(AppError::internal)
     }
 
     async fn forget(&self, job: &DeadJob) -> Result<bool, AppError> {
@@ -297,6 +303,19 @@ impl DeadJobRepository for PgDeadJobRepository {
             .execute(self.db.writer())
             .await
             .map_err(AppError::internal)?;
+        Ok(deleted.rows_affected() == 1)
+    }
+
+    async fn forget_retried(&self, job: &DeadJob, change: &Change) -> Result<bool, AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        let deleted = sqlx::query("DELETE FROM jobs.dead_jobs WHERE id = $1 AND died_at = $2")
+            .bind(job.id().as_uuid())
+            .bind(job.died_at())
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::internal)?;
+        record_change(&mut tx, CHANGES, change).await?;
+        tx.commit().await.map_err(AppError::internal)?;
         Ok(deleted.rows_affected() == 1)
     }
 
@@ -347,4 +366,15 @@ fn count(attempts: i32) -> Result<u32, AppError> {
 
 fn column(attempts: u32) -> Result<i32, AppError> {
     i32::try_from(attempts).map_err(AppError::internal)
+}
+
+#[async_trait]
+impl ChangeLog for PgDeadJobRepository {
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError> {
+        list_changes(self.db.reader(), CHANGES, filter, &page).await
+    }
 }

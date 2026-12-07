@@ -418,11 +418,15 @@ mod tests {
             unreachable!("a sweep only deletes")
         }
 
-        async fn delete(&self, _: JobId) -> Result<(), AppError> {
+        async fn delete(&self, _: JobId, _: &kernel::Change) -> Result<(), AppError> {
             unreachable!("a sweep only deletes")
         }
 
         async fn forget(&self, _: &DeadJob) -> Result<bool, AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
+        async fn forget_retried(&self, _: &DeadJob, _: &kernel::Change) -> Result<bool, AppError> {
             unreachable!("a sweep only deletes")
         }
 

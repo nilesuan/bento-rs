@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-07
 - Amends [0041](0041-record-changes-to-who-may-do-what.md) and [0047](0047-one-list-of-every-modules-changes.md)
+- Amended by [0051](0051-record-a-retry-with-the-forgetting-of-its-dead-job.md): a dead job's retry is recorded with the forgetting of the dead job, once the job is queued again, so a retry whose dead job cannot then be forgotten has no record
 - Related: [0046](0046-refuse-edits-to-records-of-changes.md)
 
 ## Context

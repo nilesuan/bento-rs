@@ -207,6 +207,8 @@ Each rollout set saves a record of who set it and when, in the same transaction 
 | `POST /jobs/dead/{id}/retry` | `retryDeadJob` | `jobs:RetryDeadJob`; readers 403 | 202 | 404 `jobs.not_found` |
 | `DELETE /jobs/dead/{id}` | `deleteDeadJob` | `jobs:DeleteDeadJob`; readers 403 | 204 | 404 `jobs.not_found` |
 
+Each retry and each deletion saves a record of who did it, and when, with the forgetting of the dead job ([ADR 0049](../adr/0049-record-every-admin-action.md)). Admins read them in [the one list](#audit), at `GET /audit/changes`, as `jobs:RetryDeadJob` and `jobs:DeleteDeadJob` on `urn:bento::jobs:dead-job/<id>`. A record holds neither the payload nor the error.
+
 ### Audit
 
 [rest.rs](../../modules/audit/api/src/rest.rs) ([ADR 0047](../adr/0047-one-list-of-every-modules-changes.md)).
@@ -215,7 +217,7 @@ Each rollout set saves a record of who set it and when, in the same transaction 
 |---|---|---|---|---|
 | `GET /audit/changes` | `auditChanges` | `audit:ListChanges`, and the own list of each module in it: `access:ListChanges`, and `identity:ListChanges` unless `AUTH_PROVIDER=oidc` | 200 page of every module's records, the newest first | 422 `request.invalid_query`, `page.invalid_cursor` |
 
-Every module's [records of changes](#records-of-changes) in one list: access's, features', and identity's unless `AUTH_PROVIDER=oidc`. It takes the same filters and pages, with one cursor for every module. A module that cannot answer fails the list: 500 over REST, and over GraphQL an error whose `extensions.code` is `INTERNAL_SERVER_ERROR`. A walk through the list that outlasts a change of its modules, such as a release that adds one or a change of `AUTH_PROVIDER`, does not show the added module's records in the pages it read before the change: start again to read them.
+Every module's [records of changes](#records-of-changes) in one list: access's, features', jobs', and identity's unless `AUTH_PROVIDER=oidc`. It takes the same filters and pages, with one cursor for every module. A module that cannot answer fails the list: 500 over REST, and over GraphQL an error whose `extensions.code` is `INTERNAL_SERVER_ERROR`. A walk through the list that outlasts a change of its modules, such as a release that adds one or a change of `AUTH_PROVIDER`, does not show the added module's records in the pages it read before the change: start again to read them.
 
 ### Operational endpoints
 

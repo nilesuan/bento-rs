@@ -439,10 +439,12 @@ mod tests {
     }
 
     fn setup() -> Setup {
+        let dead = Arc::new(InMemoryDeadJobRepository::default());
         let jobs = JobsUseCases::new(
             Arc::new(FakeAuthorizer::allow_all()),
             Arc::new(InMemoryJobQueue::default()),
-            Arc::new(InMemoryDeadJobRepository::default()),
+            dead.clone(),
+            dead,
             JobCatalog::new([WORKS, SLOW, PANICS]).unwrap(),
             Arc::new(SystemClock),
             chrono::TimeDelta::days(90),
@@ -532,6 +534,7 @@ mod tests {
             let jobs = JobsUseCases::new(
                 Arc::new(FakeAuthorizer::allow_all()),
                 queue.clone(),
+                dead.clone(),
                 dead.clone(),
                 JobCatalog::new(kinds.iter().copied()).unwrap(),
                 Arc::new(FixedClock(at)),

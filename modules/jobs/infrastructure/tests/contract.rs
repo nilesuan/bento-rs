@@ -512,8 +512,15 @@ mod queue {
     }
 }
 
-/// Where dead jobs are kept.
+/// Where dead jobs are kept, and the records of what admins did with them.
 mod dead_jobs {
+    use jobs_domain::{
+        ChangeLog,
+        authorization::{DELETE_DEAD_JOB, RETRY_DEAD_JOB, dead_job},
+    };
+    use kernel::{Action, Actor, Change, ChangeFilter};
+    use uuid::Uuid;
+
     use super::*;
 
     kernel::contract_tests! {
@@ -521,6 +528,8 @@ mod dead_jobs {
             keeps_finds_and_deletes_dead_jobs,
             a_job_that_dies_again_takes_the_place_of_its_dead_job,
             forgets_a_death_only_while_it_is_the_one_kept,
+            a_retry_forgets_its_death_and_is_recorded_even_if_the_job_died_again,
+            records_who_retried_and_deleted_dead_jobs,
             lists_dead_jobs_newest_first_all_or_of_one_kind,
             pages_through_dead_jobs_of_a_kind_both_ways,
             a_new_dead_job_does_not_move_the_next_page,
@@ -538,6 +547,23 @@ mod dead_jobs {
 
     const DELETE_CONTENT: &str = "files:DeleteContent";
     const ERASE_USER_DATA: &str = "users:EraseUserData";
+
+    /// An adapter of both ports, as each of ours is: the records are read
+    /// from the store that saves them.
+    trait Store: DeadJobRepository + ChangeLog {}
+    impl<T: DeadJobRepository + ChangeLog> Store for T {}
+
+    /// The record of an admin doing `action` to `job`, `at`.
+    fn by_an_admin(action: Action, job: &DeadJob, at: DateTime<Utc>) -> Change {
+        Change::new(&Actor::user(Uuid::now_v7()), action, dead_job(job.id()), at)
+    }
+
+    async fn recorded(dead_jobs: &dyn Store, filter: &ChangeFilter) -> Vec<Change> {
+        ChangeLog::list(dead_jobs, filter, PageRequest::first(100).expect("a page"))
+            .await
+            .expect("the changes")
+            .into_items()
+    }
 
     fn dead_at(kind: &str, died_at: DateTime<Utc>) -> DeadJob {
         dead(
@@ -646,7 +672,7 @@ mod dead_jobs {
         );
     }
 
-    async fn keeps_finds_and_deletes_dead_jobs(dead_jobs: &dyn DeadJobRepository) {
+    async fn keeps_finds_and_deletes_dead_jobs(dead_jobs: &dyn Store) {
         let job = dead_at(DELETE_CONTENT, SystemClock.now());
 
         dead_jobs.insert(&job).await.expect("insert");
@@ -656,10 +682,129 @@ mod dead_jobs {
         );
         assert_eq!(dead_jobs.find(JobId::generate()).await.expect("find"), None);
 
-        dead_jobs.delete(job.id()).await.expect("delete");
+        let deletion = by_an_admin(DELETE_DEAD_JOB, &job, SystemClock.now());
+        dead_jobs.delete(job.id(), &deletion).await.expect("delete");
         assert_eq!(dead_jobs.find(job.id()).await.expect("find"), None);
-        let err = dead_jobs.delete(job.id()).await.expect_err("gone");
+        let again = by_an_admin(DELETE_DEAD_JOB, &job, SystemClock.now());
+        let err = dead_jobs.delete(job.id(), &again).await.expect_err("gone");
         assert_eq!(err.code(), "jobs.not_found");
+        assert_eq!(
+            recorded(dead_jobs, &ChangeFilter::default()).await,
+            [deletion],
+            "only the deletion that deleted it is recorded"
+        );
+    }
+
+    async fn a_retry_forgets_its_death_and_is_recorded_even_if_the_job_died_again(
+        dead_jobs: &dyn Store,
+    ) {
+        let now = SystemClock.now();
+        let first = dead(JobId::generate(), DELETE_CONTENT, 1, "not found", now);
+        let again = dead(
+            first.id(),
+            DELETE_CONTENT,
+            10,
+            "the store did not answer",
+            now + TimeDelta::seconds(1),
+        );
+        dead_jobs.insert(&first).await.expect("insert");
+        dead_jobs.insert(&again).await.expect("insert again");
+
+        let late = by_an_admin(RETRY_DEAD_JOB, &first, now + TimeDelta::seconds(2));
+        assert!(
+            !dead_jobs
+                .forget_retried(&first, &late)
+                .await
+                .expect("forget"),
+            "it died again since"
+        );
+        assert_eq!(
+            dead_jobs.find(first.id()).await.expect("find"),
+            Some(again.clone())
+        );
+        let retry = by_an_admin(RETRY_DEAD_JOB, &again, now + TimeDelta::seconds(3));
+        assert!(
+            dead_jobs
+                .forget_retried(&again, &retry)
+                .await
+                .expect("forget")
+        );
+        assert_eq!(dead_jobs.find(first.id()).await.expect("find"), None);
+        assert_eq!(
+            recorded(dead_jobs, &ChangeFilter::default()).await,
+            [retry, late],
+            "both retries queued the job again, so both are recorded"
+        );
+    }
+
+    async fn records_who_retried_and_deleted_dead_jobs(dead_jobs: &dyn Store) {
+        let (ada, robot) = (Uuid::now_v7(), Uuid::now_v7());
+        let now = SystemClock.now();
+        let mut records = Vec::new();
+        let mut jobs = Vec::new();
+        for (seconds, action, by) in [
+            (0, RETRY_DEAD_JOB, Actor::user(ada)),
+            (1, DELETE_DEAD_JOB, Actor::service_account(robot)),
+            (2, RETRY_DEAD_JOB, Actor::user(ada)),
+            (3, DELETE_DEAD_JOB, Actor::user(ada)),
+        ] {
+            let job = dead_at(DELETE_CONTENT, now);
+            dead_jobs.insert(&job).await.expect("insert");
+            let change = Change::new(
+                &by,
+                action,
+                dead_job(job.id()),
+                now + TimeDelta::seconds(seconds),
+            );
+            if action == RETRY_DEAD_JOB {
+                assert!(
+                    dead_jobs
+                        .forget_retried(&job, &change)
+                        .await
+                        .expect("retry")
+                );
+            } else {
+                dead_jobs.delete(job.id(), &change).await.expect("delete");
+            }
+            records.push(change);
+            jobs.push(job);
+        }
+        records.reverse();
+
+        assert_eq!(
+            recorded(dead_jobs, &ChangeFilter::default()).await,
+            records,
+            "each record as given, the newest first, and nothing else"
+        );
+        let by_ada = ChangeFilter {
+            actor: Some(ada),
+            ..ChangeFilter::default()
+        };
+        assert_eq!(
+            recorded(dead_jobs, &by_ada).await,
+            [records[0].clone(), records[1].clone(), records[3].clone()]
+        );
+        let on_the_second = ChangeFilter {
+            resource: Some(dead_job(jobs[1].id())),
+            ..ChangeFilter::default()
+        };
+        assert_eq!(recorded(dead_jobs, &on_the_second).await, &records[2..3]);
+        let first = ChangeLog::list(
+            dead_jobs,
+            &ChangeFilter::default(),
+            PageRequest::first(3).expect("a page"),
+        )
+        .await
+        .expect("a page");
+        let rest = ChangeLog::list(
+            dead_jobs,
+            &ChangeFilter::default(),
+            PageRequest::after(first.next_cursor().expect("more").clone(), 3).expect("a page"),
+        )
+        .await
+        .expect("a page");
+        assert_eq!(first.items(), &records[..3]);
+        assert_eq!(rest.items(), &records[3..]);
     }
 
     async fn forgets_a_death_only_while_it_is_the_one_kept(dead_jobs: &dyn DeadJobRepository) {

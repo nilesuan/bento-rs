@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use kernel::{AppError, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
 
 use crate::{ClaimedJob, DeadJob, JobId, QueuedJob};
 
@@ -95,14 +95,24 @@ pub trait DeadJobRepository: Send + Sync {
     /// ([`TimeAndId`](kernel::TimeAndId)). Only those of `kind`, if given.
     async fn list(&self, kind: Option<&str>, page: PageRequest) -> Result<Page<DeadJob>, AppError>;
 
-    /// Forgets a dead job. Fails with
-    /// [`JobsError::NotFound`](crate::JobsError::NotFound) if there is none.
-    async fn delete(&self, id: JobId) -> Result<(), AppError>;
+    /// Forgets a dead job, because an admin deleted it, and saves `change`,
+    /// the record of that, in the same transaction (ADR 0049). Fails with
+    /// [`JobsError::NotFound`](crate::JobsError::NotFound) if there is
+    /// none, and saves no record.
+    async fn delete(&self, id: JobId, change: &Change) -> Result<(), AppError>;
 
     /// Forgets `job` if it is still the dead job kept under its id, as
     /// when it died: one kept since, because the job died again, stays.
-    /// Returns whether it forgot it.
+    /// Returns whether it forgot it. A worker forgets a death it lost to
+    /// another claim this way, and records nothing.
     async fn forget(&self, job: &DeadJob) -> Result<bool, AppError>;
+
+    /// Forgets `job` as [`forget`](Self::forget) does, because an admin
+    /// retried it, and saves `change`, the record of the retry, in the same
+    /// transaction (ADR 0049). The record is saved even if the job died
+    /// again since: it was queued again either way. Returns whether it
+    /// forgot it.
+    async fn forget_retried(&self, job: &DeadJob, change: &Change) -> Result<bool, AppError>;
 
     /// Forgets up to `limit` dead jobs that died before `before`, those
     /// that died first first, and returns how many it forgot. It passes
@@ -115,4 +125,17 @@ pub trait DeadJobRepository: Send + Sync {
         kept: &[&str],
         limit: u32,
     ) -> Result<u64, AppError>;
+}
+
+/// The records of the dead jobs that admins retried or deleted (ADR 0049).
+/// Read only: nothing changes or deletes a record.
+#[async_trait]
+pub trait ChangeLog: Send + Sync {
+    /// The changes that `filter` lists, the newest first, a page at a time.
+    /// May lag a moment behind the writes.
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError>;
 }

@@ -6,9 +6,9 @@ use std::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use jobs_domain::{
-    ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease, QueuedJob,
+    ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease, QueuedJob,
 };
-use kernel::{AppError, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
 use uuid::Uuid;
 
 /// [`JobQueue`] kept in memory, for tests and for running the server
@@ -149,29 +149,40 @@ fn with(
     )
 }
 
-/// [`DeadJobRepository`] kept in memory, for tests and for running the
-/// server without a database. Behaves like
+/// [`DeadJobRepository`] and [`ChangeLog`] kept in memory, for tests and
+/// for running the server without a database. Behaves like
 /// [`PgDeadJobRepository`](crate::PgDeadJobRepository).
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryDeadJobRepository {
-    jobs: Arc<RwLock<BTreeMap<JobId, DeadJob>>>,
+    /// The dead jobs, and the records of those admins retried or deleted,
+    /// in one lock, so that a change and its record are saved together.
+    state: Arc<RwLock<DeadJobs>>,
+}
+
+#[derive(Debug, Default)]
+struct DeadJobs {
+    jobs: BTreeMap<JobId, DeadJob>,
+    changes: Vec<Change>,
 }
 
 #[async_trait]
 impl DeadJobRepository for InMemoryDeadJobRepository {
     async fn insert(&self, job: &DeadJob) -> Result<(), AppError> {
-        let mut jobs = self.jobs.write().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let jobs = &mut state.jobs;
         jobs.insert(job.id(), job.clone());
         Ok(())
     }
 
     async fn find(&self, id: JobId) -> Result<Option<DeadJob>, AppError> {
-        let jobs = self.jobs.read().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let jobs = &state.jobs;
         Ok(jobs.get(&id).cloned())
     }
 
     async fn list(&self, kind: Option<&str>, page: PageRequest) -> Result<Page<DeadJob>, AppError> {
-        let jobs = self.jobs.read().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let jobs = &state.jobs;
         let of_kind = jobs
             .values()
             .filter(|job| kind.is_none_or(|kind| job.kind() == kind));
@@ -182,16 +193,18 @@ impl DeadJobRepository for InMemoryDeadJobRepository {
             .map(DeadJob::clone))
     }
 
-    async fn delete(&self, id: JobId) -> Result<(), AppError> {
-        let mut jobs = self.jobs.write().unwrap_or_else(PoisonError::into_inner);
-        match jobs.remove(&id) {
-            Some(_) => Ok(()),
-            None => Err(JobsError::NotFound.into()),
+    async fn delete(&self, id: JobId, change: &Change) -> Result<(), AppError> {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if state.jobs.remove(&id).is_none() {
+            return Err(JobsError::NotFound.into());
         }
+        state.changes.push(change.clone());
+        Ok(())
     }
 
     async fn forget(&self, job: &DeadJob) -> Result<bool, AppError> {
-        let mut jobs = self.jobs.write().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let jobs = &mut state.jobs;
         // When it died says which death it is, as in Postgres.
         if jobs
             .get(&job.id())
@@ -203,13 +216,28 @@ impl DeadJobRepository for InMemoryDeadJobRepository {
         Ok(false)
     }
 
+    async fn forget_retried(&self, job: &DeadJob, change: &Change) -> Result<bool, AppError> {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        // When it died says which death it is, as in Postgres.
+        let kept = state
+            .jobs
+            .get(&job.id())
+            .is_some_and(|kept| kept.died_at() == job.died_at());
+        if kept {
+            state.jobs.remove(&job.id());
+        }
+        state.changes.push(change.clone());
+        Ok(kept)
+    }
+
     async fn delete_died_before(
         &self,
         before: DateTime<Utc>,
         kept: &[&str],
         limit: u32,
     ) -> Result<u64, AppError> {
-        let mut jobs = self.jobs.write().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let jobs = &mut state.jobs;
         let mut old: Vec<(DateTime<Utc>, JobId)> = jobs
             .values()
             .filter(|job| job.died_at() < before && !kept.contains(&job.kind()))
@@ -221,5 +249,22 @@ impl DeadJobRepository for InMemoryDeadJobRepository {
             jobs.remove(id);
         }
         Ok(old.len() as u64)
+    }
+}
+
+#[async_trait]
+impl ChangeLog for InMemoryDeadJobRepository {
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let changes = state
+            .changes
+            .iter()
+            .filter(|change| filter.matches(change))
+            .cloned();
+        page.read(changes, Change::sort_key)
     }
 }

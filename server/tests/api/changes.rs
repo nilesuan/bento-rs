@@ -1,9 +1,11 @@
 //! The records of who changed what, and when, end to end: the access
-//! module's and the identity module's (ADR 0041), the features module's
-//! (ADR 0049), and the audit module's one list of them all (ADR 0047), over
-//! REST and GraphQL, for admins only.
+//! module's and the identity module's (ADR 0041), the features and jobs
+//! modules' (ADR 0049), and the audit module's one list of them all (ADR
+//! 0047), over REST and GraphQL, for admins only.
 
 use axum::http::StatusCode;
+use files_domain::jobs::DELETE_CONTENT;
+use kernel::NewJob;
 use serde_json::{Value, json};
 
 use crate::support::{TestApp, TestUser};
@@ -591,4 +593,41 @@ async fn a_deny_of_a_modules_own_list_holds_in_the_one_list() {
     // The rest of what `*` allows still holds.
     let identity = app.get_as(&ada, "/api/v1/identity/changes").await;
     assert_eq!(identity.status, StatusCode::OK, "{identity:?}");
+}
+
+#[tokio::test]
+async fn the_one_list_says_who_retried_and_who_deleted_a_dead_job() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    // A job that can never succeed: its payload names no content.
+    let doomed = NewJob::new(DELETE_CONTENT, &json!({ "key": "../etc" })).expect("a payload");
+    let id = app.enqueue(doomed).await;
+    assert_eq!(app.run_jobs().await, 1, "it dies of its one try");
+
+    let retried = app
+        .post_empty_as(&admin, &format!("/api/v1/jobs/dead/{id}/retry"))
+        .await;
+    assert_eq!(retried.status, StatusCode::ACCEPTED, "{retried:?}");
+    assert_eq!(app.run_jobs().await, 1, "it dies again");
+    let deleted = app
+        .delete_as(&admin, &format!("/api/v1/jobs/dead/{id}"))
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+
+    let dead_job = format!("urn:bento::jobs:dead-job/{id}");
+    let about_it = app
+        .get_as(
+            &admin,
+            &format!("/api/v1/audit/changes?resource={dead_job}"),
+        )
+        .await;
+    assert_eq!(about_it.status, StatusCode::OK, "{about_it:?}");
+    assert_eq!(
+        records(&about_it.body["items"]),
+        [
+            record("USER", &admin, "jobs:DeleteDeadJob", &dead_job, None),
+            record("USER", &admin, "jobs:RetryDeadJob", &dead_job, None),
+        ]
+    );
+    assert_eq!(about_it.body["items"][0]["principalId"], Value::Null);
 }
