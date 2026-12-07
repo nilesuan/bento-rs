@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Instructions for AI coding agents working in this repository. Codex, Cursor, Copilot, Gemini and others read AGENTS.md files directly; Claude Code reads each through the `CLAUDE.md` beside it. Humans: it is also the fastest way in.
+Instructions for AI coding agents. Codex, Cursor, Copilot, Gemini and others read AGENTS.md files directly; Claude Code reads each through the `CLAUDE.md` beside it. Humans: it is also the fastest way in.
 
 This file holds what applies everywhere. A folder with rules of its own has an AGENTS.md too, listed in [Where things are](#where-things-are): read it before you change a file in that folder. It adds to this file, and never overrides it ([ADR 0031](docs/adr/0031-instructions-per-folder.md)).
 
@@ -87,9 +87,10 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 - `server/schema.graphql` is regenerated and committed if the GraphQL schema changed.
 - Docs are updated when commands, rules, layout or behaviour change, including this file and the AGENTS.md of the folder you changed.
 - Architectural decisions are recorded in [docs/adr/](docs/adr/).
-- A notable change has an entry in the Unreleased section of [CHANGELOG.md](CHANGELOG.md). A fix says what a project made from the template must change to get it, since projects copy the code.
+- A notable change has an entry in the Unreleased section of [CHANGELOG.md](CHANGELOG.md). A fix says what a project made from the template must change to get it.
 - A change to the release's scope, risks, known issues or evidence updates its document in [docs/product/](docs/product/register.md).
 - Commits follow Conventional Commits: `feat(orders): …`, `fix(users): …`.
+- Every date and time is in UTC: `date -u +%F`, 07:16Z.
 
 ## Don't
 

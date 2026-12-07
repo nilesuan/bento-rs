@@ -15,7 +15,7 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 3. Open the ADR in the same pull request as the change, with status `accepted` once merged.
 4. Never rewrite an accepted ADR. To change a decision, write a new one and mark the old one `superseded by NNNN`.
 
-Dates are in UTC, as everywhere in the docs ([AGENTS.md](../AGENTS.md)). Those of 0001 to 0007, 0019 to 0023, 0032 to 0035 and 0046 were written before that rule, in the maintainer's time zone (AEDT, UTC+11): each is the day after the UTC date. They stay as written, since an accepted ADR is never rewritten.
+Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)). Those of 0001 to 0007, 0019 to 0023, 0032 to 0035 and 0046 were written before that rule, in the maintainer's time zone (AEDT, UTC+11): each is the day after the UTC date. They stay as written, since an accepted ADR is never rewritten.
 
 ## Index
 
