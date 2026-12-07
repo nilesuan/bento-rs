@@ -124,7 +124,7 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
 - the checks of each push: What changed, Format and lint, Tests without services, Migrations, Unused dependencies, Workflow lint and Doc warnings;
 - the checks of each pull request: What the pull request changes, Integration tests, Minimum Rust version and Docker image.
 
-Branch protection on `main` must require the same jobs, as a branch and a pull request run them, both What changed jobs included, since a skipped check counts as passed ([risks](risks.md), RISK-09). From 2026-12-05 until #52, it required the six jobs of the one workflow. It asks for no approving review, since one maintainer cannot approve their own pull request, and an admin can pass it only deliberately, with `gh pr merge --admin`.
+Branch protection on `main` must require the same jobs, as a branch and a pull request run them, both What changed jobs included, since a skipped check counts as passed ([risks](risks.md), RISK-09). From 2026-12-05 to 2026-12-08, it required the six jobs of the one workflow, and since then the eleven of the tiers. It asks for no approving review, since one maintainer cannot approve their own pull request, and an admin can pass it only deliberately, with `gh pr merge --admin`.
 
 ## Verification and change handling
 

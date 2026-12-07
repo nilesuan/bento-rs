@@ -7,6 +7,12 @@ name: Release image
 #
 # Run workflow runs it on any branch, to try it: the image is tagged only
 # `sha-<commit>`. How to verify an image: docs/guides/run-the-image.md.
+#
+# It publishes only a commit that ci.yml checked whole, since a pull
+# request leaves the image, the minimum Rust version and some tests to that
+# run (ADR 0045): a run of ci.yml must have passed on it, and a version
+# tag's commit must be on the default branch. To try a branch, Run workflow
+# on ci.yml there first.
 
 on:
   push:
@@ -23,8 +29,55 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  checked:
+    name: Check that CI passed on the commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      # To read the runs of ci.yml.
+      actions: read
+      # To compare the commit with the default branch.
+      contents: read
+    steps:
+      # A run of ci.yml that is still going is waited for. One that failed,
+      # or none at all, stops the release before it builds anything: fix
+      # the commit's run, or start one with Run workflow on ci.yml, then run
+      # this again.
+      - name: Check that ci.yml passed on the commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            on=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$DEFAULT_BRANCH" --jq .status)
+            if [ "$on" != identical ] && [ "$on" != ahead ]; then
+              echo "::error::$GITHUB_REF_NAME names $GITHUB_SHA, which is not on $DEFAULT_BRANCH: a release is built from a commit of $DEFAULT_BRANCH"
+              exit 1
+            fi
+          fi
+          runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
+            --limit 100 --json databaseId,status,conclusion,url)
+          passed=$(jq -r '[.[] | select(.conclusion == "success")][0].url // empty' <<< "$runs")
+          if [ -n "$passed" ]; then
+            echo "ci.yml passed on $GITHUB_SHA: $passed"
+            exit 0
+          fi
+          going=$(jq -r '[.[] | select(.status != "completed")][0].databaseId // empty' <<< "$runs")
+          if [ -z "$going" ]; then
+            echo "::error::No run of ci.yml passed on $GITHUB_SHA. Fix the commit's run, or start one with Run workflow on ci.yml, then run this again"
+            exit 1
+          fi
+          echo "Waiting for run $going of ci.yml on $GITHUB_SHA"
+          if ! gh run watch "$going" --repo "$GITHUB_REPOSITORY" --exit-status --interval 30 > /dev/null; then
+            echo "::error::Run $going of ci.yml on $GITHUB_SHA did not pass. Fix it, then run this again"
+            exit 1
+          fi
+          echo "ci.yml passed on $GITHUB_SHA"
+
   image:
     name: Build, scan, publish and sign
+    needs: checked
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
