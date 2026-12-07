@@ -5,8 +5,9 @@
 //! down, `serve`, which checks tokens and queues jobs, refuses to start, and
 //! so does `work` without RabbitMQ, while `work` without the provider, and the
 //! commands that repair access without either, still run. Where SES's
-//! settings name no region, `serve` and `work`, which send email, refuse to
-//! start, while the other commands, which read none of them, still run.
+//! settings name no region, `work`, and `serve` while it runs the workers,
+//! which send email, refuse to start, while `serve` without them, and the
+//! other commands, which read none of those settings, still run.
 
 #![cfg(unix)]
 
@@ -261,6 +262,45 @@ fn ended(mut child: Child) -> (bool, String) {
     )
 }
 
+/// Runs `command` until it logs a line that holds `said`, within a minute,
+/// then stops it with SIGTERM, and checks that it stops cleanly. It must
+/// listen for SIGTERM by the time it logs that.
+fn runs_until_told_to_stop(mut command: Command, said: &str) {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary runs");
+    let (lines, read) = mpsc::channel();
+    let stdout = child.stdout.take().expect("its stdout");
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if lines.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match read.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) if line.contains(said) => break,
+            Ok(_) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let (_, stderr) = ended(child);
+                panic!("it never logged {said:?}: {stderr}");
+            }
+        }
+    }
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(killed.success());
+    let (stopped, stderr) = ended(child);
+    assert!(stopped, "it did not stop cleanly: {stderr}");
+}
+
 /// `command` run until it ends, with only its stderr kept.
 fn run_to_the_end(mut command: Command) -> (bool, String) {
     ended(
@@ -339,41 +379,12 @@ fn work_runs_while_the_provider_is_down_and_serve_does_not_start() {
         "{stderr}"
     );
 
-    let mut work = command(&["work"], &database.url, dir.path(), &files, &env)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the binary runs");
-    let (lines, read) = mpsc::channel();
-    let stdout = work.stdout.take().expect("its stdout");
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if lines.send(line).is_err() {
-                return;
-            }
-        }
-    });
-    let deadline = Instant::now() + Duration::from_secs(60);
     // `work` listens for SIGTERM before it starts its workers, and so
     // before it logs this: a SIGTERM from then on stops it cleanly.
-    loop {
-        match read.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(line) if line.contains("running background jobs") => break,
-            Ok(_) => {}
-            Err(_) => {
-                let _ = work.kill();
-                let (_, stderr) = ended(work);
-                panic!("work never ran its workers: {stderr}");
-            }
-        }
-    }
-    let killed = Command::new("kill")
-        .args(["-TERM", &work.id().to_string()])
-        .status()
-        .expect("kill runs");
-    assert!(killed.success());
-    let (stopped, stderr) = ended(work);
-    assert!(stopped, "work did not stop cleanly: {stderr}");
+    runs_until_told_to_stop(
+        command(&["work"], &database.url, dir.path(), &files, &env),
+        "running background jobs",
+    );
 }
 
 #[test]
@@ -452,4 +463,13 @@ fn only_the_commands_that_send_email_need_ses_settings() {
         assert!(!started, "{args} started");
         assert!(stderr.contains("MAIL_SES_REGION"), "{args}: {stderr}");
     }
+
+    // Without its workers, `serve` sends no email either. It listens for
+    // SIGTERM before it logs this.
+    let mut env = env.to_vec();
+    env.extend([("APP_RUN_WORKERS", "false"), ("LOG_FORMAT", "json")]);
+    runs_until_told_to_stop(
+        command(&["serve"], &database.url, dir.path(), &files, &env),
+        "background workers off",
+    );
 }

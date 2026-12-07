@@ -86,12 +86,17 @@ impl Command {
         matches!(self, Self::Serve | Self::Work)
     }
 
-    /// Whether it may send email: `serve` and `work`, which run the worker
-    /// that delivers it (`serve` unless `APP_RUN_WORKERS=false`). They read
-    /// SES's settings as they start; the others start while those cannot
-    /// be read, such as a region that only the instance's metadata names.
-    fn sends_email(&self) -> bool {
-        matches!(self, Self::Serve | Self::Work)
+    /// Whether it sends email: `work`, and `serve` while it runs the
+    /// workers (`APP_RUN_WORKERS`), since only the worker delivers it. They
+    /// read SES's settings as they start; the others start while those
+    /// cannot be read, such as a region that only the instance's metadata
+    /// names.
+    fn sends_email(&self, config: &Config) -> bool {
+        match self {
+            Self::Work => true,
+            Self::Serve => config.workers.with_server,
+            _ => false,
+        }
     }
 
     fn from_args() -> anyhow::Result<Self> {
@@ -215,7 +220,7 @@ async fn modules(
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     Modules::postgres(
         resources,
-        email_sender(config, command.sends_email()).await?,
+        email_sender(config, command.sends_email(config)).await?,
         blob_store(config)?,
         job_queue(config, resources, clock.clone(), command.uses_job_queue()).await?,
         &settings,

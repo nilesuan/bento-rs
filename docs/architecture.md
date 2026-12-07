@@ -654,7 +654,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `MAIL_API_URL` | the provider's | Where its API is, if not at the usual address: another region, such as `https://api.eu.mailgun.net` |
 | `MAIL_MAILGUN_DOMAIN` | required for `mailgun` | The sending domain set up at Mailgun |
 | `MAIL_POSTMARK_STREAM` | `outbound` | Postmark's message stream |
-| `MAIL_SES_REGION` | `AWS_REGION`, as the AWS SDK reads it | The region SES sends from, for `ses`. `serve` and `work` do not start without one |
+| `MAIL_SES_REGION` | `AWS_REGION`, as the AWS SDK reads it | The region SES sends from, for `ses`. `work`, and `serve` while it runs the workers, do not start without one |
 | `MAIL_SES_CONFIGURATION_SET` | unset | The configuration set SES sends each email with, for `ses`. Unset, SES uses the identity's default set, if it has one |
 | `AWS_ENDPOINT_URL_SESV2` | unset (AWS) | A service other than AWS that speaks SES's API v2, such as an emulator |
 | `MAIL_FROM` | `no-reply@example.com` | The sender, such as `Shop <no-reply@shop.example>`, on a domain the provider has verified |
