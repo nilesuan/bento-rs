@@ -241,4 +241,6 @@ The full list is in [known issues](docs/product/known-issues.md).
 
 ### Security
 
-No security advisory has been published.
+No security advisory of bento-rs has been published.
+
+- **serde_json 1.0.157** (#73): it fixes two advisories that name 1.0.154, which the template held. [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html): parsing untrusted JSON into a `serde_json::Value` can overflow the stack, a denial of service. `PUT /api/v1/policies/{name}` parses its body, whose policy document is a `Value`, before it checks who is calling, so any caller may be able to stop the server; this was not tried. [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html): deserializing a `RawValue` from a `Map` of untrusted data skips JSON validation. GitHub's advisory database has neither, so Dependabot raised no alert. A project made from an earlier commit runs `cargo update -p serde_json --precise 1.0.157`, and raises serde_json's requirement in the root `Cargo.toml` to `1.0.157`.
