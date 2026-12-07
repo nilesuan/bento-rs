@@ -125,7 +125,7 @@ What these runs do not cover: a rollout and a rollback against a deployment, a d
 | GAP-04 | Telemetry was checked by hand against otel-lgtm and a fake Sentry DSN only, not against a hosted backend | Low | Before a project uses one | The project | Open | T-10 |
 | GAP-05 | No load, soak, fuzz or security testing. Dependabot watches `main`, which has none of the stack's new dependencies yet, and nothing checks the branches | Medium | Before a project faces the internet | Maintainer | Open | [Risks](risks.md), RISK-05 |
 | GAP-06 | Shutdown is not tested with a request or a job in flight at the signal. Since #44, CI stops `serve` and `work` with SIGTERM (`server/tests/probes.rs`), a test checks that requests are served while readiness answers 503, and the notification worker's stop is tested with an email in hand | Low | Next release | Maintainer | Open | T-09; [CI runs on main](#ci-runs-on-main-since-the-stack) |
-| GAP-07 | Only Postgres 18 is tested | Low | When a project needs another version | The project | Open | [ci.yml](../../.github/workflows/ci.yml) |
+| GAP-07 | Only Postgres 18 is tested | Low | When a project needs another version | The project | Open | [docker-compose.yml](../../docker-compose.yml), which CI starts Postgres from since #52 |
 
 ## Quality attributes and operational checks
 

@@ -1,5 +1,7 @@
 //! The packages a change can affect, so that CI checks those and skips the
 //! rest ([ADR 0022](../../docs/adr/0022-check-what-a-change-affects.md)).
+//! Which of their integration tests it calls for is
+//! [`integrations`](crate::integrations)' choice.
 //!
 //! A changed file belongs to the package whose directory holds it, the
 //! deepest one. A change to a package's code, which is anything but its
@@ -14,9 +16,12 @@
 //! affect none. Whenever a package is affected, so is `xtask`, whose
 //! architecture test reads every package's manifest and migrations.
 //!
-//! The Docker image holds `server`'s binary. It is affected when `server` is
-//! built from changed code, when the Dockerfile or `.dockerignore` changes,
-//! and when everything is.
+//! The Docker image, and the build on the minimum Rust version, are checked
+//! again when the dependencies or the toolchain change: `Cargo.lock`, the
+//! root `Cargo.toml` or a package's, or the toolchain file, and, for the
+//! image, the Dockerfile or `.dockerignore`. A change to code alone leaves
+//! them to the run on `main`, which checks everything
+//! ([ADR 0045](../../docs/adr/0045-test-in-tiers.md)).
 
 use std::{
     collections::BTreeSet,
@@ -44,6 +49,10 @@ const EVERYTHING: &[&str] = &[
     ".github/workflows/",
 ];
 
+/// A package's manifest, which names its dependencies: a change to one is
+/// built into the image, and on the minimum Rust version, again.
+const MANIFEST: &str = "Cargo.toml";
+
 /// Files that the image's build reads, besides the packages.
 const IMAGE_FILES: &[&str] = &["Dockerfile", ".dockerignore"];
 
@@ -52,9 +61,6 @@ const IMAGE_FILES: &[&str] = &["Dockerfile", ".dockerignore"];
 /// reads them, even inside a package: only the architecture test of
 /// [`TOOLING`] does.
 const AGENT_FILES: &[&str] = &[agents::AGENTS, agents::CLAUDE];
-
-/// The package whose binary the image holds (the Dockerfile builds it).
-const IMAGE_PACKAGE: &str = "server";
 
 /// Affected whenever any package is: its architecture test reads every
 /// package's manifest and migrations.
@@ -102,10 +108,13 @@ pub struct Affected {
     pub packages: BTreeSet<String>,
     /// Whether the Docker image must be built again.
     pub image: bool,
+    /// Whether the build on the minimum Rust version must be checked again.
+    pub msrv: bool,
 }
 
 impl Affected {
-    /// Every package and the image, whatever changed.
+    /// Every package, the image and the minimum Rust version, whatever
+    /// changed.
     pub fn all(packages: &[Package]) -> Self {
         Self {
             everything: true,
@@ -114,6 +123,7 @@ impl Affected {
                 .map(|package| package.name.clone())
                 .collect(),
             image: true,
+            msrv: true,
         }
     }
 
@@ -132,14 +142,15 @@ impl Affected {
     }
 
     /// Lines for `$GITHUB_OUTPUT`, which CI's jobs read: `packages`, the
-    /// arguments above, empty when no package is affected; `all`; and
-    /// `image`.
+    /// arguments above, empty when no package is affected; `all`; `image`;
+    /// and `msrv`.
     pub fn github_output(&self) -> String {
         format!(
-            "packages={}\nall={}\nimage={}\n",
+            "packages={}\nall={}\nimage={}\nmsrv={}\n",
             self.cargo_args().join(" "),
             self.everything,
-            self.image
+            self.image,
+            self.msrv
         )
     }
 }
@@ -208,12 +219,14 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
     let mut code = BTreeSet::new();
     let mut tests = BTreeSet::new();
     let mut image = false;
+    let mut dependencies = false;
     for path in changed {
         match owner(packages, path) {
             Owner::Everything => return Affected::all(packages),
             Owner::Image => image = true,
             Owner::Code(name) => {
                 code.insert(name);
+                dependencies |= path.file_name().is_some_and(|file| file == MANIFEST);
             }
             Owner::Tests(name) => {
                 tests.insert(name);
@@ -222,10 +235,27 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
         }
     }
 
-    let built = built_from(packages, code);
-    let mut names: BTreeSet<&str> = built.clone();
+    let mut names = reached_from(packages, code);
     names.extend(tests);
-    names.extend(
+    if !names.is_empty() && packages.iter().any(|package| package.name == TOOLING) {
+        names.insert(TOOLING);
+    }
+
+    Affected {
+        everything: false,
+        packages: names.into_iter().map(str::to_owned).collect(),
+        image: image || dependencies,
+        msrv: dependencies,
+    }
+}
+
+/// The packages that a change to the code of the packages in `code` reaches:
+/// those built from it, and each package with a dev-dependency on one of
+/// them, since its tests use it.
+pub fn reached_from<'a>(packages: &'a [Package], code: BTreeSet<&'a str>) -> BTreeSet<&'a str> {
+    let built = built_from(packages, code);
+    let mut reached = built.clone();
+    reached.extend(
         packages
             .iter()
             .filter(|package| {
@@ -236,15 +266,7 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
             })
             .map(|package| package.name.as_str()),
     );
-    if !names.is_empty() && packages.iter().any(|package| package.name == TOOLING) {
-        names.insert(TOOLING);
-    }
-
-    Affected {
-        everything: false,
-        packages: names.into_iter().map(str::to_owned).collect(),
-        image: image || built.contains(IMAGE_PACKAGE),
-    }
+    reached
 }
 
 /// `changed`, and every package built from one of them: those that depend
@@ -457,7 +479,8 @@ mod tests {
             ]
         );
         assert!(!affected.everything);
-        assert!(affected.image, "server is built from users-domain");
+        assert!(!affected.image, "the run on main builds it");
+        assert!(!affected.msrv);
     }
 
     #[test]
@@ -480,7 +503,10 @@ mod tests {
             names(&affected),
             ["server", "users-infrastructure", "xtask"]
         );
-        assert!(!affected.image, "the binary did not change");
+        assert!(
+            !affected.image,
+            "neither the lockfile nor the Dockerfile changed"
+        );
     }
 
     #[test]
@@ -546,6 +572,7 @@ mod tests {
             assert!(affected.everything, "{path}");
             assert_eq!(affected.packages.len(), workspace().len(), "{path}");
             assert!(affected.image, "{path}");
+            assert!(affected.msrv, "{path}");
         }
     }
 
@@ -556,6 +583,10 @@ mod tests {
         assert_eq!(
             names(&affected),
             ["orders-application", "orders-domain", "server", "xtask"]
+        );
+        assert!(
+            affected.image && affected.msrv,
+            "the manifest names its dependencies, which may change what is built"
         );
     }
 
@@ -574,7 +605,7 @@ mod tests {
         assert!(affected.cargo_args().is_empty());
         assert_eq!(
             affected.github_output(),
-            "packages=\nall=false\nimage=false\n"
+            "packages=\nall=false\nimage=false\nmsrv=false\n"
         );
     }
 
@@ -602,6 +633,7 @@ mod tests {
         let affected = changing(&["Dockerfile", "docs/README.md"]);
         assert!(affected.packages.is_empty());
         assert!(affected.image);
+        assert!(!affected.msrv);
     }
 
     #[test]
@@ -643,13 +675,13 @@ mod tests {
         );
         assert_eq!(
             some.github_output(),
-            "packages=-p orders-application -p server -p xtask\nall=false\nimage=true\n"
+            "packages=-p orders-application -p server -p xtask\nall=false\nimage=false\nmsrv=false\n"
         );
         let all = changing(&["Cargo.lock"]);
         assert_eq!(all.cargo_args(), ["--workspace"]);
         assert_eq!(
             all.github_output(),
-            "packages=--workspace\nall=true\nimage=true\n"
+            "packages=--workspace\nall=true\nimage=true\nmsrv=true\n"
         );
     }
 }

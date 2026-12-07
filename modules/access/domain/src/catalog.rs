@@ -175,7 +175,7 @@ impl Catalog {
 
     /// A resource is `*`, or a pattern that matches the names of resources
     /// of a type that a module declares: `urn:<app>::<module>:<type>/<id>`
-    /// ([`kernel::urn`]). The app, tenant, module and type are checked in
+    /// ([`kernel::urn()`]). The app, tenant, module and type are checked in
     /// turn, wildcards and all. A `*` may stand for any run of characters,
     /// `:` and `/` included, so what comes after one is not checked.
     fn check_resource(&self, pattern: &Pattern) -> Result<(), String> {
