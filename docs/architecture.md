@@ -650,7 +650,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `AUTH_OIDC_JWKS_URL` | from discovery | Where the provider's keys are, for a provider without a discovery document |
 | `MAIL_TRANSPORT` | `smtp` | How email leaves: `smtp`; a provider's API, `ses` (Amazon SES), `mailgun`, `mailchimp` (Mailchimp Transactional), `sendgrid`, `postmark` or `resend`; or `log`, to log each email's recipient and subject instead of sending it ([guide](guides/send-email.md)) |
 | `MAIL_SMTP_URL` | `smtp://localhost:1025` | The SMTP server (Mailpit in development); `smtps://user:password@host:465` for a provider |
-| `MAIL_API_KEY` | required for an API | The provider's API key, or Postmark's server token |
+| `MAIL_API_KEY` | required for `mailgun`, `mailchimp`, `sendgrid`, `postmark` and `resend` | The provider's API key, or Postmark's server token. SES uses AWS SDK credentials and does not require this key |
 | `MAIL_API_URL` | the provider's | Where its API is, if not at the usual address: another region, such as `https://api.eu.mailgun.net` |
 | `MAIL_MAILGUN_DOMAIN` | required for `mailgun` | The sending domain set up at Mailgun |
 | `MAIL_POSTMARK_STREAM` | `outbound` | Postmark's message stream |

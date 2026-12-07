@@ -46,8 +46,14 @@ struct Answer {
     /// Headers besides `content-type`, `content-length` and `connection`.
     headers: Vec<(String, String)>,
     body: String,
-    /// Closes the connection after the start of the body.
-    cut_short: bool,
+    ending: Ending,
+}
+
+#[derive(Clone, Copy)]
+enum Ending {
+    Complete,
+    CutShort,
+    Stall,
 }
 
 struct State {
@@ -72,7 +78,7 @@ impl FakeApi {
                 status: 200,
                 headers: Vec::new(),
                 body: "{}".to_owned(),
-                cut_short: false,
+                ending: Ending::Complete,
             },
             requests: Vec::new(),
         }));
@@ -96,6 +102,29 @@ impl FakeApi {
     /// Answers every request with `status`, `headers` and `body` from now
     /// on.
     pub fn answer_with_headers(&self, status: u16, headers: &[(&str, &str)], body: &str) {
+        self.set_answer(status, headers, body, Ending::Complete);
+    }
+
+    /// Starts the body, then loses the connection.
+    pub fn answer_cut_short(&self, status: u16) {
+        self.answer_cut_short_with_headers(status, &[]);
+    }
+
+    pub fn answer_cut_short_with_headers(&self, status: u16, headers: &[(&str, &str)]) {
+        self.set_answer(
+            status,
+            headers,
+            r#"[{"status": "sent", "message": "Queued"}]"#,
+            Ending::CutShort,
+        );
+    }
+
+    /// Sends the status and headers, but never finishes the body.
+    pub fn answer_stalled(&self, status: u16) {
+        self.set_answer(status, &[], "{}", Ending::Stall);
+    }
+
+    fn set_answer(&self, status: u16, headers: &[(&str, &str)], body: &str, ending: Ending) {
         self.state().answer = Answer {
             status,
             headers: headers
@@ -103,18 +132,7 @@ impl FakeApi {
                 .map(|&(name, value)| (name.to_owned(), value.to_owned()))
                 .collect(),
             body: body.to_owned(),
-            cut_short: false,
-        };
-    }
-
-    /// Answers every request with `status` from now on, but loses the
-    /// connection partway through the body.
-    pub fn answer_cut_short(&self, status: u16) {
-        self.state().answer = Answer {
-            status,
-            headers: Vec::new(),
-            body: r#"[{"status": "sent", "message": "Queued"}]"#.to_owned(),
-            cut_short: true,
+            ending,
         };
     }
 
@@ -151,14 +169,14 @@ async fn answer(mut stream: TcpStream, state: Arc<Mutex<State>>) {
     let Some(request) = read_request(&mut stream).await else {
         return;
     };
-    let response = {
+    let (response, ending) = {
         let mut state = lock(&state);
         state.requests.push(request);
         let Answer {
             status,
             headers,
             body,
-            cut_short,
+            ending,
         } = &state.answer;
         let reason = StatusCode::from_u16(*status)
             .ok()
@@ -168,20 +186,26 @@ async fn answer(mut stream: TcpStream, state: Arc<Mutex<State>>) {
             .iter()
             .map(|(name, value)| format!("{name}: {value}\r\n"))
             .collect();
-        let sent = if *cut_short {
-            &body[..body.len() / 2]
-        } else {
-            body
+        let sent = match ending {
+            Ending::Complete => body,
+            Ending::CutShort => &body[..body.len() / 2],
+            Ending::Stall => "",
         };
-        format!(
+        let response = format!(
             "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n\
              content-length: {}\r\n{headers}connection: close\r\n\r\n{sent}",
             body.len()
-        )
+        );
+        (response, *ending)
     };
     // The client may have gone: nothing to do then.
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
+    if stream.write_all(response.as_bytes()).await.is_ok() {
+        if matches!(ending, Ending::Stall) {
+            // Stay open until the timed out client closes the connection.
+            let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+        }
+        let _ = stream.shutdown().await;
+    }
 }
 
 async fn read_request(stream: &mut TcpStream) -> Option<Request> {

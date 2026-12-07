@@ -4,6 +4,10 @@
 
 use std::{
     error::Error,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -12,8 +16,12 @@ use aws_config::{BehaviorVersion, Region, SdkConfig};
 use aws_sdk_sesv2::{
     Client,
     config::{
-        ConfigBag, Intercept, RuntimeComponents, interceptors::BeforeTransmitInterceptorContextRef,
-        retry::RetryConfig, timeout::TimeoutConfig,
+        ConfigBag, Intercept, RuntimeComponents,
+        interceptors::{
+            BeforeDeserializationInterceptorContextRef, BeforeTransmitInterceptorContextRef,
+        },
+        retry::RetryConfig,
+        timeout::TimeoutConfig,
     },
     error::{BoxError, ProvideErrorMetadata, SdkError},
     operation::send_email::SendEmailError,
@@ -139,6 +147,7 @@ impl EmailSender for SesEmailSender {
             .filter(|left| !left.is_zero())
             .ok_or_else(|| DeliveryError::temporary("delivery lease expired"))?;
         let limit = left.min(TIMEOUT);
+        let accepted = Accepted::default();
         let sent = self
             .client
             .send_email()
@@ -152,15 +161,40 @@ impl EmailSender for SesEmailSender {
             )
             .content(EmailContent::builder().simple(message).build())
             .set_configuration_set_name(self.configuration_set.clone())
+            .customize()
+            .interceptor(accepted.clone())
             .send();
         match tokio::time::timeout(limit, sent).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(err)) => outcome(&err),
+            Err(_) if accepted.0.load(Ordering::Relaxed) => Ok(()),
             Err(_) => Err(DeliveryError::temporary(format!(
                 "SES could not be reached: no answer within {:.1}s",
                 limit.as_secs_f64()
             ))),
         }
+    }
+}
+
+/// Records acceptance for one send before the SDK waits for the body.
+#[derive(Clone, Debug, Default)]
+struct Accepted(Arc<AtomicBool>);
+
+impl Intercept for Accepted {
+    fn name(&self) -> &'static str {
+        "Accepted"
+    }
+
+    fn read_after_transmit(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        if context.response().status().is_success() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+        Ok(())
     }
 }
 
@@ -242,13 +276,18 @@ fn outcome(err: &SdkError<SendEmailError>) -> Result<(), DeliveryError> {
     }
     // SES names the error in `x-amzn-ErrorType`, and explains it in the
     // body's `message`.
-    let words = match (err.code(), err.message()) {
+    let code = err.code().or_else(|| {
+        let header = answer.headers().get("x-amzn-errortype")?;
+        let name = header.split(':').next()?.rsplit('#').next()?;
+        (!name.is_empty()).then_some(name)
+    });
+    let words = match (code, err.message()) {
         (Some(code), Some(message)) => format!("{code}: {message}"),
         (Some(words), None) | (None, Some(words)) => words.to_owned(),
         (None, None) => "no details".to_owned(),
     };
     let reason = format!("SES answered {status}: {}", bounded(words));
-    if is_final(status) && !is_throttling(err.code()) {
+    if is_final(status) && !is_throttling(code) {
         Err(DeliveryError::permanent(reason))
     } else {
         Err(DeliveryError::temporary(reason))
@@ -593,6 +632,33 @@ mod tests {
         api.answer_cut_short(503);
         let err = sender.send(&email(), later()).await.unwrap_err();
         assert!(!err.permanent, "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_accepted_email_is_sent_when_its_response_body_stalls() {
+        let api = FakeApi::start().await;
+        api.answer_stalled(200);
+        let sender = sender(api.url(), SesSettings::default());
+
+        sender
+            .send(&email(), Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap_or_else(|err| panic!("SES took it, so it is sent: {err:?}"));
+        assert_eq!(api.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_throttling_header_survives_a_truncated_response() {
+        let api = FakeApi::start().await;
+        let sender = sender(api.url(), SesSettings::default());
+        for (code, permanent) in [("ThrottlingException", false), ("MessageRejected", true)] {
+            let header = format!("com.amazonaws.ses#{code}:http://internal.example/");
+            api.answer_cut_short_with_headers(400, &[("x-amzn-ErrorType", &header)]);
+
+            let err = sender.send(&email(), later()).await.unwrap_err();
+            assert_eq!(err.permanent, permanent, "{err:?}");
+            assert_eq!(err.reason, format!("SES answered 400 Bad Request: {code}"));
+        }
     }
 
     #[tokio::test]

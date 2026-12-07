@@ -86,6 +86,11 @@ impl Command {
         matches!(self, Self::Serve | Self::Work)
     }
 
+    /// Whether startup needs the configured SES sender and its AWS settings.
+    fn uses_ses(&self) -> bool {
+        matches!(self, Self::Serve | Self::Work)
+    }
+
     fn from_args() -> anyhow::Result<Self> {
         let mut args = std::env::args().skip(1);
         Ok(match args.next().as_deref() {
@@ -192,9 +197,8 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
 
 /// The modules, wired to their databases and caches, and to the configured
 /// mail transport, file storage and job queue. Installs the built-in roles
-/// and policies. Reaches the identity provider and the job queue as it
-/// starts only for a `command` that uses them, so that `work` and the
-/// commands that repair access run while they are down.
+/// and policies. Loads SES settings and reaches the identity provider and
+/// the job queue at startup only for commands that use them.
 async fn modules(
     config: &Config,
     resources: &Resources,
@@ -207,7 +211,7 @@ async fn modules(
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     Modules::postgres(
         resources,
-        email_sender(config).await?,
+        email_sender(config, command).await?,
         blob_store(config)?,
         job_queue(config, resources, clock.clone(), command.uses_job_queue()).await?,
         &settings,
@@ -267,13 +271,16 @@ async fn job_queue(
 
 /// How email leaves: `MAIL_TRANSPORT`. The notifications module sees only
 /// its `EmailSender` port, so choosing another changes nothing else.
-async fn email_sender(config: &Config) -> anyhow::Result<Arc<dyn EmailSender>> {
+async fn email_sender(config: &Config, command: &Command) -> anyhow::Result<Arc<dyn EmailSender>> {
     let from = &config.mail.from;
     Ok(match &config.mail.transport {
         MailTransport::Smtp { url } => Arc::new(
             SmtpEmailSender::new(url, from)
                 .context("setting up email (MAIL_SMTP_URL, MAIL_FROM)")?,
         ),
+        // These commands never deliver email; loading the SDK settings
+        // could otherwise reach instance metadata during access repair.
+        MailTransport::Ses(_) if !command.uses_ses() => Arc::new(LogEmailSender),
         MailTransport::Ses(ses) => {
             let settings = SesSettings {
                 region: ses.region.clone(),
