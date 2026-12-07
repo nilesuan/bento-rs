@@ -67,6 +67,9 @@ mod queue {
 
     /// How long a claim leases its jobs.
     const LEASE: TimeDelta = TimeDelta::seconds(3);
+    /// Keep the original lease beyond the reschedule wait, the early claim,
+    /// and the broker's polling window, so expiry cannot satisfy the check.
+    const RESCHEDULE_LEASE: TimeDelta = TimeDelta::seconds(15);
     /// How long a job given back waits.
     const WAIT: TimeDelta = TimeDelta::seconds(2);
 
@@ -123,10 +126,14 @@ mod queue {
 
         /// Claims up to `limit` jobs, leased for [`LEASE`].
         async fn claim(&self, limit: u32) -> Vec<ClaimedJob> {
+            self.claim_for(limit, LEASE).await
+        }
+
+        async fn claim_for(&self, limit: u32, lease: TimeDelta) -> Vec<ClaimedJob> {
             let now = self.now();
             let claimed = self
                 .queue
-                .claim(now, now + LEASE, limit)
+                .claim(now, now + lease, limit)
                 .await
                 .expect("claim");
             assert!(claimed.len() <= limit as usize, "no more than the limit");
@@ -148,8 +155,8 @@ mod queue {
             claimed
         }
 
-        async fn claim_one(&self) -> ClaimedJob {
-            let mut claimed = self.claim(10).await;
+        async fn claim_one(&self, lease: TimeDelta) -> ClaimedJob {
+            let mut claimed = self.claim_for(10, lease).await;
             assert_eq!(claimed.len(), 1, "one job is due");
             claimed.remove(0)
         }
@@ -161,11 +168,11 @@ mod queue {
         /// waits up to a second for a job, so a job that never comes fails
         /// the check after about two seconds on RabbitMQ, and three to four
         /// on SQS.
-        async fn claim_one_returned(&self) -> ClaimedJob {
+        async fn claim_one_returned(&self, lease: TimeDelta) -> ClaimedJob {
             if matches!(self.time, Time::Live) {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
                 while tokio::time::Instant::now() < deadline {
-                    let mut claimed = self.claim(10).await;
+                    let mut claimed = self.claim_for(10, lease).await;
                     if !claimed.is_empty() {
                         assert_eq!(claimed.len(), 1, "one job is due");
                         return claimed.remove(0);
@@ -173,7 +180,16 @@ mod queue {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
-            self.claim_one().await
+            self.claim_one(lease).await
+        }
+
+        async fn claim_one_rescheduled(&self, previous: &ClaimedJob) -> ClaimedJob {
+            let claimed = self.claim_one_returned(RESCHEDULE_LEASE).await;
+            assert!(
+                self.now() < previous.job().run_at(),
+                "rescheduled job must come back before its original lease expires"
+            );
+            claimed
         }
     }
 
@@ -285,7 +301,7 @@ mod queue {
 
     async fn a_completed_job_is_gone(queue: &Queue) {
         queue.push(&job_at(queue.now())).await;
-        let claimed = queue.claim_one().await;
+        let claimed = queue.claim_one(LEASE).await;
 
         assert!(queue.queue.complete(&claimed).await.expect("complete"));
 
@@ -295,7 +311,7 @@ mod queue {
 
     async fn a_job_given_back_is_due_again_at_its_time_with_its_error(queue: &Queue) {
         queue.push(&job_at(queue.now())).await;
-        let first = queue.claim_one().await;
+        let first = queue.claim_one(RESCHEDULE_LEASE).await;
 
         queue
             .queue
@@ -305,7 +321,7 @@ mod queue {
 
         assert!(queue.claim(10).await.is_empty(), "not due yet");
         queue.wait(WAIT).await;
-        let again = queue.claim_one_returned().await;
+        let again = queue.claim_one_rescheduled(&first).await;
         assert_eq!(again.job().id(), first.job().id());
         assert_eq!(
             (again.job().attempts(), again.job().last_error()),
@@ -316,12 +332,12 @@ mod queue {
 
     async fn a_job_whose_lease_runs_out_is_claimed_again(queue: &Queue) {
         queue.push(&job_at(queue.now())).await;
-        let stopped = queue.claim_one().await;
+        let stopped = queue.claim_one(LEASE).await;
         assert!(queue.claim(10).await.is_empty(), "still leased");
 
         queue.wait(LEASE).await;
 
-        let taken_over = queue.claim_one_returned().await;
+        let taken_over = queue.claim_one_returned(LEASE).await;
         assert_eq!(taken_over.job().id(), stopped.job().id());
         assert_eq!(
             taken_over.job().attempts(),
@@ -333,9 +349,9 @@ mod queue {
     async fn a_job_given_back_late_is_not_lost(queue: &Queue) {
         let job = job_at(queue.now());
         queue.push(&job).await;
-        let late = queue.claim_one().await;
+        let late = queue.claim_one(LEASE).await;
         queue.wait(LEASE).await;
-        let current = queue.claim_one_returned().await;
+        let current = queue.claim_one_returned(LEASE).await;
 
         // The first worker gives the job back after its lease ran out, then
         // the worker that holds it now does too.
@@ -365,13 +381,13 @@ mod queue {
     /// does: its claim was no try.
     async fn a_job_passed_over_is_due_again_at_its_time_untried(queue: &Queue) {
         queue.push(&job_at(queue.now())).await;
-        let first = queue.claim_one().await;
+        let first = queue.claim_one(RESCHEDULE_LEASE).await;
         queue
             .queue
             .retry(&first, queue.now(), "the store did not answer")
             .await
             .expect("retry");
-        let second = queue.claim_one_returned().await;
+        let second = queue.claim_one_rescheduled(&first).await;
         assert_eq!(second.job().passed_over_at(), None);
         let since = passed_over_at(queue);
 
@@ -383,7 +399,7 @@ mod queue {
 
         assert!(queue.claim(10).await.is_empty(), "not due yet");
         queue.wait(WAIT).await;
-        let third = queue.claim_one_returned().await;
+        let third = queue.claim_one_rescheduled(&second).await;
         assert_eq!(third.job().id(), first.job().id());
         assert_eq!(
             (third.job().attempts(), third.job().last_error()),
@@ -397,13 +413,13 @@ mod queue {
     /// A worker that knows the job's kind has tried it.
     async fn a_job_given_back_forgets_that_it_was_passed_over(queue: &Queue) {
         queue.push(&job_at(queue.now())).await;
-        let passed = queue.claim_one().await;
+        let passed = queue.claim_one(RESCHEDULE_LEASE).await;
         queue
             .queue
             .pass_over(&passed, queue.now(), passed_over_at(queue))
             .await
             .expect("pass over");
-        let tried = queue.claim_one_returned().await;
+        let tried = queue.claim_one_rescheduled(&passed).await;
         assert_eq!(tried.job().attempts(), 1);
 
         queue
@@ -412,7 +428,7 @@ mod queue {
             .await
             .expect("retry");
 
-        let again = queue.claim_one_returned().await;
+        let again = queue.claim_one_rescheduled(&tried).await;
         assert_eq!(
             (again.job().attempts(), again.job().passed_over_at()),
             (2, None)
@@ -422,9 +438,9 @@ mod queue {
     async fn a_job_passed_over_late_is_not_lost(queue: &Queue) {
         let job = job_at(queue.now());
         queue.push(&job).await;
-        let late = queue.claim_one().await;
+        let late = queue.claim_one(LEASE).await;
         queue.wait(LEASE).await;
-        let current = queue.claim_one_returned().await;
+        let current = queue.claim_one_returned(LEASE).await;
 
         // The first worker passes the job over after its lease ran out, then
         // the worker that holds it now does too.
