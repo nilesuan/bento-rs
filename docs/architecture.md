@@ -566,7 +566,7 @@ Every export names the service, `service.name` and `service.version`, and, when 
 | `DELETE` | `/api/v1/groups/{group}/policies/{policy}` | `access:DetachGroupPolicy` | Detach it (204) |
 | `GET` | `/api/v1/access/changes?actor&principal&resource&limit&after&before` | `access:ListChanges` | A page of the records of who changed policies, roles, groups and what principals hold, and when, the newest first ([Lists](#lists)) |
 | `GET` | `/api/v1/identity/changes?actor&principal&resource&limit&after&before` | `identity:ListChanges` | A page of the records of who created and deleted service accounts, and created and revoked their secrets, and when, the newest first |
-| `GET` | `/api/v1/audit/changes?actor&principal&resource&limit&after&before` | `audit:ListChanges`, `access:ListChanges` and `identity:ListChanges` | A page of every module's records of changes, access's and identity's, merged into one list, the newest first ([ADR 0047](adr/0047-one-list-of-every-modules-changes.md)) |
+| `GET` | `/api/v1/audit/changes?actor&principal&resource&limit&after&before` | `audit:ListChanges`, `access:ListChanges`, and `identity:ListChanges` while this server keeps the accounts | A page of every module's records of changes, access's and identity's, merged into one list, the newest first ([ADR 0047](adr/0047-one-list-of-every-modules-changes.md)) |
 | `POST` | `/api/v1/orders` | `orders:PlaceOrder`: for yourself | Place an order for the caller |
 | `GET` | `/api/v1/orders?customerId&limit&after&before` | `orders:ListOrders`: yours | A page of a customer's orders (the caller's by default) |
 | `GET` | `/api/v1/orders/{id}` | `orders:GetOrder`: yours | Get an order |
