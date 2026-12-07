@@ -15,5 +15,5 @@ mod rollout;
 
 pub use catalog::{FeatureCatalog, FeatureCatalogError};
 pub use error::FeatureError;
-pub use ports::FeatureStore;
+pub use ports::{ChangeLog, FeatureStore};
 pub use rollout::{FeatureState, Rollout, bucket};

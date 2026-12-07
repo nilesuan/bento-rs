@@ -194,6 +194,8 @@ The query takes `actor` (a UUID), `principal` (a UUID) and `resource` (a URN, ma
 | `PUT /features/{name}` | `updateFeature` | `features:UpdateFeature` | 200 | 404 `features.unknown_feature`; 422 `features.invalid_percent`, `features.too_many_users` |
 | `GET /features/enabled` | `enabledFeatures` | `features:ListEnabledFeatures` (everyone) | 200, the names on for the caller | An error, not an empty list, if the store fails |
 
+Each rollout set saves a record of who set it and when, in the same transaction ([ADR 0049](../adr/0049-record-every-admin-action.md)). Admins read it in [the one list](#audit), at `GET /audit/changes`, as `features:UpdateFeature` on `urn:bento::features:feature/<name>`. The record does not hold the rollout.
+
 ### Jobs
 
 [rest.rs](../../modules/jobs/api/src/rest.rs) ([background jobs](../architecture.md#background-jobs)).
@@ -213,7 +215,7 @@ The query takes `actor` (a UUID), `principal` (a UUID) and `resource` (a URN, ma
 |---|---|---|---|---|
 | `GET /audit/changes` | `auditChanges` | `audit:ListChanges`, and the own list of each module in it: `access:ListChanges`, and `identity:ListChanges` unless `AUTH_PROVIDER=oidc` | 200 page of every module's records, the newest first | 422 `request.invalid_query`, `page.invalid_cursor` |
 
-Every module's [records of changes](#records-of-changes) in one list: access's, and identity's unless `AUTH_PROVIDER=oidc`. It takes the same filters and pages, with one cursor for every module. A module that cannot answer fails the list: 500 over REST, and over GraphQL an error whose `extensions.code` is `INTERNAL_SERVER_ERROR`. A walk through the list that outlasts a change of its modules, such as a release that adds one or a change of `AUTH_PROVIDER`, does not show the added module's records in the pages it read before the change: start again to read them.
+Every module's [records of changes](#records-of-changes) in one list: access's, features', and identity's unless `AUTH_PROVIDER=oidc`. It takes the same filters and pages, with one cursor for every module. A module that cannot answer fails the list: 500 over REST, and over GraphQL an error whose `extensions.code` is `INTERNAL_SERVER_ERROR`. A walk through the list that outlasts a change of its modules, such as a release that adds one or a change of `AUTH_PROVIDER`, does not show the added module's records in the pages it read before the change: start again to read them.
 
 ### Operational endpoints
 

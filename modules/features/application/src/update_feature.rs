@@ -4,7 +4,7 @@ use features_domain::{
     FeatureCatalog, FeatureError, FeatureState, FeatureStore, Rollout,
     authorization::{self, UPDATE_FEATURE},
 };
-use kernel::{Actor, AppError, Authorizer, Clock};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 use uuid::Uuid;
 
 use crate::FeatureView;
@@ -22,8 +22,9 @@ pub struct UpdateFeatureInput {
 
 /// Sets who a feature is on for, replacing what it was: an empty input
 /// turns it off for everyone. Needs `features:UpdateFeature` on
-/// `urn:bento::features:feature/<name>`. It applies from the next request, and is
-/// logged with who made it.
+/// `urn:bento::features:feature/<name>`. It applies from the next request.
+/// A record of who set it, and when, is saved with it (ADR 0049), and
+/// logged.
 #[derive(Clone)]
 pub struct UpdateFeature {
     authorizer: Arc<dyn Authorizer>,
@@ -53,20 +54,24 @@ impl UpdateFeature {
         name: &str,
         input: UpdateFeatureInput,
     ) -> Result<FeatureView, AppError> {
+        let resource = authorization::feature(name);
         self.authorizer
-            .authorize(actor, &UPDATE_FEATURE.on(authorization::feature(name)))
+            .authorize(actor, &UPDATE_FEATURE.on(resource.clone()))
             .await?;
         let feature = self
             .catalog
             .find(name)
             .ok_or(FeatureError::UnknownFeature)?;
+        let now = self.clock.now();
         let state = FeatureState {
             name: feature.name().to_owned(),
             rollout: Rollout::new(input.everyone, input.percent, input.users)?,
-            updated_at: self.clock.now(),
+            updated_at: now,
             updated_by: actor.principal_id(),
         };
-        self.store.save(&state).await?;
+        let change = Change::new(actor, UPDATE_FEATURE, resource, now);
+        self.store.save(&state, &change).await?;
+        change.trace();
         tracing::info!(
             feature = feature.name(),
             everyone = state.rollout.everyone(),
@@ -81,14 +86,30 @@ impl UpdateFeature {
 
 #[cfg(test)]
 mod tests {
+    use features_domain::ChangeLog;
     use features_infrastructure::InMemoryFeatureStore;
-    use kernel::testing::FakeAuthorizer;
+    use kernel::{
+        Author, ChangeFilter, PageRequest,
+        testing::{FakeAuthorizer, TracedChanges},
+    };
 
     use super::*;
     use crate::{
         RolloutView,
         testing::{REORDER, catalog, clock},
     };
+
+    /// The records of changes in `store`, the newest first.
+    async fn records(store: &InMemoryFeatureStore) -> Vec<Change> {
+        ChangeLog::list(
+            store,
+            &ChangeFilter::default(),
+            PageRequest::first(100).unwrap(),
+        )
+        .await
+        .unwrap()
+        .into_items()
+    }
 
     fn update(authorizer: &Arc<FakeAuthorizer>, store: &InMemoryFeatureStore) -> UpdateFeature {
         UpdateFeature::new(
@@ -109,6 +130,7 @@ mod tests {
             percent: 10,
             users: vec![ada, ada],
         };
+        let traced = TracedChanges::start();
 
         let view = update(&authorizer, &store)
             .execute(&Actor::user(admin), "orders:Reorder", input)
@@ -131,6 +153,27 @@ mod tests {
             authorizer.asked(),
             [UPDATE_FEATURE.on("urn:bento::features:feature/orders:Reorder")]
         );
+        let [record] = records(&store).await.try_into().expect("one record");
+        assert_eq!(
+            (
+                record.by,
+                record.action.as_str(),
+                record.resource.as_str(),
+                record.at,
+                record.related,
+                record.principal,
+            ),
+            (
+                Author::User(admin),
+                "features:UpdateFeature",
+                "urn:bento::features:feature/orders:Reorder",
+                clock().0,
+                None,
+                None,
+            ),
+            "who set it, on what, and when; a rollout names no principal"
+        );
+        assert_eq!(traced.actions(), ["features:UpdateFeature"], "and logged");
     }
 
     #[tokio::test]
@@ -159,6 +202,12 @@ mod tests {
         assert_eq!(view.updated_by, None, "the system has no id");
         let stored = store.find(REORDER.name()).await.unwrap().unwrap();
         assert!(stored.rollout.is_off());
+        let by: Vec<Author> = records(&store)
+            .await
+            .into_iter()
+            .map(|record| record.by)
+            .collect();
+        assert_eq!(by, [Author::System, Author::System], "each setting");
     }
 
     #[tokio::test]
@@ -185,7 +234,8 @@ mod tests {
 
         assert_eq!(unknown.code(), "features.unknown_feature");
         assert_eq!(percent.code(), "features.invalid_percent");
-        assert!(store.list().await.unwrap().is_empty());
+        assert!(FeatureStore::list(&store).await.unwrap().is_empty());
+        assert!(records(&store).await.is_empty(), "nothing was set");
     }
 
     #[tokio::test]
@@ -212,6 +262,7 @@ mod tests {
 
         assert_eq!(user.code(), "authorization.denied");
         assert_eq!(anonymous.code(), "authentication.required");
-        assert!(store.list().await.unwrap().is_empty());
+        assert!(FeatureStore::list(&store).await.unwrap().is_empty());
+        assert!(records(&store).await.is_empty(), "nothing was set");
     }
 }

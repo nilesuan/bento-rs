@@ -1,7 +1,9 @@
 //! Features use cases, one file each, [`RolloutFlags`]: the
-//! `kernel::FeatureFlags` that `server` gives to every module, and
-//! [`RemoveFromRollouts`], which erases a deleted user.
+//! `kernel::FeatureFlags` that `server` gives to every module,
+//! [`RemoveFromRollouts`], which erases a deleted user, and the records of
+//! the rollouts that were set, for the audit module.
 
+mod change_records;
 mod erase_user;
 mod flags;
 mod list_enabled_features;
@@ -11,8 +13,10 @@ mod view;
 
 use std::sync::Arc;
 
-use features_domain::{FeatureCatalog, FeatureStore};
-use kernel::{Authorizer, Clock, UserEraser};
+use features_domain::{ChangeLog, FeatureCatalog, FeatureStore};
+use kernel::{Authorizer, ChangeRecords, Clock, UserEraser};
+
+use crate::change_records::Records;
 
 pub use erase_user::RemoveFromRollouts;
 pub use flags::RolloutFlags;
@@ -32,14 +36,17 @@ pub struct FeaturesUseCases {
     /// module that has use cases behind a feature.
     pub flags: Arc<RolloutFlags>,
     remove_from_rollouts: RemoveFromRollouts,
+    changes: Arc<dyn ChangeLog>,
 }
 
 impl FeaturesUseCases {
     /// `authorizer` decides what each caller may do: the access module's,
-    /// in the server. `catalog` holds every feature the modules declare.
+    /// in the server. `changes` reads the records that `store` saves with
+    /// each rollout. `catalog` holds every feature the modules declare.
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
         store: Arc<dyn FeatureStore>,
+        changes: Arc<dyn ChangeLog>,
         catalog: FeatureCatalog,
         clock: Arc<dyn Clock>,
     ) -> Self {
@@ -59,7 +66,14 @@ impl FeaturesUseCases {
                 catalog.clone(),
             ),
             flags: Arc::new(RolloutFlags::new(store, catalog)),
+            changes,
         }
+    }
+
+    /// The records of the rollouts that were set: `server` gives them to
+    /// the audit module, for admins' one list of changes (ADR 0047).
+    pub fn change_records(&self) -> Arc<dyn ChangeRecords> {
+        Arc::new(Records(self.changes.clone()))
     }
 
     /// What erases a deleted user's data in the module: `server` gives it
@@ -78,9 +92,12 @@ mod testing {
     use std::sync::Arc;
 
     use chrono::DateTime;
-    use features_domain::{FeatureCatalog, FeatureState, FeatureStore, Rollout};
+    use features_domain::{
+        FeatureCatalog, FeatureState, FeatureStore, Rollout,
+        authorization::{UPDATE_FEATURE, feature},
+    };
     use features_infrastructure::InMemoryFeatureStore;
-    use kernel::{Feature, FixedClock};
+    use kernel::{Actor, Change, Feature, FixedClock};
     use uuid::Uuid;
 
     pub const REORDER: Feature = Feature::new("orders:Reorder", "Place an order again.");
@@ -94,15 +111,25 @@ mod testing {
         Arc::new(FeatureCatalog::new([REORDER, THUMBNAILS]).unwrap())
     }
 
-    /// Stores `rollout` for `feature`, as an admin would have set it.
-    pub async fn set(store: &InMemoryFeatureStore, feature: &str, rollout: Rollout) {
+    /// Stores `rollout` for `name`, as an admin would have set it.
+    pub async fn set(store: &InMemoryFeatureStore, name: &str, rollout: Rollout) {
+        let admin = Uuid::now_v7();
+        let change = Change::new(
+            &Actor::user(admin),
+            UPDATE_FEATURE,
+            feature(name),
+            clock().0,
+        );
         store
-            .save(&FeatureState {
-                name: feature.to_owned(),
-                rollout,
-                updated_at: clock().0,
-                updated_by: Some(Uuid::now_v7()),
-            })
+            .save(
+                &FeatureState {
+                    name: name.to_owned(),
+                    rollout,
+                    updated_at: clock().0,
+                    updated_by: Some(admin),
+                },
+                &change,
+            )
             .await
             .unwrap();
     }

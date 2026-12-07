@@ -1,7 +1,7 @@
-//! The records of who changed what callers may do, and when (ADR 0041), end
-//! to end: the access module's and the identity module's, and the audit
-//! module's one list of both (ADR 0047), over REST and GraphQL, for admins
-//! only.
+//! The records of who changed what, and when, end to end: the access
+//! module's and the identity module's (ADR 0041), the features module's
+//! (ADR 0049), and the audit module's one list of them all (ADR 0047), over
+//! REST and GraphQL, for admins only.
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -396,6 +396,14 @@ async fn admins_read_every_modules_changes_in_one_list_over_rest() {
         )
         .await;
     assert_eq!(secret.status, StatusCode::CREATED, "{secret:?}");
+    let rollout = app
+        .put_json_as(
+            &admin,
+            "/api/v1/features/orders:Reorder",
+            json!({ "everyone": true }),
+        )
+        .await;
+    assert_eq!(rollout.status, StatusCode::OK, "{rollout:?}");
     let taken = app
         .delete_as(&admin, &format!("/api/v1/users/{}/roles/support", ada.id))
         .await;
@@ -406,6 +414,7 @@ async fn admins_read_every_modules_changes_in_one_list_over_rest() {
     assert_eq!(all.status, StatusCode::OK, "{all:?}");
     let newest_first = [
         "access:RevokeRole",
+        "features:UpdateFeature",
         "identity:CreateClientSecret",
         "identity:CreateServiceAccount",
         "access:AssignRole",
@@ -436,6 +445,27 @@ async fn admins_read_every_modules_changes_in_one_list_over_rest() {
             "identity:CreateClientSecret",
             "identity:CreateServiceAccount"
         ]
+    );
+
+    let about_the_feature = app
+        .get_as(
+            &admin,
+            "/api/v1/audit/changes?resource=urn:bento::features:feature/orders:Reorder",
+        )
+        .await;
+    assert_eq!(
+        records(&about_the_feature.body["items"]),
+        [record(
+            "USER",
+            &admin,
+            "features:UpdateFeature",
+            "urn:bento::features:feature/orders:Reorder",
+            None
+        )]
+    );
+    assert_eq!(
+        about_the_feature.body["items"][0]["principalId"],
+        Value::Null
     );
 
     for (caller, status) in [

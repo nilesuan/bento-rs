@@ -4,6 +4,7 @@
 - Date: 2026-12-06
 - Amended by [0046](0046-refuse-edits-to-records-of-changes.md): the database refuses to update, delete or truncate a record of changes
 - Amended by [0047](0047-one-list-of-every-modules-changes.md): admins also read every module's records in one list, `GET /api/v1/audit/changes`
+- Amended by [0049](0049-record-every-admin-action.md): every other admin action is recorded too, in the module that does it
 - Related: [0009](0009-access-module.md), [0024](0024-groups-and-policies-on-users.md), [0025](0025-service-accounts.md), [0028](0028-uuid-primary-keys.md), [0029](0029-urn-resource-names.md), [0039](0039-delete-rows-past-their-retention-period.md)
 
 ## Context

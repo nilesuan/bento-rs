@@ -5,39 +5,49 @@ use std::{
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use features_domain::{FeatureState, FeatureStore};
-use kernel::AppError;
+use features_domain::{ChangeLog, FeatureState, FeatureStore};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
 use uuid::Uuid;
 
-/// [`FeatureStore`] kept in memory, for tests and for running the server
-/// without a database. Behaves like [`PgFeatureStore`](crate::PgFeatureStore).
+/// [`FeatureStore`] and [`ChangeLog`] kept in memory, for tests and for
+/// running the server without a database. Behaves like
+/// [`PgFeatureStore`](crate::PgFeatureStore).
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryFeatureStore {
-    /// By feature name.
-    states: Arc<RwLock<BTreeMap<String, FeatureState>>>,
+    /// By feature name, and the records of the changes that set them, in
+    /// one lock, so that both are saved together.
+    state: Arc<RwLock<State>>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    rollouts: BTreeMap<String, FeatureState>,
+    changes: Vec<Change>,
 }
 
 #[async_trait]
 impl FeatureStore for InMemoryFeatureStore {
     async fn find(&self, name: &str) -> Result<Option<FeatureState>, AppError> {
-        let states = self.states.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(states.get(name).cloned())
+        let stored = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(stored.rollouts.get(name).cloned())
     }
 
     async fn list(&self) -> Result<Vec<FeatureState>, AppError> {
-        let states = self.states.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(states.values().cloned().collect())
+        let stored = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(stored.rollouts.values().cloned().collect())
     }
 
-    async fn save(&self, state: &FeatureState) -> Result<(), AppError> {
-        let mut states = self.states.write().unwrap_or_else(PoisonError::into_inner);
-        states.insert(state.name.clone(), state.clone());
+    async fn save(&self, state: &FeatureState, change: &Change) -> Result<(), AppError> {
+        let mut stored = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        stored.rollouts.insert(state.name.clone(), state.clone());
+        stored.changes.push(change.clone());
         Ok(())
     }
 
     async fn forget_user(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
-        let mut states = self.states.write().unwrap_or_else(PoisonError::into_inner);
-        for state in states
+        let mut stored = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        for state in stored
+            .rollouts
             .values_mut()
             .filter(|state| state.rollout.users().contains(&user_id))
         {
@@ -46,5 +56,22 @@ impl FeatureStore for InMemoryFeatureStore {
             state.updated_by = None;
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl ChangeLog for InMemoryFeatureStore {
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError> {
+        let stored = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let changes = stored
+            .changes
+            .iter()
+            .filter(|change| filter.matches(change))
+            .cloned();
+        page.read(changes, Change::sort_key)
     }
 }
