@@ -83,6 +83,8 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | WARN | `the channel to RabbitMQ closed; opening another` | `queue` | [rabbitmq.rs] |
 | WARN | `RabbitMQ handed out a job before its time: …` | `early_ms` | [rabbitmq.rs] |
 | WARN | `could not remove the content of a file whose record …` | `key`, `error` | [upload_file.rs] |
+| WARN | `could not queue the removal of the content of a file whose record was not saved; …` | `key`, `error` | [upload_file.rs] |
+| WARN | `kept file content because saving the record had an unknown outcome` | `key` | [upload_file.rs] |
 | WARN | `could not queue the removal of a deleted file's content; …` | `key`, `error` | [delete_file.rs] |
 | INFO | `user deleted; their data is being erased` | `user.id`, `by` | [delete_user.rs] |
 | WARN | `could not delete the account of a user being erased; …` | `user.id`, `error` | [erase_user_data.rs] |
