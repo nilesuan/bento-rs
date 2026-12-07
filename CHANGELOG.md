@@ -119,7 +119,13 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 <!-- /coderabbit-ai-generated:v1 -->
 
-  A project whose policies allow `*` to callers that they deny `access:ListChanges` or `identity:ListChanges` must deny those callers `audit:ListChanges` too. The one list asks only for `audit:ListChanges`, so they would read those records there.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:2b00e56670ced284a0f8992d5edab01704e1b99314dced31e2be7d83194afcb3 -->
+
+  **Before deploying:** If a project grants callers `*` on resources that include `urn:bento::audit:change/*` but denies them `access:ListChanges` or `identity:ListChanges`, those callers can read the corresponding records through the audit list as soon as the new instance serves traffic. The audit list checks only `audit:ListChanges`. Remove the affected wildcard grants before deployment, or keep the new instance off public traffic until a deny for those callers on `audit:ListChanges` and `urn:bento::audit:change/*` is in effect.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
   Put a statement that names `audit:ListChanges` in a policy of its own. An instance of an earlier release, during the rollout or after a rollback, declares no `audit:ListChanges`. It refuses to create or update a policy that names it (`access.invalid_policy`), so any other statement in that policy could not be changed there. It still applies the policy as stored, and warns at start that the policy is stale: leave the policy as it is.
 
