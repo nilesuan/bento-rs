@@ -102,7 +102,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 ### Changed
 
-- **CI checks in three tiers: each push, each pull request, and `main`** (#PRNUM, [ADR 0045](docs/adr/0045-test-in-tiers.md), which amends [ADR 0022](docs/adr/0022-check-what-a-change-affects.md)):
+- **CI checks in three tiers: each push, each pull request, and `main`** (#52, [ADR 0045](docs/adr/0045-test-in-tiers.md), which amends [ADR 0022](docs/adr/0022-check-what-a-change-affects.md)):
   - each push to a branch checks what needs no service, for the packages the branch can affect since it left `main`: format and lint, the tests, the migrations, and three new checks, unused dependencies (cargo-machete), the workflows (actionlint, with shellcheck) and the docs, private items included, with warnings as errors (`commit.yml`);
   - a pull request runs only the integration tests its change calls for, with only their services, started from `docker-compose.yml`: a change to the RabbitMQ adapter starts RabbitMQ and runs its 19 tests. It checks the minimum Rust version and the image only when a manifest, `Cargo.lock`, the toolchain, the Dockerfile or `.dockerignore` changes (`pull-request.yml`);
   - each push to `main` runs both, on everything (`ci.yml`), so what a pull request leaves out, such as the binary's tests for a change to a module, fails there;
