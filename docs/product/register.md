@@ -100,7 +100,7 @@ The handbook's areas, and what this repository does with each. Every decision is
 | Configuration and secrets | Combined | [architecture.md](../architecture.md#configuration) and `.env.example` | None |
 | Repository governance | Combined | [Risks](risks.md) (RISK-09) and [AI-assisted delivery](ai-assisted-delivery.md#enforcement-design) | None |
 | Infrastructure design, resilience experiments | N/A for the template | No infrastructure | A project deploys |
-| Feature flag register and change records | N/A for the template | The template's features are declared in code (`FEATURES`); their rollouts are data in each deployment, and who set each one, and when, is recorded ([ADR 0049](../adr/0049-record-every-admin-action.md)) | A project deploys |
+| Feature flag register and change records | N/A for the template | The template's features are declared in code (`FEATURES`); their rollouts are data in each deployment, and who set each one, and when, is recorded ([ADR 0049](../adr/0049-record-every-admin-action.md)). An instance of an earlier release can save a rollout without a record during deployment or after a rollback, so the audit list may be incomplete during those periods | A project deploys |
 | RFCs and deprecations | Combined | Decisions go in [ADRs](../adr/README.md) | None |
 | AI evaluation, AI security and model lifecycle | N/A | The template has no AI features | A project adds an AI feature |
 | Vulnerability register and security test report | Conditional and Missing | No report yet; no security test has been run | The first report; before 0.1.0 for the test |

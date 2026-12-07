@@ -124,11 +124,11 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
   Put a statement that names `audit:ListChanges` in a policy of its own. An instance of an earlier release, during the rollout or after a rollback, declares no `audit:ListChanges`. It refuses to create or update a policy that names it (`access.invalid_policy`), so any other statement in that policy could not be changed there. It still applies the policy as stored, and warns at start that the policy is stale: leave the policy as it is.
 
-- **Setting a feature's rollout is recorded** (#79, [ADR 0049](docs/adr/0049-record-every-admin-action.md)): each rollout an admin sets, over REST or GraphQL, saves a record of who set it and when, in the same transaction.
+- **Setting a feature's rollout is recorded** (#79, [ADR 0049](docs/adr/0049-record-every-admin-action.md)): each rollout an admin sets, over REST or GraphQL, saves a record of who set it and when, in the same transaction. An instance of an earlier release can save a rollout without a record during deployment or after a rollback, so the audit list may be incomplete during those periods.
   - The records go in a new table, `features.changes`, which refuses edits as access's does (#51).
   - Admins read them in the one list (#68), as `features:UpdateFeature` on `urn:bento::features:feature/<name>`. The features module has no list of its own.
-  - A record does not hold the rollout it set: the log line `feature rollout set` does.
-  - Taking a deleted user out of rollouts records nothing more. The deletion's own record says who caused it.
+  - A record does not hold the rollout it set. The log line `feature rollout set` shows whether it was on for everyone, the percentage and the number of named users. It omits their IDs, so neither the log nor the record can recover the named users once the rollout is replaced.
+  - Deleting a user logs who deleted them. The users module does not yet create a record for the deletion itself in the audit list. Taking that user out of rollouts adds no rollout record.
 
   This is the first of the admin actions that ADR 0049 records. Deleting a user, and retrying or deleting a dead job, follow.
 
@@ -136,7 +136,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - the migration `modules/features/infrastructure/migrations/20261207160525_create_changes.sql`;
   - in `features-domain`, `FeatureStore::save(state, change)` and the `ChangeLog` port;
   - both adapters, which implement it, with the contract's new checks and `tests/postgres.rs`;
-  - in `features-application`, `UpdateFeature`, `FeaturesUseCases::new(authorizer, store, changes, catalog, clock)` and `change_records()`;
+  - in `features-application`, `UpdateFeature`, `FeaturesUseCases::new(authorizer, store, changes, catalog, clock)`, `change_records()` and its `change_records.rs` module; in `flags.rs`, update the `Down` test store's `FeatureStore::save` implementation to take the `Change` argument;
   - in `server/src/modules.rs`, `feature_changes` and the features source of the audit list.
 
 ### Changed
