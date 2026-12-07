@@ -432,7 +432,8 @@ pub fn ignored_in(contents: &str) -> Option<Vec<Ignored>> {
 #[derive(Debug, Clone, Copy)]
 pub enum Build<'a> {
     /// Any build: what a `cfg` leaves out is read too, and so is each
-    /// attribute that a `cfg_attr` gives, whatever it tests. What a change to
+    /// attribute that a `cfg_attr` gives, whatever it tests, and a module's
+    /// files are looked for wherever a build can put them. What a change to
     /// a file can call for is what any build of it holds.
     Any,
     /// The build that a configuration describes, such as that of a test
@@ -643,12 +644,14 @@ struct Declaration {
     conventional: bool,
 }
 
-/// An inline module, `mod tests { … }`, and the directory that its
-/// `#[path]` names, if it has one.
+/// An inline module, `mod tests { … }`, and the directories, in the one
+/// around it, that hold the files of the modules it declares: the one that
+/// its `#[path]` names, or the one named after it, or in any build each
+/// that it can be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Inline {
     name: String,
-    path: Option<String>,
+    directories: Vec<String>,
 }
 
 /// `contents`, read as a Rust file in `build`: `None` when it, or a call of
@@ -680,12 +683,31 @@ fn collect(
                 };
                 let name = module.ident.to_string();
                 let named = paths(&attrs);
+                // rustc reads the first `#[path]` it is given. In any build,
+                // each that a `cfg_attr` gives may be it, and so may the
+                // module's usual place, unless it has a `#[path]` of its
+                // own, which every build gives it.
+                let (paths, conventional) = match build {
+                    Build::Any => (
+                        named,
+                        !module.attrs.iter().any(|attr| attr.path().is_ident("path")),
+                    ),
+                    Build::Of(_) => {
+                        let first: Vec<String> = named.into_iter().take(1).collect();
+                        let conventional = first.is_empty();
+                        (first, conventional)
+                    }
+                };
                 match &module.content {
                     Some((_, items)) => {
-                        within.push(Inline {
-                            name,
-                            path: named.into_iter().next(),
-                        });
+                        let mut directories: Vec<String> = Vec::new();
+                        for directory in paths.into_iter().chain(conventional.then(|| name.clone()))
+                        {
+                            if !directories.contains(&directory) {
+                                directories.push(directory);
+                            }
+                        }
+                        within.push(Inline { name, directories });
                         let parsed = collect(items, build, within, read);
                         within.pop();
                         if !parsed {
@@ -693,21 +715,6 @@ fn collect(
                         }
                     }
                     None => {
-                        // rustc reads the first `#[path]` it is given. In
-                        // any build, each that a `cfg_attr` gives may be it,
-                        // and so may its usual file, unless it has a
-                        // `#[path]` of its own, which every build gives it.
-                        let (paths, conventional) = match build {
-                            Build::Any => (
-                                named,
-                                !module.attrs.iter().any(|attr| attr.path().is_ident("path")),
-                            ),
-                            Build::Of(_) => {
-                                let first: Vec<String> = named.into_iter().take(1).collect();
-                                let conventional = first.is_empty();
-                                (first, conventional)
-                            }
-                        };
                         read.modules.push(Declaration {
                             within: within.clone(),
                             name,
@@ -973,37 +980,48 @@ impl Walk<'_> {
             }));
         self.open.push(file.to_path_buf());
         for module in read.modules {
-            // Inside inline modules, a module's file is in their
-            // directories, and so is a file that `#[path]` names.
-            let mut inner = dir.clone();
-            for inline in &module.within {
-                inner.push(inline.path.as_deref().unwrap_or(&inline.name));
-            }
             let mut path = modules.clone();
             path.extend(names(&module.within));
             path.push(module.name.clone());
-            for named in &module.paths {
-                // Outside them, a file that `#[path]` names is beside this
-                // one. rustc reads it as a `mod.rs`: its modules are beside
-                // it.
-                let base = if module.within.is_empty() {
-                    parent(file)
-                } else {
-                    inner.clone()
-                };
-                let found = tidy(&base.join(named));
-                let dir = parent(&found);
-                self.file(&found, path.clone(), dir);
+            // Inside inline modules, a module's file is in their
+            // directories, and so is a file that `#[path]` names. In any
+            // build, each of them may be in several.
+            let mut inners = vec![dir.clone()];
+            for inline in &module.within {
+                inners = inners
+                    .iter()
+                    .flat_map(|inner| {
+                        inline
+                            .directories
+                            .iter()
+                            .map(|directory| inner.join(directory))
+                    })
+                    .collect();
             }
-            if module.conventional {
-                let flat = tidy(&inner.join(format!("{}.rs", module.name)));
-                let nested = tidy(&inner.join(&module.name));
-                let found = if (self.read)(&flat).is_some() {
-                    flat
-                } else {
-                    nested.join("mod.rs")
-                };
-                self.file(&found, path, nested);
+            for inner in inners {
+                for named in &module.paths {
+                    // Outside them, a file that `#[path]` names is beside
+                    // this one. rustc reads it as a `mod.rs`: its modules
+                    // are beside it.
+                    let base = if module.within.is_empty() {
+                        parent(file)
+                    } else {
+                        inner.clone()
+                    };
+                    let found = tidy(&base.join(named));
+                    let dir = parent(&found);
+                    self.file(&found, path.clone(), dir);
+                }
+                if module.conventional {
+                    let flat = tidy(&inner.join(format!("{}.rs", module.name)));
+                    let nested = tidy(&inner.join(&module.name));
+                    let found = if (self.read)(&flat).is_some() {
+                        flat
+                    } else {
+                        nested.join("mod.rs")
+                    };
+                    self.file(&found, path.clone(), nested);
+                }
             }
         }
         self.open.pop();
@@ -2564,17 +2582,90 @@ cargo() {{
     }
 
     #[test]
+    fn an_inline_modules_files_are_where_its_build_puts_them() {
+        let test = |module: &str, name: &str, reason: &str| {
+            format!(
+                "mod {module} {{\n    #[test]\n    {}\n    fn {name}() {{}}\n}}\n",
+                ignored(reason)
+            )
+        };
+        let files: BTreeMap<PathBuf, String> = [
+            (
+                "tests/root.rs",
+                "#[cfg_attr(feature = \"alt\", path = \"alt\")]\nmod cases {\n    mod checks;\n}\n\
+                 #[path = \"fixed\"]\nmod pinned {\n    mod checks;\n}\n"
+                    .to_owned(),
+            ),
+            (
+                "tests/alt/checks.rs",
+                test("redis", "counts", "needs Valkey or Redis"),
+            ),
+            (
+                "tests/cases/checks.rs",
+                test("s3", "stores", "needs S3Mock"),
+            ),
+            (
+                "tests/fixed/checks.rs",
+                test("sqs", "sends", "needs ElasticMQ"),
+            ),
+            (
+                "tests/pinned/checks.rs",
+                test("postgres", "claims", "needs DATABASE_URL"),
+            ),
+        ]
+        .into_iter()
+        .map(|(path, contents)| (PathBuf::from(path), contents))
+        .collect();
+        let names = |build: Build<'_>| -> Vec<String> {
+            declared(Path::new("tests/root.rs"), build, |path: &Path| {
+                files.get(path).cloned()
+            })
+            .tests
+            .iter()
+            .map(Declared::name)
+            .collect()
+        };
+        let plain = Configuration::from_lines(["test"]);
+        let alt = Configuration::from_lines(["test", "feature=\"alt\""]);
+
+        assert_eq!(
+            names(Build::Of(&plain)),
+            ["cases::checks::s3::stores", "pinned::checks::sqs::sends"],
+            "without a `#[path]`, an inline module's modules are in the directory named after it"
+        );
+        assert_eq!(
+            names(Build::Of(&alt)),
+            ["cases::checks::redis::counts", "pinned::checks::sqs::sends"],
+            "a `#[path]` that a `cfg_attr` gives moves them"
+        );
+        assert_eq!(
+            names(Build::Any),
+            [
+                "cases::checks::redis::counts",
+                "cases::checks::s3::stores",
+                "pinned::checks::sqs::sends"
+            ],
+            "any build reads each directory that an inline module can have, and only the one \
+             that its own `#[path]` names"
+        );
+    }
+
+    #[test]
     fn a_file_is_built_into_the_tests_of_each_binary_that_declares_it() {
         let files: BTreeMap<PathBuf, String> = [
             (
                 "tests/commands.rs",
                 format!(
                     "mod common;\n#[path = \"support/database.rs\"]\nmod database;\n\
+                     #[cfg_attr(feature = \"alt\", path = \"alt\")]\nmod cases {{\n    \
+                     mod shared;\n}}\n\
                      mod binary {{\n    #[test]\n    {}\n    fn starts() {{}}\n}}\n",
                     ignored("starts the binary, which needs DATABASE_URL")
                 ),
             ),
             ("tests/common/mod.rs", "pub fn helper() {}\n".to_owned()),
+            ("tests/alt/shared.rs", "pub fn helper() {}\n".to_owned()),
+            ("tests/cases/shared.rs", "pub fn helper() {}\n".to_owned()),
             ("tests/support/database.rs", "pub fn url() {}\n".to_owned()),
             (
                 "tests/api/main.rs",
@@ -2621,6 +2712,11 @@ cargo() {{
                 .unwrap_or_default()
         };
         assert_eq!(into("tests/common/mod.rs"), ["binary"]);
+        assert_eq!(
+            (into("tests/alt/shared.rs"), into("tests/cases/shared.rs")),
+            (vec!["binary"], vec!["binary"]),
+            "a module inside an inline one is in each directory that a build can give that one"
+        );
         assert_eq!(
             into("tests/support/database.rs"),
             ["binary"],
