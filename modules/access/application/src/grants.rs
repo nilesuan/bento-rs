@@ -189,6 +189,7 @@ mod tests {
             id,
             email: "ada@example.com".to_owned(),
             until: harness.now(),
+            deleted_by: kernel::Author::System,
         };
         let given = changes_of(&harness, id).await.len();
         let traced = TracedChanges::start();

@@ -1,12 +1,16 @@
 use async_trait::async_trait;
 use chrono::{DateTime, SubsecRound, Utc};
-use kernel::{AppError, Page, PageRequest, TimeAndId};
-use platform::database::{Database, push_page};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId};
+use platform::database::{Database, list_changes, push_page, record_change};
 use sqlx::QueryBuilder;
-use users_domain::{Email, User, UserError, UserId, UserName, UserRepository};
+use users_domain::{ChangeLog, Email, User, UserError, UserId, UserName, UserRepository};
 use uuid::Uuid;
 
-/// [`UserRepository`] backed by the `users.users` table.
+/// The module's records of changes (ADR 0049).
+const CHANGES: &str = "users.changes";
+
+/// [`UserRepository`] backed by the `users.users` table, and [`ChangeLog`]
+/// by `users.changes`.
 #[derive(Debug, Clone)]
 pub struct PgUserRepository {
     db: Database,
@@ -103,13 +107,30 @@ impl UserRepository for PgUserRepository {
         page.try_page(users, UserRow::into_user, sort_key)
     }
 
-    async fn delete(&self, id: UserId) -> Result<bool, AppError> {
+    async fn delete(&self, id: UserId, change: &Change) -> Result<bool, AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         let result = sqlx::query("DELETE FROM users.users WHERE id = $1")
             .bind(id.as_uuid())
-            .execute(self.db.writer())
+            .execute(&mut *tx)
             .await
             .map_err(AppError::internal)?;
-        Ok(result.rows_affected() > 0)
+        let deleted = result.rows_affected() > 0;
+        if deleted {
+            record_change(&mut tx, CHANGES, change).await?;
+        }
+        tx.commit().await.map_err(AppError::internal)?;
+        Ok(deleted)
+    }
+}
+
+#[async_trait]
+impl ChangeLog for PgUserRepository {
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError> {
+        list_changes(self.db.reader(), CHANGES, filter, &page).await
     }
 }
 

@@ -53,7 +53,7 @@ use platform::{
 use sqlx::migrate::Migrator;
 use users_application::{UserDirectoryService, UserErasers, UserRegistryService, UsersUseCases};
 use users_contracts::{UserDirectory, UserRegistry};
-use users_domain::UserRepository;
+use users_domain::{ChangeLog as UserChangeLog, UserRepository};
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
 
 use crate::{
@@ -378,6 +378,7 @@ impl Settings {
 /// and the caches of the modules that use one.
 struct Adapters {
     users: Arc<dyn UserRepository>,
+    user_changes: Arc<dyn UserChangeLog>,
     orders: Arc<dyn OrderRepository>,
     orders_cache: Arc<dyn Cache>,
     files: Arc<dyn FileRepository>,
@@ -428,12 +429,14 @@ impl Modules {
             |module: &str| -> anyhow::Result<Database> { Ok(resources.module(module)?.database) };
         let access = PgAccessStore::new(database("access")?);
         let features = PgFeatureStore::new(database("features")?);
+        let users = PgUserRepository::new(database("users")?);
         let dead_jobs = PgDeadJobRepository::new(database("jobs")?);
         let identity = database("identity")?;
         let identity_cache = resources.module("identity")?.cache_server;
         let service_accounts = PgServiceAccountStore::new(identity.clone());
         let adapters = Adapters {
-            users: Arc::new(PgUserRepository::new(database("users")?)),
+            users: Arc::new(users.clone()),
+            user_changes: Arc::new(users),
             orders: Arc::new(PgOrderRepository::new(database("orders")?)),
             orders_cache: resources.module("orders")?.cache,
             files: Arc::new(PgFileRepository::new(database("files")?)),
@@ -510,12 +513,14 @@ impl Modules {
     ) -> anyhow::Result<Self> {
         let access = InMemoryAccessStore::default();
         let features = InMemoryFeatureStore::default();
+        let users = InMemoryUserRepository::default();
         let dead_jobs = InMemoryDeadJobRepository::default();
         let service_accounts = InMemoryServiceAccountStore::default();
         let credentials = InMemoryCredentialRepository::default();
         let refresh = InMemoryRefreshTokenRepository::default();
         let adapters = Adapters {
-            users: Arc::new(InMemoryUserRepository::default()),
+            users: Arc::new(users.clone()),
+            user_changes: Arc::new(users),
             orders,
             orders_cache: Arc::new(MemoryCache::default()),
             files: Arc::new(InMemoryFileRepository::default()),
@@ -660,6 +665,7 @@ impl Modules {
         let users = UsersUseCases::new(
             authorizer.clone(),
             adapters.users,
+            adapters.user_changes,
             queue.clone(),
             clock.clone(),
         );
@@ -813,6 +819,7 @@ impl Modules {
         let mut changes: ChangeSources = vec![
             ("access", access.change_records()),
             ("features", features.change_records()),
+            ("users", users.change_records()),
             ("jobs", jobs.change_records()),
         ];
         changes.extend(
@@ -941,8 +948,10 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_eraser_releases_the_job_to_run_the_next_module() {
         let next = Arc::new(kernel::testing::FakeUserEraser::new());
-        let account =
-            users_application::EraseAccount::new(Arc::new(InMemoryUserRepository::default()));
+        let account = users_application::EraseAccount::new(
+            Arc::new(InMemoryUserRepository::default()),
+            Arc::new(kernel::SystemClock),
+        );
 
         let err = erase_with(
             Arc::new(account),

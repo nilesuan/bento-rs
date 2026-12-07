@@ -82,7 +82,7 @@ mod tests {
 
     use async_trait::async_trait;
     use chrono::DateTime;
-    use kernel::{ErrorKind, FixedClock, Page, PageRequest};
+    use kernel::{Change, ErrorKind, FixedClock, Page, PageRequest};
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
@@ -219,11 +219,11 @@ mod tests {
         }
 
         async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError> {
-            self.inner.list(page).await
+            UserRepository::list(&self.inner, page).await
         }
 
-        async fn delete(&self, id: UserId) -> Result<bool, AppError> {
-            self.inner.delete(id).await
+        async fn delete(&self, id: UserId, change: &Change) -> Result<bool, AppError> {
+            self.inner.delete(id, change).await
         }
     }
 

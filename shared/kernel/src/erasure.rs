@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::AppError;
+use crate::{AppError, Author};
 
 /// A user whose data is being erased, as their account named them before
 /// it was deleted. The account may still be there when an eraser runs: the
@@ -41,6 +41,12 @@ pub struct ErasedUser {
     /// never given to another person: behind an identity provider, only
     /// the same identity gets the same id back.
     pub until: DateTime<Utc>,
+    /// Who deleted the user: the caller whose request queued the erasure.
+    /// The users module records the account's deletion as theirs when the
+    /// job is the one that deletes it (ADR 0052); a module's eraser needs
+    /// none of it. The system for an erasure that an earlier release
+    /// queued, which did not say.
+    pub deleted_by: Author,
 }
 
 impl fmt::Debug for ErasedUser {
@@ -49,6 +55,7 @@ impl fmt::Debug for ErasedUser {
             .field("id", &self.id)
             .field("email", &"<redacted>")
             .field("until", &self.until)
+            .field("deleted_by", &self.deleted_by)
             .finish()
     }
 }
@@ -64,9 +71,9 @@ impl fmt::Debug for ErasedUser {
 /// ended, again whenever any eraser fails, and can run twice anyway, so
 /// erasing what is gone already is no error. It must not need data that
 /// another module holds about the user, which may be erased already: it
-/// gets the id, the address and `until`, and nothing else. Return
-/// `Internal` for what may pass, such as a store that does not answer: the
-/// job is tried again later.
+/// gets the id, the address, `until` and who deleted the user, and nothing
+/// else. Return `Internal` for what may pass, such as a store that does not
+/// answer: the job is tried again later.
 #[async_trait]
 pub trait UserEraser: Send + Sync {
     /// Erases everything the module holds about `user`.
@@ -83,6 +90,7 @@ mod tests {
             id: Uuid::nil(),
             email: "ada@example.com".to_owned(),
             until: DateTime::UNIX_EPOCH,
+            deleted_by: Author::System,
         };
 
         let debug = format!("{user:?}");

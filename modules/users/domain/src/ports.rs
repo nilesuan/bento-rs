@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use kernel::{AppError, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
 
 use crate::{Email, User, UserId};
 
@@ -20,7 +20,22 @@ pub trait UserRepository: Send + Sync {
     /// ([`TimeAndId`](kernel::TimeAndId)).
     async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError>;
 
-    /// Deletes the user. Returns whether there was one: deleting a user who
-    /// is gone already changes nothing.
-    async fn delete(&self, id: UserId) -> Result<bool, AppError>;
+    /// Deletes the user, and saves `change`, the record of the action that
+    /// deleted them, in the same transaction (ADR 0049). Returns whether
+    /// there was one: deleting a user who is gone already changes nothing,
+    /// and saves no record.
+    async fn delete(&self, id: UserId, change: &Change) -> Result<bool, AppError>;
+}
+
+/// The records of the users that were deleted (ADR 0049). Read only:
+/// nothing changes or deletes a record.
+#[async_trait]
+pub trait ChangeLog: Send + Sync {
+    /// The changes that `filter` lists, the newest first, a page at a time.
+    /// May lag a moment behind the writes.
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError>;
 }

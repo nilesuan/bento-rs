@@ -95,7 +95,7 @@ AUTH=$(mktemp) && printf 'authorization: Bearer %s\n' "$TOKEN" > "$AUTH" && unse
 
 ### RB-05 Handle dead jobs
 
-**Use** on "the job died; an admin can retry it", or RB-03 step 7, with an admin's token or `JobsFullAccess`. In 0.1.0 the kinds are `files:DeleteContent`, whose payload is `{"key": "<key>"}`; `users:EraseUserData`, which erases a deleted user's data, whose payload holds their id, their address and when they were deleted, and on its last pass `lastPassAt` ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)); and `files:EraseOwnerFiles`, which deletes the next files of a deleted user, whose payload is their id. NOT RUN: the API is tested in memory ([`jobs.rs`](../../server/tests/api/jobs.rs)).
+**Use** on "the job died; an admin can retry it", or RB-03 step 7, with an admin's token or `JobsFullAccess`. In 0.1.0 the kinds are `files:DeleteContent`, whose payload is `{"key": "<key>"}`; `users:EraseUserData`, which erases a deleted user's data, whose payload holds their id, their address, when they were deleted and who deleted them (`deletedBy`), and on its last pass `lastPassAt` ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)); and `files:EraseOwnerFiles`, which deletes the next files of a deleted user, whose payload is their id. NOT RUN: the API is tested in memory ([`jobs.rs`](../../server/tests/api/jobs.rs)).
 
 1. List them, newest first: `curl -s "$API/api/v1/jobs/dead?limit=20" -H @"$AUTH" | jq`, with `&kind=<kind>` or `&after=<nextCursor>`.
 2. Inspect one: `curl -s "$API/api/v1/jobs/dead/<id>" -H @"$AUTH" | jq` shows its payload, attempts and `error`. A 404 with `jobs.not_found`: it was retried or deleted already.

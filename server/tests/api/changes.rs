@@ -1,7 +1,7 @@
 //! The records of who changed what, and when, end to end: the access
-//! module's and the identity module's (ADR 0041), the features and jobs
-//! modules' (ADR 0049), and the audit module's one list of them all (ADR
-//! 0047), over REST and GraphQL, for admins only.
+//! module's and the identity module's (ADR 0041), the features, users and
+//! jobs modules' (ADR 0049), and the audit module's one list of them all
+//! (ADR 0047), over REST and GraphQL, for admins only.
 
 use axum::http::StatusCode;
 use files_domain::jobs::DELETE_CONTENT;
@@ -593,6 +593,55 @@ async fn a_deny_of_a_modules_own_list_holds_in_the_one_list() {
     // The rest of what `*` allows still holds.
     let identity = app.get_as(&ada, "/api/v1/identity/changes").await;
     assert_eq!(identity.status, StatusCode::OK, "{identity:?}");
+}
+
+#[tokio::test]
+async fn the_one_list_says_who_deleted_a_user_and_what_the_erasure_took() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let given = app
+        .put_as(&admin, &format!("/api/v1/users/{}/roles/support", ada.id))
+        .await;
+    assert_eq!(given.status, StatusCode::NO_CONTENT, "{given:?}");
+
+    let deleted = app
+        .delete_as(&admin, &format!("/api/v1/users/{}", ada.id))
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+    app.run_jobs().await;
+
+    let about_ada = app
+        .get_as(
+            &admin,
+            &format!("/api/v1/audit/changes?principal={}", ada.id),
+        )
+        .await;
+    assert_eq!(about_ada.status, StatusCode::OK, "{about_ada:?}");
+    let ada_urn = format!("urn:bento::users:user/{}", ada.id);
+    assert_eq!(
+        records(&about_ada.body["items"]),
+        [
+            // Access's part of the erasure: the job took her role away.
+            (
+                "SYSTEM".to_owned(),
+                Value::Null,
+                "users:DeleteUser".to_owned(),
+                ada_urn.clone(),
+                Value::Null
+            ),
+            // The deletion, by the admin who asked for it. The job found
+            // the account gone, so the users module recorded it once.
+            record("USER", &admin, "users:DeleteUser", &ada_urn, None),
+            record(
+                "USER",
+                &admin,
+                "access:AssignRole",
+                "urn:bento::access:role/support",
+                None
+            ),
+        ]
+    );
 }
 
 #[tokio::test]

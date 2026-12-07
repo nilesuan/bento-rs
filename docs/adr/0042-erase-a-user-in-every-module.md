@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-06
 - Amends [0026](0026-revoke-access-tokens.md) and [0039](0039-delete-rows-past-their-retention-period.md)
+- Amended by [0052](0052-record-an-account-the-erasure-job-deletes-as-the-admins-deletion.md): the job carries who deleted the user, and `ErasedUser` names them, so that an account the job deletes is recorded as their deletion
 
 ## Context
 

@@ -1,6 +1,7 @@
-//! The contract of [`UserRepository`], run against both adapters: the
-//! in-memory one, and `PgUserRepository` against a real database. Passing
-//! both is what lets one replace the other.
+//! The contract of [`UserRepository`], and of [`ChangeLog`], the records
+//! it saves, run against both adapters: the in-memory one, and
+//! `PgUserRepository` against a real database. Passing both is what lets
+//! one replace the other.
 //!
 //! The Postgres tests are ignored by default because they need Postgres:
 //! `DATABASE_URL` must point at a server where the user may create
@@ -9,11 +10,15 @@
 //! fresh database for each test and applies this module's migrations.
 
 use chrono::{DateTime, TimeDelta, Utc};
-use kernel::{AppError, Clock, PageRequest, SystemClock, TimeAndId};
+use kernel::{Actor, AppError, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeAndId};
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
-use users_domain::{Email, User, UserError, UserId, UserName, UserRepository};
+use users_domain::{
+    ChangeLog, Email, User, UserError, UserId, UserName, UserRepository,
+    authorization::{self, DELETE_USER},
+};
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
+use uuid::Uuid;
 
 kernel::contract_tests! {
     checks: [
@@ -25,6 +30,7 @@ kernel::contract_tests! {
         a_new_user_does_not_move_the_next_page,
         users_registered_in_one_microsecond_are_listed_by_id,
         deleting_a_user_forgets_them_and_frees_their_email,
+        records_who_deleted_each_user,
     ];
 
     #[tokio::test]
@@ -33,6 +39,24 @@ kernel::contract_tests! {
     #[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     postgres(pool: PgPool) => PgUserRepository::new(with_read_only_reader(pool));
+}
+
+/// An adapter of both ports, as each of ours is: the records are read from
+/// the store that saves them.
+trait Store: UserRepository + ChangeLog {}
+impl<T: UserRepository + ChangeLog> Store for T {}
+
+/// The record of `by` deleting `user`, `at`.
+fn deleted_by(by: &Actor, user: &User, at: DateTime<Utc>) -> Change {
+    let id = user.id().as_uuid();
+    Change::new(by, DELETE_USER, authorization::user(id), at).principal(id)
+}
+
+async fn recorded(users: &dyn Store, filter: &ChangeFilter) -> Vec<Change> {
+    ChangeLog::list(users, filter, PageRequest::first(100).expect("a page"))
+        .await
+        .expect("the changes")
+        .into_items()
 }
 
 fn user_at(email: &str, at: DateTime<Utc>) -> User {
@@ -115,19 +139,27 @@ async fn refuses_a_second_user_with_the_same_id(users: &dyn UserRepository) {
     );
 }
 
-async fn deleting_a_user_forgets_them_and_frees_their_email(users: &dyn UserRepository) {
+async fn deleting_a_user_forgets_them_and_frees_their_email(users: &dyn Store) {
     let ada = user("ada@example.com");
     let bob = user("bob@example.com");
     users.insert(&ada).await.expect("insert");
     users.insert(&bob).await.expect("insert");
+    let admin = Actor::user(Uuid::now_v7());
+    let deletion = deleted_by(&admin, &ada, SystemClock.now());
 
     assert!(
-        users.delete(ada.id()).await.expect("delete"),
+        users.delete(ada.id(), &deletion).await.expect("delete"),
         "ada was there"
     );
+    let again = deleted_by(&admin, &ada, SystemClock.now());
     assert!(
-        !users.delete(ada.id()).await.expect("delete again"),
+        !users.delete(ada.id(), &again).await.expect("delete again"),
         "deleting twice changes nothing"
+    );
+    assert_eq!(
+        recorded(users, &ChangeFilter::default()).await,
+        [deletion],
+        "only the deletion that deleted her is recorded"
     );
 
     assert_eq!(users.find_by_id(ada.id()).await.expect("by id"), None);
@@ -136,8 +168,7 @@ async fn deleting_a_user_forgets_them_and_frees_their_email(users: &dyn UserRepo
         None
     );
     assert_eq!(
-        users
-            .list(PageRequest::default())
+        UserRepository::list(users, PageRequest::default())
             .await
             .expect("list")
             .into_items(),
@@ -301,18 +332,79 @@ mod pages {
                 .await
                 .expect("corrupt a row");
 
-            let first = users
-                .list(PageRequest::first(2).expect("valid"))
+            let first = UserRepository::list(&users, PageRequest::first(2).expect("valid"))
                 .await
                 .expect("the corrupt row is past the page");
             assert_eq!(first.items(), &all[..2]);
             assert!(first.has_next());
 
-            let err = users
-                .list(PageRequest::first(3).expect("valid"))
+            let err = UserRepository::list(&users, PageRequest::first(3).expect("valid"))
                 .await
                 .unwrap_err();
             assert_eq!(err.code(), "internal");
         }
     }
+}
+
+async fn records_who_deleted_each_user(users: &dyn Store) {
+    let (admin, robot) = (Uuid::now_v7(), Uuid::now_v7());
+    let now = SystemClock.now();
+    let mut records = Vec::new();
+    let mut deleted = Vec::new();
+    for (minutes, email, by) in [
+        (0, "ada@example.com", Actor::user(admin)),
+        (1, "bob@example.com", Actor::service_account(robot)),
+        (2, "cyd@example.com", Actor::user(admin)),
+        // The erasure's own deletion, when the request that queued it
+        // could not delete the account.
+        (3, "dee@example.com", Actor::system()),
+    ] {
+        let gone = user(email);
+        users.insert(&gone).await.expect("insert");
+        let change = deleted_by(&by, &gone, now + TimeDelta::minutes(minutes));
+        assert!(users.delete(gone.id(), &change).await.expect("delete"));
+        records.push(change);
+        deleted.push(gone.id().as_uuid());
+    }
+    records.reverse();
+
+    assert_eq!(
+        recorded(users, &ChangeFilter::default()).await,
+        records,
+        "each record as given, the newest first, and nothing else"
+    );
+    let by_the_admin = ChangeFilter {
+        actor: Some(admin),
+        ..ChangeFilter::default()
+    };
+    assert_eq!(
+        recorded(users, &by_the_admin).await,
+        [records[1].clone(), records[3].clone()]
+    );
+    let about_bob = ChangeFilter {
+        principal: Some(deleted[1]),
+        ..ChangeFilter::default()
+    };
+    assert_eq!(recorded(users, &about_bob).await, &records[2..3]);
+    let on_bob = ChangeFilter {
+        resource: Some(authorization::user(deleted[1])),
+        ..ChangeFilter::default()
+    };
+    assert_eq!(recorded(users, &on_bob).await, &records[2..3]);
+    let first = ChangeLog::list(
+        users,
+        &ChangeFilter::default(),
+        PageRequest::first(3).expect("a page"),
+    )
+    .await
+    .expect("a page");
+    let rest = ChangeLog::list(
+        users,
+        &ChangeFilter::default(),
+        PageRequest::after(first.next_cursor().expect("more").clone(), 3).expect("a page"),
+    )
+    .await
+    .expect("a page");
+    assert_eq!(first.items(), &records[..3]);
+    assert_eq!(rest.items(), &records[3..]);
 }

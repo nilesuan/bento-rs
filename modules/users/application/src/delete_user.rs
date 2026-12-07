@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use kernel::{Actor, AppError, Authorizer, Clock, Jobs, NewJob};
+use kernel::{Actor, AppError, Author, Authorizer, Change, Clock, Jobs, NewJob};
 use users_domain::{
     UserError, UserId, UserRepository,
     authorization::{self, DELETE_USER, GET_USER},
@@ -8,7 +8,7 @@ use users_domain::{
 };
 use uuid::Uuid;
 
-use crate::erase_user_data::UserToErase;
+use crate::erase_user_data::{DeletedBy, UserToErase};
 
 /// Deletes a user, and erases what every module holds about them. Needs
 /// `users:DeleteUser` on `urn:bento::users:user/<id>`, which only
@@ -27,6 +27,13 @@ use crate::erase_user_data::UserToErase;
 /// what was running when the account went has ended; it is tried again
 /// while a module does not answer, and waits for an admin if it dies
 /// (ADR 0042).
+///
+/// The deletion is recorded with the account's, in one transaction: who
+/// deleted the user, and when (ADR 0049). A request that finds the account
+/// gone when it deletes it records nothing: the one that deleted it did.
+/// Should the account outlive a request that queued its erasure, or the job
+/// get there first, the job deletes it, and records that as this caller's
+/// deletion all the same: it carries who asked for it (ADR 0052).
 #[derive(Clone)]
 pub struct DeleteUser {
     authorizer: Arc<dyn Authorizer>,
@@ -56,7 +63,7 @@ impl DeleteUser {
             .authorize_or_hide_unless_readable(
                 actor,
                 &DELETE_USER.on(resource.clone()),
-                Some(&GET_USER.on(resource)),
+                Some(&GET_USER.on(resource.clone())),
                 UserError::NotFound.into(),
             )
             .await?;
@@ -78,12 +85,16 @@ impl DeleteUser {
             user_id: id,
             email: user.email().as_str().to_owned(),
             deleted_at,
+            deleted_by: Some(DeletedBy::of(Author::of(actor))),
             last_pass_at: None,
         };
         self.jobs
             .enqueue(NewJob::new(ERASE_USER_DATA, &erase)?)
             .await?;
-        self.users.delete(user.id()).await?;
+        let change = Change::new(actor, DELETE_USER, resource, deleted_at).principal(id);
+        if self.users.delete(user.id(), &change).await? {
+            change.trace();
+        }
         // By id only: who was deleted, and by whom.
         tracing::info!(
             user.id = %id,
@@ -96,18 +107,18 @@ impl DeleteUser {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::{sync::Mutex, time::Duration};
 
     use chrono::{DateTime, TimeDelta, Utc};
     use kernel::{
-        ErrorKind, FixedClock, Page, PageRequest, SystemClock,
-        testing::{FakeAuthorizer, FakeJobs},
+        ChangeFilter, ErrorKind, FixedClock, Job, JobHandler, Page, PageRequest, SystemClock,
+        testing::{FakeAuthorizer, FakeJobs, TracedChanges},
     };
-    use users_domain::{Email, User};
+    use users_domain::{ChangeLog, Email, User};
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
-    use crate::{RegisterUser, RegisterUserInput};
+    use crate::{EraseAccount, EraseUserData, RegisterUser, RegisterUserInput};
 
     /// A clock that the test moves on.
     struct MovingClock(Mutex<DateTime<Utc>>);
@@ -142,11 +153,74 @@ mod tests {
         }
 
         async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError> {
-            self.users.list(page).await
+            UserRepository::list(&*self.users, page).await
         }
 
-        async fn delete(&self, id: UserId) -> Result<bool, AppError> {
-            self.users.delete(id).await
+        async fn delete(&self, id: UserId, change: &Change) -> Result<bool, AppError> {
+            self.users.delete(id, change).await
+        }
+    }
+
+    /// The users, of whom the one found is deleted by another request
+    /// before this one can.
+    struct DeletedMeanwhile(Arc<InMemoryUserRepository>);
+
+    #[async_trait::async_trait]
+    impl UserRepository for DeletedMeanwhile {
+        async fn insert(&self, user: &User) -> Result<(), AppError> {
+            self.0.insert(user).await
+        }
+
+        async fn find_by_id(&self, id: UserId) -> Result<Option<User>, AppError> {
+            let found = self.0.find_by_id(id).await?;
+            let other = Change::new(
+                &Actor::user(Uuid::now_v7()),
+                DELETE_USER,
+                authorization::user(id.as_uuid()),
+                "2026-01-01T00:00:00Z".parse().unwrap(),
+            )
+            .principal(id.as_uuid());
+            assert!(self.0.delete(id, &other).await?);
+            Ok(found)
+        }
+
+        async fn find_by_email(&self, email: &Email) -> Result<Option<User>, AppError> {
+            self.0.find_by_email(email).await
+        }
+
+        async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError> {
+            UserRepository::list(&*self.0, page).await
+        }
+
+        async fn delete(&self, id: UserId, change: &Change) -> Result<bool, AppError> {
+            self.0.delete(id, change).await
+        }
+    }
+
+    /// The users, whose store fails to delete one: as when the database
+    /// stops answering once the erasure is queued.
+    struct CannotDelete(Arc<InMemoryUserRepository>);
+
+    #[async_trait::async_trait]
+    impl UserRepository for CannotDelete {
+        async fn insert(&self, user: &User) -> Result<(), AppError> {
+            self.0.insert(user).await
+        }
+
+        async fn find_by_id(&self, id: UserId) -> Result<Option<User>, AppError> {
+            self.0.find_by_id(id).await
+        }
+
+        async fn find_by_email(&self, email: &Email) -> Result<Option<User>, AppError> {
+            self.0.find_by_email(email).await
+        }
+
+        async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError> {
+            UserRepository::list(&*self.0, page).await
+        }
+
+        async fn delete(&self, _: UserId, _: &Change) -> Result<bool, AppError> {
+            Err(AppError::internal("the users database does not answer"))
         }
     }
 
@@ -186,6 +260,17 @@ mod tests {
             )
         }
 
+        async fn records(&self) -> Vec<Change> {
+            ChangeLog::list(
+                &*self.users,
+                &ChangeFilter::default(),
+                PageRequest::first(100).unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_items()
+        }
+
         async fn exists(&self, id: Uuid) -> bool {
             self.users
                 .find_by_id(UserId::from_uuid(id))
@@ -198,25 +283,95 @@ mod tests {
     #[tokio::test]
     async fn deletes_the_account_and_queues_the_erasure_of_the_rest() {
         let setup = Setup::new(FakeAuthorizer::allow_all(), FakeJobs::new()).await;
-        let admin = Actor::user(Uuid::now_v7());
+        let admin = Uuid::now_v7();
+        let traced = TracedChanges::start();
 
         setup
             .delete_user()
-            .execute(&admin, setup.ada)
+            .execute(&Actor::user(admin), setup.ada)
             .await
             .unwrap();
 
         assert!(!setup.exists(setup.ada).await);
+        let [record] = setup.records().await.try_into().expect("one record");
+        assert_eq!(
+            (
+                record.by,
+                record.action.as_str(),
+                record.resource,
+                record.at,
+                record.related,
+                record.principal,
+            ),
+            (
+                Author::User(admin),
+                "users:DeleteUser",
+                format!("urn:bento::users:user/{}", setup.ada),
+                "2026-01-01T00:00:00Z".parse().unwrap(),
+                None,
+                Some(setup.ada),
+            ),
+            "who deleted whom, and when"
+        );
+        assert_eq!(traced.actions(), ["users:DeleteUser"], "and logged");
         let queued = setup.jobs.enqueued();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].kind(), ERASE_USER_DATA);
         assert_eq!(
             queued[0].payload(),
             format!(
-                r#"{{"userId":"{}","email":"ada@example.com","deletedAt":"2026-01-01T00:00:00Z"}}"#,
+                r#"{{"userId":"{}","email":"ada@example.com","deletedAt":"2026-01-01T00:00:00Z","deletedBy":{{"kind":"user","id":"{admin}"}}}}"#,
                 setup.ada
             ),
-            "the address as the account kept it, and when it went: the outbox finds emails by them"
+            "the address as the account kept it, and when it went, which the outbox finds emails \
+             by, and who deleted it, for the job to record if it deletes the account"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_account_the_job_deletes_is_recorded_as_the_callers_deletion() {
+        let setup = Setup::new(FakeAuthorizer::allow_all(), FakeJobs::new()).await;
+        let admin = Uuid::now_v7();
+
+        let err = DeleteUser::new(
+            setup.authorizer.clone(),
+            Arc::new(CannotDelete(setup.users.clone())),
+            setup.jobs.clone(),
+            Arc::new(FixedClock("2026-01-01T00:00:00Z".parse().unwrap())),
+        )
+        .execute(&Actor::user(admin), setup.ada)
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert!(setup.exists(setup.ada).await, "the request failed");
+        assert!(setup.records().await.is_empty());
+
+        let queued = setup.jobs.enqueued();
+        let erasure = Job::new(
+            Uuid::now_v7(),
+            ERASE_USER_DATA,
+            queued[0].payload(),
+            1,
+            DateTime::UNIX_EPOCH,
+        );
+        let clock = Arc::new(FixedClock("2026-01-01T00:00:05Z".parse().unwrap()));
+        EraseUserData::new(
+            Arc::new(EraseAccount::new(setup.users.clone(), clock.clone())),
+            setup.jobs.clone(),
+            clock,
+            Vec::new(),
+            Duration::from_secs(60),
+        )
+        .handle(&erasure)
+        .await
+        .unwrap();
+
+        assert!(!setup.exists(setup.ada).await, "the job deleted it");
+        let [record] = setup.records().await.try_into().expect("one record");
+        assert_eq!(
+            (record.by, record.action.as_str(), record.principal),
+            (Author::User(admin), "users:DeleteUser", Some(setup.ada)),
+            "the caller's deletion, though the job carried it out"
         );
     }
 
@@ -230,15 +385,16 @@ mod tests {
             clock: clock.clone(),
         });
 
+        let admin = Uuid::now_v7();
         DeleteUser::new(setup.authorizer.clone(), users, setup.jobs.clone(), clock)
-            .execute(&Actor::user(Uuid::now_v7()), setup.ada)
+            .execute(&Actor::user(admin), setup.ada)
             .await
             .unwrap();
 
         assert_eq!(
             setup.jobs.enqueued()[0].payload(),
             format!(
-                r#"{{"userId":"{}","email":"ada@example.com","deletedAt":"2026-01-01T00:00:00Z"}}"#,
+                r#"{{"userId":"{}","email":"ada@example.com","deletedAt":"2026-01-01T00:00:00Z","deletedBy":{{"kind":"user","id":"{admin}"}}}}"#,
                 setup.ada
             ),
             "no later than the account went, whichever request deleted it: \
@@ -309,6 +465,8 @@ mod tests {
         assert!(denied.exists(denied.ada).await);
         assert!(denied.jobs.enqueued().is_empty());
         assert!(allowed.jobs.enqueued().is_empty());
+        assert!(denied.records().await.is_empty());
+        assert!(allowed.records().await.is_empty());
     }
 
     #[tokio::test]
@@ -326,5 +484,26 @@ mod tests {
             setup.exists(setup.ada).await,
             "the account stays, so that deleting it again erases everything"
         );
+        assert!(setup.records().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_user_another_request_deleted_first_is_recorded_once() {
+        let setup = Setup::new(FakeAuthorizer::allow_all(), FakeJobs::new()).await;
+        let traced = TracedChanges::start();
+
+        DeleteUser::new(
+            setup.authorizer.clone(),
+            Arc::new(DeletedMeanwhile(setup.users.clone())),
+            setup.jobs.clone(),
+            Arc::new(SystemClock),
+        )
+        .execute(&Actor::user(Uuid::now_v7()), setup.ada)
+        .await
+        .unwrap();
+
+        let records = setup.records().await;
+        assert_eq!(records.len(), 1, "the other request's: {records:?}");
+        assert!(traced.actions().is_empty(), "this one recorded nothing");
     }
 }
