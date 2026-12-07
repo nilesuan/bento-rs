@@ -17,11 +17,10 @@
 //! architecture test reads every package's manifest and migrations.
 //!
 //! The Docker image, and the build on the minimum Rust version, are checked
-//! again when what they are made from changes: on a pull request, when
-//! everything is affected, which a change to `Cargo.lock`, the root
-//! `Cargo.toml` or the toolchain does, and, for the image, when the
-//! Dockerfile or `.dockerignore` changes. A change to code alone leaves them
-//! to the run on `main`, which checks everything
+//! again when the dependencies or the toolchain change: `Cargo.lock`, the
+//! root `Cargo.toml` or a package's, or the toolchain file, and, for the
+//! image, the Dockerfile or `.dockerignore`. A change to code alone leaves
+//! them to the run on `main`, which checks everything
 //! ([ADR 0045](../../docs/adr/0045-test-in-tiers.md)).
 
 use std::{
@@ -49,6 +48,10 @@ const EVERYTHING: &[&str] = &[
     ".rustfmt.toml",
     ".github/workflows/",
 ];
+
+/// A package's manifest, which names its dependencies: a change to one is
+/// built into the image, and on the minimum Rust version, again.
+const MANIFEST: &str = "Cargo.toml";
 
 /// Files that the image's build reads, besides the packages.
 const IMAGE_FILES: &[&str] = &["Dockerfile", ".dockerignore"];
@@ -216,12 +219,14 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
     let mut code = BTreeSet::new();
     let mut tests = BTreeSet::new();
     let mut image = false;
+    let mut dependencies = false;
     for path in changed {
         match owner(packages, path) {
             Owner::Everything => return Affected::all(packages),
             Owner::Image => image = true,
             Owner::Code(name) => {
                 code.insert(name);
+                dependencies |= path.file_name().is_some_and(|file| file == MANIFEST);
             }
             Owner::Tests(name) => {
                 tests.insert(name);
@@ -239,8 +244,8 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
     Affected {
         everything: false,
         packages: names.into_iter().map(str::to_owned).collect(),
-        image,
-        msrv: false,
+        image: image || dependencies,
+        msrv: dependencies,
     }
 }
 
@@ -578,6 +583,10 @@ mod tests {
         assert_eq!(
             names(&affected),
             ["orders-application", "orders-domain", "server", "xtask"]
+        );
+        assert!(
+            affected.image && affected.msrv,
+            "the manifest names its dependencies, which may change what is built"
         );
     }
 
