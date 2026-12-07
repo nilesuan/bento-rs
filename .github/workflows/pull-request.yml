@@ -1,0 +1,197 @@
+name: Pull request
+
+# What a pull request adds to the checks of each push (commit.yml): the
+# tests that need a service, for the integrations its change calls for, with
+# their services alone; and, when it changes the lockfile, the toolchain or
+# the image's recipe, the build on the minimum Rust version and the Docker
+# image. A push to main runs all of them, on everything (ci.yml). ADR 0045.
+on:
+  pull_request:
+  workflow_call:
+    inputs:
+      all:
+        description: Check everything, whatever changed.
+        type: boolean
+        default: false
+
+# A push to a pull request stops the checks of the one before it. Called
+# from ci.yml, a run is a group of its own, and finishes.
+concurrency:
+  group: pull-request-${{ github.workflow == 'Pull request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+# Every job reads the code and nothing more. The release workflow asks for
+# what publishing needs.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Actions are pinned by commit, as in commit.yml (ADR 0030).
+
+jobs:
+  # What the change calls for (ADRs 0022 and 0045): the integration tests
+  # of the integrations whose code or tests it changes, or whose tests are
+  # built from code it changes, and whether the image and the minimum Rust
+  # version must be checked again. Called from ci.yml, everything.
+  #
+  # The other jobs are skipped when they have nothing to check, and a
+  # skipped job counts as passed. Require this job too, so that a pull
+  # request cannot merge when it fails.
+  changes:
+    name: What the pull request changes
+    runs-on: ubuntu-latest
+    outputs:
+      packages: ${{ steps.affected.outputs.packages }}
+      all: ${{ steps.affected.outputs.all }}
+      image: ${{ steps.affected.outputs.image }}
+      msrv: ${{ steps.affected.outputs.msrv }}
+      integrations: ${{ steps.affected.outputs.integrations }}
+      services: ${{ steps.affected.outputs.services }}
+      integration_packages: ${{ steps.affected.outputs.integration_packages }}
+      tests: ${{ steps.affected.outputs.tests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A pull request is checked out as its merge into the base branch,
+          # whose first parent is the base: those two commits hold the change.
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Prints `packages`, `all`, `image` and `msrv`, and `integrations`,
+      # `services`, `integration_packages` and `tests`, which select the
+      # integration tests, and explains them in the log.
+      - name: Find what the change calls for
+        id: affected
+        env:
+          ALL: ${{ inputs.all }}
+        run: |
+          if [ "$ALL" = true ]; then
+            cargo --locked xtask affected --all --github >> "$GITHUB_OUTPUT"
+          else
+            cargo --locked xtask affected --base HEAD^1 --github >> "$GITHUB_OUTPUT"
+          fi
+
+  # The second layer of the pyramid: the tests that need a service, which
+  # `cargo test` ignores, for the integrations the change calls for, in the
+  # packages that hold them, with those services alone. A change to the
+  # RabbitMQ adapter runs `cargo test -p jobs-infrastructure -- --ignored
+  # rabbitmq::` against RabbitMQ. Called from ci.yml, every ignored test,
+  # with every service.
+  integration:
+    name: Integration tests
+    needs: changes
+    if: needs.changes.outputs.integrations != ''
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgres://bento:bento@localhost:5432/bento
+      SERVICES: ${{ needs.changes.outputs.services }}
+      PACKAGES: ${{ needs.changes.outputs.integration_packages }}
+      TESTS: ${{ needs.changes.outputs.tests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ needs.changes.outputs.all == 'true' }}
+      # The services of docker-compose.yml, as a developer starts them.
+      # --wait waits for each health check; S3Mock and ElasticMQ have none,
+      # so the next steps wait for their APIs.
+      - name: Start the services
+        run: |
+          read -ra services <<< "$SERVICES"
+          docker compose up --detach --wait --wait-timeout 180 "${services[@]}"
+      - name: Wait for S3Mock
+        if: contains(needs.changes.outputs.services, 's3mock')
+        run: timeout 60 bash -c 'until curl -sf http://localhost:9090/ > /dev/null; do sleep 1; done'
+      - name: Wait for ElasticMQ
+        if: contains(needs.changes.outputs.services, 'elasticmq')
+        run: timeout 60 bash -c 'until curl -sf "http://localhost:9324/?Action=ListQueues" > /dev/null; do sleep 1; done'
+      - name: Run the tests that need those services
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          read -ra tests <<< "$TESTS"
+          cargo test "${packages[@]}" --locked -- --ignored "${tests[@]}"
+
+  # The name leaves the version out, so that raising it does not rename a
+  # required check. Code that needs a newer Rust is caught by the run on
+  # main, which always checks it.
+  msrv:
+    name: Minimum Rust version
+    needs: changes
+    if: needs.changes.outputs.msrv == 'true'
+    runs-on: ubuntu-latest
+    env:
+      PACKAGES: ${{ needs.changes.outputs.packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The `rust-version` of Cargo.toml, exactly (ADR 0023). A minor version
+      # alone, such as `1.94`, would install its newest patch release.
+      - id: msrv
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      # Pinned to a reviewed commit of its master branch, which takes any
+      # toolchain: the compiler comes from Cargo.toml, the installer from here.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ needs.changes.outputs.all == 'true' }}
+      # `+<version>` beats rust-toolchain.toml, which asks for latest stable.
+      - name: Check the build on the minimum Rust version
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo +"$MSRV" check "${packages[@]}" --all-targets --locked
+
+  # The image holds one binary, with every module in it (ADR 0001). A pull
+  # request builds it when what it is made from changes: the lockfile, the
+  # toolchain, the Dockerfile or .dockerignore. The run on main builds it
+  # for every change.
+  docker:
+    name: Docker image
+    needs: changes
+    if: needs.changes.outputs.image == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: bento:ci
+          # The commit that telemetry and Sentry name, as in a release.
+          build-args: GIT_COMMIT=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      # The run stage holds only the libraries the binary is known to need
+      # (ADR 0035). When one is missing, the loader stops the binary before
+      # it runs, with exit code 127; when all are there, the binary answers
+      # an unknown command with its own error.
+      - name: Start the binary
+        run: |
+          if out=$(docker run --rm bento:ci no-such-command 2>&1); then
+            echo "expected an error for an unknown command"; exit 1
+          fi
+          echo "$out"
+          grep -q 'unknown command' <<< "$out"
+      # Fails on a known vulnerability, high or critical, that has a fix: in
+      # Debian's packages, or in a crate compiled into the binary, which
+      # cargo-auditable lists inside it. A vulnerability with no fix yet is
+      # not counted: nothing in a pull request could remove it.
+      - name: Scan the image
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: bento:ci
+          fail-build: true
+          severity-cutoff: high
+          only-fixed: true
+          output-format: table
