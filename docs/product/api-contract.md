@@ -213,7 +213,7 @@ The query takes `actor` (a UUID), `principal` (a UUID) and `resource` (a URN, ma
 |---|---|---|---|---|
 | `GET /audit/changes` | `auditChanges` | `audit:ListChanges`, and the own list of each module in it: `access:ListChanges`, and `identity:ListChanges` unless `AUTH_PROVIDER=oidc` | 200 page of every module's records, the newest first | 422 `request.invalid_query`, `page.invalid_cursor` |
 
-Every module's [records of changes](#records-of-changes) in one list: access's, and identity's unless `AUTH_PROVIDER=oidc`. It takes the same filters and pages, with one cursor for every module. A module that cannot answer fails the list with a 500.
+Every module's [records of changes](#records-of-changes) in one list: access's, and identity's unless `AUTH_PROVIDER=oidc`. It takes the same filters and pages, with one cursor for every module. A module that cannot answer fails the list: 500 over REST, and over GraphQL an error whose `extensions.code` is `INTERNAL_SERVER_ERROR`. A walk through the list that outlasts a change of its modules, such as a release that adds one or a change of `AUTH_PROVIDER`, does not show the added module's records in the pages it read before the change: start again to read them.
 
 ### Operational endpoints
 
