@@ -157,7 +157,10 @@ mod queue {
         /// The one job that is due again, once a lease has run out or at the
         /// time it was given back for. A broker hands it out a moment after
         /// that, and later when it is busy, so a live queue is asked again
-        /// for up to two seconds, less than a lease.
+        /// until two seconds have passed, then once more. A claim on SQS
+        /// waits up to a second for a job, so a job that never comes fails
+        /// the check after about two seconds on RabbitMQ, and three to four
+        /// on SQS.
         async fn claim_one_returned(&self) -> ClaimedJob {
             if matches!(self.time, Time::Live) {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
