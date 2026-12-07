@@ -204,6 +204,31 @@ impl Selection {
         self.names.iter().map(|name| format!("{name}::")).collect()
     }
 
+    /// The commands that run these tests on a developer's machine, as a pull
+    /// request does: start the services, then run the tests, with the
+    /// database of `docker-compose.yml` when Postgres is one of them. None
+    /// when no integration test is called for.
+    pub fn commands(&self) -> Option<String> {
+        if self.names.is_empty() {
+            return None;
+        }
+        let services = self.services();
+        let database = if services.contains("postgres") {
+            "DATABASE_URL=postgres://bento:bento@localhost:5432/bento "
+        } else {
+            ""
+        };
+        let mut test = vec!["cargo test".to_owned()];
+        test.extend(self.cargo_args());
+        test.push("-- --ignored".to_owned());
+        test.extend(self.filters());
+        Some(format!(
+            "docker compose up -d --wait {}\n{database}{}",
+            services.into_iter().collect::<Vec<_>>().join(" "),
+            test.join(" ")
+        ))
+    }
+
     /// Lines for `$GITHUB_OUTPUT`, each a list separated by spaces, empty
     /// when no integration test is called for: `integrations`, their names;
     /// `services`, what to start with `docker compose up`; and
@@ -431,10 +456,7 @@ pub fn misnamed(list: &str) -> Vec<String> {
         .iter()
         .map(|integration| integration.name)
         .collect();
-    list.lines()
-        .filter_map(|line| line.trim().strip_suffix(": test"))
-        // A doc test: `src/lib.rs - module::item (line 12)`.
-        .filter(|test| !(test.contains(" - ") && test.ends_with(')')))
+    listed_tests(list)
         .filter_map(|test| {
             // The last segment is the test's own name, not a module.
             let segments: Vec<&str> = test.split("::").collect();
@@ -462,6 +484,14 @@ pub fn misnamed(list: &str) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// The tests that `cargo test -- --list` lists, by path, doc tests left out:
+/// `src/lib.rs - module::item (line 12)`.
+pub fn listed_tests(list: &str) -> impl Iterator<Item = &str> {
+    list.lines()
+        .filter_map(|line| line.trim().strip_suffix(": test"))
+        .filter(|test| !(test.contains(" - ") && test.ends_with(')')))
 }
 
 #[cfg(test)]
@@ -797,6 +827,40 @@ mod tests {
         assert_eq!(
             Selection::default().github_output(),
             "integrations=\nservices=\nintegration_packages=\ntests=\n"
+        );
+    }
+
+    #[test]
+    fn commands_start_the_services_then_run_the_tests() {
+        assert_eq!(
+            changing(&["modules/jobs/infrastructure/src/rabbitmq.rs"])
+                .commands()
+                .as_deref(),
+            Some(
+                "docker compose up -d --wait rabbitmq\n\
+                 cargo test -p jobs-infrastructure -- --ignored rabbitmq::"
+            )
+        );
+        assert_eq!(
+            Selection::everywhere().commands().as_deref(),
+            Some(
+                "docker compose up -d --wait elasticmq postgres rabbitmq s3mock valkey\n\
+                 DATABASE_URL=postgres://bento:bento@localhost:5432/bento \
+                 cargo test --workspace -- --ignored"
+            ),
+            "Postgres's tests need the database's address"
+        );
+        assert_eq!(Selection::default().commands(), None);
+    }
+
+    #[test]
+    fn doc_tests_are_not_listed() {
+        let list = "jobs::rabbitmq::claims_a_job: test\n\
+                    src/testing.rs - contract_tests (line 12): test\n\
+                    2 tests, 0 benchmarks\n";
+        assert_eq!(
+            listed_tests(list).collect::<Vec<_>>(),
+            ["jobs::rabbitmq::claims_a_job"]
         );
     }
 

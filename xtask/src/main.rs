@@ -290,6 +290,12 @@ fn affected(root: &Path, options: &[&str]) -> ExitCode {
                 .join(", ")
         );
     }
+    if let Some(commands) = selection.commands() {
+        eprintln!("To run them as a pull request does:");
+        for command in commands.lines() {
+            eprintln!("  {command}");
+        }
+    }
 
     if github {
         print!("{}{}", affected.github_output(), selection.github_output());
@@ -360,7 +366,7 @@ fn check_integrations(root: &Path, options: &[&str]) -> ExitCode {
         eprintln!("- {problem}\n");
     }
     if problems.is_empty() {
-        let tests = list.lines().filter(|line| line.ends_with(": test")).count();
+        let tests = xtask::integrations::listed_tests(&list).count();
         println!("integrations: ok, {tests} ignored tests, each named after its integration");
         ExitCode::SUCCESS
     } else {
