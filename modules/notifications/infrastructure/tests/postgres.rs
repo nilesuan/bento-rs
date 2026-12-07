@@ -85,18 +85,22 @@ mod postgres {
         let outbox = PgNotificationRepository::new(pool.clone());
         let good = email("ada@example.com", "Hi Ada");
         outbox.insert(&good).await.expect("insert");
+        // Due by the test's clock, which the claim uses. The database's own
+        // clock may run ahead of it, as Docker Desktop's can by milliseconds:
+        // a row due at its now() would not be due yet.
+        let now = Utc::now();
         // Written by hand, as a later build or an edit could: no address in it.
         let broken = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO notifications.notifications \
          (id, channel, recipient, subject, body, status, attempts, created_at, next_attempt_at) \
-         VALUES ($1, 'email', 'not an address', 'Hello', 'Hi', 'pending', 0, now(), now())",
+         VALUES ($1, 'email', 'not an address', 'Hello', 'Hi', 'pending', 0, $2, $2)",
         )
         .bind(broken)
+        .bind(now)
         .execute(&pool)
         .await
         .expect("insert a broken row");
-        let now = Utc::now();
 
         let claimed = outbox
             .claim_due(now, now + TimeDelta::minutes(5), 10)
