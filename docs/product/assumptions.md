@@ -34,7 +34,7 @@ These are the beliefs that the template's shape depends on. They were chosen by 
 
 | Assumption ID | Cheapest useful test | Pass or decision criterion | Needed participants or data | Due | Evidence result |
 |---|---|---|---|---|---|
-| ASM-08 | When a template fix lands after a project was created, record what it took to port it | To be set by the maintainer before the first such fix | The first project made from the template | First template fix after the first project | NOT RUN |
+| ASM-08 | When a template fix lands after a project was created, record what it took to port it (issue #70) | To be set by the maintainer before the first such fix | The first project made from the template | First template fix after the first project | NOT RUN |
 | ASM-07 | Check the first deployed project for limits on the rest of the API, `APP_CLIENT_IP_HEADER` behind its proxy and its CORS origins before it is exposed | Each is in place before exposure, or not needed | The first project's production readiness review | Before the first project faces the internet | NOT RUN |
 | ASM-01, ASM-02 | Build the first project on the template; record where module boundaries or bridges got in the way | To be set by the maintainer | The first project's pull requests | Three months into the first project | NOT RUN |
 | ASM-03 | Count review rounds and structural rework on agent pull requests | To be set by the maintainer | The pull requests of the next release | Next release | NOT RUN |
