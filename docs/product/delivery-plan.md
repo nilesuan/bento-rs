@@ -90,7 +90,7 @@ Each pull request of the stack is based on the one before it, so each holds ever
 
 | Milestone | Entry condition | Exit evidence | Target date or range | Decision owner |
 |---|---|---|---|---|
-| The stack is complete | Every requested capability has a pull request | #1 to #14, #16 and #17 open, each with CI passing | Reached on 2026-12-05. The fixes before 0.1.0 follow it | Maintainer |
+| The stack is complete | Every requested capability has a pull request | #1 to #14, #16 and #17 open, each with CI passing | Reached on 2026-12-04. The fixes before 0.1.0 follow it | Maintainer |
 | The fixes decided on 2026-12-06 are merged | The maintainer's decisions on the known issues and the PRD's questions | #35 to #47 merged, each passing CI on `main` ([test report](test-report.md#ci-runs-on-main-since-the-stack)) | Reached on 2026-12-06 | Maintainer |
 | Release 0.1.0 | The stack is reviewed and merged in order; the release gates below pass on `main` | A `v0.1.0` tag, a GitHub release and a dated section in the [changelog](../../CHANGELOG.md) | Not set | Maintainer |
 | The first project | 0.1.0 released | A repository created from the template that builds and passes CI | Not set | Maintainer |

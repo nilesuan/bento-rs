@@ -165,7 +165,7 @@ AI: N/A, no AI input or model call at run time. Privacy: [DOC-14](privacy.md). A
 
 ## Change and completion
 
-**Review.** 2026-12-05, against `c615b15`; brought up to date on 2026-12-06 with the fixes merged that day, up to `f437cd4`, which is no security review. Nothing is accepted and no exception exists; decisions are pending with the Maintainer, and with each project for its deployment. A review trigger reopens the threats it touches.
+**Review.** 2026-12-04, against `c615b15`; brought up to date on 2026-12-06 with the fixes merged that day, up to `f437cd4`, which is no security review. Nothing is accepted and no exception exists; decisions are pending with the Maintainer, and with each project for its deployment. A review trigger reopens the threats it touches.
 
 **Open residual risks**, most serious first: THR-01 and THR-04, at the pace the attempt limits allow, with no limit on the rest of the API ([ASM-07](assumptions.md)); THR-03, THR-06, THR-05, THR-07, THR-08, THR-14, THR-27, THR-26; THR-22 to THR-24; no second factor or lockout without a provider, nor security headers such as HSTS, which belong at the proxy ([not included](../architecture.md#not-included-yet)).
 

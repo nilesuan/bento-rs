@@ -26,7 +26,7 @@ The documents describe the template itself. A project made from the template cop
 
 ## Register
 
-Every document here is owned by the Maintainer, and was last reviewed on 2026-12-05 or since, as its own header records.
+Every document here is owned by the Maintainer, and was last reviewed on 2026-12-04 or since, as its own header records.
 
 | ID | Document or family | Authoritative location | Status | Audience | Next review |
 |---|---|---|---|---|---|

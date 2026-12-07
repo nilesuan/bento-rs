@@ -10,6 +10,6 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
   - An ID (FR, NFR, ASM, RISK, DEP, KI, DEBT) is never reused or renumbered. Read the whole table before you take the next one, and check the open pull requests: two in flight can take the same number.
   - Evidence names the commit, the CI run and the date. What did not run says NOT RUN, and a number nobody measured says Not measured. Never present a plan as a result.
   - Name roles, such as Maintainer, never people.
-- **Dates are absolute** (2026-12-05), never "last week".
+- **Dates are absolute, and in UTC** (2026-12-05, from `date -u +%F`), never "last week" or the writer's local date: in the docs, the changelog, commits, pull requests and issues. A time names its zone, as in 07:16Z.
 - **Links are relative, and must resolve**, anchors included.
 - **CHANGELOG.md** gets an entry under Unreleased for each notable change. A fix says what a project made from the template must change to get it.
