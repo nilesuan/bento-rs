@@ -33,7 +33,7 @@ fn each_ignored_test_is_ignored_for_the_integration_it_is_named_after() {
     }
     // A file that several test binaries hold is read for each of them.
     let mut seen = BTreeSet::new();
-    tests.retain(|test| seen.insert((test.file.clone(), test.path.clone())));
+    tests.retain(|test| seen.insert((test.file.clone(), test.path.clone(), test.reason.clone())));
     assert!(
         unread.is_empty(),
         "xtask could not read the syntax of {unread:?}, so it does not know which tests they \
@@ -121,13 +121,13 @@ fn enabled_health_check<'a>(definition: impl Iterator<Item = &'a str>) -> bool {
             continue;
         };
         let value = value.trim();
-        match key.trim() {
-            "disable"
+        match scalar(key).as_deref() {
+            Some("disable")
                 if scalar(value).is_none_or(|disable| disable.eq_ignore_ascii_case("true")) =>
             {
                 return false;
             }
-            "test" => {
+            Some("test") => {
                 // The lines under it: those indented further, and the items
                 // of a list that YAML lets start where the key does.
                 let under: Vec<&str> = check[index + 1..]
@@ -202,10 +202,13 @@ fn test(value: &str, under: &[&str]) -> Option<Test> {
 fn gives_a_command(test: &Test) -> bool {
     match test {
         Test::Shell(command) => !command.trim().is_empty(),
-        Test::List(list) => list.split_first().is_some_and(|(how, command)| {
-            matches!(how.as_str(), "CMD" | "CMD-SHELL")
-                && command.iter().any(|part| !part.trim().is_empty())
-        }),
+        Test::List(list) => list
+            .split_first()
+            .is_some_and(|(how, command)| match how.as_str() {
+                "CMD" => command.iter().any(|part| !part.trim().is_empty()),
+                "CMD-SHELL" => command.first().is_some_and(|part| !part.trim().is_empty()),
+                _ => false,
+            }),
     }
 }
 
@@ -319,11 +322,13 @@ fn a_health_check_says_when_a_service_is_ready_only_if_it_runs_a_command() {
     for refused in [
         "      test: [CMD, ping]\n      disable: true # stays off",
         "      test: [CMD, ping]\n      disable: \"true\"",
+        "      test: [CMD, ping]\n      \"disable\": true",
         "      test: [ \"NONE\" ]",
         "      test:\n        - NONE",
         "      test: \"\"",
         "      test: ''",
         "      test: [\"CMD-SHELL\", \"\"]",
+        "      test: [\"CMD-SHELL\", \"\", ping]",
         "      test: [CMD]",
         "      test: []",
         "      test:",
@@ -337,6 +342,7 @@ fn a_health_check_says_when_a_service_is_ready_only_if_it_runs_a_command() {
     ));
     for accepted in [
         "      test: [CMD, ping]\n      disable: false",
+        "      test: [CMD, ping]\n      \"disable\": false",
         "      test: pg_isready -U bento",
         "      test: [\"CMD-SHELL\", \"pg_isready -U bento -d bento\"]",
         "      test:\n        - \"CMD-SHELL\"\n        - \"pg_isready -U bento -d bento\"",
