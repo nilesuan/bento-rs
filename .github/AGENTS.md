@@ -5,7 +5,7 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 | File | When it runs | What it does |
 | --- | --- | --- |
 | `workflows/commit.yml` | On each push to a branch other than `main`, and from `ci.yml` | Asks `cargo xtask affected` what the branch can affect since it left `main`. Then it checks that without services: format, lint, the tests that need no service, the migrations, unused dependencies (cargo-machete), the workflows (actionlint and shellcheck) and the docs ([what CI runs](../docs/testing.md#what-ci-runs)) |
-| `workflows/pull-request.yml` | On each pull request, and from `ci.yml` | Runs the integration tests the change calls for, with only their services, started from `docker-compose.yml`. When the dependencies, the toolchain or the image's recipe change, it also checks the minimum Rust version, and builds the image, starts its binary and scans it |
+| `workflows/pull-request.yml` | On each pull request, and from `ci.yml` | Runs the integration tests the change calls for, with only their services, started from `docker-compose.yml`. When the dependencies or the toolchain change, it also checks the minimum Rust version. When those or the image's recipe change, it builds the image, starts its binary and scans it |
 | `workflows/ci.yml` | On each push to `main`, and from Run workflow | Calls both of the others, on everything ([ADR 0045](../docs/adr/0045-test-in-tiers.md)) |
 | `actionlint.yaml` | With the Workflow lint job | actionlint's settings: each finding it ignores, with the reason |
 | `workflows/release.yml` | On a `v*` tag | Publishes the image to the GitHub Container Registry, scanned and signed, with an SBOM and provenance ([run the image](../docs/guides/run-the-image.md)) |
@@ -19,5 +19,6 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 - **Give a new job of `commit.yml` or `pull-request.yml` a name that no other workflow's job has, and make it a required check.** Branch protection requires checks by name, and a skipped job counts as passed, so a job of the same name elsewhere could stand in for one that failed.
 - **Each `run:` script passes shellcheck**, which the Workflow lint job runs. Split a list of arguments into an array with `read -ra`, and quote each variable.
 - **Never put an event's text in `run:` with `${{ … }}`.** A title or a branch name becomes code there. Pass it through `env:`, and quote it. Never run a pull request's code from `pull_request_target`.
+- **Never push a fork's commits to a branch here unless the maintainer asks.** The push runs their workflows, as they define them, with this repository's secrets.
 - **Never lower the image scan's cutoff, or ignore a finding, to pass.** Update the base image or the crate. An ignore needs the maintainer's agreement, and its reason written beside it.
 - **The issue and pull request templates** ask for what a reviewer and an agent need. Keep their fields.

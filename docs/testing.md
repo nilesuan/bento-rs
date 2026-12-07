@@ -44,7 +44,7 @@ CI checks in three tiers, one workflow each, and each checks only what a change 
 | Workflow | Runs on | Checks |
 | --- | --- | --- |
 | [Commit](../.github/workflows/commit.yml) | Each push to a branch other than `main` | Format and lint; every test that needs no service, at each level above; the migrations; unused dependencies, with cargo-machete; the workflows, with actionlint and shellcheck; the docs, private items included, with warnings as errors |
-| [Pull request](../.github/workflows/pull-request.yml) | Each pull request | The tests that need a service, for the integrations its change calls for, with those services alone; the minimum Rust version and the image, when the dependencies, the toolchain or the image's recipe change |
+| [Pull request](../.github/workflows/pull-request.yml) | Each pull request | The tests that need a service, for the integrations its change calls for, with those services alone; the minimum Rust version, when the dependencies or the toolchain change, and the image, when those or the image's recipe change |
 | [CI](../.github/workflows/ci.yml) | Each push to `main`, and Run workflow (Actions, then CI) on any branch | Both of the others, on everything: every package, every service and every test, the minimum Rust version and the image |
 
 Each push checks what its branch has changed since it left `main`, so the checks of a pull request's last commit cover the whole pull request. What `cargo xtask affected` chooses, by change:
@@ -68,16 +68,18 @@ Each push checks what its branch has changed since it left `main`, so the checks
 
 **Integrations.** An integration is a service that tests need. There are six: `postgres`, `s3`, `sqs`, `rabbitmq`, `redis`, and `binary`, the binary's own tests, which start `bento` against Postgres. [`xtask/src/integrations.rs`](../xtask/src/integrations.rs) lists, for each, its services in `docker-compose.yml`, how the `#[ignore]` reason of each of its tests starts, and the files that hold its code alone, such as its adapters and its migrations; `cargo xtask integrations` prints them. A change to one of those files calls for that integration's tests alone. A change to other code calls for every integration whose tests are built from it, except the binary's, which run for their own files alone: `server`'s code, but its bridges, and `platform`'s configuration, resources and telemetry.
 
-**`main` checks everything**, and is the only tier that runs some tests. A pull request leaves to it the binary's tests for a change to a module, the image and the minimum Rust version for a change to code alone, and a test that a change breaks in a way no rule follows, such as through a file the code reads at run time. Run workflow on a branch checks everything before it merges.
+**`main` checks everything**, and is the only tier that runs some tests. A pull request leaves to it the binary's tests for a change to a module, the image and the minimum Rust version for a change to code alone, and a test that a change breaks in a way no rule follows, such as through a file the code reads at run time. It also leaves a clash with what `main` gained since the branch left it, which git does not flag: each push checks the branch, not its merge ([ADR 0045](adr/0045-test-in-tiers.md#consequences)). Run workflow on a branch checks everything before it merges.
 
 To see what CI will choose for your branch, run `cargo xtask affected --base <the branch it merges into>`. The default base is `origin/main`. It counts what you have not committed yet, explains each file on stderr, and ends with the commands that run the integration tests the change calls for, as a pull request does:
 
 ```text
-The integration tests of rabbitmq run, in jobs-infrastructure, with rabbitmq.
+The integration tests run with rabbitmq: those of rabbitmq in jobs-infrastructure.
 To run them as a pull request does:
   docker compose up -d --wait rabbitmq
   cargo test -p jobs-infrastructure -- --ignored rabbitmq::
 ```
+
+Each package runs the tests of the integrations that the change calls for there. When a change calls for RabbitMQ's tests in `jobs-infrastructure` and Postgres's in `users-infrastructure`, a run with both filters would also run the Postgres tests of `jobs-infrastructure`, which the change does not call for, so each package gets a run of its own.
 
 ## Writing tests
 
@@ -111,6 +113,6 @@ To run them as a pull request does:
 - A test that needs a directory it cannot write makes a new one of its own with `tempfile`, never at a path that something else could hold, and gives it mode 555, as `server/tests/commands.rs` does. Root writes whatever the mode says, so such a test returns without checking when it runs as root. CI runs as an ordinary user.
 - A test that runs the binary against Postgres gives it a database of its own, made from `DATABASE_URL`'s server and dropped when the test ends (`server/tests/support/database.rs`), so that the migrations and built-in policies it installs never reach a database that someone uses.
 - Postgres tests use `#[sqlx::test(migrator = "<crate>::MIGRATOR")]`, which gives each test a fresh database with the module's migrations, and `#[ignore = "needs DATABASE_URL; run with --include-ignored"]` so the default run needs no database.
-- A test that needs a service is ignored with a reason that starts as its integration's does, such as `needs RabbitMQ`, and sits in a module named after the integration, which is how a pull request selects it ([integrations](#what-ci-runs)). A port's contract makes that module for each adapter (`postgres::…`); a file of tests of its own wraps them in one, `mod rabbitmq { use super::*; … }`. A test of xtask checks each reason, and CI's tests job checks each name with `cargo xtask integrations --check`.
+- A test that needs a service is ignored with a reason that starts as its integration's does, such as `needs RabbitMQ`, and sits in a module named after the integration, which is how a pull request selects it ([integrations](#what-ci-runs)). A port's contract makes that module for each adapter (`postgres::…`); a file of tests of its own wraps them in one, `mod rabbitmq { use super::*; … }`. No module of its path may end with another integration's name, such as `legacy_rabbitmq`, since a filter matches anywhere in a path. A test of xtask reads each ignored test from its file's syntax and checks that its reason is that of the integration its module names; CI's tests job checks each name with `cargo xtask integrations --check`.
 - Telemetry is tested against in-memory exporters: `opentelemetry_sdk`'s `testing` feature for spans, log records and metrics, and Sentry's `test` feature, whose `sentry::test::with_captured_events` keeps the events. Install the subscriber for one test only, with `set_default`, as `shared/platform/src/telemetry.rs` and `server/src/observability.rs` do. The binary's export is tested against a fake collector on 127.0.0.1.
 - `unwrap()` is fine in tests (see `clippy.toml`). Prefer `expect("what was expected")` in helpers, where the message helps.

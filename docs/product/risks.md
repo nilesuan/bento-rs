@@ -78,7 +78,8 @@ No risk has been accepted. RISK-03 was treated rather than accepted, as decided 
 |---|---|---|---|---|
 | Build the image on Debian 13, in a pull request of its own | RISK-11 | Maintainer | Before 0.1.0 | Done on 2026-12-05 in #18, with CI's image job passing |
 | Require the six CI checks on `main` | RISK-09 | Maintainer | Before 0.1.0 | Done on 2026-12-05: branch protection set |
-| Require the eleven jobs of the tiers on `main`, in place of the six | RISK-09 | Maintainer | When #52 merges | Pending |
+| Require the eleven jobs of the tiers on `main`, in place of the six | RISK-09 | Maintainer | When #52 merges | Pending. Done when the next pull request reports each of the eleven, and branch protection requires no other. If the workflows are reverted, require the six again |
+| Decide whether a branch must be up to date with `main` before it merges | RISK-09 | Maintainer | When #52 merges | Pending. Each push checks the branch, not its merge ([ADR 0045](../adr/0045-test-in-tiers.md#consequences)) |
 | Limit `/graphql`'s body and batch, and refuse the example secret at startup | RISK-03, RISK-12 | Maintainer | Before 0.1.0 | Done on 2026-12-05 in #20 and #19, with tests |
 | Review and merge the stack from the bottom | RISK-02, DEP-01 | Maintainer | Before 0.1.0 | Done on 2026-12-05: the stack merged into `main` |
 | Add an advisory and licence check to CI | RISK-05, RISK-04 | Maintainer | Next release | A CI job that fails on an advisory |
