@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-05 |
+| Last reviewed | 2026-12-04 |
 | Review trigger | At each release, when a supported version reaches its end of life, and when a vulnerability is reported |
 | Related work | [Risks](risks.md), [known issues](known-issues.md), [technical debt](tech-debt.md), [SECURITY.md](../../SECURITY.md), [changelog](../../CHANGELOG.md), [AI-assisted delivery](ai-assisted-delivery.md) |
 
@@ -41,7 +41,7 @@ The frequencies below are proposals. The maintainer has not agreed to them yet.
 | Backup and recovery exercise | N/A: the template keeps no data, and GitHub holds the repository | None | None | None | None | None |
 | Access, key and certificate review | Who may push to and administer the repository; the GitHub credentials that agents use; the one repository secret, `CLAUDE_CODE_OAUTH_TOKEN`, which the Claude workflows of #15 use (`ci.yml` uses none) | Before each release | Maintainer; no backup | Review the repository's collaborators; revoke unused tokens | A line in [status](status.md) | None |
 | Capacity, cost and data retention review | N/A: no running service; CI is free for public repositories | None | None | None | None | None |
-| Runbook and contact validation | The reporting route in SECURITY.md; the [runbook](runbook.md) | Before each release | Maintainer; no backup | Check that private vulnerability reporting is on: `gh api repos/nilesuan/bento-rs/private-vulnerability-reporting` | A line in [status](status.md). Last: on, 2026-12-05 | None |
+| Runbook and contact validation | The reporting route in SECURITY.md; the [runbook](runbook.md) | Before each release | Maintainer; no backup | Check that private vulnerability reporting is on: `gh api repos/nilesuan/bento-rs/private-vulnerability-reporting` | A line in [status](status.md). Last: on, 2026-12-04 | None |
 
 ## Change handling
 
@@ -83,7 +83,7 @@ No schedule has been agreed, so nothing is overdue yet. Review this plan before 
 ## Maintaining delivery agents and controls
 
 Agents write most of the changes ([AI-assisted delivery](ai-assisted-delivery.md)).
-- **Context:** the AGENTS.md files are the agents' context: [the root's](../../AGENTS.md), and those of the folders it lists. Each changes in the same pull request as any command, rule or layout that it describes. The root's commands were last run on `c615b15`, on 2026-12-05 ([test report](test-report.md)).
+- **Context:** the AGENTS.md files are the agents' context: [the root's](../../AGENTS.md), and those of the folders it lists. Each changes in the same pull request as any command, rule or layout that it describes. The root's commands were last run on `c615b15`, on 2026-12-04 ([test report](test-report.md)).
 - **Versions:** the agent's model and tool versions are not pinned. When they are known, the pull request records them. That is a limitation of the evidence.
 - **Access:** the agent acts with the GitHub credentials of the machine it runs on. Review them before each release, and revoke what is unused.
 - **Stopping:** the maintainer stops the session. Revoking the GitHub token stops whatever else is still running.
@@ -102,14 +102,14 @@ N/A: the template has no AI features.
 This section is also the internal record behind [SECURITY.md](../../SECURITY.md), the public disclosure policy.
 
 - **Intake:**
-  - GitHub's private vulnerability reporting, which is on (checked 2026-12-05);
+  - GitHub's private vulnerability reporting, which is on (checked 2026-12-04);
   - an issue that asks for a contact, without details, for those who cannot use it.
 - **Owner:** Maintainer, with no backup.
 - **Applicability:** a report is assessed against the template's code and dependencies. A report about a project made from the template belongs to that project, and a report about a dependency to its maintainers.
 - **Deadlines:** none are promised in public. Internal targets are pending the maintainer's decision.
 - **Fixing:** in a private fork from the advisory. The advisory and the changelog then name the affected releases and what projects must change.
 - **Exceptions:** recorded in [known issues](known-issues.md).
-- **Dependencies:** Dependabot's alerts and security updates are on for `main`, and there were no alerts on 2026-12-05. Pull requests are not checked yet ([risks](risks.md), RISK-05).
+- **Dependencies:** Dependabot's alerts and security updates are on for `main`, and there were no alerts on 2026-12-04. Pull requests are not checked yet ([risks](risks.md), RISK-05).
 - **Secrets:** GitHub's secret scanning and push protection are on, for the patterns that GitHub knows.
 - **Publication record:**
   - SECURITY.md was prepared in #16.

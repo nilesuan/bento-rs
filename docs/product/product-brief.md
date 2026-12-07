@@ -71,7 +71,7 @@ The evidence is the maintainer's own need: a starting point for "future projects
 
 ## Decision
 
-Proceed. On 2026-12-04 the maintainer asked for a boilerplate "that will be used for future projects", and then for each module and adapter in turn. The build was stacked pull requests, merged into `main` on 2026-12-05, then the fixes decided on 2026-12-06, merged that day ([delivery plan](delivery-plan.md)). Next review: the release decision for 0.1.0.
+Proceed. On 2026-12-04 the maintainer asked for a boilerplate "that will be used for future projects", and then for each module and adapter in turn. The build was stacked pull requests, merged into `main` on 2026-12-05, then the fixes decided on 2026-12-05, merged on 2026-12-06 ([delivery plan](delivery-plan.md)). Next review: the release decision for 0.1.0.
 
 ## Completion check
 

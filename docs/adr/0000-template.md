@@ -1,7 +1,7 @@
 # NNNN. Title in the imperative: "Use X for Y"
 
 - Status: proposed | accepted | superseded by NNNN
-- Date: YYYY-MM-DD
+- Date: YYYY-MM-DD, in UTC (`date -u +%F`)
 
 ## Context
 
