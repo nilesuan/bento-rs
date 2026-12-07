@@ -21,8 +21,8 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Test (no database needed) | `cargo test --workspace` |
 | Test one crate (fast loop) | `cargo test -p orders-application` |
 | Test one module | `cargo test -p 'orders-*'` |
-| Test what your change can affect, as CI does on a pull request | `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi` (`--base <branch>` if it does not merge into `main`). A change that affects nothing, such as one to the docs, tests nothing |
-| Test everything, including Postgres, S3, SQS, RabbitMQ and Redis | `docker compose up -d`, then `DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace -- --include-ignored` |
+| Test what your change can affect, as CI does on each push | `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi` (`--base <branch>` if it does not merge into `main`): none for the docs. Its stderr ends with how to run its integration tests |
+| Test everything, as CI does on `main` | `docker compose up -d`, then `DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace -- --include-ignored` |
 | Lint, exactly as CI does on `main` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Format | `cargo fmt --all` |
 | Architecture check (also part of `cargo test`) | `cargo xtask architecture` |
@@ -33,7 +33,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Apply migrations and exit | `cargo run -p server -- migrate` |
 | Give a user a role, repair access, run the workers, read the emails, see the traces | [server/AGENTS.md](server/AGENTS.md#commands) |
 
-CI runs the same commands and rejects any failure: on a pull request, only for the packages your change can affect ([what CI runs](docs/testing.md#what-ci-runs)).
+CI runs the same commands and rejects any failure: on a branch, only for what your change can affect ([what CI runs](docs/testing.md#what-ci-runs)).
 
 ## Where things are
 

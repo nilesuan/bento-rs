@@ -283,27 +283,36 @@ async fn a_new_user_does_not_move_the_next_page(users: &dyn UserRepository) {
 
 /// The row read past a page only says that more follow: a corrupt one
 /// there fails nothing, until a page holds it.
-#[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
-#[ignore = "needs DATABASE_URL; run with --include-ignored"]
-async fn a_corrupt_row_past_the_page_fails_only_the_page_that_holds_it(pool: PgPool) {
-    let users = PgUserRepository::new(with_read_only_reader(pool.clone()));
-    let all = five_users(&users).await;
-    sqlx::query("UPDATE users.users SET email = 'not an email' WHERE id = $1")
-        .bind(all[2].id().as_uuid())
-        .execute(&pool)
-        .await
-        .expect("corrupt a row");
+// In a module named after the integration whose service it needs, which CI
+// selects it by (xtask/src/integrations.rs), inside one of its own: the
+// contract's macro makes `postgres`.
+mod pages {
+    mod postgres {
+        use crate::*;
 
-    let first = users
-        .list(PageRequest::first(2).expect("valid"))
-        .await
-        .expect("the corrupt row is past the page");
-    assert_eq!(first.items(), &all[..2]);
-    assert!(first.has_next());
+        #[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_corrupt_row_past_the_page_fails_only_the_page_that_holds_it(pool: PgPool) {
+            let users = PgUserRepository::new(with_read_only_reader(pool.clone()));
+            let all = five_users(&users).await;
+            sqlx::query("UPDATE users.users SET email = 'not an email' WHERE id = $1")
+                .bind(all[2].id().as_uuid())
+                .execute(&pool)
+                .await
+                .expect("corrupt a row");
 
-    let err = users
-        .list(PageRequest::first(3).expect("valid"))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), "internal");
+            let first = users
+                .list(PageRequest::first(2).expect("valid"))
+                .await
+                .expect("the corrupt row is past the page");
+            assert_eq!(first.items(), &all[..2]);
+            assert!(first.has_next());
+
+            let err = users
+                .list(PageRequest::first(3).expect("valid"))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "internal");
+        }
+    }
 }
