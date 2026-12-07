@@ -31,10 +31,9 @@ use std::{
     process::Command,
 };
 
-use crate::{
-    affected::{self, Owner, Package},
-    metadata::{Target, cargo_metadata},
-};
+use serde::Deserialize;
+
+use crate::affected::{self, Owner, Package};
 
 /// A service that tests need, and the files whose change calls for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,17 +209,19 @@ impl Selection {
     /// The commands that run these tests on a developer's machine, as a pull
     /// request does: start the services, and wait until their health checks
     /// pass, then make each run, with the database of `docker-compose.yml`
-    /// when its tests need Postgres. None when no integration test is called
-    /// for.
+    /// when its tests need Postgres. As a pull request does, they stop if
+    /// the services do not start, make every run, and fail if any run fails.
+    /// None when no integration test is called for.
     pub fn commands(&self) -> Option<String> {
         if self.names.is_empty() {
             return None;
         }
         let services = self.services();
-        let mut lines = vec![format!(
-            "(\n  docker compose up -d --wait {} || exit $?\n  failed=0",
+        let start = format!(
+            "docker compose up -d --wait {}",
             services.iter().copied().collect::<Vec<_>>().join(" ")
-        )];
+        );
+        let mut tests = Vec::new();
         let runs: Vec<(Vec<String>, Vec<String>, bool)> = if self.everywhere {
             vec![(
                 vec!["--workspace".to_owned()],
@@ -246,10 +247,21 @@ impl Selection {
             test.extend(cargo_args);
             test.push("-- --ignored".to_owned());
             test.extend(filters);
-            lines.push(format!("  {database}{} || failed=1", test.join(" ")));
+            tests.push(format!("{database}{}", test.join(" ")));
         }
-        lines.push("  exit \"$failed\"\n)".to_owned());
-        Some(lines.join("\n"))
+        Some(match tests.as_slice() {
+            [test] => format!("{start} &&\n  {test}"),
+            // In a subshell, whose `exit` leaves the shell they are pasted
+            // into open.
+            tests => format!(
+                "{start} && (\n  failed=0\n{}\n  exit \"$failed\"\n)",
+                tests
+                    .iter()
+                    .map(|test| format!("  {test} || failed=1"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        })
     }
 
     /// Lines for `$GITHUB_OUTPUT`, empty when no integration test is called
@@ -408,35 +420,75 @@ pub struct Ignored {
 /// `None` when the file, or a call of `kernel::contract_tests!` in it, does
 /// not parse: what it ignores is not known.
 pub fn ignored_in(contents: &str) -> Option<Vec<Ignored>> {
-    let file = syn::parse_file(contents).ok()?;
-    let mut tests = Vec::new();
-    collect_ignored(&file.items, &mut Vec::new(), &mut tests).then_some(tests)
+    read(contents).map(|read| read.tests)
 }
 
-/// Adds to `tests` those that `items`, inside `modules`, ignore. False when a
-/// call of `kernel::contract_tests!` does not parse.
-fn collect_ignored(
-    items: &[syn::Item],
-    modules: &mut Vec<String>,
-    tests: &mut Vec<Ignored>,
-) -> bool {
+/// What the syntax of a Rust file says of its tests.
+#[derive(Debug, Default)]
+struct Read {
+    /// The tests it ignores.
+    tests: Vec<Ignored>,
+    /// The modules it declares whose items are in files of their own.
+    modules: Vec<Declaration>,
+}
+
+/// A module whose items are in a file of its own: `mod queue;`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Declaration {
+    /// The inline modules around it in its file, outermost first.
+    within: Vec<Inline>,
+    /// Its name.
+    name: String,
+    /// The file that its `#[path]` names, if it has one.
+    path: Option<String>,
+}
+
+/// An inline module, `mod tests { … }`, and the directory that its
+/// `#[path]` names, if it has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Inline {
+    name: String,
+    path: Option<String>,
+}
+
+/// `contents`, read as a Rust file: `None` when it, or a call of
+/// `kernel::contract_tests!` in it, does not parse.
+fn read(contents: &str) -> Option<Read> {
+    let file = syn::parse_file(contents).ok()?;
+    let mut read = Read::default();
+    collect(&file.items, &mut Vec::new(), &mut read).then_some(read)
+}
+
+/// Adds to `read` what `items`, inside the inline modules `within`, ignore
+/// and declare. False when a call of `kernel::contract_tests!` does not
+/// parse.
+fn collect(items: &[syn::Item], within: &mut Vec<Inline>, read: &mut Read) -> bool {
     for item in items {
         match item {
             syn::Item::Mod(module) => {
-                if let Some((_, items)) = &module.content {
-                    modules.push(module.ident.to_string());
-                    let read = collect_ignored(items, modules, tests);
-                    modules.pop();
-                    if !read {
-                        return false;
+                let name = module.ident.to_string();
+                let path = path_attribute(&module.attrs);
+                match &module.content {
+                    Some((_, items)) => {
+                        within.push(Inline { name, path });
+                        let parsed = collect(items, within, read);
+                        within.pop();
+                        if !parsed {
+                            return false;
+                        }
                     }
+                    None => read.modules.push(Declaration {
+                        within: within.clone(),
+                        name,
+                        path,
+                    }),
                 }
             }
             syn::Item::Fn(function) => {
                 if let Some(reason) = ignore_reason(&function.attrs) {
-                    let mut path = modules.clone();
+                    let mut path = names(within);
                     path.push(function.sig.ident.to_string());
-                    tests.push(Ignored { path, reason });
+                    read.tests.push(Ignored { path, reason });
                 }
             }
             syn::Item::Macro(item)
@@ -455,10 +507,10 @@ fn collect_ignored(
                         continue;
                     };
                     for check in &contract.checks {
-                        let mut path = modules.clone();
+                        let mut path = names(within);
                         path.push(adapter.name.to_string());
                         path.push(check.to_string());
-                        tests.push(Ignored {
+                        read.tests.push(Ignored {
                             path,
                             reason: reason.clone(),
                         });
@@ -471,21 +523,39 @@ fn collect_ignored(
     true
 }
 
+/// The names of the modules `within`.
+fn names(within: &[Inline]) -> Vec<String> {
+    within.iter().map(|inline| inline.name.clone()).collect()
+}
+
 /// Whether `attrs` ignore a test: `None` when they do not, and otherwise the
 /// reason they give, if any.
 fn ignore_reason(attrs: &[syn::Attribute]) -> Option<Option<String>> {
     let attr = attrs.iter().find(|attr| attr.path().is_ident("ignore"))?;
-    Some(match &attr.meta {
+    Some(string_of(attr))
+}
+
+/// The file, or the directory, that a `#[path = "…"]` among `attrs` names.
+fn path_attribute(attrs: &[syn::Attribute]) -> Option<String> {
+    attrs
+        .iter()
+        .find(|attr| attr.path().is_ident("path"))
+        .and_then(string_of)
+}
+
+/// The string that `attr` gives, as `#[ignore = "…"]` does.
+fn string_of(attr: &syn::Attribute) -> Option<String> {
+    match &attr.meta {
         syn::Meta::NameValue(syn::MetaNameValue {
             value:
                 syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(reason),
+                    lit: syn::Lit::Str(value),
                     ..
                 }),
             ..
-        }) => Some(reason.value()),
+        }) => Some(value.value()),
         _ => None,
-    })
+    }
 }
 
 /// A call of `kernel::contract_tests!`, as `shared/kernel/src/testing.rs`
@@ -560,15 +630,13 @@ pub fn held_in(contents: &str) -> BTreeSet<&'static str> {
     }
 }
 
-/// An ignored test, where a package's file declares it.
+/// An ignored test, where a file declares it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Declared {
-    /// The package.
-    pub package: String,
     /// The file, relative to the workspace root.
     pub file: PathBuf,
     /// Its path in its test binary, as `cargo test -- --list` names it: the
-    /// modules that its file is, then those around it in the file, then its
+    /// module that its file is, then those around it in the file, then its
     /// name.
     pub path: Vec<String>,
     /// The reason its `#[ignore]` gives, if it gives one.
@@ -582,127 +650,286 @@ impl Declared {
     }
 }
 
-/// The ignored tests that the Rust files of `packages` declare, read from
-/// their syntax, and the files whose syntax cannot be read.
-pub fn declared(root: &Path) -> Result<(Vec<Declared>, Vec<PathBuf>), String> {
-    let mut tests = Vec::new();
-    let mut unread = BTreeSet::new();
-    for package in cargo_metadata(root)?.packages {
-        for target in package.targets {
-            let (found, failed) = declared_in(root, &package.name, &target);
-            tests.extend(found);
-            unread.extend(failed);
-        }
-    }
-    Ok((tests, unread.into_iter().collect()))
-}
-
-/// Read the module tree from this target's crate root. The same file can
-/// appear under different module names, or in more than one test target.
-fn declared_in(root: &Path, package: &str, target: &Target) -> (Vec<Declared>, Vec<PathBuf>) {
-    let mut tree = ModuleTree {
-        root,
-        package,
+/// The ignored tests of one test binary, as its files declare them, and the
+/// files whose syntax cannot be read. `root` is the file its modules start
+/// from, such as `src/lib.rs` or `tests/contract.rs`, relative to the
+/// workspace root. Each `mod` it declares is read from the file that rustc
+/// reads it from, the one its `#[path]` names included, and so on down, so
+/// each test has the path that its module's declaration gives it, wherever
+/// its file is. `read` gives a file's contents: `None` when there is no such
+/// file, as for a module that a `cfg` leaves out.
+pub fn declared(
+    root: &Path,
+    read: impl Fn(&Path) -> Option<String>,
+) -> (Vec<Declared>, Vec<PathBuf>) {
+    let mut walk = Walk {
+        read: &read,
         tests: Vec::new(),
         unread: Vec::new(),
-        active: BTreeSet::new(),
+        open: Vec::new(),
     };
-    let dir = target.src_path.parent().unwrap_or(root);
-    tree.file(&target.src_path, dir, &mut Vec::new());
-    (tree.tests, tree.unread)
+    // A crate's root file is a `mod.rs`: its modules are beside it.
+    walk.file(root, Vec::new(), parent(root));
+    (walk.tests, walk.unread)
 }
 
-struct ModuleTree<'a> {
-    root: &'a Path,
-    package: &'a str,
+/// A test binary's modules, as [`declared`] reads them.
+struct Walk<'a> {
+    read: &'a dyn Fn(&Path) -> Option<String>,
     tests: Vec<Declared>,
     unread: Vec<PathBuf>,
-    active: BTreeSet<PathBuf>,
+    /// The files being read, outermost first. One that a `#[path]` makes a
+    /// module of itself, which rustc refuses unless a `cfg` leaves the
+    /// module out, is not read again.
+    open: Vec<PathBuf>,
 }
 
-impl ModuleTree<'_> {
-    fn file(&mut self, file: &Path, module_dir: &Path, modules: &mut Vec<String>) {
-        let Ok(canonical) = file.canonicalize() else {
+impl Walk<'_> {
+    /// Reads `file`, the module `modules`, whose own modules, `mod x;`, are
+    /// `x.rs` or `x/mod.rs` in `dir`.
+    fn file(&mut self, file: &Path, modules: Vec<String>, dir: PathBuf) {
+        if self.open.iter().any(|open| open == file) {
+            return;
+        }
+        let Some(contents) = (self.read)(file) else {
             return;
         };
-        if !self.active.insert(canonical.clone()) {
+        let Some(read) = read(&contents) else {
+            self.unread.push(file.to_path_buf());
             return;
-        }
-        let relative = canonical.strip_prefix(self.root).unwrap_or(&canonical);
-        if let Some(parsed) = fs::read_to_string(file)
-            .ok()
-            .and_then(|source| syn::parse_file(&source).ok())
-        {
-            let mut ignored = Vec::new();
-            if collect_ignored(&parsed.items, modules, &mut ignored) {
-                self.tests.extend(ignored.into_iter().map(|test| Declared {
-                    package: self.package.to_owned(),
-                    file: relative.to_owned(),
-                    path: test.path,
-                    reason: test.reason,
-                }));
-            } else {
-                self.unread.push(relative.to_owned());
+        };
+        self.tests
+            .extend(read.tests.into_iter().map(|test| Declared {
+                file: file.to_path_buf(),
+                path: modules.iter().cloned().chain(test.path).collect(),
+                reason: test.reason,
+            }));
+        self.open.push(file.to_path_buf());
+        for module in read.modules {
+            // Inside inline modules, a module's file is in their
+            // directories, and so is a file that `#[path]` names.
+            let mut inner = dir.clone();
+            for inline in &module.within {
+                inner.push(inline.path.as_deref().unwrap_or(&inline.name));
             }
-            self.modules(
-                &parsed.items,
-                file.parent().unwrap_or(module_dir),
-                module_dir,
-                modules,
-            );
-        } else {
-            self.unread.push(relative.to_owned());
-        }
-        self.active.remove(&canonical);
-    }
-
-    fn modules(
-        &mut self,
-        items: &[syn::Item],
-        path_attr_dir: &Path,
-        module_dir: &Path,
-        modules: &mut Vec<String>,
-    ) {
-        for item in items {
-            let syn::Item::Mod(module) = item else {
-                continue;
-            };
-            let name = module.ident.to_string();
-            let name_on_disk = name.strip_prefix("r#").unwrap_or(&name);
-            let explicit = module.attrs.iter().find_map(|attr| match &attr.meta {
-                syn::Meta::NameValue(value) if value.path.is_ident("path") => match &value.value {
-                    syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(path),
-                        ..
-                    }) => Some(path.value()),
-                    _ => None,
-                },
-                _ => None,
-            });
-            modules.push(name_on_disk.to_owned());
-            if let Some((_, nested)) = &module.content {
-                let dir = module_dir.join(explicit.as_deref().unwrap_or(name_on_disk));
-                self.modules(nested, &dir, &dir, modules);
-            } else if let Some(explicit) = explicit {
-                // Outside inline modules, #[path] is relative to the file,
-                // even for a conventional non-mod.rs child module.
-                let path = path_attr_dir.join(explicit);
-                if let Some(parent) = path.parent() {
-                    self.file(&path, parent, modules);
+            let mut path = modules.clone();
+            path.extend(names(&module.within));
+            path.push(module.name.clone());
+            match &module.path {
+                // Outside them, a file that `#[path]` names is beside this
+                // one. rustc reads it as a `mod.rs`: its modules are beside
+                // it.
+                Some(named) => {
+                    let base = if module.within.is_empty() {
+                        parent(file)
+                    } else {
+                        inner
+                    };
+                    let found = tidy(&base.join(named));
+                    let dir = parent(&found);
+                    self.file(&found, path, dir);
                 }
-            } else {
-                let dir = module_dir.join(name_on_disk);
-                let flat = module_dir.join(format!("{name_on_disk}.rs"));
-                let path = if flat.is_file() {
-                    flat
-                } else {
-                    dir.join("mod.rs")
-                };
-                self.file(&path, &dir, modules);
+                None => {
+                    let flat = tidy(&inner.join(format!("{}.rs", module.name)));
+                    let nested = tidy(&inner.join(&module.name));
+                    let found = if (self.read)(&flat).is_some() {
+                        flat
+                    } else {
+                        nested.join("mod.rs")
+                    };
+                    self.file(&found, path, nested);
+                }
             }
-            modules.pop();
+        }
+        self.open.pop();
+    }
+}
+
+/// The directory that holds `path`.
+fn parent(path: &Path) -> PathBuf {
+    path.parent().unwrap_or(Path::new("")).to_path_buf()
+}
+
+/// `path` without `.`, nor a `..` that a directory before it cancels.
+fn tidy(path: &Path) -> PathBuf {
+    let mut tidy = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir
+                if matches!(tidy.components().next_back(), Some(Component::Normal(_))) =>
+            {
+                tidy.pop();
+            }
+            other => tidy.push(other),
         }
     }
+    tidy
+}
+
+/// The files that the workspace's test binaries start from, relative to
+/// `root`, as `cargo metadata` lists its packages' targets: each library,
+/// binary, test, benchmark and example, and no build script.
+pub fn test_roots(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let metadata = crate::metadata::cargo_metadata(root)?;
+    Ok(metadata
+        .packages
+        .iter()
+        .flat_map(|package| &package.targets)
+        .filter(|target| !target.kind.iter().any(|kind| kind == "custom-build"))
+        .map(|target| {
+            target
+                .src_path
+                .strip_prefix(&metadata.workspace_root)
+                .unwrap_or(&target.src_path)
+                .to_path_buf()
+        })
+        .collect())
+}
+
+/// A test binary that `cargo test` builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestBinary {
+    /// The file its modules start from, as cargo names it.
+    pub root: PathBuf,
+    /// The binary.
+    pub executable: PathBuf,
+    /// Its package's directory, where cargo runs it.
+    pub dir: PathBuf,
+}
+
+/// The test binaries that `messages`, what `cargo test --no-run
+/// --message-format=json` prints, say were built: one for each library,
+/// binary and test that the options select. Doc tests have none.
+pub fn test_binaries(messages: &str) -> Result<Vec<TestBinary>, String> {
+    #[derive(Deserialize)]
+    struct Message {
+        reason: String,
+        manifest_path: Option<PathBuf>,
+        target: Option<Target>,
+        profile: Option<Profile>,
+        executable: Option<PathBuf>,
+    }
+    #[derive(Deserialize)]
+    struct Target {
+        src_path: PathBuf,
+    }
+    #[derive(Deserialize)]
+    struct Profile {
+        test: bool,
+    }
+    let mut binaries = Vec::new();
+    for line in messages.lines().filter(|line| line.starts_with('{')) {
+        let message: Message = serde_json::from_str(line)
+            .map_err(|err| format!("could not read cargo's message `{line}`: {err}"))?;
+        if message.reason != "compiler-artifact" {
+            continue;
+        }
+        if let (Some(target), Some(Profile { test: true }), Some(executable)) =
+            (message.target, message.profile, message.executable)
+        {
+            binaries.push(TestBinary {
+                root: target.src_path,
+                executable,
+                dir: message
+                    .manifest_path
+                    .as_deref()
+                    .map(parent)
+                    .unwrap_or_default(),
+            });
+        }
+    }
+    Ok(binaries)
+}
+
+/// What [`check`] finds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    /// How many test binaries it checks.
+    pub binaries: usize,
+    /// How many ignored tests they list.
+    pub listed: usize,
+    /// What is wrong with those tests' names, reasons and declarations, each
+    /// once.
+    pub problems: Vec<String>,
+}
+
+/// Builds the tests that `options` select, as `cargo test` takes them, so
+/// that `-p <name>@<version>` selects what it does there, and checks the
+/// ignored tests of each test binary: their names ([`misnamed`]), their
+/// reasons ([`mispaired`]), and that xtask reads each from the binary's own
+/// files ([`undeclared`]).
+pub fn check(root: &Path, options: &[&str]) -> Result<Checked, String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+    // Its messages name each test binary, and the file its modules start
+    // from. rustc's own are written as a build writes them.
+    let output = Command::new(&cargo)
+        .args([
+            "test",
+            "--no-run",
+            "--message-format=json-render-diagnostics",
+        ])
+        .args(options)
+        .current_dir(root)
+        .output()
+        .map_err(|err| format!("could not run cargo test: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`cargo test --no-run {}` failed:\n{}",
+            options.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let binaries = test_binaries(&String::from_utf8_lossy(&output.stdout))?;
+    // cargo names files from the directory's own path, which a link to it,
+    // such as macOS's /var, is not.
+    let real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut listed = 0;
+    let mut problems = Vec::new();
+    for binary in &binaries {
+        // Where `cargo test` runs it.
+        let dir = if binary.dir.as_os_str().is_empty() {
+            root
+        } else {
+            &binary.dir
+        };
+        let output = Command::new(&binary.executable)
+            .args(["--list", "--ignored"])
+            .current_dir(dir)
+            .output()
+            .map_err(|err| format!("could not run {}: {err}", binary.executable.display()))?;
+        if !output.status.success() {
+            return Err(format!(
+                "`{} --list --ignored` failed:\n{}",
+                binary.executable.display(),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let list = String::from_utf8_lossy(&output.stdout);
+        listed += listed_tests(&list).count();
+        let file = binary
+            .root
+            .strip_prefix(root)
+            .or_else(|_| binary.root.strip_prefix(&real))
+            .unwrap_or(&binary.root);
+        let (tests, unread) = declared(file, |path| fs::read_to_string(root.join(path)).ok());
+        problems.extend(
+            misnamed(&list)
+                .into_iter()
+                .map(|problem| format!("{}: {problem}", affected::printable(file))),
+        );
+        problems.extend(mispaired(&tests));
+        problems.extend(undeclared(&list, file, &tests, &unread));
+    }
+    // A file that several binaries hold, such as a module of helpers, is
+    // read for each of them.
+    let mut seen = BTreeSet::new();
+    problems.retain(|problem| seen.insert(problem.clone()));
+    Ok(Checked {
+        binaries: binaries.len(),
+        listed,
+        problems,
+    })
 }
 
 /// What is wrong with the reasons of `tests`: each must give the reason of
@@ -761,12 +988,13 @@ pub fn mispaired(tests: &[Declared]) -> Vec<String> {
     problems
 }
 
-/// The tests in `list`, the output of `cargo test -- --list --ignored`, that
-/// no file of this target's `tests` declares, doc tests left out: a test ignored in a way
+/// The tests in `list`, what one test binary lists for `--list --ignored`,
+/// that `tests`, what [`declared`] reads from `root`, the file its modules
+/// start from, do not declare, doc tests left out: a test ignored in a way
 /// that xtask does not read, such as through a macro of its own, whose
 /// reason no change finds. `unread` are the files whose syntax could not be
 /// read, which may declare them.
-pub fn undeclared(list: &str, tests: &[Declared], unread: &[PathBuf]) -> Vec<String> {
+pub fn undeclared(list: &str, root: &Path, tests: &[Declared], unread: &[PathBuf]) -> Vec<String> {
     let mut declared: BTreeMap<String, usize> = BTreeMap::new();
     for test in tests {
         *declared.entry(test.name()).or_default() += 1;
@@ -776,10 +1004,11 @@ pub fn undeclared(list: &str, tests: &[Declared], unread: &[PathBuf]) -> Vec<Str
         match declared.get_mut(listed) {
             Some(count) if *count > 0 => *count -= 1,
             _ => problems.push(format!(
-                "`{listed}` is ignored, but xtask finds no `#[ignore]` for it in the files of \
-                 the packages it checks, so a change to its file would not call for its \
-                 integration. Ignore it with an attribute on its function, or through \
-                 `kernel::contract_tests!`, which xtask reads{}",
+                "`{listed}` is ignored, but xtask finds no `#[ignore]` for it in the modules \
+                 of {}, that file and those its `mod`s declare, so a change to its file would \
+                 not call for its integration. Ignore it with an attribute on its function, or \
+                 through `kernel::contract_tests!`, which xtask reads{}",
+                affected::printable(root),
                 if unread.is_empty() {
                     String::new()
                 } else {
@@ -845,15 +1074,9 @@ pub fn select(
         if owner == Owner::Everything {
             return Selection::everywhere();
         }
-        let mut called = listing(path);
-        let unlisted = called.is_empty();
-        if called.is_empty() && calls_for_every_integration(path) {
+        let listed = listing(path);
+        if listed.is_empty() && calls_for_every_integration(path) {
             return Selection::everywhere();
-        }
-        if called.is_empty() && path.extension().is_some_and(|extension| extension == "rs") {
-            called = contents(path)
-                .map(|contents| held_in(&contents))
-                .unwrap_or_default();
         }
 
         // The packages whose tests the change can reach: those built from
@@ -867,19 +1090,35 @@ pub fn select(
                 .map(|package| package.name.as_str())
                 .collect(),
         };
-        if unlisted
-            && (matches!(owner, Owner::Code(_))
-                || (called.is_empty() && matches!(owner, Owner::Tests(_))))
-        {
-            // Code that no integration lists: every integration whose tests
-            // are built from it, of those that follow code.
-            called.extend(
-                reached
-                    .iter()
-                    .flat_map(|name| held_in_package(name))
-                    .filter(|name| named(name).is_some_and(|integration| integration.follows_code)),
-            );
-        }
+        let called = if listed.is_empty() {
+            // The integrations whose tests the file holds.
+            let mut called = if path.extension().is_some_and(|extension| extension == "rs") {
+                contents(path)
+                    .map(|contents| held_in(&contents))
+                    .unwrap_or_default()
+            } else {
+                BTreeSet::new()
+            };
+            // Code that no integration lists, whether or not it holds a
+            // test, and a file of tests that holds none, such as one of
+            // helpers: every integration whose tests are built from it, of
+            // those that follow code.
+            if matches!(owner, Owner::Code(_))
+                || (called.is_empty() && matches!(owner, Owner::Tests(_)))
+            {
+                called.extend(
+                    reached
+                        .iter()
+                        .flat_map(|name| held_in_package(name))
+                        .filter(|name| {
+                            named(name).is_some_and(|integration| integration.follows_code)
+                        }),
+                );
+            }
+            called
+        } else {
+            listed
+        };
 
         for name in reached {
             let here: BTreeSet<&'static str> = held_in_package(name)
@@ -928,91 +1167,6 @@ pub fn named(name: &str) -> Option<&'static Integration> {
     INTEGRATIONS
         .iter()
         .find(|integration| integration.name == name)
-}
-
-/// Check the ignored tests selected by Cargo, by package and target. Cargo
-/// resolves package selectors (including name@version) before emitting artifacts.
-pub fn check(root: &Path, options: &[&str]) -> Result<(usize, Vec<String>), String> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
-    let output = Command::new(cargo)
-        .arg("test")
-        .args(options)
-        .args(["--no-run", "--message-format=json-render-diagnostics"])
-        .current_dir(root)
-        .output()
-        .map_err(|err| format!("could not run cargo test: {err}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "`cargo test {} --no-run` failed:\n{}",
-            options.join(" "),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-
-    #[derive(serde::Deserialize)]
-    struct Artifact {
-        package_id: String,
-        target: Target,
-        executable: Option<PathBuf>,
-        profile: Profile,
-        manifest_path: PathBuf,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct Profile {
-        test: bool,
-    }
-
-    let mut count = 0;
-    let mut problems = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if message["reason"] != "compiler-artifact" {
-            continue;
-        }
-        let artifact: Artifact = serde_json::from_value(message)
-            .map_err(|err| format!("could not read Cargo's test artifacts: {err}"))?;
-        let target = artifact.target;
-        // Cargo also builds ordinary binaries for integration tests. Keep test
-        // executables, including explicit integration targets with a custom harness.
-        let Some(executable) = artifact
-            .executable
-            .filter(|_| artifact.profile.test || target.kind.iter().any(|kind| kind == "test"))
-        else {
-            continue;
-        };
-        let context = format!(
-            "{} {} in {}",
-            target.kind.join("/"),
-            target.name,
-            artifact.package_id
-        );
-        let output = Command::new(&executable)
-            .args(["--list", "--ignored"])
-            .current_dir(artifact.manifest_path.parent().unwrap_or(root))
-            .output()
-            .map_err(|err| format!("could not list ignored tests for {context}: {err}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "could not list ignored tests for {context}: {}\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        let list = String::from_utf8_lossy(&output.stdout);
-        let (tests, unread) = declared_in(root, &artifact.package_id, &target);
-        count += listed_tests(&list).count();
-        let mut here = misnamed(&list);
-        here.extend(mispaired(&tests));
-        here.extend(undeclared(&list, &tests, &unread));
-        problems.extend(
-            here.into_iter()
-                .map(|problem| format!("{context}: {problem}")),
-        );
-    }
-    Ok((count, problems))
 }
 
 /// What is wrong with the names of the tests in `list`, the output of
@@ -1328,21 +1482,25 @@ mod tests {
             ["postgres", "rabbitmq", "sqs"],
             "a file no integration lists calls for each of its package's"
         );
+        let holding = format!(
+            "pub fn claim() {{}}\n\n#[cfg(test)]\nmod tests {{\n    mod postgres {{\n        \
+             #[test]\n        {}\n        fn claims() {{}}\n    }}\n}}\n",
+            ignored("needs DATABASE_URL")
+        );
+        assert_eq!(
+            names(&select_with(&[(
+                "modules/jobs/infrastructure/src/lib.rs",
+                Some(&holding)
+            )])),
+            ["postgres", "rabbitmq", "sqs"],
+            "code that holds a test is still built into the others"
+        );
         assert!(
             changing(&["modules/jobs/application/src/run.rs"])
                 .names
                 .is_empty(),
             "no integration test is built from a use case"
         );
-    }
-
-    #[test]
-    fn unlisted_shared_code_calls_for_code_following_integrations_even_if_it_holds_a_test() {
-        let choice = select_with(&[(
-            "modules/jobs/infrastructure/src/lib.rs",
-            Some(&ignored("needs DATABASE_URL")),
-        )]);
-        assert_eq!(names(&choice), ["postgres", "rabbitmq", "sqs"]);
     }
 
     #[test]
@@ -1485,44 +1643,104 @@ mod tests {
         );
     }
 
+    #[test]
+    fn commands_start_the_services_then_run_the_tests() {
+        assert_eq!(
+            changing(&["modules/jobs/infrastructure/src/rabbitmq.rs"])
+                .commands()
+                .as_deref(),
+            Some(
+                "docker compose up -d --wait rabbitmq &&\n  \
+                 cargo test -p jobs-infrastructure -- --ignored rabbitmq::"
+            )
+        );
+        assert_eq!(
+            Selection::everywhere().commands().as_deref(),
+            Some(
+                "docker compose up -d --wait elasticmq postgres rabbitmq s3mock valkey &&\n  \
+                 DATABASE_URL=postgres://bento:bento@localhost:5432/bento \
+                 cargo test --workspace -- --ignored"
+            ),
+            "Postgres's tests need the database's address"
+        );
+        assert_eq!(
+            changing(&[
+                "modules/jobs/infrastructure/src/rabbitmq.rs",
+                "modules/users/infrastructure/migrations/20261201000000_a.sql",
+            ])
+            .commands()
+            .as_deref(),
+            Some(
+                "docker compose up -d --wait postgres rabbitmq && (\n  \
+                 failed=0\n  \
+                 DATABASE_URL=postgres://bento:bento@localhost:5432/bento \
+                 cargo test -p users-infrastructure -- --ignored postgres:: || failed=1\n  \
+                 cargo test -p jobs-infrastructure -- --ignored rabbitmq:: || failed=1\n  \
+                 exit \"$failed\"\n)"
+            ),
+            "a run of its own for each package that calls for other integrations, each made \
+             whatever the one before it gave"
+        );
+        assert_eq!(Selection::default().commands(), None);
+    }
+
+    /// The commands, as `sh` runs them, with stand-ins for docker and cargo:
+    /// what they end with, and what the runs print.
     #[cfg(unix)]
     #[test]
-    fn commands_require_ready_services_but_run_every_selected_test_command() {
-        let commands = changing(&[
-            "modules/jobs/infrastructure/src/rabbitmq.rs",
-            "modules/users/infrastructure/migrations/20261201000000_a.sql",
-        ])
-        .commands()
-        .expect("selected tests");
-        for (docker_status, first_test_status, expected, output) in [
-            (7, 0, 7, ""),
-            (0, 1, 1, "postgres\nrabbitmq\n"),
-            (0, 0, 0, "postgres\nrabbitmq\n"),
-        ] {
-            let result = Command::new("sh")
-                .args(["-ec", &format!(
-                    r#"
-                    docker() {{ [ "$*" = "compose up -d --wait postgres rabbitmq" ] || return 8; return {docker_status}; }}
-                    cargo() {{
-                        case "$*" in
-                            "test -p users-infrastructure -- --ignored postgres::")
-                                [ "$DATABASE_URL" = "postgres://bento:bento@localhost:5432/bento" ] || return 9
-                                echo postgres
-                                return {first_test_status}
-                                ;;
-                            "test -p jobs-infrastructure -- --ignored rabbitmq::") echo rabbitmq ;;
-                            *) return 10 ;;
-                        esac
-                    }}
-                    {commands}
-                    "#
-                )])
+    fn the_commands_need_their_services_and_fail_if_any_run_fails() {
+        let run = |selection: &Selection, docker: i32, postgres: i32| {
+            let services = selection
+                .services()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let commands = selection.commands().expect("tests to run");
+            let script = format!(
+                r#"
+docker() {{ [ "$*" = "compose up -d --wait {services}" ] || return 8; return {docker}; }}
+cargo() {{
+    case "$*" in
+        "test -p users-infrastructure -- --ignored postgres::")
+            [ "$DATABASE_URL" = "postgres://bento:bento@localhost:5432/bento" ] || return 9
+            echo postgres
+            return {postgres}
+            ;;
+        "test -p jobs-infrastructure -- --ignored rabbitmq::") echo rabbitmq ;;
+        *) return 10 ;;
+    esac
+}}
+{commands}
+"#
+            );
+            let output = Command::new("sh")
+                .args(["-c", &script])
                 .output()
-                .expect("run printed commands with fixture commands");
-            assert_eq!(result.status.code(), Some(expected));
-            assert_eq!(String::from_utf8_lossy(&result.stdout), output);
-        }
-        assert_eq!(Selection::default().commands(), None);
+                .expect("could not run sh");
+            (
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+            )
+        };
+        let printed = |lines: &str| lines.to_owned();
+        let migration = "modules/users/infrastructure/migrations/20261201000000_a.sql";
+        let one = changing(&[migration]);
+        assert_eq!(
+            run(&one, 7, 0),
+            (Some(7), printed("")),
+            "no run without its services"
+        );
+        assert_eq!(run(&one, 0, 101), (Some(101), printed("postgres\n")));
+        assert_eq!(run(&one, 0, 0), (Some(0), printed("postgres\n")));
+
+        let two = changing(&["modules/jobs/infrastructure/src/rabbitmq.rs", migration]);
+        assert_eq!(run(&two, 7, 0), (Some(7), printed("")));
+        assert_eq!(
+            run(&two, 0, 101),
+            (Some(1), printed("postgres\nrabbitmq\n")),
+            "every run, and the failure of any"
+        );
+        assert_eq!(run(&two, 0, 0), (Some(0), printed("postgres\nrabbitmq\n")));
     }
 
     #[test]
@@ -1620,70 +1838,231 @@ mod tests {
     }
 
     #[test]
-    fn cargo_targets_keep_their_declared_modules_and_ignore_reasons_separate() {
-        let root = std::env::temp_dir().join(format!("bento-test-targets-{}", std::process::id()));
-        fs::create_dir_all(root.join("tests/support")).expect("create test sources");
+    fn a_module_is_named_where_it_is_declared() {
+        let test = |module: &str, name: &str, reason: &str| {
+            format!(
+                "mod {module} {{\n    #[test]\n    {}\n    fn {name}() {{}}\n}}\n",
+                ignored(reason)
+            )
+        };
+        let files: BTreeMap<PathBuf, String> = [
+            (
+                "tests/queue.rs",
+                "#[path = \"support/queue_checks.rs\"]\nmod checks;\nmod helpers;\n\
+                 mod inline {\n    mod nested;\n    #[path = \"elsewhere.rs\"]\n    mod moved;\n}\n\
+                 #[cfg(windows)]\nmod missing;\nmod broken;\n\
+                 #[cfg(any())]\n#[path = \"queue.rs\"]\nmod again;\n"
+                    .to_owned(),
+            ),
+            (
+                "tests/support/queue_checks.rs",
+                format!(
+                    "{}mod sibling;\n",
+                    test("postgres", "claims", "needs DATABASE_URL")
+                ),
+            ),
+            (
+                "tests/support/sibling.rs",
+                test("redis", "counts", "needs Valkey or Redis"),
+            ),
+            (
+                "tests/helpers/mod.rs",
+                format!("{}mod deeper;\n", test("sqs", "sends", "needs ElasticMQ")),
+            ),
+            (
+                "tests/helpers/deeper.rs",
+                test("s3", "stores", "needs S3Mock"),
+            ),
+            (
+                "tests/inline/nested.rs",
+                test("rabbitmq", "claims", "needs RabbitMQ"),
+            ),
+            (
+                "tests/inline/elsewhere.rs",
+                test("postgres", "moved", "needs DATABASE_URL"),
+            ),
+            ("tests/broken.rs", "fn half_written(".to_owned()),
+            ("src/lib.rs", "mod queue;\n".to_owned()),
+            (
+                "src/queue.rs",
+                "mod inner {\n    mod deep;\n}\n#[path = \"x.rs\"]\nmod top;\n".to_owned(),
+            ),
+            (
+                "src/queue/inner/deep.rs",
+                test("postgres", "deep", "needs DATABASE_URL"),
+            ),
+            ("src/x.rs", test("redis", "top", "needs Valkey or Redis")),
+        ]
+        .into_iter()
+        .map(|(path, contents)| (PathBuf::from(path), contents))
+        .collect();
+        let read = |path: &Path| files.get(path).cloned();
+        let found = |root: &str| {
+            let (tests, unread) = declared(Path::new(root), read);
+            let tests: Vec<(String, String)> = tests
+                .iter()
+                .map(|test| (test.name(), test.file.display().to_string()))
+                .collect();
+            (tests, unread)
+        };
+        let pair = |name: &str, file: &str| (name.to_owned(), file.to_owned());
+
+        let (tests, unread) = found("tests/queue.rs");
+        assert_eq!(
+            tests,
+            [
+                pair("checks::postgres::claims", "tests/support/queue_checks.rs"),
+                pair("checks::sibling::redis::counts", "tests/support/sibling.rs"),
+                pair("helpers::sqs::sends", "tests/helpers/mod.rs"),
+                pair("helpers::deeper::s3::stores", "tests/helpers/deeper.rs"),
+                pair("inline::nested::rabbitmq::claims", "tests/inline/nested.rs"),
+                pair(
+                    "inline::moved::postgres::moved",
+                    "tests/inline/elsewhere.rs"
+                ),
+            ],
+            "each module is named by its declaration, and its file is where rustc finds it"
+        );
+        assert_eq!(unread, [PathBuf::from("tests/broken.rs")]);
+
+        let (tests, unread) = found("src/lib.rs");
+        assert_eq!(
+            tests,
+            [
+                pair(
+                    "queue::inner::deep::postgres::deep",
+                    "src/queue/inner/deep.rs"
+                ),
+                pair("queue::top::redis::top", "src/x.rs"),
+            ],
+            "the modules of a file that is not a `mod.rs` are in its own directory, but for \
+             a `#[path]` outside an inline module"
+        );
+        assert!(unread.is_empty());
+    }
+
+    #[test]
+    fn each_test_binary_is_read_from_the_build_s_messages() {
+        let messages = r#"{"reason":"compiler-artifact","package_id":"path+file:///w/modules/jobs/infrastructure#jobs-infrastructure@0.1.0","manifest_path":"/w/modules/jobs/infrastructure/Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"jobs_infrastructure","src_path":"/w/modules/jobs/infrastructure/src/lib.rs","edition":"2024","doctest":true,"test":true},"profile":{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":false},"features":[],"filenames":["/w/target/debug/deps/libjobs_infrastructure-a.rlib"],"executable":null,"fresh":true}
+{"reason":"compiler-artifact","package_id":"path+file:///w/modules/jobs/infrastructure#jobs-infrastructure@0.1.0","manifest_path":"/w/modules/jobs/infrastructure/Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"jobs_infrastructure","src_path":"/w/modules/jobs/infrastructure/src/lib.rs","edition":"2024","doctest":true,"test":true},"profile":{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":true},"features":[],"filenames":["/w/target/debug/deps/jobs_infrastructure-b"],"executable":"/w/target/debug/deps/jobs_infrastructure-b","fresh":true}
+{"reason":"compiler-artifact","package_id":"path+file:///w/modules/jobs/infrastructure#jobs-infrastructure@0.1.0","manifest_path":"/w/modules/jobs/infrastructure/Cargo.toml","target":{"kind":["test"],"crate_types":["bin"],"name":"contract","src_path":"/w/modules/jobs/infrastructure/tests/contract.rs","edition":"2024","doctest":false,"test":true},"profile":{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":true},"features":[],"filenames":["/w/target/debug/deps/contract-c"],"executable":"/w/target/debug/deps/contract-c","fresh":false}
+{"reason":"build-script-executed","package_id":"path+file:///w/shared/platform#0.1.0","linked_libs":[],"linked_paths":[],"cfgs":[],"env":[],"out_dir":"/w/target/debug/build/platform-d/out"}
+{"reason":"build-finished","success":true}
+"#;
+        let binary = |root: &str, executable: &str| TestBinary {
+            root: PathBuf::from(root),
+            executable: PathBuf::from(executable),
+            dir: PathBuf::from("/w/modules/jobs/infrastructure"),
+        };
+        assert_eq!(
+            test_binaries(messages),
+            Ok(vec![
+                binary(
+                    "/w/modules/jobs/infrastructure/src/lib.rs",
+                    "/w/target/debug/deps/jobs_infrastructure-b"
+                ),
+                binary(
+                    "/w/modules/jobs/infrastructure/tests/contract.rs",
+                    "/w/target/debug/deps/contract-c"
+                ),
+            ]),
+            "the library's tests and the test, not the library itself"
+        );
+        assert!(test_binaries("{\"reason\": 1}").is_err());
+    }
+
+    /// `check` on a package of its own, which cargo builds in a directory of
+    /// its own.
+    #[test]
+    fn the_check_reads_each_test_binary_on_its_own() {
+        let root = std::env::temp_dir().join(format!("xtask-check-{}", std::process::id()));
+        let module = |name: &str, test: &str, reason: &str| {
+            format!(
+                "mod {name} {{\n    #[test]\n    {}\n    fn {test}() {{}}\n}}\n",
+                ignored(reason)
+            )
+        };
         let files = [
             (
                 "Cargo.toml",
-                "[package]\nname = \"queues\"\nversion = \"0.1.0\"\nedition = \"2024\"",
+                "[package]\nname = \"queues\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [workspace]\n"
+                    .to_owned(),
             ),
+            ("src/lib.rs", String::new()),
             (
                 "tests/contract.rs",
-                "#[path = \"support/checks.rs\"] mod explicit; mod support;",
+                "#[path = \"support/checks.rs\"]\nmod explicit;\nmod support;\n".to_owned(),
             ),
             (
                 "tests/support/checks.rs",
-                "mod postgres { #[test] #[ignore = \"needs DATABASE_URL\"] fn claims() {} }",
+                module("postgres", "claims", "needs DATABASE_URL"),
             ),
             (
                 "tests/support/mod.rs",
-                "mod rabbitmq { #[test] #[ignore = \"needs RabbitMQ\"] fn sends() {} }",
+                module("rabbitmq", "sends", "needs RabbitMQ"),
             ),
-            // An identical libtest name, ignored through a macro xtask does not read.
+            // A test of the same name in another binary, ignored through a
+            // macro that xtask does not read.
             (
                 "tests/other.rs",
-                "mod explicit { mod postgres {
-                macro_rules! ignored { () => { #[test] #[ignore] fn claims() {} }; }
-                ignored!();
-            } }",
+                "mod explicit {\n    mod postgres {\n        macro_rules! hidden {\n            \
+                 () => {\n                #[test]\n                #[ignore]\n                \
+                 fn claims() {}\n            };\n        }\n        hidden!();\n    }\n}\n"
+                    .to_owned(),
             ),
-            ("src/lib.rs", ""),
         ];
-        fs::create_dir_all(root.join("src")).expect("create library source directory");
-        for (path, contents) in files {
-            fs::write(root.join(path), contents).expect("write fixture source");
+        for (path, contents) in &files {
+            let path = root.join(path);
+            fs::create_dir_all(parent(&path)).expect("could not make the fixture's directories");
+            fs::write(&path, contents).expect("could not write the fixture");
         }
-        let target_dir = root.join("target");
-        let target_dir = target_dir.to_str().expect("UTF-8 fixture path");
-        let one = check(
+        let target = root.join("target");
+        let target = target
+            .to_str()
+            .expect("a temporary directory's path is UTF-8");
+        let contract = check(
             &root,
             &[
                 "-p",
                 "queues@0.1.0",
                 "--test",
                 "contract",
-                "--target-dir",
-                target_dir,
                 "--offline",
+                "--target-dir",
+                target,
             ],
         );
-        let all = check(
+        let every = check(
             &root,
-            &["-p", "queues", "--target-dir", target_dir, "--offline"],
+            &["-p", "queues", "--offline", "--target-dir", target],
         );
-        fs::remove_dir_all(&root).expect("remove fixture");
-        assert_eq!(one.expect("list contract ignored tests"), (2, Vec::new()));
-        let (count, problems) = all.expect("list ignored tests of both targets");
-        assert_eq!(count, 3);
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("test other in "));
-        assert!(problems[0].contains("`explicit::postgres::claims` is ignored, but"));
+        fs::remove_dir_all(&root).expect("could not remove the fixture");
+
+        let contract = contract.expect("could not check the contract");
+        assert_eq!(
+            (contract.binaries, contract.listed),
+            (1, 2),
+            "`-p` with a version selects what cargo selects"
+        );
+        assert_eq!(
+            contract.problems,
+            Vec::<String>::new(),
+            "a module that `#[path]` puts elsewhere is named by its declaration"
+        );
+        let every = every.expect("could not check every test");
+        assert_eq!((every.binaries, every.listed), (3, 3));
+        assert_eq!(every.problems.len(), 1, "{:?}", every.problems);
+        assert!(
+            every.problems[0].starts_with("`explicit::postgres::claims` is ignored, but")
+                && every.problems[0].contains("in the modules of tests/other.rs"),
+            "a test of the same name in another binary declares none of its tests: {}",
+            every.problems[0]
+        );
     }
 
     fn declared_as(path: &str, reason: Option<&str>) -> Declared {
         Declared {
-            package: "jobs-infrastructure".to_owned(),
             file: PathBuf::from("modules/jobs/infrastructure/tests/contract.rs"),
             path: path.split("::").map(str::to_owned).collect(),
             reason: reason.map(str::to_owned),
@@ -1726,30 +2105,37 @@ mod tests {
     #[test]
     fn each_listed_test_is_one_that_a_file_declares() {
         let postgres = Some("needs DATABASE_URL; run with --include-ignored");
-        let list = "postgres::claims: test\npostgres::claims: test\n\
+        let root = Path::new("modules/jobs/infrastructure/tests/contract.rs");
+        let list = "postgres::claims: test\npostgres::gives_back: test\n\
                     src/lib.rs - doc (line 3): test\n";
         assert!(
             undeclared(
                 list,
+                root,
                 &[
                     declared_as("postgres::claims", postgres),
-                    declared_as("postgres::claims", postgres)
+                    declared_as("postgres::gives_back", postgres)
                 ],
                 &[]
             )
-            .is_empty(),
-            "two test binaries may hold a test of the same name"
+            .is_empty()
         );
 
         let missing = undeclared(
             list,
+            root,
             &[declared_as("postgres::claims", postgres)],
-            &[PathBuf::from("modules/jobs/infrastructure/src/new.rs")],
+            &[PathBuf::from("modules/jobs/infrastructure/tests/new.rs")],
         );
         assert_eq!(missing.len(), 1, "{missing:?}");
-        assert!(missing[0].starts_with("`postgres::claims` is ignored, but"));
+        assert!(missing[0].starts_with("`postgres::gives_back` is ignored, but"));
         assert!(
-            missing[0].contains("modules/jobs/infrastructure/src/new.rs"),
+            missing[0].contains("in the modules of modules/jobs/infrastructure/tests/contract.rs"),
+            "{}",
+            missing[0]
+        );
+        assert!(
+            missing[0].contains("modules/jobs/infrastructure/tests/new.rs"),
             "{}",
             missing[0]
         );

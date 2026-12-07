@@ -72,22 +72,14 @@ Each push checks what its branch has changed since it left `main`, so the checks
 
 To see what CI will choose for your branch, run `cargo xtask affected --base <the branch it merges into>`. The default base is `origin/main`. It counts what you have not committed yet, explains each file on stderr, and ends with the commands that run the integration tests the change calls for, as a pull request does:
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:8bd29ed0c5afc7e1ee2814f49c74c70215929c076cb3987c4cc6a8da50ddd741 -->
-
 ```text
 The integration tests run with rabbitmq: those of rabbitmq in jobs-infrastructure.
 To run them as a pull request does:
-  (
-    docker compose up -d --wait rabbitmq || exit $?
-    failed=0
-    cargo test -p jobs-infrastructure -- --ignored rabbitmq:: || failed=1
-    exit "$failed"
-  )
+  docker compose up -d --wait rabbitmq &&
+    cargo test -p jobs-infrastructure -- --ignored rabbitmq::
 ```
 
-<!-- /coderabbit-ai-generated:v1 -->
+As a pull request does, they stop if a service does not start, make every run when there are several, and fail if any run fails.
 
 Each package runs the tests of the integrations that the change calls for there. When a change calls for RabbitMQ's tests in `jobs-infrastructure` and Postgres's in `users-infrastructure`, a run with both filters would also run the Postgres tests of `jobs-infrastructure`, which the change does not call for, so each package gets a run of its own.
 
@@ -123,6 +115,6 @@ Each package runs the tests of the integrations that the change calls for there.
 - A test that needs a directory it cannot write makes a new one of its own with `tempfile`, never at a path that something else could hold, and gives it mode 555, as `server/tests/commands.rs` does. Root writes whatever the mode says, so such a test returns without checking when it runs as root. CI runs as an ordinary user.
 - A test that runs the binary against Postgres gives it a database of its own, made from `DATABASE_URL`'s server and dropped when the test ends (`server/tests/support/database.rs`), so that the migrations and built-in policies it installs never reach a database that someone uses.
 - Postgres tests use `#[sqlx::test(migrator = "<crate>::MIGRATOR")]`, which gives each test a fresh database with the module's migrations, and `#[ignore = "needs DATABASE_URL; run with --include-ignored"]` so the default run needs no database.
-- A test that needs a service is ignored with a reason that starts as its integration's does, such as `needs RabbitMQ`, and sits in a module named after the integration, which is how a pull request selects it ([integrations](#what-ci-runs)). A port's contract makes that module for each adapter (`postgres::…`); a file of tests of its own wraps them in one, `mod rabbitmq { use super::*; … }`. No module of its path may end with another integration's name, such as `legacy_rabbitmq`, since a filter matches anywhere in a path. A test of xtask reads each ignored test from its file's syntax and checks that its reason is that of the integration its module names; CI's tests job checks each name with `cargo xtask integrations --check`.
+- A test that needs a service is ignored with a reason that starts as its integration's does, such as `needs RabbitMQ`, and sits in a module named after the integration, which is how a pull request selects it ([integrations](#what-ci-runs)). A port's contract makes that module for each adapter (`postgres::…`); a file of tests of its own wraps them in one, `mod rabbitmq { use super::*; … }`. No module of its path may end with another integration's name, such as `legacy_rabbitmq`, since a filter matches anywhere in a path. A test of xtask reads each ignored test from the syntax of its test binary's files, following each `mod` to its file, a `#[path]` included, and checks that its reason is that of the integration its module names; CI's tests job checks each name, binary by binary, with `cargo xtask integrations --check`.
 - Telemetry is tested against in-memory exporters: `opentelemetry_sdk`'s `testing` feature for spans, log records and metrics, and Sentry's `test` feature, whose `sentry::test::with_captured_events` keeps the events. Install the subscriber for one test only, with `set_default`, as `shared/platform/src/telemetry.rs` and `server/src/observability.rs` do. The binary's export is tested against a fake collector on 127.0.0.1.
 - `unwrap()` is fine in tests (see `clippy.toml`). Prefer `expect("what was expected")` in helpers, where the message helps.

@@ -5,14 +5,23 @@
 //! a health check that says when each is ready; and the files they name are
 //! there.
 
-use std::fs;
+use std::{collections::BTreeSet, fs};
 
-use xtask::integrations::{INTEGRATIONS, declared, mispaired};
+use xtask::integrations::{INTEGRATIONS, declared, mispaired, test_roots};
 
 #[test]
 fn each_ignored_test_is_ignored_for_the_integration_it_is_named_after() {
     let root = xtask::workspace_root();
-    let (tests, unread) = declared(&root).expect("could not read the workspace's files");
+    let mut tests = Vec::new();
+    let mut unread = BTreeSet::new();
+    for file in test_roots(&root).expect("could not list the workspace's targets") {
+        let (declared, not_read) = declared(&file, |path| fs::read_to_string(root.join(path)).ok());
+        tests.extend(declared);
+        unread.extend(not_read);
+    }
+    // A file that several test binaries hold is read for each of them.
+    let mut seen = BTreeSet::new();
+    tests.retain(|test| seen.insert((test.file.clone(), test.path.clone())));
     assert!(
         unread.is_empty(),
         "xtask could not read the syntax of {unread:?}, so it does not know which tests they \
@@ -63,54 +72,63 @@ fn each_service_says_when_it_is_ready() {
                 .iter()
                 .take_while(|line| line.is_empty() || line.starts_with("    "));
             assert!(
-                enabled_healthcheck(definition.copied()),
-                "`{service}`, which the tests of {} need, has no enabled health check in \
-                 docker-compose.yml, so `docker compose up --wait` does not wait until it \
-                 answers, and the tests may start first. Give it one",
+                enabled_health_check(definition.copied()),
+                "`{service}`, which the tests of {} need, has no health check in \
+                 docker-compose.yml, or one that is disabled, so `docker compose up --wait` \
+                 does not wait until it answers, and the tests may start first. Give it a \
+                 `healthcheck:` with a `test:`",
                 integration.name
             );
         }
     }
 }
 
-// The repository uses block mappings for services and their health checks.
-fn enabled_healthcheck<'a>(mut definition: impl Iterator<Item = &'a str>) -> bool {
+/// Whether `definition`, the lines of a service in docker-compose.yml, gives
+/// it a health check that runs: a `test:` other than `NONE`, and no
+/// `disable: true`. It reads the block style that docker-compose.yml is
+/// written in.
+fn enabled_health_check<'a>(mut definition: impl Iterator<Item = &'a str>) -> bool {
     if !definition
         .by_ref()
         .any(|line| line.trim_end() == "    healthcheck:")
     {
         return false;
     }
-    let mut has_command = false;
+    let mut runs = false;
     for line in definition.take_while(|line| line.trim().is_empty() || line.starts_with("      ")) {
-        let fields = line.split('#').next().unwrap_or_default().split_once(':');
-        match fields.map(|(key, value)| (key.trim(), value.trim())) {
+        let field = line.split('#').next().unwrap_or_default().split_once(':');
+        match field.map(|(key, value)| (key.trim(), value.trim())) {
             Some(("disable", value)) if value.eq_ignore_ascii_case("true") => return false,
             Some(("test", command)) => {
-                let directive = command.strip_prefix('[').and_then(|list| {
+                // The form of a list, `["CMD", …]`, starts with how to run it.
+                let how = command.strip_prefix('[').and_then(|list| {
                     list.split([',', ']'])
                         .next()
                         .map(|first| first.trim().trim_matches(['"', '\'']))
                 });
-                has_command = !command.is_empty() && !matches!(directive, Some("" | "NONE"));
+                runs = !command.is_empty() && !matches!(how, Some("" | "NONE"));
             }
             _ => {}
         }
     }
-    has_command
+    runs
 }
 
 #[test]
-fn a_disabled_healthcheck_does_not_make_a_service_ready() {
+fn a_disabled_health_check_does_not_say_when_a_service_is_ready() {
     for disabled in [
-        "    healthcheck:\n      test: [CMD, ping]\n      disable: true # ignored by Compose",
+        "    healthcheck:\n      test: [CMD, ping]\n      disable: true # stays off",
         "    healthcheck:\n      test: [ \"NONE\" ]",
         "    healthcheck:\n      interval: 5s",
+        "    ports:\n      - \"5432:5432\"",
     ] {
-        assert!(!enabled_healthcheck(disabled.lines()), "{disabled}");
+        assert!(!enabled_health_check(disabled.lines()), "{disabled}");
     }
-    assert!(enabled_healthcheck(
+    assert!(enabled_health_check(
         "    healthcheck:\n      test: [CMD, ping]\n      disable: false".lines()
+    ));
+    assert!(enabled_health_check(
+        "    healthcheck:\n      test: pg_isready -U bento".lines()
     ));
 }
 

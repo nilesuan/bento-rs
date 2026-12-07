@@ -25,10 +25,10 @@ commands:
   integrations    list the integrations: the services that some tests need,
                   and the files whose change calls for their tests
     --check [<cargo test options>]
-                    check that each ignored test of the packages the options
-                    select (default: --workspace) is in a module named after
-                    its integration, and ignored for that integration's
-                    reason, as CI selects it by both
+                    check that each ignored test of the test binaries the
+                    options select (default: --workspace) is in a module
+                    named after its integration, and ignored for that
+                    integration's reason, as CI selects it by both
   migrations      check that merged migrations are unchanged, and that new
                   ones keep the running release working
                   (docs/guides/change-the-database-schema.md)
@@ -332,35 +332,36 @@ fn list_integrations() {
     );
 }
 
-/// Lists the ignored tests that `options` select, with `cargo test`, and
-/// checks their names.
+/// Checks the ignored tests of the test binaries that `options` select, as
+/// `cargo test` takes them.
 fn check_integrations(root: &Path, options: &[&str]) -> ExitCode {
     let options = if options.is_empty() {
         &["--workspace"][..]
     } else {
         options
     };
-    let (listed, problems) = match xtask::integrations::check(root, options) {
+    let checked = match xtask::integrations::check(root, options) {
         Ok(checked) => checked,
         Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::FAILURE;
         }
     };
-    for problem in &problems {
+    for problem in &checked.problems {
         eprintln!("- {problem}\n");
     }
-    if problems.is_empty() {
+    if checked.problems.is_empty() {
         println!(
-            "integrations: ok, {listed} ignored tests, each named after its integration and \
-             ignored for its reason"
+            "integrations: ok, {} ignored tests in {} test binaries, each named after its \
+             integration and ignored for its reason",
+            checked.listed, checked.binaries
         );
         ExitCode::SUCCESS
     } else {
         eprintln!(
             "{} problem(s): a pull request would not select those tests as their changes \
              call for",
-            problems.len()
+            checked.problems.len()
         );
         ExitCode::FAILURE
     }
