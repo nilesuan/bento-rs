@@ -152,10 +152,18 @@ jobs:
       - name: Check the migrations
         env:
           ALL: ${{ inputs.all }}
+          BEFORE: ${{ github.event.before }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           if [ "$ALL" = true ]; then
             cargo --locked xtask migrations --all
+            # A push to the default branch is compared with the branch as it
+            # was, too: a migration that merged after a pull request's
+            # checks ran, and that the pull request changed, fails here, and
+            # keeps the commit from a release (ADR 0045).
+            if [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              cargo --locked xtask migrations --base "$BEFORE"
+            fi
           else
             cargo --locked xtask migrations --base "origin/$DEFAULT_BRANCH"
           fi

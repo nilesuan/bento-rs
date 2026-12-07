@@ -82,6 +82,8 @@ To scale the workers apart, set `APP_RUN_WORKERS=false` on C-SERVE, and run C-WO
 | 8. First admin | Once: `docker run --rm --env-file <env file> <image> grant-role admin@example.com admin` | "admin@example.com has the admin role, from their next request." | "no user has the email" (RB-02) |
 | 9. Verify | RB-03 | No new errors, dead jobs or failed emails | Roll back or fix forward |
 
+**A tag that the workflow refuses** publishes nothing. Run the workflow again once a run of `ci.yml` has passed on the commit. To give the tag up instead, delete it, `git push origin --delete vX.Y.Z`: while it exists, the major and minor tag stays where it is when a lower patch of its line publishes, since it moves only to the newest tag of the line, published or not. If one did publish meanwhile, point that tag at it: `docker buildx imagetools create --tag <image>:X.Y <image>:X.Y.Z`. Its digest is the one already signed.
+
 Where processes migrate at start, leave out step 5, and roll out step 6 with `DATABASE_RUN_MIGRATIONS=true` instead: the first instance migrates, and the others wait for its lock. RB-01 checks the versions afterwards.
 
 ## Configuration and data changes
