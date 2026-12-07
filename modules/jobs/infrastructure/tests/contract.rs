@@ -154,8 +154,9 @@ mod queue {
             claimed.remove(0)
         }
 
-        /// The one job that is due again once a lease has run out. A broker
-        /// puts it back a moment after that, so a live queue is asked again
+        /// The one job that is due again, once a lease has run out or at the
+        /// time it was given back for. A broker hands it out a moment after
+        /// that, and later when it is busy, so a live queue is asked again
         /// for up to two seconds, less than a lease.
         async fn claim_one_returned(&self) -> ClaimedJob {
             if matches!(self.time, Time::Live) {
@@ -301,7 +302,7 @@ mod queue {
 
         assert!(queue.claim(10).await.is_empty(), "not due yet");
         queue.wait(WAIT).await;
-        let again = queue.claim_one().await;
+        let again = queue.claim_one_returned().await;
         assert_eq!(again.job().id(), first.job().id());
         assert_eq!(
             (again.job().attempts(), again.job().last_error()),
@@ -379,7 +380,7 @@ mod queue {
 
         assert!(queue.claim(10).await.is_empty(), "not due yet");
         queue.wait(WAIT).await;
-        let third = queue.claim_one().await;
+        let third = queue.claim_one_returned().await;
         assert_eq!(third.job().id(), first.job().id());
         assert_eq!(
             (third.job().attempts(), third.job().last_error()),
