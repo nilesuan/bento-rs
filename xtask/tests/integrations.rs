@@ -31,7 +31,8 @@ fn each_ignored_test_is_ignored_for_the_integration_it_is_named_after() {
         tests.extend(found.tests);
         unread.extend(found.unread);
     }
-    // A file that several test binaries hold is read for each of them.
+    // A file that several test binaries hold is read for each of them. A
+    // test declared again with another reason, under another `cfg`, stays.
     let mut seen = BTreeSet::new();
     tests.retain(|test| seen.insert((test.file.clone(), test.path.clone(), test.reason.clone())));
     assert!(
@@ -121,13 +122,18 @@ fn enabled_health_check<'a>(definition: impl Iterator<Item = &'a str>) -> bool {
             continue;
         };
         let value = value.trim();
-        match scalar(key).as_deref() {
-            Some("disable")
+        // A key in quotes is the same key to Compose. One this does not
+        // read, such as one with an anchor, is refused.
+        let Some(key) = scalar(key) else {
+            return false;
+        };
+        match key.as_str() {
+            "disable"
                 if scalar(value).is_none_or(|disable| disable.eq_ignore_ascii_case("true")) =>
             {
                 return false;
             }
-            Some("test") => {
+            "test" => {
                 // The lines under it: those indented further, and the items
                 // of a list that YAML lets start where the key does.
                 let under: Vec<&str> = check[index + 1..]
@@ -206,6 +212,9 @@ fn gives_a_command(test: &Test) -> bool {
             .split_first()
             .is_some_and(|(how, command)| match how.as_str() {
                 "CMD" => command.iter().any(|part| !part.trim().is_empty()),
+                // The shell runs the string after `CMD-SHELL`, and takes
+                // the rest as its arguments: an empty string runs nothing,
+                // and passes.
                 "CMD-SHELL" => command.first().is_some_and(|part| !part.trim().is_empty()),
                 _ => false,
             }),
@@ -323,6 +332,8 @@ fn a_health_check_says_when_a_service_is_ready_only_if_it_runs_a_command() {
         "      test: [CMD, ping]\n      disable: true # stays off",
         "      test: [CMD, ping]\n      disable: \"true\"",
         "      test: [CMD, ping]\n      \"disable\": true",
+        "      test: [CMD, ping]\n      'disable': true",
+        "      test: [CMD, ping]\n      &off disable: true",
         "      test: [ \"NONE\" ]",
         "      test:\n        - NONE",
         "      test: \"\"",

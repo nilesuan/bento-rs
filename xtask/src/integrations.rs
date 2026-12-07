@@ -425,7 +425,7 @@ pub struct Ignored {
 /// the file, or a call of `kernel::contract_tests!` in it, does not parse:
 /// what it ignores is not known.
 pub fn ignored_in(contents: &str) -> Option<Vec<Ignored>> {
-    read(contents, Build::Any).map(|read| read.tests.into_iter().map(|test| test.value).collect())
+    read(contents, Build::Any).map(|read| read.tests)
 }
 
 /// The builds that the syntax of a Rust file is read for.
@@ -569,55 +569,6 @@ impl syn::parse::Parse for CfgAttr {
     }
 }
 
-/// A value and the conditions under which the build gives it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Guarded<T> {
-    value: T,
-    when: Vec<Predicate>,
-}
-
-/// Whether conditions can hold together. Treat each cfg option as independent
-/// so selection stays conservative about which targets and features can coexist.
-fn compatible(conditions: &[Predicate]) -> bool {
-    type Term<'a> = (&'a Predicate, bool);
-
-    fn search<'a>(mut pending: Vec<Term<'a>>, mut assigned: Vec<Term<'a>>) -> bool {
-        while let Some((predicate, positive)) = pending.pop() {
-            match predicate {
-                Predicate::Literal(value) if *value != positive => return false,
-                Predicate::Literal(_) => {}
-                Predicate::Option(..) => {
-                    if assigned.contains(&(predicate, !positive)) {
-                        return false;
-                    }
-                    assigned.push((predicate, positive));
-                }
-                Predicate::Not(inner) => pending.push((inner, !positive)),
-                Predicate::All(items) | Predicate::Any(items) => {
-                    if matches!(predicate, Predicate::All(_)) == positive {
-                        pending.extend(items.iter().map(|item| (item, positive)));
-                    } else {
-                        return items.iter().any(|item| {
-                            let mut branch = pending.clone();
-                            branch.push((item, positive));
-                            search(branch, assigned.clone())
-                        });
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    search(
-        conditions
-            .iter()
-            .map(|predicate| (predicate, true))
-            .collect(),
-        Vec::new(),
-    )
-}
-
 /// An attribute that the reader looks for, as an item is given it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Given {
@@ -630,71 +581,41 @@ enum Given {
 /// The attributes that `attrs` give an item in `build`, of those the reader
 /// looks for: `None` when a `cfg` among them leaves the item out there, and
 /// otherwise the others, each `cfg_attr` replaced by what it gives there.
-fn attributes_in(attrs: &[syn::Attribute], build: Build<'_>) -> Option<Attributes> {
-    let mut attrs_in = Attributes::default();
+fn attributes_in(attrs: &[syn::Attribute], build: Build<'_>) -> Option<Vec<Given>> {
+    let mut given = Vec::new();
     attrs
         .iter()
-        .all(|attr| give(&attr.meta, build, &[], &mut attrs_in))
-        .then_some(attrs_in)
+        .all(|attr| give(&attr.meta, build, &mut given))
+        .then_some(given)
 }
 
-#[derive(Default)]
-struct Attributes {
-    given: Vec<Guarded<Given>>,
-    when: Vec<Predicate>,
-}
-
-fn give(meta: &syn::Meta, build: Build<'_>, when: &[Predicate], attrs: &mut Attributes) -> bool {
+/// Adds to `given` what `meta` gives in `build`: itself, or for a
+/// `cfg_attr`, the attributes it gives there. False for a `cfg` that does
+/// not hold there. One that does not parse, which rustc refuses, holds.
+fn give(meta: &syn::Meta, build: Build<'_>, given: &mut Vec<Given>) -> bool {
     if let syn::Meta::List(list) = meta {
         if list.path.is_ident("cfg") {
-            let Ok(predicate) = list.parse_args::<Predicate>() else {
-                return true;
-            };
-            return match build {
-                Build::Of(_) => build.holds(&predicate),
-                Build::Any => {
-                    let condition = if when.is_empty() {
-                        predicate
-                    } else {
-                        Predicate::Any(vec![
-                            Predicate::Not(Box::new(Predicate::All(when.to_vec()))),
-                            predicate,
-                        ])
-                    };
-                    attrs.when.push(condition);
-                    true
-                }
+            return match list.parse_args::<Predicate>() {
+                Ok(predicate) => build.holds(&predicate),
+                Err(_) => true,
             };
         }
         if list.path.is_ident("cfg_attr") {
-            let Ok(cfg_attr) = list.parse_args::<CfgAttr>() else {
-                return true;
+            return match list.parse_args::<CfgAttr>() {
+                Ok(cfg_attr) if build.holds(&cfg_attr.predicate) => cfg_attr
+                    .attributes
+                    .iter()
+                    .all(|meta| give(meta, build, given)),
+                _ => true,
             };
-            if !build.holds(&cfg_attr.predicate) {
-                return true;
-            }
-            let mut when = when.to_vec();
-            if matches!(build, Build::Any) {
-                when.push(cfg_attr.predicate);
-            }
-            return cfg_attr
-                .attributes
-                .iter()
-                .all(|meta| give(meta, build, &when, attrs));
         }
     }
-    let value = if meta.path().is_ident("ignore") {
-        Some(Given::Ignore(string_of(meta)))
-    } else if meta.path().is_ident("path") {
-        string_of(meta).map(Given::Path)
-    } else {
-        None
-    };
-    if let Some(value) = value {
-        attrs.given.push(Guarded {
-            value,
-            when: when.to_vec(),
-        });
+    if meta.path().is_ident("ignore") {
+        given.push(Given::Ignore(string_of(meta)));
+    } else if meta.path().is_ident("path")
+        && let Some(path) = string_of(meta)
+    {
+        given.push(Given::Path(path));
     }
     true
 }
@@ -703,8 +624,7 @@ fn give(meta: &syn::Meta, build: Build<'_>, when: &[Predicate], attrs: &mut Attr
 #[derive(Debug, Default)]
 struct Read {
     /// The tests it ignores.
-    tests: Vec<Guarded<Ignored>>,
-    when: Vec<Predicate>,
+    tests: Vec<Ignored>,
     /// The modules it declares whose items are in files of their own.
     modules: Vec<Declaration>,
 }
@@ -718,11 +638,10 @@ struct Declaration {
     name: String,
     /// The files that its `#[path]` names: the one rustc reads in the build,
     /// or in any build, each that a `cfg_attr` can give.
-    paths: Vec<Guarded<String>>,
-    when: Vec<Predicate>,
+    paths: Vec<String>,
     /// Whether rustc can read it from where it looks without a `#[path]`,
     /// `queue.rs` or `queue/mod.rs`.
-    conventional: Option<Vec<Predicate>>,
+    conventional: bool,
 }
 
 /// An inline module, `mod tests { … }`, and the directories, in the one
@@ -732,7 +651,7 @@ struct Declaration {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Inline {
     name: String,
-    directories: Vec<Guarded<String>>,
+    directories: Vec<String>,
 }
 
 /// `contents`, read as a Rust file in `build`: `None` when it, or a call of
@@ -741,11 +660,10 @@ struct Inline {
 fn read(contents: &str, build: Build<'_>) -> Option<Read> {
     let file = syn::parse_file(contents).ok()?;
     let mut read = Read::default();
-    let Some(attrs) = attributes_in(&file.attrs, build) else {
+    if attributes_in(&file.attrs, build).is_none() {
         return Some(read);
-    };
-    read.when = attrs.when;
-    collect(&file.items, build, &mut Vec::new(), &[], &mut read).then_some(read)
+    }
+    collect(&file.items, build, &mut Vec::new(), &mut read).then_some(read)
 }
 
 /// Adds to `read` what `items`, inside the inline modules `within`, ignore
@@ -755,7 +673,6 @@ fn collect(
     items: &[syn::Item],
     build: Build<'_>,
     within: &mut Vec<Inline>,
-    enclosing: &[Predicate],
     read: &mut Read,
 ) -> bool {
     for item in items {
@@ -765,22 +682,33 @@ fn collect(
                     continue;
                 };
                 let name = module.ident.to_string();
-                let (paths, conventional) = first_given(&attrs, |attr| match attr {
-                    Given::Path(path) => Some(path.clone()),
-                    Given::Ignore(_) => None,
-                });
-                let when = combined(enclosing, &attrs.when);
+                let named = paths(&attrs);
+                // rustc reads the first `#[path]` it is given. In any build,
+                // each that a `cfg_attr` gives may be it, and so may the
+                // module's usual place, unless it has a `#[path]` of its
+                // own, which every build gives it.
+                let (paths, conventional) = match build {
+                    Build::Any => (
+                        named,
+                        !module.attrs.iter().any(|attr| attr.path().is_ident("path")),
+                    ),
+                    Build::Of(_) => {
+                        let first: Vec<String> = named.into_iter().take(1).collect();
+                        let conventional = first.is_empty();
+                        (first, conventional)
+                    }
+                };
                 match &module.content {
                     Some((_, items)) => {
-                        let directories = paths
-                            .into_iter()
-                            .chain(conventional.map(|when| Guarded {
-                                value: name.clone(),
-                                when,
-                            }))
-                            .collect();
+                        let mut directories: Vec<String> = Vec::new();
+                        for directory in paths.into_iter().chain(conventional.then(|| name.clone()))
+                        {
+                            if !directories.contains(&directory) {
+                                directories.push(directory);
+                            }
+                        }
                         within.push(Inline { name, directories });
-                        let parsed = collect(items, build, within, &when, read);
+                        let parsed = collect(items, build, within, read);
                         within.pop();
                         if !parsed {
                             return false;
@@ -791,7 +719,6 @@ fn collect(
                             within: within.clone(),
                             name,
                             paths,
-                            when,
                             conventional,
                         });
                     }
@@ -801,10 +728,10 @@ fn collect(
                 let Some(attrs) = attributes_in(&function.attrs, build) else {
                     continue;
                 };
-                for reason in ignore_reasons(&attrs) {
+                if let Some(reason) = ignore_reason(&attrs) {
                     let mut path = names(within);
                     path.push(function.sig.ident.to_string());
-                    record(read, path, reason, enclosing, &attrs.when);
+                    read.tests.push(Ignored { path, reason });
                 }
             }
             syn::Item::Macro(item)
@@ -815,10 +742,9 @@ fn collect(
                     .last()
                     .is_some_and(|segment| segment.ident == "contract_tests") =>
             {
-                let Some(attrs) = attributes_in(&item.attrs, build) else {
+                if attributes_in(&item.attrs, build).is_none() {
                     continue;
-                };
-                let enclosing = combined(enclosing, &attrs.when);
+                }
                 let Ok(contract) = item.mac.parse_body::<ContractTests>() else {
                     return false;
                 };
@@ -827,13 +753,17 @@ fn collect(
                     let Some(attrs) = attributes_in(&adapter.attrs, build) else {
                         continue;
                     };
-                    for reason in ignore_reasons(&attrs) {
-                        for check in &contract.checks {
-                            let mut path = names(within);
-                            path.push(adapter.name.to_string());
-                            path.push(check.to_string());
-                            record(read, path, reason.clone(), &enclosing, &attrs.when);
-                        }
+                    let Some(reason) = ignore_reason(&attrs) else {
+                        continue;
+                    };
+                    for check in &contract.checks {
+                        let mut path = names(within);
+                        path.push(adapter.name.to_string());
+                        path.push(check.to_string());
+                        read.tests.push(Ignored {
+                            path,
+                            reason: reason.clone(),
+                        });
                     }
                 }
             }
@@ -848,63 +778,25 @@ fn names(within: &[Inline]) -> Vec<String> {
     within.iter().map(|inline| inline.name.clone()).collect()
 }
 
-fn combined(first: &[Predicate], second: &[Predicate]) -> Vec<Predicate> {
-    first.iter().chain(second).cloned().collect()
-}
-
-fn record(
-    read: &mut Read,
-    path: Vec<String>,
-    reason: Guarded<Option<String>>,
-    enclosing: &[Predicate],
-    item: &[Predicate],
-) {
-    // Selection also reads plain ignores in cfg-disabled source. For a
-    // conditional reason, track its route so it isn't paired with a module
-    // that can only include the test in a different configuration.
-    let when = if reason.when.is_empty() {
-        Vec::new()
-    } else {
-        combined(&combined(enclosing, item), &reason.when)
-    };
-    read.tests.push(Guarded {
-        value: Ignored {
-            path,
-            reason: reason.value,
-        },
-        when,
-    });
-}
-
-fn ignore_reasons(attrs: &Attributes) -> Vec<Guarded<Option<String>>> {
-    first_given(attrs, |attr| match attr {
+/// Whether `attrs` ignore a test: `None` when they do not, and otherwise the
+/// reason they give, if any.
+fn ignore_reason(attrs: &[Given]) -> Option<Option<String>> {
+    attrs.iter().find_map(|attr| match attr {
         Given::Ignore(reason) => Some(reason.clone()),
         Given::Path(_) => None,
     })
-    .0
 }
 
-/// Rustc uses the first attribute it receives for both `ignore` and
-/// `path`. In any build, a candidate applies only if earlier ones don't.
-fn first_given<T>(
-    attrs: &Attributes,
-    value_of: impl Fn(&Given) -> Option<T>,
-) -> (Vec<Guarded<T>>, Option<Vec<Predicate>>) {
-    let mut values = Vec::new();
-    let mut none_active = Vec::new();
-    for attr in &attrs.given {
-        if let Some(value) = value_of(&attr.value) {
-            values.push(Guarded {
-                value,
-                when: combined(&none_active, &attr.when),
-            });
-            if attr.when.is_empty() {
-                return (values, None);
-            }
-            none_active.push(Predicate::Not(Box::new(Predicate::All(attr.when.clone()))));
-        }
-    }
-    (values, Some(none_active))
+/// The files, or the directories, that the `#[path = "…"]`s among `attrs`
+/// name, in order.
+fn paths(attrs: &[Given]) -> Vec<String> {
+    attrs
+        .iter()
+        .filter_map(|attr| match attr {
+            Given::Path(path) => Some(path.clone()),
+            Given::Ignore(_) => None,
+        })
+        .collect()
 }
 
 /// The string that `attr` gives, as `#[ignore = "…"]` does.
@@ -1047,7 +939,7 @@ pub fn declared(
         open: Vec::new(),
     };
     // A crate's root file is a `mod.rs`: its modules are beside it.
-    walk.file(root, Vec::new(), parent(root), &[]);
+    walk.file(root, Vec::new(), parent(root));
     walk.found
 }
 
@@ -1065,7 +957,7 @@ struct Walk<'a> {
 impl Walk<'_> {
     /// Reads `file`, the module `modules`, whose own modules, `mod x;`, are
     /// `x.rs` or `x/mod.rs` in `dir`.
-    fn file(&mut self, file: &Path, modules: Vec<String>, dir: PathBuf, when: &[Predicate]) {
+    fn file(&mut self, file: &Path, modules: Vec<String>, dir: PathBuf) {
         if self.open.iter().any(|open| open == file) {
             return;
         }
@@ -1079,17 +971,12 @@ impl Walk<'_> {
             self.found.unread.push(file.to_path_buf());
             return;
         };
-        let when = combined(when, &read.when);
         self.found
             .tests
-            .extend(read.tests.into_iter().filter_map(|test| {
-                (test.when.is_empty() || compatible(&combined(&when, &test.when))).then(|| {
-                    Declared {
-                        file: file.to_path_buf(),
-                        path: modules.iter().cloned().chain(test.value.path).collect(),
-                        reason: test.value.reason,
-                    }
-                })
+            .extend(read.tests.into_iter().map(|test| Declared {
+                file: file.to_path_buf(),
+                path: modules.iter().cloned().chain(test.path).collect(),
+                reason: test.reason,
             }));
         self.open.push(file.to_path_buf());
         for module in read.modules {
@@ -1099,21 +986,19 @@ impl Walk<'_> {
             // Inside inline modules, a module's file is in their
             // directories, and so is a file that `#[path]` names. In any
             // build, each of them may be in several.
-            let mut inners = vec![(dir.clone(), combined(&when, &module.when))];
+            let mut inners = vec![dir.clone()];
             for inline in &module.within {
                 inners = inners
                     .iter()
-                    .flat_map(|(inner, when)| {
-                        inline.directories.iter().map(move |directory| {
-                            (
-                                inner.join(&directory.value),
-                                combined(when, &directory.when),
-                            )
-                        })
+                    .flat_map(|inner| {
+                        inline
+                            .directories
+                            .iter()
+                            .map(|directory| inner.join(directory))
                     })
                     .collect();
             }
-            for (inner, when) in inners {
+            for inner in inners {
                 for named in &module.paths {
                     // Outside them, a file that `#[path]` names is beside
                     // this one. rustc reads it as a `mod.rs`: its modules
@@ -1123,11 +1008,11 @@ impl Walk<'_> {
                     } else {
                         inner.clone()
                     };
-                    let found = tidy(&base.join(&named.value));
+                    let found = tidy(&base.join(named));
                     let dir = parent(&found);
-                    self.file(&found, path.clone(), dir, &combined(&when, &named.when));
+                    self.file(&found, path.clone(), dir);
                 }
-                if let Some(conventional) = &module.conventional {
+                if module.conventional {
                     let flat = tidy(&inner.join(format!("{}.rs", module.name)));
                     let nested = tidy(&inner.join(&module.name));
                     let found = if (self.read)(&flat).is_some() {
@@ -1135,7 +1020,7 @@ impl Walk<'_> {
                     } else {
                         nested.join("mod.rs")
                     };
-                    self.file(&found, path.clone(), nested, &combined(&when, conventional));
+                    self.file(&found, path.clone(), nested);
                 }
             }
         }
@@ -1169,42 +1054,28 @@ fn tidy(path: &Path) -> PathBuf {
 /// `root`, as `cargo metadata` lists its packages' targets: each library,
 /// binary, test, benchmark and example, and no build script.
 pub fn test_roots(root: &Path) -> Result<Vec<PathBuf>, String> {
-    Ok(package_test_roots(root)?
-        .into_iter()
-        .map(|(_, path)| path)
-        .collect())
-}
-
-fn package_test_roots(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let metadata = crate::metadata::cargo_metadata(root)?;
-    let workspace_root = &metadata.workspace_root;
     Ok(metadata
         .packages
         .iter()
-        .flat_map(|package| {
-            package
-                .targets
-                .iter()
-                .filter(|target| !target.kind.iter().any(|kind| kind == "custom-build"))
-                .map(move |target| {
-                    let path = target
-                        .src_path
-                        .strip_prefix(workspace_root)
-                        .unwrap_or(&target.src_path);
-                    (package.name.clone(), path.to_path_buf())
-                })
+        .flat_map(|package| &package.targets)
+        .filter(|target| !target.kind.iter().any(|kind| kind == "custom-build"))
+        .map(|target| {
+            target
+                .src_path
+                .strip_prefix(&metadata.workspace_root)
+                .unwrap_or(&target.src_path)
+                .to_path_buf()
         })
         .collect())
 }
 
-/// For each file of a test binary, the packages that declare the file and
-/// the integrations their binaries build from it.
-pub type BuiltFrom = BTreeMap<PathBuf, BTreeMap<String, BTreeSet<&'static str>>>;
-
 /// The integrations whose tests are built from each file of the workspace's
-/// test binaries, by declaring package, in any build.
-pub fn built_from(root: &Path) -> Result<BuiltFrom, String> {
-    Ok(built_from_roots(&package_test_roots(root)?, |path| {
+/// test binaries, in any build: those that each binary whose modules include
+/// the file holds. A helper of the binary's tests gives `binary`, wherever
+/// it is.
+pub fn built_from(root: &Path) -> Result<BTreeMap<PathBuf, BTreeSet<&'static str>>, String> {
+    Ok(built_from_roots(&test_roots(root)?, |path| {
         fs::read_to_string(root.join(path)).ok()
     }))
 }
@@ -1212,11 +1083,11 @@ pub fn built_from(root: &Path) -> Result<BuiltFrom, String> {
 /// What [`built_from`] gives for the test binaries whose modules start from
 /// `roots`, with `read` giving a file's contents.
 fn built_from_roots(
-    roots: &[(String, PathBuf)],
+    roots: &[PathBuf],
     read: impl Fn(&Path) -> Option<String>,
-) -> BuiltFrom {
-    let mut built = BuiltFrom::new();
-    for (package, root) in roots {
+) -> BTreeMap<PathBuf, BTreeSet<&'static str>> {
+    let mut built: BTreeMap<PathBuf, BTreeSet<&'static str>> = BTreeMap::new();
+    for root in roots {
         let declarations = declared(root, Build::Any, &read);
         let mut held: BTreeSet<&'static str> = declarations
             .tests
@@ -1233,12 +1104,7 @@ fn built_from_roots(
             }
         }
         for file in declarations.files {
-            built
-                .entry(file)
-                .or_default()
-                .entry(package.clone())
-                .or_default()
-                .extend(held.iter().copied());
+            built.entry(file).or_default().extend(held.iter().copied());
         }
     }
     built
@@ -1653,24 +1519,12 @@ pub fn select(
     packages: &[Package],
     changed: &[PathBuf],
     held: &BTreeMap<String, BTreeSet<&'static str>>,
-    built: &BuiltFrom,
+    built: &BTreeMap<PathBuf, BTreeSet<&'static str>>,
     contents: impl Fn(&Path) -> Option<String>,
 ) -> Selection {
-    // Files pulled in via `#[path]` can declare tests outside their package.
-    // Include those in the inventory used to group runs without extra filters.
-    let mut held = held.clone();
-    for (package, integrations) in built.values().flatten() {
-        if !integrations.is_empty() {
-            held.entry(package.clone())
-                .or_default()
-                .extend(integrations);
-        }
-    }
     let held_in_package = |name: &str| held.get(name).cloned().unwrap_or_default();
     // The integrations whose tests the change calls for, in each package.
     let mut called_in: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
-    let follows_code =
-        |name: &&str| named(name).is_some_and(|integration| integration.follows_code);
     for path in changed {
         let owner = affected::owner(packages, path);
         if owner == Owner::Everything {
@@ -1693,40 +1547,33 @@ pub fn select(
                 .collect(),
         };
         let called = if listed.is_empty() {
-            let direct = (path.extension().is_some_and(|extension| extension == "rs"))
-                .then(|| contents(path))
-                .flatten()
-                .map(|contents| held_in(&contents))
-                .unwrap_or_default();
-            // A file can be compiled into another package via `#[path]`,
-            // even if Cargo's dependency graph cannot reach that package.
-            for (package, integrations) in built.get(path).into_iter().flatten() {
-                let here: BTreeSet<_> = match owner {
-                    Owner::Tests(_) if direct.is_empty() => integrations.clone(),
-                    Owner::Code(_) => integrations
-                        .iter()
-                        .copied()
-                        .filter(|name| *name == "binary" || follows_code(name))
-                        .collect(),
-                    _ => integrations.intersection(&direct).copied().collect(),
-                };
-                if !here.is_empty() {
-                    called_in.entry(package.clone()).or_default().extend(here);
-                }
-            }
-
-            // Retain the package fallback for test helpers and deleted test
-            // files; code also reaches packages through Cargo dependencies.
-            let mut called = direct;
-            if matches!(owner, Owner::Code(_))
-                || (called.is_empty() && matches!(owner, Owner::Tests(_)))
-            {
+            // The integrations whose tests the file holds.
+            let mut called = if path.extension().is_some_and(|extension| extension == "rs") {
+                contents(path)
+                    .map(|contents| held_in(&contents))
+                    .unwrap_or_default()
+            } else {
+                BTreeSet::new()
+            };
+            // Code that no integration lists, whether or not it holds a
+            // test, and a file of tests that holds none, such as one of
+            // helpers: every integration whose tests are built from it, of
+            // those that follow code.
+            let helper = called.is_empty() && matches!(owner, Owner::Tests(_));
+            if matches!(owner, Owner::Code(_)) || helper {
                 called.extend(
                     reached
                         .iter()
                         .flat_map(|name| held_in_package(name))
-                        .filter(follows_code),
+                        .filter(|name| {
+                            named(name).is_some_and(|integration| integration.follows_code)
+                        }),
                 );
+            }
+            // A helper calls for the tests of each test binary that declares
+            // it too, the binary's included: it can change them alone.
+            if helper {
+                called.extend(built.get(path).into_iter().flatten().copied());
             }
             called
         } else {
@@ -1746,7 +1593,7 @@ pub fn select(
     Selection {
         names: called_in.values().flatten().copied().collect(),
         everywhere: false,
-        runs: runs(&called_in, &held),
+        runs: runs(&called_in, held),
     }
 }
 
@@ -1925,7 +1772,7 @@ mod tests {
 
     /// The integrations whose tests some files of [`workspace`]'s test
     /// binaries are built into, as [`built_from`] gives them.
-    fn built() -> BuiltFrom {
+    fn built() -> BTreeMap<PathBuf, BTreeSet<&'static str>> {
         [
             (
                 "modules/jobs/infrastructure/tests/support.rs",
@@ -1937,17 +1784,7 @@ mod tests {
             ("server/tests/api/orders.rs", &[]),
         ]
         .into_iter()
-        .map(|(path, built)| {
-            let package = if path.starts_with("server/") {
-                "server"
-            } else {
-                "jobs-infrastructure"
-            };
-            (
-                PathBuf::from(path),
-                BTreeMap::from([(package.to_owned(), built.iter().copied().collect())]),
-            )
-        })
+        .map(|(path, built)| (PathBuf::from(path), built.iter().copied().collect()))
         .collect()
     }
 
@@ -2163,72 +2000,6 @@ mod tests {
             ["postgres", "rabbitmq", "sqs"],
             "nor does a file that is gone"
         );
-    }
-
-    #[test]
-    fn shared_files_call_for_tests_in_their_declaring_packages() {
-        let helper = PathBuf::from("modules/users/infrastructure/tests/helper.rs");
-        let code = PathBuf::from("modules/users/infrastructure/src/helper.rs");
-        let roots = [
-            (
-                "jobs-infrastructure",
-                "modules/jobs/infrastructure/tests/queue.rs",
-                "rabbitmq",
-                "needs RabbitMQ",
-            ),
-            (
-                "server",
-                "server/tests/commands.rs",
-                "binary",
-                "starts the binary",
-            ),
-        ];
-        let mut files = BTreeMap::from([
-            (helper.clone(), String::new()),
-            (code.clone(), String::new()),
-        ]);
-        let targets: Vec<_> = roots
-            .into_iter()
-            .map(|(package, path, module, reason)| {
-                let prefix = if package == "server" {
-                    "../../modules"
-                } else {
-                    "../../.."
-                };
-                files.insert(
-                    PathBuf::from(path),
-                    format!(
-                        "#[path = \"{prefix}/users/infrastructure/tests/helper.rs\"] mod helper;
-\
-                 #[path = \"{prefix}/users/infrastructure/src/helper.rs\"] mod code;
-\
-                 mod {module} {{ #[test] {} fn runs() {{}} }}",
-                        ignored(reason)
-                    ),
-                );
-                (package.to_owned(), PathBuf::from(path))
-            })
-            .collect();
-        let built = built_from_roots(&targets, |path| files.get(path).cloned());
-        for path in [helper, code] {
-            let selection = select(&workspace(), &[path], &held(), &built, |_| {
-                Some(String::new())
-            });
-            assert_eq!(names(&selection), ["binary", "postgres", "rabbitmq"]);
-            for (package, integration) in [
-                ("jobs-infrastructure", "rabbitmq"),
-                ("server", "binary"),
-                ("users-infrastructure", "postgres"),
-            ] {
-                let actual: BTreeSet<_> = selection
-                    .runs
-                    .iter()
-                    .filter(|run| run.packages.contains(package))
-                    .flat_map(|run| run.names.iter().copied())
-                    .collect();
-                assert_eq!(actual, BTreeSet::from([integration]), "{package}");
-            }
-        }
     }
 
     #[test]
@@ -2669,13 +2440,7 @@ cargo() {{
         let given = |attributes: &str, build: Build<'_>| {
             let function: syn::ItemFn = syn::parse_str(&format!("{attributes}\nfn f() {{}}"))
                 .expect("the attributes are a function's");
-            attributes_in(&function.attrs, build).map(|attrs| {
-                attrs
-                    .given
-                    .into_iter()
-                    .map(|attr| attr.value)
-                    .collect::<Vec<_>>()
-            })
+            attributes_in(&function.attrs, build)
         };
         for attributes in [
             "#[cfg(unix)]",
@@ -2817,53 +2582,6 @@ cargo() {{
     }
 
     #[test]
-    fn conditional_reasons_stay_with_the_module_that_compiles_them() {
-        let root = Path::new("tests/root.rs");
-        let source = r#"
-            #[cfg(feature = "remote")]
-            #[path = "shared.rs"]
-            mod redis;
-
-            #[cfg(not(feature = "remote"))]
-            #[path = "shared.rs"]
-            mod postgres;
-        "#;
-        let shared = r#"
-            #[test]
-            #[cfg_attr(feature = "remote", ignore = "needs Valkey or Redis")]
-            #[cfg_attr(not(feature = "remote"), ignore = "needs DATABASE_URL")]
-            fn stores() {}
-
-            kernel::contract_tests! {
-                checks: [claims];
-                #[test]
-                #[cfg_attr(feature = "remote", ignore = "needs Valkey or Redis")]
-                #[cfg_attr(not(feature = "remote"), ignore = "needs DATABASE_URL")]
-                queue() => adapter();
-            }
-        "#;
-        let read = |path: &Path| match path.to_str()? {
-            "tests/root.rs" => Some(source.to_owned()),
-            "tests/shared.rs" => Some(shared.to_owned()),
-            _ => None,
-        };
-        assert_eq!(held_in(shared), BTreeSet::from(["postgres", "redis"]));
-        let any = declared(root, Build::Any, read);
-        assert_eq!(any.tests.len(), 4);
-        assert!(mispaired(&any.tests).is_empty());
-        for (options, integration) in [
-            (&["feature=\"remote\""][..], "redis"),
-            (&[][..], "postgres"),
-        ] {
-            let config = Configuration::from_lines(options.iter().copied());
-            let active = declared(root, Build::Of(&config), read);
-            assert_eq!(active.tests.len(), 2);
-            assert!(mispaired(&active.tests).is_empty());
-            assert!(active.tests.iter().all(|test| test.path[0] == integration));
-        }
-    }
-
-    #[test]
     fn an_inline_modules_files_are_where_its_build_puts_them() {
         let test = |module: &str, name: &str, reason: &str| {
             format!(
@@ -2977,20 +2695,20 @@ cargo() {{
         .into_iter()
         .map(|(path, contents)| (PathBuf::from(path), contents))
         .collect();
-        let roots: Vec<_> = [
+        let roots: Vec<PathBuf> = [
             "tests/commands.rs",
             "tests/api/main.rs",
             "tests/postgres.rs",
             "tests/redis.rs",
         ]
         .into_iter()
-        .map(|file| (file.to_owned(), PathBuf::from(file)))
+        .map(PathBuf::from)
         .collect();
         let built = built_from_roots(&roots, |path| files.get(path).cloned());
         let into = |file: &str| -> Vec<&'static str> {
             built
                 .get(Path::new(file))
-                .map(|held| held.values().flatten().copied().collect())
+                .map(|held| held.iter().copied().collect())
                 .unwrap_or_default()
         };
         assert_eq!(into("tests/common/mod.rs"), ["binary"]);
