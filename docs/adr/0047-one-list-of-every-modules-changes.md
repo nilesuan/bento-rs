@@ -1,14 +1,14 @@
 # 0047. Give admins every module's records of changes in one list
 
 - Status: accepted
-- Date: 2026-12-08
+- Date: 2026-12-07
 - Amends [0041](0041-record-changes-to-who-may-do-what.md)
 
 ## Context
 
 Since [ADR 0041](0041-record-changes-to-who-may-do-what.md), access and identity each record who changed what callers may do, and when, in their own schema, and each serves its own list: `GET /api/v1/access/changes` and `GET /api/v1/identity/changes`. ADR 0041 chose no merged list: "merging would make `server` read two modules' data for one answer, and a client that wants one merges the two by `changedAt`."
 
-On 2026-12-08 the maintainer asked for audit logs for admins. They chose one list of every module's records, read through what each module offers, with each module's own list kept. More modules are to record changes: users, features and jobs next. A client that merges by `changedAt` has to keep a cursor for each module and read from each in turn. One list answers "who did what, and when" in one read, with one cursor.
+On 2026-12-07 the maintainer asked for audit logs for admins. They chose one list of every module's records, read through what each module offers, with each module's own list kept. More modules are to record changes: users, features and jobs next. A client that merges by `changedAt` has to keep a cursor for each module and read from each in turn. One list answers "who did what, and when" in one read, with one cursor.
 
 Ways to merge:
 
