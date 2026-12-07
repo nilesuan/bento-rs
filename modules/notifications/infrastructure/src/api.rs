@@ -4,7 +4,7 @@
 //! to how an answer becomes a failure, is here.
 
 #[cfg(test)]
-mod fake;
+pub(crate) mod fake;
 mod mailchimp;
 mod mailgun;
 mod postmark;
@@ -259,7 +259,7 @@ fn outcome(provider: &str, status: StatusCode, answer: &[u8]) -> Result<(), Deli
 /// it (4xx) without asking to be asked later, as it does with 408 Request
 /// Timeout, Mailgun's 420 for too many recipients at once, 425 Too Early
 /// and 429 Too Many Requests.
-fn is_final(status: StatusCode) -> bool {
+pub(crate) fn is_final(status: StatusCode) -> bool {
     status.is_client_error() && !matches!(status.as_u16(), 408 | 420 | 425 | 429)
 }
 
@@ -297,7 +297,7 @@ fn message(answer: &[u8]) -> String {
 
 /// `words`, cut to [`MAX_REASON_CHARS`]: what a provider says about a
 /// failure is kept in the outbox, so it is kept short.
-fn bounded(words: String) -> String {
+pub(crate) fn bounded(words: String) -> String {
     if words.chars().count() > MAX_REASON_CHARS {
         let start: String = words.chars().take(MAX_REASON_CHARS).collect();
         return format!("{start}…");
@@ -321,7 +321,7 @@ async fn read(mut response: Response) -> Vec<u8> {
 
 /// An error and its causes, such as "error sending request: operation
 /// timed out".
-fn chain(err: &dyn Error) -> String {
+pub(crate) fn chain(err: &dyn Error) -> String {
     let mut text = err.to_string();
     let mut source = err.source();
     while let Some(cause) = source {
@@ -353,7 +353,7 @@ fn trusted_url(url: &str) -> Result<Url, MailSetupError> {
     }
 }
 
-fn is_this_machine(url: &Url) -> bool {
+pub(crate) fn is_this_machine(url: &Url) -> bool {
     match url.host_str() {
         Some("localhost") => true,
         Some(host) => host

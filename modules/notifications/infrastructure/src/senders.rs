@@ -24,6 +24,13 @@ pub enum MailSetupError {
     ApiUrl { reason: String },
     #[error("could not set up an HTTP client: {0}")]
     Client(#[source] reqwest::Error),
+    #[error("SES needs an AWS region: set MAIL_SES_REGION, or AWS_REGION")]
+    SesRegion,
+    #[error(
+        "SES sends only from an ASCII address, not {address:?}: write an international domain \
+         in Punycode (xn--…)"
+    )]
+    SesAddress { address: String },
 }
 
 /// Sends email through an SMTP server, such as Mailpit in development or

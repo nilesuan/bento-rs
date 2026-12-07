@@ -2,7 +2,7 @@
 
 The notifications module puts every email in an outbox, and a worker delivers it ([ADR 0010](../adr/0010-notifications-module.md)). One setting, `MAIL_TRANSPORT`, decides how emails leave the server:
 - through any SMTP server, which every provider runs;
-- or through the HTTP API of Mailgun, Mailchimp Transactional, SendGrid, Postmark or Resend.
+- or through the HTTP API of Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend or Amazon SES.
 
 Moving from one to another means changing settings, not code ([ADR 0016](../adr/0016-email-providers.md)).
 
@@ -16,11 +16,12 @@ Moving from one to another means changing settings, not code ([ADR 0016](../adr/
 | `sendgrid` | [SendGrid's Mail Send API](https://www.twilio.com/docs/sendgrid/api-reference/mail-send/mail-send) | `MAIL_API_KEY` |
 | `postmark` | [Postmark's email API](https://postmarkapp.com/developer/api/email-api) | `MAIL_API_KEY`: the server's API token |
 | `resend` | [Resend's emails API](https://resend.com/docs/api-reference/emails/send-email) | `MAIL_API_KEY` |
+| `ses` | [Amazon SES's API v2](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendEmail.html) | AWS credentials and a region, found as every AWS SDK finds them: no key ([below](#amazon-ses)) |
 | `log` | Nowhere. The log gets each email's recipient and subject, never its body. For development only: each start that uses it warns once, `no email is sent (MAIL_TRANSPORT=log)`. To follow a link, use `smtp` and Mailpit | |
 
 Every transport needs `MAIL_FROM`, such as `Shop <no-reply@shop.example>`. Its domain must be one the provider has verified, with the SPF and DKIM records it asks for. Otherwise the provider refuses the emails, or they land in spam.
 
-**API or SMTP?** Both send the same emails, and failures are retried the same way. An API goes over HTTPS on port 443, which helps on hosts that block outgoing SMTP. When it refuses an email, it says why, and the reason is kept with the notification. SMTP works with every provider, including those that have no API here, such as Amazon SES and Brevo, and with Mailpit in development.
+**API or SMTP?** Both send the same emails, and failures are retried the same way. An API goes over HTTPS on port 443, which helps on hosts that block outgoing SMTP. When it refuses an email, it says why, and the reason is kept with the notification. SMTP works with every provider, including those that have no API here, such as Brevo, and with Mailpit in development.
 
 ## Settings
 
@@ -29,10 +30,12 @@ Every transport needs `MAIL_FROM`, such as `Shop <no-reply@shop.example>`. Its d
 | `MAIL_TRANSPORT` | `smtp` | One of the transports above |
 | `MAIL_FROM` | `no-reply@example.com` | The sender: an address, or a name and an address |
 | `MAIL_SMTP_URL` | `smtp://localhost:1025` | For `smtp`, the server: [below](#smtp-relays) |
-| `MAIL_API_KEY` | required for an API | The provider's API key, or Postmark's server token. Keep it in your secret store; it never reaches the logs |
+| `MAIL_API_KEY` | required for an API but SES's | The provider's API key, or Postmark's server token. Keep it in your secret store; it never reaches the logs |
 | `MAIL_API_URL` | the provider's usual address | Only when the API is somewhere else, such as another region. `https` only, or `http` on localhost |
 | `MAIL_MAILGUN_DOMAIN` | required for `mailgun` | The sending domain you set up at Mailgun, such as `mg.shop.example` |
 | `MAIL_POSTMARK_STREAM` | `outbound` | For `postmark`, the message stream. `outbound` is the transactional stream that every server has |
+| `MAIL_SES_REGION` | the AWS SDK's region (`AWS_REGION`) | For `ses`, the region to send from. Each region has its own verified identities, quota and sandbox |
+| `MAIL_SES_CONFIGURATION_SET` | unset | For `ses`, the configuration set to send each email with, such as one that publishes bounces and complaints. Unset, SES uses the identity's default set, if it has one |
 
 ## Providers' APIs
 
@@ -96,9 +99,49 @@ export MAIL_FROM="Shop <no-reply@shop.example>"
 
 The server posts JSON to `https://api.resend.com/emails`, with the key as a bearer token. The sending domain must be verified at Resend.
 
+### Amazon SES
+
+```sh
+export MAIL_TRANSPORT=ses
+export MAIL_FROM="Shop <no-reply@shop.example>"
+# The region to send from, if it is not AWS_REGION:
+# export MAIL_SES_REGION=eu-west-1
+# export MAIL_SES_CONFIGURATION_SET=transactional
+```
+
+The server sends each email with SES's API v2, [`SendEmail`](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendEmail.html), through the AWS SDK for Rust ([ADR 0048](../adr/0048-amazon-ses-api.md)). There is no key to set. The SDK signs each request with the credentials it finds, as every AWS SDK does: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, a profile, or the instance, task or pod role. On AWS, prefer the role: its credentials expire and renew themselves, and nothing is stored. The region is `MAIL_SES_REGION`, or else the SDK's (`AWS_REGION`, a profile, or the instance's). Without one, the server does not start.
+
+- **Allow `ses:SendEmail`** to the role or user, on the identity that `MAIL_FROM` sends as, and on the configuration set if you name one:
+
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": "ses:SendEmail",
+        "Resource": [
+          "arn:aws:ses:eu-west-1:<account>:identity/shop.example",
+          "arn:aws:ses:eu-west-1:<account>:configuration-set/transactional"
+        ]
+      }
+    ]
+  }
+  ```
+
+  Without it, SES answers 403 `AccessDeniedException`, and emails fail at once.
+- **Verify the sender** in that region: its domain, with the DKIM records that SES gives you, or the address itself. SES refuses an email from an identity it has not verified (`MessageRejected`), and the email fails at once.
+- **Leave the sandbox** before you go live. A new account is in SES's sandbox, in each region: it sends only to verified addresses and domains, at most 200 messages in 24 hours, and one a second. An email to anyone else fails at once (`MessageRejected`); one over the rate is tried again. Ask AWS for [production access](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html).
+- **Its limits are waited out.** Over the account's sending rate or its daily quota, SES answers `ThrottlingException` with a 400, and the email is tried again, as [SES asks](https://docs.aws.amazon.com/ses/latest/dg/manage-sending-quotas-errors.html). The retries last about 15 minutes, while a daily quota counts 24 hours: raise it before you need it.
+- **The sender's name** may be in any language: the server encodes it, as SES asks (RFC 2047). Its address must be ASCII, with an international domain in Punycode (`xn--…`), or the server does not start.
+- **Another service with SES's API**, such as an emulator, is reached with `AWS_ENDPOINT_URL_SESV2=http://localhost:4566`, which every AWS SDK reads. It must be `https`, or `http` on this machine: an email to any other `http` endpoint is not sent, and is tried again, with a reason that says so.
+- **Keep the AWS SDK out of `TRACE`.** At `TRACE`, it logs each request it sends whole, and for SES that is the email, its link included. The default `RUST_LOG` never lets that through. If yours lets `TRACE` through, hold the SDK's crates to `DEBUG`: `RUST_LOG=trace,aws=debug` ([KI-22](../product/known-issues.md)).
+
+**API or relay?** Both reach the same account, with the same identities and quota. The API needs no SMTP credentials, which SES derives from an IAM user's access key for one region: with a role, there is no password to store or rotate. Its refusals carry SES's error and message, such as `SES answered 400 Bad Request: MessageRejected: Email address is not verified. …`. The relay is [below](#smtp-relays).
+
 ## SMTP relays
 
-Every one of these providers also runs an SMTP relay, and so do others, such as Amazon SES and Brevo. `MAIL_SMTP_URL` holds the user name and password, as `scheme://user:password@host:port`:
+Every one of these providers also runs an SMTP relay, and so do others, such as Brevo. `MAIL_SMTP_URL` holds the user name and password, as `scheme://user:password@host:port`:
 
 - `smtps://…:465` for TLS from the start.
 - `smtp://…:587?tls=required` for STARTTLS.
@@ -127,7 +170,7 @@ Every transport sorts failures the same way.
 | --- | --- | --- | --- |
 | The provider took the email | 2xx | 250 | Sent |
 | It could not be reached, or did not answer in time (an API gets 5 seconds to connect, 15 in all) | | | Tried again after 1, 2, 4 and 8 minutes. After the fifth attempt, it is marked failed |
-| It asked to be asked later | 408, 420 (Mailgun's limit), 425, 429 | 4xx | Tried again |
+| It asked to be asked later | 408, 420 (Mailgun's limit), 425, 429, or SES's `ThrottlingException`, a 400 | 4xx | Tried again |
 | It failed | 5xx | | Tried again |
 | It refused the email | Any other 4xx, or a recipient that Mailchimp rejects | 5xx | Failed at once |
 
@@ -149,7 +192,7 @@ Delivery is at least once. An email can go out twice if the server stops between
 
 - In development, keep `smtp` and Mailpit: `docker compose up -d`, then read what the server sent at <http://localhost:8025>.
 - Before you go live, send one real email through the provider, from a staging server: sign up with your own address.
-- The adapter's tests check each provider's request and answers against a fake API on 127.0.0.1, with no network: `cargo test -p notifications-infrastructure`.
+- The adapters' tests check each provider's request and answers, SES's included, against a fake API on 127.0.0.1, with no network: `cargo test -p notifications-infrastructure`.
 
 ## Add a provider
 
@@ -160,4 +203,4 @@ A provider with an HTTP API like these takes four changes:
 3. A variant of `MailProvider` and `TransportKind` in `platform::config`. Recognize its name in `MAIL_TRANSPORT` parsing and add a match arm for the new `TransportKind` where `Config` constructs the mail transport.
 4. A line in `email_sender`, in `server/src/main.rs`.
 
-If the provider answers in a way the shared rule does not read, give it an `outcome` of its own, as `mailchimp.rs` does for Mailchimp's 200s. Anything that is not such an API is a new `EmailSender` adapter: for example, SES's own API, which needs AWS request signing.
+If the provider answers in a way the shared rule does not read, give it an `outcome` of its own, as `mailchimp.rs` does for Mailchimp's 200s. Anything that is not such an API is a new `EmailSender` adapter, as `SesEmailSender` (`src/ses.rs`) is for SES, whose requests the AWS SDK signs. It takes the rule for failures from `api.rs`, and its tests use `FakeApi`.

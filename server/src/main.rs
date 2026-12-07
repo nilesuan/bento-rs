@@ -31,7 +31,8 @@ use jobs_infrastructure::{PgJobQueue, RabbitJobQueue, SqsJobQueue};
 use kernel::{Actor, Clock, SystemClock};
 use notifications_domain::EmailSender;
 use notifications_infrastructure::{
-    ApiEmailSender, EmailApi, EmailApiSettings, LogEmailSender, SmtpEmailSender,
+    ApiEmailSender, EmailApi, EmailApiSettings, LogEmailSender, SesEmailSender, SesSettings,
+    SmtpEmailSender,
 };
 use platform::{
     config::{Config, FileStorage, JobQueueConfig, MailProvider, MailTransport},
@@ -206,7 +207,7 @@ async fn modules(
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     Modules::postgres(
         resources,
-        email_sender(config)?,
+        email_sender(config).await?,
         blob_store(config)?,
         job_queue(config, resources, clock.clone(), command.uses_job_queue()).await?,
         &settings,
@@ -266,13 +267,24 @@ async fn job_queue(
 
 /// How email leaves: `MAIL_TRANSPORT`. The notifications module sees only
 /// its `EmailSender` port, so choosing another changes nothing else.
-fn email_sender(config: &Config) -> anyhow::Result<Arc<dyn EmailSender>> {
+async fn email_sender(config: &Config) -> anyhow::Result<Arc<dyn EmailSender>> {
     let from = &config.mail.from;
     Ok(match &config.mail.transport {
         MailTransport::Smtp { url } => Arc::new(
             SmtpEmailSender::new(url, from)
                 .context("setting up email (MAIL_SMTP_URL, MAIL_FROM)")?,
         ),
+        MailTransport::Ses(ses) => {
+            let settings = SesSettings {
+                region: ses.region.clone(),
+                configuration_set: ses.configuration_set.clone(),
+            };
+            Arc::new(
+                SesEmailSender::from_env(settings, from)
+                    .await
+                    .context("setting up email through Amazon SES (MAIL_SES_REGION, MAIL_FROM)")?,
+            )
+        }
         MailTransport::Api(api) => {
             let settings = EmailApiSettings {
                 api: match &api.provider {

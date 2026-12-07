@@ -16,7 +16,7 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 
 /// A request the fake received.
 #[derive(Debug, Clone)]
-pub(super) struct Request {
+pub(crate) struct Request {
     pub method: String,
     pub path: String,
     headers: Vec<(String, String)>,
@@ -43,8 +43,9 @@ impl Request {
 
 struct Answer {
     status: u16,
+    /// Headers besides `content-type`, `content-length` and `connection`.
+    headers: Vec<(String, String)>,
     body: String,
-    location: Option<String>,
     /// Closes the connection after the start of the body.
     cut_short: bool,
 }
@@ -55,7 +56,7 @@ struct State {
 }
 
 /// An email provider's API on 127.0.0.1. It stops when dropped.
-pub(super) struct FakeApi {
+pub(crate) struct FakeApi {
     url: String,
     state: Arc<Mutex<State>>,
     server: JoinHandle<()>,
@@ -69,8 +70,8 @@ impl FakeApi {
         let state = Arc::new(Mutex::new(State {
             answer: Answer {
                 status: 200,
+                headers: Vec::new(),
                 body: "{}".to_owned(),
-                location: None,
                 cut_short: false,
             },
             requests: Vec::new(),
@@ -89,10 +90,19 @@ impl FakeApi {
 
     /// Answers every request with `status` and `body` from now on.
     pub fn answer(&self, status: u16, body: &str) {
+        self.answer_with_headers(status, &[], body);
+    }
+
+    /// Answers every request with `status`, `headers` and `body` from now
+    /// on.
+    pub fn answer_with_headers(&self, status: u16, headers: &[(&str, &str)], body: &str) {
         self.state().answer = Answer {
             status,
+            headers: headers
+                .iter()
+                .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+                .collect(),
             body: body.to_owned(),
-            location: None,
             cut_short: false,
         };
     }
@@ -102,20 +112,15 @@ impl FakeApi {
     pub fn answer_cut_short(&self, status: u16) {
         self.state().answer = Answer {
             status,
+            headers: Vec::new(),
             body: r#"[{"status": "sent", "message": "Queued"}]"#.to_owned(),
-            location: None,
             cut_short: true,
         };
     }
 
     /// Answers every request with a redirect to `url` from now on.
     pub fn redirect_to(&self, url: &str) {
-        self.state().answer = Answer {
-            status: 307,
-            body: String::new(),
-            location: Some(url.to_owned()),
-            cut_short: false,
-        };
+        self.answer_with_headers(307, &[("location", url)], "");
     }
 
     /// The requests received so far, oldest first.
@@ -151,18 +156,18 @@ async fn answer(mut stream: TcpStream, state: Arc<Mutex<State>>) {
         state.requests.push(request);
         let Answer {
             status,
+            headers,
             body,
-            location,
             cut_short,
         } = &state.answer;
         let reason = StatusCode::from_u16(*status)
             .ok()
             .and_then(|status| status.canonical_reason())
             .unwrap_or("Unknown");
-        let location = location
-            .as_ref()
-            .map(|url| format!("location: {url}\r\n"))
-            .unwrap_or_default();
+        let headers: String = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
         let sent = if *cut_short {
             &body[..body.len() / 2]
         } else {
@@ -170,7 +175,7 @@ async fn answer(mut stream: TcpStream, state: Arc<Mutex<State>>) {
         };
         format!(
             "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n\
-             content-length: {}\r\n{location}connection: close\r\n\r\n{sent}",
+             content-length: {}\r\n{headers}connection: close\r\n\r\n{sent}",
             body.len()
         )
     };

@@ -9,7 +9,7 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
   - over an API, a 4xx answer is final, except 408, 420, 425 and 429.
 
   Keep that rule the same for every sender.
-- **Another provider's API** is a variant of `EmailApi`, and a file in `infrastructure/src/api/`. Test it against `FakeApi` for each answer it can give, as the others are ([send email](../../docs/guides/send-email.md)).
+- **Another provider's API** is a variant of `EmailApi`, and a file in `infrastructure/src/api/`. Test it against `FakeApi` for each answer it can give, as the others are ([send email](../../docs/guides/send-email.md)). An API that needs a client of its own, as SES's needs the AWS SDK's signing, is a sender of its own, as `SesEmailSender` is (`src/ses.rs`, [ADR 0048](../../docs/adr/0048-amazon-ses-api.md)): it takes the rule for failures and the check of its endpoint from `api.rs`, reads its provider's answers as that provider writes them, and is tested against `FakeApi` the same way.
 - **An email's body is a secret** (rule 14), since it may carry a link with a token in it. `Email`'s `Debug` redacts it, and the outbox drops it once the email is sent or given up on. Never log it, not even from the `log` transport, which logs the recipient and the subject.
 - **Sent and failed emails are deleted** `MAIL_RETENTION_DAYS` after their last try, by `DeleteOldNotifications`; a pending one never is ([ADR 0039](../../docs/adr/0039-delete-rows-past-their-retention-period.md)).
 - **Each outbox row is read on its own.** A row that cannot be read is marked failed, with its reason, and the rest of the batch goes on; the outbox claims only the channels this build sends.
