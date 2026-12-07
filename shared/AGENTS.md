@@ -12,7 +12,7 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
   - A new setting is a field of `Config`, read once at startup. Give it a line and its default in `.env.example`, and a row in the [configuration table](../docs/architecture.md#configuration).
   - A setting that holds a secret shows `<redacted>` in `Debug` (rule 14).
   - Only `platform::telemetry` knows the vendors, OpenTelemetry and Sentry.
-  - `platform::database::record_change` and `list_changes` save and read a module's records of changes, in its own `<module>.changes` table.
+  - `platform::database::record_change` and `list_changes` save and read a module's records of changes, in its own `<module>.changes` table. The migration that creates the table gives it the trigger that refuses `UPDATE`, `DELETE` and `TRUNCATE`, and the module's `tests/postgres.rs` runs `platform::testing::changes_refuse_edits` on it ([ADR 0046](../docs/adr/0046-refuse-edits-to-records-of-changes.md)).
 - **`web`** holds what every module's API shares (rules 8 and 9):
   - the extractors `Json`, `Path`, `Query` and `Bytes`;
   - problem details, and GraphQL's errors;
