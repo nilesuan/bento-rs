@@ -98,7 +98,7 @@ DEBT-09's list, each checked against the code:
 
 No capacity has been agreed for debt. The proposal:
 - DEBT-07 before 0.1.0, since it is small; DEBT-02 is done in #21;
-- DEBT-01 in the next release, alongside the security work on the [roadmap](roadmap.md); DEBT-03 is done in #37, before 0.1.0, as decided on 2026-12-06;
+- DEBT-01 in the next release, alongside the security work on the [roadmap](roadmap.md); DEBT-03 is done in #37, before 0.1.0, as decided on 2026-12-05;
 - the rest when a project needs it.
 
 ## Closure

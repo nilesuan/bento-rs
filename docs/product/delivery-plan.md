@@ -68,7 +68,7 @@ Each pull request of the stack is based on the one before it, so each holds ever
 | 33 | #46 fix: a warning at each start with `MAIL_TRANSPORT=log`, which sends no email (KI-12) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
 | 34 | #41 CORS, off until a setting lists the allowed origins (KI-03) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
 | 35 | #40 every error answers in problem details | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
-| 36 | #35 docs: version numbers, the API's promise to clients, and the decisions of 2026-12-06 (ADRs 0036, 0037) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
+| 36 | #35 docs: version numbers, the API's promise to clients, and the decisions of 2026-12-05 (ADRs 0036, 0037) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
 | 37 | #37 deleting what the modules keep once its retention period has passed (KI-05, ADR 0039) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
 | 38 | #43 a record of who changed who may do what, and when (KI-15, ADR 0041) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
 | 39 | #39 fix: GraphQL gets only the values its `Int` can hold; five fields nullable | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
@@ -91,7 +91,7 @@ Each pull request of the stack is based on the one before it, so each holds ever
 | Milestone | Entry condition | Exit evidence | Target date or range | Decision owner |
 |---|---|---|---|---|
 | The stack is complete | Every requested capability has a pull request | #1 to #14, #16 and #17 open, each with CI passing | Reached on 2026-12-04. The fixes before 0.1.0 follow it | Maintainer |
-| The fixes decided on 2026-12-06 are merged | The maintainer's decisions on the known issues and the PRD's questions | #35 to #47 merged, each passing CI on `main` ([test report](test-report.md#ci-runs-on-main-since-the-stack)) | Reached on 2026-12-06 | Maintainer |
+| The fixes decided on 2026-12-05 are merged | The maintainer's decisions on the known issues and the PRD's questions | #35 to #47 merged, each passing CI on `main` ([test report](test-report.md#ci-runs-on-main-since-the-stack)) | Reached on 2026-12-06 | Maintainer |
 | Release 0.1.0 | The stack is reviewed and merged in order; the release gates below pass on `main` | A `v0.1.0` tag, a GitHub release and a dated section in the [changelog](../../CHANGELOG.md) | Not set | Maintainer |
 | The first project | 0.1.0 released | A repository created from the template that builds and passes CI | Not set | Maintainer |
 

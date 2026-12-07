@@ -25,7 +25,7 @@ The issues below were found in the candidate for 0.1.0, `c615b15` with #16 and #
 
 ## Known issues
 
-The maintainer decided on 2026-12-06 to fix KI-02, KI-03, KI-05 and KI-13 to KI-16 before 0.1.0 ([PRD](prd.md#open-questions-and-decision)). Each is fixed, KI-02 by #42, KI-03 by #41, KI-05 by #37, KI-13 by #38, KI-14 by #36, KI-15 by #43 and KI-16 by #47, and has its [closure evidence](#closure-evidence). Record a maintainer decision for KI-06 to KI-09 and KI-17 to KI-20 under [Risk decision](#risk-decision) before 0.1.0; each row keeps its proposed target until the decision is recorded. If a decision calls for a fix before 0.1.0, that fix also needs closure evidence.
+The maintainer decided on 2026-12-05 to fix KI-02, KI-03, KI-05 and KI-13 to KI-16 before 0.1.0 ([PRD](prd.md#open-questions-and-decision)). Each is fixed, KI-02 by #42, KI-03 by #41, KI-05 by #37, KI-13 by #38, KI-14 by #36, KI-15 by #43 and KI-16 by #47, and has its [closure evidence](#closure-evidence). Record a maintainer decision for KI-06 to KI-09 and KI-17 to KI-20 under [Risk decision](#risk-decision) before 0.1.0; each row keeps its proposed target until the decision is recorded. If a decision calls for a fix before 0.1.0, that fix also needs closure evidence.
 
 | ID | Symptom and affected users | Reproduction or evidence | Severity | Priority | Workaround | Owner | Target resolution |
 |---|---|---|---|---|---|---|---|
@@ -81,7 +81,7 @@ The maintainer decided on 2026-12-06 to fix KI-02, KI-03, KI-05 and KI-13 to KI-
   - Failed sign-ins show as 401 answers on the sign-in route, in the request metrics and traces; they are not logged as events of their own. Since #42, an attempt refused past a limit is an INFO event, `too many attempts: refused`, and a point of `identity.attempts.refused`, each with its flow alone ([observability plan](observability-plan.md)).
   - Sessions end when a refresh token is reused, while its row is kept: since #37, until `AUTH_TOKEN_RETENTION_DAYS` (30) after it expired.
 - **Proposed decision:** decide in an ADR whether the template ships a limit on the auth endpoints, before the first project faces the internet.
-- **Actual authorized decision and date:** the template ships a limit, before 0.1.0, as the maintainer asked on 2026-12-06 ([PRD](prd.md#open-questions-and-decision)). Done in #42: the identity use cases limit how often each flow is tried, per address and, where there is one, per email or user ([ADR 0038](../adr/0038-limit-attempts.md)).
+- **Actual authorized decision and date:** the template ships a limit, before 0.1.0, as the maintainer asked on 2026-12-05 ([PRD](prd.md#open-questions-and-decision)). Done in #42: the identity use cases limit how often each flow is tried, per address and, where there is one, per email or user ([ADR 0038](../adr/0038-limit-attempts.md)).
 - **Review or expiry:** none: fixed.
 - **Resolution owner and due date:** Maintainer, done.
 
@@ -97,7 +97,7 @@ KI-04 is fixed by #32: sent and failed emails keep no body. What follows is abou
   - leave both to each project.
 - **Mitigation and monitoring:** database access control. Reset links last an hour, and verification links 48 hours. Since #37, a sweep that deletes rows logs how many, by table, at INFO, and an ERROR, `deleting rows past their retention period failed`, with the module, when one module's sweep fails.
 - **Proposed decision:** a retention job in the next release. Until then, each project deletes rows on a schedule.
-- **Actual authorized decision and date:** the template deletes old rows on a schedule, before 0.1.0 rather than in the next release, as the maintainer asked on 2026-12-06 ([PRD](prd.md#open-questions-and-decision)). Done in #37: each module deletes what it keeps once its retention period has passed, by default 30 days for tokens and emails and 90 for dead jobs, periods that each project sets ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)).
+- **Actual authorized decision and date:** the template deletes old rows on a schedule, before 0.1.0 rather than in the next release, as the maintainer asked on 2026-12-05 ([PRD](prd.md#open-questions-and-decision)). Done in #37: each module deletes what it keeps once its retention period has passed, by default 30 days for tokens and emails and 90 for dead jobs, periods that each project sets ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)).
 - **Review or expiry:** none: fixed.
 - **Resolution owner and due date:** Maintainer, done.
 
@@ -134,7 +134,7 @@ KI-04 is fixed by #32: sent and failed emails keep no body. What follows is abou
   - fix KI-13 before 0.1.0, and the rest in later releases, as previously proposed.
 - **Mitigation and monitoring:** the workarounds in the table, until each fix merged; KI-14's still, where either release is from before #36.
 - **Proposed decision:** the earlier targets: KI-13 in the next release, KI-14 before the first project deploys, KI-15 and KI-16 later, KI-03 when a browser app on another origin needs it.
-- **Actual authorized decision and date:** fix all five before 0.1.0, as the maintainer asked on 2026-12-06 ([PRD](prd.md#open-questions-and-decision)). KI-03 is fixed by #41, KI-13 by #38, KI-14 by #36, KI-15 by #43 and KI-16 by #47 ([closure evidence](#closure-evidence)). CORS stays off until a setting lists the allowed origins.
+- **Actual authorized decision and date:** fix all five before 0.1.0, as the maintainer asked on 2026-12-05 ([PRD](prd.md#open-questions-and-decision)). KI-03 is fixed by #41, KI-13 by #38, KI-14 by #36, KI-15 by #43 and KI-16 by #47 ([closure evidence](#closure-evidence)). CORS stays off until a setting lists the allowed origins.
 - **Review or expiry:** none: all five fixed.
 - **Resolution owner and due date:** Maintainer, done.
 
