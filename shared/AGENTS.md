@@ -5,9 +5,9 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 - **`kernel`** holds what every module needs, with no I/O, framework or async runtime (rule 2):
   - `Actor`, `AppError`, `Clock`, pages, and `kernel::urn`;
   - `Change`: the record of a change to who may do what, which access and identity save with each such change ([ADR 0041](../docs/adr/0041-record-changes-to-who-may-do-what.md)); `kernel::testing::TracedChanges` catches the events that log them, for tests;
-  - the ports `Authorizer`, `FeatureFlags` and `Jobs`, and `UserEraser`, which each module with users' data implements.
+  - the ports `Authorizer`, `FeatureFlags` and `Jobs`; `UserEraser`, which each module with users' data implements; and `ChangeRecords`, which each module that records changes implements, for the audit module's one list, merged with `PageRequest::merge` ([ADR 0047](../docs/adr/0047-one-list-of-every-modules-changes.md)).
 
-  Each of those ports has a fake in `kernel::testing` (`FakeAuthorizer`, `FakeFeatures`, `FakeJobs`, `FakeUserEraser`) for use-case tests: change the fake with the port. What only two modules share is a contract and a bridge instead (rule 3).
+  Each of those ports has a fake in `kernel::testing` (`FakeAuthorizer`, `FakeFeatures`, `FakeJobs`, `FakeUserEraser`, `FakeChangeRecords`) for use-case tests: change the fake with the port. What only two modules share is a contract and a bridge instead (rule 3).
 - **`platform`** holds what touches the outside world: configuration, telemetry, databases and caches.
   - A new setting is a field of `Config`, read once at startup. Give it a line and its default in `.env.example`, and a row in the [configuration table](../docs/architecture.md#configuration).
   - A setting that holds a secret shows `<redacted>` in `Debug` (rule 14).

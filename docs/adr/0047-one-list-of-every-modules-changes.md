@@ -1,0 +1,35 @@
+# 0047. Give admins every module's records of changes in one list
+
+- Status: accepted
+- Date: 2026-12-08
+- Amends [0041](0041-record-changes-to-who-may-do-what.md)
+
+## Context
+
+Since [ADR 0041](0041-record-changes-to-who-may-do-what.md), access and identity each record who changed what callers may do, and when, in their own schema, and each serves its own list: `GET /api/v1/access/changes` and `GET /api/v1/identity/changes`. ADR 0041 chose no merged list: "merging would make `server` read two modules' data for one answer, and a client that wants one merges the two by `changedAt`."
+
+On 2026-12-08 the maintainer asked for audit logs for admins. They chose one list of every module's records, read through what each module offers, with each module's own list kept. More modules are to record changes: users, features and jobs next. A client that merges by `changedAt` has to keep a cursor for each module and read from each in turn. One list answers "who did what, and when" in one read, with one cursor.
+
+Ways to merge:
+
+- **In `server`.** `server` holds no rule, and merging pages is one.
+- **A bridge per module.** This is rule 3's way: the module that merges declares a port, each module that records offers a contract, and a bridge joins each pair. Every bridge would only delegate, and each module that starts recording would need a contract crate and a bridge.
+- **A copy of every record in one table**, carried there by an outbox and a job. ADR 0041 rejected an audit module that the others call. The copy would lag behind the change, could fail apart from it, and would be a second copy to keep from edits ([ADR 0046](0046-refuse-edits-to-records-of-changes.md)).
+- **A port in the kernel that each module that records changes implements**, as `UserEraser` is ([ADR 0042](0042-erase-a-user-in-every-module.md)): it is what every such module offers, and `server` collects them.
+
+## Decision
+
+- **`kernel::ChangeRecords`** lists a module's records with a filter and a page, as the module's own list does. Access and identity implement it in their application layers, over their `ChangeLog`, and offer it as `change_records()`. It asks the authorizer nothing: a call between modules carries no actor, and the module that calls it has already authorized its caller.
+- **An `audit` module that holds no data.** Its domain declares `audit:ListChanges` on `urn:bento::audit:change/*`. It has one use case, `ListChanges`, with its REST route and GraphQL field. It has no contracts, no infrastructure and no schema.
+- **The use case authorizes first.** It then refuses a cursor that no page gave, whichever modules there are. It reads the page from each module with the same filter and cursor, and merges them with `PageRequest::merge`. Every list is in the same order, time then id, and ids are version 7 UUIDs, unique across modules. So a cursor of the merged list is a cursor of each module's list, and each module's page holds every one of its records that the merged page holds. A module that cannot answer fails the list, and the logged error names the module.
+- **It is served at `GET /api/v1/audit/changes`**, with `actor`, `principal`, `resource`, `limit`, `after` and `before`, and as `auditChanges`, like the modules' own lists. Only `AdministratorAccess` allows `audit:ListChanges` out of the box.
+- **`server` lists the modules** in `Modules::wire`: access, and identity while this server keeps the accounts. Behind an identity provider, identity is left out, as its own list then answers `identity.provider_managed`.
+- **The modules' own lists stay**, behind their own actions, for a project that lets someone read one module's records but not the others'.
+
+## Consequences
+
+- An admin reads every change in one list, a page at a time, with one cursor.
+- A page reads one record more than it holds from each module, so its cost grows with the number of modules that record changes. Each read uses the module's index on its filter, then `(changed_at, id)`.
+- A module that starts recording changes implements `ChangeRecords` and is added to the list in `server`. Nothing else changes.
+- A module that does not answer fails the whole list, as its own list fails too. The other modules' own lists still answer.
+- The records stay where ADR 0041 put them: in each module's schema, written in the change's transaction, and the database refuses edits to them (ADR 0046).

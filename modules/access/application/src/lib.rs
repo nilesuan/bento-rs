@@ -40,7 +40,7 @@ use access_domain::{
     Catalog, ChangeLog, GroupRepository, KnownPrincipals, PolicyRepository, PolicySource,
     RoleRepository,
 };
-use kernel::{Authorizer, Clock};
+use kernel::{Authorizer, ChangeRecords, Clock};
 
 pub use add_group_member::AddGroupMember;
 pub use assign_group_role::AssignGroupRole;
@@ -130,6 +130,12 @@ pub struct AccessUseCases {
 }
 
 impl AccessUseCases {
+    /// The module's records of changes, for the audit module's one list of
+    /// every module's (ADR 0047).
+    pub fn change_records(&self) -> Arc<dyn ChangeRecords> {
+        self.list_changes.records()
+    }
+
     /// `catalog` holds what every module declared about itself: the names
     /// policies may use, and the policies that ship with the code.
     pub fn new(ports: AccessPorts, catalog: Catalog) -> Self {

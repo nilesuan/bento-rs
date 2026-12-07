@@ -100,6 +100,19 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
   A project made from an earlier commit copies `server/src/health.rs`, and turns on tokio's `test-util` for the tests of `server` alone, which stop the clock: `tokio = { workspace = true, features = ["test-util"] }` under `[dev-dependencies]` in `server/Cargo.toml`. It copies the changes to `server/src/lib.rs` (`mod health`, and the exports `Health`, `Heartbeat`, `Running`, `JOB_STALL` and `notification_heartbeat`), `server/src/main.rs`, `server/src/app.rs`, `server/src/jobs.rs`, `server/src/worker.rs`, `shared/platform/src/config.rs`, `shared/platform/src/telemetry.rs`, and `server/tests/api/support.rs`, whose `TestApp` builds `App` with its `health`; to `modules/notifications/application/src/deliver_due.rs`: the public `LEASE`, `RETURN_TIMEOUT` and `execute_until`, with the `give_back` it calls, and `Notification` in its import from `notifications_domain`; and to `modules/jobs/infrastructure/src/lib.rs` (`CLAIM_BUDGET`), and to `sqs.rs` and `rabbitmq.rs` beside it. It copies the `Dockerfile`, and the `build-args` of both workflows. It raises `terminationGracePeriodSeconds` above the longest wait in stopping, plus 20 seconds: the delay plus `APP_REQUEST_TIMEOUT_SECS` for `serve`; and for the workers, in `work` and in `serve` while it runs them, 35 seconds for the email in hand and the longest job's timeout ([run the image](docs/guides/run-the-image.md#3-run-it-in-kubernetes)). It sets `APP_HEALTH_PORT`, with probes, on its workers.
 
+- **One list of every module's records of changes, for admins** (#56, [ADR 0047](docs/adr/0047-one-list-of-every-modules-changes.md)): `GET /api/v1/audit/changes` and the `auditChanges` query list the records that access and identity keep (#43) together, the newest first. They take the filters of each module's own list (`actor`, `principal`, `resource`) and its pages, with one cursor for both modules. They ask for the new action `audit:ListChanges`, which only `AdministratorAccess` allows out of the box. Behind an identity provider, the list holds access's records alone. Each module's own list stays as it was.
+  - A new module, `audit`, merges the lists. It holds no data: it has no schema, no migrations and no settings.
+  - Each module offers its records through a new kernel port, `ChangeRecords`, from `change_records()` on its use cases, and `server` lists the modules in `Modules::wire`. When a module cannot answer, the list fails with 500, and the log names the module.
+  - `PageRequest::merge` joins pages read from several lists in the same order into one page, whose cursors work for each list.
+
+  A project made from an earlier commit copies:
+  - `modules/audit`, with its three crates in the root `Cargo.toml` and in `server/Cargo.toml`;
+  - in `shared/kernel`: `ChangeRecords` (`audit.rs`, exported from `lib.rs`), `PageRequest::merge` (`page.rs`) and `FakeChangeRecords` (`testing.rs`);
+  - `ListChanges::records()` and `change_records()`, in the application layers of access and identity;
+  - in `server`: the audit use cases and their sources in `src/modules.rs`, its router in `src/app.rs`, and `AuditQuery` in `src/graphql.rs`. Then it regenerates `schema.graphql`.
+
+  A project whose own policies allow `access:ListChanges` or `identity:ListChanges` allows `audit:ListChanges` beside them, if those callers should read the one list.
+
 ### Changed
 
 - **Instructions for agents, by folder** (#29, [ADR 0031](docs/adr/0031-instructions-per-folder.md)):

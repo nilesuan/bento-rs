@@ -1,5 +1,6 @@
 use access_api::{AccessMutation, AccessQuery};
 use async_graphql::{BatchRequest, EmptySubscription, MergedObject, Schema};
+use audit_api::AuditQuery;
 use features_api::{FeaturesMutation, FeaturesQuery};
 use files_api::{FilesMutation, FilesQuery};
 use identity_api::{IdentityMutation, IdentityQuery};
@@ -20,6 +21,7 @@ pub struct Query(
     AccessQuery,
     IdentityQuery,
     JobsQuery,
+    AuditQuery,
 );
 
 /// The GraphQL `Mutation` root: each module contributes its own fields.
@@ -74,6 +76,7 @@ pub fn build_schema(modules: &Modules) -> AppSchema {
             AccessQuery::new(modules.access.clone()),
             IdentityQuery::new(modules.identity.clone()),
             JobsQuery::new(modules.jobs.clone()),
+            AuditQuery::new(modules.audit.clone()),
         ),
         Mutation(
             IdentityMutation::new(modules.identity.clone()),

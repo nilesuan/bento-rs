@@ -6,14 +6,17 @@
 //! it, which action, on which resource, and when. It writes the record in
 //! the transaction of the change, in its own schema, so that neither exists
 //! without the other; nothing ever updates or deletes one. Admins read them
-//! a page at a time, newest first, narrowed by a [`ChangeFilter`].
+//! a page at a time, newest first, narrowed by a [`ChangeFilter`]: each
+//! module's own, or every module's in one list, which the audit module
+//! merges from each module's [`ChangeRecords`] (ADR 0047).
 
 use std::fmt;
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::{Action, Actor, TimeAndId};
+use crate::{Action, Actor, AppError, Page, PageRequest, TimeAndId};
 
 /// Who made a change: the actor of the request, without its address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -195,6 +198,26 @@ impl ChangeFilter {
                 change.resource == resource || change.related.as_deref() == Some(resource)
             })
     }
+}
+
+/// A module's records of changes, as the admins' one list of every
+/// module's reads them (ADR 0047). Each module that records changes
+/// implements it in its application layer, over its own records, and
+/// `server` gives every implementation to the audit module, which merges
+/// their pages with [`PageRequest::merge`].
+///
+/// It takes no actor: the audit module has asked the authorizer whether
+/// its caller may list every module's changes, and a call between modules
+/// carries none.
+#[async_trait]
+pub trait ChangeRecords: Send + Sync {
+    /// The module's records that `filter` lists, the newest first: the page
+    /// that `page` asks for, as the module's own list would return it.
+    async fn list_changes(
+        &self,
+        filter: &ChangeFilter,
+        page: &PageRequest,
+    ) -> Result<Page<Change>, AppError>;
 }
 
 #[cfg(test)]

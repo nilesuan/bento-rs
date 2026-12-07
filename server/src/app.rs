@@ -75,6 +75,7 @@ impl App {
             .merge(identity_api::router(self.modules.identity.clone()))
             .merge(users_api::router(self.modules.users.clone()))
             .merge(access_api::router(self.modules.access.clone()))
+            .merge(audit_api::router(self.modules.audit.clone()))
             .merge(orders_api::router(self.modules.orders.clone()))
             .merge(files_api::router(
                 self.modules.files.clone(),

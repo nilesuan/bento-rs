@@ -1,6 +1,7 @@
 //! The records of who changed what callers may do, and when (ADR 0041), end
-//! to end: the access module's and the identity module's, over REST and
-//! GraphQL, for admins only.
+//! to end: the access module's and the identity module's, and the audit
+//! module's one list of both (ADR 0047), over REST and GraphQL, for admins
+//! only.
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -360,4 +361,154 @@ async fn admins_read_changes_over_graphql_too() {
         assert_eq!(error["extensions"]["code"], "FORBIDDEN", "{refused}");
         assert_eq!(error["extensions"]["reason"], "authorization.denied");
     }
+}
+
+/// The action of each record of a page.
+fn actions(items: &Value) -> Vec<String> {
+    records(items)
+        .into_iter()
+        .map(|(_, _, action, _, _)| action)
+        .collect()
+}
+
+#[tokio::test]
+async fn admins_read_every_modules_changes_in_one_list_over_rest() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let given = app
+        .put_as(&admin, &format!("/api/v1/users/{}/roles/support", ada.id))
+        .await;
+    assert_eq!(given.status, StatusCode::NO_CONTENT, "{given:?}");
+    let created = app
+        .post_as(
+            &admin,
+            "/api/v1/service-accounts",
+            json!({ "name": "etl", "description": "" }),
+        )
+        .await;
+    let id = created.body["id"].as_str().expect("an id").to_owned();
+    let secret = app
+        .post_as(
+            &admin,
+            &format!("/api/v1/service-accounts/{id}/secrets"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(secret.status, StatusCode::CREATED, "{secret:?}");
+    let taken = app
+        .delete_as(&admin, &format!("/api/v1/users/{}/roles/support", ada.id))
+        .await;
+    assert_eq!(taken.status, StatusCode::NO_CONTENT, "{taken:?}");
+
+    let mine = format!("/api/v1/audit/changes?actor={}", admin.id);
+    let all = app.get_as(&admin, &mine).await;
+    assert_eq!(all.status, StatusCode::OK, "{all:?}");
+    let newest_first = [
+        "access:RevokeRole",
+        "identity:CreateClientSecret",
+        "identity:CreateServiceAccount",
+        "access:AssignRole",
+    ];
+    assert_eq!(actions(&all.body["items"]), newest_first);
+
+    // A page at a time, across both modules, with one cursor.
+    let mut walked = Vec::new();
+    let mut page = app.get_as(&admin, &format!("{mine}&limit=1")).await;
+    loop {
+        walked.extend(actions(&page.body["items"]));
+        let Some(next) = page.body["nextCursor"].as_str().map(ToOwned::to_owned) else {
+            break;
+        };
+        page = app
+            .get_as(&admin, &format!("{mine}&limit=1&after={next}"))
+            .await;
+    }
+    assert_eq!(walked, newest_first);
+
+    let account = format!("urn:bento::identity:service-account/{id}");
+    let about_it = app
+        .get_as(&admin, &format!("/api/v1/audit/changes?resource={account}"))
+        .await;
+    assert_eq!(
+        actions(&about_it.body["items"]),
+        [
+            "identity:CreateClientSecret",
+            "identity:CreateServiceAccount"
+        ]
+    );
+
+    for (caller, status) in [
+        (Some(&ada), StatusCode::FORBIDDEN),
+        (None, StatusCode::UNAUTHORIZED),
+    ] {
+        let refused = match caller {
+            Some(user) => app.get_as(user, "/api/v1/audit/changes").await,
+            None => app.get("/api/v1/audit/changes").await,
+        };
+        assert_eq!(refused.status, status, "{refused:?}");
+    }
+    let bad = app
+        .get_as(&admin, "/api/v1/audit/changes?after=not-a-cursor")
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad:?}");
+    assert_eq!(bad.body["code"], "page.invalid_cursor");
+}
+
+#[tokio::test]
+async fn admins_read_every_modules_changes_in_one_list_over_graphql_too() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    app.graphql_as(
+        &admin,
+        "mutation($id: UUID!) { assignRole(userId: $id, role: \"support\") }",
+        json!({ "id": ada.id }),
+    )
+    .await;
+    app.graphql_as(
+        &admin,
+        "mutation { createServiceAccount(input: { name: \"etl\", description: \"\" }) { id } }",
+        json!({}),
+    )
+    .await;
+    let query = "query($actor: UUID, $after: String) {
+        auditChanges(actor: $actor, first: 1, after: $after) {
+            edges { node { actorKind actorId action } }
+            pageInfo { hasNextPage endCursor }
+        }
+    }";
+
+    let first = app
+        .graphql_as(&admin, query, json!({ "actor": admin.id }))
+        .await;
+    assert_eq!(first["errors"], Value::Null, "{first}");
+    let page = &first["data"]["auditChanges"];
+    assert_eq!(
+        page["edges"][0]["node"],
+        json!({
+            "actorKind": "USER",
+            "actorId": admin.id,
+            "action": "identity:CreateServiceAccount",
+        })
+    );
+    assert_eq!(page["pageInfo"]["hasNextPage"], true, "{first}");
+    let second = app
+        .graphql_as(
+            &admin,
+            query,
+            json!({ "actor": admin.id, "after": page["pageInfo"]["endCursor"] }),
+        )
+        .await;
+    let page = &second["data"]["auditChanges"];
+    assert_eq!(
+        page["edges"][0]["node"]["action"], "access:AssignRole",
+        "{second}"
+    );
+    assert_eq!(page["pageInfo"]["hasNextPage"], false, "{second}");
+
+    let refused = app.graphql_as(&ada, query, json!({})).await;
+    let error = &refused["errors"][0];
+    assert_eq!(error["extensions"]["code"], "FORBIDDEN", "{refused}");
+    assert_eq!(error["extensions"]["reason"], "authorization.denied");
 }

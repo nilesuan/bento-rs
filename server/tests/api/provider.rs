@@ -60,6 +60,33 @@ async fn its_users_are_users_like_any_other() {
 }
 
 #[tokio::test]
+async fn behind_a_provider_the_one_list_of_changes_holds_access_records() {
+    let provider = FakeProvider::start().await;
+    let app = TestApp::with_provider(&provider).await;
+    let ada = user(&provider, "ada");
+    let me = app.get_as(&ada, "/api/v1/users/me").await;
+    let id = Uuid::parse_str(me.body["id"].as_str().expect("an id")).expect("a UUID");
+    app.give_role(id, "admin").await;
+
+    let changes = app.get_as(&ada, "/api/v1/audit/changes").await;
+
+    assert_eq!(changes.status, StatusCode::OK, "{changes:?}");
+    let items = changes.body["items"].as_array().expect("items");
+    assert!(!items.is_empty(), "{changes:?}");
+    assert!(
+        items.iter().all(|change| change["action"]
+            .as_str()
+            .is_some_and(|action| action.starts_with("access:"))),
+        "identity keeps no records behind a provider: {changes:?}"
+    );
+    let identity = app.get_as(&ada, "/api/v1/identity/changes").await;
+    assert_eq!(
+        identity.body["code"], "identity.provider_managed",
+        "{identity:?}"
+    );
+}
+
+#[tokio::test]
 async fn the_account_flows_are_the_providers() {
     let provider = FakeProvider::start().await;
     let app = TestApp::with_provider(&provider).await;

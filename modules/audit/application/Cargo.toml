@@ -1,0 +1,22 @@
+[package]
+name = "audit-application"
+description = "Audit use cases: every module's records of changes in one list, the newest first, merged from what each module offers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kernel.workspace = true
+audit-domain.workspace = true
+
+[dev-dependencies]
+kernel = { workspace = true, features = ["testing"] }
+chrono.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

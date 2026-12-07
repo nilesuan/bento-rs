@@ -8,7 +8,7 @@ This file holds what applies everywhere. A folder with rules of its own has an A
 
 bento-rs is a boilerplate for Rust APIs: a **modular monolith** shipped as one binary (`bento`), made of **clean-architecture modules**, serving **REST and GraphQL** from the same use cases.
 
-- `identity`, `access`, `features`, `notifications`, `files` and `jobs` are building blocks that projects keep: authentication, authorization, feature flags, email, uploads and background jobs.
+- `identity`, `access`, `features`, `notifications`, `files`, `jobs` and `audit` are building blocks that projects keep: authentication, authorization, feature flags, email, uploads, background jobs and an audit log.
 - `users` and `orders` are examples that show every pattern, including ownership and policies with conditions. New projects keep and extend `users`, and replace `orders` with their own modules.
 
 Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tracing, OpenTelemetry (OTLP) and Sentry.
@@ -25,7 +25,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Test everything, including Postgres, S3, SQS, RabbitMQ and Redis | `docker compose up -d`, then `DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace -- --include-ignored` |
 | Lint, exactly as CI does on `main` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Format | `cargo fmt --all` |
-| Architecture check (also part of `cargo test`) | `cargo xtask architecture` |
+| Architecture check | `cargo xtask architecture` |
 | Check new migrations against the rules, as CI does | `cargo xtask migrations` (`--base <branch>` if it does not merge into `main`) |
 | Update the GraphQL schema snapshot | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` |
 | Make `.env`, once | `cp .env.example .env && echo "AUTH_JWT_SECRET=$(openssl rand -base64 48)" >> .env` |
@@ -45,7 +45,7 @@ CI runs the same commands and rejects any failure: on a pull request, only for t
 | `modules/identity/` | Authentication: sessions, tokens and their revocation, service accounts, identity providers | [modules/identity/AGENTS.md](modules/identity/AGENTS.md) |
 | `modules/access/` | Authorization: policies, roles, groups, resource names; implements `Authorizer` | [modules/access/AGENTS.md](modules/access/AGENTS.md) |
 | `modules/notifications/` | Email: an outbox, delivered over SMTP or a provider's API | [modules/notifications/AGENTS.md](modules/notifications/AGENTS.md) |
-| `modules/features/`, `files/`, `jobs/` | Feature flags, uploads, background jobs | modules/AGENTS.md |
+| `modules/features/`, `files/`, `jobs/`, `audit/` | Feature flags, uploads, background jobs, the audit log | modules/AGENTS.md |
 | `modules/users/`, `orders/` | The examples: extend `users`, replace `orders` | modules/AGENTS.md |
 | `xtask/` | The checks, and what CI runs for a change | [xtask/AGENTS.md](xtask/AGENTS.md) |
 | `docs/` | Architecture, conventions, testing, guides, decision records; `docs/product/`, the product's documents | [docs/AGENTS.md](docs/AGENTS.md) |
@@ -74,7 +74,7 @@ The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), `ca
 
 ## Configure, without code
 
-Settings, with no change to the code, connect [an identity provider](docs/guides/use-an-identity-provider.md) (Firebase, Auth0, Cognito, Entra ID, Okta, Keycloak), [an email provider](docs/guides/send-email.md), [a telemetry backend](docs/guides/observability.md), or [more than one instance](docs/guides/run-the-image.md#3-run-it-in-kubernetes). Another program calls the API as a [service account](docs/guides/call-the-api-from-another-service.md).
+Settings connect [an identity provider](docs/guides/use-an-identity-provider.md) (Firebase, Auth0, Cognito, Entra ID, Okta, Keycloak), [an email provider](docs/guides/send-email.md), [a telemetry backend](docs/guides/observability.md), or [more than one instance](docs/guides/run-the-image.md#3-run-it-in-kubernetes). Another program calls the API as a [service account](docs/guides/call-the-api-from-another-service.md).
 
 ## Add a dependency
 

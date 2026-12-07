@@ -57,7 +57,7 @@ use identity_domain::{
     OneTimeTokenRepository, PasswordHasher, PrincipalGrants, RefreshTokenRepository, RevokedTokens,
     ServiceAccountRepository, UserAccounts,
 };
-use kernel::{AppError, Authorizer, Clock};
+use kernel::{AppError, Authorizer, ChangeRecords, Clock};
 
 pub use attempts::{AttemptLimits, FlowLimits};
 pub use authenticate::Authenticate;
@@ -187,6 +187,16 @@ impl IdentityUseCases {
     /// accounts, since this server then issues no tokens.
     pub fn delete_expired_tokens(&self) -> Option<&DeleteExpiredTokens> {
         self.delete_expired_tokens.as_ref()
+    }
+
+    /// The module's records of changes, for the audit module's one list of
+    /// every module's (ADR 0047). `None` when an identity provider keeps
+    /// the accounts, as the module's own list then answers
+    /// `identity.provider_managed`.
+    pub fn change_records(&self) -> Option<Arc<dyn ChangeRecords>> {
+        self.service_accounts
+            .as_ref()
+            .map(|use_cases| use_cases.list_changes.records())
     }
 }
 

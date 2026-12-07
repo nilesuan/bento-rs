@@ -883,6 +883,13 @@ type Query {
 	you may read.
 	"""
 	deadJob(id: UUID!): DeadJob
+	"""
+	Who changed what in every module that records changes, and when:
+	one list, the newest first, a page at a time, made by `actor`, given
+	to or taken from `principal`, or on or linking `resource`, when
+	given. Needs `audit:ListChanges`.
+	"""
+	auditChanges(actor: UUID, principal: UUID, resource: String, first: Int, after: String, last: Int, before: String): ChangeConnection!
 }
 
 """

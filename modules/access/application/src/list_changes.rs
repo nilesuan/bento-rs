@@ -4,7 +4,8 @@ use access_domain::{
     ChangeLog,
     authorization::{ALL_CHANGES, LIST_CHANGES},
 };
-use kernel::{Actor, AppError, Authorizer, Change, ChangeFilter, Page, PageRequest};
+use async_trait::async_trait;
+use kernel::{Actor, AppError, Authorizer, Change, ChangeFilter, ChangeRecords, Page, PageRequest};
 
 /// Who changed policies, roles and groups, and what principals hold, and
 /// when: the records of the module's changes, the newest first, a page at a
@@ -35,6 +36,28 @@ impl ListChanges {
             .authorize(actor, &LIST_CHANGES.on(ALL_CHANGES))
             .await?;
         self.changes.list(filter, page).await
+    }
+
+    /// The module's records, for the admins' one list of every module's
+    /// (ADR 0047): `server` gives them to the audit module, which asks the
+    /// authorizer itself.
+    pub fn records(&self) -> Arc<dyn ChangeRecords> {
+        Arc::new(Records(self.changes.clone()))
+    }
+}
+
+/// The module's records, as the audit module reads them. They ask no one:
+/// a call between modules carries no actor.
+struct Records(Arc<dyn ChangeLog>);
+
+#[async_trait]
+impl ChangeRecords for Records {
+    async fn list_changes(
+        &self,
+        filter: &ChangeFilter,
+        page: &PageRequest,
+    ) -> Result<Page<Change>, AppError> {
+        self.0.list(filter, page.clone()).await
     }
 }
 
@@ -523,5 +546,34 @@ mod tests {
             .map(|(action, ..)| action)
             .collect();
         assert_eq!(own, ["access:AssignRole", "access:AddGroupMember"]);
+    }
+
+    #[tokio::test]
+    async fn the_audit_module_reads_the_records_that_admins_list() {
+        let harness = Harness::new().await;
+        let admin = harness.user_with(&["admin"]).await;
+        harness
+            .use_cases
+            .put_role
+            .execute(&admin, "billing", "")
+            .await
+            .unwrap();
+        let page = PageRequest::first(100).unwrap();
+        let listed = harness
+            .use_cases
+            .list_changes
+            .execute(&admin, &ChangeFilter::default(), page.clone())
+            .await
+            .unwrap();
+
+        let read = harness
+            .use_cases
+            .change_records()
+            .list_changes(&ChangeFilter::default(), &page)
+            .await
+            .unwrap();
+
+        assert!(!listed.items().is_empty());
+        assert_eq!(read, listed);
     }
 }

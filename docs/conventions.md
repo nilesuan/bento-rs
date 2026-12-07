@@ -75,6 +75,7 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
   - **Index:** the filter's columns, then the time, then the id: `(owner_id, created_at, id)`.
 - REST returns `Json(PageDto::new(page))`, with `limit`, `after` and `before` in its query. GraphQL returns `Connection<String, Dto>`, from `web::connection(page)`, with `first`, `after`, `last` and `before`.
 - A list in another order needs a key of its own: a type that implements `CursorKey` (the trait's documentation has an example), unique for each item (end it with the id), with a kind that no other key uses. `push_page` writes the condition for `TimeAndId` only, so the adapter writes its key's, in the same shape.
+- A list made of other lists, such as the audit module's of every module's records of changes, reads a page from each with the same `PageRequest`, and joins them with `page.merge(pages, sort_key)` ([ADR 0047](adr/0047-one-list-of-every-modules-changes.md)). Every list must be in the order of that key, with keys unique across all of them. The merged page's cursor is then a cursor of each list.
 
 ## Jobs
 
