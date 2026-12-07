@@ -41,3 +41,4 @@ Ways to merge:
 - A module that does not answer fails the whole list, as its own list fails too. The other modules' own lists still answer.
 - The records stay where ADR 0041 put them: in each module's schema, written in the change's transaction, and the database refuses edits to them (ADR 0046).
 - `audit:ListChanges` is new, so an instance of an earlier release, during the rollout or after a rollback, refuses to create or update a policy that names it (`access.invalid_policy`). It still applies the policy as stored, and warns at start that the policy is stale. A project puts such a statement in a policy of its own, so that its other policies can still be changed there.
+- The one list asks only for `audit:ListChanges`. A caller that a policy allows `*`, but denies a module's own list, reads that module's records in the one list, unless it is denied `audit:ListChanges` too. No other action pattern covers another module's actions.

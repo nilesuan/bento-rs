@@ -119,7 +119,9 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 <!-- /coderabbit-ai-generated:v1 -->
 
-  Put that statement in a policy of its own. An instance of an earlier release, during the rollout or after a rollback, declares no `audit:ListChanges`. It refuses to create or update a policy that names it (`access.invalid_policy`), so any other statement in that policy could not be changed there. It still applies the policy as stored, and warns at start that the policy is stale: leave the policy as it is.
+  A project whose policies allow `*` to callers that they deny `access:ListChanges` or `identity:ListChanges` must deny those callers `audit:ListChanges` too. The one list asks only for `audit:ListChanges`, so they would read those records there.
+
+  Put a statement that names `audit:ListChanges` in a policy of its own. An instance of an earlier release, during the rollout or after a rollback, declares no `audit:ListChanges`. It refuses to create or update a policy that names it (`access.invalid_policy`), so any other statement in that policy could not be changed there. It still applies the policy as stored, and warns at start that the policy is stale: leave the policy as it is.
 
 ### Changed
 
