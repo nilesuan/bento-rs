@@ -136,12 +136,12 @@ The [settings](../guides/observability.md#settings) are checked at startup by [c
 | Data | In telemetry? | Where, or how it is kept out |
 |---|---|---|
 | Passwords and tokens | No | Hashed, and redacted in `Debug`. Only the `x-request-id` header is recorded; `url.path` has no query |
-| Email bodies, with their links | No | Email types leave the body out of `Debug`, and since #32 the `log` transport logs `to` and `subject` only |
+| Email bodies, with their links | No | Email types leave the body out of `Debug`, and since #32 the `log` transport logs `to` and `subject` only. The AWS SDK, which would log each email sent through SES at `TRACE`, records nothing past `DEBUG` (#NUM) |
 | Connection strings and keys | No | `Endpoint`, `BuiltinAuthConfig`, `MailTransport`, `MailApiConfig`, `EmailApiSettings` and `SentryConfig` redact them in `Debug`. A bad OTLP header, `SENTRY_DSN` or `JOBS_RABBITMQ_URL` is reported by name only |
 | User ids | Yes | `url.path` (`/api/v1/users/{id}`); `user_id` and `by` in two `INFO` events, `actor.id` and `principal.id` in `change recorded`, and `user.id` and `by` in the erasure's events; not the query filters (`ownerId`, `customerId`). Sentry gets event fields, not span fields |
 | Email addresses | Rarely | `to` with `MAIL_TRANSPORT=log`; error `details`. `bento grant-role` prints its address to stdout |
 | The caller's address and headers | No | Not recorded; Sentry's `send_default_pii` is off |
-| File names and contents; job payloads | No | Names travel in the query string. Payloads stay in the queue and `jobs.dead_jobs`; a `job.invalid_payload` error can quote a value |
+| File names and contents; job payloads | No | Names travel in the query string. Payloads stay in the queue and `jobs.dead_jobs`; a `job.invalid_payload` error can quote a value. The AWS SDK, which would log the jobs on SQS at `TRACE`, records nothing past `DEBUG` (#NUM) |
 | Error details | Yes | `details` is the cause's full `Debug`; a Postgres constraint error can quote row values |
 | SQL | Slow statements | `db.statement`, with placeholders, without bound values |
 | A caller's `baggage` | Stored with jobs | While traces are exported, unless `OTEL_PROPAGATORS=tracecontext` |
@@ -163,7 +163,7 @@ None ships, there is no catalogue, and the template provisions nothing in the lo
 |---|---|---|---|---|---|
 | Request span and metric | named after the route, continuing the caller's trace, without the query; a 5xx is an error; series by route | unit tests ([observability.rs], [telemetry.rs]) | CI | PASS | CI run |
 | Jobs and deliveries | each try a trace linked to the one that queued it; tries and deliveries counted by outcome | unit tests ([jobs.rs], [enqueue_job.rs], [worker.rs]) | CI | PASS | CI run |
-| Logs and Sentry | log records in their trace; the exporters' crates on stdout only; `ERROR` events as issues | unit tests ([telemetry.rs]) | CI | PASS | CI run |
+| Logs and Sentry | log records in their trace; the exporters' crates on stdout only; nothing of the AWS SDK's past `DEBUG`, whatever `RUST_LOG` says; `ERROR` events as issues | unit tests ([telemetry.rs]) | CI | PASS | CI run |
 | Settings and redaction | bad OTLP settings stop the server; secrets stay out of `Debug` | unit tests ([config.rs], redaction tests) | CI | PASS | CI run |
 | The binary exports | the three signals over OTLP | [server/tests/telemetry.rs](../../server/tests/telemetry.rs) | CI | PASS | CI run |
 | Real backends: otel-lgtm at this revision, the named backends, Sentry | the signals arrive, jobs included | the guide's [steps](../guides/observability.md#try-it-on-your-machine) and settings | local; each service | NOT RUN | pull request 10 reports a manual otel-lgtm run before jobs existed; no output kept |
