@@ -2,20 +2,14 @@
 
 These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules apply here too.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:6e856a24af0a82cce37fe5581ab376b2e6d01f30356093e6541b3562832612d4 -->
-
 | File | When it runs | What it does |
 | --- | --- | --- |
 | `workflows/commit.yml` | On each push to a branch other than `main`, and from `ci.yml` | Asks `cargo xtask affected` what the branch can affect since it left `main`. Then it checks that without services: format, lint, the tests that need no service, the migrations, unused dependencies (cargo-machete), the workflows (actionlint and shellcheck) and the docs ([what CI runs](../docs/testing.md#what-ci-runs)) |
 | `workflows/pull-request.yml` | On each pull request, and from `ci.yml` | Runs the integration tests the change calls for, with only their services, started from `docker-compose.yml`. When the dependencies or the toolchain change, it also checks the minimum Rust version. When those or the image's recipe change, it builds the image, starts its binary and scans it |
 | `workflows/ci.yml` | On each push to `main`, and from Run workflow | Calls both of the others, on everything ([ADR 0045](../docs/adr/0045-test-in-tiers.md)) |
 | `actionlint.yaml` | With the Workflow lint job | actionlint's settings: each finding it ignores, with the reason |
-| `workflows/release.yml` | On a `v*` tag | Checks that push CI in `ci.yml` passed on the tag's commit of `main`, and that no migration of an earlier release changed, then publishes the image to the GitHub Container Registry, scanned and signed, with an SBOM and provenance ([run the image](../docs/guides/run-the-image.md)) |
+| `workflows/release.yml` | On a `v*` tag | Checks that the push run of `ci.yml` passed on the tag's commit of `main`, and that no migration of an earlier release changed, then publishes the image to the GitHub Container Registry, scanned and signed, with an SBOM and provenance ([run the image](../docs/guides/run-the-image.md)) |
 | `dependabot.yml` | Weekly | Proposes new digests for the base images, and new commits for the actions |
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 - **Never push a tag, or run the release workflow, unless the maintainer asks.** What it publishes is public, and its signature stays in Sigstore's public log for good.
 - **Pin every action by commit**, with its version in a comment: `uses: actions/checkout@<sha> # v7.0.1`. `dtolnay/rust-toolchain` is the one exception, as the root's AGENTS.md says: it has branches, not versions, so it is named `@stable` in jobs that ship nothing, or by commit where a job needs one toolchain ([ADR 0030](../docs/adr/0030-pin-scan-and-sign-the-image.md)).

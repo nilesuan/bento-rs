@@ -76,13 +76,7 @@ The tests run in the packages that the change reaches and that hold them, with o
 
 **Branch protection requires** every job of `commit.yml` and of `pull-request.yml`, the "What changed" of each included: a skipped job counts as passed, so a failure there must block.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:4b42bb792fad396b28ee8b5efb0f8b8dc86ab2517af66fb668b25659e79a80be -->
-
-**A release publishes only a commit that `ci.yml` checked whole.** Before it builds anything, [`release.yml`](../../.github/workflows/release.yml) requires successful push CI for the exact commit on `main`, waits for it if it is still going, and checks that migrations held by earlier release tags are unchanged. A version tag must point to a commit on `main`. To try a release from a commit outside `main`, run `ci.yml` on that branch first.
-
-<!-- /coderabbit-ai-generated:v1 -->
+**A release publishes only a commit that `ci.yml` checked whole.** Before it builds anything, [`release.yml`](../../.github/workflows/release.yml) looks for the run of `ci.yml` that passed on the commit's push to `main`, and waits for one that is still going: a run started by hand has no push to compare the migrations with. A version tag's commit must also be on `main`. Run workflow on another branch, to try a release, takes any run of `ci.yml` on its commit: Run workflow on `ci.yml` there first.
 
 **The docs are built with `--document-private-items`.** They are for those who work on the code, so the workspace allows `rustdoc::private_intra_doc_links`: a link to a private item leads somewhere in those docs.
 
@@ -100,20 +94,14 @@ The tests run in the packages that the change reaches and that hold them, with o
   | `kernel`'s code | Every adapter's tests, with the five services |
   | `Cargo.lock`, the toolchain or a workflow | Everything, the image included |
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:5a52979f7741a458bc8714416a8934aedcfc5e616367c6a1d73b64b556b7bd7d -->
-
 - **`main` is where everything runs,** and the only place where some things run. A pull request does not run:
   - the binary's tests, for a change to a module;
   - the image and the minimum Rust version, for a change to code alone, such as code that needs a newer Rust;
   - a test whose file and integration it leaves alone, which its change can still break in a way no rule follows, such as a file the code reads at run time.
 
-  These fail on `main`, after the merge, and are fixed there or reverted. Run workflow runs `ci.yml` on a branch before it merges. Before it builds anything, the release workflow checks that the tag points to a commit on `main` whose push run passed ([procedure](../product/build-and-deployment.md#deployment-procedure)).
+  These fail on `main`, after the merge, and are fixed there or reverted. Run workflow runs `ci.yml` on a branch before it merges. A release waits for the run of its commit's push to `main`, which the release workflow checks before it builds anything ([procedure](../product/build-and-deployment.md#deployment-procedure)).
 - **A pull request from a fork runs only `pull-request.yml`.** No push to this repository runs `commit.yml` for it, so branch protection waits. Pushing its commits to a branch of this repository runs those checks on the same commits. It also runs the workflows as those commits define them, with this repository's token and secrets: the permissions that the workflows here declare do not bind one that the commits replace. So a maintainer pushes them only after reading the change, its workflows first.
-- **The checks of each push run on the branch, not on its merge.** The one workflow ran them on a pull request's merge into `main`, as `pull-request.yml` still runs its own. Branch protection does not require a branch to be up to date with `main` before it merges, so a branch that `main` has moved past can pass them and break `main` in a way that git does not flag, such as a call to a function that `main` renamed. That fails on `main`, after the merge. A migration is the case that `main`'s lint of every migration would not see: a branch that changes a migration of the pull request below it, which merged after the branch's checks ran. So a push to `main` compares migrations with the tip before the push and fails on that edit or when it cannot find the tip. A manual run checks all migrations and compares with `origin/main` on a feature branch; on `main` or a tag it has no push history to compare. The push CI requirement prevents a manual pass from bypassing the check for merged migrations, including ones that have not shipped. A release also compares its migrations with those of every earlier release tag. Requiring branches to be up to date closes the gap, since each branch is then pushed again with `main` in it, at the cost of updating every open branch after each merge. That is the maintainer's choice. It stays off, as before: branch protection was set to the eleven checks on 2026-12-07 with `strict: false`.
-
-<!-- /coderabbit-ai-generated:v1 -->
+- **The checks of each push run on the branch, not on its merge.** The one workflow ran them on a pull request's merge into `main`, as `pull-request.yml` still runs its own. Branch protection does not require a branch to be up to date with `main` before it merges, so a branch that `main` has moved past can pass them and break `main` in a way that git does not flag, such as a call to a function that `main` renamed. That fails on `main`, after the merge. A migration is the case that `main`'s lint of every migration would not see: a branch that changes a migration of the pull request below it, which merged after the branch's checks ran. So a push to `main` also compares its migrations with `main` before the push, and fails on that edit, and a release counts only that push's run, not one started by hand, which has no push to compare with. A release also compares its migrations with those of every earlier release, and refuses one that changed. Requiring branches to be up to date closes the gap, since each branch is then pushed again with `main` in it, at the cost of updating every open branch after each merge. That is the maintainer's choice. It stays off, as before: branch protection was set to the eleven checks on 2026-12-07 with `strict: false`.
 - **Required checks change names.** "Test (with Postgres, S3, SQS, RabbitMQ and Redis)" is gone, and "Tests without services", "Integration tests", "What the pull request changes", "Unused dependencies", "Workflow lint" and "Doc warnings" are new. Branch protection must name them before a pull request can merge with the new workflows.
 - **CI starts the services that developers start.** `docker compose` reads `docker-compose.yml`, so its images, ports and settings are those of CI. Each service has a health check, which `docker compose up --wait` waits for, and a test of xtask checks that each service an integration needs has one.
 - **A new integration has four steps.** Add its service to `docker-compose.yml`, with a health check, add it to `xtask/src/integrations.rs`, name its adapter's file after it, and put its tests in a module named after it, ignored with its reason.

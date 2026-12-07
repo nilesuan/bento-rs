@@ -29,10 +29,6 @@ The local commands are in the [README](../../README.md) and [testing](../testing
 
 **Jobs.** `$PACKAGES` is `--workspace` when the run checks everything, or `-p` for each affected package. From `ci.yml`, each job runs, on everything:
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:a6cfaac0ea682c3cca0489916edd0caa989dcc8de565a6622773f3ff08faa50d -->
-
 | Workflow | CI job | Runs when | Command | Gate |
 |---|---|---|---|---|
 | Commit | What changed | Always | `cargo xtask affected --base origin/main`, or `--all` from `ci.yml` | Sets `$PACKAGES` |
@@ -50,11 +46,9 @@ The local commands are in the [README](../../README.md) and [testing](../testing
 - With `--locked`, CI fails if `Cargo.lock` would change. Since #28, the base images and the Dockerfile's frontend are pinned by digest, and the actions by commit, except dtolnay/rust-toolchain, which has no versions. Dependabot proposes updates. The Rust toolchain of CI's checks still floats.
 - Every job's token can only read. The image scan checks the crates compiled into the binary, not the others, and neither licences nor vulnerabilities below high ([RISK-05](risks.md)). A release adds the SBOM and the signature.
 - From 2026-12-05, branch protection on `main` required the six jobs of the one workflow, What changed among them, since a skipped job counts as passed ([RISK-09](risks.md)). Since 2026-12-07, it requires the eleven jobs of `commit.yml` and `pull-request.yml` instead, both What changed jobs among them. It asks for no approval, and an admin can pass it only deliberately, with `gh pr merge --admin`.
-- The release's evidence comes from a run that checks everything: push CI on `main`. Run workflow can qualify a branch trial for a commit outside `main`.
+- The release's evidence comes from a run that checks everything: the run of the push to `main`, or, to try another branch, Run workflow on it.
 - A pull request from a fork runs only `pull-request.yml`: no push to this repository runs `commit.yml` for it, so branch protection waits until its commits are pushed to a branch here. That push runs the workflows as those commits define them, with this repository's token and secrets, so the maintainer reads the change, its workflows first, before pushing it.
 - The checks of each push run on the branch, not on its merge into `main`, and branch protection does not require a branch to be up to date before it merges (`strict: false`, read on 2026-12-07). A clash with what `main` gained since the branch left it, which git does not flag, fails on `main` after the merge ([ADR 0045](../adr/0045-test-in-tiers.md#consequences)).
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 **The image** has two Debian 13 stages (since #18; Debian 12 until [KI-01](known-issues.md) was fixed). The build stage, on `rust:1-slim-trixie` pinned by digest, runs `cargo auditable build --release --locked --package server`, which writes the list of the binary's crates into it, for scanners and the SBOM. The run stage, on `gcr.io/distroless/base-nossl-debian13:nonroot` since #33 (`cc-debian13` before), has no shell and no OpenSSL, runs as user 65532, and holds the binary, the build stage's libgcc, and an empty `/data/files` ([ADR 0035](../adr/0035-image-without-openssl.md)). The image sets `APP_HOST=0.0.0.0`, `APP_PORT=8080`, `APP_SHUTDOWN_DELAY_SECS=5`, `LOG_FORMAT=json` and `FILES_LOCAL_DIR=/data/files`. Its build takes the build argument `GIT_COMMIT`, which CI and the release workflow set to the commit they build, and which the binary reports as its commit ([ADR 0044](../adr/0044-drain-probe-workers-and-name-the-commit.md)). Its entrypoint is the binary, in exec form, with no arguments: it serves by default, and receives SIGTERM as PID 1. It holds no `.env` and no secret, and declares no `HEALTHCHECK`. Its size is Not measured.
 
@@ -76,14 +70,10 @@ To scale the workers apart, set `APP_RUN_WORKERS=false` on C-SERVE, and run C-WO
 
 **Procedure**, for Docker. NOT RUN: nothing is deployed, though CI covers part of steps 5 and 6. The [runbook](runbook.md) adds checks.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:c4446896e4c63c6f47128b85eff4cd8f1ebc0b242dcd486daed24be122f2f2ec -->
-
 | Step | Action | Expected | Stop if |
 |---|---|---|---|
 | 1. Qualify | On a commit of `main` whose run of `ci.yml`, which checks everything, passed: `gh run list --workflow ci.yml --commit <new> --branch main --event push --json conclusion --jq '.[].conclusion'`. A pull request leaves the image, the minimum Rust version and some tests to that run, and the release workflow checks for it too ([ADR 0045](../adr/0045-test-in-tiers.md#consequences)). Read the changelog, and run `git diff --name-status <deployed>..<new> -- 'modules/*/infrastructure/migrations/*'` | `success`, and only `A` lines | No run yet, or one that did not succeed: wait for it, or fix `main`. An `M` or `D` line, or a migration that the running release cannot work with |
-| 2. Build | Tag the commit `vX.Y.Z` and push the tag: [`release.yml`](../../.github/workflows/release.yml) checks that the commit is on `main`, that no migration of an earlier release changed, and that push CI from `ci.yml` passed on it, waiting for the push run if it is still going, then builds the image, starts its binary once, scans, publishes and signs it. A project that publishes without the workflow does each of its steps: `docker build --build-arg GIT_COMMIT="$(git rev-parse HEAD)" -t <image> .`, `docker run --rm <image> no-such-command`, which must fail with the binary's own "unknown command" error, `grype <image> --only-fixed --fail-on high`, push it, then `cosign sign --key cosign.key <image>@<digest>` on the pushed digest | A signed digest ([run the image](../guides/run-the-image.md#1-check-the-image)); record it | The commit is not on `main`, a migration of an earlier release changed, or no push run of `ci.yml` passed on it; the binary does not start, the scan fails, or the signature does not verify |
+| 2. Build | Tag the commit `vX.Y.Z` and push the tag: [`release.yml`](../../.github/workflows/release.yml) checks that the commit is on `main`, that no migration of an earlier release changed, and that the run of `ci.yml` for its push passed, waiting for one that is still going, then builds the image, starts its binary once, scans, publishes and signs it. A project that publishes without the workflow does each of its steps: `docker build --build-arg GIT_COMMIT="$(git rev-parse HEAD)" -t <image> .`, `docker run --rm <image> no-such-command`, which must fail with the binary's own "unknown command" error, `grype <image> --only-fixed --fail-on high`, push it, then `cosign sign --key cosign.key <image>@<digest>` on the pushed digest | A signed digest ([run the image](../guides/run-the-image.md#1-check-the-image)); record it | The commit is not on `main`, a migration of an earlier release changed, or the run of its push did not pass; the binary does not start, the scan fails, or the signature does not verify |
 | 3. Configure | Set the [configuration](#configuration-and-data-changes) | | |
 | 4. Back up | Take a backup, or note a restore point, of every database the migrations change: `DATABASE_URL`'s, and each module's own (`<MODULE>_DATABASE_URL`) | | Migrations, and a database with no restore point |
 | 5. Migrate | `docker run --rm --env-file <env file> <image> migrate` | "migrations applied", and exit status 0 | Exit status 1: the error names the module |
@@ -92,9 +82,7 @@ To scale the workers apart, set `APP_RUN_WORKERS=false` on C-SERVE, and run C-WO
 | 8. First admin | Once: `docker run --rm --env-file <env file> <image> grant-role admin@example.com admin` | "admin@example.com has the admin role, from their next request." | "no user has the email" (RB-02) |
 | 9. Verify | RB-03 | No new errors, dead jobs or failed emails | Roll back or fix forward |
 
-**A tag that the workflow refuses** publishes nothing. Run the workflow again once push CI from `ci.yml` has passed on the commit: `gh run rerun <run id>`. To give the tag up instead, delete it, `git push origin --delete vX.Y.Z`: while it exists, the line's tag, `X.Y`, stays where it is when a lower patch of the line publishes, since it moves only to the newest tag of the line, published or not. If one did, point `X.Y` at the newest patch of the line that published, unless it names that one already, and while no release of the line is queued or running (`gh run list --workflow release.yml`): `docker buildx imagetools inspect <image>:X.Y` prints the digest it names, and `docker buildx imagetools create --tag <image>:X.Y <image>:<that version>` moves it. That digest is the one already signed.
-
-<!-- /coderabbit-ai-generated:v1 -->
+**A tag that the workflow refuses** publishes nothing. Run the workflow again once the run of `ci.yml` for the commit's push has passed: `gh run rerun <run id>`. To give the tag up instead, delete it, `git push origin --delete vX.Y.Z`: while it exists, the line's tag, `X.Y`, stays where it is when a lower patch of the line publishes, since it moves only to the newest tag of the line, published or not. If one did, point `X.Y` at the newest patch of the line that published, unless it names that one already, and while no release of the line is queued or running (`gh run list --workflow release.yml`): `docker buildx imagetools inspect <image>:X.Y` prints the digest it names, and `docker buildx imagetools create --tag <image>:X.Y <image>:<that version>` moves it. That digest is the one already signed.
 
 Where processes migrate at start, leave out step 5, and roll out step 6 with `DATABASE_RUN_MIGRATIONS=true` instead: the first instance migrates, and the others wait for its lock. RB-01 checks the versions afterwards.
 

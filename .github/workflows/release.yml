@@ -10,11 +10,10 @@ name: Release image
 #
 # It publishes only a commit that ci.yml checked whole, since a pull
 # request leaves the image, the minimum Rust version and some tests to that
-# run (ADR 0045): a run of ci.yml must have passed on it, and a version
-# tag's commit must be on the default branch. Commits on the default branch
-# need a successful push run there. To try a branch, Run workflow on ci.yml
-# there first. No migration that an earlier release holds may have changed
-# (ADR 0027).
+# run (ADR 0045): on a commit of the default branch, the run of its push
+# must have passed, and a version tag's commit must be on that branch. To
+# try another branch, Run workflow on ci.yml there first. No migration that
+# an earlier release holds may have changed (ADR 0027).
 
 on:
   push:
@@ -71,10 +70,12 @@ jobs:
             exit 1
           fi
           echo "No migration of an earlier release changed"
-      # A run of ci.yml that is still going is waited for. One that failed,
-      # or none at all, stops the release before it builds anything: fix
-      # the commit's run, then run this again. For a branch trial off the
-      # default branch, Run workflow on ci.yml can start a qualifying run.
+      # A commit of the default branch counts only the run of its push: one
+      # started by hand has no push to compare the migrations with. A
+      # commit of another branch, to try a release, counts any run. A run
+      # that is still going is waited for. One that failed, or none at all,
+      # stops the release before it builds anything: re-run it, or fix the
+      # commit, then run this again.
       - name: Check that ci.yml passed on the commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -85,7 +86,6 @@ jobs:
           run_filter=()
           required_run="run of ci.yml"
           if [ "$on" = identical ] || [ "$on" = ahead ]; then
-            # Only push CI has the old default branch tip for migrations.
             run_filter=(--branch "$DEFAULT_BRANCH" --event push)
             required_run="push run of ci.yml on $DEFAULT_BRANCH"
           elif [ "$GITHUB_REF_TYPE" = tag ] || [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
@@ -93,7 +93,7 @@ jobs:
             exit 1
           fi
           runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
-            "${run_filter[@]}" --limit 100 --json databaseId,status,conclusion,url)
+            ${run_filter[@]+"${run_filter[@]}"} --limit 100 --json databaseId,status,conclusion,url)
           passed=$(jq -r '[.[] | select(.conclusion == "success")][0].url // empty' <<< "$runs")
           if [ -n "$passed" ]; then
             echo "ci.yml passed on $GITHUB_SHA: $passed"
@@ -101,7 +101,7 @@ jobs:
           fi
           going=$(jq -r '[.[] | select(.status != "completed")][0].databaseId // empty' <<< "$runs")
           if [ -z "$going" ]; then
-            echo "::error::No $required_run passed for $GITHUB_SHA. Fix the qualifying CI run, then run this again."
+            echo "::error::No $required_run passed on $GITHUB_SHA. Re-run it, or fix the commit, then run this again"
             exit 1
           fi
           echo "Waiting for run $going of ci.yml on $GITHUB_SHA"

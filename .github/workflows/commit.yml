@@ -161,26 +161,28 @@ jobs:
             # default branch.
             cargo --locked xtask migrations --base "origin/$DEFAULT_BRANCH"
           else
-            # A run of ci.yml: every migration, plus history when available.
+            # A run of ci.yml: every migration, and the history.
             cargo --locked xtask migrations --all
             if [ "$EVENT" = push ]; then
               # A push to the default branch, compared with the branch
               # before the push: a migration that merged after a pull
               # request's checks ran, and that the pull request changed,
-              # fails here (ADR 0045).
-              if [ -z "$BEFORE" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-                echo "::error::Cannot check merged migrations without the previous $DEFAULT_BRANCH tip"
-                exit 1
+              # fails here (ADR 0045). The push that creates the branch,
+              # as a repository made from this template does, has nothing
+              # before it: its `before` is all zeros. One that the clone
+              # does not hold, after a rewrite, fails.
+              if [[ "$BEFORE" =~ [^0] ]]; then
+                cargo --locked xtask migrations --base "$BEFORE"
               fi
-              cargo --locked xtask migrations --base "$BEFORE"
             elif [ "$GITHUB_REF_TYPE" = branch ] && [ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]; then
               # Started by hand on another branch, it is compared as each
               # push of that branch is.
               cargo --locked xtask migrations --base "origin/$DEFAULT_BRANCH"
             fi
             # Started by hand on the default branch or a tag, it has no
-            # push to compare with. For a commit on the default branch,
-            # release.yml requires push CI as well as checking earlier tags.
+            # push to compare with, so a release takes only a push run for
+            # a commit of the default branch, and compares its migrations
+            # with those of every earlier release (release.yml).
           fi
 
   # A dependency that a crate declares and its code never uses, which
