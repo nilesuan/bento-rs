@@ -31,14 +31,14 @@ The local commands are in the [README](../../README.md) and [testing](../testing
 
 <!-- coderabbit-ai-generated:v1 -->
 
-<!-- coderabbit-ai-generated-section:v1:46065947df241f3c55908c17849a3e5d10d7bf9ecd78ec20c7c0b560ad9bacfe -->
+<!-- coderabbit-ai-generated-section:v1:a6cfaac0ea682c3cca0489916edd0caa989dcc8de565a6622773f3ff08faa50d -->
 
 | Workflow | CI job | Runs when | Command | Gate |
 |---|---|---|---|---|
 | Commit | What changed | Always | `cargo xtask affected --base origin/main`, or `--all` from `ci.yml` | Sets `$PACKAGES` |
 | Commit | Format and lint | A package is affected | `cargo fmt --all --check`, then `cargo clippy $PACKAGES --all-targets --locked -- -D warnings` | No format change and no warning |
 | Commit | Tests without services | A package is affected | `cargo test $PACKAGES --locked`, then `cargo xtask integrations --check $PACKAGES --locked` | Every test of the selected packages that needs no service passes, and each ignored test is in a module named after its integration and ignored for its reason |
-| Commit | Migrations | A package is affected | `cargo xtask migrations --base origin/main`, plus `--all` from `ci.yml`. On `main`, the comparison uses the tip before the push, or the first parent for a manual run | No merged migration changes, and each new one follows the [rules](../guides/change-the-database-schema.md) |
+| Commit | Migrations | A package is affected | `cargo xtask migrations --base origin/main`; from `ci.yml`, `--all`, and on a push to `main` `--base` the commit before the push | No merged migration changes, and each new one follows the [rules](../guides/change-the-database-schema.md) |
 | Commit | Unused dependencies | A package is affected | `cargo-machete` 0.10.1, installed by `taiki-e/install-action`, which checks the release's hash | No crate declares a dependency that its code does not use |
 | Commit | Workflow lint | Always | actionlint 1.7.12, from its image pinned by digest, with shellcheck | No finding, but the one [`.github/actionlint.yaml`](../../.github/actionlint.yaml) ignores, with its reason |
 | Commit | Doc warnings | A package is affected | `cargo doc $PACKAGES --no-deps --document-private-items --locked`, with `RUSTDOCFLAGS=-D warnings` | No warning in the docs, private items included |
@@ -78,12 +78,12 @@ To scale the workers apart, set `APP_RUN_WORKERS=false` on C-SERVE, and run C-WO
 
 <!-- coderabbit-ai-generated:v1 -->
 
-<!-- coderabbit-ai-generated-section:v1:3aa374af8fbcb3912cde75595b2c74d982e4afbdc7a6f48647937b1750f13f6f -->
+<!-- coderabbit-ai-generated-section:v1:c4446896e4c63c6f47128b85eff4cd8f1ebc0b242dcd486daed24be122f2f2ec -->
 
 | Step | Action | Expected | Stop if |
 |---|---|---|---|
 | 1. Qualify | On a commit of `main` whose run of `ci.yml`, which checks everything, passed: `gh run list --workflow ci.yml --commit <new> --branch main --event push --json conclusion --jq '.[].conclusion'`. A pull request leaves the image, the minimum Rust version and some tests to that run, and the release workflow checks for it too ([ADR 0045](../adr/0045-test-in-tiers.md#consequences)). Read the changelog, and run `git diff --name-status <deployed>..<new> -- 'modules/*/infrastructure/migrations/*'` | `success`, and only `A` lines | No run yet, or one that did not succeed: wait for it, or fix `main`. An `M` or `D` line, or a migration that the running release cannot work with |
-| 2. Build | Tag the commit `vX.Y.Z` and push the tag: [`release.yml`](../../.github/workflows/release.yml) checks that the commit is on `main` and that push CI from `ci.yml` passed on it, waiting for the push run if it is still going, then builds the image, starts its binary once, scans, publishes and signs it. A project that publishes without the workflow does each of its steps: `docker build --build-arg GIT_COMMIT="$(git rev-parse HEAD)" -t <image> .`, `docker run --rm <image> no-such-command`, which must fail with the binary's own "unknown command" error, `grype <image> --only-fixed --fail-on high`, push it, then `cosign sign --key cosign.key <image>@<digest>` on the pushed digest | A signed digest ([run the image](../guides/run-the-image.md#1-check-the-image)); record it | The commit is not on `main`, or no push run of `ci.yml` passed on it; the binary does not start, the scan fails, or the signature does not verify |
+| 2. Build | Tag the commit `vX.Y.Z` and push the tag: [`release.yml`](../../.github/workflows/release.yml) checks that the commit is on `main`, that no migration of an earlier release changed, and that push CI from `ci.yml` passed on it, waiting for the push run if it is still going, then builds the image, starts its binary once, scans, publishes and signs it. A project that publishes without the workflow does each of its steps: `docker build --build-arg GIT_COMMIT="$(git rev-parse HEAD)" -t <image> .`, `docker run --rm <image> no-such-command`, which must fail with the binary's own "unknown command" error, `grype <image> --only-fixed --fail-on high`, push it, then `cosign sign --key cosign.key <image>@<digest>` on the pushed digest | A signed digest ([run the image](../guides/run-the-image.md#1-check-the-image)); record it | The commit is not on `main`, a migration of an earlier release changed, or no push run of `ci.yml` passed on it; the binary does not start, the scan fails, or the signature does not verify |
 | 3. Configure | Set the [configuration](#configuration-and-data-changes) | | |
 | 4. Back up | Take a backup, or note a restore point, of every database the migrations change: `DATABASE_URL`'s, and each module's own (`<MODULE>_DATABASE_URL`) | | Migrations, and a database with no restore point |
 | 5. Migrate | `docker run --rm --env-file <env file> <image> migrate` | "migrations applied", and exit status 0 | Exit status 1: the error names the module |
