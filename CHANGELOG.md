@@ -229,6 +229,8 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 - **A failed upload's clean-up is retried** (#50): when an upload's record is not saved and removing its content fails too, the upload queues a `files:DeleteContent` job, which removes the content, tried again while the store does not answer. Before, it only logged the key, and no record names that content, so nothing would find it again. A project made from an earlier commit passes `jobs` to `UploadFile::new` in `modules/files/application/src/lib.rs`, and copies `UploadFile` in `modules/files/application/src/upload_file.rs`.
 
+- **A notifications test no longer fails where the database's clock runs ahead** (#71): `an_unreadable_row_is_set_aside_and_the_rest_are_claimed` wrote its broken row as due at the database's `now()`, then claimed due rows with the test's clock. So it failed in most runs where Postgres's clock ran a few milliseconds ahead, as Docker Desktop's can. It now writes the row with the test's clock. A project made from an earlier commit copies the test, in `modules/notifications/infrastructure/tests/postgres.rs`.
+
 ### Required action
 
 None: this is the first release. To start a project, create a repository from the template and follow the [new project guide](docs/guides/new-project.md).
