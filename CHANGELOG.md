@@ -111,7 +111,13 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - `ListChanges::records()` and `change_records()`, in the application layers of access and identity;
   - in `server`: in `src/modules.rs`, the audit use cases, their sources, and `audit_domain::authorization::MODULE_ACCESS` in `catalog()`, without which access refuses any policy that names `audit:ListChanges`; its router in `src/app.rs`; and `AuditQuery` in `src/graphql.rs`. Then it regenerates `schema.graphql`.
 
-  A project whose own policies allow `access:ListChanges` or `identity:ListChanges` to callers who should read the one list allows them `audit:ListChanges` too, on `urn:bento::audit:change/*`. A statement whose resource is `urn:bento::access:change/*` or `urn:bento::identity:change/*` does not cover it, so the new action takes a statement of its own.
+  <!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0732f1a9490ef568355aceb8592b9857d5d4cbae81db1549d021a7847116f61e -->
+
+  A project whose own policies allow `access:ListChanges` or `identity:ListChanges` to callers who should read the one list must also allow them `audit:ListChanges` on `urn:bento::audit:change/*`. A statement whose resource is `urn:bento::access:change/*` or `urn:bento::identity:change/*` does not cover the audit resource. You can grant the audit action and resource in a separate statement.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Changed
 
