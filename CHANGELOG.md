@@ -102,6 +102,14 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 ### Changed
 
+- **CI checks in three tiers: each push, each pull request, and `main`** (#PRNUM, [ADR 0045](docs/adr/0045-test-in-tiers.md), which amends [ADR 0022](docs/adr/0022-check-what-a-change-affects.md)):
+  - each push to a branch checks what needs no service, for the packages the branch can affect since it left `main`: format and lint, the tests, the migrations, and three new checks, unused dependencies (cargo-machete), the workflows (actionlint, with shellcheck) and the docs, private items included, with warnings as errors (`commit.yml`);
+  - a pull request runs only the integration tests its change calls for, with only their services, started from `docker-compose.yml`: a change to the RabbitMQ adapter starts RabbitMQ and runs its 19 tests. It checks the minimum Rust version and the image only when a manifest, `Cargo.lock`, the toolchain, the Dockerfile or `.dockerignore` changes (`pull-request.yml`);
+  - each push to `main` runs both, on everything (`ci.yml`), so what a pull request leaves out, such as the binary's tests for a change to a module, fails there;
+  - `cargo xtask affected` chooses the integration tests too, and prints the commands that run them locally. `cargo xtask integrations` lists the integrations, and `--check` checks that each ignored test is in a module named after its integration, which is how a pull request selects it.
+
+  A project made from an earlier commit copies the three workflows and `.github/actionlint.yaml`, `xtask/src/integrations.rs`, and the changes to `xtask/src/affected.rs`, `xtask/src/lib.rs`, `xtask/src/main.rs` and `xtask/tests/`. It lists its own adapters' files in `INTEGRATIONS`, puts each test that needs a service in a module named after its integration, with a reason that starts as the integration's does (`cargo xtask integrations --check` names those that are not), and adds `[workspace.lints.rustdoc]` with `private_intra_doc_links = "allow"` to the root `Cargo.toml`. Its branch protection then requires the eleven new jobs in place of the six.
+
 - **Instructions for agents, by folder** (#29, [ADR 0031](docs/adr/0031-instructions-per-folder.md)):
   - the root's AGENTS.md keeps what applies everywhere, and went from 32 KB, near the 32 KiB that Codex reads, to 16 KB;
   - nine folders have an AGENTS.md of their own: `modules/`, which holds the recipes for work in a module, `modules/identity/`, `modules/access/`, `modules/notifications/`, `server/`, `shared/`, `xtask/`, `docs/` and `.github/`. A CLAUDE.md beside each imports it, so that Claude Code loads it;

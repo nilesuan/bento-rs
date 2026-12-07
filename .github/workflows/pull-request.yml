@@ -2,9 +2,10 @@ name: Pull request
 
 # What a pull request adds to the checks of each push (commit.yml): the
 # tests that need a service, for the integrations its change calls for, with
-# their services alone; and, when it changes the lockfile, the toolchain or
-# the image's recipe, the build on the minimum Rust version and the Docker
-# image. A push to main runs all of them, on everything (ci.yml). ADR 0045.
+# their services alone; and, when it changes the dependencies (a manifest or
+# the lockfile), the toolchain or the image's recipe, the build on the
+# minimum Rust version and the Docker image. A push to main runs all of
+# them, on everything (ci.yml). ADR 0045.
 on:
   pull_request:
   workflow_call:
@@ -150,9 +151,9 @@ jobs:
           cargo +"$MSRV" check "${packages[@]}" --all-targets --locked
 
   # The image holds one binary, with every module in it (ADR 0001). A pull
-  # request builds it when what it is made from changes: the lockfile, the
-  # toolchain, the Dockerfile or .dockerignore. The run on main builds it
-  # for every change.
+  # request builds it when what its crates and packages come from changes: a
+  # manifest, the lockfile, the toolchain, the Dockerfile or .dockerignore.
+  # The run on main builds it for every change.
   docker:
     name: Docker image
     needs: changes

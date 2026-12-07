@@ -1,0 +1,110 @@
+# 0045. Check each push without services, a pull request with the services its change touches, and `main` with everything
+
+- Status: accepted
+- Date: 2026-12-08
+
+## Context
+
+Since [0022](0022-check-what-a-change-affects.md), a pull request checks only the packages its change can affect. Each job ran on every change that affected a package:
+- the tests ran with all five services started, Postgres, S3Mock, ElasticMQ, RabbitMQ and Valkey, and the ignored tests included;
+- the minimum Rust version was checked;
+- the image was built and scanned whenever `server` was built from changed code, as it is from any module's code.
+
+A push to a branch checked nothing until it had a pull request. On `main`, run 47630629181 (commit `43f813c`) took:
+
+| Job | Time |
+| --- | --- |
+| What changed | 16 s |
+| Format and lint | 49 s |
+| Migrations | 10 s |
+| Minimum Rust version | 35 s |
+| Test, with the five services | 2 min 33 s |
+| Docker image | 7 min 17 s |
+
+The maintainer asked for three tiers:
+- cheap checks on each commit: the unit tests, the code smells, anything that costs little;
+- the second layer of the test pyramid, the integration tests, on a pull request;
+- the whole pyramid when a change merges into `main`.
+
+On a pull request, only the integrations the change touches should run. A change that adds a MySQL adapter starts MySQL and runs its tests, and a change to the Redis adapter runs Redis's. Every integration runs only on `main`.
+
+The maintainer also chose what a pull request does with the rest:
+- **The image, and the minimum Rust version,** are checked when the dependencies, the toolchain or the image's recipe change. Every push to `main` checks them.
+- **The binary's own tests,** which start `bento` against Postgres, are one more integration, run when the binary's own code changes.
+- **Three new checks run on each push:** unused dependencies, the workflows, and the docs with warnings as errors.
+
+Alternatives:
+- **Keep one workflow, and choose its jobs by event.** A job of the same name would then run on the push and on the pull request, as two checks with one name on the same commit. A skipped one counts as passed, and branch protection could take it for the other. Three workflows with distinct job names avoid that.
+- **Service containers**, as before. They copy `docker-compose.yml`'s images, settings and ports into the workflow, as `ci.yml` did, a second copy to keep in step, and a job starts every service it declares. `docker compose` starts the services it is given, from the file developers use.
+- **Select the tests by test target**, such as `--test rabbitmq`. Each port's contract runs every adapter in one target, so a target can hold Postgres's tests and RabbitMQ's.
+- **Select by path filters in the workflow.** As in 0022, they copy by hand what the code already says.
+- **Keep running every integration on each pull request.** It is the simplest choice, but each pull request then waits for five services and every adapter's suite.
+
+## Decision
+
+**Three workflows**, each with job names of its own:
+
+| Workflow | When | Runs |
+| --- | --- | --- |
+| [`commit.yml`](../../.github/workflows/commit.yml) | Each push to a branch other than `main` | What changed; format and lint; the tests without services; the migrations; unused dependencies (cargo-machete); the workflows (actionlint, which runs shellcheck on each `run:` script); the docs, private items included, with warnings as errors |
+| [`pull-request.yml`](../../.github/workflows/pull-request.yml) | Each pull request | What the pull request changes; the integration tests it calls for; the minimum Rust version and the Docker image, when the dependencies, the toolchain or the image's recipe change |
+| [`ci.yml`](../../.github/workflows/ci.yml) | Each push to `main`, and Run workflow on any branch | Both of the others, called with `all`: every package, every service, every ignored test, the image and the minimum Rust version, whatever changed |
+
+**Each push checks the branch's whole change.** `commit.yml` compares the branch with where it left `main`, so the checks on a pull request's last commit cover everything it changes. On a pull request, the checks are those of the push of its last commit.
+
+**An integration is a service that tests need**, listed in [`xtask/src/integrations.rs`](../../xtask/src/integrations.rs):
+- its services of `docker-compose.yml`;
+- how the `#[ignore]` reason of each of its tests starts;
+- the files that hold its code: its adapters, which are named after it, such as `src/rabbitmq.rs`, and its migrations or settings. A file that two integrations use, such as the jobs module's `message.rs`, which SQS and RabbitMQ share, is listed by both.
+
+There are six: `postgres`, `s3`, `sqs`, `rabbitmq`, `redis`, and `binary`, the binary's own tests.
+
+**A test that needs a service names its integration.** It is ignored with the integration's reason, and the integration's name is a segment of its path: a contract's `postgres::…`, or a module named after it in a file of its own. `cargo test -- --ignored rabbitmq::` selects exactly RabbitMQ's tests. Two checks keep that true:
+- a test of xtask: each ignore reason in the workspace starts as an integration's does;
+- `cargo xtask integrations --check`, in the tests job: each ignored test has exactly one integration's name in its path.
+
+**`cargo xtask affected` chooses the integration tests a change calls for.** It decides from each changed file:
+- **A file that an integration lists** calls for the tests of the integrations that list it, and no other's. The RabbitMQ adapter calls for RabbitMQ's, and a migration for Postgres's.
+- **A file that holds tests** calls for the integrations whose reasons it holds, as a contract holds those of each of its adapters.
+- **Any other code** calls for every integration whose tests are built from it, except the binary's, which runs for its own files alone: `server`'s code, but its bridges, `server/tests/support/`, and the configuration, resources and telemetry of `platform`. A change to the users domain runs the users module's Postgres tests. A change to `kernel` runs every adapter's.
+- **`docker-compose.yml`, `docker/` and the contract macro** call for every ignored test, in every package. A file of `docker/` that an integration lists, such as ElasticMQ's settings, calls for that integration's tests alone.
+- **Every build's files**, such as `Cargo.lock`, call for everything, as in 0022.
+
+The tests run in the packages that the change reaches and that hold them, with only the services their integrations need. A file that no integration lists falls under the rule for other code, which runs more tests, never fewer. A file listed under too few integrations runs too few, so a file is listed under each integration whose tests it can change.
+
+**The image and the minimum Rust version, on a pull request,** are checked when the change affects everything, which a change to `Cargo.lock`, the root manifest or the toolchain does. They are also checked when a crate's own `Cargo.toml` changes, since it names that crate's dependencies. The image is also built when the Dockerfile or `.dockerignore` changes. This replaces 0022's rule, which built the image for any change to the code `server` is built from.
+
+**Branch protection requires** every job of `commit.yml` and of `pull-request.yml`, the "What changed" of each included: a skipped job counts as passed, so a failure there must block.
+
+**The docs are built with `--document-private-items`.** They are for those who work on the code, so the workspace allows `rustdoc::private_intra_doc_links`: a link to a private item leads somewhere in those docs.
+
+## Consequences
+
+- **What a pull request runs, by change:**
+
+  | A change to | Runs, besides the checks of each push |
+  | --- | --- |
+  | The docs | Nothing |
+  | A use case | Nothing: no integration test is built from it |
+  | A module's domain | That module's adapter tests, against their services |
+  | The RabbitMQ adapter | RabbitMQ's 19 tests, in `jobs-infrastructure`, with RabbitMQ alone |
+  | `server`'s code, but its bridges | The binary's 10 tests, with Postgres |
+  | `kernel`'s code | Every adapter's tests, with the five services |
+  | `Cargo.lock`, the toolchain or a workflow | Everything, the image included |
+
+- **`main` is where everything runs,** and the only place where some things run. A pull request does not run:
+  - the binary's tests, for a change to a module;
+  - the image and the minimum Rust version, for a change to code alone, such as code that needs a newer Rust;
+  - a test whose file and integration it leaves alone, which its change can still break in a way no rule follows, such as a file the code reads at run time.
+
+  These fail on `main`, after the merge, and are fixed there or reverted. Run workflow runs `ci.yml` on a branch before it merges.
+- **A pull request from a fork runs only `pull-request.yml`.** No push to this repository runs `commit.yml` for it, so branch protection waits. Pushing its commits to a branch of this repository runs those checks on the same commits.
+- **Required checks change names.** "Test (with Postgres, S3, SQS, RabbitMQ and Redis)" is gone, and "Tests without services", "Integration tests", "What the pull request changes", "Unused dependencies", "Workflow lint" and "Doc warnings" are new. Branch protection must name them before a pull request can merge with the new workflows.
+- **CI starts the services that developers start.** `docker compose` reads `docker-compose.yml`, so its images, ports and settings are those of CI. S3Mock and ElasticMQ have no health check, so the job waits for their APIs.
+- **A new integration has four steps.** Add its service to `docker-compose.yml`, add it to `xtask/src/integrations.rs`, name its adapter's file after it, and put its tests in a module named after it, ignored with its reason.
+- **The new checks are tools to keep up to date.**
+  - cargo-machete 0.10.1 is installed by `taiki-e/install-action`, which checks the release's hash.
+  - actionlint 1.7.12 runs from its image, pinned by digest ([0030](0030-pin-scan-and-sign-the-image.md)).
+  - Raising either is a change to `commit.yml`.
+  - actionlint 1.7.12 does not know `queue`, a key of `concurrency` since 2026-05-07, which the Claude Code review workflow uses. `.github/actionlint.yaml` ignores that one finding, in that one file.
+- **A push to a pull request runs two workflows**, one for the push and one for the pull request. Each does part of what the one workflow did, and only the integration job starts services.

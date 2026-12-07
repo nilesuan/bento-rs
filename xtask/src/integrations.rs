@@ -42,11 +42,11 @@ pub struct Integration {
     /// How the `#[ignore]` reason of each of its tests starts. No other
     /// integration's starts the same way.
     pub reason: &'static str,
-    /// The files that hold its code and no other integration's, such as its
-    /// adapters and its migrations. A change to one calls for its tests and
-    /// for no other integration's. An entry ending in `/` stands for what that
-    /// directory holds, a `*` for any one segment of a path, and an entry
-    /// that starts with `!` takes back what it matches.
+    /// The files that hold its code, such as its adapters and its
+    /// migrations. A change to one calls for the tests of each integration
+    /// that lists it, and for no other's. An entry ending in `/` stands for
+    /// what that directory holds, a `*` for any one segment of a path, and an
+    /// entry that starts with `!` takes back what it matches.
     pub files: &'static [&'static str],
     /// Whether a change to other code that its tests are built from calls for
     /// them. The binary's tests do not follow code: every crate is built into

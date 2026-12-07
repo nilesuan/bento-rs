@@ -120,15 +120,11 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
   - the [changelog](../../CHANGELOG.md) has the release's section, and its number follows [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md): a patch only fixes, a minor adds, and a major, or a minor before 1.0.0, changes what a project's modules are built on;
   - [status](status.md) records the release.
 
-**Release gates.** The CI checks on the release commit, from a run that checks everything, as each push to `main` does ([ADR 0022](../adr/0022-check-what-a-change-affects.md)):
-- What changed;
-- Format and lint;
-- Migrations;
-- Minimum Rust version;
-- Test (with Postgres, S3, SQS, RabbitMQ and Redis);
-- Docker image.
+**Release gates.** The CI checks on the release commit, from a run that checks everything, as each push to `main` does ([ADR 0045](../adr/0045-test-in-tiers.md)):
+- the checks of each push: What changed, Format and lint, Tests without services, Migrations, Unused dependencies, Workflow lint and Doc warnings;
+- the checks of each pull request: What the pull request changes, Integration tests, Minimum Rust version and Docker image.
 
-Since 2026-12-05, branch protection on `main` requires them, What changed included, since on a pull request a skipped check counts as passed ([risks](risks.md), RISK-09). It asks for no approving review, since one maintainer cannot approve their own pull request, and an admin can pass it only deliberately, with `gh pr merge --admin`.
+Branch protection on `main` must require the same jobs, as a branch and a pull request run them, both What changed jobs included, since a skipped check counts as passed ([risks](risks.md), RISK-09). From 2026-12-05 until #PRNUM, it required the six jobs of the one workflow. It asks for no approving review, since one maintainer cannot approve their own pull request, and an admin can pass it only deliberately, with `gh pr merge --admin`.
 
 ## Verification and change handling
 

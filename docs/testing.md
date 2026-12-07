@@ -25,8 +25,9 @@ cargo test --workspace                      # everything except Postgres, S3, SQ
 cargo test -p users-domain                  # one crate
 cargo test -p 'users-*'                     # one module: every crate whose name starts with users-
 if packages=$(cargo xtask affected); then [ -z "$packages" ] || cargo test $packages; fi
-                                            # what your change can affect, as CI chooses it:
-                                            # nothing when nothing is, and no test if it fails
+                                            # what your change can affect, as each push checks it:
+                                            # nothing when nothing is, and no test if it fails;
+                                            # on stderr, how to run the integration tests it calls for
 cargo test -p server --test api rest        # API tests whose name contains "rest"
 
 docker compose up -d                        # Postgres, S3Mock, ElasticMQ, RabbitMQ and Valkey, for the adapter tests
@@ -38,23 +39,45 @@ UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema   # accept a GraphQL s
 
 ## What CI runs
 
-CI runs the tests with Postgres, S3, SQS, RabbitMQ and Redis, the ignored tests included. On a pull request it runs them only for the packages the change can affect, and builds the image only when the binary can change ([ADR 0022](adr/0022-check-what-a-change-affects.md)):
+CI checks in three tiers, one workflow each, and each checks only what a change can affect ([ADR 0045](adr/0045-test-in-tiers.md), which amends [ADR 0022](adr/0022-check-what-a-change-affects.md)):
 
-| A change to | Checks | Image |
+| Workflow | Runs on | Checks |
 | --- | --- | --- |
-| A module's code, such as `modules/users/application/src/` | That crate, the crates built from it, `server` and `xtask` | Built |
-| A crate's tests, such as `modules/users/infrastructure/tests/` | That crate and `xtask` | Skipped |
-| A shared crate, such as `shared/platform/` | Every crate that uses it, `server` and `xtask` | Built |
-| The root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `clippy.toml` or a workflow | Everything | Built |
-| The `Dockerfile` or `.dockerignore` | Nothing else | Built |
-| An `AGENTS.md` or `CLAUDE.md`, in any folder | `xtask`, whose architecture test checks them | Skipped |
-| The docs, or any other file outside every crate | Nothing | Skipped |
+| [Commit](../.github/workflows/commit.yml) | Each push to a branch other than `main` | Format and lint; every test that needs no service, at each level above; the migrations; unused dependencies, with cargo-machete; the workflows, with actionlint and shellcheck; the docs, private items included, with warnings as errors |
+| [Pull request](../.github/workflows/pull-request.yml) | Each pull request | The tests that need a service, for the integrations its change calls for, with those services alone; the minimum Rust version and the image, when the dependencies, the toolchain or the image's recipe change |
+| [CI](../.github/workflows/ci.yml) | Each push to `main`, and Run workflow (Actions, then CI) on any branch | Both of the others, on everything: every package, every service and every test, the minimum Rust version and the image |
 
-`server` links every module, so it is checked whenever any module changes, and so is `xtask`, whose architecture test reads every crate's manifest. A push to `main` checks everything, and so does Run workflow (Actions, then CI) on any branch.
+Each push checks what its branch has changed since it left `main`, so the checks of a pull request's last commit cover the whole pull request. What `cargo xtask affected` chooses, by change:
 
-CI's Migrations job runs `cargo xtask migrations` against the base of the pull request, whatever the change affects ([guide](guides/change-the-database-schema.md#the-check)).
+| A change to | Each push checks | A pull request adds the integration tests of | Image and minimum Rust version, on a pull request |
+| --- | --- | --- | --- |
+| A module's domain, such as `modules/users/domain/src/` | That crate, the crates built from it, `server` and `xtask` | The integrations whose tests are built from it: the users module's Postgres tests | Skipped |
+| A use case, such as `modules/users/application/src/` | The same | None: no test that needs a service is built from it | Skipped |
+| An adapter named after its integration, such as `modules/jobs/infrastructure/src/rabbitmq.rs`, or a module's migrations | The same | That integration alone, in the crates the change reaches: RabbitMQ's tests in `jobs-infrastructure` | Skipped |
+| A crate's tests, such as `modules/users/infrastructure/tests/` | That crate and `xtask` | The integrations whose ignore reasons those files hold | Skipped |
+| A crate's `Cargo.toml` | As for its code | As for its code | Checked |
+| A shared crate, such as `shared/kernel/` | Every crate built from it, `server` and `xtask` | The integrations whose tests are built from it, which for `kernel` is every adapter's. A file that an integration lists calls for it alone: `shared/platform/src/cache.rs` for Redis's | Skipped |
+| `server`'s code, but its bridges | `server` and `xtask` | The binary | Skipped |
+| `docker-compose.yml`, or a file of `docker/` that no integration lists | Nothing | Every integration, in every crate | Skipped |
+| The root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `clippy.toml`, `rustfmt.toml` or a workflow | Everything | Every integration | Checked |
+| The `Dockerfile` or `.dockerignore` | Nothing | None | The image alone |
+| An `AGENTS.md` or `CLAUDE.md`, in any folder | `xtask`, whose architecture test checks them | None | Skipped |
+| The docs, or any other file outside every crate | Nothing | None | Skipped |
 
-To see what CI will choose for your branch, run `cargo xtask affected --base <the branch it merges into>`. The default base is `origin/main`. It counts what you have not committed yet, and explains each file on stderr.
+`server` links every module, so it is checked whenever any module changes, and so is `xtask`, whose architecture test reads every crate's manifest. The Migrations job checks every migration of the branch against where it left the default branch, whenever a package is affected ([guide](guides/change-the-database-schema.md#the-check)).
+
+**Integrations.** An integration is a service that tests need. There are six: `postgres`, `s3`, `sqs`, `rabbitmq`, `redis`, and `binary`, the binary's own tests, which start `bento` against Postgres. [`xtask/src/integrations.rs`](../xtask/src/integrations.rs) lists, for each, its services in `docker-compose.yml`, how the `#[ignore]` reason of each of its tests starts, and the files that hold its code alone, such as its adapters and its migrations; `cargo xtask integrations` prints them. A change to one of those files calls for that integration's tests alone. A change to other code calls for every integration whose tests are built from it, except the binary's, which run for their own files alone: `server`'s code, but its bridges, and `platform`'s configuration, resources and telemetry.
+
+**`main` checks everything**, and is the only tier that runs some tests. A pull request leaves to it the binary's tests for a change to a module, the image and the minimum Rust version for a change to code alone, and a test that a change breaks in a way no rule follows, such as through a file the code reads at run time. Run workflow on a branch checks everything before it merges.
+
+To see what CI will choose for your branch, run `cargo xtask affected --base <the branch it merges into>`. The default base is `origin/main`. It counts what you have not committed yet, explains each file on stderr, and ends with the commands that run the integration tests the change calls for, as a pull request does:
+
+```text
+The integration tests of rabbitmq run, in jobs-infrastructure, with rabbitmq.
+To run them as a pull request does:
+  docker compose up -d --wait rabbitmq
+  cargo test -p jobs-infrastructure -- --ignored rabbitmq::
+```
 
 ## Writing tests
 
@@ -88,5 +111,6 @@ To see what CI will choose for your branch, run `cargo xtask affected --base <th
 - A test that needs a directory it cannot write makes a new one of its own with `tempfile`, never at a path that something else could hold, and gives it mode 555, as `server/tests/commands.rs` does. Root writes whatever the mode says, so such a test returns without checking when it runs as root. CI runs as an ordinary user.
 - A test that runs the binary against Postgres gives it a database of its own, made from `DATABASE_URL`'s server and dropped when the test ends (`server/tests/support/database.rs`), so that the migrations and built-in policies it installs never reach a database that someone uses.
 - Postgres tests use `#[sqlx::test(migrator = "<crate>::MIGRATOR")]`, which gives each test a fresh database with the module's migrations, and `#[ignore = "needs DATABASE_URL; run with --include-ignored"]` so the default run needs no database.
+- A test that needs a service is ignored with a reason that starts as its integration's does, such as `needs RabbitMQ`, and sits in a module named after the integration, which is how a pull request selects it ([integrations](#what-ci-runs)). A port's contract makes that module for each adapter (`postgres::…`); a file of tests of its own wraps them in one, `mod rabbitmq { use super::*; … }`. A test of xtask checks each reason, and CI's tests job checks each name with `cargo xtask integrations --check`.
 - Telemetry is tested against in-memory exporters: `opentelemetry_sdk`'s `testing` feature for spans, log records and metrics, and Sentry's `test` feature, whose `sentry::test::with_captured_events` keeps the events. Install the subscriber for one test only, with `set_default`, as `shared/platform/src/telemetry.rs` and `server/src/observability.rs` do. The binary's export is tested against a fake collector on 127.0.0.1.
 - `unwrap()` is fine in tests (see `clippy.toml`). Prefer `expect("what was expected")` in helpers, where the message helps.
