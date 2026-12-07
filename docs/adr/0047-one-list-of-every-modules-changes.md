@@ -40,3 +40,4 @@ Ways to merge:
 - A module that starts recording changes implements `ChangeRecords` and is added to the list in `server`. Nothing else changes.
 - A module that does not answer fails the whole list, as its own list fails too. The other modules' own lists still answer.
 - The records stay where ADR 0041 put them: in each module's schema, written in the change's transaction, and the database refuses edits to them (ADR 0046).
+- `audit:ListChanges` is new, so an instance of an earlier release, during the rollout or after a rollback, refuses to create or update a policy that names it (`access.invalid_policy`). It still applies the policy as stored, and warns at start that the policy is stale. A project puts such a statement in a policy of its own, so that its other policies can still be changed there.
