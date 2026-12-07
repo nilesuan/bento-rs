@@ -550,6 +550,8 @@ pub enum MailTransport {
         /// `smtp://user:password@host:587?tls=required` for a provider.
         url: String,
     },
+    /// Through Amazon SES's API v2 (`ses`), with the AWS SDK's credentials.
+    Ses(MailSesConfig),
     /// Through an email provider's HTTP API: `mailgun`, `mailchimp`,
     /// `sendgrid`, `postmark` or `resend`.
     Api(MailApiConfig),
@@ -564,10 +566,24 @@ impl fmt::Debug for MailTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Smtp { .. } => f.debug_struct("Smtp").field("url", &"<redacted>").finish(),
+            Self::Ses(ses) => f.debug_tuple("Ses").field(ses).finish(),
             Self::Api(api) => f.debug_tuple("Api").field(api).finish(),
             Self::Log => f.write_str("Log"),
         }
     }
+}
+
+/// Amazon SES's API v2. It holds no secret: requests are signed with the
+/// credentials that every AWS SDK finds, in `AWS_ACCESS_KEY_ID` and
+/// `AWS_SECRET_ACCESS_KEY`, a profile, or the instance, task or pod role.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MailSesConfig {
+    /// `MAIL_SES_REGION`: the region to send from, if not the AWS SDK's
+    /// (`AWS_REGION`).
+    pub region: Option<String>,
+    /// `MAIL_SES_CONFIGURATION_SET`: the configuration set to send each
+    /// email with, if not the sending identity's default.
+    pub configuration_set: Option<String>,
 }
 
 /// An email provider's HTTP API, and how to call it.
@@ -614,6 +630,7 @@ pub enum MailProvider {
 #[derive(Debug, Clone, Copy)]
 enum TransportKind {
     Smtp,
+    Ses,
     Mailgun,
     Mailchimp,
     SendGrid,
@@ -628,6 +645,7 @@ impl FromStr for TransportKind {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.to_ascii_lowercase().as_str() {
             "smtp" => Ok(Self::Smtp),
+            "ses" => Ok(Self::Ses),
             "mailgun" => Ok(Self::Mailgun),
             "mailchimp" => Ok(Self::Mailchimp),
             "sendgrid" => Ok(Self::SendGrid),
@@ -635,8 +653,8 @@ impl FromStr for TransportKind {
             "resend" => Ok(Self::Resend),
             "log" => Ok(Self::Log),
             _ => Err(
-                "expected `smtp`, `mailgun`, `mailchimp`, `sendgrid`, `postmark`, `resend` \
-                 or `log`"
+                "expected `smtp`, `ses`, `mailgun`, `mailchimp`, `sendgrid`, `postmark`, \
+                 `resend` or `log`"
                     .to_owned(),
             ),
         }
@@ -816,6 +834,10 @@ impl Config {
                     TransportKind::Smtp => MailTransport::Smtp {
                         url: env.parse_or("MAIL_SMTP_URL", "smtp://localhost:1025")?,
                     },
+                    TransportKind::Ses => MailTransport::Ses(MailSesConfig {
+                        region: env.optional("MAIL_SES_REGION"),
+                        configuration_set: env.optional("MAIL_SES_CONFIGURATION_SET"),
+                    }),
                     TransportKind::Mailgun => env.mail_api(MailProvider::Mailgun {
                         domain: env.non_blank("MAIL_MAILGUN_DOMAIN")?,
                     })?,
@@ -2031,6 +2053,34 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn ses_needs_no_key_and_may_name_a_region_and_a_configuration_set() {
+        let ses = |vars: &[(&str, &str)]| {
+            let mut all = vec![DATABASE, SECRET, ("MAIL_TRANSPORT", "SES")];
+            all.extend_from_slice(vars);
+            config(&all).unwrap().mail.transport
+        };
+
+        assert_eq!(ses(&[]), MailTransport::Ses(MailSesConfig::default()));
+        assert_eq!(
+            ses(&[
+                ("MAIL_SES_REGION", "eu-west-1"),
+                ("MAIL_SES_CONFIGURATION_SET", "transactional"),
+            ]),
+            MailTransport::Ses(MailSesConfig {
+                region: Some("eu-west-1".to_owned()),
+                configuration_set: Some("transactional".to_owned()),
+            })
+        );
+        assert_eq!(
+            ses(&[("MAIL_SES_REGION", " "), ("MAIL_SES_CONFIGURATION_SET", "")]),
+            MailTransport::Ses(MailSesConfig::default()),
+            "a blank setting is unset"
+        );
+        let err = config(&[DATABASE, SECRET, ("MAIL_TRANSPORT", "pigeon")]).unwrap_err();
+        assert!(err.to_string().contains("`ses`"), "{err}");
     }
 
     #[test]

@@ -109,13 +109,19 @@ argon2 = "0.6.0"
 async-graphql = { version = "7.2.1", default-features = false, features = ["chrono", "graphiql", "uuid"] }
 async-graphql-axum = "7.2.1"
 async-trait = "0.1.92"
-# SQS, for the job queue. The AWS SDK reads credentials and the region as
-# every AWS SDK does: environment variables, a profile, or the instance,
-# task or pod role. `default-https-client` is hyper 1 with rustls and
-# aws-lc-rs, the TLS of the rest; the SDK's `rustls` feature would add the
-# older hyper 0.14 client. Profiles that sign in with SSO need aws-config's
-# `sso` feature.
+# SQS, for the job queue, and SES's API v2, for email. The AWS SDK reads
+# credentials and the region as every AWS SDK does: environment variables,
+# a profile, or the instance, task or pod role. `default-https-client` is
+# hyper 1 with rustls and aws-lc-rs, the TLS of the rest; the SDK's `rustls`
+# feature would add the older hyper 0.14 client. Profiles that sign in with
+# SSO need aws-config's `sso` feature. The SDK crates of one release share
+# their runtime crates: update them together.
 aws-config = { version = "1.13.4", default-features = false, features = [
+    "behavior-version-latest",
+    "default-https-client",
+    "rt-tokio",
+] }
+aws-sdk-sesv2 = { version = "1.150.0", default-features = false, features = [
     "behavior-version-latest",
     "default-https-client",
     "rt-tokio",
@@ -198,7 +204,7 @@ sentry = { version = "0.49.6", default-features = false, features = [
     "tracing",
 ] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_urlencoded = "0.7.1"
 sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = [

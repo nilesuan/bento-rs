@@ -1,6 +1,6 @@
 [package]
 name = "notifications-infrastructure"
-description = "Adapters for the notifications domain's ports: Postgres and in-memory outboxes; email senders for SMTP, the HTTP APIs of Mailgun, Mailchimp Transactional, SendGrid, Postmark and Resend, the log and memory; and the module's migrations."
+description = "Adapters for the notifications domain's ports: Postgres and in-memory outboxes; email senders for SMTP, Amazon SES's API, the HTTP APIs of Mailgun, Mailchimp Transactional, SendGrid, Postmark and Resend, the log and memory; and the module's migrations."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,9 @@ kernel.workspace = true
 platform.workspace = true
 notifications-domain.workspace = true
 async-trait.workspace = true
+aws-config.workspace = true
+aws-sdk-sesv2.workspace = true
+base64.workspace = true
 chrono.workspace = true
 lettre.workspace = true
 reqwest = { workspace = true, features = ["json", "multipart"] }
