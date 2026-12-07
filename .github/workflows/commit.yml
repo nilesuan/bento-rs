@@ -157,12 +157,16 @@ jobs:
         run: |
           if [ "$ALL" = true ]; then
             cargo --locked xtask migrations --all
-            # A push to the default branch is compared with the branch as it
-            # was, too: a migration that merged after a pull request's
-            # checks ran, and that the pull request changed, fails here, and
-            # keeps the commit from a release (ADR 0045).
+            # A run on the default branch also compares the commit with the
+            # branch before it: the push's `before`, or, in a run started by
+            # hand, which has none, the commit's first parent. A migration
+            # that merged after a pull request's checks ran, and that the
+            # pull request changed, fails here, and keeps the commit from a
+            # release (ADR 0045).
             if [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
               cargo --locked xtask migrations --base "$BEFORE"
+            elif git cat-file -e 'HEAD~1^{commit}' 2>/dev/null; then
+              cargo --locked xtask migrations --base HEAD~1
             fi
           else
             cargo --locked xtask migrations --base "origin/$DEFAULT_BRANCH"
