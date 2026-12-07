@@ -1,7 +1,7 @@
 # 0048. Send email through Amazon SES's API, signed with the AWS SDK's credentials
 
 - Status: accepted
-- Date: 2026-12-08
+- Date: 2026-12-07
 - Amends [0016](0016-email-providers.md)
 
 ## Context
