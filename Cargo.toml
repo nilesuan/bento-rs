@@ -226,6 +226,12 @@ todo = "warn"
 # Allowed in tests (see clippy.toml).
 unwrap_used = "warn"
 
+# The docs are for those who work on the code, and hold private items too
+# (`cargo doc --document-private-items`, as CI builds them): a link to one
+# leads somewhere.
+[workspace.lints.rustdoc]
+private_intra_doc_links = "allow"
+
 # Argon2 is slow on purpose, and far slower again unoptimised: optimise it
 # even in debug builds, so signing in stays quick during development.
 [profile.dev.package.argon2]
