@@ -154,10 +154,23 @@ pub struct Selection {
     /// Whether every ignored test of the workspace runs, whatever it needs:
     /// when the change affects everything, or the services.
     pub everywhere: bool,
-    /// Otherwise, the packages that hold those integrations' tests, among
-    /// those the change reaches.
-    pub packages: BTreeSet<String>,
+    /// Otherwise, the runs of `cargo test -- --ignored` that execute those
+    /// tests and no others, in the packages that the change reaches and that
+    /// hold them.
+    pub runs: Vec<Run>,
 }
+
+/// One run of `cargo test -- --ignored`: its packages, and the integrations
+/// whose tests it selects in each of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    pub packages: BTreeSet<String>,
+    pub names: BTreeSet<&'static str>,
+}
+
+/// The line that ends the value of `runs` in `$GITHUB_OUTPUT`, which holds
+/// one line for each run. No run's line can be it: each holds a `|`.
+const RUNS_END: &str = "END_OF_RUNS";
 
 impl Selection {
     /// Every ignored test, in every package.
@@ -168,26 +181,106 @@ impl Selection {
                 .map(|integration| integration.name)
                 .collect(),
             everywhere: true,
-            packages: BTreeSet::new(),
+            runs: Vec::new(),
         }
     }
 
     /// The services of `docker-compose.yml` that the tests need, each once.
     pub fn services(&self) -> BTreeSet<&'static str> {
-        INTEGRATIONS
+        services_of(&self.names)
+    }
+
+    /// Each run's arguments for `cargo test`, before `--`, and its filters,
+    /// after `--ignored`: one run of `--workspace` and no filter when every
+    /// ignored test runs, and no run when none is called for.
+    pub fn invocations(&self) -> Vec<(Vec<String>, Vec<String>)> {
+        if self.everywhere {
+            return vec![(vec!["--workspace".to_owned()], Vec::new())];
+        }
+        self.runs
             .iter()
-            .filter(|integration| self.names.contains(integration.name))
-            .flat_map(|integration| integration.services.iter().copied())
+            .map(|run| (run.cargo_args(), run.filters()))
             .collect()
     }
 
-    /// The arguments that select the packages for `cargo test`: `--workspace`
-    /// when every ignored test runs, `-p <name>` for each package otherwise,
-    /// which is nothing when none holds a test to run.
-    pub fn cargo_args(&self) -> Vec<String> {
-        if self.everywhere {
-            return vec!["--workspace".to_owned()];
+    /// The commands that run these tests on a developer's machine, as a pull
+    /// request does: start the services, and wait until their health checks
+    /// pass, then make each run, with the database of `docker-compose.yml`
+    /// when its tests need Postgres. None when no integration test is called
+    /// for.
+    pub fn commands(&self) -> Option<String> {
+        if self.names.is_empty() {
+            return None;
         }
+        let services = self.services();
+        let mut lines = vec![format!(
+            "docker compose up -d --wait {}",
+            services.iter().copied().collect::<Vec<_>>().join(" ")
+        )];
+        let runs: Vec<(Vec<String>, Vec<String>, bool)> = if self.everywhere {
+            vec![(
+                vec!["--workspace".to_owned()],
+                Vec::new(),
+                services.contains("postgres"),
+            )]
+        } else {
+            self.runs
+                .iter()
+                .map(|run| {
+                    let postgres = services_of(&run.names).contains("postgres");
+                    (run.cargo_args(), run.filters(), postgres)
+                })
+                .collect()
+        };
+        for (cargo_args, filters, postgres) in runs {
+            let database = if postgres {
+                "DATABASE_URL=postgres://bento:bento@localhost:5432/bento "
+            } else {
+                ""
+            };
+            let mut test = vec!["cargo test".to_owned()];
+            test.extend(cargo_args);
+            test.push("-- --ignored".to_owned());
+            test.extend(filters);
+            lines.push(format!("{database}{}", test.join(" ")));
+        }
+        Some(lines.join("\n"))
+    }
+
+    /// Lines for `$GITHUB_OUTPUT`, empty when no integration test is called
+    /// for: `integrations`, their names; `services`, what to start with
+    /// `docker compose up`; and `runs`, one line for each run of
+    /// `cargo test <packages> -- --ignored <filters>`, as
+    /// `<packages>|<filters>`.
+    pub fn github_output(&self) -> String {
+        let runs: Vec<String> = if self.names.is_empty() {
+            Vec::new()
+        } else {
+            self.invocations()
+                .into_iter()
+                .map(|(cargo_args, filters)| {
+                    format!("{}|{}", cargo_args.join(" "), filters.join(" "))
+                })
+                .collect()
+        };
+        let runs = if runs.is_empty() {
+            "runs=\n".to_owned()
+        } else {
+            // A value of several lines, which GitHub reads up to the line
+            // that holds only the delimiter.
+            format!("runs<<{RUNS_END}\n{}\n{RUNS_END}\n", runs.join("\n"))
+        };
+        format!(
+            "integrations={}\nservices={}\n{runs}",
+            self.names.iter().copied().collect::<Vec<_>>().join(" "),
+            self.services().into_iter().collect::<Vec<_>>().join(" "),
+        )
+    }
+}
+
+impl Run {
+    /// `-p <name>` for each package.
+    pub fn cargo_args(&self) -> Vec<String> {
         self.packages
             .iter()
             .flat_map(|name| ["-p".to_owned(), name.clone()])
@@ -196,58 +289,61 @@ impl Selection {
 
     /// The filters that select the tests from `cargo test -- --ignored`:
     /// `postgres::` matches each test with `postgres` as a segment of its
-    /// path. None when every ignored test runs.
+    /// path. libtest matches a filter anywhere in a test's path, so
+    /// [`misnamed`] refuses a module whose name ends with an integration's,
+    /// such as `legacy_postgres`.
     pub fn filters(&self) -> Vec<String> {
-        if self.everywhere {
-            return Vec::new();
-        }
         self.names.iter().map(|name| format!("{name}::")).collect()
     }
+}
 
-    /// The commands that run these tests on a developer's machine, as a pull
-    /// request does: start the services, then run the tests, with the
-    /// database of `docker-compose.yml` when Postgres is one of them. None
-    /// when no integration test is called for.
-    pub fn commands(&self) -> Option<String> {
-        if self.names.is_empty() {
-            return None;
-        }
-        let services = self.services();
-        let database = if services.contains("postgres") {
-            "DATABASE_URL=postgres://bento:bento@localhost:5432/bento "
-        } else {
-            ""
-        };
-        let mut test = vec!["cargo test".to_owned()];
-        test.extend(self.cargo_args());
-        test.push("-- --ignored".to_owned());
-        test.extend(self.filters());
-        Some(format!(
-            "docker compose up -d --wait {}\n{database}{}",
-            services.into_iter().collect::<Vec<_>>().join(" "),
-            test.join(" ")
-        ))
-    }
+/// The services of `docker-compose.yml` that the integrations `names` need,
+/// each once.
+fn services_of(names: &BTreeSet<&'static str>) -> BTreeSet<&'static str> {
+    INTEGRATIONS
+        .iter()
+        .filter(|integration| names.contains(integration.name))
+        .flat_map(|integration| integration.services.iter().copied())
+        .collect()
+}
 
-    /// Lines for `$GITHUB_OUTPUT`, each a list separated by spaces, empty
-    /// when no integration test is called for: `integrations`, their names;
-    /// `services`, what to start with `docker compose up`; and
-    /// `integration_packages` and `tests`, which select the tests:
-    /// `cargo test <integration_packages> -- --ignored <tests>`.
-    pub fn github_output(&self) -> String {
-        let packages = if self.names.is_empty() {
-            Vec::new()
-        } else {
-            self.cargo_args()
-        };
-        format!(
-            "integrations={}\nservices={}\nintegration_packages={}\ntests={}\n",
-            self.names.iter().copied().collect::<Vec<_>>().join(" "),
-            self.services().into_iter().collect::<Vec<_>>().join(" "),
-            packages.join(" "),
-            self.filters().join(" "),
-        )
+/// The runs that execute, in each package of `called`, the tests of the
+/// integrations called for there, and no other: one run with every filter
+/// in every package, unless a package also holds tests of an integration
+/// that the change calls for elsewhere only. Then one run for each set of
+/// integrations, with the packages that call for that set: a change to the
+/// RabbitMQ adapter and to a users migration runs the RabbitMQ tests of
+/// `jobs-infrastructure`, and not its Postgres tests, which a run with both
+/// filters would select.
+fn runs(
+    called: &BTreeMap<String, BTreeSet<&'static str>>,
+    held: &BTreeMap<String, BTreeSet<&'static str>>,
+) -> Vec<Run> {
+    if called.is_empty() {
+        return Vec::new();
     }
+    let names: BTreeSet<&'static str> = called.values().flatten().copied().collect();
+    let exact = called.iter().all(|(package, here)| {
+        held.get(package)
+            .is_none_or(|held| held.intersection(&names).all(|name| here.contains(name)))
+    });
+    if exact {
+        return vec![Run {
+            packages: called.keys().cloned().collect(),
+            names,
+        }];
+    }
+    let mut by_names: BTreeMap<BTreeSet<&'static str>, BTreeSet<String>> = BTreeMap::new();
+    for (package, here) in called {
+        by_names
+            .entry(here.clone())
+            .or_default()
+            .insert(package.clone());
+    }
+    by_names
+        .into_iter()
+        .map(|(names, packages)| Run { packages, names })
+        .collect()
 }
 
 /// Whether `path`, relative to the workspace root, matches `pattern`, as
@@ -290,37 +386,354 @@ pub fn listing(path: &Path) -> BTreeSet<&'static str> {
         .collect()
 }
 
-/// The reasons that `contents`, a Rust file, ignores tests for: the text of
-/// each `#[ignore]` that gives one.
-pub fn reasons_in(contents: &str) -> Vec<&str> {
-    let mut reasons = Vec::new();
-    let mut rest = contents;
-    while let Some(at) = rest.find("ignore") {
-        rest = &rest[at + "ignore".len()..];
-        let reason = rest
-            .trim_start()
-            .strip_prefix('=')
-            .and_then(|after| after.trim_start().strip_prefix('"'))
-            .and_then(|after| after.split_once('"'))
-            .map(|(reason, _)| reason);
-        reasons.extend(reason);
-    }
-    reasons
+/// A test that a Rust file ignores, as its syntax declares it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ignored {
+    /// Its path in the file: the modules around it, then its name. The tests
+    /// that `kernel::contract_tests!` makes are `<adapter>::<check>`.
+    pub path: Vec<String>,
+    /// The reason its `#[ignore]` gives, if it gives one.
+    pub reason: Option<String>,
 }
 
-/// The integrations whose tests `contents`, a Rust file, holds: those it
-/// ignores with their reason.
-pub fn held_in(contents: &str) -> BTreeSet<&'static str> {
-    let reasons = reasons_in(contents);
+/// The tests that `contents`, a Rust file, ignores: each function with an
+/// `#[ignore]`, and each check that `kernel::contract_tests!` runs against an
+/// adapter it ignores. Read from the syntax, so that a comment or a string
+/// that shows the attribute holds no test, and a raw string is a reason.
+/// `None` when the file, or a call of `kernel::contract_tests!` in it, does
+/// not parse: what it ignores is not known.
+pub fn ignored_in(contents: &str) -> Option<Vec<Ignored>> {
+    let file = syn::parse_file(contents).ok()?;
+    let mut tests = Vec::new();
+    collect_ignored(&file.items, &mut Vec::new(), &mut tests).then_some(tests)
+}
+
+/// Adds to `tests` those that `items`, inside `modules`, ignore. False when a
+/// call of `kernel::contract_tests!` does not parse.
+fn collect_ignored(
+    items: &[syn::Item],
+    modules: &mut Vec<String>,
+    tests: &mut Vec<Ignored>,
+) -> bool {
+    for item in items {
+        match item {
+            syn::Item::Mod(module) => {
+                if let Some((_, items)) = &module.content {
+                    modules.push(module.ident.to_string());
+                    let read = collect_ignored(items, modules, tests);
+                    modules.pop();
+                    if !read {
+                        return false;
+                    }
+                }
+            }
+            syn::Item::Fn(function) => {
+                if let Some(reason) = ignore_reason(&function.attrs) {
+                    let mut path = modules.clone();
+                    path.push(function.sig.ident.to_string());
+                    tests.push(Ignored { path, reason });
+                }
+            }
+            syn::Item::Macro(item)
+                if item
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.ident == "contract_tests") =>
+            {
+                let Ok(contract) = item.mac.parse_body::<ContractTests>() else {
+                    return false;
+                };
+                for adapter in &contract.adapters {
+                    let Some(reason) = ignore_reason(&adapter.attrs) else {
+                        continue;
+                    };
+                    for check in &contract.checks {
+                        let mut path = modules.clone();
+                        path.push(adapter.name.to_string());
+                        path.push(check.to_string());
+                        tests.push(Ignored {
+                            path,
+                            reason: reason.clone(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether `attrs` ignore a test: `None` when they do not, and otherwise the
+/// reason they give, if any.
+fn ignore_reason(attrs: &[syn::Attribute]) -> Option<Option<String>> {
+    let attr = attrs.iter().find(|attr| attr.path().is_ident("ignore"))?;
+    Some(match &attr.meta {
+        syn::Meta::NameValue(syn::MetaNameValue {
+            value:
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(reason),
+                    ..
+                }),
+            ..
+        }) => Some(reason.value()),
+        _ => None,
+    })
+}
+
+/// A call of `kernel::contract_tests!`, as `shared/kernel/src/testing.rs`
+/// defines it: `checks: [<check>, …];`, then each adapter, with its
+/// attributes, `<adapter>(<arguments>) => <expression>;`.
+struct ContractTests {
+    checks: Vec<syn::Ident>,
+    adapters: Vec<Adapter>,
+}
+
+struct Adapter {
+    attrs: Vec<syn::Attribute>,
+    name: syn::Ident,
+}
+
+impl syn::parse::Parse for ContractTests {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let label: syn::Ident = input.parse()?;
+        if label != "checks" {
+            return Err(syn::Error::new(label.span(), "expected `checks`"));
+        }
+        input.parse::<syn::Token![:]>()?;
+        let list;
+        syn::bracketed!(list in input);
+        let checks =
+            syn::punctuated::Punctuated::<syn::Ident, syn::Token![,]>::parse_terminated(&list)?
+                .into_iter()
+                .collect();
+        input.parse::<syn::Token![;]>()?;
+        let mut adapters = Vec::new();
+        while !input.is_empty() {
+            let attrs = input.call(syn::Attribute::parse_outer)?;
+            let name: syn::Ident = input.parse()?;
+            let arguments;
+            syn::parenthesized!(arguments in input);
+            syn::punctuated::Punctuated::<syn::FnArg, syn::Token![,]>::parse_terminated(
+                &arguments,
+            )?;
+            input.parse::<syn::Token![=>]>()?;
+            input.parse::<syn::Expr>()?;
+            input.parse::<syn::Token![;]>()?;
+            adapters.push(Adapter { attrs, name });
+        }
+        Ok(Self { checks, adapters })
+    }
+}
+
+/// The integration whose reason `reason` starts with.
+pub fn by_reason(reason: &str) -> Option<&'static Integration> {
     INTEGRATIONS
         .iter()
-        .filter(|integration| {
-            reasons
-                .iter()
-                .any(|reason| reason.starts_with(integration.reason))
-        })
-        .map(|integration| integration.name)
-        .collect()
+        .find(|integration| reason.starts_with(integration.reason))
+}
+
+/// The integrations whose tests `contents`, a Rust file, holds: those whose
+/// reason its ignored tests give. A file whose syntax cannot be read, such
+/// as one half written, holds each whose reason its text holds anywhere, so
+/// that a change to it runs too many tests rather than too few.
+pub fn held_in(contents: &str) -> BTreeSet<&'static str> {
+    match ignored_in(contents) {
+        Some(tests) => tests
+            .iter()
+            .filter_map(|test| test.reason.as_deref())
+            .filter_map(by_reason)
+            .map(|integration| integration.name)
+            .collect(),
+        None => INTEGRATIONS
+            .iter()
+            .filter(|integration| contents.contains(integration.reason))
+            .map(|integration| integration.name)
+            .collect(),
+    }
+}
+
+/// The modules that hold the items of `file`, a path relative to its
+/// package, in its crate: `src/cache.rs` is `cache`, and `src/lib.rs` and
+/// `tests/contract.rs` are the root of theirs. `is_crate` says whether a
+/// directory of `tests/`, such as `tests/api`, is a test of its own, which
+/// it is when it holds a `main.rs`. A module that `#[path]` puts elsewhere
+/// is named after its file.
+pub fn modules_of(file: &Path, is_crate: impl Fn(&Path) -> bool) -> Vec<String> {
+    let parts: Vec<&str> = file.iter().filter_map(|part| part.to_str()).collect();
+    let within: &[&str] = match parts.as_slice() {
+        ["src", "lib.rs" | "main.rs"] | ["src", "bin", _] => &[],
+        ["src", "bin", _, rest @ ..] => rest,
+        ["src", rest @ ..] => rest,
+        [top @ ("tests" | "benches" | "examples"), rest @ ..] => match rest {
+            [] | [_] => &[],
+            [dir, inside @ ..] if is_crate(&Path::new(top).join(dir)) => inside,
+            _ => rest,
+        },
+        _ => &[],
+    };
+    let mut modules: Vec<String> = within
+        .iter()
+        .map(|part| part.strip_suffix(".rs").unwrap_or(part).to_owned())
+        .collect();
+    if modules.last().is_some_and(|last| last == "mod") || modules == ["main"] {
+        modules.pop();
+    }
+    modules
+}
+
+/// An ignored test, where a package's file declares it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Declared {
+    /// The package.
+    pub package: String,
+    /// The file, relative to the workspace root.
+    pub file: PathBuf,
+    /// Its path in its test binary, as `cargo test -- --list` names it: the
+    /// modules that its file is, then those around it in the file, then its
+    /// name.
+    pub path: Vec<String>,
+    /// The reason its `#[ignore]` gives, if it gives one.
+    pub reason: Option<String>,
+}
+
+impl Declared {
+    /// Its name, as `cargo test -- --list` gives it.
+    pub fn name(&self) -> String {
+        self.path.join("::")
+    }
+}
+
+/// The ignored tests that the Rust files of `packages` declare, read from
+/// their syntax, and the files whose syntax cannot be read.
+pub fn declared(
+    root: &Path,
+    packages: &[Package],
+) -> Result<(Vec<Declared>, Vec<PathBuf>), String> {
+    let mut tests = Vec::new();
+    let mut unread = Vec::new();
+    for path in rust_files(root)? {
+        let (Owner::Code(name) | Owner::Tests(name)) = affected::owner(packages, &path) else {
+            continue;
+        };
+        let Some(package) = packages.iter().find(|package| package.name == name) else {
+            continue;
+        };
+        // A file that git still tracks, but that is gone from the checkout.
+        let Ok(contents) = fs::read_to_string(root.join(&path)) else {
+            continue;
+        };
+        let Some(ignored) = ignored_in(&contents) else {
+            unread.push(path);
+            continue;
+        };
+        let within = path.strip_prefix(&package.dir).unwrap_or(&path);
+        let modules = modules_of(within, |dir| {
+            root.join(&package.dir).join(dir).join("main.rs").is_file()
+        });
+        tests.extend(ignored.into_iter().map(|test| Declared {
+            package: name.to_owned(),
+            file: path.clone(),
+            path: modules.iter().cloned().chain(test.path).collect(),
+            reason: test.reason,
+        }));
+    }
+    Ok((tests, unread))
+}
+
+/// What is wrong with the reasons of `tests`: each must give the reason of
+/// the integration that a module of its path is named after, since a pull
+/// request starts the services of the integrations that a change calls for
+/// by their reasons, and selects their tests by those names. A test whose
+/// path names no integration, or several, is left to [`misnamed`].
+pub fn mispaired(tests: &[Declared]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for test in tests {
+        let file = affected::printable(&test.file);
+        let name = test.name();
+        let Some(reason) = &test.reason else {
+            problems.push(format!(
+                "{file}: `{name}` is ignored without a reason. A pull request finds the tests \
+                 that a change calls for by their reasons: give the one of the integration \
+                 whose service it needs, such as \
+                 `#[ignore = \"needs DATABASE_URL; run with --include-ignored\"]`"
+            ));
+            continue;
+        };
+        let Some(given) = by_reason(reason) else {
+            problems.push(format!(
+                "{file}: `{name}` is ignored for \"{reason}\", which no integration of \
+                 xtask/src/integrations.rs gives, so no pull request would run it. Start the \
+                 reason as the integration whose service it needs does ({}), or add the \
+                 integration",
+                INTEGRATIONS
+                    .iter()
+                    .map(|integration| format!("{}: \"{}…\"", integration.name, integration.reason))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            continue;
+        };
+        let modules = &test.path[..test.path.len() - 1];
+        let named: Vec<&'static Integration> = INTEGRATIONS
+            .iter()
+            .filter(|integration| modules.iter().any(|module| module == integration.name))
+            .collect();
+        if let [module] = named.as_slice()
+            && module.name != given.name
+        {
+            problems.push(format!(
+                "{file}: `{name}` is in a module named after {module}, but ignored for \
+                 \"{reason}\", the reason of {given}. A pull request that changes its file \
+                 would start the services of {given} and run `{given}::`, which does not \
+                 select it. Give it the reason of {module}, \"{}…\", or move it into \
+                 `mod {given}`",
+                module.reason,
+                module = module.name,
+                given = given.name,
+            ));
+        }
+    }
+    problems
+}
+
+/// The tests in `list`, the output of `cargo test -- --list --ignored`, that
+/// no file of `tests` declares, doc tests left out: a test ignored in a way
+/// that xtask does not read, such as through a macro of its own, whose
+/// reason no change finds. `unread` are the files whose syntax could not be
+/// read, which may declare them.
+pub fn undeclared(list: &str, tests: &[Declared], unread: &[PathBuf]) -> Vec<String> {
+    let mut declared: BTreeMap<String, usize> = BTreeMap::new();
+    for test in tests {
+        *declared.entry(test.name()).or_default() += 1;
+    }
+    let mut problems = Vec::new();
+    for listed in listed_tests(list) {
+        match declared.get_mut(listed) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => problems.push(format!(
+                "`{listed}` is ignored, but xtask finds no `#[ignore]` for it in the files of \
+                 the packages it checks, so a change to its file would not call for its \
+                 integration. Ignore it with an attribute on its function, or through \
+                 `kernel::contract_tests!`, which xtask reads{}",
+                if unread.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ". xtask could not read the syntax of {}",
+                        unread
+                            .iter()
+                            .map(|path| affected::printable(path))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            )),
+        }
+    }
+    problems
 }
 
 /// The workspace's Rust files, relative to `root`: those that git tracks,
@@ -363,7 +776,8 @@ pub fn select(
     contents: impl Fn(&Path) -> Option<String>,
 ) -> Selection {
     let held_in_package = |name: &str| held.get(name).cloned().unwrap_or_default();
-    let mut selection = Selection::default();
+    // The integrations whose tests the change calls for, in each package.
+    let mut called_in: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
     for path in changed {
         let owner = affected::owner(packages, path);
         if owner == Owner::Everything {
@@ -406,12 +820,15 @@ pub fn select(
                 .copied()
                 .collect();
             if !here.is_empty() {
-                selection.packages.insert(name.to_owned());
-                selection.names.extend(here);
+                called_in.entry(name.to_owned()).or_default().extend(here);
             }
         }
     }
-    selection
+    Selection {
+        names: called_in.values().flatten().copied().collect(),
+        everywhere: false,
+        runs: runs(&called_in, held),
+    }
 }
 
 /// The integrations whose tests each package holds, from what its Rust
@@ -449,8 +866,10 @@ pub fn named(name: &str) -> Option<&'static Integration> {
 /// What is wrong with the names of the tests in `list`, the output of
 /// `cargo test -- --list --ignored`: each must have one integration's name
 /// as a segment of its path, and only one, so that a pull request that calls
-/// for its integration runs it. Doc tests are left out: they need no
-/// service.
+/// for its integration runs it. No other integration's filter may match it
+/// either: libtest matches `rabbitmq::` anywhere in a path, so in a module
+/// such as `legacy_rabbitmq` it would run without its service. Doc tests are
+/// left out: they need no service.
 pub fn misnamed(list: &str) -> Vec<String> {
     let names: Vec<&str> = INTEGRATIONS
         .iter()
@@ -466,7 +885,27 @@ pub fn misnamed(list: &str) -> Vec<String> {
                 .filter(|segment| names.contains(segment))
                 .collect();
             match found.as_slice() {
-                [_] => None,
+                [own] => {
+                    let stray: Vec<&str> = names
+                        .iter()
+                        .copied()
+                        .filter(|name| name != own && test.contains(&format!("{name}::")))
+                        .collect();
+                    (!stray.is_empty()).then(|| {
+                        format!(
+                            "`{test}` is named after {own}, but a module of its path ends with \
+                             the name of {}, so {} would select it too: a pull request that \
+                             calls for that integration alone would run it without its \
+                             service. Rename that module",
+                            stray.join(" and "),
+                            stray
+                                .iter()
+                                .map(|name| format!("`{name}::`"))
+                                .collect::<Vec<_>>()
+                                .join(" and ")
+                        )
+                    })
+                }
                 [] => Some(format!(
                     "`{test}` is ignored, so it needs a service, but no module of its path is \
                      named after an integration: a pull request that changes the service's code \
@@ -593,8 +1032,21 @@ mod tests {
         selection.names.iter().copied().collect()
     }
 
+    /// The packages of every run.
     fn packages(selection: &Selection) -> Vec<&str> {
-        selection.packages.iter().map(String::as_str).collect()
+        let packages: BTreeSet<&str> = selection
+            .runs
+            .iter()
+            .flat_map(|run| run.packages.iter().map(String::as_str))
+            .collect();
+        packages.into_iter().collect()
+    }
+
+    fn run(packages: &[&str], names: &[&'static str]) -> Run {
+        Run {
+            packages: packages.iter().map(|name| (*name).to_owned()).collect(),
+            names: names.iter().copied().collect(),
+        }
     }
 
     #[test]
@@ -687,8 +1139,9 @@ mod tests {
     #[test]
     fn a_file_that_holds_a_test_calls_for_its_integration() {
         let contract = format!(
-            "kernel::contract_tests! {{\n    in_memory() => queue();\n    {}\n    \
-             postgres(pool: PgPool) => PgJobQueue::new(pool);\n    {}\n    \
+            "kernel::contract_tests! {{\n    checks: [claims_a_job];\n    #[tokio::test]\n    \
+             in_memory() => queue();\n    #[sqlx::test]\n    {}\n    \
+             postgres(pool: PgPool) => PgJobQueue::new(pool);\n    #[tokio::test]\n    {}\n    \
              rabbitmq() => rabbit().await;\n}}",
             ignored("needs DATABASE_URL"),
             ignored("needs RabbitMQ on localhost:5672 (docker compose up -d)"),
@@ -807,7 +1260,39 @@ mod tests {
     }
 
     #[test]
-    fn outputs_name_the_services_packages_and_tests() {
+    fn a_run_selects_in_each_package_what_the_change_calls_for_there() {
+        let kernel = changing(&["shared/kernel/src/error.rs"]);
+        assert_eq!(
+            kernel.runs,
+            [run(
+                &[
+                    "files-infrastructure",
+                    "jobs-infrastructure",
+                    "platform",
+                    "users-infrastructure"
+                ],
+                &["postgres", "rabbitmq", "redis", "s3", "sqs"]
+            )],
+            "each package runs each of its integrations: one run does"
+        );
+
+        let both = changing(&[
+            "modules/jobs/infrastructure/src/rabbitmq.rs",
+            "modules/users/infrastructure/migrations/20261201000000_a.sql",
+        ]);
+        assert_eq!(names(&both), ["postgres", "rabbitmq"]);
+        assert_eq!(
+            both.runs,
+            [
+                run(&["users-infrastructure"], &["postgres"]),
+                run(&["jobs-infrastructure"], &["rabbitmq"]),
+            ],
+            "one run with both filters would run the Postgres tests of jobs-infrastructure too"
+        );
+    }
+
+    #[test]
+    fn outputs_name_the_services_and_each_run() {
         let selection = changing(&[
             "modules/jobs/infrastructure/src/rabbitmq.rs",
             "server/src/main.rs",
@@ -815,18 +1300,27 @@ mod tests {
         assert_eq!(
             selection.github_output(),
             "integrations=binary rabbitmq\nservices=postgres rabbitmq\n\
-             integration_packages=-p jobs-infrastructure -p server\n\
-             tests=binary:: rabbitmq::\n"
+             runs<<END_OF_RUNS\n-p jobs-infrastructure -p server|binary:: rabbitmq::\nEND_OF_RUNS\n"
+        );
+        assert_eq!(
+            changing(&[
+                "modules/jobs/infrastructure/src/rabbitmq.rs",
+                "modules/users/infrastructure/migrations/20261201000000_a.sql",
+            ])
+            .github_output(),
+            "integrations=postgres rabbitmq\nservices=postgres rabbitmq\n\
+             runs<<END_OF_RUNS\n-p users-infrastructure|postgres::\n\
+             -p jobs-infrastructure|rabbitmq::\nEND_OF_RUNS\n"
         );
         assert_eq!(
             Selection::everywhere().github_output(),
             "integrations=binary postgres rabbitmq redis s3 sqs\n\
              services=elasticmq postgres rabbitmq s3mock valkey\n\
-             integration_packages=--workspace\ntests=\n"
+             runs<<END_OF_RUNS\n--workspace|\nEND_OF_RUNS\n"
         );
         assert_eq!(
             Selection::default().github_output(),
-            "integrations=\nservices=\nintegration_packages=\ntests=\n"
+            "integrations=\nservices=\nruns=\n"
         );
     }
 
@@ -850,6 +1344,21 @@ mod tests {
             ),
             "Postgres's tests need the database's address"
         );
+        assert_eq!(
+            changing(&[
+                "modules/jobs/infrastructure/src/rabbitmq.rs",
+                "modules/users/infrastructure/migrations/20261201000000_a.sql",
+            ])
+            .commands()
+            .as_deref(),
+            Some(
+                "docker compose up -d --wait postgres rabbitmq\n\
+                 DATABASE_URL=postgres://bento:bento@localhost:5432/bento \
+                 cargo test -p users-infrastructure -- --ignored postgres::\n\
+                 cargo test -p jobs-infrastructure -- --ignored rabbitmq::"
+            ),
+            "a run of its own for each package that calls for other integrations"
+        );
         assert_eq!(Selection::default().commands(), None);
     }
 
@@ -866,28 +1375,180 @@ mod tests {
 
     #[test]
     fn a_test_is_held_only_where_it_is_ignored_with_the_reason() {
+        let test = |attribute: &str| format!("#[tokio::test]\n{attribute}\nasync fn a_test() {{}}");
         assert_eq!(
-            held_in(&ignored("needs DATABASE_URL")),
+            held_in(&test(&ignored("needs DATABASE_URL"))),
             BTreeSet::from(["postgres"])
         );
         assert_eq!(
-            held_in(&format!(
-                "#[ignore=\"{}\"]",
+            held_in(&test(&format!(
+                "#[ignore=r\"{}\"]",
                 "needs S3Mock on localhost:9090"
-            )),
-            BTreeSet::from(["s3"])
+            ))),
+            BTreeSet::from(["s3"]),
+            "a raw string is a reason too"
         );
         assert_eq!(
-            held_in(&ignored("starts the binary, which needs DATABASE_URL")),
+            held_in(&test(&ignored(
+                "starts the binary, which needs DATABASE_URL"
+            ))),
             BTreeSet::from(["binary"])
         );
         assert!(
-            held_in("Err(\"needs DATABASE_URL to be set\")").is_empty(),
+            held_in(
+                "fn check() -> Result<(), &'static str> { Err(\"needs DATABASE_URL to be set\") }"
+            )
+            .is_empty(),
             "a message that starts the same way is no test"
         );
+        assert!(
+            held_in(&format!(
+                "/// ```ignore\n/// {}\n/// fn example() {{}}\n/// ```\nfn documented() {{}}",
+                ignored("needs DATABASE_URL")
+            ))
+            .is_empty(),
+            "nor is an example in a comment"
+        );
         assert_eq!(
-            reasons_in(&format!("{}\nfn ignore_it() {{}}", ignored("needs S3Mock"))),
-            ["needs S3Mock; run with --include-ignored"]
+            held_in(&format!(
+                "{}\nfn half_written(",
+                ignored("needs Valkey or Redis on localhost:6379")
+            )),
+            BTreeSet::from(["redis"]),
+            "a file whose syntax cannot be read holds each integration whose reason it holds"
+        );
+    }
+
+    #[test]
+    fn ignored_tests_are_read_from_the_syntax() {
+        let file = format!(
+            "mod tests {{\n    mod redis {{\n        #[tokio::test]\n        {}\n        \
+             async fn counts() {{}}\n    }}\n    #[test]\n    #[ignore]\n    fn bare() {{}}\n    \
+             #[test]\n    fn runs() {{}}\n}}\n\
+             kernel::contract_tests! {{\n    checks: [claims, gives_back];\n    #[tokio::test]\n    \
+             in_memory() => queue();\n    \
+             #[sqlx::test(migrator = \"jobs_infrastructure::MIGRATOR\")]\n    {}\n    \
+             postgres(pool: PgPool) => {{ PgJobQueue::new(pool) }};\n}}\n",
+            ignored("needs Valkey or Redis on localhost:6379"),
+            ignored("needs DATABASE_URL"),
+        );
+        let tests = ignored_in(&file).expect("the file parses");
+        let found: Vec<(String, Option<&str>)> = tests
+            .iter()
+            .map(|test| (test.path.join("::"), test.reason.as_deref()))
+            .collect();
+        let redis = Some("needs Valkey or Redis on localhost:6379; run with --include-ignored");
+        let postgres = Some("needs DATABASE_URL; run with --include-ignored");
+        assert_eq!(
+            found,
+            [
+                ("tests::redis::counts".to_owned(), redis),
+                ("tests::bare".to_owned(), None),
+                ("postgres::claims".to_owned(), postgres),
+                ("postgres::gives_back".to_owned(), postgres),
+            ]
+        );
+        assert_eq!(
+            ignored_in("kernel::contract_tests! { postgres() => queue(); }"),
+            None,
+            "a call that does not parse leaves what the file ignores unknown"
+        );
+        assert_eq!(ignored_in("fn half_written("), None);
+    }
+
+    #[test]
+    fn a_file_is_the_modules_its_path_makes() {
+        let modules = |file: &str| modules_of(Path::new(file), |dir| dir == Path::new("tests/api"));
+        let none: [&str; 0] = [];
+        assert_eq!(modules("src/lib.rs"), none);
+        assert_eq!(modules("src/attempts.rs"), ["attempts"]);
+        assert_eq!(modules("src/queue/mod.rs"), ["queue"]);
+        assert_eq!(modules("src/queue/postgres.rs"), ["queue", "postgres"]);
+        assert_eq!(modules("src/bin/tool.rs"), none);
+        assert_eq!(modules("src/bin/tool/main.rs"), none);
+        assert_eq!(modules("src/bin/tool/args.rs"), ["args"]);
+        assert_eq!(modules("tests/contract.rs"), none);
+        assert_eq!(modules("tests/api/main.rs"), none);
+        assert_eq!(modules("tests/api/orders.rs"), ["orders"]);
+        assert_eq!(
+            modules("tests/support/database.rs"),
+            ["support", "database"],
+            "a directory of tests/ without a main.rs is not a test of its own"
+        );
+        assert_eq!(modules("build.rs"), none);
+    }
+
+    fn declared_as(path: &str, reason: Option<&str>) -> Declared {
+        Declared {
+            package: "jobs-infrastructure".to_owned(),
+            file: PathBuf::from("modules/jobs/infrastructure/tests/contract.rs"),
+            path: path.split("::").map(str::to_owned).collect(),
+            reason: reason.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn each_ignored_test_gives_the_reason_of_its_integration() {
+        let postgres = Some("needs DATABASE_URL; run with --include-ignored");
+        assert!(
+            mispaired(&[
+                declared_as("postgres::claims", postgres),
+                declared_as(
+                    "queue::rabbitmq::claims",
+                    Some("needs RabbitMQ on localhost:5672 (docker compose up -d)")
+                ),
+                declared_as("claims", postgres),
+                declared_as("postgres::redis::a_mix_up", postgres),
+            ])
+            .is_empty(),
+            "a path that names no integration, or several, is left to `misnamed`"
+        );
+
+        let wrong = mispaired(&[
+            declared_as("rabbitmq::claims", postgres),
+            declared_as("postgres::bare", None),
+            declared_as("postgres::stores", Some("needs MySQL on localhost:3306")),
+        ]);
+        assert_eq!(wrong.len(), 3, "{wrong:?}");
+        assert!(
+            wrong[0].contains("`rabbitmq::claims` is in a module named after rabbitmq"),
+            "{}",
+            wrong[0]
+        );
+        assert!(wrong[0].contains("\"needs RabbitMQ…\""), "{}", wrong[0]);
+        assert!(wrong[1].contains("without a reason"), "{}", wrong[1]);
+        assert!(wrong[2].contains("which no integration"), "{}", wrong[2]);
+    }
+
+    #[test]
+    fn each_listed_test_is_one_that_a_file_declares() {
+        let postgres = Some("needs DATABASE_URL; run with --include-ignored");
+        let list = "postgres::claims: test\npostgres::claims: test\n\
+                    src/lib.rs - doc (line 3): test\n";
+        assert!(
+            undeclared(
+                list,
+                &[
+                    declared_as("postgres::claims", postgres),
+                    declared_as("postgres::claims", postgres)
+                ],
+                &[]
+            )
+            .is_empty(),
+            "two test binaries may hold a test of the same name"
+        );
+
+        let missing = undeclared(
+            list,
+            &[declared_as("postgres::claims", postgres)],
+            &[PathBuf::from("modules/jobs/infrastructure/src/new.rs")],
+        );
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert!(missing[0].starts_with("`postgres::claims` is ignored, but"));
+        assert!(
+            missing[0].contains("modules/jobs/infrastructure/src/new.rs"),
+            "{}",
+            missing[0]
         );
     }
 
@@ -897,9 +1558,10 @@ mod tests {
 credentials::postgres::stores_a_credential: test
 revoked_tokens::redis::a_revoked_token_stays_revoked: test
 rabbitmq::a_queue_of_another_type_is_refused: test
+postgres::redis_url::is_read: test
 shared/kernel/src/testing.rs - testing::contract_tests (line 325): test
 
-3 tests, 0 benchmarks
+4 tests, 0 benchmarks
 ";
         assert!(misnamed(list).is_empty(), "{:?}", misnamed(list));
 
@@ -907,9 +1569,10 @@ shared/kernel/src/testing.rs - testing::contract_tests (line 325): test
             "reset_link_survives_a_failed_credential_write: test\n\
              postgres::redis::a_mix_up: test\n\
              mysql::stores_a_user: test\n\
-             users::postgres: test\n",
+             users::postgres: test\n\
+             legacy_rabbitmq::postgres::claims: test\n",
         );
-        assert_eq!(wrong.len(), 4, "{wrong:?}");
+        assert_eq!(wrong.len(), 5, "{wrong:?}");
         assert!(wrong[0].contains("no module of its path"), "{}", wrong[0]);
         assert!(wrong[0].contains("mod postgres"), "{}", wrong[0]);
         assert!(wrong[1].contains("more than one integration (postgres, redis)"));
@@ -920,6 +1583,12 @@ shared/kernel/src/testing.rs - testing::contract_tests (line 325): test
         assert!(
             wrong[3].contains("no module of its path"),
             "a test's own name is not a module"
+        );
+        assert!(
+            wrong[4].contains("is named after postgres")
+                && wrong[4].contains("so `rabbitmq::` would select it too"),
+            "libtest matches a filter anywhere in a path: {}",
+            wrong[4]
         );
     }
 

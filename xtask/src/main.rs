@@ -21,8 +21,8 @@ commands:
     --all           every package, whatever changed
     --github        print, for $GITHUB_OUTPUT, `packages`, `all`, `image`
                     and `msrv`, and the integration tests the change calls
-                    for: `integrations`, `services`, `integration_packages`
-                    and `tests` (xtask/src/integrations.rs)
+                    for: `integrations`, `services` and `runs`
+                    (xtask/src/integrations.rs)
   architecture    check crate dependencies and migrations against the rules
                   in docs/architecture.md (also runs as part of `cargo test`)
   integrations    list the integrations: the services that some tests need,
@@ -30,7 +30,8 @@ commands:
     --check [<cargo test options>]
                     check that each ignored test of the packages the options
                     select (default: --workspace) is in a module named after
-                    its integration, as CI selects it by that name
+                    its integration, and ignored for that integration's
+                    reason, as CI selects it by both
   migrations      check that merged migrations are unchanged, and that new
                   ones keep the running release working
                   (docs/guides/change-the-database-schema.md)
@@ -269,25 +270,29 @@ fn affected(root: &Path, options: &[&str]) -> ExitCode {
     } else if selection.names.is_empty() {
         eprintln!("No integration test is called for.");
     } else {
+        let runs: Vec<String> = selection
+            .runs
+            .iter()
+            .map(|run| {
+                format!(
+                    "those of {} in {}",
+                    run.names.iter().copied().collect::<Vec<_>>().join(", "),
+                    run.packages
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+            .collect();
         eprintln!(
-            "The integration tests of {} run, in {}, with {}.",
-            selection
-                .names
-                .iter()
-                .copied()
-                .collect::<Vec<_>>()
-                .join(", "),
-            selection
-                .packages
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", "),
+            "The integration tests run with {}: {}.",
             selection
                 .services()
                 .into_iter()
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            runs.join("; ")
         );
     }
     if let Some(commands) = selection.commands() {
@@ -361,21 +366,70 @@ fn check_integrations(root: &Path, options: &[&str]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let list = String::from_utf8_lossy(&output.stdout);
-    let problems = xtask::integrations::misnamed(&list);
+    let mut problems = xtask::integrations::misnamed(&list);
+    let (tests, unread) = match declared_in(root, options) {
+        Ok(declared) => declared,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    problems.extend(xtask::integrations::mispaired(&tests));
+    problems.extend(xtask::integrations::undeclared(&list, &tests, &unread));
     for problem in &problems {
         eprintln!("- {problem}\n");
     }
     if problems.is_empty() {
-        let tests = xtask::integrations::listed_tests(&list).count();
-        println!("integrations: ok, {tests} ignored tests, each named after its integration");
+        let listed = xtask::integrations::listed_tests(&list).count();
+        println!(
+            "integrations: ok, {listed} ignored tests, each named after its integration and \
+             ignored for its reason"
+        );
         ExitCode::SUCCESS
     } else {
         eprintln!(
-            "{} ignored test(s) named after no integration, or several",
+            "{} problem(s): a pull request would not select those tests as their changes \
+             call for",
             problems.len()
         );
         ExitCode::FAILURE
     }
+}
+
+/// The ignored tests that the Rust files of the packages `options` select
+/// declare, and the files whose syntax could not be read: every package for
+/// `--workspace` or no `-p`, and otherwise those that `-p` names, as
+/// `cargo test` takes them.
+fn declared_in(
+    root: &Path,
+    options: &[&str],
+) -> Result<(Vec<xtask::integrations::Declared>, Vec<std::path::PathBuf>), String> {
+    let packages = xtask::affected::load(root)?;
+    let mut named = std::collections::BTreeSet::new();
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        match *option {
+            "-p" | "--package" => named.extend(options.next().copied()),
+            option => named.extend(
+                option
+                    .strip_prefix("--package=")
+                    .or_else(|| option.strip_prefix("-p")),
+            ),
+        }
+    }
+    named.retain(|name: &&str| !name.is_empty());
+    let (mut tests, mut unread) = xtask::integrations::declared(root, &packages)?;
+    if !named.is_empty() {
+        tests.retain(|test| named.contains(test.package.as_str()));
+        unread.retain(|path| {
+            matches!(
+                xtask::affected::owner(&packages, path),
+                xtask::affected::Owner::Code(name) | xtask::affected::Owner::Tests(name)
+                    if named.contains(name)
+            )
+        });
+    }
+    Ok((tests, unread))
 }
 
 /// Lists the changed files and what each belongs to, on stderr.

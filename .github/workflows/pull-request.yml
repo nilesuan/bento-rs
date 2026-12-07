@@ -2,10 +2,10 @@ name: Pull request
 
 # What a pull request adds to the checks of each push (commit.yml): the
 # tests that need a service, for the integrations its change calls for, with
-# their services alone; and, when it changes the dependencies (a manifest or
-# the lockfile), the toolchain or the image's recipe, the build on the
-# minimum Rust version and the Docker image. A push to main runs all of
-# them, on everything (ci.yml). ADR 0045.
+# their services alone; the build on the minimum Rust version, when it
+# changes a manifest, the lockfile or the toolchain; and the Docker image,
+# for those and for the Dockerfile or .dockerignore. A push to main runs all
+# of them, on everything (ci.yml). ADR 0045.
 on:
   pull_request:
   workflow_call:
@@ -50,8 +50,7 @@ jobs:
       msrv: ${{ steps.affected.outputs.msrv }}
       integrations: ${{ steps.affected.outputs.integrations }}
       services: ${{ steps.affected.outputs.services }}
-      integration_packages: ${{ steps.affected.outputs.integration_packages }}
-      tests: ${{ steps.affected.outputs.tests }}
+      runs: ${{ steps.affected.outputs.runs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,8 +60,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Prints `packages`, `all`, `image` and `msrv`, and `integrations`,
-      # `services`, `integration_packages` and `tests`, which select the
-      # integration tests, and explains them in the log.
+      # `services` and `runs`, which select the integration tests, and
+      # explains them in the log.
       - name: Find what the change calls for
         id: affected
         env:
@@ -88,8 +87,7 @@ jobs:
     env:
       DATABASE_URL: postgres://bento:bento@localhost:5432/bento
       SERVICES: ${{ needs.changes.outputs.services }}
-      PACKAGES: ${{ needs.changes.outputs.integration_packages }}
-      TESTS: ${{ needs.changes.outputs.tests }}
+      RUNS: ${{ needs.changes.outputs.runs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
@@ -97,23 +95,27 @@ jobs:
         with:
           save-if: ${{ needs.changes.outputs.all == 'true' }}
       # The services of docker-compose.yml, as a developer starts them.
-      # --wait waits for each health check; S3Mock and ElasticMQ have none,
-      # so the next steps wait for their APIs.
+      # --wait waits until the health check of each passes.
       - name: Start the services
         run: |
           read -ra services <<< "$SERVICES"
           docker compose up --detach --wait --wait-timeout 180 "${services[@]}"
-      - name: Wait for S3Mock
-        if: contains(needs.changes.outputs.services, 's3mock')
-        run: timeout 60 bash -c 'until curl -sf http://localhost:9090/ > /dev/null; do sleep 1; done'
-      - name: Wait for ElasticMQ
-        if: contains(needs.changes.outputs.services, 'elasticmq')
-        run: timeout 60 bash -c 'until curl -sf "http://localhost:9324/?Action=ListQueues" > /dev/null; do sleep 1; done'
+      # One `cargo test` for each line of `runs`: its packages, a `|`, then
+      # its filters. Each selects, in its packages, the tests of the
+      # integrations that the change calls for there, and no others. Every
+      # run is made, and the step fails if any did.
       - name: Run the tests that need those services
         run: |
-          read -ra packages <<< "$PACKAGES"
-          read -ra tests <<< "$TESTS"
-          cargo test "${packages[@]}" --locked -- --ignored "${tests[@]}"
+          mapfile -t runs <<< "$RUNS"
+          failed=0
+          for run in "${runs[@]}"; do
+            [ -n "$run" ] || continue
+            IFS='|' read -r packages tests <<< "$run"
+            read -ra packages <<< "$packages"
+            read -ra tests <<< "$tests"
+            cargo test "${packages[@]}" --locked -- --ignored "${tests[@]}" || failed=1
+          done
+          exit "$failed"
 
   # The name leaves the version out, so that raising it does not rename a
   # required check. Code that needs a newer Rust is caught by the run on

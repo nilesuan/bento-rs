@@ -1,47 +1,32 @@
 //! The integrations that xtask/src/integrations.rs lists match this
-//! workspace: each ignored test is ignored for one of their reasons, so
-//! that a change to its file calls for it; their services are those of
-//! docker-compose.yml; and the files they name are there.
+//! workspace: each ignored test is ignored for the reason of the integration
+//! it is named after, so that a change to its file calls for it and a pull
+//! request selects it; their services are those of docker-compose.yml, with
+//! a health check that says when each is ready; and the files they name are
+//! there.
 
 use std::fs;
 
-use xtask::integrations::{INTEGRATIONS, reasons_in, rust_files};
+use xtask::affected::load;
+use xtask::integrations::{INTEGRATIONS, declared, mispaired};
 
 #[test]
-fn each_ignored_test_needs_the_service_of_an_integration() {
+fn each_ignored_test_is_ignored_for_the_integration_it_is_named_after() {
     let root = xtask::workspace_root();
-    let files = rust_files(&root).expect("could not list the workspace's files");
+    let packages = load(&root).expect("could not inspect the workspace");
+    let (tests, unread) = declared(&root, &packages).expect("could not read the workspace's files");
     assert!(
-        files.len() > 100,
-        "expected the workspace's files, found {}",
-        files.len()
+        unread.is_empty(),
+        "xtask could not read the syntax of {unread:?}, so it does not know which tests they \
+         ignore. If they compile, a newer syn reads them"
     );
-
-    let mut ignored = 0;
-    let mut problems = Vec::new();
-    for path in files {
-        let Ok(contents) = fs::read_to_string(root.join(&path)) else {
-            continue;
-        };
-        for reason in reasons_in(&contents) {
-            ignored += 1;
-            if !INTEGRATIONS
-                .iter()
-                .any(|integration| reason.starts_with(integration.reason))
-            {
-                problems.push(format!("{}: \"{reason}\"", path.display()));
-            }
-        }
-    }
-    assert!(ignored > 40, "expected the ignored tests, found {ignored}");
     assert!(
-        problems.is_empty(),
-        "these tests are ignored for a reason that no integration of \
-         xtask/src/integrations.rs gives, so no pull request would run them. \
-         Start the reason as the integration whose service the test needs \
-         does, or add the integration:\n{}",
-        problems.join("\n")
+        tests.len() > 100,
+        "expected the ignored tests, found {}",
+        tests.len()
     );
+    let problems = mispaired(&tests);
+    assert!(problems.is_empty(), "{}", problems.join("\n\n"));
 }
 
 #[test]
@@ -53,6 +38,37 @@ fn each_service_is_one_of_docker_compose() {
             assert!(
                 compose.lines().any(|line| line == format!("  {service}:")),
                 "{} needs `{service}`, which docker-compose.yml does not define",
+                integration.name
+            );
+        }
+    }
+}
+
+/// `docker compose up --wait`, which CI and the commands of `cargo xtask
+/// affected` start the services with, waits for each health check to pass.
+/// A service without one counts as ready once it starts, before it answers.
+#[test]
+fn each_service_says_when_it_is_ready() {
+    let compose = fs::read_to_string(xtask::workspace_root().join("docker-compose.yml"))
+        .expect("could not read docker-compose.yml");
+    let lines: Vec<&str> = compose.lines().collect();
+    for integration in INTEGRATIONS {
+        for service in integration.services {
+            let Some(at) = lines
+                .iter()
+                .position(|line| *line == format!("  {service}:"))
+            else {
+                // each_service_is_one_of_docker_compose says so.
+                continue;
+            };
+            let mut definition = lines[at + 1..]
+                .iter()
+                .take_while(|line| line.is_empty() || line.starts_with("    "));
+            assert!(
+                definition.any(|line| *line == "    healthcheck:"),
+                "`{service}`, which the tests of {} need, has no health check in \
+                 docker-compose.yml, so `docker compose up --wait` does not wait until it \
+                 answers, and the tests may start first. Give it one",
                 integration.name
             );
         }

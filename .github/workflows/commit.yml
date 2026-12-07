@@ -120,10 +120,11 @@ jobs:
         run: |
           read -ra packages <<< "$PACKAGES"
           cargo test "${packages[@]}" --locked
-      # A pull request selects the tests that need a service by the module
-      # they are in, named after the integration whose service they need
-      # (xtask/src/integrations.rs). One that is not in such a module would
-      # never run there.
+      # A pull request finds the tests that a change calls for by their
+      # ignore reasons, and selects them by the module they are in, named
+      # after the integration whose service they need
+      # (xtask/src/integrations.rs). One whose module and reason do not name
+      # the same integration would never run there.
       - name: Check that each test that needs a service names it
         run: |
           read -ra packages <<< "$PACKAGES"
