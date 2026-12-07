@@ -16,9 +16,19 @@ commands:
                     branch left it, uncommitted and new files included
                     (default: origin/main)
     --all           every package, whatever changed
-    --github        print `packages`, `all` and `image` for $GITHUB_OUTPUT
+    --github        print, for $GITHUB_OUTPUT, `packages`, `all`, `image`
+                    and `msrv`, and the integration tests the change calls
+                    for: `integrations`, `services` and `runs`
+                    (xtask/src/integrations.rs)
   architecture    check crate dependencies and migrations against the rules
                   in docs/architecture.md (also runs as part of `cargo test`)
+  integrations    list the integrations: the services that some tests need,
+                  and the files whose change calls for their tests
+    --check [<cargo test options>]
+                    check that each ignored test of the test binaries the
+                    options select (default: --workspace) is in a module
+                    named after its integration, and ignored for that
+                    integration's reason, as CI selects it by both
   migrations      check that merged migrations are unchanged, and that new
                   ones keep the running release working
                   (docs/guides/change-the-database-schema.md)
@@ -35,6 +45,11 @@ fn main() -> ExitCode {
 
     match args.as_slice() {
         ["affected", options @ ..] => affected(&root, options),
+        ["integrations"] => {
+            list_integrations();
+            ExitCode::SUCCESS
+        }
+        ["integrations", "--check", options @ ..] => check_integrations(&root, options),
         ["migrations", options @ ..] => migrations(&root, options),
         ["architecture"] => match xtask::architecture::check(&root) {
             Ok(violations) if violations.is_empty() => {
@@ -183,8 +198,11 @@ fn affected(root: &Path, options: &[&str]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let affected = if all {
-        xtask::affected::Affected::all(&packages)
+    let (affected, selection) = if all {
+        (
+            xtask::affected::Affected::all(&packages),
+            xtask::integrations::Selection::everywhere(),
+        )
     } else {
         let changed = match xtask::affected::changed_files(root, base) {
             Ok(changed) => changed,
@@ -196,8 +214,27 @@ fn affected(root: &Path, options: &[&str]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        let held = match xtask::integrations::held_by(root, &packages) {
+            Ok(held) => held,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let built = match xtask::integrations::built_from(root) {
+            Ok(built) => built,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
         explain(&packages, &changed, base);
-        xtask::affected::affected(&packages, &changed)
+        (
+            xtask::affected::affected(&packages, &changed),
+            xtask::integrations::select(&packages, &changed, &held, &built, |path| {
+                std::fs::read_to_string(root.join(path)).ok()
+            }),
+        )
     };
 
     if affected.everything {
@@ -219,21 +256,122 @@ fn affected(root: &Path, options: &[&str]) -> ExitCode {
     }
     if !affected.everything {
         eprintln!(
-            "The Docker image {}.",
+            "The Docker image {}, and the minimum Rust version {}.",
             if affected.image {
                 "is affected"
             } else {
                 "is not affected"
+            },
+            if affected.msrv {
+                "is affected"
+            } else {
+                "is not"
             }
         );
     }
+    if selection.everywhere {
+        eprintln!("Every integration test runs, in every package.");
+    } else if selection.names.is_empty() {
+        eprintln!("No integration test is called for.");
+    } else {
+        let runs: Vec<String> = selection
+            .runs
+            .iter()
+            .map(|run| {
+                format!(
+                    "those of {} in {}",
+                    run.names.iter().copied().collect::<Vec<_>>().join(", "),
+                    run.packages
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+            .collect();
+        eprintln!(
+            "The integration tests run with {}: {}.",
+            selection
+                .services()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", "),
+            runs.join("; ")
+        );
+    }
+    if let Some(commands) = selection.commands() {
+        eprintln!("To run them as a pull request does:");
+        for command in commands.lines() {
+            eprintln!("  {command}");
+        }
+    }
 
     if github {
-        print!("{}", affected.github_output());
+        print!("{}{}", affected.github_output(), selection.github_output());
     } else if !affected.packages.is_empty() {
         println!("{}", affected.cargo_args().join(" "));
     }
     ExitCode::SUCCESS
+}
+
+/// Prints each integration: its name, its services, its tests' reason and
+/// its files.
+fn list_integrations() {
+    for integration in xtask::integrations::INTEGRATIONS {
+        println!(
+            "{}: services {}; tests ignored as \"{}…\"{}",
+            integration.name,
+            integration.services.join(", "),
+            integration.reason,
+            if integration.follows_code {
+                ""
+            } else {
+                "; runs for its files alone"
+            }
+        );
+        for file in integration.files {
+            println!("  {file}");
+        }
+    }
+    println!(
+        "every integration: {}",
+        xtask::integrations::EVERY_INTEGRATION.join(", ")
+    );
+}
+
+/// Checks the ignored tests of the test binaries that `options` select, as
+/// `cargo test` takes them.
+fn check_integrations(root: &Path, options: &[&str]) -> ExitCode {
+    let options = if options.is_empty() {
+        &["--workspace"][..]
+    } else {
+        options
+    };
+    let checked = match xtask::integrations::check(root, options) {
+        Ok(checked) => checked,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for problem in &checked.problems {
+        eprintln!("- {problem}\n");
+    }
+    if checked.problems.is_empty() {
+        println!(
+            "integrations: ok, {} ignored tests in {} test binaries, each named after its \
+             integration and ignored for its reason",
+            checked.listed, checked.binaries
+        );
+        ExitCode::SUCCESS
+    } else {
+        eprintln!(
+            "{} problem(s): a pull request would not select those tests as their changes \
+             call for",
+            checked.problems.len()
+        );
+        ExitCode::FAILURE
+    }
 }
 
 /// Lists the changed files and what each belongs to, on stderr.

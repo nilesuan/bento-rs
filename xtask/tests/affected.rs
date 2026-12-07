@@ -1,6 +1,6 @@
 //! What CI would check for a change to each crate of this workspace: a
 //! change to a module checks that module, `server` and `xtask`, never
-//! another module, and builds the image again.
+//! another module, and leaves the image to the run on `main`.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -53,8 +53,8 @@ fn a_change_to_a_module_checks_no_other_module() {
             );
         }
         assert!(
-            selection.image,
-            "a change to {} skips the image",
+            !selection.image,
+            "a change to {} builds the image on a pull request",
             package.name
         );
         assert!(!selection.everything);

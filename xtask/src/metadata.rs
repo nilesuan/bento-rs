@@ -20,6 +20,18 @@ pub(crate) struct Package {
     pub name: String,
     pub manifest_path: PathBuf,
     pub dependencies: Vec<Dependency>,
+    #[serde(default)]
+    pub targets: Vec<Target>,
+}
+
+/// What a package builds: its library, a binary, a test, a benchmark, an
+/// example or its build script.
+#[derive(Deserialize)]
+pub(crate) struct Target {
+    /// `lib`, `bin`, `test`, `bench`, `example`, `custom-build`, and so on.
+    pub kind: Vec<String>,
+    /// The file its modules start from.
+    pub src_path: PathBuf,
 }
 
 #[derive(Deserialize)]
