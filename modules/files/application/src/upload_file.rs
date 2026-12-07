@@ -96,7 +96,7 @@ impl UploadFile {
                             key = %file.blob_key(),
                             error = ?queue,
                             "could not queue the removal of the content of a file whose \
-                             record was not saved; it is left behind"
+                             record was not saved; it may be left behind"
                         );
                     }
                 }
