@@ -210,6 +210,7 @@ impl UserEraser for FakeUserEraser {
 pub struct FakeChangeRecords {
     changes: Vec<Change>,
     down: bool,
+    own_list: Option<AccessRequest>,
 }
 
 impl FakeChangeRecords {
@@ -217,16 +218,22 @@ impl FakeChangeRecords {
     pub fn new(changes: impl IntoIterator<Item = Change>) -> Self {
         Self {
             changes: changes.into_iter().collect(),
-            down: false,
+            ..Self::default()
         }
     }
 
     /// Fails every time, as a module whose store does not answer would.
     pub fn down() -> Self {
         Self {
-            changes: Vec::new(),
             down: true,
+            ..Self::default()
         }
+    }
+
+    /// As a module whose own list asks for `request`.
+    pub fn with_own_list(mut self, request: AccessRequest) -> Self {
+        self.own_list = Some(request);
+        self
     }
 }
 
@@ -247,6 +254,10 @@ impl ChangeRecords for FakeChangeRecords {
                 .cloned(),
             Change::sort_key,
         )
+    }
+
+    fn own_list(&self) -> Option<AccessRequest> {
+        self.own_list.clone()
     }
 }
 

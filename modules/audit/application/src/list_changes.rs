@@ -13,7 +13,9 @@ pub type ChangeSources = Vec<(&'static str, Arc<dyn ChangeRecords>)>;
 /// Who changed what, and when, in every module that records changes: one
 /// list, the newest first, a page at a time, narrowed by `filter`
 /// (ADR 0047). Needs `audit:ListChanges` on `urn:bento::audit:change/*`,
-/// which only `AdministratorAccess` allows out of the box.
+/// which only `AdministratorAccess` allows out of the box, and what each
+/// module's own list needs, such as `access:ListChanges`: a caller denied
+/// one of them is refused, so that a deny of a module's list holds here.
 ///
 /// It reads the page from each module, with the same filter and cursor,
 /// and merges them: every list is in the same order, by time then id, and
@@ -42,6 +44,14 @@ impl ListChanges {
         self.authorizer
             .authorize(actor, &LIST_CHANGES.on(ALL_CHANGES))
             .await?;
+        // A module's own list guards its records here too. A caller that a
+        // policy denies it, even one it allows `*`, is refused the one list,
+        // never shown it without that module's records.
+        for (_, source) in self.sources.iter() {
+            if let Some(own_list) = source.own_list() {
+                self.authorizer.authorize(actor, &own_list).await?;
+            }
+        }
         // A cursor that cannot be read, or that is of another list's order,
         // is refused before any module is read, whichever modules there are.
         // Whether a page gave it is not checked: it is only a position.
@@ -227,6 +237,95 @@ mod tests {
 
         assert_eq!(err.kind(), ErrorKind::Forbidden);
         assert_eq!(authorizer.asked(), [LIST_CHANGES.on(ALL_CHANGES)]);
+    }
+
+    #[tokio::test]
+    async fn a_caller_denied_a_modules_own_list_is_refused_the_one_list() {
+        let own_list = Action::new("access:ListChanges").on("urn:bento::access:change/*");
+        // Allowed everything but access's own list, as `*` and a deny allow.
+        let authorizer = Arc::new(FakeAuthorizer::allowing(|_, request| {
+            request.action().name() != "access:ListChanges"
+        }));
+        let admin = Actor::user(Uuid::now_v7());
+        let list = ListChanges::new(
+            authorizer.clone(),
+            vec![
+                (
+                    "access",
+                    Arc::new(
+                        FakeChangeRecords::new([change(&admin, "access:PutRole", 1)])
+                            .with_own_list(own_list.clone()),
+                    ),
+                ),
+                (
+                    "features",
+                    records([change(&admin, "features:UpdateFeature", 2)]),
+                ),
+            ],
+        );
+
+        let err = list
+            .execute(
+                &Actor::user(Uuid::now_v7()),
+                &ChangeFilter::default(),
+                PageRequest::default(),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), "authorization.denied");
+        assert_eq!(
+            authorizer.asked(),
+            [LIST_CHANGES.on(ALL_CHANGES), own_list],
+            "the one list, then each module's own list, if it has one"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_caller_allowed_every_modules_own_list_reads_them_all() {
+        let authorizer = Arc::new(FakeAuthorizer::allow_all());
+        let admin = Actor::user(Uuid::now_v7());
+        let own_list = |module: &str| {
+            Action::new(match module {
+                "access" => "access:ListChanges",
+                _ => "identity:ListChanges",
+            })
+            .on(format!("urn:bento::{module}:change/*"))
+        };
+        let list = ListChanges::new(
+            authorizer.clone(),
+            vec![
+                (
+                    "access",
+                    Arc::new(
+                        FakeChangeRecords::new([change(&admin, "access:PutRole", 1)])
+                            .with_own_list(own_list("access")),
+                    ),
+                ),
+                (
+                    "identity",
+                    Arc::new(
+                        FakeChangeRecords::new([change(&admin, "identity:CreateClientSecret", 2)])
+                            .with_own_list(own_list("identity")),
+                    ),
+                ),
+            ],
+        );
+
+        let page = list
+            .execute(&admin, &ChangeFilter::default(), PageRequest::default())
+            .await
+            .unwrap();
+
+        assert_eq!(page.items().len(), 2);
+        assert_eq!(
+            authorizer.asked(),
+            [
+                LIST_CHANGES.on(ALL_CHANGES),
+                own_list("access"),
+                own_list("identity")
+            ]
+        );
     }
 
     #[tokio::test]

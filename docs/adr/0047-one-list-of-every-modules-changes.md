@@ -19,7 +19,7 @@ Ways to merge:
 
 ## Decision
 
-- **`kernel::ChangeRecords`** lists a module's records with a filter and a page, as the module's own list does. Access and identity implement it in their application layers, over their `ChangeLog`, and offer it as `change_records()`. It asks the authorizer nothing: a call between modules carries no actor, and the module that calls it has already authorized its caller.
+- **`kernel::ChangeRecords`** lists a module's records with a filter and a page, as the module's own list does. Access and identity implement it in their application layers, over their `ChangeLog`, and offer it as `change_records()`. It asks the authorizer nothing, as a call between modules carries no actor. It names what the module's own list asks, if the module has one (`own_list`).
 - **An `audit` module that holds no data.** Its domain declares `audit:ListChanges` on `urn:bento::audit:change/*`. It has one use case, `ListChanges`, with its REST route and GraphQL field. It has no contracts, no infrastructure and no schema.
 <!-- coderabbit-ai-generated:v1 -->
 
@@ -29,6 +29,7 @@ Ways to merge:
 - **The use case authorizes before checking the cursor's key.** In `ListChanges::execute`, `page.position::<TimeAndId>()` rejects a cursor for another list order or an invalid time-and-ID payload with `page.invalid_cursor`, before reading any module. It accepts any valid position without checking whether a page issued it. It reads the page from each module with the same filter and cursor, and merges them with `PageRequest::merge`. Every list is in the same order, time then id, and ids are version 7 UUIDs, unique across modules. So a cursor of the merged list is a cursor of each module's list, and each module's page holds every one of its records that the merged page holds. A module that cannot answer fails the list, and the logged error names the module.
 
 <!-- /coderabbit-ai-generated:v1 -->
+- **A module's own list guards its records in the one list too.** After `audit:ListChanges`, the use case asks what each module's own list asks, as `own_list` names it: `access:ListChanges` and `identity:ListChanges`. A caller that a policy denies one of them, even one it allows `*`, is refused the whole list, never shown it without that module's records. A module with no list of its own names nothing to ask. Asking only `audit:ListChanges` would let a caller allowed `*` read a module's records that a policy denies it, and an earlier release cannot save the deny of `audit:ListChanges` that would stop that.
 - **It is served at `GET /api/v1/audit/changes`**, with `actor`, `principal`, `resource`, `limit`, `after` and `before`, and as `auditChanges`, like the modules' own lists. Only `AdministratorAccess` allows `audit:ListChanges` out of the box.
 - **`server` lists the modules** in `Modules::wire`: access, and identity while this server keeps the accounts. Behind an identity provider, identity is left out, as its own list then answers `identity.provider_managed`.
 - **The modules' own lists stay**, behind their own actions, for a project that lets someone read one module's records but not the others'.
@@ -41,4 +42,4 @@ Ways to merge:
 - A module that does not answer fails the whole list, as its own list fails too. The other modules' own lists still answer.
 - The records stay where ADR 0041 put them: in each module's schema, written in the change's transaction, and the database refuses edits to them (ADR 0046).
 - `audit:ListChanges` is new, so an instance of an earlier release, during the rollout or after a rollback, refuses to create or update a policy that names it (`access.invalid_policy`). It still applies the policy as stored, and warns at start that the policy is stale. A project puts such a statement in a policy of its own, so that its other policies can still be changed there.
-- The one list asks only for `audit:ListChanges`. A caller that a policy allows `*`, but denies a module's own list, reads that module's records in the one list, unless it is denied `audit:ListChanges` too. No other action pattern covers another module's actions.
+- A caller reads the one list only where it may read each module's own list as well: admins may, and a deny of a module's list holds in the one list. A project that lets someone read one module's records gives them that module's list.

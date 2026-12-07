@@ -100,7 +100,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
   A project made from an earlier commit copies `server/src/health.rs`, and turns on tokio's `test-util` for the tests of `server` alone, which stop the clock: `tokio = { workspace = true, features = ["test-util"] }` under `[dev-dependencies]` in `server/Cargo.toml`. It copies the changes to `server/src/lib.rs` (`mod health`, and the exports `Health`, `Heartbeat`, `Running`, `JOB_STALL` and `notification_heartbeat`), `server/src/main.rs`, `server/src/app.rs`, `server/src/jobs.rs`, `server/src/worker.rs`, `shared/platform/src/config.rs`, `shared/platform/src/telemetry.rs`, and `server/tests/api/support.rs`, whose `TestApp` builds `App` with its `health`; to `modules/notifications/application/src/deliver_due.rs`: the public `LEASE`, `RETURN_TIMEOUT` and `execute_until`, with the `give_back` it calls, and `Notification` in its import from `notifications_domain`; and to `modules/jobs/infrastructure/src/lib.rs` (`CLAIM_BUDGET`), and to `sqs.rs` and `rabbitmq.rs` beside it. It copies the `Dockerfile`, and the `build-args` of both workflows. It raises `terminationGracePeriodSeconds` above the longest wait in stopping, plus 20 seconds: the delay plus `APP_REQUEST_TIMEOUT_SECS` for `serve`; and for the workers, in `work` and in `serve` while it runs them, 35 seconds for the email in hand and the longest job's timeout ([run the image](docs/guides/run-the-image.md#3-run-it-in-kubernetes)). It sets `APP_HEALTH_PORT`, with probes, on its workers.
 
-- **One list of every module's records of changes, for admins** (#68, [ADR 0047](docs/adr/0047-one-list-of-every-modules-changes.md)): `GET /api/v1/audit/changes` and the `auditChanges` query list the records that access and identity keep (#43) together, the newest first. They take the filters of each module's own list (`actor`, `principal`, `resource`) and its pages, with one cursor for both modules. They ask for the new action `audit:ListChanges`, which only `AdministratorAccess` allows out of the box. Behind an identity provider, the list holds access's records alone. Each module's own list stays as it was.
+- **One list of every module's records of changes, for admins** (#68, [ADR 0047](docs/adr/0047-one-list-of-every-modules-changes.md)): `GET /api/v1/audit/changes` and the `auditChanges` query list the records that access and identity keep (#43) together, the newest first. They take the filters of each module's own list (`actor`, `principal`, `resource`) and its pages, with one cursor for both modules. They ask for the new action `audit:ListChanges`, which only `AdministratorAccess` allows out of the box, and for what each module's own list asks, `access:ListChanges` and `identity:ListChanges`: a caller that a policy denies one of them, even one it allows `*`, is refused the one list (403). Behind an identity provider, the list holds access's records alone. Each module's own list stays as it was.
   - A new module, `audit`, merges the lists. It holds no data: it has no schema, no migrations and no settings.
   - Each module offers its records through a new kernel port, `ChangeRecords`, from `change_records()` on its use cases, and `server` lists the modules in `Modules::wire`. When a module cannot answer, the list fails with 500, and the log names the module.
   - `PageRequest::merge` joins pages read from several lists in the same order into one page, whose cursors work for each list.
@@ -108,7 +108,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   A project made from an earlier commit copies:
   - `modules/audit`, with its three crates in the root `Cargo.toml` and in `server/Cargo.toml`;
   - in `shared/kernel`: `ChangeRecords` (`audit.rs`, exported from `lib.rs`), `PageRequest::merge` (`page.rs`) and `FakeChangeRecords` (`testing.rs`);
-  - `ListChanges::records()` and `change_records()`, in the application layers of access and identity;
+  - `ListChanges::records()` and `change_records()`, whose records name their module's own list (`own_list`), in the application layers of access and identity;
   - in `server`: in `src/modules.rs`, the audit use cases, their sources, and `audit_domain::authorization::MODULE_ACCESS` in `catalog()`, without which access refuses any policy that names `audit:ListChanges`; its router in `src/app.rs`; and `AuditQuery` in `src/graphql.rs`. Then it regenerates `schema.graphql`.
 
   <!-- coderabbit-ai-generated:v1 -->
@@ -116,14 +116,6 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 <!-- coderabbit-ai-generated-section:v1:0732f1a9490ef568355aceb8592b9857d5d4cbae81db1549d021a7847116f61e -->
 
   A project whose own policies allow `access:ListChanges` or `identity:ListChanges` to callers who should read the one list must also allow them `audit:ListChanges` on `urn:bento::audit:change/*`. A statement whose resource is `urn:bento::access:change/*` or `urn:bento::identity:change/*` does not cover the audit resource. You can grant the audit action and resource in a separate statement.
-
-<!-- /coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:2b00e56670ced284a0f8992d5edab01704e1b99314dced31e2be7d83194afcb3 -->
-
-  **Before deploying:** If a project grants callers `*` on resources that include `urn:bento::audit:change/*` but denies them `access:ListChanges` or `identity:ListChanges`, those callers can read the corresponding records through the audit list as soon as the new instance serves traffic. The audit list checks only `audit:ListChanges`. Remove the affected wildcard grants before deployment, or keep the new instance off public traffic until a deny for those callers on `audit:ListChanges` and `urn:bento::audit:change/*` is in effect.
 
 <!-- /coderabbit-ai-generated:v1 -->
 

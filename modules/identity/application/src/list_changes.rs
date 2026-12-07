@@ -5,7 +5,10 @@ use identity_domain::{
     ChangeLog,
     authorization::{ALL_CHANGES, LIST_CHANGES},
 };
-use kernel::{Actor, AppError, Authorizer, Change, ChangeFilter, ChangeRecords, Page, PageRequest};
+use kernel::{
+    AccessRequest, Actor, AppError, Authorizer, Change, ChangeFilter, ChangeRecords, Page,
+    PageRequest,
+};
 
 use crate::IdentityPorts;
 
@@ -49,7 +52,9 @@ impl ListChanges {
 }
 
 /// The module's records, as the audit module reads them. They ask no one:
-/// a call between modules carries no actor.
+/// a call between modules carries no actor. They name what this list asks,
+/// which the audit module asks too, so that a caller denied this list is
+/// refused the one list (ADR 0047).
 struct Records(Arc<dyn ChangeLog>);
 
 #[async_trait]
@@ -60,6 +65,10 @@ impl ChangeRecords for Records {
         page: &PageRequest,
     ) -> Result<Page<Change>, AppError> {
         self.0.list(filter, page.clone()).await
+    }
+
+    fn own_list(&self) -> Option<AccessRequest> {
+        Some(LIST_CHANGES.on(ALL_CHANGES))
     }
 }
 
@@ -239,6 +248,21 @@ mod tests {
 
         assert_eq!(listed.items().len(), 1);
         assert_eq!(read, listed);
+    }
+
+    #[test]
+    fn the_audit_module_asks_what_this_list_asks() {
+        let harness = Harness::new();
+        let records = harness
+            .use_cases
+            .change_records()
+            .expect("this server keeps the accounts");
+
+        assert_eq!(
+            records.own_list(),
+            Some(super::LIST_CHANGES.on(super::ALL_CHANGES)),
+            "so that a caller denied this list is refused the one list"
+        );
     }
 
     #[test]

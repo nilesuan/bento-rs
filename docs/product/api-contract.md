@@ -211,7 +211,7 @@ The query takes `actor` (a UUID), `principal` (a UUID) and `resource` (a URN, ma
 
 | Route | GraphQL | Who may call | Success | Notable errors |
 |---|---|---|---|---|
-| `GET /audit/changes` | `auditChanges` | `audit:ListChanges` | 200 page of every module's records, the newest first | 422 `request.invalid_query`, `page.invalid_cursor` |
+| `GET /audit/changes` | `auditChanges` | `audit:ListChanges`, and each module's own list: `access:ListChanges`, `identity:ListChanges` | 200 page of every module's records, the newest first | 422 `request.invalid_query`, `page.invalid_cursor` |
 
 Every module's [records of changes](#records-of-changes) in one list: access's, and identity's unless `AUTH_PROVIDER=oidc`. It takes the same filters and pages, with one cursor for every module. A module that cannot answer fails the list with a 500.
 

@@ -512,3 +512,53 @@ async fn admins_read_every_modules_changes_in_one_list_over_graphql_too() {
     assert_eq!(error["extensions"]["code"], "FORBIDDEN", "{refused}");
     assert_eq!(error["extensions"]["reason"], "authorization.denied");
 }
+
+#[tokio::test]
+async fn a_deny_of_a_modules_own_list_holds_in_the_one_list() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    // Everything, but who changed access: `*` allows `audit:ListChanges`.
+    let policy = app
+        .put_json_as(
+            &admin,
+            "/api/v1/policies/EverythingButAccessHistory",
+            json!({ "document": { "Statement": [
+                { "Effect": "Allow", "Action": "*", "Resource": "*" },
+                { "Effect": "Deny", "Action": "access:ListChanges", "Resource": "*" }
+            ] } }),
+        )
+        .await;
+    assert_eq!(policy.status, StatusCode::OK, "{policy:?}");
+    let attached = app
+        .put_as(
+            &admin,
+            &format!(
+                "/api/v1/users/{}/policies/EverythingButAccessHistory",
+                ada.id
+            ),
+        )
+        .await;
+    assert_eq!(attached.status, StatusCode::NO_CONTENT, "{attached:?}");
+
+    let own = app.get_as(&ada, "/api/v1/access/changes").await;
+    assert_eq!(own.status, StatusCode::FORBIDDEN, "{own:?}");
+    let one = app.get_as(&ada, "/api/v1/audit/changes").await;
+    assert_eq!(one.status, StatusCode::FORBIDDEN, "{one:?}");
+    assert_eq!(one.body["code"], "authorization.denied");
+    let refused = app
+        .graphql_as(
+            &ada,
+            "{ auditChanges(first: 10) { edges { node { action } } } }",
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        refused["errors"][0]["extensions"]["reason"], "authorization.denied",
+        "{refused}"
+    );
+
+    // The rest of what `*` allows still holds.
+    let identity = app.get_as(&ada, "/api/v1/identity/changes").await;
+    assert_eq!(identity.status, StatusCode::OK, "{identity:?}");
+}

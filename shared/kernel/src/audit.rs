@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::{Action, Actor, AppError, Page, PageRequest, TimeAndId};
+use crate::{AccessRequest, Action, Actor, AppError, Page, PageRequest, TimeAndId};
 
 /// Who made a change: the actor of the request, without its address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -207,8 +207,9 @@ impl ChangeFilter {
 /// their pages with [`PageRequest::merge`].
 ///
 /// It takes no actor: the audit module has asked the authorizer whether
-/// its caller may list every module's changes, and a call between modules
-/// carries none.
+/// its caller may list every module's changes, and what
+/// [`own_list`](Self::own_list) names, and a call between modules carries
+/// none.
 #[async_trait]
 pub trait ChangeRecords: Send + Sync {
     /// The module's records that `filter` lists, the newest first: the page
@@ -218,6 +219,14 @@ pub trait ChangeRecords: Send + Sync {
         filter: &ChangeFilter,
         page: &PageRequest,
     ) -> Result<Page<Change>, AppError>;
+
+    /// What the module's own list of these records asks the authorizer, if
+    /// the module has one. The one list asks it too, so that a caller whom
+    /// a policy denies that list, even one it allows `*`, is refused the one
+    /// list as well. A module with no list of its own names none.
+    fn own_list(&self) -> Option<AccessRequest> {
+        None
+    }
 }
 
 #[cfg(test)]
