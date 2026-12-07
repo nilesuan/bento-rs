@@ -211,6 +211,9 @@ sqlx = { version = "0.9.1", default-features = false, features = [
     "tls-rustls-ring-webpki",
     "uuid",
 ] }
+# Rust's syntax, for xtask: the tests a file ignores and why, read so that a
+# comment or a string that shows the attribute is no test.
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing"] }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
@@ -231,6 +234,12 @@ todo = "warn"
 # Use `?`, or `expect("why this cannot fail")` for real invariants.
 # Allowed in tests (see clippy.toml).
 unwrap_used = "warn"
+
+# The docs are for those who work on the code, and hold private items too
+# (`cargo doc --document-private-items`, as CI builds them): a link to one
+# leads somewhere.
+[workspace.lints.rustdoc]
+private_intra_doc_links = "allow"
 
 # Argon2 is slow on purpose, and far slower again unoptimised: optimise it
 # even in debug builds, so signing in stays quick during development.

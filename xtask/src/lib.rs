@@ -3,6 +3,7 @@
 pub mod affected;
 pub mod agents;
 pub mod architecture;
+pub mod integrations;
 mod metadata;
 pub mod migrations;
 pub mod rename;

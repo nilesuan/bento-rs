@@ -78,7 +78,7 @@ A module with users' data has an idempotent `kernel::UserEraser` in `server`'s `
 ## Add or swap an adapter
 
 1. Implement the port in `modules/<module>/infrastructure/src/<adapter>.rs`, such as an `AzureBlobStore` for `files_domain::BlobStore`, and export it from `lib.rs`.
-2. Add it to the port's contract, `infrastructure/tests/contract.rs`: one more line in `kernel::contract_tests!`, with the attributes it needs (`#[ignore = "needs …"]` for an external service) and its constructor. It may replace the others once it passes every check.
+2. Add it to the port's contract, `infrastructure/tests/contract.rs`: one more line in `kernel::contract_tests!`, with the attributes it needs (for a service, [its integration's](../docs/testing.md#writing-tests) name and `#[ignore]`) and its constructor. It may replace the others once it passes every check.
 3. Choose it in `server`: `src/main.rs` builds the adapters that depend on configuration (`blob_store`, the email sender, the job queue), `src/modules.rs` the rest. Add its settings to `platform::config` and `.env.example`.
 
 ## Cache something
