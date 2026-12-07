@@ -59,7 +59,7 @@ No date on this page is a commitment. The order of Next and Later is a forecast,
 | 2026-12-06 | Rate limiting, CORS, retention, the record of access changes, erasure and safe rollouts moved to Now; the outbox move and the telemetry questions set for 0.2.0 | The maintainer's decisions on the [known issues](known-issues.md#risk-decision) and the [PRD's questions](prd.md#open-questions-and-decision) | Maintainer | #35 |
 | 2026-12-06 | The OpenAPI document's approach chosen: generated with utoipa, committed and checked in CI like the GraphQL schema, with a check for breaking changes. It stays in Next | The maintainer's request; [KI-08](known-issues.md) | Maintainer | #48 |
 | 2026-12-06 | The Now items decided that day are done: #36 to #47 merged | Each passed CI on `main` ([test report](test-report.md#ci-runs-on-main-since-the-stack)) | Maintainer | The pull requests |
-| 2026-12-08 | Each Next and Later row names its issue: #56 to #58, #61 to #67, #69 and #70 | The issues that the maintainer asked for | Maintainer | Pull request #75 |
+| 2026-12-07 | Each Next and Later row names its issue: #56 to #58, #61 to #67, #69 and #70 | The issues that the maintainer asked for | Maintainer | Pull request #75 |
 
 ## Links
 
