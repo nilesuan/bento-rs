@@ -72,12 +72,22 @@ Each push checks what its branch has changed since it left `main`, so the checks
 
 To see what CI will choose for your branch, run `cargo xtask affected --base <the branch it merges into>`. The default base is `origin/main`. It counts what you have not committed yet, explains each file on stderr, and ends with the commands that run the integration tests the change calls for, as a pull request does:
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8bd29ed0c5afc7e1ee2814f49c74c70215929c076cb3987c4cc6a8da50ddd741 -->
+
 ```text
 The integration tests run with rabbitmq: those of rabbitmq in jobs-infrastructure.
 To run them as a pull request does:
-  docker compose up -d --wait rabbitmq
-  cargo test -p jobs-infrastructure -- --ignored rabbitmq::
+  (
+    docker compose up -d --wait rabbitmq || exit $?
+    failed=0
+    cargo test -p jobs-infrastructure -- --ignored rabbitmq:: || failed=1
+    exit "$failed"
+  )
 ```
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Each package runs the tests of the integrations that the change calls for there. When a change calls for RabbitMQ's tests in `jobs-infrastructure` and Postgres's in `users-infrastructure`, a run with both filters would also run the Postgres tests of `jobs-infrastructure`, which the change does not call for, so each package gets a run of its own.
 

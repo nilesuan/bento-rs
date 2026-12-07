@@ -1,9 +1,6 @@
 //! `cargo xtask <command>`. Run it without a command for the list.
 
-use std::{
-    path::Path,
-    process::{Command, ExitCode},
-};
+use std::{path::Path, process::ExitCode};
 
 const USAGE: &str = "\
 usage: cargo xtask <command>
@@ -343,44 +340,17 @@ fn check_integrations(root: &Path, options: &[&str]) -> ExitCode {
     } else {
         options
     };
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = match Command::new(&cargo)
-        .arg("test")
-        .args(options)
-        .args(["--", "--list", "--ignored"])
-        .current_dir(root)
-        .output()
-    {
-        Ok(output) => output,
-        Err(err) => {
-            eprintln!("error: could not run cargo test: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if !output.status.success() {
-        eprintln!(
-            "error: `cargo test {} -- --list --ignored` failed:\n{}",
-            options.join(" "),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return ExitCode::FAILURE;
-    }
-    let list = String::from_utf8_lossy(&output.stdout);
-    let mut problems = xtask::integrations::misnamed(&list);
-    let (tests, unread) = match declared_in(root, options) {
-        Ok(declared) => declared,
+    let (listed, problems) = match xtask::integrations::check(root, options) {
+        Ok(checked) => checked,
         Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::FAILURE;
         }
     };
-    problems.extend(xtask::integrations::mispaired(&tests));
-    problems.extend(xtask::integrations::undeclared(&list, &tests, &unread));
     for problem in &problems {
         eprintln!("- {problem}\n");
     }
     if problems.is_empty() {
-        let listed = xtask::integrations::listed_tests(&list).count();
         println!(
             "integrations: ok, {listed} ignored tests, each named after its integration and \
              ignored for its reason"
@@ -394,42 +364,6 @@ fn check_integrations(root: &Path, options: &[&str]) -> ExitCode {
         );
         ExitCode::FAILURE
     }
-}
-
-/// The ignored tests that the Rust files of the packages `options` select
-/// declare, and the files whose syntax could not be read: every package for
-/// `--workspace` or no `-p`, and otherwise those that `-p` names, as
-/// `cargo test` takes them.
-fn declared_in(
-    root: &Path,
-    options: &[&str],
-) -> Result<(Vec<xtask::integrations::Declared>, Vec<std::path::PathBuf>), String> {
-    let packages = xtask::affected::load(root)?;
-    let mut named = std::collections::BTreeSet::new();
-    let mut options = options.iter();
-    while let Some(option) = options.next() {
-        match *option {
-            "-p" | "--package" => named.extend(options.next().copied()),
-            option => named.extend(
-                option
-                    .strip_prefix("--package=")
-                    .or_else(|| option.strip_prefix("-p")),
-            ),
-        }
-    }
-    named.retain(|name: &&str| !name.is_empty());
-    let (mut tests, mut unread) = xtask::integrations::declared(root, &packages)?;
-    if !named.is_empty() {
-        tests.retain(|test| named.contains(test.package.as_str()));
-        unread.retain(|path| {
-            matches!(
-                xtask::affected::owner(&packages, path),
-                xtask::affected::Owner::Code(name) | xtask::affected::Owner::Tests(name)
-                    if named.contains(name)
-            )
-        });
-    }
-    Ok((tests, unread))
 }
 
 /// Lists the changed files and what each belongs to, on stderr.

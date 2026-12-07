@@ -7,14 +7,12 @@
 
 use std::fs;
 
-use xtask::affected::load;
 use xtask::integrations::{INTEGRATIONS, declared, mispaired};
 
 #[test]
 fn each_ignored_test_is_ignored_for_the_integration_it_is_named_after() {
     let root = xtask::workspace_root();
-    let packages = load(&root).expect("could not inspect the workspace");
-    let (tests, unread) = declared(&root, &packages).expect("could not read the workspace's files");
+    let (tests, unread) = declared(&root).expect("could not read the workspace's files");
     assert!(
         unread.is_empty(),
         "xtask could not read the syntax of {unread:?}, so it does not know which tests they \
@@ -61,18 +59,59 @@ fn each_service_says_when_it_is_ready() {
                 // each_service_is_one_of_docker_compose says so.
                 continue;
             };
-            let mut definition = lines[at + 1..]
+            let definition = lines[at + 1..]
                 .iter()
                 .take_while(|line| line.is_empty() || line.starts_with("    "));
             assert!(
-                definition.any(|line| *line == "    healthcheck:"),
-                "`{service}`, which the tests of {} need, has no health check in \
+                enabled_healthcheck(definition.copied()),
+                "`{service}`, which the tests of {} need, has no enabled health check in \
                  docker-compose.yml, so `docker compose up --wait` does not wait until it \
                  answers, and the tests may start first. Give it one",
                 integration.name
             );
         }
     }
+}
+
+// The repository uses block mappings for services and their health checks.
+fn enabled_healthcheck<'a>(mut definition: impl Iterator<Item = &'a str>) -> bool {
+    if !definition
+        .by_ref()
+        .any(|line| line.trim_end() == "    healthcheck:")
+    {
+        return false;
+    }
+    let mut has_command = false;
+    for line in definition.take_while(|line| line.trim().is_empty() || line.starts_with("      ")) {
+        let fields = line.split('#').next().unwrap_or_default().split_once(':');
+        match fields.map(|(key, value)| (key.trim(), value.trim())) {
+            Some(("disable", value)) if value.eq_ignore_ascii_case("true") => return false,
+            Some(("test", command)) => {
+                let directive = command.strip_prefix('[').and_then(|list| {
+                    list.split([',', ']'])
+                        .next()
+                        .map(|first| first.trim().trim_matches(['"', '\'']))
+                });
+                has_command = !command.is_empty() && !matches!(directive, Some("" | "NONE"));
+            }
+            _ => {}
+        }
+    }
+    has_command
+}
+
+#[test]
+fn a_disabled_healthcheck_does_not_make_a_service_ready() {
+    for disabled in [
+        "    healthcheck:\n      test: [CMD, ping]\n      disable: true # ignored by Compose",
+        "    healthcheck:\n      test: [ \"NONE\" ]",
+        "    healthcheck:\n      interval: 5s",
+    ] {
+        assert!(!enabled_healthcheck(disabled.lines()), "{disabled}");
+    }
+    assert!(enabled_healthcheck(
+        "    healthcheck:\n      test: [CMD, ping]\n      disable: false".lines()
+    ));
 }
 
 #[test]
