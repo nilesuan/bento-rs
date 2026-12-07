@@ -66,7 +66,13 @@ Each push checks what its branch has changed since it left `main`, so the checks
 
 `server` links every module, so it is checked whenever any module changes, and so is `xtask`, whose architecture test reads every crate's manifest. The Migrations job checks every migration of the branch against where it left the default branch, whenever a package is affected ([guide](guides/change-the-database-schema.md#the-check)).
 
-**Integrations.** An integration is a service that tests need. There are six: `postgres`, `s3`, `sqs`, `rabbitmq`, `redis`, and `binary`, the binary's own tests, which start `bento` against Postgres. [`xtask/src/integrations.rs`](../xtask/src/integrations.rs) lists, for each, its services in `docker-compose.yml`, how the `#[ignore]` reason of each of its tests starts, and the files that hold its code alone, such as its adapters and its migrations; `cargo xtask integrations` prints them. A change to one of those files calls for that integration's tests alone. A change to other code calls for every integration whose tests are built from it, except the binary's, which run for their own files alone: `server`'s code, but its bridges, and `platform`'s configuration, resources and telemetry.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:396ad36ec7c61e0a4a62e5e0ded353e60597cf1bc46beecc2b6c5622a2e6b645 -->
+
+**Integrations.** An integration is a service that tests need. There are six: `postgres`, `s3`, `sqs`, `rabbitmq`, `redis`, and `binary`, the binary's own tests, which start `bento` against Postgres. [`xtask/src/integrations.rs`](../xtask/src/integrations.rs) lists, for each, its services in `docker-compose.yml`, how the `#[ignore]` reason of each of its tests starts, and the files that hold its code alone, such as its adapters and its migrations; `cargo xtask integrations` prints them. A change to one of those files calls for that integration's tests alone. A change to other code calls for every integration whose tests are built from it, except the binary's, which run for their own files alone: `server`'s code, but its bridges, and `platform`'s configuration, resources and telemetry. An unlisted file under `server/tests/` that declares no ignored tests also calls for the binary tests: a helper there may be shared by several server test targets.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 **`main` checks everything**, and is the only tier that runs some tests. A pull request leaves to it the binary's tests for a change to a module, the image and the minimum Rust version for a change to code alone, and a test that a change breaks in a way no rule follows, such as through a file the code reads at run time. It also leaves a clash with what `main` gained since the branch left it, which git does not flag: each push checks the branch, not its merge ([ADR 0045](adr/0045-test-in-tiers.md#consequences)). Run workflow on a branch checks everything before it merges.
 

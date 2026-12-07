@@ -15,7 +15,7 @@
 //! files the integration lists, or a file that holds one of its tests. A
 //! change to code that no integration lists calls for every integration whose
 //! tests are built from it, except the binary's, which run for their own
-//! files alone. A change to the services, or to the macro that runs each
+//! files and unlisted server test helpers. A change to the services, or to the macro that runs each
 //! port's contract, calls for every integration, and so does a change to
 //! what every build reads, such as `Cargo.lock`.
 //!
@@ -32,6 +32,7 @@ use std::{
 };
 
 use serde::Deserialize;
+use syn::{Meta, Token, punctuated::Punctuated};
 
 use crate::affected::{self, Owner, Package};
 
@@ -420,7 +421,7 @@ pub struct Ignored {
 /// `None` when the file, or a call of `kernel::contract_tests!` in it, does
 /// not parse: what it ignores is not known.
 pub fn ignored_in(contents: &str) -> Option<Vec<Ignored>> {
-    read(contents).map(|read| read.tests)
+    read(contents, None).map(|read| read.tests)
 }
 
 /// What the syntax of a Rust file says of its tests.
@@ -453,25 +454,37 @@ struct Inline {
 
 /// `contents`, read as a Rust file: `None` when it, or a call of
 /// `kernel::contract_tests!` in it, does not parse.
-fn read(contents: &str) -> Option<Read> {
+fn read(contents: &str, cfg: Option<&Cfg>) -> Option<Read> {
     let file = syn::parse_file(contents).ok()?;
     let mut read = Read::default();
-    collect(&file.items, &mut Vec::new(), &mut read).then_some(read)
+    if attributes(&file.attrs, cfg).disabled {
+        return Some(read);
+    }
+    collect(&file.items, &mut Vec::new(), &mut read, cfg).then_some(read)
 }
 
 /// Adds to `read` what `items`, inside the inline modules `within`, ignore
 /// and declare. False when a call of `kernel::contract_tests!` does not
 /// parse.
-fn collect(items: &[syn::Item], within: &mut Vec<Inline>, read: &mut Read) -> bool {
+fn collect(
+    items: &[syn::Item],
+    within: &mut Vec<Inline>,
+    read: &mut Read,
+    cfg: Option<&Cfg>,
+) -> bool {
     for item in items {
         match item {
             syn::Item::Mod(module) => {
                 let name = module.ident.to_string();
-                let path = path_attribute(&module.attrs);
+                let attributes = attributes(&module.attrs, cfg);
+                if attributes.disabled {
+                    continue;
+                }
+                let path = attributes.path;
                 match &module.content {
                     Some((_, items)) => {
                         within.push(Inline { name, path });
-                        let parsed = collect(items, within, read);
+                        let parsed = collect(items, within, read, cfg);
                         within.pop();
                         if !parsed {
                             return false;
@@ -485,7 +498,7 @@ fn collect(items: &[syn::Item], within: &mut Vec<Inline>, read: &mut Read) -> bo
                 }
             }
             syn::Item::Fn(function) => {
-                if let Some(reason) = ignore_reason(&function.attrs) {
+                if let Some(reason) = attributes(&function.attrs, cfg).ignore_reason() {
                     let mut path = names(within);
                     path.push(function.sig.ident.to_string());
                     read.tests.push(Ignored { path, reason });
@@ -499,11 +512,14 @@ fn collect(items: &[syn::Item], within: &mut Vec<Inline>, read: &mut Read) -> bo
                     .last()
                     .is_some_and(|segment| segment.ident == "contract_tests") =>
             {
+                if attributes(&item.attrs, cfg).disabled {
+                    continue;
+                }
                 let Ok(contract) = item.mac.parse_body::<ContractTests>() else {
                     return false;
                 };
                 for adapter in &contract.adapters {
-                    let Some(reason) = ignore_reason(&adapter.attrs) else {
+                    let Some(reason) = attributes(&adapter.attrs, cfg).ignore_reason() else {
                         continue;
                     };
                     for check in &contract.checks {
@@ -528,25 +544,96 @@ fn names(within: &[Inline]) -> Vec<String> {
     within.iter().map(|inline| inline.name.clone()).collect()
 }
 
-/// Whether `attrs` ignore a test: `None` when they do not, and otherwise the
-/// reason they give, if any.
-fn ignore_reason(attrs: &[syn::Attribute]) -> Option<Option<String>> {
-    let attr = attrs.iter().find(|attr| attr.path().is_ident("ignore"))?;
-    Some(string_of(attr))
+/// The configuration of a test binary: rustc's target predicates plus the
+/// features, profile settings and build script predicates that Cargo reports.
+type Cfg = BTreeSet<String>;
+
+fn meta_list(list: &syn::MetaList) -> Option<Punctuated<Meta, Token![,]>> {
+    list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+        .ok()
 }
 
-/// The file, or the directory, that a `#[path = "…"]` among `attrs` names.
-fn path_attribute(attrs: &[syn::Attribute]) -> Option<String> {
-    attrs
-        .iter()
-        .find(|attr| attr.path().is_ident("path"))
-        .and_then(string_of)
+fn cfg_matches(meta: &Meta, cfg: &Cfg) -> bool {
+    match meta {
+        Meta::Path(key) => key
+            .get_ident()
+            .is_some_and(|key| cfg.contains(&key.to_string())),
+        Meta::NameValue(value) => value
+            .path
+            .get_ident()
+            .zip(string_of(meta))
+            .is_some_and(|(key, value)| cfg.contains(&format!("{key}={value:?}"))),
+        Meta::List(list) => {
+            let Some(values) = meta_list(list) else {
+                return false;
+            };
+            if list.path.is_ident("all") {
+                values.iter().all(|value| cfg_matches(value, cfg))
+            } else if list.path.is_ident("any") {
+                values.iter().any(|value| cfg_matches(value, cfg))
+            } else {
+                list.path.is_ident("not")
+                    && values.len() == 1
+                    && values.first().is_some_and(|value| !cfg_matches(value, cfg))
+            }
+        }
+    }
 }
 
-/// The string that `attr` gives, as `#[ignore = "…"]` does.
-fn string_of(attr: &syn::Attribute) -> Option<String> {
-    match &attr.meta {
-        syn::Meta::NameValue(syn::MetaNameValue {
+#[derive(Default)]
+struct Attributes {
+    disabled: bool,
+    path: Option<String>,
+    ignore: Option<Option<String>>,
+}
+
+impl Attributes {
+    fn ignore_reason(self) -> Option<Option<String>> {
+        if self.disabled { None } else { self.ignore }
+    }
+
+    fn visit(&mut self, meta: &Meta, cfg: Option<&Cfg>) {
+        if let (Some(cfg), Meta::List(list)) = (cfg, meta) {
+            if list.path.is_ident("cfg") {
+                self.disabled |= !list
+                    .parse_args::<Meta>()
+                    .is_ok_and(|meta| cfg_matches(&meta, cfg));
+            } else if list.path.is_ident("cfg_attr")
+                && let Some(values) = meta_list(list)
+            {
+                let mut values = values.iter();
+                if values
+                    .next()
+                    .is_some_and(|condition| cfg_matches(condition, cfg))
+                {
+                    for attribute in values {
+                        self.visit(attribute, Some(cfg));
+                    }
+                }
+            }
+        }
+        if meta.path().is_ident("path") && self.path.is_none() {
+            self.path = string_of(meta);
+        }
+    }
+}
+
+fn attributes(attrs: &[syn::Attribute], cfg: Option<&Cfg>) -> Attributes {
+    let mut result = Attributes::default();
+    for attr in attrs {
+        result.visit(&attr.meta, cfg);
+        // The selection scan also requires a direct ignore attribute.
+        if attr.path().is_ident("ignore") && result.ignore.is_none() {
+            result.ignore = Some(string_of(&attr.meta));
+        }
+    }
+    result
+}
+
+/// The string that a name-value attribute gives, as `#[ignore = "…"]` does.
+fn string_of(meta: &Meta) -> Option<String> {
+    match meta {
+        Meta::NameValue(syn::MetaNameValue {
             value:
                 syn::Expr::Lit(syn::ExprLit {
                     lit: syn::Lit::Str(value),
@@ -662,7 +749,16 @@ pub fn declared(
     root: &Path,
     read: impl Fn(&Path) -> Option<String>,
 ) -> (Vec<Declared>, Vec<PathBuf>) {
+    declared_with_cfg(root, read, None)
+}
+
+fn declared_with_cfg(
+    root: &Path,
+    read: impl Fn(&Path) -> Option<String>,
+    cfg: Option<&Cfg>,
+) -> (Vec<Declared>, Vec<PathBuf>) {
     let mut walk = Walk {
+        cfg,
         read: &read,
         tests: Vec::new(),
         unread: Vec::new(),
@@ -675,6 +771,7 @@ pub fn declared(
 
 /// A test binary's modules, as [`declared`] reads them.
 struct Walk<'a> {
+    cfg: Option<&'a Cfg>,
     read: &'a dyn Fn(&Path) -> Option<String>,
     tests: Vec<Declared>,
     unread: Vec<PathBuf>,
@@ -694,7 +791,7 @@ impl Walk<'_> {
         let Some(contents) = (self.read)(file) else {
             return;
         };
-        let Some(read) = read(&contents) else {
+        let Some(read) = read(&contents, self.cfg) else {
             self.unread.push(file.to_path_buf());
             return;
         };
@@ -796,6 +893,7 @@ pub struct TestBinary {
     pub executable: PathBuf,
     /// Its package's directory, where cargo runs it.
     pub dir: PathBuf,
+    cfg: Cfg,
 }
 
 /// The test binaries that `messages`, what `cargo test --no-run
@@ -809,6 +907,11 @@ pub fn test_binaries(messages: &str) -> Result<Vec<TestBinary>, String> {
         target: Option<Target>,
         profile: Option<Profile>,
         executable: Option<PathBuf>,
+        package_id: Option<String>,
+        #[serde(default)]
+        features: Vec<String>,
+        #[serde(default)]
+        cfgs: Vec<String>,
     }
     #[derive(Deserialize)]
     struct Target {
@@ -817,29 +920,117 @@ pub fn test_binaries(messages: &str) -> Result<Vec<TestBinary>, String> {
     #[derive(Deserialize)]
     struct Profile {
         test: bool,
+        debug_assertions: bool,
     }
+    let mut build_cfgs = BTreeMap::new();
     let mut binaries = Vec::new();
     for line in messages.lines().filter(|line| line.starts_with('{')) {
         let message: Message = serde_json::from_str(line)
             .map_err(|err| format!("could not read cargo's message `{line}`: {err}"))?;
-        if message.reason != "compiler-artifact" {
+        if message.reason == "build-script-executed" {
+            build_cfgs.insert(message.package_id, message.cfgs);
+        } else if message.reason != "compiler-artifact" {
             continue;
-        }
-        if let (Some(target), Some(Profile { test: true }), Some(executable)) =
-            (message.target, message.profile, message.executable)
+        } else if let (
+            Some(target),
+            Some(Profile {
+                test: true,
+                debug_assertions,
+            }),
+            Some(executable),
+        ) = (message.target, message.profile, message.executable)
         {
-            binaries.push(TestBinary {
-                root: target.src_path,
-                executable,
-                dir: message
-                    .manifest_path
-                    .as_deref()
-                    .map(parent)
-                    .unwrap_or_default(),
-            });
+            let mut cfg = Cfg::from(["test".to_owned()]);
+            if debug_assertions {
+                cfg.insert("debug_assertions".to_owned());
+            }
+            cfg.extend(
+                message
+                    .features
+                    .iter()
+                    .map(|name| format!("feature={name:?}")),
+            );
+            binaries.push((
+                message.package_id,
+                TestBinary {
+                    cfg,
+                    root: target.src_path,
+                    executable,
+                    dir: message
+                        .manifest_path
+                        .as_deref()
+                        .map(parent)
+                        .unwrap_or_default(),
+                },
+            ));
         }
     }
-    Ok(binaries)
+    Ok(binaries
+        .into_iter()
+        .map(|(package, mut binary)| {
+            if let Some(cfg) = build_cfgs.get(&package) {
+                binary.cfg.extend(cfg.iter().cloned());
+            }
+            binary
+        })
+        .collect())
+}
+
+/// Ask Cargo to print the rustc predicates for a dependency-free probe.
+/// Running in the same directory lets Cargo apply the same configuration,
+/// target and rustflags as it did when building the tests.
+fn target_cfg(cargo: &std::ffi::OsStr, root: &Path, options: &[&str]) -> Result<Cfg, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT_PROBE: AtomicUsize = AtomicUsize::new(0);
+    let probe = loop {
+        let path = std::env::temp_dir().join(format!(
+            "xtask-cfg-{}-{}",
+            std::process::id(),
+            NEXT_PROBE.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("could not create the cfg probe: {err}")),
+        }
+    };
+    let result = (|| {
+        let manifest = probe.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            "[package]\nname = \"xtask-cfg-probe\"\nversion = \"0.0.0\"\n\
+            edition = \"2024\"\n[lib]\npath = \"probe.rs\"\n[workspace]\n",
+        )?;
+        fs::write(probe.join("probe.rs"), "")?;
+        let mut cmd = Command::new(cargo);
+        cmd.current_dir(root)
+            .args(["rustc", "--offline", "--manifest-path"])
+            .arg(manifest)
+            .arg("--target-dir")
+            .arg(probe.join("target"));
+        let mut options = options.iter().copied();
+        while let Some(option) = options.next() {
+            if matches!(option, "--target" | "--config") {
+                cmd.arg(option).args(options.next());
+            } else if option.starts_with("--target=") || option.starts_with("--config=") {
+                cmd.arg(option);
+            }
+        }
+        cmd.args(["--", "--print=cfg"]).output()
+    })();
+    let _ = fs::remove_dir_all(&probe);
+    let output = result.map_err(|err| format!("could not run the Cargo cfg probe: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not query Cargo for target cfg:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| *line != "debug_assertions")
+        .map(str::to_owned)
+        .collect())
 }
 
 /// What [`check`] finds.
@@ -884,6 +1075,7 @@ pub fn check(root: &Path, options: &[&str]) -> Result<Checked, String> {
     // cargo names files from the directory's own path, which a link to it,
     // such as macOS's /var, is not.
     let real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let target_cfg = target_cfg(&cargo, root, options)?;
     let mut listed = 0;
     let mut problems = Vec::new();
     for binary in &binaries {
@@ -912,7 +1104,12 @@ pub fn check(root: &Path, options: &[&str]) -> Result<Checked, String> {
             .strip_prefix(root)
             .or_else(|_| binary.root.strip_prefix(&real))
             .unwrap_or(&binary.root);
-        let (tests, unread) = declared(file, |path| fs::read_to_string(root.join(path)).ok());
+        let cfg = target_cfg.union(&binary.cfg).cloned().collect();
+        let (tests, unread) = declared_with_cfg(
+            file,
+            |path| fs::read_to_string(root.join(path)).ok(),
+            Some(&cfg),
+        );
         problems.extend(
             misnamed(&list)
                 .into_iter()
@@ -1101,8 +1298,9 @@ pub fn select(
             };
             // Code that no integration lists, whether or not it holds a
             // test, and a file of tests that holds none, such as one of
-            // helpers: every integration whose tests are built from it, of
-            // those that follow code.
+            // helpers: every integration whose tests are built from it.
+            // The binary does not follow shared code, but an unlisted
+            // server test helper may be used by a binary test target.
             if matches!(owner, Owner::Code(_))
                 || (called.is_empty() && matches!(owner, Owner::Tests(_)))
             {
@@ -1112,6 +1310,9 @@ pub fn select(
                         .flat_map(|name| held_in_package(name))
                         .filter(|name| {
                             named(name).is_some_and(|integration| integration.follows_code)
+                                || (*name == "binary"
+                                    && matches!(owner, Owner::Tests("server"))
+                                    && path.starts_with("server/tests"))
                         }),
                 );
             }
@@ -1509,9 +1710,10 @@ mod tests {
             names(&changing(&["modules/jobs/infrastructure/tests/support.rs"])),
             ["postgres", "rabbitmq", "sqs"]
         );
-        assert!(
-            changing(&["server/tests/api/orders.rs"]).names.is_empty(),
-            "the API tests need no service"
+        assert_eq!(
+            names(&changing(&["server/tests/extra_helper.rs"])),
+            ["binary"],
+            "an unlisted server test helper can be used by a binary test"
         );
         assert_eq!(
             names(&select_with(&[(
@@ -1524,7 +1726,7 @@ mod tests {
     }
 
     #[test]
-    fn the_binary_runs_for_its_own_files_alone() {
+    fn the_binary_does_not_follow_shared_code() {
         for path in [
             "server/src/main.rs",
             "server/tests/support/database.rs",
@@ -1953,6 +2155,7 @@ cargo() {{
             root: PathBuf::from(root),
             executable: PathBuf::from(executable),
             dir: PathBuf::from("/w/modules/jobs/infrastructure"),
+            cfg: Cfg::from(["debug_assertions".to_owned(), "test".to_owned()]),
         };
         assert_eq!(
             test_binaries(messages),
@@ -1986,13 +2189,16 @@ cargo() {{
             (
                 "Cargo.toml",
                 "[package]\nname = \"queues\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
-                 [workspace]\n"
+                 [workspace]\n\n[features]\nconditional = []\n"
                     .to_owned(),
             ),
             ("src/lib.rs", String::new()),
+            (".cargo/config.toml", "[build]\nrustflags = [\"--cfg\", \"fixture_config\"]\n".to_owned()),
             (
                 "tests/contract.rs",
-                "#[path = \"support/checks.rs\"]\nmod explicit;\nmod support;\n".to_owned(),
+                "#[path = \"support/checks.rs\"]\nmod explicit;\nmod support;\n\
+                 #[cfg_attr(all(test, fixture_config, feature = \"conditional\"), cfg_attr(test, path = \"support/conditional.rs\"))]\n\
+                 mod selected;\n".to_owned(),
             ),
             (
                 "tests/support/checks.rs",
@@ -2002,13 +2208,17 @@ cargo() {{
                 "tests/support/mod.rs",
                 module("rabbitmq", "sends", "needs RabbitMQ"),
             ),
+            ("tests/support/conditional.rs", module("postgres", "selected", "needs DATABASE_URL")),
             // A test of the same name in another binary, ignored through a
             // macro that xtask does not read.
             (
                 "tests/other.rs",
-                "mod explicit {\n    mod postgres {\n        macro_rules! hidden {\n            \
+                "#[cfg(any())] mod explicit { mod postgres { #[test]
+                    #[ignore = \"needs DATABASE_URL\"] fn claims() {} } }\n\
+                 #[cfg(all())] mod explicit {\n    mod postgres {\n        macro_rules! hidden {\n            \
                  () => {\n                #[test]\n                #[ignore]\n                \
-                 fn claims() {}\n            };\n        }\n        hidden!();\n    }\n}\n"
+                 fn claims() {}\n            };\n        }\n        hidden!();\n\
+                 #[test] #[ignore = \"needs DATABASE_URL\"] fn direct() {}\n    }\n}\n"
                     .to_owned(),
             ),
         ];
@@ -2028,6 +2238,8 @@ cargo() {{
                 "queues@0.1.0",
                 "--test",
                 "contract",
+                "--features",
+                "conditional",
                 "--offline",
                 "--target-dir",
                 target,
@@ -2035,14 +2247,22 @@ cargo() {{
         );
         let every = check(
             &root,
-            &["-p", "queues", "--offline", "--target-dir", target],
+            &[
+                "-p",
+                "queues",
+                "--features",
+                "conditional",
+                "--offline",
+                "--target-dir",
+                target,
+            ],
         );
         fs::remove_dir_all(&root).expect("could not remove the fixture");
 
         let contract = contract.expect("could not check the contract");
         assert_eq!(
             (contract.binaries, contract.listed),
-            (1, 2),
+            (1, 3),
             "`-p` with a version selects what cargo selects"
         );
         assert_eq!(
@@ -2051,12 +2271,12 @@ cargo() {{
             "a module that `#[path]` puts elsewhere is named by its declaration"
         );
         let every = every.expect("could not check every test");
-        assert_eq!((every.binaries, every.listed), (3, 3));
+        assert_eq!((every.binaries, every.listed), (3, 5));
         assert_eq!(every.problems.len(), 1, "{:?}", every.problems);
         assert!(
             every.problems[0].starts_with("`explicit::postgres::claims` is ignored, but")
                 && every.problems[0].contains("in the modules of tests/other.rs"),
-            "a test of the same name in another binary declares none of its tests: {}",
+            "neither a disabled declaration in this binary nor one in another target can account for: {}",
             every.problems[0]
         );
     }
