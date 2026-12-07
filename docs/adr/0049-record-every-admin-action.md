@@ -27,6 +27,6 @@ On 2026-12-07 the maintainer asked for audit logs for admins that cannot be chan
 ## Consequences
 
 - Each admin action is in the one list, with who did it and when, once its module records it. An action that an instance of an earlier release takes, during a rollout or after a rollback, has no record, as with ADR 0041's records.
-- A rollout's history is kept: each setting, by whom and when. The rollout it set is not in the record: the log line `feature rollout set` holds that.
+- A rollout's history is kept: each setting, by whom and when. The rollout it set is not in the record. The log line `feature rollout set` says whether it is on for everyone, its share, and how many users it names, but not who they are: once a rollout is replaced, nothing keeps the users it named.
 - A recorded write takes a transaction, and one more insert.
 - Records are kept for good, as access's are: an admin's id stays in them after the admin's account is deleted.
