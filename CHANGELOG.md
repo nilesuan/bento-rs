@@ -109,9 +109,9 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - `modules/audit`, with its three crates in the root `Cargo.toml` and in `server/Cargo.toml`;
   - in `shared/kernel`: `ChangeRecords` (`audit.rs`, exported from `lib.rs`), `PageRequest::merge` (`page.rs`) and `FakeChangeRecords` (`testing.rs`);
   - `ListChanges::records()` and `change_records()`, in the application layers of access and identity;
-  - in `server`: the audit use cases and their sources in `src/modules.rs`, its router in `src/app.rs`, and `AuditQuery` in `src/graphql.rs`. Then it regenerates `schema.graphql`.
+  - in `server`: in `src/modules.rs`, the audit use cases, their sources, and `audit_domain::authorization::MODULE_ACCESS` in `catalog()`, without which access refuses any policy that names `audit:ListChanges`; its router in `src/app.rs`; and `AuditQuery` in `src/graphql.rs`. Then it regenerates `schema.graphql`.
 
-  A project whose own policies allow `access:ListChanges` or `identity:ListChanges` allows `audit:ListChanges` beside them, if those callers should read the one list.
+  A project whose own policies allow `access:ListChanges` or `identity:ListChanges` to callers who should read the one list allows them `audit:ListChanges` too, on `urn:bento::audit:change/*`. A statement whose resource is `urn:bento::access:change/*` or `urn:bento::identity:change/*` does not cover it, so the new action takes a statement of its own.
 
 ### Changed
 

@@ -42,8 +42,9 @@ impl ListChanges {
         self.authorizer
             .authorize(actor, &LIST_CHANGES.on(ALL_CHANGES))
             .await?;
-        // A cursor that no page of this list gave is refused, whichever
-        // modules there are to read.
+        // A cursor that cannot be read, or that is of another list's order,
+        // is refused before any module is read, whichever modules there are.
+        // Whether a page gave it is not checked: it is only a position.
         page.position::<TimeAndId>()?;
         let mut pages = Vec::with_capacity(self.sources.len());
         for (module, source) in self.sources.iter() {
