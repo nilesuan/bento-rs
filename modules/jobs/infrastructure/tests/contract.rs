@@ -65,8 +65,12 @@ mod queue {
         rabbitmq() => rabbitmq_queue().await;
     }
 
-    /// How long a claim leases its jobs.
-    const LEASE: TimeDelta = TimeDelta::seconds(3);
+    /// How long a claim leases its jobs. It is longer than a check that gives
+    /// a job back takes to find it again: on SQS, where each claim waits up
+    /// to a second, the claim that finds it not due yet, [`WAIT`], then up to
+    /// four seconds of asking. So a queue that makes the job due when the
+    /// lease runs out, rather than at its time, fails the check.
+    const LEASE: TimeDelta = TimeDelta::seconds(10);
     /// How long a job given back waits.
     const WAIT: TimeDelta = TimeDelta::seconds(2);
 
