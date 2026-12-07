@@ -1,0 +1,238 @@
+name: Commit
+
+# The checks that need no service, on each push to a branch other than
+# main: format and lint, the tests that need no service, the migrations,
+# unused dependencies, the workflows and the docs. A pull request adds the
+# tests that need a service (pull-request.yml), and a push to main runs
+# both, on everything (ci.yml). ADR 0045.
+#
+# A pull request from a fork pushes no branch here, so these checks do not
+# run for it, and branch protection waits for them. Push its commits to a
+# branch of this repository to run them on the same commits.
+on:
+  push:
+    branches-ignore: [main]
+  workflow_call:
+    inputs:
+      all:
+        description: Check every package, whatever changed.
+        type: boolean
+        default: false
+
+# A push to a branch stops the checks of the one before it. Called from
+# ci.yml, a run is a group of its own, and finishes.
+concurrency:
+  group: commit-${{ github.workflow == 'Commit' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+# Every job reads the code and nothing more.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Actions are pinned by commit, which a tag cannot move, and Dependabot
+# proposes new ones (ADR 0030). dtolnay/rust-toolchain publishes no
+# versions, only a branch per toolchain, so it is named by branch: it runs
+# with this read-only token, in jobs that build nothing that ships.
+
+jobs:
+  # The packages that the branch's change can affect, since it left main,
+  # whichever push this is (ADR 0022): a change to the users module checks
+  # the users crates built from it, server, which links every module, and
+  # xtask; a change to the docs checks nothing. Called from ci.yml, every
+  # package.
+  #
+  # The other jobs are skipped when they have nothing to check, and a
+  # skipped job counts as passed. Require this job too, so that a branch
+  # cannot merge when it fails.
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    outputs:
+      packages: ${{ steps.affected.outputs.packages }}
+      all: ${{ steps.affected.outputs.all }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Every branch and its history, to find where this one left main.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Prints `packages` (`--workspace`, or `-p <package>` for each
+      # affected one, or nothing) and `all`, and explains them in the log.
+      - name: Find what the change can affect
+        id: affected
+        env:
+          ALL: ${{ inputs.all }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$ALL" = true ]; then
+            cargo --locked xtask affected --all --github >> "$GITHUB_OUTPUT"
+          else
+            cargo --locked xtask affected --base "origin/$DEFAULT_BRANCH" --github >> "$GITHUB_OUTPUT"
+          fi
+
+  lint:
+    name: Format and lint
+    needs: changes
+    if: needs.changes.outputs.packages != ''
+    runs-on: ubuntu-latest
+    env:
+      PACKAGES: ${{ needs.changes.outputs.packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only a run that builds everything saves the cache: the first
+          # save for a lockfile is the one kept, and a run that builds a few
+          # packages would leave the rest out of it.
+          save-if: ${{ needs.changes.outputs.all == 'true' }}
+      - run: cargo fmt --all --check
+      - name: Lint the affected packages
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo clippy "${packages[@]}" --all-targets --locked -- -D warnings
+
+  # The base of the test pyramid: every test of the affected packages that
+  # needs no service. The domain's and the use cases', each port's contract
+  # against its in-memory adapter, the bridges', the API's, the GraphQL
+  # schema snapshot (server) and the architecture check (xtask). Those that
+  # need a service are ignored here: a pull request runs them.
+  test:
+    name: Tests without services
+    needs: changes
+    if: needs.changes.outputs.packages != ''
+    runs-on: ubuntu-latest
+    env:
+      PACKAGES: ${{ needs.changes.outputs.packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ needs.changes.outputs.all == 'true' }}
+      - name: Run the tests that need no service
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo test "${packages[@]}" --locked
+      # A pull request finds the tests that a change calls for by their
+      # ignore reasons, and selects them by the module they are in, named
+      # after the integration whose service they need
+      # (xtask/src/integrations.rs). One whose module and reason do not name
+      # the same integration would never run there.
+      - name: Check that each test that needs a service names it
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo --locked xtask integrations --check "${packages[@]}" --locked
+
+  # Migrations on the default branch never change, and new ones must keep
+  # the running release working: docs/guides/change-the-database-schema.md.
+  # A job of its own, so that a problem here hides no other result.
+  migrations:
+    name: Migrations
+    needs: changes
+    if: needs.changes.outputs.packages != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Every branch and its history: a branch's migrations are
+          # compared with where it left the default branch, even when it
+          # is stacked on another (ADR 0027).
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ needs.changes.outputs.all == 'true' }}
+      - name: Check the migrations
+        env:
+          ALL: ${{ inputs.all }}
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$ALL" != true ]; then
+            # A push to a branch: what it adds and edits since it left the
+            # default branch.
+            cargo --locked xtask migrations --base "origin/$DEFAULT_BRANCH"
+          else
+            # A run of ci.yml: every migration, and the history.
+            cargo --locked xtask migrations --all
+            if [ "$EVENT" = push ]; then
+              # A push to the default branch, compared with the branch
+              # before the push: a migration that merged after a pull
+              # request's checks ran, and that the pull request changed,
+              # fails here (ADR 0045). The push that creates the branch,
+              # as a repository made from this template does, has nothing
+              # before it: its `before` is all zeros. One that the clone
+              # does not hold, after a rewrite, fails.
+              if [[ "$BEFORE" =~ [^0] ]]; then
+                cargo --locked xtask migrations --base "$BEFORE"
+              fi
+            elif [ "$GITHUB_REF_TYPE" = branch ] && [ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]; then
+              # Started by hand on another branch, it is compared as each
+              # push of that branch is.
+              cargo --locked xtask migrations --base "origin/$DEFAULT_BRANCH"
+            fi
+            # Started by hand on the default branch or a tag, it has no
+            # push to compare with, so a release takes only a push run for
+            # a commit of the default branch, and compares its migrations
+            # with those of every earlier release (release.yml).
+          fi
+
+  # A dependency that a crate declares and its code never uses, which
+  # cargo-machete finds in the manifests and the sources, without building.
+  unused-dependencies:
+    name: Unused dependencies
+    needs: changes
+    if: needs.changes.outputs.packages != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The release's binary, checked against the hash the action's
+      # manifest holds for that version.
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-machete@0.10.1
+      # The binary itself: `cargo machete` would install the toolchain of
+      # rust-toolchain.toml first, which it does not need.
+      - run: cargo-machete
+
+  # actionlint, and shellcheck on each `run:` script, which its image holds.
+  # The image is pinned by digest (ADR 0030); its settings are in
+  # .github/actionlint.yaml.
+  workflow-lint:
+    name: Workflow lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker://rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+        with:
+          args: -color
+
+  # Every doc comment, of private items too: a warning, such as a link to
+  # an item that is not there, is an error. A link to a private item is
+  # fine, since these docs hold them (Cargo.toml, `[workspace.lints]`).
+  docs:
+    name: Doc warnings
+    needs: changes
+    if: needs.changes.outputs.packages != ''
+    runs-on: ubuntu-latest
+    env:
+      PACKAGES: ${{ needs.changes.outputs.packages }}
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ needs.changes.outputs.all == 'true' }}
+      - name: Document the affected packages
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo doc "${packages[@]}" --no-deps --document-private-items --locked

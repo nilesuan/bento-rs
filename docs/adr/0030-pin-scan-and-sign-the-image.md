@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-05
 - Amended by [0035](0035-image-without-openssl.md): the runtime base is `distroless/base-nossl`, with libgcc from the build stage
+- Amended by [0045](0045-test-in-tiers.md): a pull request scans the image when the dependencies, the toolchain or the image's recipe change, and every push to `main` scans it
 
 ## Context
 
