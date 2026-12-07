@@ -65,8 +65,13 @@ mod queue {
         rabbitmq() => rabbitmq_queue().await;
     }
 
-    /// How long a claim leases its jobs.
-    const LEASE: TimeDelta = TimeDelta::seconds(3);
+    /// How long a claim leases its jobs. It is longer than a check that gives
+    /// a job back takes to find it again: on SQS, where each claim waits up
+    /// to a second, the claim that finds it not due yet, [`WAIT`], then up to
+    /// four seconds of asking. So a job due at its time comes back before the
+    /// lease would have run out, as `claim_one_given_back` checks, and a queue
+    /// that makes it due only when the lease runs out fails.
+    const LEASE: TimeDelta = TimeDelta::seconds(10);
     /// How long a job given back waits.
     const WAIT: TimeDelta = TimeDelta::seconds(2);
 
@@ -154,9 +159,13 @@ mod queue {
             claimed.remove(0)
         }
 
-        /// The one job that is due again once a lease has run out. A broker
-        /// puts it back a moment after that, so a live queue is asked again
-        /// for up to two seconds, less than a lease.
+        /// The one job that is due again, once a lease has run out or at the
+        /// time it was given back for. A broker hands it out a moment after
+        /// that, and later when it is busy, so a live queue is asked again
+        /// until two seconds have passed, then once more. A claim on SQS
+        /// waits up to a second for a job, so a job that never comes fails
+        /// the check after about two seconds on RabbitMQ, and three to four
+        /// on SQS.
         async fn claim_one_returned(&self) -> ClaimedJob {
             if matches!(self.time, Time::Live) {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -170,6 +179,19 @@ mod queue {
                 }
             }
             self.claim_one().await
+        }
+
+        /// The one job that the claim `given_back` gave back, or passed over,
+        /// found as [`Self::claim_one_returned`] finds it, before the lease of
+        /// that claim would have run out: a queue that makes the job due only
+        /// once that lease runs out, rather than at its time, fails.
+        async fn claim_one_given_back(&self, given_back: &ClaimedJob) -> ClaimedJob {
+            let claimed = self.claim_one_returned().await;
+            assert!(
+                self.now() < given_back.job().run_at(),
+                "due at its time, not when the lease runs out"
+            );
+            claimed
         }
     }
 
@@ -301,7 +323,7 @@ mod queue {
 
         assert!(queue.claim(10).await.is_empty(), "not due yet");
         queue.wait(WAIT).await;
-        let again = queue.claim_one().await;
+        let again = queue.claim_one_given_back(&first).await;
         assert_eq!(again.job().id(), first.job().id());
         assert_eq!(
             (again.job().attempts(), again.job().last_error()),
@@ -367,7 +389,7 @@ mod queue {
             .retry(&first, queue.now(), "the store did not answer")
             .await
             .expect("retry");
-        let second = queue.claim_one_returned().await;
+        let second = queue.claim_one_given_back(&first).await;
         assert_eq!(second.job().passed_over_at(), None);
         let since = passed_over_at(queue);
 
@@ -379,7 +401,7 @@ mod queue {
 
         assert!(queue.claim(10).await.is_empty(), "not due yet");
         queue.wait(WAIT).await;
-        let third = queue.claim_one().await;
+        let third = queue.claim_one_given_back(&second).await;
         assert_eq!(third.job().id(), first.job().id());
         assert_eq!(
             (third.job().attempts(), third.job().last_error()),
@@ -399,7 +421,7 @@ mod queue {
             .pass_over(&passed, queue.now(), passed_over_at(queue))
             .await
             .expect("pass over");
-        let tried = queue.claim_one_returned().await;
+        let tried = queue.claim_one_given_back(&passed).await;
         assert_eq!(tried.job().attempts(), 1);
 
         queue
@@ -408,7 +430,7 @@ mod queue {
             .await
             .expect("retry");
 
-        let again = queue.claim_one_returned().await;
+        let again = queue.claim_one_given_back(&tried).await;
         assert_eq!(
             (again.job().attempts(), again.job().passed_over_at()),
             (2, None)
