@@ -124,7 +124,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
   Put a statement that names `audit:ListChanges` in a policy of its own. An instance of an earlier release, during the rollout or after a rollback, declares no `audit:ListChanges`. It refuses to create or update a policy that names it (`access.invalid_policy`), so any other statement in that policy could not be changed there. It still applies the policy as stored, and warns at start that the policy is stale: leave the policy as it is.
 
-- **Setting a feature's rollout is recorded** (#NUM, [ADR 0049](docs/adr/0049-record-every-admin-action.md)): each rollout an admin sets, over REST or GraphQL, saves a record of who set it and when, in the same transaction.
+- **Setting a feature's rollout is recorded** (#79, [ADR 0049](docs/adr/0049-record-every-admin-action.md)): each rollout an admin sets, over REST or GraphQL, saves a record of who set it and when, in the same transaction.
   - The records go in a new table, `features.changes`, which refuses edits as access's does (#51).
   - Admins read them in the one list (#68), as `features:UpdateFeature` on `urn:bento::features:feature/<name>`. The features module has no list of its own.
   - A record does not hold the rollout it set: the log line `feature rollout set` does.

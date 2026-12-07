@@ -22,7 +22,7 @@ On 2026-12-07 the maintainer asked for audit logs for admins that cannot be chan
 - **Every action that succeeds is recorded.** Setting a rollout to what it was still changes who set it, and when.
 - **What an erasure changes is not recorded again.** The record of a deletion says who deleted the user. Access records what the erasure took away from who may do what (ADR 0041). Taking the user out of rollouts records nothing more.
 - **These modules have no list of their own.** Admins read their records in the one list. Each module offers them from `change_records()`, which `server` adds to the audit module's sources. A project that must let someone read one module's records alone gives that module a list, as access and identity have. Their records name no list of their own (`own_list`), so `audit:ListChanges` alone guards them in the one list. A module that gives itself a list names it there, so that a deny of that list holds in the one list too.
-- **One module at a time.** Features records from #NUM. Users and jobs follow, each in a pull request of its own.
+- **One module at a time.** Features records from #79. Users and jobs follow, each in a pull request of its own.
 
 ## Consequences
 
