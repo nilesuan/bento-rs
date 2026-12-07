@@ -157,13 +157,19 @@ jobs:
         run: |
           if [ "$ALL" = true ]; then
             cargo --locked xtask migrations --all
+          fi
+          if [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
             # A run on the default branch also compares the commit with the
             # branch before it: the push's `before`, or, in a run started by
             # hand, which has none, the commit's first parent. A migration
             # that merged after a pull request's checks ran, and that the
-            # pull request changed, fails here, and keeps the commit from a
-            # release (ADR 0045).
-            if [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            # pull request changed, fails on the push. A manual run cannot
+            # stand in for that push at release time (ADR 0045).
+            if [ "$GITHUB_EVENT_NAME" = push ]; then
+              if [ -z "$BEFORE" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                echo "::error::Cannot check merged migrations without the previous $DEFAULT_BRANCH tip"
+                exit 1
+              fi
               cargo --locked xtask migrations --base "$BEFORE"
             elif git cat-file -e 'HEAD~1^{commit}' 2>/dev/null; then
               cargo --locked xtask migrations --base HEAD~1
