@@ -144,7 +144,7 @@ Do not restart or add instances while Postgres or RabbitMQ is down, or, with `FI
 | Cache URL passwords | `serve`: the list of revoked tokens, and the orders example | Depends on the server; while instances disagree, a sign-out may not reach them all |
 | `AUTH_JWT_SECRET` | With built-in accounts, every command but `migrate` | No: new instances refuse old tokens |
 | `MAIL_API_KEY`, `MAIL_SMTP_URL` passwords | The workers | Depends on the provider |
-| `AWS_*` keys | Every process, with `s3` or `sqs` | Depends on the account |
+| `AWS_*` keys | Every process, with `s3` or `sqs`; the workers, with `MAIL_TRANSPORT=ses` | Depends on the account |
 | `JOBS_RABBITMQ_URL` | All but `migrate` | Yes, with a second user |
 | OTLP headers, `SENTRY_DSN` | Every process | Depends on the backend |
 | A service account's client secrets | The program that signs in as it, not `bento` | Yes: two work at once, and the program rotates them itself ([guide](../guides/call-the-api-from-another-service.md#6-rotate-its-secrets)) |

@@ -2,22 +2,25 @@
 //!
 //! - Outboxes: [`PgNotificationRepository`] and [`InMemoryNotificationRepository`].
 //! - Email senders: [`SmtpEmailSender`] for real mail through any SMTP
-//!   server (Mailpit locally, or a provider's relay), [`ApiEmailSender`] for
-//!   a provider's HTTP API (Mailgun, Mailchimp Transactional, SendGrid,
-//!   Postmark, Resend), [`LogEmailSender`] for development without a mail
-//!   server, and [`InMemoryMailbox`] for tests.
+//!   server (Mailpit locally, or a provider's relay), [`SesEmailSender`]
+//!   for Amazon SES's API, [`ApiEmailSender`] for another provider's HTTP
+//!   API (Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend),
+//!   [`LogEmailSender`] for development without a mail server, and
+//!   [`InMemoryMailbox`] for tests.
 
 mod api;
 mod mailbox;
 mod memory;
 mod postgres;
 mod senders;
+mod ses;
 
 pub use api::{ApiEmailSender, EmailApi, EmailApiSettings};
 pub use mailbox::InMemoryMailbox;
 pub use memory::InMemoryNotificationRepository;
 pub use postgres::PgNotificationRepository;
 pub use senders::{LogEmailSender, MailSetupError, SmtpEmailSender};
+pub use ses::{SesEmailSender, SesSettings};
 
 use sqlx::migrate::Migrator;
 

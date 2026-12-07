@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-04
 - Amends [0010](0010-notifications-module.md)
+- Amended by [0048](0048-amazon-ses-api.md): Amazon SES's API sends email too, signed with the AWS SDK's credentials, and SES's `ThrottlingException`, which comes with a 400, is tried again
 
 ## Context
 

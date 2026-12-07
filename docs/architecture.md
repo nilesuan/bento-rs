@@ -17,7 +17,7 @@ The [decision records](adr/) explain why each of these choices was made.
 | `identity` | **Authentication**: sign-up, sign-in, sessions (access and refresh tokens), email verification, password reset; and service accounts, which programs sign in as, with a client secret. Or an identity provider keeps the accounts (Firebase, Auth0, Cognito, Entra ID, Okta, Keycloak), and identity checks its tokens. Passwords, tokens, service accounts and links to providers live here; users live in `users`. | Yes: it is the authentication most APIs need. |
 | `access` | **Authorization**: IAM-style policies; the roles, groups, users and service accounts they are attached to; who holds each role, and who is in each group. Decides what each caller may do. | Yes. |
 | `features` | **Feature flags**: which features are released, and to whom: everyone, a share of users or named users. Every feature is off until an admin turns it on. | Yes. |
-| `notifications` | Sends messages for other modules: email today, over SMTP or through a provider's API (Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend), with room for SMS and push. An outbox makes delivery reliable. | Yes. |
+| `notifications` | Sends messages for other modules: email today, over SMTP or through a provider's API (Amazon SES, Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend), with room for SMS and push. An outbox makes delivery reliable. | Yes. |
 | `files` | Files that users upload and download. Records live in Postgres; contents live in a directory or in S3 (`FILES_STORAGE`), behind a port. | Yes, if you store files; delete it otherwise. |
 | `jobs` | **Background jobs**: work that modules queue through `kernel::Jobs`, which a worker runs with a timeout, tries again after longer and longer waits, and keeps for admins to retry or delete when it dies. Jobs wait in Postgres, SQS or RabbitMQ (`JOBS_QUEUE`), behind a port; dead jobs stay in Postgres. | Yes. |
 | `users` | Who the users are: email, name. Other modules refer to users by id. Deleting a user erases what every module holds about them ([Erasing a user](#erasing-a-user)). | Usually; extend it. |
@@ -128,7 +128,7 @@ Jobs queued in one are not moved to another: after switching, a worker on the ol
 
 Who keeps the accounts is chosen the same way. With `AUTH_PROVIDER=oidc`, identity's `ExternalTokens` port is answered by `OidcTokens`, for whichever provider `AUTH_OIDC_ISSUER` names: moving from Firebase to Cognito, or from Auth0 to Entra ID, changes the configuration and no code. Users who already exist must be linked to their new identities before the switch, or their first call is refused with `users.email_taken` ([guide](guides/use-an-identity-provider.md#bring-existing-users-along)).
 
-So is how email leaves. notifications' `EmailSender` port is answered by `SmtpEmailSender` for `MAIL_TRANSPORT=smtp`, by `ApiEmailSender` for a provider's API (`mailgun`, `mailchimp`, `sendgrid`, `postmark`, `resend`) and by `LogEmailSender` for `log`. `server/src/main.rs` builds the one the configuration names, so moving from Mailgun to Postmark, or from an API to an SMTP relay, changes nothing else ([guide](guides/send-email.md)).
+So is how email leaves. notifications' `EmailSender` port is answered by `SmtpEmailSender` for `MAIL_TRANSPORT=smtp`, by `SesEmailSender` for Amazon SES's API (`ses`), by `ApiEmailSender` for another provider's API (`mailgun`, `mailchimp`, `sendgrid`, `postmark`, `resend`) and by `LogEmailSender` for `log`. `server/src/main.rs` builds the one the configuration names, so moving from Mailgun to Postmark, or from an API to an SMTP relay, changes nothing else ([guide](guides/send-email.md)).
 
 ## Talking to another module
 
@@ -345,7 +345,7 @@ The notifications module offers `notifications_contracts::Notifier`, which other
 - Delivery is at least once: a crash between sending and recording can send an email twice.
 - An email sent or given up on is deleted `MAIL_RETENTION_DAYS` later (30 by default), with its address ([Data](#data)). A pending one is kept however old.
 
-Email goes out through SMTP (`MAIL_TRANSPORT=smtp`), which is Mailpit in development (`docker compose up -d`, inbox at <http://localhost:8025>). It can also go through a provider's HTTP API (`mailgun`, `mailchimp`, `sendgrid`, `postmark` or `resend`, with `MAIL_API_KEY`), or be left unsent, with its recipient and subject in the log (`log`). Every transport sends the same emails and sorts failures by the same rule ([ADR 0016](adr/0016-email-providers.md), [guide](guides/send-email.md)). A notification has a channel (`Message::Email` today); SMS or push is a new channel, a sender port and an adapter ([ADR 0010](adr/0010-notifications-module.md)).
+Email goes out through SMTP (`MAIL_TRANSPORT=smtp`), which is Mailpit in development (`docker compose up -d`, inbox at <http://localhost:8025>). It can also go through a provider's HTTP API: Amazon SES's (`ses`), with the AWS SDK's credentials ([ADR 0048](adr/0048-amazon-ses-api.md)), or another's (`mailgun`, `mailchimp`, `sendgrid`, `postmark` or `resend`, with `MAIL_API_KEY`). Or it can be left unsent, with its recipient and subject in the log (`log`). Every transport sends the same emails and sorts failures by the same rule ([ADR 0016](adr/0016-email-providers.md), [guide](guides/send-email.md)). A notification has a channel (`Message::Email` today); SMS or push is a new channel, a sender port and an adapter ([ADR 0010](adr/0010-notifications-module.md)).
 
 ## Background jobs
 
@@ -648,12 +648,15 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `AUTH_OIDC_AUDIENCE_CLAIM`, `AUTH_OIDC_SUBJECT_CLAIM`, `AUTH_OIDC_EMAIL_CLAIM`, `AUTH_OIDC_EMAIL_VERIFIED_CLAIM`, `AUTH_OIDC_NAME_CLAIM` | `aud`, `sub`, `email`, `email_verified`, `name` | The claims of the provider's tokens that hold the audience, the user, their email address, whether it is verified, and their name: `client_id` for Cognito's access tokens, `oid` for Entra ID, `uid` for Okta |
 | `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED` | `false` | A new user's token must say that their address is confirmed, or it is refused (`identity.email_unverified`). `true` says the provider confirms every address it sends, so a token without the claim counts as confirmed; one that says `false` is still refused. Set it only when the provider's documentation says so ([guide](guides/use-an-identity-provider.md#users-and-their-identities)) |
 | `AUTH_OIDC_JWKS_URL` | from discovery | Where the provider's keys are, for a provider without a discovery document |
-| `MAIL_TRANSPORT` | `smtp` | How email leaves: `smtp`; a provider's API, `mailgun`, `mailchimp` (Mailchimp Transactional), `sendgrid`, `postmark` or `resend`; or `log`, to log each email's recipient and subject instead of sending it ([guide](guides/send-email.md)) |
+| `MAIL_TRANSPORT` | `smtp` | How email leaves: `smtp`; a provider's API, `ses` (Amazon SES), `mailgun`, `mailchimp` (Mailchimp Transactional), `sendgrid`, `postmark` or `resend`; or `log`, to log each email's recipient and subject instead of sending it ([guide](guides/send-email.md)) |
 | `MAIL_SMTP_URL` | `smtp://localhost:1025` | The SMTP server (Mailpit in development); `smtps://user:password@host:465` for a provider |
-| `MAIL_API_KEY` | required for an API | The provider's API key, or Postmark's server token |
+| `MAIL_API_KEY` | required for `mailgun`, `mailchimp`, `sendgrid`, `postmark` and `resend` | The provider's API key, or Postmark's server token. Not for `ses`, which signs with the AWS SDK's credentials |
 | `MAIL_API_URL` | the provider's | Where its API is, if not at the usual address: another region, such as `https://api.eu.mailgun.net` |
 | `MAIL_MAILGUN_DOMAIN` | required for `mailgun` | The sending domain set up at Mailgun |
 | `MAIL_POSTMARK_STREAM` | `outbound` | Postmark's message stream |
+| `MAIL_SES_REGION` | `AWS_REGION`, as the AWS SDK reads it | The region SES sends from, for `ses`. `work`, and `serve` while it runs the workers, do not start without one |
+| `MAIL_SES_CONFIGURATION_SET` | unset | The configuration set SES sends each email with, for `ses`. Unset, SES uses the identity's default set, if it has one |
+| `AWS_ENDPOINT_URL_SESV2` | unset (AWS) | A service other than AWS that speaks SES's API v2, such as an emulator |
 | `MAIL_FROM` | `no-reply@example.com` | The sender, such as `Shop <no-reply@shop.example>`, on a domain the provider has verified |
 | `MAIL_RETENTION_DAYS` | `30` | How long an email is kept, with its address, once it was sent or given up on, in days from 1 to 3650 |
 | `FILES_STORAGE` | `local` | Where file contents are kept: `local` (a directory) or `s3` |
@@ -661,7 +664,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `FILES_S3_BUCKET` | required for `s3` | The bucket |
 | `FILES_S3_PREFIX` | empty | Put in front of every key, such as `uploads/` |
 | `FILES_S3_ENDPOINT` | unset (AWS) | A service other than AWS that speaks the S3 API: `http://localhost:9090` for the S3Mock of `docker-compose.yml`, or MinIO, Garage, R2 |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | unset | Credentials and region for `s3` and `sqs`, read as the AWS SDKs read them. Unset on AWS, the instance, task or pod role is used |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | unset | Credentials and region for `s3`, `sqs` and `ses`, read as the AWS SDKs read them. Unset on AWS, the instance, task or pod role is used |
 | `FILES_MAX_BYTES` | `10485760` | The largest upload, in bytes (10 MiB). Uploads are held in memory while they are stored. At most 2147483647, 2 GiB less one byte, or the server does not start: GraphQL sends a file's `sizeBytes` as an `Int`, which holds 32 bits |
 | `APP_RUN_WORKERS` | `true` | Whether `bento serve` also runs the background workers: the jobs, the email outbox and the sweep of old rows. `false` where `bento work` runs them apart |
 | `JOBS_CONCURRENCY` | `8` | How many jobs each instance runs at once |

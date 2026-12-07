@@ -4,7 +4,7 @@
 //! to how an answer becomes a failure, is here.
 
 #[cfg(test)]
-mod fake;
+pub(crate) mod fake;
 mod mailchimp;
 mod mailgun;
 mod postmark;
@@ -259,7 +259,7 @@ fn outcome(provider: &str, status: StatusCode, answer: &[u8]) -> Result<(), Deli
 /// it (4xx) without asking to be asked later, as it does with 408 Request
 /// Timeout, Mailgun's 420 for too many recipients at once, 425 Too Early
 /// and 429 Too Many Requests.
-fn is_final(status: StatusCode) -> bool {
+pub(crate) fn is_final(status: StatusCode) -> bool {
     status.is_client_error() && !matches!(status.as_u16(), 408 | 420 | 425 | 429)
 }
 
@@ -297,7 +297,7 @@ fn message(answer: &[u8]) -> String {
 
 /// `words`, cut to [`MAX_REASON_CHARS`]: what a provider says about a
 /// failure is kept in the outbox, so it is kept short.
-fn bounded(words: String) -> String {
+pub(crate) fn bounded(words: String) -> String {
     if words.chars().count() > MAX_REASON_CHARS {
         let start: String = words.chars().take(MAX_REASON_CHARS).collect();
         return format!("{start}…");
@@ -321,7 +321,7 @@ async fn read(mut response: Response) -> Vec<u8> {
 
 /// An error and its causes, such as "error sending request: operation
 /// timed out".
-fn chain(err: &dyn Error) -> String {
+pub(crate) fn chain(err: &dyn Error) -> String {
     let mut text = err.to_string();
     let mut source = err.source();
     while let Some(cause) = source {
@@ -353,7 +353,7 @@ fn trusted_url(url: &str) -> Result<Url, MailSetupError> {
     }
 }
 
-fn is_this_machine(url: &Url) -> bool {
+pub(crate) fn is_this_machine(url: &Url) -> bool {
     match url.host_str() {
         Some("localhost") => true,
         Some(host) => host
@@ -370,7 +370,10 @@ mod tests {
     use notifications_domain::{EmailAddress, Subject};
     use tokio::net::TcpListener;
 
-    use super::{fake::FakeApi, *};
+    use super::{
+        fake::{FakeApi, Rest},
+        *,
+    };
 
     pub(super) const FROM: &str = "Shop <no-reply@shop.example>";
 
@@ -505,6 +508,41 @@ mod tests {
                 .unwrap_err();
             assert!(!err.permanent, "{provider:?}: {err:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_whose_body_never_ends_still_says_what_happened() {
+        let api = FakeApi::start().await;
+        let soon = || std::time::Instant::now() + Duration::from_millis(300);
+        let stalled = |status| {
+            api.answer_part(
+                status,
+                &[],
+                r#"[{"status": "sent", "message": "Queued"}]"#,
+                Some(Rest::Stalled),
+            );
+        };
+        for provider in every_api() {
+            stalled(200);
+            sender(provider.clone(), api.url(), FROM)
+                .send(&email(), soon())
+                .await
+                .unwrap_or_else(|err| panic!("{provider:?} took it, so it is sent: {err:?}"));
+        }
+
+        stalled(422);
+        let err = sender(EmailApi::Resend, api.url(), FROM)
+            .send(&email(), soon())
+            .await
+            .unwrap_err();
+        assert!(err.permanent, "{err:?}");
+
+        stalled(503);
+        let err = sender(EmailApi::Resend, api.url(), FROM)
+            .send(&email(), soon())
+            .await
+            .unwrap_err();
+        assert!(!err.permanent, "{err:?}");
     }
 
     #[tokio::test]
