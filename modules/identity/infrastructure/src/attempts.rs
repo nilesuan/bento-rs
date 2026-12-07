@@ -233,32 +233,39 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    #[ignore = "needs Valkey or Redis on localhost:6379; run with --include-ignored"]
-    async fn a_full_key_with_zero_ttl_refuses_without_changing_the_window() {
-        let connection = platform::cache::redis_connection("redis://localhost:6379").unwrap();
-        let cache = RedisCache::new("attempt script test", connection.clone(), connection);
-        // Simulate the last millisecond deterministically; a real key may
-        // expire before the script sees it. Any write fails the check.
-        let script = format!(
-            r"
+    // The tests are in a module named after the integration whose service
+    // they need, which CI selects them by (xtask/src/integrations.rs).
+    mod redis {
+        use super::*;
+
+        #[tokio::test]
+        #[ignore = "needs Valkey or Redis on localhost:6379; run with --include-ignored"]
+        async fn a_full_key_with_zero_ttl_refuses_without_changing_the_window() {
+            let connection = platform::cache::redis_connection("redis://localhost:6379").unwrap();
+            let cache = RedisCache::new("attempt script test", connection.clone(), connection);
+            // Simulate the last millisecond deterministically; a real key may
+            // expire before the script sees it. Any write fails the check.
+            let script = format!(
+                r"
 local redis = {{ call = function(command)
   if command == 'GET' then return '1' end
   if command == 'PTTL' then return 0 end
   error('unexpected write: ' .. command)
 end }}
 {ATTEMPT}"
-        );
-        let mut command = redis::cmd("EVAL");
-        command
-            .arg(script)
-            .arg(1)
-            .arg("test:attempts")
-            .arg(1)
-            .arg(1000);
+            );
+            // `::redis`, the crate: inside this module, `redis` is the module.
+            let mut command = ::redis::cmd("EVAL");
+            command
+                .arg(script)
+                .arg(1)
+                .arg("test:attempts")
+                .arg(1)
+                .arg(1000);
 
-        let retry_after_ms: i64 = cache.command(command).await.unwrap();
-        assert_eq!(retry_after_ms, 1);
+            let retry_after_ms: i64 = cache.command(command).await.unwrap();
+            assert_eq!(retry_after_ms, 1);
+        }
     }
 
     #[test]
