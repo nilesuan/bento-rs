@@ -7,6 +7,7 @@ use access_domain::{
 };
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
 use anyhow::Context;
+use audit_application::{AuditUseCases, ChangeSources};
 use chrono::TimeDelta;
 use features_application::FeaturesUseCases;
 use features_domain::{FeatureCatalog, FeatureStore};
@@ -116,6 +117,7 @@ pub struct Modules {
     pub access: AccessUseCases,
     pub identity: IdentityUseCases,
     pub jobs: JobsUseCases,
+    pub audit: AuditUseCases,
     /// The handler of each kind of job, for the worker.
     pub job_handlers: Handlers,
     /// The users module's contract, for the command line (`bento grant-role`).
@@ -135,6 +137,7 @@ pub fn catalog() -> anyhow::Result<Catalog> {
         files_domain::authorization::MODULE_ACCESS,
         features_domain::authorization::MODULE_ACCESS,
         jobs_domain::authorization::MODULE_ACCESS,
+        audit_domain::authorization::MODULE_ACCESS,
     ])
     .and_then(|catalog| catalog.retiring(RETIRED_BUILT_IN_POLICIES))
     .map(|catalog| catalog.at_revision(BUILT_INS_REVISION))
@@ -792,6 +795,17 @@ impl Modules {
         job_handlers.add(users.job_handlers(account, erasers, longest_run))?;
         job_handlers.check(&jobs.catalog)?;
 
+        // The admins' one list of every module's records of changes
+        // (ADR 0047). Adding a module that records changes: add its
+        // change_records() here.
+        let mut changes: ChangeSources = vec![("access", access.change_records())];
+        changes.extend(
+            identity
+                .change_records()
+                .map(|records| ("identity", records)),
+        );
+        let audit = AuditUseCases::new(access.authorizer.clone(), changes);
+
         Ok(Self {
             users,
             orders,
@@ -801,6 +815,7 @@ impl Modules {
             access,
             identity,
             jobs,
+            audit,
             job_handlers,
             user_directory,
         })

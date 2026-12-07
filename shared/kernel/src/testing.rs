@@ -17,8 +17,8 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::{
-    AccessRequest, Actor, AppError, Authorizer, Decision, ErasedUser, Feature, FeatureFlags, Jobs,
-    NewJob, UserEraser,
+    AccessRequest, Actor, AppError, Authorizer, Change, ChangeFilter, ChangeRecords, Decision,
+    ErasedUser, Feature, FeatureFlags, Jobs, NewJob, Page, PageRequest, UserEraser,
 };
 
 type Rule = Box<dyn Fn(&Actor, &AccessRequest) -> bool + Send + Sync>;
@@ -200,6 +200,64 @@ impl UserEraser for FakeUserEraser {
             return Err(AppError::internal("the store does not answer"));
         }
         Ok(())
+    }
+}
+
+/// [`ChangeRecords`] for use-case tests: a module's records, held in
+/// memory and listed as the module lists its own, the newest first. What
+/// each module lists is tested in that module.
+#[derive(Debug, Default)]
+pub struct FakeChangeRecords {
+    changes: Vec<Change>,
+    down: bool,
+    own_list: Option<AccessRequest>,
+}
+
+impl FakeChangeRecords {
+    /// Holds `changes`.
+    pub fn new(changes: impl IntoIterator<Item = Change>) -> Self {
+        Self {
+            changes: changes.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Fails every time, as a module whose store does not answer would.
+    pub fn down() -> Self {
+        Self {
+            down: true,
+            ..Self::default()
+        }
+    }
+
+    /// As a module whose own list asks for `request`.
+    pub fn with_own_list(mut self, request: AccessRequest) -> Self {
+        self.own_list = Some(request);
+        self
+    }
+}
+
+#[async_trait]
+impl ChangeRecords for FakeChangeRecords {
+    async fn list_changes(
+        &self,
+        filter: &ChangeFilter,
+        page: &PageRequest,
+    ) -> Result<Page<Change>, AppError> {
+        if self.down {
+            return Err(AppError::internal("the store does not answer"));
+        }
+        page.read(
+            self.changes
+                .iter()
+                .filter(|change| filter.matches(change))
+                .cloned(),
+            Change::sort_key,
+        )
+    }
+
+    fn own_list(&self) -> Option<AccessRequest> {
+        self.own_list.clone()
     }
 }
 

@@ -145,7 +145,7 @@ Every `PUT` and `DELETE` above that changes something saves a record of who did 
 
 #### Records of changes
 
-`GET /access/changes` and `GET /identity/changes`, and the GraphQL fields `accessChanges` and `identityChanges`, return the same record, a `Change`:
+`GET /access/changes`, `GET /identity/changes` and `GET /audit/changes`, and the GraphQL fields `accessChanges`, `identityChanges` and `auditChanges`, return the same record, a `Change`:
 
 | Field | Meaning |
 |---|---|
@@ -158,7 +158,7 @@ Every `PUT` and `DELETE` above that changes something saves a record of who did 
 | `related` | The other resource it linked or unlinked, or the client secret, by URN; or null |
 | `principalId` | The user or service account it gave something to or took it from, or the service account concerned; or null |
 
-The query takes `actor` (a UUID), `principal` (a UUID) and `resource` (a URN, matched against `resource` and `related`), each narrowing the list, and `limit`, `after` and `before` as every page does; GraphQL takes the same filters with `first`, `after`, `last` and `before`. Only `AdministratorAccess` allows `access:ListChanges` and `identity:ListChanges` out of the box. Records are never changed or deleted. With `AUTH_PROVIDER=oidc`, `GET /identity/changes` answers 404 `identity.provider_managed`, as the other service-account operations do.
+The query takes `actor` (a UUID), `principal` (a UUID) and `resource` (a URN, matched against `resource` and `related`), each narrowing the list, and `limit`, `after` and `before` as every page does; GraphQL takes the same filters with `first`, `after`, `last` and `before`. Only `AdministratorAccess` allows `access:ListChanges`, `identity:ListChanges` and `audit:ListChanges` out of the box. Records are never changed or deleted. With `AUTH_PROVIDER=oidc`, `GET /identity/changes` answers 404 `identity.provider_managed`, as the other service-account operations do.
 
 ### Orders
 
@@ -204,6 +204,16 @@ The query takes `actor` (a UUID), `principal` (a UUID) and `resource` (a URN, ma
 | `GET /jobs/dead/{id}` | `deadJob` | `jobs:GetDeadJob`; hidden | 200 | 404 `jobs.not_found` |
 | `POST /jobs/dead/{id}/retry` | `retryDeadJob` | `jobs:RetryDeadJob`; readers 403 | 202 | 404 `jobs.not_found` |
 | `DELETE /jobs/dead/{id}` | `deleteDeadJob` | `jobs:DeleteDeadJob`; readers 403 | 204 | 404 `jobs.not_found` |
+
+### Audit
+
+[rest.rs](../../modules/audit/api/src/rest.rs) ([ADR 0047](../adr/0047-one-list-of-every-modules-changes.md)).
+
+| Route | GraphQL | Who may call | Success | Notable errors |
+|---|---|---|---|---|
+| `GET /audit/changes` | `auditChanges` | `audit:ListChanges`, and the own list of each module in it: `access:ListChanges`, and `identity:ListChanges` unless `AUTH_PROVIDER=oidc` | 200 page of every module's records, the newest first | 422 `request.invalid_query`, `page.invalid_cursor` |
+
+Every module's [records of changes](#records-of-changes) in one list: access's, and identity's unless `AUTH_PROVIDER=oidc`. It takes the same filters and pages, with one cursor for every module. A module that cannot answer fails the list: 500 over REST, and over GraphQL an error whose `extensions.code` is `INTERNAL_SERVER_ERROR`. A walk through the list that outlasts a change of its modules, such as a release that adds one or a change of `AUTH_PROVIDER`, does not show the added module's records in the pages it read before the change: start again to read them.
 
 ### Operational endpoints
 

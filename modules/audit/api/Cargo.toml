@@ -1,0 +1,20 @@
+[package]
+name = "audit-api"
+description = "Audit transport adapters: the REST route and the GraphQL field of every module's records of changes in one list."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kernel.workspace = true
+audit-application.workspace = true
+web.workspace = true
+async-graphql.workspace = true
+axum.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

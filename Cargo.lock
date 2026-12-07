@@ -494,6 +494,36 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
+name = "audit-api"
+version = "0.1.0"
+dependencies = [
+ "async-graphql",
+ "audit-application",
+ "axum",
+ "kernel",
+ "uuid",
+ "web",
+]
+
+[[package]]
+name = "audit-application"
+version = "0.1.0"
+dependencies = [
+ "audit-domain",
+ "chrono",
+ "kernel",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "audit-domain"
+version = "0.1.0"
+dependencies = [
+ "kernel",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4923,6 +4953,9 @@ dependencies = [
  "async-graphql",
  "async-graphql-axum",
  "async-trait",
+ "audit-api",
+ "audit-application",
+ "audit-domain",
  "axum",
  "base64 0.22.1",
  "chrono",

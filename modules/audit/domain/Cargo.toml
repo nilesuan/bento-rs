@@ -1,0 +1,15 @@
+[package]
+name = "audit-domain"
+description = "Audit domain: what the admins' one list of every module's records of changes asks the authorizer. No I/O, no frameworks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kernel.workspace = true
+
+[lints]
+workspace = true

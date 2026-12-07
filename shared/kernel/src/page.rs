@@ -242,6 +242,65 @@ impl PageRequest {
     }
 }
 
+impl PageRequest {
+    /// Merges `pages`, each read for this request from a list of its own,
+    /// such as each module's records of changes, into the page that this
+    /// request reads from all the lists as one. The lists share one order,
+    /// which `key` gives, and no two of their items have the same key: a
+    /// cursor of the merged list is then a cursor of each list.
+    ///
+    /// Each list gave at most `limit` items next to the cursor, so the
+    /// merged page is the `limit` of them nearest to it. More follow when
+    /// more were read than fit, or when any list had more.
+    pub fn merge<T, K>(
+        &self,
+        pages: impl IntoIterator<Item = Page<T>>,
+        key: impl Fn(&T) -> K,
+    ) -> Page<T>
+    where
+        K: CursorKey + Ord,
+    {
+        let mut more = false;
+        let mut rows: Vec<(K, T)> = Vec::new();
+        for page in pages {
+            more |= match self.direction {
+                Direction::Forward => page.has_next,
+                Direction::Backward => page.has_previous,
+            };
+            rows.extend(page.items.into_iter().map(|item| (key(&item), item)));
+        }
+        rows.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let limit = self.limit as usize;
+        if rows.len() > limit {
+            more = true;
+            match self.direction {
+                // A page forward starts next to the cursor, or at the start.
+                Direction::Forward => rows.truncate(limit),
+                // A page back ends next to the cursor, or at the end.
+                Direction::Backward => {
+                    let before = rows.len() - limit;
+                    rows.drain(..before);
+                }
+            }
+        }
+        let from_cursor = self.cursor.is_some();
+        let (has_next, has_previous) = match self.direction {
+            Direction::Forward => (more, from_cursor),
+            Direction::Backward => (from_cursor, more),
+        };
+        let (cursors, items) = rows
+            .into_iter()
+            .map(|(at, item)| (at.to_cursor(), item))
+            .unzip();
+        Page {
+            items,
+            cursors,
+            has_next,
+            has_previous,
+        }
+    }
+}
+
 impl Default for PageRequest {
     /// The first [`DEFAULT_LIMIT`](Self::DEFAULT_LIMIT) items.
     fn default() -> Self {
@@ -551,6 +610,74 @@ mod tests {
 
     fn read(request: &PageRequest, items: &[TimeAndId]) -> Page<TimeAndId> {
         request.read(items.iter().copied(), |key| *key).unwrap()
+    }
+
+    /// Reads `request` from each of `lists`, and merges the pages.
+    fn merged(request: &PageRequest, lists: &[Vec<TimeAndId>]) -> Page<TimeAndId> {
+        request.merge(lists.iter().map(|list| read(request, list)), |key| *key)
+    }
+
+    #[test]
+    fn walks_merged_lists_forward_and_back_without_gaps_or_repeats() {
+        let keys = keys();
+        let by_turns: Vec<Vec<TimeAndId>> = (0..3)
+            .map(|first| keys.iter().copied().skip(first).step_by(3).collect())
+            .collect();
+        let (newer, older) = keys.split_at(9);
+        let apart = vec![newer.to_vec(), Vec::new(), older.to_vec()];
+
+        for lists in [by_turns, apart] {
+            for limit in 1..=5u32 {
+                let mut forward = Vec::new();
+                let mut request = PageRequest::first(limit).unwrap();
+                loop {
+                    let page = merged(&request, &lists);
+                    assert!(page.items().len() <= limit as usize);
+                    forward.extend_from_slice(page.items());
+                    match page.next_cursor() {
+                        Some(next) => request = PageRequest::after(next.clone(), limit).unwrap(),
+                        None => break,
+                    }
+                }
+                assert_eq!(forward, keys, "forward, {limit} a page, from {lists:?}");
+
+                let mut backward = Vec::new();
+                let mut request = PageRequest::last(limit).unwrap();
+                loop {
+                    let page = merged(&request, &lists);
+                    assert!(page.items().len() <= limit as usize);
+                    backward.splice(0..0, page.items().iter().copied());
+                    match page.previous_cursor() {
+                        Some(previous) => {
+                            request = PageRequest::before(previous.clone(), limit).unwrap();
+                        }
+                        None => break,
+                    }
+                }
+                assert_eq!(backward, keys, "back, {limit} a page, from {lists:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_merged_page_has_more_when_any_list_has() {
+        let keys = keys();
+        let lists = [keys[..5].to_vec(), Vec::new()];
+
+        let first = merged(&PageRequest::first(4).unwrap(), &lists);
+        assert_eq!(first.items(), &keys[..4]);
+        assert!(first.has_next(), "the first list has a fifth");
+        assert!(!first.has_previous());
+
+        let last = merged(&PageRequest::last(4).unwrap(), &lists);
+        assert_eq!(last.items(), &keys[1..5]);
+        assert!(last.has_previous(), "the first list has one before");
+        assert!(!last.has_next());
+
+        let none = PageRequest::first(4)
+            .unwrap()
+            .merge(Vec::<Page<TimeAndId>>::new(), |key| *key);
+        assert_eq!(none, Page::empty());
     }
 
     #[test]
