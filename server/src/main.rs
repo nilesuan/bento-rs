@@ -86,8 +86,11 @@ impl Command {
         matches!(self, Self::Serve | Self::Work)
     }
 
-    /// Whether startup needs the configured SES sender and its AWS settings.
-    fn uses_ses(&self) -> bool {
+    /// Whether it may send email: `serve` and `work`, which run the worker
+    /// that delivers it (`serve` unless `APP_RUN_WORKERS=false`). They read
+    /// SES's settings as they start; the others start while those cannot
+    /// be read, such as a region that only the instance's metadata names.
+    fn sends_email(&self) -> bool {
         matches!(self, Self::Serve | Self::Work)
     }
 
@@ -197,8 +200,9 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
 
 /// The modules, wired to their databases and caches, and to the configured
 /// mail transport, file storage and job queue. Installs the built-in roles
-/// and policies. Loads SES settings and reaches the identity provider and
-/// the job queue at startup only for commands that use them.
+/// and policies. Reaches the identity provider, the job queue and SES's
+/// settings as it starts only for a `command` that uses them, so that
+/// `work` and the commands that repair access run while they are down.
 async fn modules(
     config: &Config,
     resources: &Resources,
@@ -211,7 +215,7 @@ async fn modules(
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     Modules::postgres(
         resources,
-        email_sender(config, command).await?,
+        email_sender(config, command.sends_email()).await?,
         blob_store(config)?,
         job_queue(config, resources, clock.clone(), command.uses_job_queue()).await?,
         &settings,
@@ -270,25 +274,27 @@ async fn job_queue(
 }
 
 /// How email leaves: `MAIL_TRANSPORT`. The notifications module sees only
-/// its `EmailSender` port, so choosing another changes nothing else.
-async fn email_sender(config: &Config, command: &Command) -> anyhow::Result<Arc<dyn EmailSender>> {
+/// its `EmailSender` port, so choosing another changes nothing else. For a
+/// command that `sends` no email, nothing reaches a service as it starts.
+async fn email_sender(config: &Config, sends: bool) -> anyhow::Result<Arc<dyn EmailSender>> {
     let from = &config.mail.from;
     Ok(match &config.mail.transport {
         MailTransport::Smtp { url } => Arc::new(
             SmtpEmailSender::new(url, from)
                 .context("setting up email (MAIL_SMTP_URL, MAIL_FROM)")?,
         ),
-        // These commands never deliver email; loading the SDK settings
-        // could otherwise reach instance metadata during access repair.
-        MailTransport::Ses(_) if !command.uses_ses() => Arc::new(LogEmailSender),
         MailTransport::Ses(ses) => {
             let settings = SesSettings {
                 region: ses.region.clone(),
                 configuration_set: ses.configuration_set.clone(),
             };
+            let sender = if sends {
+                SesEmailSender::from_env(settings, from).await
+            } else {
+                SesEmailSender::lazy(settings, from)
+            };
             Arc::new(
-                SesEmailSender::from_env(settings, from)
-                    .await
+                sender
                     .context("setting up email through Amazon SES (MAIL_SES_REGION, MAIL_FROM)")?,
             )
         }

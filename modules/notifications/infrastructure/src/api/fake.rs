@@ -46,14 +46,17 @@ struct Answer {
     /// Headers besides `content-type`, `content-length` and `connection`.
     headers: Vec<(String, String)>,
     body: String,
-    ending: Ending,
+    /// What follows the first half of the body, if it is not sent whole.
+    rest: Option<Rest>,
 }
 
-#[derive(Clone, Copy)]
-enum Ending {
-    Complete,
-    CutShort,
-    Stall,
+/// What follows the first half of a body that is not sent whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rest {
+    /// The connection is lost.
+    Lost,
+    /// Nothing: the connection stays open, and nothing more comes.
+    Stalled,
 }
 
 struct State {
@@ -78,7 +81,7 @@ impl FakeApi {
                 status: 200,
                 headers: Vec::new(),
                 body: "{}".to_owned(),
-                ending: Ending::Complete,
+                rest: None,
             },
             requests: Vec::new(),
         }));
@@ -102,29 +105,29 @@ impl FakeApi {
     /// Answers every request with `status`, `headers` and `body` from now
     /// on.
     pub fn answer_with_headers(&self, status: u16, headers: &[(&str, &str)], body: &str) {
-        self.set_answer(status, headers, body, Ending::Complete);
+        self.answer_part(status, headers, body, None);
     }
 
-    /// Starts the body, then loses the connection.
+    /// Answers every request with `status` from now on, but loses the
+    /// connection partway through the body.
     pub fn answer_cut_short(&self, status: u16) {
-        self.answer_cut_short_with_headers(status, &[]);
-    }
-
-    pub fn answer_cut_short_with_headers(&self, status: u16, headers: &[(&str, &str)]) {
-        self.set_answer(
+        self.answer_part(
             status,
-            headers,
+            &[],
             r#"[{"status": "sent", "message": "Queued"}]"#,
-            Ending::CutShort,
+            Some(Rest::Lost),
         );
     }
 
-    /// Sends the status and headers, but never finishes the body.
-    pub fn answer_stalled(&self, status: u16) {
-        self.set_answer(status, &[], "{}", Ending::Stall);
-    }
-
-    fn set_answer(&self, status: u16, headers: &[(&str, &str)], body: &str, ending: Ending) {
+    /// Answers every request with `status` and `headers` from now on, and
+    /// with `body` whole, or with its first half and then `rest`.
+    pub fn answer_part(
+        &self,
+        status: u16,
+        headers: &[(&str, &str)],
+        body: &str,
+        rest: Option<Rest>,
+    ) {
         self.state().answer = Answer {
             status,
             headers: headers
@@ -132,7 +135,7 @@ impl FakeApi {
                 .map(|&(name, value)| (name.to_owned(), value.to_owned()))
                 .collect(),
             body: body.to_owned(),
-            ending,
+            rest,
         };
     }
 
@@ -164,19 +167,19 @@ async fn serve(listener: TcpListener, state: Arc<Mutex<State>>) {
 }
 
 /// Reads one request, records it and answers it, then closes the
-/// connection.
+/// connection, unless the answer stalls.
 async fn answer(mut stream: TcpStream, state: Arc<Mutex<State>>) {
     let Some(request) = read_request(&mut stream).await else {
         return;
     };
-    let (response, ending) = {
+    let (response, rest) = {
         let mut state = lock(&state);
         state.requests.push(request);
         let Answer {
             status,
             headers,
             body,
-            ending,
+            rest,
         } = &state.answer;
         let reason = StatusCode::from_u16(*status)
             .ok()
@@ -186,26 +189,25 @@ async fn answer(mut stream: TcpStream, state: Arc<Mutex<State>>) {
             .iter()
             .map(|(name, value)| format!("{name}: {value}\r\n"))
             .collect();
-        let sent = match ending {
-            Ending::Complete => body,
-            Ending::CutShort => &body[..body.len() / 2],
-            Ending::Stall => "",
+        let sent = if rest.is_some() {
+            &body[..body.len() / 2]
+        } else {
+            body
         };
         let response = format!(
             "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n\
              content-length: {}\r\n{headers}connection: close\r\n\r\n{sent}",
             body.len()
         );
-        (response, *ending)
+        (response, *rest)
     };
     // The client may have gone: nothing to do then.
-    if stream.write_all(response.as_bytes()).await.is_ok() {
-        if matches!(ending, Ending::Stall) {
-            // Stay open until the timed out client closes the connection.
-            let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
-        }
-        let _ = stream.shutdown().await;
+    let _ = stream.write_all(response.as_bytes()).await;
+    if rest == Some(Rest::Stalled) {
+        // Until the client, out of time, closes the connection.
+        let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
     }
+    let _ = stream.shutdown().await;
 }
 
 async fn read_request(stream: &mut TcpStream) -> Option<Request> {

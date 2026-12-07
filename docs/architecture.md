@@ -650,11 +650,11 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `AUTH_OIDC_JWKS_URL` | from discovery | Where the provider's keys are, for a provider without a discovery document |
 | `MAIL_TRANSPORT` | `smtp` | How email leaves: `smtp`; a provider's API, `ses` (Amazon SES), `mailgun`, `mailchimp` (Mailchimp Transactional), `sendgrid`, `postmark` or `resend`; or `log`, to log each email's recipient and subject instead of sending it ([guide](guides/send-email.md)) |
 | `MAIL_SMTP_URL` | `smtp://localhost:1025` | The SMTP server (Mailpit in development); `smtps://user:password@host:465` for a provider |
-| `MAIL_API_KEY` | required for `mailgun`, `mailchimp`, `sendgrid`, `postmark` and `resend` | The provider's API key, or Postmark's server token. SES uses AWS SDK credentials and does not require this key |
+| `MAIL_API_KEY` | required for `mailgun`, `mailchimp`, `sendgrid`, `postmark` and `resend` | The provider's API key, or Postmark's server token. Not for `ses`, which signs with the AWS SDK's credentials |
 | `MAIL_API_URL` | the provider's | Where its API is, if not at the usual address: another region, such as `https://api.eu.mailgun.net` |
 | `MAIL_MAILGUN_DOMAIN` | required for `mailgun` | The sending domain set up at Mailgun |
 | `MAIL_POSTMARK_STREAM` | `outbound` | Postmark's message stream |
-| `MAIL_SES_REGION` | `AWS_REGION`, as the AWS SDK reads it | The region SES sends from, for `ses`. The server does not start without one |
+| `MAIL_SES_REGION` | `AWS_REGION`, as the AWS SDK reads it | The region SES sends from, for `ses`. `serve` and `work` do not start without one |
 | `MAIL_SES_CONFIGURATION_SET` | unset | The configuration set SES sends each email with, for `ses`. Unset, SES uses the identity's default set, if it has one |
 | `AWS_ENDPOINT_URL_SESV2` | unset (AWS) | A service other than AWS that speaks SES's API v2, such as an emulator |
 | `MAIL_FROM` | `no-reply@example.com` | The sender, such as `Shop <no-reply@shop.example>`, on a domain the provider has verified |

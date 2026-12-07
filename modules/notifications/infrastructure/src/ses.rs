@@ -4,10 +4,7 @@
 
 use std::{
     error::Error,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -31,6 +28,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use lettre::message::Mailbox;
 use notifications_domain::{DeliveryError, Email, EmailSender};
 use reqwest::{StatusCode, Url};
+use tokio::sync::OnceCell;
 
 use crate::{
     MailSetupError,
@@ -74,17 +72,19 @@ pub struct SesSettings {
 /// 400, or `TooManyRequestsException`, a 429) or failed (5xx). The SDK's
 /// own retries are off, since the outbox tries again, and a request never
 /// runs past the worker's deadline. An email SES took is never sent again,
-/// even if its answer is cut short.
+/// even if the rest of its answer is cut short or never comes.
 ///
 /// As for the other APIs, an email goes over HTTPS only, or over HTTP to
 /// this machine, where tests and emulators run: a request to any other
 /// `http` endpoint is refused before it leaves.
 #[derive(Clone)]
 pub struct SesEmailSender {
-    client: Client,
+    /// SES's client: made with the sender, or, for one that
+    /// [`lazy`](Self::lazy) made, at its first email.
+    client: Arc<OnceCell<Client>>,
     /// `FromEmailAddress`, as SES takes it.
     from: String,
-    configuration_set: Option<String>,
+    settings: SesSettings,
 }
 
 impl SesEmailSender {
@@ -93,13 +93,25 @@ impl SesEmailSender {
     /// one, from environment variables, a profile, or the instance, task
     /// or pod role; and `AWS_ENDPOINT_URL_SESV2` for a service other than
     /// SES. `from` is an address such as `Shop <no-reply@shop.example>`,
-    /// on an identity that SES has verified in that region.
+    /// on an identity that SES has verified in that region. Without a
+    /// region, it is an error. Finding the region may reach the instance's
+    /// metadata service.
     pub async fn from_env(settings: SesSettings, from: &str) -> Result<Self, MailSetupError> {
-        let mut loader = aws_config::defaults(BehaviorVersion::latest());
-        if let Some(region) = &settings.region {
-            loader = loader.region(Region::new(region.clone()));
-        }
-        Self::new(&loader.load().await, settings, from)
+        let config = load(settings.region.as_deref()).await;
+        Self::new(&config, settings, from)
+    }
+
+    /// As [`from_env`](Self::from_env), but it reads the AWS settings, and
+    /// so reaches the instance's metadata service, only at its first email,
+    /// and only then checks the region. It is for a command that sends
+    /// none, such as `grant-role`, which must start while that service
+    /// cannot be reached. Only `from` is checked now.
+    pub fn lazy(settings: SesSettings, from: &str) -> Result<Self, MailSetupError> {
+        Ok(Self {
+            client: Arc::new(OnceCell::new()),
+            from: from_address(from)?,
+            settings,
+        })
     }
 
     /// Sends with `config`'s credentials, region and endpoint, unless
@@ -110,28 +122,57 @@ impl SesEmailSender {
         from: &str,
     ) -> Result<Self, MailSetupError> {
         let from = from_address(from)?;
-        let mut ses = aws_sdk_sesv2::config::Builder::from(config)
-            .interceptor(HttpsOnly)
-            // The outbox tries again, and knows the worker's deadline.
-            .retry_config(RetryConfig::disabled())
-            .timeout_config(
-                TimeoutConfig::builder()
-                    .connect_timeout(CONNECT_TIMEOUT)
-                    .build(),
-            );
-        if let Some(region) = settings.region {
-            ses = ses.region(Region::new(region));
-        }
-        let ses = ses.build();
-        if ses.region().is_none() {
-            return Err(MailSetupError::SesRegion);
-        }
+        let client = client(config, settings.region.as_deref())?;
         Ok(Self {
-            client: Client::from_conf(ses),
+            client: Arc::new(OnceCell::new_with(Some(client))),
             from,
-            configuration_set: settings.configuration_set,
+            settings,
         })
     }
+
+    /// SES's client, made now for a sender that [`lazy`](Self::lazy) made,
+    /// at its first email. A failure is tried again with the next email.
+    async fn client(&self) -> Result<&Client, DeliveryError> {
+        self.client
+            .get_or_try_init(|| async {
+                let config = load(self.settings.region.as_deref()).await;
+                client(&config, self.settings.region.as_deref())
+                    .map_err(|err| DeliveryError::temporary(err.to_string()))
+            })
+            .await
+    }
+}
+
+/// The AWS settings of the environment, as every AWS SDK reads them, in
+/// `region` if one is named.
+async fn load(region: Option<&str>) -> SdkConfig {
+    let mut loader = aws_config::defaults(BehaviorVersion::latest());
+    if let Some(region) = region {
+        loader = loader.region(Region::new(region.to_owned()));
+    }
+    loader.load().await
+}
+
+/// SES's client, with `config`'s credentials, region and endpoint, unless
+/// `region` names another region.
+fn client(config: &SdkConfig, region: Option<&str>) -> Result<Client, MailSetupError> {
+    let mut ses = aws_sdk_sesv2::config::Builder::from(config)
+        .interceptor(HttpsOnly)
+        // The outbox tries again, and knows the worker's deadline.
+        .retry_config(RetryConfig::disabled())
+        .timeout_config(
+            TimeoutConfig::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .build(),
+        );
+    if let Some(region) = region {
+        ses = ses.region(Region::new(region.to_owned()));
+    }
+    let ses = ses.build();
+    if ses.region().is_none() {
+        return Err(MailSetupError::SesRegion);
+    }
+    Ok(Client::from_conf(ses))
 }
 
 #[async_trait]
@@ -147,42 +188,58 @@ impl EmailSender for SesEmailSender {
             .filter(|left| !left.is_zero())
             .ok_or_else(|| DeliveryError::temporary("delivery lease expired"))?;
         let limit = left.min(TIMEOUT);
-        let accepted = Accepted::default();
-        let sent = self
-            .client
-            .send_email()
-            .from_email_address(&self.from)
-            // A bare address, never a mailbox with a display name: what the
-            // domain checked is the one address the email goes to.
-            .destination(
-                Destination::builder()
-                    .to_addresses(email.to().as_str())
-                    .build(),
-            )
-            .content(EmailContent::builder().simple(message).build())
-            .set_configuration_set_name(self.configuration_set.clone())
-            .customize()
-            .interceptor(accepted.clone())
-            .send();
+        // The SDK reads the whole answer before it returns: if its body
+        // never ends, the head still says what SES did with the email.
+        let head = Arc::new(OnceLock::new());
+        let sent = async {
+            self.client()
+                .await?
+                .send_email()
+                .from_email_address(&self.from)
+                // A bare address, never a mailbox with a display name: what
+                // the domain checked is the one address the email goes to.
+                .destination(
+                    Destination::builder()
+                        .to_addresses(email.to().as_str())
+                        .build(),
+                )
+                .content(EmailContent::builder().simple(message).build())
+                .set_configuration_set_name(self.settings.configuration_set.clone())
+                .customize()
+                .interceptor(KeepHead(head.clone()))
+                .send()
+                .await
+                .map(drop)
+                .or_else(|err| outcome(&err))
+        };
         match tokio::time::timeout(limit, sent).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(err)) => outcome(&err),
-            Err(_) if accepted.0.load(Ordering::Relaxed) => Ok(()),
-            Err(_) => Err(DeliveryError::temporary(format!(
-                "SES could not be reached: no answer within {:.1}s",
-                limit.as_secs_f64()
-            ))),
+            Ok(result) => result,
+            Err(_) => match head.get() {
+                Some(Head { status, error }) => answered(*status, error.as_deref(), None),
+                None => Err(DeliveryError::temporary(format!(
+                    "SES could not be reached: no answer within {:.1}s",
+                    limit.as_secs_f64()
+                ))),
+            },
         }
     }
 }
 
-/// Records acceptance for one send before the SDK waits for the body.
-#[derive(Clone, Debug, Default)]
-struct Accepted(Arc<AtomicBool>);
+/// The start of SES's answer, before its body: the status, and the error
+/// that `x-amzn-ErrorType` names, if it names one.
+#[derive(Debug)]
+struct Head {
+    status: StatusCode,
+    error: Option<String>,
+}
 
-impl Intercept for Accepted {
+/// Keeps the [`Head`] of SES's answer as soon as it comes.
+#[derive(Debug)]
+struct KeepHead(Arc<OnceLock<Head>>);
+
+impl Intercept for KeepHead {
     fn name(&self) -> &'static str {
-        "Accepted"
+        "KeepHead"
     }
 
     fn read_after_transmit(
@@ -191,8 +248,15 @@ impl Intercept for Accepted {
         _: &RuntimeComponents,
         _: &mut ConfigBag,
     ) -> Result<(), BoxError> {
-        if context.response().status().is_success() {
-            self.0.store(true, Ordering::Relaxed);
+        let answer = context.response();
+        if let Ok(status) = StatusCode::from_u16(answer.status().as_u16()) {
+            let error = answer
+                .headers()
+                .get("x-amzn-errortype")
+                .and_then(error_type)
+                .map(str::to_owned);
+            // One request, since the SDK's retries are off.
+            let _ = self.0.set(Head { status, error });
         }
         Ok(())
     }
@@ -269,19 +333,31 @@ fn outcome(err: &SdkError<SendEmailError>) -> Result<(), DeliveryError> {
     };
     let status = StatusCode::from_u16(answer.status().as_u16())
         .expect("the SDK takes only statuses from 100 to 999, as HTTP does");
-    // What the status says stands even if the rest of the answer is lost:
-    // an email SES took must not be sent twice.
+    // SES names the error in `x-amzn-ErrorType`, and explains it in the
+    // body's `message`. When the body is lost, the SDK reads neither, and
+    // the header is all there is.
+    let code = err.code().or_else(|| {
+        answer
+            .headers()
+            .get("x-amzn-errortype")
+            .and_then(error_type)
+    });
+    answered(status, code, err.message())
+}
+
+/// What an answer with `status` means for the email, with the error `code`
+/// and `message` that explain a failure. What the status says stands even
+/// if the rest of the answer is lost: an email SES took must not be sent
+/// twice.
+fn answered(
+    status: StatusCode,
+    code: Option<&str>,
+    message: Option<&str>,
+) -> Result<(), DeliveryError> {
     if status.is_success() {
         return Ok(());
     }
-    // SES names the error in `x-amzn-ErrorType`, and explains it in the
-    // body's `message`.
-    let code = err.code().or_else(|| {
-        let header = answer.headers().get("x-amzn-errortype")?;
-        let name = header.split(':').next()?.rsplit('#').next()?;
-        (!name.is_empty()).then_some(name)
-    });
-    let words = match (code, err.message()) {
+    let words = match (code, message) {
         (Some(code), Some(message)) => format!("{code}: {message}"),
         (Some(words), None) | (None, Some(words)) => words.to_owned(),
         (None, None) => "no details".to_owned(),
@@ -292,6 +368,16 @@ fn outcome(err: &SdkError<SendEmailError>) -> Result<(), DeliveryError> {
     } else {
         Err(DeliveryError::temporary(reason))
     }
+}
+
+/// The error that an `x-amzn-ErrorType` header names, as the SDK reads it:
+/// without a URL after a `:`, or a namespace before a `#`. For example,
+/// `ThrottlingException` from
+/// `aws.ses#ThrottlingException:http://internal.amazon.com/`.
+fn error_type(header: &str) -> Option<&str> {
+    let name = header.split(':').next().unwrap_or(header);
+    let name = name.split_once('#').map_or(name, |(_, name)| name).trim();
+    (!name.is_empty()).then_some(name)
 }
 
 /// Whether SES held the account to its sending rate or its daily quota.
@@ -351,7 +437,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::api::fake::FakeApi;
+    use crate::api::fake::{FakeApi, Rest};
 
     const FROM: &str = "Shop <no-reply@shop.example>";
     const SECRET_KEY: &str = "test-secret-key-that-opens-nothing";
@@ -635,29 +721,99 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_accepted_email_is_sent_when_its_response_body_stalls() {
+    async fn an_answer_cut_short_is_still_read_by_its_error_type() {
         let api = FakeApi::start().await;
-        api.answer_stalled(200);
         let sender = sender(api.url(), SesSettings::default());
+        for (error, permanent) in [("ThrottlingException", false), ("MessageRejected", true)] {
+            let header = format!("aws.ses#{error}:http://internal.amazon.com/coral/");
+            api.answer_part(
+                400,
+                &[("x-amzn-ErrorType", &header)],
+                r#"{"message": "Explained here."}"#,
+                Some(Rest::Lost),
+            );
 
-        sender
-            .send(&email(), Instant::now() + Duration::from_secs(1))
-            .await
-            .unwrap_or_else(|err| panic!("SES took it, so it is sent: {err:?}"));
-        assert_eq!(api.requests().len(), 1);
+            let err = sender.send(&email(), later()).await.unwrap_err();
+
+            assert_eq!(err.permanent, permanent, "{error}: {err:?}");
+            assert_eq!(err.reason, format!("SES answered 400 Bad Request: {error}"));
+        }
     }
 
     #[tokio::test]
-    async fn a_throttling_header_survives_a_truncated_response() {
+    async fn an_answer_whose_body_never_ends_still_says_what_happened() {
         let api = FakeApi::start().await;
         let sender = sender(api.url(), SesSettings::default());
-        for (code, permanent) in [("ThrottlingException", false), ("MessageRejected", true)] {
-            let header = format!("com.amazonaws.ses#{code}:http://internal.example/");
-            api.answer_cut_short_with_headers(400, &[("x-amzn-ErrorType", &header)]);
+        // Shorter than the SDK's own wait for a stalled body, 5 seconds.
+        let soon = || Instant::now() + Duration::from_millis(300);
 
-            let err = sender.send(&email(), later()).await.unwrap_err();
-            assert_eq!(err.permanent, permanent, "{err:?}");
-            assert_eq!(err.reason, format!("SES answered 400 Bad Request: {code}"));
+        api.answer_part(
+            200,
+            &[],
+            r#"{"MessageId": "0102019a-example"}"#,
+            Some(Rest::Stalled),
+        );
+        sender
+            .send(&email(), soon())
+            .await
+            .unwrap_or_else(|err| panic!("SES took it, so it is sent: {err:?}"));
+
+        for (status, error, permanent, reason) in [
+            (
+                400,
+                "MessageRejected",
+                true,
+                "SES answered 400 Bad Request: MessageRejected",
+            ),
+            (
+                400,
+                "ThrottlingException",
+                false,
+                "SES answered 400 Bad Request: ThrottlingException",
+            ),
+            (
+                503,
+                "",
+                false,
+                "SES answered 503 Service Unavailable: no details",
+            ),
+        ] {
+            let headers = [("x-amzn-ErrorType", error)];
+            let headers = if error.is_empty() {
+                &[][..]
+            } else {
+                &headers[..]
+            };
+            api.answer_part(
+                status,
+                headers,
+                r#"{"message": "Explained here."}"#,
+                Some(Rest::Stalled),
+            );
+
+            let err = sender.send(&email(), soon()).await.unwrap_err();
+
+            assert_eq!(err.permanent, permanent, "{status} {error}: {err:?}");
+            assert_eq!(err.reason, reason);
+        }
+    }
+
+    #[test]
+    fn the_error_type_header_is_read_as_the_sdk_reads_it() {
+        for (header, name) in [
+            ("ThrottlingException", Some("ThrottlingException")),
+            (
+                "ThrottlingException:http://internal.amazon.com/coral/com.amazon.coral.availability/",
+                Some("ThrottlingException"),
+            ),
+            (
+                "aws.ses#MessageRejected:http://internal.amazon.com/",
+                Some("MessageRejected"),
+            ),
+            ("", None),
+            (":http://internal.amazon.com/", None),
+        ] {
+            assert_eq!(error_type(header), name, "{header:?}");
         }
     }
 
@@ -737,6 +893,20 @@ mod tests {
                 "Shop <no-reply@bücher.example>"
             ),
             MailSetupError::SesAddress { .. }
+        ));
+    }
+
+    #[test]
+    fn a_lazy_sender_needs_no_region_until_it_sends() {
+        // Nothing of the environment is read: no region is needed yet.
+        assert!(SesEmailSender::lazy(SesSettings::default(), FROM).is_ok());
+        assert!(matches!(
+            SesEmailSender::lazy(SesSettings::default(), "not an address").err(),
+            Some(MailSetupError::From { .. })
+        ));
+        assert!(matches!(
+            SesEmailSender::lazy(SesSettings::default(), "no-reply@bücher.example").err(),
+            Some(MailSetupError::SesAddress { .. })
         ));
     }
 

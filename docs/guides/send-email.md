@@ -109,7 +109,7 @@ export MAIL_FROM="Shop <no-reply@shop.example>"
 # export MAIL_SES_CONFIGURATION_SET=transactional
 ```
 
-The server sends each email with SES's API v2, [`SendEmail`](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendEmail.html), through the AWS SDK for Rust ([ADR 0048](../adr/0048-amazon-ses-api.md)). There is no key to set. The SDK signs each request with the credentials it finds, as every AWS SDK does: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, a profile, or the instance, task or pod role. On AWS, prefer the role: its credentials expire and renew themselves, and nothing is stored. The region is `MAIL_SES_REGION`, or else the SDK's (`AWS_REGION`, a profile, or the instance's). Without one, the server does not start.
+The server sends each email with SES's API v2, [`SendEmail`](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendEmail.html), through the AWS SDK for Rust ([ADR 0048](../adr/0048-amazon-ses-api.md)). There is no key to set. The SDK signs each request with the credentials it finds, as every AWS SDK does: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, a profile, or the instance, task or pod role. On AWS, prefer the role: its credentials expire and renew themselves, and nothing is stored. A profile that signs in through IAM Identity Center (SSO) needs `aws-config`'s `sso` feature, which this build leaves out: without it, the server starts, but no email reaches SES: the SDK finds no credentials as it sends, and each email is tried again, then given up on. Add `"sso"` to the features of `aws-config` in the root `Cargo.toml` to use one. The region is `MAIL_SES_REGION`, or else the SDK's (`AWS_REGION`, a profile, or the instance's). Without one, `serve` and `work` do not start; the other commands send no email, and do not read the AWS settings.
 
 - **Allow `ses:SendEmail`** to the role or user, on the identity that `MAIL_FROM` sends as, and on the configuration set if you name one:
 
@@ -186,7 +186,7 @@ ORDER BY created_at DESC
 LIMIT 20;
 ```
 
-Delivery is at least once. An email can go out twice if the server stops between sending it and recording that it did. Over HTTP, once the adapter receives a 2xx status, a body cut short does not cause a resend. Over SMTP, or if no HTTP status arrives, a cut-short reply can leave the server unsure whether the provider took the email, so a retry can send it twice.
+Delivery is at least once. An email can go out twice if the server stops between sending it and recording that it did. Over HTTP, once the adapter receives a 2xx status, a body cut short, or one that never ends, does not cause a resend. Over SMTP, or if no HTTP status arrives, a cut-short reply can leave the server unsure whether the provider took the email, so a retry can send it twice.
 
 ## Try it
 

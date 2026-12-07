@@ -6,7 +6,8 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
 - **A sender says whether a failure is final**, with `DeliveryError::permanent` or `DeliveryError::temporary`, the one exception to rule 6 ([ADR 0034](../../docs/adr/0034-delivery-errors.md)):
   - a refusal, such as an address the provider rejects, fails the email at once;
   - an outage, a timeout or a rate limit is tried again;
-  - over an API, a 4xx answer is final, except 408, 420, 425, 429 and provider-specific rate limits. For SES, HTTP 400 with `ThrottlingException` is tried again; other HTTP 400 refusals are final.
+  - over an API, a 4xx answer is final, except 408, 420, 425 and 429, and a provider's own rate limit that comes with another status, such as SES's 400 `ThrottlingException`;
+  - over an API, the status of an answer stands, even when its body is cut short or never ends: an email that the provider took is not sent again.
 
   Keep that rule the same for every sender.
 - **Another provider's API** is a variant of `EmailApi`, and a file in `infrastructure/src/api/`. Test it against `FakeApi` for each answer it can give, as the others are ([send email](../../docs/guides/send-email.md)). An API that needs a client of its own, as SES's needs the AWS SDK's signing, is a sender of its own, as `SesEmailSender` is (`src/ses.rs`, [ADR 0048](../../docs/adr/0048-amazon-ses-api.md)): it takes the rule for failures and the check of its endpoint from `api.rs`, reads its provider's answers as that provider writes them, and is tested against `FakeApi` the same way.

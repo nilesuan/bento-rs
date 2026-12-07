@@ -370,7 +370,10 @@ mod tests {
     use notifications_domain::{EmailAddress, Subject};
     use tokio::net::TcpListener;
 
-    use super::{fake::FakeApi, *};
+    use super::{
+        fake::{FakeApi, Rest},
+        *,
+    };
 
     pub(super) const FROM: &str = "Shop <no-reply@shop.example>";
 
@@ -505,6 +508,41 @@ mod tests {
                 .unwrap_err();
             assert!(!err.permanent, "{provider:?}: {err:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_whose_body_never_ends_still_says_what_happened() {
+        let api = FakeApi::start().await;
+        let soon = || std::time::Instant::now() + Duration::from_millis(300);
+        let stalled = |status| {
+            api.answer_part(
+                status,
+                &[],
+                r#"[{"status": "sent", "message": "Queued"}]"#,
+                Some(Rest::Stalled),
+            );
+        };
+        for provider in every_api() {
+            stalled(200);
+            sender(provider.clone(), api.url(), FROM)
+                .send(&email(), soon())
+                .await
+                .unwrap_or_else(|err| panic!("{provider:?} took it, so it is sent: {err:?}"));
+        }
+
+        stalled(422);
+        let err = sender(EmailApi::Resend, api.url(), FROM)
+            .send(&email(), soon())
+            .await
+            .unwrap_err();
+        assert!(err.permanent, "{err:?}");
+
+        stalled(503);
+        let err = sender(EmailApi::Resend, api.url(), FROM)
+            .send(&email(), soon())
+            .await
+            .unwrap_err();
+        assert!(!err.permanent, "{err:?}");
     }
 
     #[tokio::test]

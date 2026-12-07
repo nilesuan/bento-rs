@@ -4,7 +4,9 @@
 //! store no files, still run. While the identity provider or RabbitMQ is
 //! down, `serve`, which checks tokens and queues jobs, refuses to start, and
 //! so does `work` without RabbitMQ, while `work` without the provider, and the
-//! commands that repair access without either, still run.
+//! commands that repair access without either, still run. Where SES's
+//! settings name no region, `serve` and `work`, which send email, refuse to
+//! start, while the other commands, which read none of them, still run.
 
 #![cfg(unix)]
 
@@ -393,5 +395,61 @@ fn serve_and_work_do_not_start_while_rabbitmq_is_down() {
             run_to_the_end(command(&[args], &database.url, dir.path(), &files, &env));
         assert!(!started, "{args} started");
         assert!(stderr.contains("JOBS_RABBITMQ_URL"), "{args}: {stderr}");
+    }
+}
+
+#[test]
+#[ignore = "needs DATABASE_URL; run with --include-ignored"]
+fn only_the_commands_that_send_email_need_ses_settings() {
+    let database = Database::create(
+        "ses_settings",
+        &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+    );
+    let dir = tempfile::tempdir().expect("a directory");
+    let files = dir.path().join("files");
+    let missing = |name: &str| {
+        dir.path()
+            .join(name)
+            .to_str()
+            .expect("a UTF-8 path")
+            .to_owned()
+    };
+    let (config, credentials) = (missing("aws-config"), missing("aws-credentials"));
+    let port = free_port();
+    // No region anywhere: none set, no profile, and no instance metadata.
+    let env = [
+        JWT_SECRET,
+        ("APP_PORT", port.as_str()),
+        ("MAIL_TRANSPORT", "ses"),
+        ("AWS_CONFIG_FILE", config.as_str()),
+        ("AWS_SHARED_CREDENTIALS_FILE", credentials.as_str()),
+        ("AWS_EC2_METADATA_DISABLED", "true"),
+    ];
+    let run = |args: &[&str]| bento_with(args, &database.url, dir.path(), &files, &env);
+
+    let migrate = run(&["migrate"]);
+    let stderr = String::from_utf8_lossy(&migrate.stderr);
+    assert!(migrate.status.success(), "{stderr}");
+    for args in [
+        ["detach-policy", "admin", "AdministratorAccess"],
+        ["attach-policy", "admin", "AdministratorAccess"],
+    ] {
+        let output = run(&args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: {stderr}");
+    }
+    // Through startup to its own error: nobody has signed up.
+    let grant = run(&["grant-role", "nobody@example.com", "admin"]);
+    let stderr = String::from_utf8_lossy(&grant.stderr);
+    assert!(
+        stderr.contains(r#"no user has the email "nobody@example.com""#),
+        "{stderr}"
+    );
+
+    for args in ["serve", "work"] {
+        let (started, stderr) =
+            run_to_the_end(command(&[args], &database.url, dir.path(), &files, &env));
+        assert!(!started, "{args} started");
+        assert!(stderr.contains("MAIL_SES_REGION"), "{args}: {stderr}");
     }
 }
