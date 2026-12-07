@@ -221,10 +221,17 @@ fn affected(root: &Path, options: &[&str]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        let built = match xtask::integrations::built_from(root) {
+            Ok(built) => built,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
         explain(&packages, &changed, base);
         (
             xtask::affected::affected(&packages, &changed),
-            xtask::integrations::select(&packages, &changed, &held, |path| {
+            xtask::integrations::select(&packages, &changed, &held, &built, |path| {
                 std::fs::read_to_string(root.join(path)).ok()
             }),
         )
