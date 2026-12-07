@@ -12,7 +12,8 @@ name: Release image
 # request leaves the image, the minimum Rust version and some tests to that
 # run (ADR 0045): a run of ci.yml must have passed on it, and a version
 # tag's commit must be on the default branch. To try a branch, Run workflow
-# on ci.yml there first.
+# on ci.yml there first. No migration that an earlier release holds may
+# have changed (ADR 0027).
 
 on:
   push:
@@ -30,15 +31,45 @@ concurrency:
 
 jobs:
   checked:
-    name: Check that CI passed on the commit
+    name: Check the commit
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       # To read the runs of ci.yml.
       actions: read
-      # To compare the commit with the default branch.
+      # To read the history, and compare the commit with the default branch.
       contents: read
     steps:
+      # Every tag, with its history.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # A migration that a release holds never changes in a later one: a
+      # database that ran it would refuse the new binary, or run something
+      # else (ADR 0027). Each earlier version tag counts, those a release
+      # skips too, so a tag that was given up is deleted first
+      # (docs/product/build-and-deployment.md).
+      - name: Check that no migration of an earlier release changed
+        run: |
+          set -euo pipefail
+          found=""
+          while read -r tag; do
+            if [ "$tag" = "$GITHUB_REF_NAME" ]; then
+              continue
+            fi
+            changed=$(git diff --name-status --no-renames --diff-filter=DMT "$tag" HEAD -- 'modules/*/infrastructure/migrations/*.sql')
+            if [ -n "$changed" ]; then
+              found=yes
+              echo "::error::Migrations that $tag holds changed or went:"
+              echo "$changed"
+            fi
+          done < <(git tag --list 'v*' --merged HEAD)
+          if [ -n "$found" ]; then
+            echo "::error::A release never changes a migration that an earlier one holds: restore each from that release, and make the change in a new migration"
+            exit 1
+          fi
+          echo "No migration of an earlier release changed"
       # A run of ci.yml that is still going is waited for. One that failed,
       # or none at all, stops the release before it builds anything: fix
       # the commit's run, or start one with Run workflow on ci.yml, then run
