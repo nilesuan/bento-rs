@@ -216,7 +216,7 @@ It is kept, with its payload, how many times it was tried, and its last error an
 | --- | --- | --- |
 | `GET` | `/api/v1/jobs/dead?kind&limit&after&before` | The jobs that died, newest first: all, or those of one kind |
 | `GET` | `/api/v1/jobs/dead/{id}` | One of them |
-| `POST` | `/api/v1/jobs/dead/{id}/retry` | Queue it again, with all its tries ahead of it (202). Fix what killed it first |
+| `POST` | `/api/v1/jobs/dead/{id}/retry` | Queue it again, with all its tries ahead of it (202). Fix what killed it first. While the queue still holds the job, as just after it died, it fails with `jobs.still_queued` (409) and changes nothing |
 | `DELETE` | `/api/v1/jobs/dead/{id}` | Forget it without running it (204) |
 
 GraphQL has the same as `deadJobs`, `deadJob`, `retryDeadJob` and `deleteDeadJob`. To share them, attach `JobsReadOnlyAccess` or `JobsFullAccess` to a role. To give a team only its module's jobs, write a policy with a condition on `jobs:Kind`, such as `"StringLike": { "jobs:Kind": "files:*" }`.

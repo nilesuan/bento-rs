@@ -28,13 +28,20 @@ struct Entry {
 
 #[async_trait]
 impl JobQueue for InMemoryJobQueue {
-    async fn push(&self, job: &QueuedJob) -> Result<(), AppError> {
+    async fn push(&self, job: &QueuedJob) -> Result<bool, AppError> {
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        jobs.entry(job.id()).or_insert_with(|| Entry {
-            job: job.clone(),
-            lease: None,
-        });
-        Ok(())
+        // As in Postgres, a job already here under this id stays as it is.
+        if jobs.contains_key(&job.id()) {
+            return Ok(false);
+        }
+        jobs.insert(
+            job.id(),
+            Entry {
+                job: job.clone(),
+                lease: None,
+            },
+        );
+        Ok(true)
     }
 
     async fn claim(

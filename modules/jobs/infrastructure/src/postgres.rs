@@ -59,8 +59,10 @@ impl JobRow {
 
 #[async_trait]
 impl JobQueue for PgJobQueue {
-    async fn push(&self, job: &QueuedJob) -> Result<(), AppError> {
-        sqlx::query(concat!(
+    async fn push(&self, job: &QueuedJob) -> Result<bool, AppError> {
+        // A job already here under this id stays as it is, with the claim
+        // that holds it, if one does.
+        let added = sqlx::query(concat!(
             "INSERT INTO jobs.jobs (",
             job_columns!(),
             ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING"
@@ -77,7 +79,7 @@ impl JobQueue for PgJobQueue {
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
-        Ok(())
+        Ok(added.rows_affected() == 1)
     }
 
     async fn claim(

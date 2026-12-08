@@ -46,6 +46,7 @@ mod queue {
             a_job_given_back_forgets_that_it_was_passed_over,
             a_job_passed_over_late_is_not_lost,
             pushing_a_job_again_does_not_fail,
+            push_says_whether_a_job_pushed_while_claimed_runs_again,
             claims_made_at_once_take_every_job,
         ];
 
@@ -474,6 +475,36 @@ mod queue {
         let claimed = queue.claim_all(2, 10).await;
         assert!(!claimed.is_empty(), "claimed");
         assert_eq!(ids(&claimed), HashSet::from([job.id()]));
+    }
+
+    /// An admin retries a dead job while the worker that killed it still
+    /// holds its claim, as a worker keeps the dead job before it takes the
+    /// job out. `push` says whether the job runs again once that claim
+    /// completes it: the retry fails when it does not.
+    async fn push_says_whether_a_job_pushed_while_claimed_runs_again(queue: &Queue) {
+        let now = queue.now();
+        let job = job_at(now);
+        assert!(queue.queue.push(&job).await.expect("push"), "a new id");
+        let dying = queue.claim_one().await;
+        let retried = QueuedJob::new(job.id(), job.kind(), job.payload(), now, now, None);
+
+        let added = queue.queue.push(&retried).await.expect("push");
+        queue.queue.complete(&dying).await.expect("complete");
+
+        if added {
+            let again = queue.claim_one_returned().await;
+            assert_eq!(
+                (again.job().id(), again.job().attempts()),
+                (job.id(), 1),
+                "queued again, with its tries ahead of it"
+            );
+        } else {
+            queue.wait(LEASE).await;
+            assert!(
+                queue.claim(10).await.is_empty(),
+                "nothing added, as it said"
+            );
+        }
     }
 
     /// Postgres and memory never hand one job to two claims. A standard SQS

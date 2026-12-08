@@ -97,15 +97,25 @@ AUTH=$(mktemp) && printf 'authorization: Bearer %s\n' "$TOKEN" > "$AUTH" && unse
 
 **Use** on "the job died; an admin can retry it", or RB-03 step 7, with an admin's token or `JobsFullAccess`. In 0.1.0 the kinds are `files:DeleteContent`, whose payload is `{"key": "<key>"}`; `users:EraseUserData`, which erases a deleted user's data, whose payload holds their id, their address, when they were deleted and who deleted them (`deletedBy`), and on its last pass `lastPassAt` ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)); and `files:EraseOwnerFiles`, which deletes the next files of a deleted user, whose payload is their id. NOT RUN: the API is tested in memory ([`jobs.rs`](../../server/tests/api/jobs.rs)).
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c1f7005aef195e5a6b7022f7766eb441c9eaeae7a81ef71341c09044a43e7085 -->
+
 1. List them, newest first: `curl -s "$API/api/v1/jobs/dead?limit=20" -H @"$AUTH" | jq`, with `&kind=<kind>` or `&after=<nextCursor>`.
-2. Inspect one: `curl -s "$API/api/v1/jobs/dead/<id>" -H @"$AUTH" | jq` shows its payload, attempts and `error`. A 404 with `jobs.not_found`: it was retried or deleted already.
+2. Inspect one: `curl -s "$API/api/v1/jobs/dead/<id>" -H @"$AUTH" | jq` shows its payload, attempts, death time (`diedAt`), and `error`. Note both `diedAt` and `error` for the comparison in **Verify**. A 404 with `jobs.not_found`: it was retried or deleted already.
 3. Fix the cause first: RB-07, a setting, or a defect.
-4. Retry: `curl -s -o /dev/null -w '%{http_code}\n' -X POST "$API/api/v1/jobs/dead/<id>/retry" -H @"$AUTH"` prints 202, and the job has all its tries again. A 500: the queue did not take it (RB-07). A 409 with `jobs.kind_not_declared`: the instance that answered runs a release that does not declare the kind, and the job stays dead; retry once a release that declares it serves `$API`.
-5. Or delete a job that must never run: `curl -s -o /dev/null -w '%{http_code}\n' -X DELETE "$API/api/v1/jobs/dead/<id>" -H @"$AUTH"` prints 204, for good. For `files:DeleteContent`, remove the key from the store first ([KI-07](known-issues.md)). Deleting a `users:EraseUserData` or `files:EraseOwnerFiles` job leaves what it had left to erase: retry it instead, once the cause is fixed. Those two wait for you however long that takes; the sweep deletes the others `JOBS_DEAD_RETENTION_DAYS` after they died, a `files:DeleteContent` job with the only record of its key.
+4. Retry: `curl -sS -w '\nHTTP %{http_code}\n' -X POST "$API/api/v1/jobs/dead/<id>/retry" -H @"$AUTH"` shows the response body and status.
+   - **202:** the job was queued with all its tries again. Confirm its next try succeeds as described in **Verify**.
+   - **409 `jobs.still_queued`:** this request queued nothing. If the original worker is still removing the job from the queue, wait until the original queue entry is gone before retrying. If an earlier request already queued a retry, let it run.
+   - **409 `jobs.kind_not_declared`:** the job stays dead. Retry once a release that declares its kind serves `$API`.
+   - **500:** check RB-07 and whether the retry was queued before sending another request. The queue may have accepted it before the request failed to remove the dead record.
+5. Delete a stale record after the checks in **Verify**, or discard a job that must never run: `curl -s -o /dev/null -w '%{http_code}\n' -X DELETE "$API/api/v1/jobs/dead/<id>" -H @"$AUTH"` prints 204. When discarding an uncompleted `files:DeleteContent` job, remove the key from the store first ([KI-07](known-issues.md)). Discarding an uncompleted `users:EraseUserData` or `files:EraseOwnerFiles` job leaves what it had left to erase: retry it instead, once the cause is fixed. Those two wait for you however long that takes; the sweep deletes the others `JOBS_DEAD_RETENTION_DAYS` after they died, a `files:DeleteContent` job with the only record of its key.
 
 A job that died because "for 24 hours, workers that do not know the job kind … passed it over" waited a day for a release that knows its kind, as after a rollback, or after its kind was removed: delete it if no release will process it. A job that died because "no module declares the job kind … any more" was claimed by a worker from before #36. For either reason, retry only when at least one worker and the release where `$API` answers declare the kind, and every worker that can claim the retried job either declares it or passes unknown kinds over. Stop or isolate any incompatible pre-#36 worker first. The API can still return step 4's 409 if its release does not declare the kind.
 
-**Verify:** the job has left the list, and its next try, the span `job <kind>`, ends with `job.outcome` `done`.
+**Verify:** first confirm that the next try for this job ID, in the span `job <kind>`, ended with `job.outcome` `done`. If a dead record for the same job ID is still listed, fetch it again as in step 2 just before deleting it. Delete it using step 5 only if both `diedAt` and `error` match what you noted in step 2. If either differs or you cannot verify a match, keep the record and investigate the failure. The comparison reduces the risk, but the API deletes by job ID and does not support conditional deletion: a newer record could replace the one you checked before the delete reaches the API. After deleting, list the dead jobs again and confirm the record is gone.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### RB-06 Email that is not delivered
 

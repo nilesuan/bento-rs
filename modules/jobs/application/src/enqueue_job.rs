@@ -51,6 +51,7 @@ impl EnqueueJob {
             now,
             trace,
         );
+        // A new id, so the queue adds it: no job there has that id.
         self.queue.push(&queued).await?;
         Ok(queued.id().as_uuid())
     }
