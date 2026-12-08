@@ -1,12 +1,8 @@
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
-use jobs_domain::{ClaimedJob, JobQueue, Lease, QueuedJob};
+use jobs_domain::{ClaimedJob, DeadJob, DeadJobRepository, JobQueue, Lease, QueuedJob};
 use kernel::{AppError, Clock};
 use lapin::{
     Acker, BasicProperties, Channel, Confirmation, Connection, ConnectionProperties,
@@ -17,7 +13,7 @@ use lapin::{
     },
     types::{AMQPValue, FieldTable},
 };
-use tokio::task::AbortHandle;
+use tokio::{sync::Mutex, task::AbortHandle};
 use uuid::Uuid;
 
 use crate::{CLAIM_BUDGET, message::Body};
@@ -294,7 +290,7 @@ impl RabbitJobQueue {
             return Ok(Taken::Early);
         }
         let token = Uuid::now_v7().to_string();
-        self.hold(token.clone(), delivery.acker, lease_until);
+        self.hold(token.clone(), delivery.acker, lease_until).await;
         Ok(Taken::Job(ClaimedJob::new(
             body.into_job(lease_until, returned.saturating_add(1)),
             Lease::new(token),
@@ -342,11 +338,11 @@ impl RabbitJobQueue {
 
     /// Holds `acker`'s delivery under `token` until `lease_until`, then
     /// gives it back, unless its claim ended first.
-    fn hold(&self, token: String, acker: Acker, lease_until: DateTime<Utc>) {
+    async fn hold(&self, token: String, acker: Acker, lease_until: DateTime<Utc>) {
         let left = (lease_until - self.clock.now())
             .to_std()
             .unwrap_or_default();
-        let mut leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut leases = self.leases.lock().await;
         // Started while the leases are locked, so that it finds its delivery.
         let timer = tokio::spawn(expire(Arc::clone(&self.leases), token.clone(), left));
         leases.insert(
@@ -360,12 +356,8 @@ impl RabbitJobQueue {
 
     /// The delivery that `lease` holds, taken from its timer: none if the
     /// lease has run out.
-    fn settle(&self, lease: &Lease) -> Option<Acker> {
-        let held = self
-            .leases
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(lease.as_str())?;
+    async fn settle(&self, lease: &Lease) -> Option<Acker> {
+        let held = self.leases.lock().await.remove(lease.as_str())?;
         held.timer.abort();
         Some(held.acker)
     }
@@ -396,7 +388,7 @@ impl JobQueue for RabbitJobQueue {
             // The jobs claimed before it failed go back at once, rather than
             // when their leases run out.
             for job in &claimed {
-                if let Some(acker) = self.settle(job.lease()) {
+                if let Some(acker) = self.settle(job.lease()).await {
                     give_back(&acker).await;
                 }
             }
@@ -407,7 +399,7 @@ impl JobQueue for RabbitJobQueue {
 
     async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError> {
         // A lease that ran out: the job is back in the queue, and runs again.
-        let Some(acker) = self.settle(job.lease()) else {
+        let Some(acker) = self.settle(job.lease()).await else {
             return Ok(false);
         };
         let acked = acker
@@ -419,6 +411,25 @@ impl JobQueue for RabbitJobQueue {
             tracing::warn!("{}", channel_closed());
         }
         Ok(acked)
+    }
+
+    async fn keep_dead(
+        &self,
+        claim: &ClaimedJob,
+        record: &DeadJob,
+        dead: &dyn DeadJobRepository,
+    ) -> Result<bool, AppError> {
+        // Keep the local expiry task from giving back the delivery during
+        // the write. The broker can still redeliver after connection loss.
+        let leases = self.leases.lock().await;
+        if !leases
+            .get(claim.lease().as_str())
+            .is_some_and(|held| held.acker.usable())
+        {
+            return Ok(false);
+        }
+        dead.insert(record).await?;
+        Ok(true)
     }
 
     async fn retry(
@@ -450,7 +461,7 @@ impl RabbitJobQueue {
     /// passing it over share.
     async fn send_back(&self, job: &ClaimedJob, body: &Body) -> Result<(), AppError> {
         // A lease that ran out: the job is back in the queue already.
-        let Some(acker) = self.settle(job.lease()) else {
+        let Some(acker) = self.settle(job.lease()).await else {
             return Ok(());
         };
         // Its channel closed: RabbitMQ has put the job back already, and
@@ -465,7 +476,8 @@ impl RabbitJobQueue {
         let lease_until = job.job().run_at();
         if let Err(err) = self.publish_by(body, lease_until).await {
             // Held for the rest of its lease, if any is left.
-            self.hold(job.lease().as_str().to_owned(), acker, lease_until);
+            self.hold(job.lease().as_str().to_owned(), acker, lease_until)
+                .await;
             return Err(err);
         }
         let acked = acker
@@ -548,10 +560,7 @@ impl Session {
 /// so the try that never ended counts.
 async fn expire(leases: Leases, token: String, left: Duration) {
     tokio::time::sleep(left).await;
-    let held = leases
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&token);
+    let held = leases.lock().await.remove(&token);
     if let Some(held) = held
         && let Err(err) = held
             .acker

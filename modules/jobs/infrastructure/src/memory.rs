@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, PoisonError, RwLock},
+    sync::{Arc, PoisonError, RwLock},
 };
 
 use async_trait::async_trait;
@@ -9,6 +9,7 @@ use jobs_domain::{
     ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease, QueuedJob,
 };
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 /// [`JobQueue`] kept in memory, for tests and for running the server
@@ -29,7 +30,7 @@ struct Entry {
 #[async_trait]
 impl JobQueue for InMemoryJobQueue {
     async fn push(&self, job: &QueuedJob) -> Result<(), AppError> {
-        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut jobs = self.jobs.lock().await;
         // In place of one with the same id, and free of any claim that held
         // it, as in Postgres.
         jobs.insert(
@@ -48,7 +49,7 @@ impl JobQueue for InMemoryJobQueue {
         lease_until: DateTime<Utc>,
         limit: u32,
     ) -> Result<Vec<ClaimedJob>, AppError> {
-        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut jobs = self.jobs.lock().await;
         let mut due: Vec<(DateTime<Utc>, JobId)> = jobs
             .values()
             .filter(|entry| entry.job.run_at() <= now)
@@ -75,7 +76,7 @@ impl JobQueue for InMemoryJobQueue {
     }
 
     async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError> {
-        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut jobs = self.jobs.lock().await;
         let id = job.job().id();
         if jobs.get(&id).is_some_and(|entry| holds(entry, job)) {
             jobs.remove(&id);
@@ -84,13 +85,30 @@ impl JobQueue for InMemoryJobQueue {
         Ok(false)
     }
 
+    async fn keep_dead(
+        &self,
+        claim: &ClaimedJob,
+        record: &DeadJob,
+        dead: &dyn DeadJobRepository,
+    ) -> Result<bool, AppError> {
+        let jobs = self.jobs.lock().await;
+        if !jobs
+            .get(&claim.job().id())
+            .is_some_and(|entry| holds(entry, claim))
+        {
+            return Ok(false);
+        }
+        dead.insert(record).await?;
+        Ok(true)
+    }
+
     async fn retry(
         &self,
         job: &ClaimedJob,
         run_at: DateTime<Utc>,
         error: &str,
     ) -> Result<(), AppError> {
-        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut jobs = self.jobs.lock().await;
         if let Some(entry) = jobs
             .get_mut(&job.job().id())
             .filter(|entry| holds(entry, job))
@@ -107,7 +125,7 @@ impl JobQueue for InMemoryJobQueue {
         run_at: DateTime<Utc>,
         since: DateTime<Utc>,
     ) -> Result<(), AppError> {
-        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut jobs = self.jobs.lock().await;
         if let Some(entry) = jobs
             .get_mut(&job.job().id())
             .filter(|entry| holds(entry, job))
@@ -210,11 +228,10 @@ impl DeadJobRepository for InMemoryDeadJobRepository {
     async fn forget(&self, job: &DeadJob) -> Result<bool, AppError> {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         let jobs = &mut state.jobs;
-        // When it died says which death it is, as in Postgres.
-        if jobs
-            .get(&job.id())
-            .is_some_and(|kept| kept.died_at() == job.died_at())
-        {
+        // Match the identity as well as the stored time, as in Postgres.
+        if jobs.get(&job.id()).is_some_and(|kept| {
+            kept.death_id() == job.death_id() && kept.died_at() == job.died_at()
+        }) {
             jobs.remove(&job.id());
             return Ok(true);
         }
@@ -223,11 +240,10 @@ impl DeadJobRepository for InMemoryDeadJobRepository {
 
     async fn forget_retried(&self, job: &DeadJob, change: &Change) -> Result<bool, AppError> {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        // When it died says which death it is, as in Postgres.
-        let kept = state
-            .jobs
-            .get(&job.id())
-            .is_some_and(|kept| kept.died_at() == job.died_at());
+        // Match the identity as well as the stored time, as in Postgres.
+        let kept = state.jobs.get(&job.id()).is_some_and(|kept| {
+            kept.death_id() == job.death_id() && kept.died_at() == job.died_at()
+        });
         if kept {
             state.jobs.remove(&job.id());
         }

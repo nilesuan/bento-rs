@@ -94,7 +94,7 @@ impl RetryDeadJob {
 mod tests {
     use async_trait::async_trait;
     use chrono::{DateTime, Utc};
-    use jobs_domain::ClaimedJob;
+    use jobs_domain::{ClaimedJob, DeadJob};
     use jobs_infrastructure::InMemoryJobQueue;
     use kernel::{
         Author, FixedClock,
@@ -179,6 +179,15 @@ mod tests {
         async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError> {
             self.retry.execute(&self.admin, self.id).await?;
             self.queue.complete(job).await
+        }
+
+        async fn keep_dead(
+            &self,
+            claim: &ClaimedJob,
+            record: &DeadJob,
+            dead: &dyn DeadJobRepository,
+        ) -> Result<bool, AppError> {
+            self.queue.keep_dead(claim, record, dead).await
         }
 
         async fn retry(

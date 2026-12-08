@@ -211,6 +211,7 @@ impl Lease {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeadJob {
     id: JobId,
+    death_id: Option<Uuid>,
     kind: String,
     payload: String,
     attempts: u32,
@@ -225,6 +226,7 @@ impl DeadJob {
     pub fn new(job: &QueuedJob, tries: u32, error: &str, now: DateTime<Utc>) -> Self {
         Self {
             id: job.id,
+            death_id: Some(Uuid::now_v7()),
             kind: job.kind.clone(),
             payload: job.payload.clone(),
             attempts: tries,
@@ -248,6 +250,7 @@ impl DeadJob {
     ) -> Self {
         Self {
             id,
+            death_id: None,
             kind,
             payload,
             attempts,
@@ -268,6 +271,17 @@ impl DeadJob {
 
     pub fn payload(&self) -> &str {
         &self.payload
+    }
+
+    /// The identity of this death, independent of the clock. Legacy rows
+    /// have no death id.
+    pub fn death_id(&self) -> Option<Uuid> {
+        self.death_id
+    }
+
+    pub fn with_death_id(mut self, death_id: Option<Uuid>) -> Self {
+        self.death_id = death_id;
+        self
     }
 
     /// How many times it was tried.
