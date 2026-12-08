@@ -3,3 +3,5 @@
 # File contents stored by FILES_STORAGE=local (FILES_LOCAL_DIR).
 /data/
 .DS_Store
+# Personal notes, never committed.
+/SCRATCH.md
