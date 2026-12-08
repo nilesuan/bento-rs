@@ -1,6 +1,6 @@
 # Add a use case
 
-This walkthrough adds **renaming a user** to the users module and exposes it as `PATCH /api/v1/users/{id}` and as the `renameUser` mutation. It is a new action, `users:UpdateUser`: a built-in policy lets users rename themselves, and admins may rename anyone. Every step names a file and shows the code. Other use cases follow the same path.
+This walkthrough adds **renaming a user** to the users module and exposes it as `PATCH /api/v1/users/{id}` and as the `renameUser` mutation. It is a new action, `users:UpdateUser`: a built-in policy lets users rename themselves, and admins may rename anyone. A rename of someone else is recorded, as [ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md) says. Every step names a file and shows the code. Other use cases follow the same path.
 
 ## 1. Domain: the behaviour and the action
 
@@ -54,76 +54,149 @@ and in `MODULE_ACCESS`, its description becomes `"Read and rename yourself."`. T
 
 ## 2. Domain: the port
 
-The repository can insert but not update. In `modules/users/domain/src/ports.rs`, add to `trait UserRepository`:
+The repository can insert but not update. A rename of someone else is recorded, and the record is saved in the rename's own transaction, as a deletion's is, so the new method takes it too. In `modules/users/domain/src/ports.rs`, add to `trait UserRepository`:
 
 ```rust
-/// Saves the changes to an existing user. Fails with
-/// [`UserError::NotFound`](crate::UserError::NotFound) if it does not exist.
-async fn update(&self, user: &User) -> Result<(), AppError>;
+/// Saves the changes to an existing user, and `change`, the record of the
+/// action that made them, if there is one, in the same transaction
+/// (ADR 0054). Fails with [`UserError::NotFound`](crate::UserError::NotFound),
+/// and saves nothing, if the user does not exist.
+async fn update(&self, user: &User, change: Option<&Change>) -> Result<(), AppError>;
 ```
 
 ## 3. Infrastructure: both adapters, and a test
 
-`modules/users/infrastructure/src/postgres.rs`, in `impl UserRepository for PgUserRepository`:
+`modules/users/infrastructure/src/postgres.rs`, in `impl UserRepository for PgUserRepository`. It saves the record with `record_change`, in the rename's transaction, as `delete` does:
 
 ```rust
-async fn update(&self, user: &User) -> Result<(), AppError> {
+async fn update(&self, user: &User, change: Option<&Change>) -> Result<(), AppError> {
+    let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
     let result = sqlx::query("UPDATE users.users SET name = $2 WHERE id = $1")
         .bind(user.id().as_uuid())
         .bind(user.name().as_str())
-        .execute(self.db.writer())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
     if result.rows_affected() == 0 {
         return Err(UserError::NotFound.into());
     }
+    if let Some(change) = change {
+        record_change(&mut tx, CHANGES, change).await?;
+    }
+    tx.commit().await.map_err(AppError::internal)?;
     Ok(())
 }
 ```
 
-`modules/users/infrastructure/src/memory.rs`, in `impl UserRepository for InMemoryUserRepository`:
+`modules/users/infrastructure/src/memory.rs`, in `impl UserRepository for InMemoryUserRepository`. The users and their records share one lock, so it saves both or neither:
 
 ```rust
-async fn update(&self, user: &User) -> Result<(), AppError> {
+async fn update(&self, user: &User, change: Option<&Change>) -> Result<(), AppError> {
     let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-    let users = &mut state.users;
+    let State { users, changes } = &mut *state;
     let stored = users
         .iter_mut()
         .find(|stored| stored.id() == user.id())
         .ok_or(UserError::NotFound)?;
+    if let Some(change) = change {
+        // Refused before anything changes, as Postgres refuses the record
+        // and rolls the rename back with it.
+        if changes.iter().any(|existing| existing.id == change.id) {
+            return Err(AppError::internal(format!(
+                "a change with id {} exists",
+                change.id
+            )));
+        }
+        changes.push(change.clone());
+    }
     *stored = user.clone();
     Ok(())
 }
 ```
 
-The application's tests have stores of their own that implement the port: `Racing` in `modules/users/application/src/register_user.rs`, `SlowLookup`, `DeletedMeanwhile` and `CannotDelete` in `delete_user.rs`, and `AccountsDown` in `erase_user_data.rs`. Each needs `update` too. Those that wrap the in-memory repository pass the call on, as they do `insert`: `self.inner.update(user).await` in `Racing`, `self.users.update(user).await` in `SlowLookup`, and `self.0.update(user).await` in the other two. `AccountsDown` fails, as its other methods do:
+The application's tests have stores of their own that implement the port: `Racing` in `modules/users/application/src/register_user.rs`, `SlowLookup`, `DeletedMeanwhile` and `CannotDelete` in `delete_user.rs`, and `AccountsDown` in `erase_user_data.rs`. Each needs `update` too. Those that wrap the in-memory repository pass the call on, as they do `insert`: `self.inner.update(user, change).await` in `Racing`, `self.users.update(user, change).await` in `SlowLookup`, and `self.0.update(user, change).await` in the other two. `AccountsDown` fails, as its other methods do:
 
 ```rust
-async fn update(&self, _: &User) -> Result<(), AppError> {
+async fn update(&self, _: &User, _: Option<&Change>) -> Result<(), AppError> {
     Err(down())
 }
 ```
 
-`modules/users/infrastructure/tests/contract.rs` holds the port's contract: checks that every adapter must pass. Add two, which `contract_tests!` runs against the in-memory adapter and against Postgres:
+`modules/users/infrastructure/tests/contract.rs` holds the port's contract: checks that every adapter must pass. Add `UPDATE_USER` to its import of `users_domain::authorization`, and four checks, which `contract_tests!` runs against the in-memory adapter and against Postgres. `Store` is the file's name for an adapter of both `UserRepository` and `ChangeLog`, and `recorded` reads what one saved:
 
 ```rust
-async fn updates_a_users_name(users: &dyn UserRepository) {
+/// The record of `by` renaming `user`, `at`.
+fn renamed_by(by: &Actor, user: &User, at: DateTime<Utc>) -> Change {
+    let id = user.id().as_uuid();
+    Change::new(by, UPDATE_USER, authorization::user(id), at).principal(id)
+}
+
+async fn updates_a_users_name(users: &dyn Store) {
     let mut ada = user("ada@example.com");
     users.insert(&ada).await.expect("insert");
 
     ada.rename(UserName::parse("Ada King").expect("valid name"));
-    users.update(&ada).await.expect("update");
+    users.update(&ada, None).await.expect("update");
 
     assert_eq!(users.find_by_id(ada.id()).await.expect("find"), Some(ada));
+    assert!(
+        recorded(users, &ChangeFilter::default()).await.is_empty(),
+        "no record given, none saved"
+    );
 }
 
-async fn updating_a_missing_user_is_not_found(users: &dyn UserRepository) {
+async fn records_who_renamed_a_user(users: &dyn Store) {
+    let mut ada = user("ada@example.com");
+    users.insert(&ada).await.expect("insert");
+    let admin = Actor::user(Uuid::now_v7());
+
+    ada.rename(UserName::parse("Ada King").expect("valid name"));
+    let rename = renamed_by(&admin, &ada, SystemClock.now());
+    users.update(&ada, Some(&rename)).await.expect("update");
+
+    assert_eq!(users.find_by_id(ada.id()).await.expect("find"), Some(ada));
+    assert_eq!(recorded(users, &ChangeFilter::default()).await, [rename]);
+}
+
+async fn updating_a_missing_user_is_not_found(users: &dyn Store) {
+    let ada = user("ada@example.com");
+    let rename = renamed_by(&Actor::user(Uuid::now_v7()), &ada, SystemClock.now());
+
     let err = users
-        .update(&user("ada@example.com"))
+        .update(&ada, Some(&rename))
         .await
         .expect_err("missing user");
 
     assert_eq!(err.code(), "users.not_found");
+    assert!(
+        recorded(users, &ChangeFilter::default()).await.is_empty(),
+        "nothing changed, nothing recorded"
+    );
+}
+
+async fn a_duplicate_record_leaves_the_user_as_they_were(users: &dyn Store) {
+    let mut ada = user("ada@example.com");
+    users.insert(&ada).await.expect("insert");
+    let admin = Actor::user(Uuid::now_v7());
+    ada.rename(UserName::parse("Ada King").expect("valid name"));
+    let first = renamed_by(&admin, &ada, SystemClock.now());
+    users.update(&ada, Some(&first)).await.expect("update");
+    let renamed = ada.clone();
+
+    ada.rename(UserName::parse("Countess of Lovelace").expect("valid name"));
+    let mut duplicate = renamed_by(&admin, &ada, SystemClock.now());
+    duplicate.id = first.id;
+    let err = users
+        .update(&ada, Some(&duplicate))
+        .await
+        .expect_err("duplicate change id");
+
+    assert_eq!(err.code(), "internal");
+    assert_eq!(
+        users.find_by_id(ada.id()).await.expect("find"),
+        Some(renamed)
+    );
+    assert_eq!(recorded(users, &ChangeFilter::default()).await, [first]);
 }
 ```
 
@@ -135,7 +208,9 @@ kernel::contract_tests! {
         stores_and_finds_users,
         // ...
         updates_a_users_name,
+        records_who_renamed_a_user,
         updating_a_missing_user_is_not_found,
+        a_duplicate_record_leaves_the_user_as_they_were,
     ];
     // ...
 ```
@@ -146,12 +221,14 @@ No migration is needed because the `name` column exists. A schema change would b
 
 The use case takes the caller, `&Actor`, as its first argument and asks the authorizer before anything else: may this caller perform `users:UpdateUser` on `urn:bento::users:user/<id>`? A user is someone's data, so it asks with `authorize_or_hide_unless_readable`, as `DeleteUser` does ([What they may do](../architecture.md#what-they-may-do)). Anonymous callers get a 401, and callers who may read the user but not rename them, such as support staff, a 403. To everyone else the user does not exist: they get its 404, `users.not_found`, as `GetUser` gives them. The question needs nothing from the stored user, so it comes before the lookup.
 
+A rename of someone else is recorded ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)). When the caller is not the user they rename, `!actor.is(input.id)`, the use case makes a record of it, a `kernel::Change`, as `DeleteUser` does, and the repository saves it with the rename. A user's rename of themselves is not recorded, so the records do not grow with users' own requests. This is not a check of the caller's roles, which rule 13 forbids: the policies have already decided who may rename whom, and this asks only whose name it is. The record's time comes from a `Clock`.
+
 New file `modules/users/application/src/rename_user.rs`:
 
 ```rust
 use std::sync::Arc;
 
-use kernel::{Actor, AppError, Authorizer};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 use users_domain::{
     UserError, UserId, UserName, UserRepository,
     authorization::{self, GET_USER, UPDATE_USER},
@@ -168,15 +245,25 @@ pub struct RenameUserInput {
 
 /// Changes a user's display name. Needs `users:UpdateUser` on
 /// `urn:bento::users:user/<id>`: users rename themselves through `UsersSelfService`.
+/// A rename of someone else is recorded (ADR 0054).
 #[derive(Clone)]
 pub struct RenameUser {
     authorizer: Arc<dyn Authorizer>,
     users: Arc<dyn UserRepository>,
+    clock: Arc<dyn Clock>,
 }
 
 impl RenameUser {
-    pub fn new(authorizer: Arc<dyn Authorizer>, users: Arc<dyn UserRepository>) -> Self {
-        Self { authorizer, users }
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        users: Arc<dyn UserRepository>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            authorizer,
+            users,
+            clock,
+        }
     }
 
     pub async fn execute(
@@ -189,7 +276,7 @@ impl RenameUser {
             .authorize_or_hide_unless_readable(
                 actor,
                 &UPDATE_USER.on(resource.clone()),
-                Some(&GET_USER.on(resource)),
+                Some(&GET_USER.on(resource.clone())),
                 UserError::NotFound.into(),
             )
             .await?;
@@ -200,36 +287,76 @@ impl RenameUser {
             .await?
             .ok_or(UserError::NotFound)?;
         user.rename(name);
-        self.users.update(&user).await?;
+        // Whose name it is, not who may change it: the policies decided that.
+        let change = if actor.is(input.id) {
+            None
+        } else {
+            Some(Change::new(actor, UPDATE_USER, resource, self.clock.now()).principal(input.id))
+        };
+        self.users.update(&user, change.as_ref()).await?;
+        if let Some(change) = change {
+            change.trace();
+        }
         Ok(UserView::from(&user))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use kernel::{SystemClock, testing::FakeAuthorizer};
+    use kernel::{
+        Author, ChangeFilter, PageRequest, SystemClock,
+        testing::{FakeAuthorizer, TracedChanges},
+    };
+    use users_domain::ChangeLog;
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
     use crate::{RegisterUser, RegisterUserInput};
 
-    /// The use case, the authorizer it asks, and a stored user, Ada.
-    async fn setup(authorizer: FakeAuthorizer) -> (RenameUser, Arc<FakeAuthorizer>, Uuid) {
-        let users = Arc::new(InMemoryUserRepository::default());
-        let ada = RegisterUser::new(users.clone(), Arc::new(SystemClock))
-            .execute(RegisterUserInput {
-                id: None,
-                email: "ada@example.com".to_owned(),
-                name: "Ada".to_owned(),
-            })
+    /// The use case, the authorizer it asks, the store it saves to, and a
+    /// stored user, Ada.
+    struct Setup {
+        rename_user: RenameUser,
+        authorizer: Arc<FakeAuthorizer>,
+        users: Arc<InMemoryUserRepository>,
+        ada: Uuid,
+    }
+
+    impl Setup {
+        async fn new(authorizer: FakeAuthorizer) -> Self {
+            let users = Arc::new(InMemoryUserRepository::default());
+            let ada = RegisterUser::new(users.clone(), Arc::new(SystemClock))
+                .execute(RegisterUserInput {
+                    id: None,
+                    email: "ada@example.com".to_owned(),
+                    name: "Ada".to_owned(),
+                })
+                .await
+                .unwrap()
+                .id;
+            let authorizer = Arc::new(authorizer);
+            Self {
+                rename_user: RenameUser::new(
+                    authorizer.clone(),
+                    users.clone(),
+                    Arc::new(SystemClock),
+                ),
+                authorizer,
+                users,
+                ada,
+            }
+        }
+
+        async fn records(&self) -> Vec<Change> {
+            ChangeLog::list(
+                &*self.users,
+                &ChangeFilter::default(),
+                PageRequest::first(100).unwrap(),
+            )
             .await
-            .unwrap();
-        let authorizer = Arc::new(authorizer);
-        (
-            RenameUser::new(authorizer.clone(), users),
-            authorizer,
-            ada.id,
-        )
+            .unwrap()
+            .into_items()
+        }
     }
 
     fn rename(id: Uuid) -> RenameUserInput {
@@ -241,29 +368,63 @@ mod tests {
 
     #[tokio::test]
     async fn asks_to_update_the_user_then_renames_them() {
-        let (rename_user, authorizer, ada) = setup(FakeAuthorizer::allow_all()).await;
+        let setup = Setup::new(FakeAuthorizer::allow_all()).await;
 
-        let renamed = rename_user
-            .execute(&Actor::user(ada), rename(ada))
+        let renamed = setup
+            .rename_user
+            .execute(&Actor::user(setup.ada), rename(setup.ada))
             .await
             .unwrap();
 
         assert_eq!(renamed.name, "Ada King");
         assert_eq!(
-            authorizer.asked(),
-            [UPDATE_USER.on(format!("urn:bento::users:user/{ada}"))]
+            setup.authorizer.asked(),
+            [UPDATE_USER.on(format!("urn:bento::users:user/{}", setup.ada))]
         );
+        assert!(setup.records().await.is_empty(), "her own name: no record");
+    }
+
+    #[tokio::test]
+    async fn a_rename_of_someone_else_is_recorded() {
+        let setup = Setup::new(FakeAuthorizer::allow_all()).await;
+        let admin = Uuid::now_v7();
+        let traced = TracedChanges::start();
+
+        setup
+            .rename_user
+            .execute(&Actor::user(admin), rename(setup.ada))
+            .await
+            .unwrap();
+
+        let [record] = setup.records().await.try_into().expect("one record");
+        assert_eq!(
+            (
+                record.by,
+                record.action.as_str(),
+                record.resource,
+                record.principal
+            ),
+            (
+                Author::User(admin),
+                "users:UpdateUser",
+                format!("urn:bento::users:user/{}", setup.ada),
+                Some(setup.ada),
+            ),
+            "who renamed whom"
+        );
+        assert_eq!(traced.actions(), ["users:UpdateUser"], "and logged");
     }
 
     #[tokio::test]
     async fn callers_who_may_read_the_user_are_told_they_may_not_rename_them() {
-        let (rename_user, _, ada) = setup(FakeAuthorizer::allowing(|_, request| {
+        let setup = Setup::new(FakeAuthorizer::allowing(|_, request| {
             request.action() == GET_USER
         }))
         .await;
 
-        let support = rename_user
-            .execute(&Actor::user(Uuid::now_v7()), rename(ada))
+        let support = setup
+            .rename_user
+            .execute(&Actor::user(Uuid::now_v7()), rename(setup.ada))
             .await
             .unwrap_err();
 
@@ -272,24 +433,30 @@ mod tests {
 
     #[tokio::test]
     async fn to_everyone_else_the_user_does_not_exist() {
-        let (rename_user, _, ada) = setup(FakeAuthorizer::deny_all()).await;
+        let setup = Setup::new(FakeAuthorizer::deny_all()).await;
 
-        let stranger = rename_user
-            .execute(&Actor::user(Uuid::now_v7()), rename(ada))
+        let stranger = setup
+            .rename_user
+            .execute(&Actor::user(Uuid::now_v7()), rename(setup.ada))
             .await
             .unwrap_err();
-        let anonymous = rename_user
-            .execute(&Actor::anonymous(), rename(ada))
+        let anonymous = setup
+            .rename_user
+            .execute(&Actor::anonymous(), rename(setup.ada))
             .await
             .unwrap_err();
 
         assert_eq!(stranger.code(), "users.not_found");
         assert_eq!(anonymous.code(), "authentication.required");
+        assert!(
+            setup.records().await.is_empty(),
+            "nothing changed, nothing recorded"
+        );
     }
 }
 ```
 
-The fake authorizer stands in for the policies: `allow_all()`, `deny_all()`, or `allowing(|actor, request| …)` for a rule of your own, and `asked()` returns what the use case asked. What the policies themselves allow is tested end to end, in step 6.
+The fake authorizer stands in for the policies: `allow_all()`, `deny_all()`, or `allowing(|actor, request| …)` for a rule of your own, and `asked()` returns what the use case asked. `TracedChanges` catches the `change recorded` events that `change.trace()` logs. What the policies themselves allow is tested end to end, in step 6.
 
 Register it in `modules/users/application/src/lib.rs`:
 
@@ -304,7 +471,7 @@ pub struct UsersUseCases {
 
 // in UsersUseCases::new, above `delete_user`, which takes `authorizer`
 // itself:
-rename_user: RenameUser::new(authorizer.clone(), users.clone()),
+rename_user: RenameUser::new(authorizer.clone(), users.clone(), clock.clone()),
 ```
 
 ## 5. API: REST and GraphQL
@@ -454,6 +621,41 @@ async fn renames_the_signed_in_user() {
 }
 ```
 
+And in `server/tests/api/changes.rs`, which reads admins' one list of changes: the admin's rename of Ada is recorded, and hers is not.
+
+```rust
+#[tokio::test]
+async fn the_one_list_says_who_renamed_someone_else() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let uri = format!("/api/v1/users/{}", ada.id);
+
+    let own = app
+        .patch_as(&ada, &uri, json!({ "name": "Ada King" }))
+        .await;
+    assert_eq!(own.status, StatusCode::OK, "{own:?}");
+    let by_admin = app
+        .patch_as(&admin, &uri, json!({ "name": "Countess of Lovelace" }))
+        .await;
+    assert_eq!(by_admin.status, StatusCode::OK, "{by_admin:?}");
+
+    let about_ada = app
+        .get_as(
+            &admin,
+            &format!("/api/v1/audit/changes?principal={}", ada.id),
+        )
+        .await;
+    assert_eq!(about_ada.status, StatusCode::OK, "{about_ada:?}");
+    let ada_urn = format!("urn:bento::users:user/{}", ada.id);
+    assert_eq!(
+        records(&about_ada.body["items"]),
+        [record("USER", &admin, "users:UpdateUser", &ada_urn, None)],
+        "the admin's rename; Ada's own is not recorded"
+    );
+}
+```
+
 ## 7. Snapshot and checks
 
 ```sh
@@ -468,6 +670,6 @@ docker compose up -d --wait postgres
 DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test -p users-infrastructure -- --include-ignored
 ```
 
-`cargo test --workspace` skips what needs a database, so the last command is what runs the new SQL: the contract's two checks, on Postgres.
+`cargo test --workspace` skips what needs a database, so the last command is what runs the new SQL: the contract's four checks, on Postgres.
 
-Then update what describes the module: the routes in the `router` doc comment of `modules/users/api/src/rest.rs`, what users may do in the module doc of `modules/users/domain/src/authorization.rs`, the users row of the table of actions in [What they may do](../architecture.md#what-they-may-do), and the [HTTP surface](../architecture.md#http-surface). Add an entry to the Unreleased section of `CHANGELOG.md`, and commit it as `feat(users): rename users`.
+Then update what describes the module: the routes in the `router` doc comment of `modules/users/api/src/rest.rs`, what users may do in the module doc of `modules/users/domain/src/authorization.rs`, the users row of the table of actions in [What they may do](../architecture.md#what-they-may-do), the [HTTP surface](../architecture.md#http-surface), and what is recorded: renaming someone else, beside deleting a user, in "Changes are recorded" under [What they may do](../architecture.md#what-they-may-do), and in the records row of `docs/product/privacy.md`. Add an entry to the Unreleased section of `CHANGELOG.md`, and commit it as `feat(users): rename users`.
