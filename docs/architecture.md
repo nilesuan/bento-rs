@@ -710,3 +710,4 @@ These are deliberate gaps, each a good first decision record and pull request:
 - Feature flags that target more than users (an organization, a region, a client version), rollouts on a schedule, flags with values other than on and off, and setting a rollout from the command line.
 - A memcached adapter for the cache port: it is one adapter and one line in the cache's contract. Pool sizes per module, metrics of how full each pool is, and cache invalidation between modules (it needs events).
 - A retention period for the records of changes, which are kept for good ([ADR 0041](adr/0041-record-changes-to-who-may-do-what.md)).
+- Records of what someone does to another user's order or file, which [ADR 0054](adr/0054-record-what-someone-does-to-another-users-data.md) asks for: `orders:CancelOrder` and `files:DeleteFile` do not record yet.
