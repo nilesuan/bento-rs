@@ -80,6 +80,7 @@ Every table goes in the module's schema, and its primary key is made of UUIDs (`
   - if billing releases features, add `billing_domain::features::FEATURES` to `feature_catalog()`, and pass the flags to `BillingUseCases::new` as orders gets them;
   - if billing runs background jobs, add `billing_domain::jobs::JOBS` to `job_catalog()`, pass `queue` (the `kernel::Jobs`) to `BillingUseCases::new`, and add `billing.job_handlers()` to `job_handlers`, as files does ([guide](run-work-in-the-background.md));
   - if billing keeps anything about users, add `("billing", billing.user_eraser())` to `erasers`, after identity's (step 6);
+  - if admins act on billing, it records each such action in a `billing.changes` table, as features does ([ADR 0049](../adr/0049-record-every-admin-action.md)): add `("billing", billing.change_records())` to `changes`, so that admins read them in the one list of changes ([ADR 0047](../adr/0047-one-list-of-every-modules-changes.md)), and add billing's records to `server/tests/api/changes.rs`;
   - add `("billing", &billing_infrastructure::MIGRATOR)` to `migrations()` and update the array length. The name gives the module its database and cache, and its own settings: `BILLING_DATABASE_URL`, `BILLING_CACHE_URL`.
 - `server/src/app.rs`: `.merge(billing_api::router(self.modules.billing.clone()))`.
 - `server/src/graphql.rs`: add `BillingQuery` to `Query(...)` and `BillingMutation` to `Mutation(...)`, both in the struct definitions and in `build_schema`.

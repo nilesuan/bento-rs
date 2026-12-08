@@ -32,7 +32,7 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 
 - Make invalid states unrepresentable. Fields are private; values are created by constructors that validate (`Email::parse`, `Order::place`). `restore` exists only for repository adapters rebuilding stored data.
 - Give anything with rules a value object (`Email`, `UserName`).
-- Identifiers are newtypes over UUIDv7 (`UserId::generate()`), so they sort by creation time. Each is its table's primary key: every table's key is made of UUIDs, and what callers look a row up by, such as a role's name, is a unique column beside it ([ADR 0028](adr/0028-uuid-primary-keys.md)). A built-in role's or policy's id is derived from its name instead, so that it is the same everywhere.
+- Identifiers are newtypes over UUIDv7 (`UserId::generate()`), so they sort by creation time. Each is its table's primary key: every table's key is made of UUIDs, and what callers look a row up by, such as a role's name, is a unique column beside it ([ADR 0028](adr/0028-uuid-primary-keys.md)). Two kinds of id are derived instead, as version 8 UUIDs: a built-in role's or policy's, from its name, so that it is the same everywhere; and a provider's user's, from the provider's issuer and the user's subject, so that first calls that race make one user ([ADR 0015](adr/0015-identity-providers.md)).
 - Time comes from the injected `Clock`; never call `Utc::now()` in domain or application code.
 - Money is an integer number of cents (`i64`).
 - State changes are methods that enforce their rules and return a domain error when they don't hold (`Order::cancel`).

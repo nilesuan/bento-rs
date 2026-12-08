@@ -16,7 +16,7 @@ This guide gives the rules, the steps for common changes, and how to release the
 - A migration whose first line is `-- no-transaction` runs without one. sqlx sends a migration to Postgres as one message, and Postgres runs the statements of one message in a transaction all the same. So such a migration holds exactly one statement. Otherwise `CREATE INDEX CONCURRENTLY` fails with "cannot run inside a transaction block".
 - A merged migration never changes, and is never renamed or deleted. A server whose database ran the old version refuses to start, and one whose database did not runs the new version. There are no down migrations.
 - A migration is merged once it is on `main`, which releases are built from ([ADR 0027](../adr/0027-merged-means-on-the-default-branch.md)). Until then, its pull request, or one stacked on it, may still change it. A database that ran the earlier version refuses the new one: drop that module's schema, and migrate again.
-- Every table's primary key is made of UUIDs ([ADR 0028](../adr/0028-uuid-primary-keys.md)): `id UUID PRIMARY KEY`, a version 7 UUID, or, for a table that links two others, the pair of their ids. What callers look a row up by, a name or a hash, is a `NOT NULL UNIQUE` column beside the key.
+- Every table's primary key is made of UUIDs ([ADR 0028](../adr/0028-uuid-primary-keys.md)): `id UUID PRIMARY KEY`, a version 7 UUID; or, for a table that links two others, the pair of their ids. Only built-in roles and policies and identity provider users ([ADR 0015](../adr/0015-identity-providers.md)) get derived version 8 IDs. What callers look a row up by, a name or a hash, is a `NOT NULL UNIQUE` column beside the key.
 
 ## The rules
 
