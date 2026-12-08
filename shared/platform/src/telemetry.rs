@@ -13,9 +13,11 @@
 //!   panics, into issues, with the `INFO` and `WARN` events before them as
 //!   their breadcrumbs.
 //!
-//! `RUST_LOG` filters what each of them gets. Every request is traced by
-//! the server's middleware, which also calls [`continue_trace`],
-//! [`trace_id`] and [`report_errors`].
+//! `RUST_LOG` filters what each of them gets, but the AWS SDK's crates
+//! record nothing past `DEBUG`, whatever it says: at `TRACE`, they would log
+//! each request whole (ADR 0050). Every request is traced by the server's
+//! middleware, which also calls [`continue_trace`], [`trace_id`] and
+//! [`report_errors`].
 
 use std::{future::Future, marker::PhantomData, sync::Arc, time::Duration};
 
@@ -41,7 +43,7 @@ use tracing::{Level, Metadata, Span};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{
     EnvFilter, Layer, Registry,
-    filter::{ParseError, filter_fn},
+    filter::{FilterFn, LevelFilter, ParseError, filter_fn},
     fmt,
     layer::{Layered, SubscriberExt},
     util::{SubscriberInitExt, TryInitError},
@@ -166,10 +168,7 @@ pub fn init(
 
     let mut layers = vec![stdout(log.format)];
     layers.extend(export_layers(&providers, sentry.is_some(), service));
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(layers)
-        .try_init()?;
+    filtered(filter).with(layers).try_init()?;
 
     if let Some(otel) = &config.otel {
         global::set_text_map_propagator(propagator(otel.propagators));
@@ -459,9 +458,37 @@ fn start_sentry(
 }
 
 /// The subscriber every layer is added to: the registry, behind the
-/// `RUST_LOG` filter.
-type Filtered = Layered<EnvFilter, Registry>;
+/// `RUST_LOG` filter, then [`recordable`].
+type Filtered = Layered<FilterFn<fn(&Metadata<'_>) -> bool>, Layered<EnvFilter, Registry>>;
 type BoxedLayer = Box<dyn Layer<Filtered> + Send + Sync>;
+
+/// The registry behind `filter`, which `RUST_LOG` gives, then
+/// [`recordable`], which holds back what no `RUST_LOG` may let through. A
+/// span or event reaches the layers only when both let it through.
+fn filtered(filter: EnvFilter) -> Filtered {
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(filter_fn(recordable as fn(&Metadata<'_>) -> bool))
+}
+
+/// How the AWS SDK's crates' names start, and so the targets of what they
+/// record: `aws_config`, `aws_sigv4`, `aws_smithy_runtime`, `aws_sdk_sesv2`
+/// and the others.
+const AWS_SDK: &str = "aws_";
+
+/// The most that the AWS SDK's crates record, whatever `RUST_LOG` says. At
+/// `TRACE`, they log each request they send whole, and each response they
+/// read unless its operation marks it sensitive: through SES an email, its
+/// link included, and through SQS a job's payload (ADR 0050).
+const AWS_SDK_LEVEL: LevelFilter = LevelFilter::DEBUG;
+
+/// Whether what `metadata` describes may be recorded at all, whatever
+/// `RUST_LOG` lets through: everything but the AWS SDK's spans and events
+/// past [`AWS_SDK_LEVEL`]. No directive lets those through, not one for a
+/// module of the SDK's, nor one for the spans it runs in.
+fn recordable(metadata: &Metadata<'_>) -> bool {
+    !metadata.target().starts_with(AWS_SDK) || *metadata.level() <= AWS_SDK_LEVEL
+}
 
 /// The log on stdout.
 fn stdout(format: LogFormat) -> BoxedLayer {
@@ -605,10 +632,23 @@ mod tests {
     /// Runs `f` with `providers` and, with `sentry`, Sentry's layers,
     /// behind an `info` filter.
     fn with_layers(providers: &Providers, sentry: bool, f: impl FnOnce()) {
-        let subscriber = tracing_subscriber::registry()
-            .with(EnvFilter::new("info"))
-            .with(export_layers(providers, sentry, SERVICE));
+        with_rust_log(providers, sentry, "info", f);
+    }
+
+    /// Runs `f` as [`with_layers`] does, behind `directives` as `RUST_LOG`.
+    fn with_rust_log(providers: &Providers, sentry: bool, directives: &str, f: impl FnOnce()) {
+        let filter = EnvFilter::try_new(directives).unwrap();
+        let subscriber = filtered(filter).with(export_layers(providers, sentry, SERVICE));
         tracing::subscriber::with_default(subscriber, f);
+    }
+
+    /// The bodies of the log records that `logs` got, in order.
+    fn bodies(logs: &InMemoryLogExporter) -> Vec<AnyValue> {
+        logs.get_emitted_logs()
+            .unwrap()
+            .into_iter()
+            .filter_map(|log| log.record.body().cloned())
+            .collect()
     }
 
     fn attribute(span: &opentelemetry_sdk::trace::SpanData, key: &str) -> Option<String> {
@@ -821,6 +861,54 @@ mod tests {
             panic!("expected one event, got {events:?}");
         };
         assert!(breadcrumbs(event).is_empty(), "{:?}", breadcrumbs(event));
+    }
+
+    #[test]
+    fn the_aws_sdk_records_nothing_past_debug_whatever_rust_log_says() {
+        // Where aws-smithy-runtime logs each request it sends, whole.
+        const ORCHESTRATOR: &str = "aws_smithy_runtime::client::orchestrator";
+
+        for directives in [
+            "trace",
+            "info,aws_smithy_runtime=trace",
+            "info,aws_smithy_runtime::client::orchestrator=trace",
+            "info,[invoke]=trace",
+        ] {
+            let (providers, spans, logs) = in_memory();
+
+            with_rust_log(&providers, false, directives, || {
+                tracing::debug_span!(target: ORCHESTRATOR, "invoke").in_scope(|| {
+                    tracing::trace_span!(target: ORCHESTRATOR, "attempt").in_scope(|| {
+                        tracing::trace!(
+                            target: ORCHESTRATOR,
+                            request = "an email, its link included",
+                            "transmitting request"
+                        );
+                    });
+                    tracing::debug!(target: ORCHESTRATOR, "retry strategy has OKed initial request");
+                });
+            });
+
+            let spans = spans.get_finished_spans().unwrap();
+            let names: Vec<_> = spans.iter().map(|span| span.name.as_ref()).collect();
+            assert_eq!(names, ["invoke"], "RUST_LOG={directives}");
+            assert_eq!(
+                bodies(&logs),
+                [AnyValue::from("retry strategy has OKed initial request")],
+                "RUST_LOG={directives}"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_log_still_decides_for_every_other_crate() {
+        let (providers, _, logs) = in_memory();
+
+        with_rust_log(&providers, false, "trace", || {
+            tracing::trace!(target: "notifications_infrastructure::ses", "sending");
+        });
+
+        assert_eq!(bodies(&logs), [AnyValue::from("sending")]);
     }
 
     #[test]
