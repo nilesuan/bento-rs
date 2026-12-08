@@ -32,10 +32,10 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029, 0032 and 0033 |
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted; amended by 0039 |
 | [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted |
-| [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted |
+| [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted; amended by 0042 |
 | [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted |
 | [0014](0014-independent-modules.md) | Keep modules independent: only the server connects them | accepted |
-| [0015](0015-identity-providers.md) | Let an identity provider keep the accounts, over OpenID Connect | accepted; amended by 0043 |
+| [0015](0015-identity-providers.md) | Let an identity provider keep the accounts, over OpenID Connect | accepted; amended by 0043 and 0053 |
 | [0016](0016-email-providers.md) | Send email through a provider's HTTP API, or over SMTP | accepted; amended by 0048 |
 | [0017](0017-observability.md) | Record with `tracing`, export over OpenTelemetry, and report errors to Sentry | accepted |
 | [0018](0018-keyset-pagination.md) | Page lists by keyset, with opaque cursors | accepted |
@@ -73,3 +73,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0050](0050-hold-the-aws-sdk-at-debug.md) | Hold the AWS SDK's crates at `DEBUG`, whatever `RUST_LOG` says | accepted |
 | [0051](0051-record-a-retry-with-the-forgetting-of-its-dead-job.md) | Record a dead job's retry with the forgetting of the dead job, once the job is queued again | accepted |
 | [0052](0052-record-an-account-the-erasure-job-deletes-as-the-admins-deletion.md) | Record an account that the erasure job deletes as the deletion of whoever asked for it | accepted |
+| [0053](0053-reach-only-the-services-a-command-uses.md) | Reach, as each command starts, only the services it uses | accepted |

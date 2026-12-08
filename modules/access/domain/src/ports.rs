@@ -220,8 +220,10 @@ pub trait GroupRepository: Send + Sync {
 }
 
 /// What the authorizer reads on every request. Kept apart from the
-/// repositories so that it can be answered differently, from a cache for
-/// example, without touching anything else.
+/// repositories so that it can be answered differently without touching
+/// anything else, but never from a cache: a change applies from the
+/// caller's next request, and a cached answer could outlive a removed
+/// permission.
 #[async_trait]
 pub trait PolicySource: Send + Sync {
     /// What applies to a caller, each once:

@@ -50,7 +50,7 @@ Then decide who may do it by default. Every signed-in user holds `UsersSelfServi
 }
 ```
 
-and in `MODULE_ACCESS`, its description becomes `"Read and rename yourself."`. The next startup installs the changed policy. Admins may rename anyone already, through `AdministratorAccess`. To let another role do it, an admin writes a policy and attaches it to that role at run time; see "Add an action or a policy" in [AGENTS.md](../../AGENTS.md).
+and in `MODULE_ACCESS`, its description becomes `"Read and rename yourself."`. The next startup installs the changed policy. A built-in policy changed, so raise `BUILT_INS_REVISION` in `server/src/modules.rs` by one: an older release then leaves the new version as it is ([ADR 0040](../adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)), and the test `built_ins` fails until you do. Step 7 updates its snapshot. Admins may rename anyone already, through `AdministratorAccess`. To let another role do it, an admin writes a policy and attaches it to that role at run time; see "Add an action or a policy" in [modules/AGENTS.md](../../modules/AGENTS.md#add-an-action-or-a-policy).
 
 ## 2. Domain: the port
 
@@ -71,7 +71,7 @@ async fn update(&self, user: &User) -> Result<(), AppError> {
     let result = sqlx::query("UPDATE users.users SET name = $2 WHERE id = $1")
         .bind(user.id().as_uuid())
         .bind(user.name().as_str())
-        .execute(&self.pool)
+        .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
     if result.rows_affected() == 0 {
@@ -85,13 +85,22 @@ async fn update(&self, user: &User) -> Result<(), AppError> {
 
 ```rust
 async fn update(&self, user: &User) -> Result<(), AppError> {
-    let mut users = self.users.write().unwrap_or_else(PoisonError::into_inner);
+    let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+    let users = &mut state.users;
     let stored = users
         .iter_mut()
         .find(|stored| stored.id() == user.id())
         .ok_or(UserError::NotFound)?;
     *stored = user.clone();
     Ok(())
+}
+```
+
+The application's tests have stores of their own that implement the port: `Racing` in `modules/users/application/src/register_user.rs`, `SlowLookup`, `DeletedMeanwhile` and `CannotDelete` in `delete_user.rs`, and `AccountsDown` in `erase_user_data.rs`. Each needs `update` too. Those that wrap the in-memory repository pass the call on, as they do `insert`: `self.inner.update(user).await` in `Racing`, `self.users.update(user).await` in `SlowLookup`, and `self.0.update(user).await` in the other two. `AccountsDown` fails, as its other methods do:
+
+```rust
+async fn update(&self, _: &User) -> Result<(), AppError> {
+    Err(down())
 }
 ```
 
@@ -135,7 +144,7 @@ No migration is needed because the `name` column exists. A schema change would b
 
 ## 4. Application: the use case
 
-The use case takes the caller, `&Actor`, as its first argument and asks the authorizer before anything else: may this caller perform `users:UpdateUser` on `urn:bento::users:user/<id>`? Anonymous callers get a 401, and callers no policy allows a 403. The question needs nothing from the stored user, so it comes before the lookup, and a 403 tells a stranger nothing about whether the user exists. (Reads use `authorize_or_hide` instead, which answers with the user's 404, as `GetUser` does.)
+The use case takes the caller, `&Actor`, as its first argument and asks the authorizer before anything else: may this caller perform `users:UpdateUser` on `urn:bento::users:user/<id>`? A user is someone's data, so it asks with `authorize_or_hide_unless_readable`, as `DeleteUser` does ([What they may do](../architecture.md#what-they-may-do)). Anonymous callers get a 401, and callers who may read the user but not rename them, such as support staff, a 403. To everyone else the user does not exist: they get its 404, `users.not_found`, as `GetUser` gives them. The question needs nothing from the stored user, so it comes before the lookup.
 
 New file `modules/users/application/src/rename_user.rs`:
 
@@ -145,7 +154,7 @@ use std::sync::Arc;
 use kernel::{Actor, AppError, Authorizer};
 use users_domain::{
     UserError, UserId, UserName, UserRepository,
-    authorization::{self, UPDATE_USER},
+    authorization::{self, GET_USER, UPDATE_USER},
 };
 use uuid::Uuid;
 
@@ -175,8 +184,14 @@ impl RenameUser {
         actor: &Actor,
         input: RenameUserInput,
     ) -> Result<UserView, AppError> {
+        let resource = authorization::user(input.id);
         self.authorizer
-            .authorize(actor, &UPDATE_USER.on(authorization::user(input.id)))
+            .authorize_or_hide_unless_readable(
+                actor,
+                &UPDATE_USER.on(resource.clone()),
+                Some(&GET_USER.on(resource)),
+                UserError::NotFound.into(),
+            )
             .await?;
         let name = UserName::parse(&input.name)?;
         let mut user = self
@@ -203,6 +218,7 @@ mod tests {
         let users = Arc::new(InMemoryUserRepository::default());
         let ada = RegisterUser::new(users.clone(), Arc::new(SystemClock))
             .execute(RegisterUserInput {
+                id: None,
                 email: "ada@example.com".to_owned(),
                 name: "Ada".to_owned(),
             })
@@ -240,7 +256,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn callers_that_no_policy_allows_are_refused() {
+    async fn callers_who_may_read_the_user_are_told_they_may_not_rename_them() {
+        let (rename_user, _, ada) = setup(FakeAuthorizer::allowing(|_, request| {
+            request.action() == GET_USER
+        }))
+        .await;
+
+        let support = rename_user
+            .execute(&Actor::user(Uuid::now_v7()), rename(ada))
+            .await
+            .unwrap_err();
+
+        assert_eq!(support.code(), "authorization.denied");
+    }
+
+    #[tokio::test]
+    async fn to_everyone_else_the_user_does_not_exist() {
         let (rename_user, _, ada) = setup(FakeAuthorizer::deny_all()).await;
 
         let stranger = rename_user
@@ -252,7 +283,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert_eq!(stranger.code(), "authorization.denied");
+        assert_eq!(stranger.code(), "users.not_found");
         assert_eq!(anonymous.code(), "authentication.required");
     }
 }
@@ -373,6 +404,7 @@ async fn users_rename_themselves_and_admins_rename_anyone() {
     let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
     let bob = app.sign_up("bob@example.com").await;
+    let support = app.user_with_role("support@example.com", "support").await;
     let admin = app.admin("admin@example.com").await;
     let uri = format!("/api/v1/users/{}", ada.id);
 
@@ -383,8 +415,14 @@ async fn users_rename_themselves_and_admins_rename_anyone() {
     assert_eq!(renamed.body["name"], "Ada King");
 
     let other = app.patch_as(&bob, &uri, json!({ "name": "Mallory" })).await;
-    assert_eq!(other.status, StatusCode::FORBIDDEN);
-    assert_eq!(other.body["code"], "authorization.denied");
+    assert_eq!(other.status, StatusCode::NOT_FOUND);
+    assert_eq!(other.body["code"], "users.not_found");
+
+    let by_support = app
+        .patch_as(&support, &uri, json!({ "name": "Mallory" }))
+        .await;
+    assert_eq!(by_support.status, StatusCode::FORBIDDEN);
+    assert_eq!(by_support.body["code"], "authorization.denied");
 
     let by_admin = app
         .patch_as(&admin, &uri, json!({ "name": "Countess of Lovelace" }))
@@ -421,9 +459,15 @@ async fn renames_the_signed_in_user() {
 ```sh
 UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema
 git diff server/schema.graphql      # expect only the new renameUser mutation
+UPDATE_SNAPSHOTS=1 cargo test -p server --test api built_ins
+git diff server/built-ins.json      # expect the new revision, and UsersSelfService's statement and description
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+docker compose up -d --wait postgres
+DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test -p users-infrastructure -- --include-ignored
 ```
 
-Commit it as `feat(users): rename users`.
+`cargo test --workspace` skips what needs a database, so the last command is what runs the new SQL: the contract's two checks, on Postgres.
+
+Then update what describes the module: the routes in the `router` doc comment of `modules/users/api/src/rest.rs`, what users may do in the module doc of `modules/users/domain/src/authorization.rs`, the users row of the table of actions in [What they may do](../architecture.md#what-they-may-do), and the [HTTP surface](../architecture.md#http-surface). Add an entry to the Unreleased section of `CHANGELOG.md`, and commit it as `feat(users): rename users`.

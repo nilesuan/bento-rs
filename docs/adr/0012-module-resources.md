@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-04
+- Amended by [0042](0042-erase-a-user-in-every-module.md): users can be deleted, so the cache of customers that exist, the example below, can keep a deleted user as a customer until the entry expires, within ten minutes
 
 ## Context
 
