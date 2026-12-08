@@ -30,10 +30,15 @@ struct Entry {
 impl JobQueue for InMemoryJobQueue {
     async fn push(&self, job: &QueuedJob) -> Result<(), AppError> {
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        jobs.entry(job.id()).or_insert_with(|| Entry {
-            job: job.clone(),
-            lease: None,
-        });
+        // In place of one with the same id, and free of any claim that held
+        // it, as in Postgres.
+        jobs.insert(
+            job.id(),
+            Entry {
+                job: job.clone(),
+                lease: None,
+            },
+        );
         Ok(())
     }
 

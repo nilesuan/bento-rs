@@ -25,7 +25,13 @@ use crate::{ClaimedJob, DeadJob, JobId, QueuedJob};
 pub trait JobQueue: Send + Sync {
     /// Adds `job`, to be claimed once its `run_at` has come, never before.
     /// Pushing a job again, under the same id, does not fail, but may run
-    /// it twice.
+    /// it twice. It queues the job again even while a claim holds it,
+    /// whatever that claim does next: a queue that keeps one job per id puts
+    /// the new one in its place, free of that claim, which can no longer
+    /// complete it or give it back. Another claim may then take it while the
+    /// first one's worker still runs it. An admin's retry of a dead job
+    /// relies on this: a worker keeps the dead job before it takes the job
+    /// out of the queue.
     async fn push(&self, job: &QueuedJob) -> Result<(), AppError>;
 
     /// Takes up to `limit` jobs that are due at `now`, and leases each until

@@ -70,7 +70,9 @@ impl RetryDeadJob {
             return Err(JobsError::KindNotDeclared(job.kind().to_owned()).into());
         }
         // Queued before it stops being dead: if forgetting it fails, it is
-        // shown as dead while it runs, but it is never lost.
+        // shown as dead while it runs, but it is never lost. It is queued
+        // even if the worker that killed it has yet to take it out of the
+        // queue: that worker then leaves it there.
         let now = self.clock.now();
         self.queue.push(&QueuedJob::retry_dead(&job, now)).await?;
         // Only this death is forgotten: a worker may already have run the
@@ -90,13 +92,20 @@ impl RetryDeadJob {
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
+    use chrono::{DateTime, Utc};
+    use jobs_domain::ClaimedJob;
+    use jobs_infrastructure::InMemoryJobQueue;
     use kernel::{
-        Author,
+        Author, FixedClock,
         testing::{FakeAuthorizer, TracedChanges},
     };
 
     use super::*;
-    use crate::testing::{Jobs, at, kill};
+    use crate::{
+        FinishJob, Outcome,
+        testing::{Jobs, at, enqueue, kill},
+    };
 
     #[tokio::test]
     async fn the_job_runs_again_with_all_its_tries_ahead_of_it() {
@@ -141,6 +150,94 @@ mod tests {
             jobs.authorizer.asked()[0].resource(),
             format!("urn:bento::jobs:dead-job/{id}")
         );
+    }
+
+    /// A queue on which an admin retries the job just as its worker takes
+    /// it out: after the worker has kept it as a dead job.
+    struct RetriedWhileBuried {
+        queue: Arc<InMemoryJobQueue>,
+        retry: RetryDeadJob,
+        admin: Actor,
+        id: Uuid,
+    }
+
+    #[async_trait]
+    impl JobQueue for RetriedWhileBuried {
+        async fn push(&self, job: &QueuedJob) -> Result<(), AppError> {
+            self.queue.push(job).await
+        }
+
+        async fn claim(
+            &self,
+            now: DateTime<Utc>,
+            lease_until: DateTime<Utc>,
+            limit: u32,
+        ) -> Result<Vec<ClaimedJob>, AppError> {
+            self.queue.claim(now, lease_until, limit).await
+        }
+
+        async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError> {
+            self.retry.execute(&self.admin, self.id).await?;
+            self.queue.complete(job).await
+        }
+
+        async fn retry(
+            &self,
+            job: &ClaimedJob,
+            run_at: DateTime<Utc>,
+            error: &str,
+        ) -> Result<(), AppError> {
+            self.queue.retry(job, run_at, error).await
+        }
+
+        async fn pass_over(
+            &self,
+            job: &ClaimedJob,
+            run_at: DateTime<Utc>,
+            since: DateTime<Utc>,
+        ) -> Result<(), AppError> {
+            self.queue.pass_over(job, run_at, since).await
+        }
+    }
+
+    /// A worker keeps a dead job before it takes the job out of the queue,
+    /// so an admin can retry it in between. The retry still runs it again.
+    #[tokio::test]
+    async fn a_job_retried_while_its_worker_buries_it_runs_again() {
+        let jobs = Jobs::new();
+        let id = enqueue(&jobs, at(0)).await;
+        let claims = jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
+        let admin = Uuid::now_v7();
+        let queue = RetriedWhileBuried {
+            queue: jobs.queue.clone(),
+            retry: jobs.at(at(1)).retry_dead_job,
+            admin: Actor::user(admin),
+            id,
+        };
+        let gone = AppError::not_found("files.not_found", "no file has that id");
+
+        let outcome = FinishJob::new(
+            Arc::new(queue),
+            jobs.dead.clone(),
+            Arc::new(FixedClock(at(1))),
+        )
+        .execute(&claims[0], Err(gone))
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, Outcome::Dead, "as the worker saw it");
+        let again = jobs.at(at(1)).claim_jobs.execute(10).await.unwrap();
+        assert_eq!(
+            again
+                .iter()
+                .map(|claim| (claim.job().id(), claim.job().attempt()))
+                .collect::<Vec<_>>(),
+            [(id, 1)],
+            "queued again, with all its tries ahead of it"
+        );
+        assert!(jobs.dead_jobs().await.is_empty(), "no longer dead");
+        let [record] = jobs.records().await.try_into().expect("one record");
+        assert_eq!(record.by, Author::User(admin), "the retry is recorded");
     }
 
     #[tokio::test]

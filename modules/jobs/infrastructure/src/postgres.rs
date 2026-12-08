@@ -60,10 +60,19 @@ impl JobRow {
 #[async_trait]
 impl JobQueue for PgJobQueue {
     async fn push(&self, job: &QueuedJob) -> Result<(), AppError> {
+        // A job still here under the same id, even one a claim holds, gives
+        // way to this one: clearing its lease leaves that claim nothing to
+        // complete or give back. An admin may retry a dead job before the
+        // worker that killed it has taken it out of the queue.
         sqlx::query(concat!(
             "INSERT INTO jobs.jobs (",
             job_columns!(),
-            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING"
+            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             ON CONFLICT (id) DO UPDATE SET kind = EXCLUDED.kind, \
+             payload = EXCLUDED.payload, run_at = EXCLUDED.run_at, \
+             attempts = EXCLUDED.attempts, enqueued_at = EXCLUDED.enqueued_at, \
+             last_error = EXCLUDED.last_error, trace = EXCLUDED.trace, \
+             passed_over_at = EXCLUDED.passed_over_at, lease = NULL"
         ))
         .bind(job.id().as_uuid())
         .bind(job.kind())

@@ -130,7 +130,7 @@ Jobs wait in Postgres unless told otherwise. Every queue passes the same contrac
 What every queue promises is less than Postgres keeps, so code must not count on more:
 - a job runs at least once;
 - order is best effort;
-- a job pushed twice may run twice;
+- a job pushed twice may run twice, even at the same time: an admin's retry of a dead job queues it again even while a worker holds it;
 - a worker that finishes after its lease ran out may run the job once more;
 - on SQS, two workers may now and then run one job at the same time;
 - a try takes 11 hours at most: the server does not start with a kind whose timeout is longer.
