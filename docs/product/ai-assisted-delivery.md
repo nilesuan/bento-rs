@@ -58,10 +58,11 @@ Shell commands, scripts and subagents are alternate routes to every action above
 - **Enforced by tools:**
   - The architecture check, clippy, the tests and the schema snapshot fail CI on a violation, and the failure says how to fix it.
   - GitHub's secret scanning and push protection refuse pushes that hold a secret of a known pattern.
+  - Since 2026-12-08, the `main` ruleset refuses a force push to `main` and its deletion, from every identity, and a commit that has not passed the required checks, from an admin too. The `release tags` ruleset lets only an admin create, move or delete a `v*` tag. An agent using the maintainer's admin credentials can still push a tag. An identity with permission to run the [release workflow](../../.github/workflows/release.yml) can also dispatch it manually on a branch to publish an image tagged with the commit SHA, without a version tag.
   - The agent tool's permission mode decides which commands run without asking.
-- **Advisory only:** the AGENTS.md rules that no check covers, not merging, not pushing to `main`, and the privacy rules. An instruction file is not an access-control boundary.
+- **Advisory only:** the AGENTS.md rules that no check covers, not merging, not pushing to `main` or a tag, and the privacy rules. An instruction file is not an access-control boundary.
 - **Paused by the maintainer:** since 2026-12-05 the review workflow of #15 is turned off, and only the maintainer starts Claude in GitHub, until the maintainer turns it on again.
-- **The gap:** the credentials the agent on the maintainer's machine uses can merge and push to `main`, and only instruction stops it. Since 2026-12-05, branch protection's required checks ([RISK-09](risks.md)) stop a failing change, unless an admin passes them deliberately with `--admin`. Only a separate identity makes "never merge" enforceable, since a required review cannot tell the agent from the maintainer while they share credentials. The Claude GitHub App of #15 is such an identity for agents in GitHub Actions; agents on the maintainer's machine have none yet.
+- **The gap:** the credentials the agent on the maintainer's machine uses can merge and push to `main`, push a tag, and change the rulesets, and only instruction stops it. Since 2026-12-05, branch protection's required checks ([RISK-09](risks.md)) stop a failing change, unless an admin passes them deliberately with `--admin`. Only a separate identity makes "never merge" enforceable, since a required review cannot tell the agent from the maintainer while they share credentials. The Claude GitHub App of #15 is such an identity for agents in GitHub Actions; agents on the maintainer's machine have none yet.
 
 ## Data and resource limits
 
