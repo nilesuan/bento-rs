@@ -161,14 +161,14 @@ None ships, there is no catalogue, and the template provisions nothing in the lo
 
 <!-- coderabbit-ai-generated:v1 -->
 
-<!-- coderabbit-ai-generated-section:v1:00a4698ec104e979357d37729067b02eb9891d4b71dec5ae5bbdb421334ea473 -->
+<!-- coderabbit-ai-generated-section:v1:b1bd2d9b38a09fa451cb0d6887dcdc4f9cd648d85a8bdc5bbd42fc2f781af8ee -->
 
 | Scenario | Expected signal and action | Safe exercise method | Environment | Actual result | Evidence |
 |---|---|---|---|---|---|
 | Request span and metric | named after the route, continuing the caller's trace, without the query; a 5xx is an error; series by route | unit tests ([observability.rs], [telemetry.rs]) | CI | PASS | CI run |
 | Jobs and deliveries | each try a trace linked to the one that queued it; tries and deliveries counted by outcome | unit tests ([jobs.rs], [enqueue_job.rs], [worker.rs]) | CI | PASS | CI run |
 | Logs and Sentry | log records in their trace; the exporters' crates on stdout only; `ERROR` events as issues | unit tests ([telemetry.rs]) | CI | PASS | CI run |
-| AWS SDK logging cap | nothing of the AWS SDK's past `DEBUG`, whatever `RUST_LOG` says | `the_aws_sdk_records_nothing_past_debug_whatever_rust_log_says` ([telemetry.rs]) | local; CI | Local PASS reported in #78; CI PASS | Local: `1740422`, 2026-12-07. CI: [CI run 47944756415](https://github.com/nilesuan/bento-rs/actions/runs/47944756415/job/147067800600) on `0c1c029`, 2026-12-07 |
+| The AWS SDK's logs | nothing of its crates' past `DEBUG`, whatever `RUST_LOG` says | `the_aws_sdk_records_nothing_past_debug_whatever_rust_log_says` ([telemetry.rs]) | local; CI | Local PASS reported in #78; CI PASS | Local: `1740422`, 2026-12-07. CI run [47944756415](https://github.com/nilesuan/bento-rs/actions/runs/47944756415/job/147067800600) on `0c1c029` (#78), 2026-12-07 |
 | Settings and redaction | bad OTLP settings stop the server; secrets stay out of `Debug` | unit tests ([config.rs], redaction tests) | CI | PASS | CI run |
 | The binary exports | the three signals over OTLP | [server/tests/telemetry.rs](../../server/tests/telemetry.rs) | CI | PASS | CI run |
 | Real backends: otel-lgtm at this revision, the named backends, Sentry | the signals arrive, jobs included | the guide's [steps](../guides/observability.md#try-it-on-your-machine) and settings | local; each service | NOT RUN | pull request 10 reports a manual otel-lgtm run before jobs existed; no output kept |
@@ -177,9 +177,9 @@ None ships, there is no catalogue, and the template provisions nothing in the lo
 | Missing data | silence is noticed | stop the collector | local | NOT RUN | no check ships |
 | Alert delivery | N/A: no alert ships | N/A | N/A | N/A | N/A |
 
-Rows that cite “CI run” without a number refer to GitHub Actions run 47364609118 (2026-12-04, commit `c615b15`, [ci.yml](../../.github/workflows/ci.yml)); its log lists each test as `ok`. Each PASS holds for the revision tested, not a deployment ([test report](test-report.md)).
-
 <!-- /coderabbit-ai-generated:v1 -->
+
+The CI run is GitHub Actions run 47364609118 (2026-12-04, commit `c615b15`, this branch's code, [ci.yml](../../.github/workflows/ci.yml)); its log lists each test as `ok`. A row that names a run of its own passed in that run instead. A PASS holds for the commit its run tested, not a deployment ([test report](test-report.md)).
 
 ## Ownership and improvement
 
