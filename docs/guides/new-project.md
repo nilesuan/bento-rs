@@ -59,6 +59,11 @@ See [Configuration](../architecture.md#configuration) for every variable.
 - Start `CHANGELOG.md` afresh, or keep the template's history under a heading of its own. Fixes to the template that come later say what to port. The template's version numbers say what porting a release costs: a patch only fixes, and security fixes come as patches ([ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md)).
 - Set `version` under `[workspace.package]` in the root `Cargo.toml` to your project's own, such as `0.1.0`. It is what telemetry reports as `service.version`, Sentry's release and the version in the `User-Agent` of calls to identity and email providers. The template's number means nothing to your project once you start.
 - In `SECURITY.md` and `.github/ISSUE_TEMPLATE/config.yml`, check that the reporting links name your repository. `cargo xtask rename` rewrites their owner only when `origin` names another repository, over `https://` or `git@`: without `origin`, with an `ssh://` one, or with one that still names the template, they keep the template's owner, and reports would go to the template's maintainer. Change both by hand if so. They point at your repository's private vulnerability reporting, which you turn on in the repository's settings, under "Security".
+- A repository made from a template copies none of the template's settings, so set yours:
+  - Under "General", allow squash merging only, and delete head branches once merged.
+  - Under "Rules", add a ruleset for the default branch. It requires a pull request and a linear history, refuses force pushes and deletion, and requires, by name and bound to GitHub Actions, every job of `commit.yml` and `pull-request.yml` (listed in [what CI runs](../testing.md#what-ci-runs)), since a skipped job counts as passed. Let admins pass it only through a pull request. Add a ruleset that lets only admins create, move or delete `v*` tags, since such a tag publishes the image.
+  - Under "Security", turn on Dependabot alerts and security updates, secret scanning with push protection, and code scanning's default setup.
+  - Under "Actions", keep the workflows' token read-only, and require approval to run workflows for all outside contributors.
 
 ## 6. Check and push
 
