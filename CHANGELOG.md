@@ -164,6 +164,8 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 - **Dates are in UTC** (#77): in the docs, the changelog, commits, pull requests and issues, as [AGENTS.md](AGENTS.md#definition-of-done) now says, and a time names its zone. Seventy-three dates in `docs/product/` gave the maintainer's local date (AEDT, UTC+11), the day after the UTC one, and now give the UTC date. Most are those of the maintainer's decisions on the known issues and the PRD's questions, made late on 2026-12-05 in UTC; where the docs said that the fixes merged that day, they now say 2026-12-06. The ADRs accepted before the rule keep theirs, as [their index](docs/adr/README.md) lists.
 
+- **Agents fix only CodeRabbit's Major and Critical findings** (#80), as [AGENTS.md](AGENTS.md#definition-of-done) now says: those block its approval, by the organization's setting `min_blocking_severity: major`, and CodeRabbit calls the rest advisory.
+
 ### Fixed
 
 - **Changes to who may do what are recorded** (#43, [ADR 0041](docs/adr/0041-record-changes-to-who-may-do-what.md), [KI-15](docs/product/known-issues.md)):
