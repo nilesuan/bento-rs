@@ -132,6 +132,8 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
   This is the first of the admin actions that ADR 0049 records. Deleting a user, and retrying or deleting a dead job, follow.
 
+  To deploy it, follow [RB-01](docs/product/runbook.md#rb-01-deploy-a-new-version-and-apply-migrations): run `migrate` with the new image, then start the new instances with `DATABASE_RUN_MIGRATIONS=false`. An instance of an earlier release that starts after the migration, during the rollout or after a rollback, needs `DATABASE_RUN_MIGRATIONS=false` too: with `true`, it refuses the newer migration history and stops. A rollback keeps `features.changes` and its records: there are no down migrations ([failure and recovery](docs/product/build-and-deployment.md#failure-and-recovery)). The one list now reads `features.changes` on every page, whatever its filter, through the features module's reader. It fails while that reader lacks the table, as a replica that has not yet replayed the migration does, or while the reader's login cannot read it, and `/health/ready` checks neither: check the list on a new instance before it takes traffic ([RB-03](docs/product/runbook.md#rb-03-check-health) step 9).
+
   A project made from an earlier commit copies, each with the imports it needs:
   - the migration `modules/features/infrastructure/migrations/20261207160525_create_changes.sql`;
   - in `features-domain`, `FeatureStore::save(state, change)` and the `ChangeLog` port, which `lib.rs` exports;
