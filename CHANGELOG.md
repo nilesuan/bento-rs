@@ -128,7 +128,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - The records go in a new table, `features.changes`, which refuses edits as access's does (#51).
   - Admins read them in the one list (#68), as `features:UpdateFeature` on `urn:bento::features:feature/<name>`. The features module has no list of its own.
   - A record does not hold the rollout it set. The log line `feature rollout set` says whether it is on for everyone, its share, and how many users it names, but omits their IDs: once a rollout is replaced, neither the log nor the record can recover the users it named.
-  - Taking a deleted user out of rollouts records nothing more: since #USERS_PR, the deletion's own record says who caused it.
+  - Taking a deleted user out of rollouts records nothing more: since #82, the deletion's own record says who caused it.
 
   This is the first of the admin actions that ADR 0049 records.
 
@@ -158,7 +158,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
   Its own adapters of `DeadJobRepository` take the record in `delete`, and save it only when they delete a row, and in `forget_retried`, and save it either way.
 
-- **Deleting a user is recorded** (#USERS_PR, [ADR 0049](docs/adr/0049-record-every-admin-action.md), [ADR 0052](docs/adr/0052-record-an-account-the-erasure-job-deletes-as-the-admins-deletion.md)): each user an admin deletes, over REST or GraphQL, saves a record of who deleted them and when, in the transaction that deletes the account.
+- **Deleting a user is recorded** (#82, [ADR 0049](docs/adr/0049-record-every-admin-action.md), [ADR 0052](docs/adr/0052-record-an-account-the-erasure-job-deletes-as-the-admins-deletion.md)): each user an admin deletes, over REST or GraphQL, saves a record of who deleted them and when, in the transaction that deletes the account.
   - The records go in a new table, `users.changes`, which refuses edits as access's does (#51).
   - Admins read them in the one list (#68), as `users:DeleteUser` on `urn:bento::users:user/<id>`, with the user as its principal. The users module has no list of its own.
   - When the erasure job is the one that deletes the account, as when the request fails once the erasure is queued, it records that as the admin's deletion all the same: the job now carries who deleted the user, and `kernel::ErasedUser` names them (`deleted_by`), which amends [ADR 0042](docs/adr/0042-erase-a-user-in-every-module.md). A job that the previous release queued names no one, and its deletion is recorded as the system's. A job that finds the account gone records nothing.
