@@ -26,7 +26,7 @@ The documents describe the template itself. A project made from the template cop
 
 ## Register
 
-Every document here is owned by the Maintainer, and was last reviewed on 2026-12-05 or since, as its own header records.
+Every document here is owned by the Maintainer, and was last reviewed on 2026-12-04 or since, as its own header records.
 
 | ID | Document or family | Authoritative location | Status | Audience | Next review |
 |---|---|---|---|---|---|
@@ -118,7 +118,7 @@ The handbook's areas, and what this repository does with each. Every decision is
 
 | Missing or outdated information | Impact | Required evidence | Owner | Due |
 |---|---|---|---|---|
-| Security review of the stack | Defects that no test shows may ship | A review of the stack and of the fixes decided on 2026-12-06 against the [threat model](threat-model.md) | Maintainer | Before 0.1.0 |
+| Security review of the stack | Defects that no test shows may ship | A review of the stack and of the fixes decided on 2026-12-05 against the [threat model](threat-model.md) | Maintainer | Before 0.1.0 |
 | Response targets in SECURITY.md | Reporters are promised no time | The maintainer's decision | Maintainer | Before 0.1.0 |
 | Third-party notices | The licence terms of the shipped crates are not shown | A generated list, such as from `cargo about` | Maintainer | Before a project distributes the image |
 | User research | The template fits one maintainer's needs, unconfirmed by anyone else | Interviews or the use of a second adopter | Maintainer | A second adopter |

@@ -15,6 +15,8 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 3. Open the ADR in the same pull request as the change, with status `accepted` once merged.
 4. Never rewrite an accepted ADR. To change a decision, write a new one and mark the old one `superseded by NNNN`.
 
+Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)). Those of 0001 to 0007, 0019 to 0023, 0032 to 0035 and 0046 were written before that rule, in the maintainer's time zone (AEDT, UTC+11): each is the day after the UTC date. They stay as written, since an accepted ADR is never rewritten.
+
 ## Index
 
 | # | Decision | Status |
@@ -66,5 +68,6 @@ An ADR records one decision that shapes the codebase: the context, what was deci
 | [0045](0045-test-in-tiers.md) | Check each push without services, a pull request with the services its change touches, and `main` with everything | accepted |
 | [0046](0046-refuse-edits-to-records-of-changes.md) | Refuse, in the database, to edit or remove a record of changes | accepted |
 | [0047](0047-one-list-of-every-modules-changes.md) | Give admins every module's records of changes in one list | accepted; amended by 0049 |
-| [0048](0048-amazon-ses-api.md) | Send email through Amazon SES's API, signed with the AWS SDK's credentials | accepted |
+| [0048](0048-amazon-ses-api.md) | Send email through Amazon SES's API, signed with the AWS SDK's credentials | accepted; amended by 0050 |
 | [0049](0049-record-every-admin-action.md) | Record every admin action, in the module that does it | accepted |
+| [0050](0050-hold-the-aws-sdk-at-debug.md) | Hold the AWS SDK's crates at `DEBUG`, whatever `RUST_LOG` says | accepted |

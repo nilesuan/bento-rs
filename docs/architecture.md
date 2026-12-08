@@ -681,7 +681,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `CACHE_URL` | unset (memory) | The central cache server: `redis://host:6379/0`, or `rediss://` for TLS, which any server reached over a network should use, since `redis://` sends its password and entries in clear. It also keeps the list of revoked access tokens and the counts of attempts, unless `IDENTITY_CACHE_URL` names another: required with more than one instance, and best set to `maxmemory-policy noeviction` |
 | `CACHE_READ_URL` | unset | A replica of it, to read from |
 | `<MODULE>_DATABASE_URL`, `<MODULE>_DATABASE_READ_URL`, `<MODULE>_CACHE_URL`, `<MODULE>_CACHE_READ_URL` | unset | A module's own database, replica, cache and cache replica, for it alone: `FILES_DATABASE_URL` ([above](#databases-and-caches-per-module)) |
-| `RUST_LOG` | `info,sqlx::postgres::notice=warn` | Log filter (`EnvFilter` syntax) |
+| `RUST_LOG` | `info,sqlx::postgres::notice=warn` | Log filter (`EnvFilter` syntax). The AWS SDK's crates log nothing past `DEBUG`, whatever it says ([ADR 0050](adr/0050-hold-the-aws-sdk-at-debug.md)) |
 | `LOG_FORMAT` | `pretty` | `pretty` or `json` (the Docker image uses `json`) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | Where to send traces, metrics and logs over OTLP/HTTP: a collector or a backend. Unset, nothing is exported ([guide](guides/observability.md)) |
 | `OTEL_EXPORTER_OTLP_HEADERS` | none | The backend's key, as `name=value` pairs. Never shown in the logs |
