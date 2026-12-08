@@ -136,7 +136,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - the migration `modules/features/infrastructure/migrations/20261207160525_create_changes.sql`;
   - in `features-domain`, `FeatureStore::save(state, change)` and the `ChangeLog` port;
   - both adapters, which implement it, with the contract's new checks and `tests/postgres.rs`;
-  - in `features-application`, `change_records.rs`, which `lib.rs` declares, with `change_records()`; `UpdateFeature`; `FeaturesUseCases::new(authorizer, store, changes, catalog, clock)`; and, for its tests, the store `Down` in `flags.rs`, whose `FeatureStore::save` implementation takes the new `Change` argument;
+  - in `features-application`, `change_records.rs`, which `lib.rs` declares, with `change_records()`; `UpdateFeature`; `FeaturesUseCases::new(authorizer, store, changes, catalog, clock)`; and, for its tests, `testing::set` in `lib.rs` with its new imports (`Actor`, `Change`, `UPDATE_FEATURE` and `feature`), so the helper passes a `Change` to `FeatureStore::save`. Update the `Down` test store in `flags.rs` so its `save` implementation accepts that argument too;
   - in `server/src/modules.rs`, `feature_changes` and the features source of the audit list.
 
 ### Changed
