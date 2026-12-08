@@ -43,9 +43,11 @@ CI checks in three tiers, one workflow each, and each checks only what a change 
 
 | Workflow | Runs on | Checks |
 | --- | --- | --- |
-| [Commit](../.github/workflows/commit.yml) | Each push to a branch other than `main` | Format and lint; every test that needs no service, at each level above; the migrations; unused dependencies, with cargo-machete; the workflows, with actionlint and shellcheck; the docs, private items included, with warnings as errors |
-| [Pull request](../.github/workflows/pull-request.yml) | Each pull request | The tests that need a service, for the integrations its change calls for, with those services alone; the minimum Rust version, when the dependencies or the toolchain change, and the image, when those or the image's recipe change |
+| [Commit](../.github/workflows/commit.yml) | Each push to a branch other than `main` | What changed; Format and lint; Tests without services; Migrations; Unused dependencies; Workflow lint; Doc warnings |
+| [Pull request](../.github/workflows/pull-request.yml) | Each pull request | What the pull request changes; Integration tests; Minimum Rust version; Docker image |
 | [CI](../.github/workflows/ci.yml) | Each push to `main`, and Run workflow (Actions, then CI) on any branch | Both of the others, on everything: every package, every service and every test, the minimum Rust version and the image |
+
+The default branch ruleset requires all eleven checks from Commit and Pull request by name. Require both change detection jobs because a skipped check counts as passed. Commit uses cargo-machete for unused dependencies, actionlint and shellcheck for workflows, and treats Rust documentation warnings as errors, including for private items. Pull request starts only the services the selected integration tests need.
 
 Each push checks what its branch has changed since it left `main`, so the checks of a pull request's last commit cover the whole pull request. What `cargo xtask affected` chooses, by change:
 
