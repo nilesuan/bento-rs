@@ -87,7 +87,8 @@ impl fmt::Display for Author {
     }
 }
 
-/// A change to who may do what, as a module records it.
+/// A change, as a module records it: to who may do what (ADR 0041), or
+/// another admin action, such as setting a rollout (ADR 0049).
 ///
 /// It holds ids and resource names, never a secret: a client secret is
 /// named by its id, never by its value. A policy, role or group is named by

@@ -125,7 +125,7 @@ mod tests {
             Err(AppError::internal("the database does not answer"))
         }
 
-        async fn save(&self, _: &FeatureState) -> Result<(), AppError> {
+        async fn save(&self, _: &FeatureState, _: &kernel::Change) -> Result<(), AppError> {
             Err(AppError::internal("the database does not answer"))
         }
 

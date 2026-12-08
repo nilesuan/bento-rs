@@ -1,15 +1,20 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use features_domain::{FeatureState, FeatureStore, Rollout};
-use kernel::AppError;
-use platform::database::Database;
+use features_domain::{ChangeLog, FeatureState, FeatureStore, Rollout};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
+use platform::database::{Database, list_changes, record_change};
 use uuid::Uuid;
 
-/// [`FeatureStore`] backed by the `features.rollouts` table.
+/// The module's records of changes (ADR 0049).
+const CHANGES: &str = "features.changes";
+
+/// [`FeatureStore`] backed by the `features.rollouts` table, and
+/// [`ChangeLog`] by `features.changes`.
 ///
-/// Everything is read from the writer, lists included: turning a feature
-/// off must apply from the next request, on every instance, as a change to
-/// a policy does, so no read may lag behind it.
+/// Every rollout is read from the writer, lists included: turning a
+/// feature off must apply from the next request, on every instance, as a
+/// change to a policy does, so no read may lag behind it. Only the records
+/// of changes are read from the reader.
 #[derive(Debug, Clone)]
 pub struct PgFeatureStore {
     db: Database,
@@ -88,8 +93,9 @@ impl FeatureStore for PgFeatureStore {
         .collect()
     }
 
-    async fn save(&self, state: &FeatureState) -> Result<(), AppError> {
+    async fn save(&self, state: &FeatureState, change: &Change) -> Result<(), AppError> {
         let users: Vec<Uuid> = state.rollout.users().iter().copied().collect();
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         sqlx::query(concat!(
             "INSERT INTO features.rollouts (",
             columns!(),
@@ -106,9 +112,11 @@ impl FeatureStore for PgFeatureStore {
         // The row's key, made with its first rollout and kept after
         // (ADR 0028): a rollout is found by its feature.
         .bind(Uuid::now_v7())
-        .execute(self.db.writer())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
+        record_change(&mut tx, CHANGES, change).await?;
+        tx.commit().await.map_err(AppError::internal)?;
         Ok(())
     }
 
@@ -124,5 +132,16 @@ impl FeatureStore for PgFeatureStore {
         .await
         .map_err(AppError::internal)?;
         Ok(())
+    }
+}
+
+#[async_trait]
+impl ChangeLog for PgFeatureStore {
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError> {
+        list_changes(self.db.reader(), CHANGES, filter, &page).await
     }
 }

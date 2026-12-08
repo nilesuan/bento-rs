@@ -10,7 +10,7 @@ use anyhow::Context;
 use audit_application::{AuditUseCases, ChangeSources};
 use chrono::TimeDelta;
 use features_application::FeaturesUseCases;
-use features_domain::{FeatureCatalog, FeatureStore};
+use features_domain::{ChangeLog as FeatureChangeLog, FeatureCatalog, FeatureStore};
 use features_infrastructure::{InMemoryFeatureStore, PgFeatureStore};
 use files_application::FilesUseCases;
 use files_domain::{BlobStore, FileRepository};
@@ -383,6 +383,7 @@ struct Adapters {
     files: Arc<dyn FileRepository>,
     blobs: Arc<dyn BlobStore>,
     features: Arc<dyn FeatureStore>,
+    feature_changes: Arc<dyn FeatureChangeLog>,
     notifications: Arc<dyn NotificationRepository>,
     email: Arc<dyn EmailSender>,
     policies: Arc<dyn PolicyRepository>,
@@ -425,6 +426,7 @@ impl Modules {
         let database =
             |module: &str| -> anyhow::Result<Database> { Ok(resources.module(module)?.database) };
         let access = PgAccessStore::new(database("access")?);
+        let features = PgFeatureStore::new(database("features")?);
         let identity = database("identity")?;
         let identity_cache = resources.module("identity")?.cache_server;
         let service_accounts = PgServiceAccountStore::new(identity.clone());
@@ -434,7 +436,8 @@ impl Modules {
             orders_cache: resources.module("orders")?.cache,
             files: Arc::new(PgFileRepository::new(database("files")?)),
             blobs,
-            features: Arc::new(PgFeatureStore::new(database("features")?)),
+            features: Arc::new(features.clone()),
+            feature_changes: Arc::new(features),
             notifications: Arc::new(PgNotificationRepository::new(database("notifications")?)),
             email,
             policies: Arc::new(access.clone()),
@@ -503,6 +506,7 @@ impl Modules {
         orders: Arc<dyn OrderRepository>,
     ) -> anyhow::Result<Self> {
         let access = InMemoryAccessStore::default();
+        let features = InMemoryFeatureStore::default();
         let service_accounts = InMemoryServiceAccountStore::default();
         let credentials = InMemoryCredentialRepository::default();
         let refresh = InMemoryRefreshTokenRepository::default();
@@ -512,7 +516,8 @@ impl Modules {
             orders_cache: Arc::new(MemoryCache::default()),
             files: Arc::new(InMemoryFileRepository::default()),
             blobs,
-            features: Arc::new(InMemoryFeatureStore::default()),
+            features: Arc::new(features.clone()),
+            feature_changes: Arc::new(features),
             notifications: Arc::new(InMemoryNotificationRepository::default()),
             email,
             policies: Arc::new(access.clone()),
@@ -638,6 +643,7 @@ impl Modules {
         let features = FeaturesUseCases::new(
             authorizer.clone(),
             adapters.features,
+            adapters.feature_changes,
             feature_catalog()?,
             clock.clone(),
         );
@@ -798,7 +804,10 @@ impl Modules {
         // The admins' one list of every module's records of changes
         // (ADR 0047). Adding a module that records changes: add its
         // change_records() here.
-        let mut changes: ChangeSources = vec![("access", access.change_records())];
+        let mut changes: ChangeSources = vec![
+            ("access", access.change_records()),
+            ("features", features.change_records()),
+        ];
         changes.extend(
             identity
                 .change_records()

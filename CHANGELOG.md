@@ -124,6 +124,23 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
   Put a statement that names `audit:ListChanges` in a policy of its own. An instance of an earlier release, during the rollout or after a rollback, declares no `audit:ListChanges`. It refuses to create or update a policy that names it (`access.invalid_policy`), so any other statement in that policy could not be changed there. It still applies the policy as stored, and warns at start that the policy is stale: leave the policy as it is.
 
+- **Setting a feature's rollout is recorded** (#79, [ADR 0049](docs/adr/0049-record-every-admin-action.md)): each rollout an admin sets, over REST or GraphQL, saves a record of who set it and when, in the same transaction. An instance of an earlier release, during the rollout or after a rollback, still saves a rollout without a record, so the list misses what it sets.
+  - The records go in a new table, `features.changes`, which refuses edits as access's does (#51).
+  - Admins read them in the one list (#68), as `features:UpdateFeature` on `urn:bento::features:feature/<name>`. The features module has no list of its own.
+  - A record does not hold the rollout it set. The log line `feature rollout set` says whether it is on for everyone, its share, and how many users it names, but omits their IDs: once a rollout is replaced, neither the log nor the record can recover the users it named.
+  - Taking a deleted user out of rollouts records nothing more. Once the users module records deletions, as ADR 0049 plans, the deletion's own record says who caused it; until then, the log line `user deleted; their data is being erased` does.
+
+  This is the first of the admin actions that ADR 0049 records. Deleting a user, and retrying or deleting a dead job, follow.
+
+  To deploy it, follow [RB-01](docs/product/runbook.md#rb-01-deploy-a-new-version-and-apply-migrations): run `migrate` with the new image, then start the new instances with `DATABASE_RUN_MIGRATIONS=false`. An instance of an earlier release that starts after the migration, during the rollout or after a rollback, needs `DATABASE_RUN_MIGRATIONS=false` too: with `true`, it refuses the newer migration history and stops. A rollback keeps `features.changes` and its records: there are no down migrations ([failure and recovery](docs/product/build-and-deployment.md#failure-and-recovery)). The one list now reads `features.changes` on every page, whatever its filter, through the features module's reader. It fails while that reader lacks the table, as a replica that has not yet replayed the migration does, or while the reader's login cannot read it, and `/health/ready` checks neither: check the list on a new instance before it takes traffic ([RB-03](docs/product/runbook.md#rb-03-check-health) step 9).
+
+  A project made from an earlier commit copies, each with the imports it needs:
+  - the migration `modules/features/infrastructure/migrations/20261207160525_create_changes.sql`;
+  - in `features-domain`, `FeatureStore::save(state, change)` and the `ChangeLog` port, which `lib.rs` exports;
+  - both adapters, each of which implements both ports, and their tests: `tests/contract.rs` whole, whose checks all pass a `Change` to `save`, and `tests/postgres.rs`;
+  - in `features-application`, `change_records.rs`, which `lib.rs` declares, with `change_records()`; `UpdateFeature`; `FeaturesUseCases::new(authorizer, store, changes, catalog, clock)`; and, for its tests, `testing::set` in `lib.rs` with its new imports (`Actor`, `Change`, `UPDATE_FEATURE` and `feature`), so the helper passes a `Change` to `FeatureStore::save`, and the store `Down` in `flags.rs`, whose `save` takes it;
+  - in `server/src/modules.rs`, the `feature_changes` adapter, which `FeaturesUseCases::new` takes, and the features source of the audit list.
+
 ### Changed
 
 - **CI checks in three tiers: each push, each pull request, and `main`** (#52, [ADR 0045](docs/adr/0045-test-in-tiers.md), which amends [ADR 0022](docs/adr/0022-check-what-a-change-affects.md)):

@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-07
 - Amends [0041](0041-record-changes-to-who-may-do-what.md)
+- Amended by [0049](0049-record-every-admin-action.md): the one list also holds the records of every other module that records admin actions
 
 ## Context
 

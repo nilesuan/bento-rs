@@ -1,6 +1,7 @@
-//! Adapters for the features domain's port,
-//! [`FeatureStore`](features_domain::FeatureStore): [`PgFeatureStore`] and
-//! [`InMemoryFeatureStore`].
+//! Adapters for the features domain's ports,
+//! [`FeatureStore`](features_domain::FeatureStore) and
+//! [`ChangeLog`](features_domain::ChangeLog): [`PgFeatureStore`] and
+//! [`InMemoryFeatureStore`], each of which implements both.
 //!
 //! `tests/contract.rs` runs the same checks against both: passing them is
 //! what lets one replace the other.
