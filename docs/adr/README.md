@@ -62,7 +62,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0039](0039-delete-rows-past-their-retention-period.md) | Delete what the modules keep once its retention period has passed, a batch at a time, from each module's own use case | accepted; amended by 0042 |
 | [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md) | Leave what a newer release queued or wrote: pass jobs over, and record which revision wrote each built-in | accepted |
 | [0041](0041-record-changes-to-who-may-do-what.md) | Record each change to who may do what, with its author, in the module's schema and the change's transaction | accepted; amended by 0046, 0047 and 0049 |
-| [0042](0042-erase-a-user-in-every-module.md) | Erase a deleted user in every module, through a port each module implements and one job that runs them all | accepted |
+| [0042](0042-erase-a-user-in-every-module.md) | Erase a deleted user in every module, through a port each module implements and one job that runs them all | accepted; amended by 0052 |
 | [0043](0043-only-confirmed-provider-addresses.md) | Use only the addresses a provider says it has confirmed, unless the operator vouches for every address it sends | accepted |
 | [0044](0044-drain-probe-workers-and-name-the-commit.md) | Drain before stopping, probe the workers on a port of their own, and name the build's commit | accepted |
 | [0045](0045-test-in-tiers.md) | Check each push without services, a pull request with the services its change touches, and `main` with everything | accepted |
@@ -72,3 +72,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0049](0049-record-every-admin-action.md) | Record every admin action, in the module that does it | accepted; amended by 0051 |
 | [0050](0050-hold-the-aws-sdk-at-debug.md) | Hold the AWS SDK's crates at `DEBUG`, whatever `RUST_LOG` says | accepted |
 | [0051](0051-record-a-retry-with-the-forgetting-of-its-dead-job.md) | Record a dead job's retry with the forgetting of the dead job, once the job is queued again | accepted |
+| [0052](0052-record-an-account-the-erasure-job-deletes-as-the-admins-deletion.md) | Record an account that the erasure job deletes as the deletion of whoever asked for it | accepted |

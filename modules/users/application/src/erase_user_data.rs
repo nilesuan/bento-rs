@@ -2,9 +2,15 @@ use std::{fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
-use kernel::{AppError, Clock, ErasedUser, Job, JobHandler, Jobs, NewJob, UserEraser};
+use kernel::{
+    Actor, AppError, Author, Change, Clock, ErasedUser, Job, JobHandler, Jobs, NewJob, UserEraser,
+};
 use serde::{Deserialize, Serialize};
-use users_domain::{UserId, UserRepository, jobs::ERASE_USER_DATA};
+use users_domain::{
+    UserId, UserRepository,
+    authorization::{self, DELETE_USER},
+    jobs::ERASE_USER_DATA,
+};
 use uuid::Uuid;
 
 /// What a `users:EraseUserData` job carries: who to erase, as their account
@@ -20,10 +26,38 @@ pub(crate) struct UserToErase {
     /// moment it was deleted: someone who signs up with the address since
     /// has emails from later.
     pub deleted_at: DateTime<Utc>,
+    /// Who deleted the user, so that the job records the account's deletion
+    /// as theirs if it is the one that deletes it (ADR 0052). A job that an
+    /// earlier release queued names no one: the system, then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_by: Option<DeletedBy>,
     /// On the last pass only: when it was due, once nothing that began
     /// while the account existed could still be writing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_pass_at: Option<DateTime<Utc>>,
+}
+
+/// An [`Author`], as a job's payload holds it: its kind and its id, as the
+/// records of changes store them.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DeletedBy {
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<Uuid>,
+}
+
+impl DeletedBy {
+    pub fn of(author: Author) -> Self {
+        Self {
+            kind: author.kind().to_owned(),
+            id: author.id(),
+        }
+    }
+
+    /// The author it names, or `None` if its parts make none.
+    fn author(&self) -> Option<Author> {
+        Author::from_parts(&self.kind, self.id)
+    }
 }
 
 /// The modules' erasers, in the order they run, each with its module's
@@ -35,21 +69,48 @@ pub type UserErasers = Vec<(&'static str, Arc<dyn UserEraser>)>;
 /// [`UserEraser`] port, so that `server` can bound it as it bounds the
 /// modules' erasers: a users database that stalls then fails this step,
 /// and the modules still erase.
+///
+/// [`DeleteUser`](crate::DeleteUser) deleted the account already, and
+/// recorded who did, unless it failed once the job was queued, or the job
+/// got there first, or, behind an identity provider, a token that was still
+/// good made the account again. Then this step deletes it, and records that
+/// as the deletion of whoever asked for the erasure, whom the job carries
+/// (ADR 0052). A pass that finds the account gone records nothing.
 #[derive(Clone)]
 pub struct EraseAccount {
     users: Arc<dyn UserRepository>,
+    clock: Arc<dyn Clock>,
 }
 
 impl EraseAccount {
-    pub fn new(users: Arc<dyn UserRepository>) -> Self {
-        Self { users }
+    pub fn new(users: Arc<dyn UserRepository>, clock: Arc<dyn Clock>) -> Self {
+        Self { users, clock }
     }
 }
 
 #[async_trait]
 impl UserEraser for EraseAccount {
     async fn erase_user(&self, user: &ErasedUser) -> Result<(), AppError> {
-        self.users.delete(UserId::from_uuid(user.id)).await?;
+        // Recorded as the deletion of whoever asked for the erasure, though
+        // the job carries it out (ADR 0052). Access records its own part of
+        // the erasure as the system's.
+        let change = Change {
+            by: user.deleted_by,
+            ..Change::new(
+                &Actor::system(),
+                DELETE_USER,
+                authorization::user(user.id),
+                self.clock.now(),
+            )
+        }
+        .principal(user.id);
+        if self
+            .users
+            .delete(UserId::from_uuid(user.id), &change)
+            .await?
+        {
+            change.trace();
+        }
         Ok(())
     }
 }
@@ -134,6 +195,13 @@ impl JobHandler for EraseUserData {
             id: erase.user_id,
             email: erase.email.clone(),
             until: erase.last_pass_at.unwrap_or(erase.deleted_at),
+            // An earlier release's job names no one, and parts that make no
+            // author name no one either: the system, as before.
+            deleted_by: erase
+                .deleted_by
+                .as_ref()
+                .and_then(DeletedBy::author)
+                .unwrap_or(Author::System),
         };
 
         let mut failed = Vec::new();
@@ -193,10 +261,10 @@ impl JobHandler for EraseUserData {
 mod tests {
     use chrono::DateTime;
     use kernel::{
-        ErrorKind, FixedClock, Page, PageRequest, SystemClock,
+        Author, ChangeFilter, ErrorKind, FixedClock, Page, PageRequest, SystemClock,
         testing::{FakeJobs, FakeUserEraser},
     };
-    use users_domain::{Email, User, jobs::ERASE_USER_DATA};
+    use users_domain::{ChangeLog, Email, User, jobs::ERASE_USER_DATA};
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
@@ -207,6 +275,8 @@ mod tests {
     const NOW: &str = "2026-01-01T00:00:05Z";
     /// The longest a request or a job may run, in these tests.
     const LONGEST_RUN: Duration = Duration::from_secs(60);
+    /// The admin who deleted Ada, in these tests.
+    const ADMIN: Uuid = Uuid::from_u128(0xad);
 
     fn job(payload: &str) -> Job {
         Job::new(
@@ -218,13 +288,16 @@ mod tests {
         )
     }
 
+    /// What a job carries: who to erase, and who deleted them.
     fn payload(id: Uuid) -> String {
-        format!(r#"{{"userId":"{id}","email":"ada@example.com","deletedAt":"{DELETED_AT}"}}"#)
+        format!(
+            r#"{{"userId":"{id}","email":"ada@example.com","deletedAt":"{DELETED_AT}","deletedBy":{{"kind":"user","id":"{ADMIN}"}}}}"#
+        )
     }
 
     fn last_pass(id: Uuid, at: &str) -> String {
         format!(
-            r#"{{"userId":"{id}","email":"ada@example.com","deletedAt":"{DELETED_AT}","lastPassAt":"{at}"}}"#
+            r#"{{"userId":"{id}","email":"ada@example.com","deletedAt":"{DELETED_AT}","deletedBy":{{"kind":"user","id":"{ADMIN}"}},"lastPassAt":"{at}"}}"#
         )
     }
 
@@ -233,6 +306,7 @@ mod tests {
             id,
             email: "ada@example.com".to_owned(),
             until: until.parse().unwrap(),
+            deleted_by: Author::User(ADMIN),
         }
     }
 
@@ -241,10 +315,11 @@ mod tests {
         jobs: &Arc<FakeJobs>,
         erasers: UserErasers,
     ) -> EraseUserData {
+        let clock = Arc::new(FixedClock(NOW.parse().unwrap()));
         EraseUserData::new(
-            Arc::new(EraseAccount::new(users)),
+            Arc::new(EraseAccount::new(users, clock.clone())),
             jobs.clone(),
-            Arc::new(FixedClock(NOW.parse().unwrap())),
+            clock,
             erasers,
             LONGEST_RUN,
         )
@@ -293,6 +368,64 @@ mod tests {
             None,
             "the account goes too, if the use case left it"
         );
+        let records = ChangeLog::list(
+            &*users,
+            &ChangeFilter::default(),
+            PageRequest::first(100).unwrap(),
+        )
+        .await
+        .unwrap()
+        .into_items();
+        let [record] = records
+            .try_into()
+            .expect("one record, however often it runs");
+        assert_eq!(
+            (
+                record.by,
+                record.action.as_str(),
+                record.resource,
+                record.at,
+                record.principal,
+            ),
+            (
+                Author::User(ADMIN),
+                "users:DeleteUser",
+                format!("urn:bento::users:user/{ada}"),
+                NOW.parse().unwrap(),
+                Some(ada),
+            ),
+            "the job deleted the account, for the admin who asked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_job_that_names_no_one_records_the_deletion_as_the_systems() {
+        // An earlier release's job, and one whose parts make no author.
+        for deleted_by in ["", r#","deletedBy":{"kind":"user"}"#] {
+            let users = Arc::new(InMemoryUserRepository::default());
+            let ada = registered(&users).await;
+            let eraser = Arc::new(FakeUserEraser::new());
+            let jobs = Arc::new(FakeJobs::new());
+            let handler = handler(users.clone(), &jobs, vec![("orders", eraser.clone())]);
+            let payload = format!(
+                r#"{{"userId":"{ada}","email":"ada@example.com","deletedAt":"{DELETED_AT}"{deleted_by}}}"#
+            );
+
+            handler.handle(&job(&payload)).await.unwrap();
+
+            let [erased] = eraser.erased().try_into().expect("erased once");
+            assert_eq!(erased.deleted_by, Author::System, "{payload}");
+            let records = ChangeLog::list(
+                &*users,
+                &ChangeFilter::default(),
+                PageRequest::first(100).unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_items();
+            let [record] = records.try_into().expect("one record");
+            assert_eq!(record.by, Author::System, "{payload}");
+        }
     }
 
     #[tokio::test]
@@ -407,7 +540,7 @@ mod tests {
             Err(down())
         }
 
-        async fn delete(&self, _: UserId) -> Result<bool, AppError> {
+        async fn delete(&self, _: UserId, _: &Change) -> Result<bool, AppError> {
             Err(down())
         }
     }

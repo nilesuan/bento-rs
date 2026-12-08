@@ -1,20 +1,30 @@
 use std::sync::{Arc, PoisonError, RwLock};
 
 use async_trait::async_trait;
-use kernel::{AppError, Page, PageRequest};
-use users_domain::{Email, User, UserError, UserId, UserRepository};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
+use users_domain::{ChangeLog, Email, User, UserError, UserId, UserRepository};
 
-/// [`UserRepository`] kept in memory, for tests and for running the server
-/// without a database. Behaves like [`PgUserRepository`](crate::PgUserRepository).
+/// [`UserRepository`] and [`ChangeLog`] kept in memory, for tests and for
+/// running the server without a database. Behaves like
+/// [`PgUserRepository`](crate::PgUserRepository).
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryUserRepository {
-    users: Arc<RwLock<Vec<User>>>,
+    /// The users, and the records of those deleted, in one lock, so that a
+    /// deletion and its record are saved together.
+    state: Arc<RwLock<State>>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    users: Vec<User>,
+    changes: Vec<Change>,
 }
 
 #[async_trait]
 impl UserRepository for InMemoryUserRepository {
     async fn insert(&self, user: &User) -> Result<(), AppError> {
-        let mut users = self.users.write().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let users = &mut state.users;
         if users.iter().any(|existing| existing.id() == user.id()) {
             return Err(AppError::internal(format!(
                 "a user with id {} exists",
@@ -32,17 +42,20 @@ impl UserRepository for InMemoryUserRepository {
     }
 
     async fn find_by_id(&self, id: UserId) -> Result<Option<User>, AppError> {
-        let users = self.users.read().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let users = &state.users;
         Ok(users.iter().find(|user| user.id() == id).cloned())
     }
 
     async fn find_by_email(&self, email: &Email) -> Result<Option<User>, AppError> {
-        let users = self.users.read().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let users = &state.users;
         Ok(users.iter().find(|user| user.email() == email).cloned())
     }
 
     async fn list(&self, page: PageRequest) -> Result<Page<User>, AppError> {
-        let users = self.users.read().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let users = &state.users;
         // Newest first, in Postgres's order. Only the page's users are
         // copied.
         Ok(page
@@ -50,10 +63,40 @@ impl UserRepository for InMemoryUserRepository {
             .map(User::clone))
     }
 
-    async fn delete(&self, id: UserId) -> Result<bool, AppError> {
-        let mut users = self.users.write().unwrap_or_else(PoisonError::into_inner);
-        let before = users.len();
-        users.retain(|user| user.id() != id);
-        Ok(users.len() < before)
+    async fn delete(&self, id: UserId, change: &Change) -> Result<bool, AppError> {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(index) = state.users.iter().position(|user| user.id() == id) else {
+            return Ok(false);
+        };
+        if state
+            .changes
+            .iter()
+            .any(|existing| existing.id == change.id)
+        {
+            return Err(AppError::internal(format!(
+                "a change with id {} exists",
+                change.id
+            )));
+        }
+        state.users.remove(index);
+        state.changes.push(change.clone());
+        Ok(true)
+    }
+}
+
+#[async_trait]
+impl ChangeLog for InMemoryUserRepository {
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let changes = state
+            .changes
+            .iter()
+            .filter(|change| filter.matches(change))
+            .cloned();
+        page.read(changes, Change::sort_key)
     }
 }
