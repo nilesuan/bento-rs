@@ -132,12 +132,12 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
   This is the first of the admin actions that ADR 0049 records. Deleting a user, and retrying or deleting a dead job, follow.
 
-  A project made from an earlier commit copies:
+  A project made from an earlier commit copies, each with the imports it needs:
   - the migration `modules/features/infrastructure/migrations/20261207160525_create_changes.sql`;
-  - in `features-domain`, `FeatureStore::save(state, change)` and the `ChangeLog` port;
-  - both adapters, which implement it, with the contract's new checks and `tests/postgres.rs`;
-  - in `features-application`, `change_records.rs`, which `lib.rs` declares, with `change_records()`; `UpdateFeature`; `FeaturesUseCases::new(authorizer, store, changes, catalog, clock)`; and, for its tests, `testing::set` in `lib.rs` with its new imports (`Actor`, `Change`, `UPDATE_FEATURE` and `feature`), so the helper passes a `Change` to `FeatureStore::save`. Update the `Down` test store in `flags.rs` so its `save` implementation accepts that argument too;
-  - in `server/src/modules.rs`, `feature_changes` and the features source of the audit list.
+  - in `features-domain`, `FeatureStore::save(state, change)` and the `ChangeLog` port, which `lib.rs` exports;
+  - both adapters, each of which implements both ports, and their tests: `tests/contract.rs` whole, whose checks all pass a `Change` to `save`, and `tests/postgres.rs`;
+  - in `features-application`, `change_records.rs`, which `lib.rs` declares, with `change_records()`; `UpdateFeature`; `FeaturesUseCases::new(authorizer, store, changes, catalog, clock)`; and, for its tests, `testing::set` in `lib.rs` with its new imports (`Actor`, `Change`, `UPDATE_FEATURE` and `feature`), so the helper passes a `Change` to `FeatureStore::save`, and the store `Down` in `flags.rs`, whose `save` takes it;
+  - in `server/src/modules.rs`, the `feature_changes` adapter, which `FeaturesUseCases::new` takes, and the features source of the audit list.
 
 ### Changed
 
