@@ -141,6 +141,25 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - in `features-application`, `change_records.rs`, which `lib.rs` declares, with `change_records()`; `UpdateFeature`; `FeaturesUseCases::new(authorizer, store, changes, catalog, clock)`; and, for its tests, `testing::set` in `lib.rs` with its new imports (`Actor`, `Change`, `UPDATE_FEATURE` and `feature`), so the helper passes a `Change` to `FeatureStore::save`, and the store `Down` in `flags.rs`, whose `save` takes it;
   - in `server/src/modules.rs`, the `feature_changes` adapter, which `FeaturesUseCases::new` takes, and the features source of the audit list.
 
+- **Retrying and deleting a dead job are recorded** (#81, [ADR 0049](docs/adr/0049-record-every-admin-action.md), [ADR 0051](docs/adr/0051-record-a-retry-with-the-forgetting-of-its-dead-job.md)): each dead job an admin retries or deletes, over REST or GraphQL, saves a record of who did it and when, with the forgetting of the dead job. An instance of an earlier release, during the rollout or after a rollback, still retries and deletes dead jobs without a record, so the list misses them.
+  - The records go in a new table, `jobs.changes`, which refuses edits as access's does (#51).
+  - Admins read them in the one list (#68), as `jobs:RetryDeadJob` and `jobs:DeleteDeadJob` on `urn:bento::jobs:dead-job/<id>`. The jobs module has no list of its own. A record holds neither the payload nor the error.
+  - A retry queues the job first, maybe in SQS or RabbitMQ, so its record shares no transaction with the queue. It is saved with the forgetting of the dead job, even if the job died again meanwhile. If forgetting fails, the request fails, and the job runs without a record.
+
+  Deleting a user, the last of the admin actions that ADR 0049 names, follows.
+
+  To deploy it, follow #79's steps above, with `jobs.changes` for `features.changes`: the one list now reads `jobs.changes` on every page too, through the jobs module's reader, so check the list on a new instance before it takes traffic ([RB-03](docs/product/runbook.md#rb-03-check-health) step 9).
+
+  A project made from an earlier commit copies, each with the imports it needs:
+  - the migration `modules/jobs/infrastructure/migrations/20261207163625_create_changes.sql`;
+  - in `jobs-domain`, `DeadJobRepository::delete(id, change)` and `forget_retried(job, change)`, and the `ChangeLog` port, which `lib.rs` exports;
+  - both adapters of dead jobs, each of which implements both ports, and their tests: the `dead_jobs` module of `tests/contract.rs` whole, and `tests/postgres.rs`;
+  - in `jobs-application`, `async-trait` in its `Cargo.toml`; `change_records.rs`, which `lib.rs` declares, with `change_records()`; `RetryDeadJob` and `DeleteDeadJob` whole, each with its tests, now that `DeleteDeadJob::new(authorizer, dead, clock)` takes a clock; `JobsUseCases::new(authorizer, queue, dead, changes, catalog, clock, dead_retention)`; and, for its tests, `testing::Jobs` in `lib.rs`, which passes its dead jobs as `changes`, with `records()`;
+  - in `server/src/modules.rs`, the `job_changes` adapter, which `JobsUseCases::new` takes, and the jobs source of the audit list;
+  - in `server`'s own tests, the calls to `JobsUseCases::new` in `src/jobs.rs`, and in `src/retention.rs` the store `FullBatches`, whose `delete` takes the `Change`, with `forget_retried`.
+
+  Its own adapters of `DeadJobRepository` take the record in `delete`, and save it only when they delete a row, and in `forget_retried`, and save it either way.
+
 ### Changed
 
 - **CI checks in three tiers: each push, each pull request, and `main`** (#52, [ADR 0045](docs/adr/0045-test-in-tiers.md), which amends [ADR 0022](docs/adr/0022-check-what-a-change-affects.md)):

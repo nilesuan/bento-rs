@@ -34,7 +34,7 @@ use identity_infrastructure::{
     PgServiceAccountStore, RedisRevokedTokens,
 };
 use jobs_application::JobsUseCases;
-use jobs_domain::{DeadJobRepository, JobCatalog, JobQueue};
+use jobs_domain::{ChangeLog as JobChangeLog, DeadJobRepository, JobCatalog, JobQueue};
 use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue, PgDeadJobRepository};
 use kernel::{Clock, FeatureFlags, Jobs};
 use notifications_application::{NotificationsUseCases, NotifierService};
@@ -404,6 +404,7 @@ struct Adapters {
     attempts: Arc<dyn AttemptLimiter>,
     job_queue: Arc<dyn JobQueue>,
     dead_jobs: Arc<dyn DeadJobRepository>,
+    job_changes: Arc<dyn JobChangeLog>,
 }
 
 impl Modules {
@@ -427,6 +428,7 @@ impl Modules {
             |module: &str| -> anyhow::Result<Database> { Ok(resources.module(module)?.database) };
         let access = PgAccessStore::new(database("access")?);
         let features = PgFeatureStore::new(database("features")?);
+        let dead_jobs = PgDeadJobRepository::new(database("jobs")?);
         let identity = database("identity")?;
         let identity_cache = resources.module("identity")?.cache_server;
         let service_accounts = PgServiceAccountStore::new(identity.clone());
@@ -457,7 +459,8 @@ impl Modules {
             attempts: attempt_limiter(identity_cache.clone()),
             revoked_tokens: revoked_tokens(identity_cache, &*clock).await,
             job_queue,
-            dead_jobs: Arc::new(PgDeadJobRepository::new(database("jobs")?)),
+            dead_jobs: Arc::new(dead_jobs.clone()),
+            job_changes: Arc::new(dead_jobs),
         };
         Self::wire(adapters, settings, clock).await
     }
@@ -507,6 +510,7 @@ impl Modules {
     ) -> anyhow::Result<Self> {
         let access = InMemoryAccessStore::default();
         let features = InMemoryFeatureStore::default();
+        let dead_jobs = InMemoryDeadJobRepository::default();
         let service_accounts = InMemoryServiceAccountStore::default();
         let credentials = InMemoryCredentialRepository::default();
         let refresh = InMemoryRefreshTokenRepository::default();
@@ -537,7 +541,8 @@ impl Modules {
             revoked_tokens: Arc::new(InMemoryRevokedTokens::default()),
             attempts: Arc::new(InMemoryAttemptLimiter::default()),
             job_queue: Arc::new(InMemoryJobQueue::default()),
-            dead_jobs: Arc::new(InMemoryDeadJobRepository::default()),
+            dead_jobs: Arc::new(dead_jobs.clone()),
+            job_changes: Arc::new(dead_jobs),
         };
         Self::wire(adapters, settings, clock).await
     }
@@ -632,6 +637,7 @@ impl Modules {
             authorizer.clone(),
             adapters.job_queue,
             adapters.dead_jobs,
+            adapters.job_changes,
             job_catalog()?,
             clock.clone(),
             settings.dead_job_retention,
@@ -807,6 +813,7 @@ impl Modules {
         let mut changes: ChangeSources = vec![
             ("access", access.change_records()),
             ("features", features.change_records()),
+            ("jobs", jobs.change_records()),
         ];
         changes.extend(
             identity

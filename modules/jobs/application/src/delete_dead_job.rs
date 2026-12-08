@@ -4,20 +4,31 @@ use jobs_domain::{
     DeadJobRepository, JobId, JobsError,
     authorization::{self, DELETE_DEAD_JOB, GET_DEAD_JOB, on_dead_job},
 };
-use kernel::{Actor, AppError, Authorizer};
+use kernel::{Actor, AppError, Authorizer, Change, Clock};
 use uuid::Uuid;
 
 /// Forgets a dead job without running it. Needs `jobs:DeleteDeadJob` on
-/// `urn:bento::jobs:dead-job/<id>`, with its `jobs:Kind`.
+/// `urn:bento::jobs:dead-job/<id>`, with its `jobs:Kind`. The deletion is
+/// recorded with it, in one transaction: who deleted the job, and when
+/// (ADR 0049).
 #[derive(Clone)]
 pub struct DeleteDeadJob {
     authorizer: Arc<dyn Authorizer>,
     dead: Arc<dyn DeadJobRepository>,
+    clock: Arc<dyn Clock>,
 }
 
 impl DeleteDeadJob {
-    pub fn new(authorizer: Arc<dyn Authorizer>, dead: Arc<dyn DeadJobRepository>) -> Self {
-        Self { authorizer, dead }
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        dead: Arc<dyn DeadJobRepository>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            authorizer,
+            dead,
+            clock,
+        }
     }
 
     pub async fn execute(&self, actor: &Actor, id: Uuid) -> Result<(), AppError> {
@@ -41,13 +52,24 @@ impl DeleteDeadJob {
         if job.is_none() {
             return Err(JobsError::NotFound.into());
         }
-        self.dead.delete(id).await
+        let change = Change::new(
+            actor,
+            DELETE_DEAD_JOB,
+            authorization::dead_job(id),
+            self.clock.now(),
+        );
+        self.dead.delete(id, &change).await?;
+        change.trace();
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use kernel::testing::FakeAuthorizer;
+    use kernel::{
+        Author,
+        testing::{FakeAuthorizer, TracedChanges},
+    };
 
     use super::*;
     use crate::testing::{Jobs, at, kill};
@@ -57,11 +79,31 @@ mod tests {
         let jobs = Jobs::new();
         let id = kill(&jobs, at(0)).await;
         let delete = jobs.at(at(1)).delete_dead_job;
-        let admin = Actor::user(Uuid::now_v7());
+        let admin = Uuid::now_v7();
+        let traced = TracedChanges::start();
 
-        delete.execute(&admin, id).await.unwrap();
+        delete.execute(&Actor::user(admin), id).await.unwrap();
 
         assert!(jobs.dead_jobs().await.is_empty());
+        let [record] = jobs.records().await.try_into().expect("one record");
+        assert_eq!(
+            (
+                record.by,
+                record.action.as_str(),
+                record.resource,
+                record.at,
+                record.principal,
+            ),
+            (
+                Author::User(admin),
+                "jobs:DeleteDeadJob",
+                format!("urn:bento::jobs:dead-job/{id}"),
+                at(1),
+                None,
+            ),
+            "who deleted it, and when"
+        );
+        assert_eq!(traced.actions(), ["jobs:DeleteDeadJob"], "and logged");
         assert!(
             jobs.at(at(1))
                 .claim_jobs
@@ -70,8 +112,9 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        let again = delete.execute(&admin, id).await.unwrap_err();
+        let again = delete.execute(&Actor::user(admin), id).await.unwrap_err();
         assert_eq!(again.code(), "jobs.not_found");
+        assert_eq!(jobs.records().await.len(), 1, "nothing more to record");
     }
 
     #[tokio::test]
@@ -90,5 +133,6 @@ mod tests {
 
         assert_eq!(err.code(), "authorization.denied");
         assert_eq!(jobs.dead_jobs().await.len(), 1);
+        assert!(jobs.records().await.is_empty());
     }
 }

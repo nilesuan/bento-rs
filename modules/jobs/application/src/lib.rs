@@ -2,8 +2,9 @@
 //! of `kernel::Jobs`. [`ClaimJobs`] and [`FinishJob`] are what the server's
 //! worker runs each try with. The rest is what admins do with dead jobs,
 //! and [`DeleteOldDeadJobs`], which `server` runs to forget those that no
-//! admin acted on.
+//! admin acted on. What admins did is recorded, for the audit module.
 
+mod change_records;
 mod claim_jobs;
 mod delete_dead_job;
 mod delete_old_dead_jobs;
@@ -17,8 +18,10 @@ mod view;
 use std::sync::Arc;
 
 use chrono::TimeDelta;
-use jobs_domain::{DeadJobRepository, JobCatalog, JobQueue};
-use kernel::{Authorizer, Clock};
+use jobs_domain::{ChangeLog, DeadJobRepository, JobCatalog, JobQueue};
+use kernel::{Authorizer, ChangeRecords, Clock};
+
+use crate::change_records::Records;
 
 pub use claim_jobs::{Claim, ClaimJobs, LEASE_GRACE};
 pub use delete_dead_job::DeleteDeadJob;
@@ -44,19 +47,23 @@ pub struct JobsUseCases {
     pub delete_old_dead_jobs: DeleteOldDeadJobs,
     /// Every kind of job the modules declare.
     pub catalog: Arc<JobCatalog>,
+    changes: Arc<dyn ChangeLog>,
 }
 
 impl JobsUseCases {
     /// `authorizer` decides what each caller may do with dead jobs: the
     /// access module's, in the server. `queue` is where jobs wait, and
     /// `dead` where those that die are kept, which may be another store.
-    /// `catalog` holds every kind of job the modules declare, and
+    /// `changes` reads the records that `dead` saves when an admin retries
+    /// or deletes one. `catalog` holds every kind of job the modules
+    /// declare, and
     /// `dead_retention` is how long a dead job waits for an admin before it
     /// is forgotten.
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
         queue: Arc<dyn JobQueue>,
         dead: Arc<dyn DeadJobRepository>,
+        changes: Arc<dyn ChangeLog>,
         catalog: JobCatalog,
         clock: Arc<dyn Clock>,
         dead_retention: TimeDelta,
@@ -75,10 +82,17 @@ impl JobsUseCases {
                 catalog.clone(),
                 clock.clone(),
             ),
-            delete_dead_job: DeleteDeadJob::new(authorizer, dead.clone()),
+            delete_dead_job: DeleteDeadJob::new(authorizer, dead.clone(), clock.clone()),
             delete_old_dead_jobs: DeleteOldDeadJobs::new(dead, &catalog, clock, dead_retention),
             catalog,
+            changes,
         }
+    }
+
+    /// The records of what admins did with dead jobs: `server` gives them
+    /// to the audit module, for admins' one list of changes (ADR 0047).
+    pub fn change_records(&self) -> Arc<dyn ChangeRecords> {
+        Arc::new(Records(self.changes.clone()))
     }
 }
 
@@ -91,10 +105,11 @@ mod testing {
     use std::{sync::Arc, time::Duration};
 
     use chrono::{DateTime, TimeDelta, Utc};
-    use jobs_domain::JobCatalog;
+    use jobs_domain::{ChangeLog, JobCatalog};
     use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue};
     use kernel::{
-        Actor, AppError, FixedClock, JobKind, NewJob, PageRequest, testing::FakeAuthorizer,
+        Actor, AppError, Change, ChangeFilter, FixedClock, JobKind, NewJob, PageRequest,
+        testing::FakeAuthorizer,
     };
     use uuid::Uuid;
 
@@ -153,10 +168,23 @@ mod testing {
                 self.authorizer.clone(),
                 self.queue.clone(),
                 self.dead.clone(),
+                self.dead.clone(),
                 JobCatalog::new(kinds.iter().copied()).unwrap(),
                 Arc::new(FixedClock(now)),
                 TimeDelta::days(90),
             )
+        }
+
+        /// Every record of what admins did with dead jobs.
+        pub async fn records(&self) -> Vec<Change> {
+            ChangeLog::list(
+                &*self.dead,
+                &ChangeFilter::default(),
+                PageRequest::first(100).unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_items()
         }
 
         /// Every dead job, as the system sees them.
