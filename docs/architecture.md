@@ -695,14 +695,18 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 These are deliberate gaps, each a good first decision record and pull request:
 
 - Limits on requests in general. Only the account flows and the token endpoint are limited, by the identity module ([ADR 0038](adr/0038-limit-attempts.md)); the rest of the API, `/graphql` included, takes as many requests as reach it.
-- Passwords and an identity provider together, or more than one provider (one or the other today), copying profile changes from a provider, multi-factor authentication without one, account lockout, and changing an email address.
+- Passwords and an identity provider together, or more than one provider (one or the other today), copying profile changes from a provider, reading its roles and groups, multi-factor authentication or passkeys without one, account lockout, and changing an email address.
 - Service accounts that sign in without a shared secret, with `private_key_jwt`, mutual TLS or workload identity federation; and behind an identity provider, its machine-to-machine tokens as principals.
 - SMS and push notifications (the channel and sender ports are ready for them), email templates in HTML, and bounces that providers report after sending, through their webhooks.
 - Around erasing a user: users deleting themselves, which needs a fresh sign-in or another confirmation first; exporting a user's data; erasing them at an identity provider, or by itself when the provider deletes them; and erasing what backups hold.
 - Asynchronous integration events between modules.
+- Operations that answer at once, with 202, while a job does the work, and keep its status and result for the caller to read.
+- Tenants: one deployment serving many organizations, each with its data kept apart. Resource names keep a slot for a tenant, left empty ([ADR 0029](adr/0029-urn-resource-names.md)).
 - Other brokers for jobs, such as Azure Service Bus or NATS JetStream: each is an adapter of `JobQueue` that passes its contract. Jobs that recur on a schedule, a job's progress, and cancelling a job in flight.
 - An OpenAPI document for the REST API.
 - Streaming uploads and downloads, and presigned S3 URLs: contents pass through the server and are held in memory, up to `FILES_MAX_BYTES`. A sweeper for contents that a failure left without a record.
 - OTLP over gRPC (a collector translates), and continuous profiling.
-- Feature flags that target more than users (an organization, a region, a client version), rollouts on a schedule, and flags with values other than on and off.
-- A memcached adapter for the cache port: it is one adapter and one line in the cache's contract. Pool sizes per module, and cache invalidation between modules (it needs events).
+- One builder of outbound HTTP clients, with timeouts and a span for each call, for adapters that keep a module's data in another service.
+- Feature flags that target more than users (an organization, a region, a client version), rollouts on a schedule, flags with values other than on and off, and setting a rollout from the command line.
+- A memcached adapter for the cache port: it is one adapter and one line in the cache's contract. Pool sizes per module, metrics of how full each pool is, and cache invalidation between modules (it needs events).
+- A retention period for the records of changes, which are kept for good ([ADR 0041](adr/0041-record-changes-to-who-may-do-what.md)).
