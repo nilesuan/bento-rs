@@ -128,9 +128,9 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - The records go in a new table, `features.changes`, which refuses edits as access's does (#51).
   - Admins read them in the one list (#68), as `features:UpdateFeature` on `urn:bento::features:feature/<name>`. The features module has no list of its own.
   - A record does not hold the rollout it set. The log line `feature rollout set` says whether it is on for everyone, its share, and how many users it names, but omits their IDs: once a rollout is replaced, neither the log nor the record can recover the users it named.
-  - Taking a deleted user out of rollouts records nothing more. Once the users module records deletions, as ADR 0049 plans, the deletion's own record says who caused it; until then, the log line `user deleted; their data is being erased` does.
+  - Taking a deleted user out of rollouts records nothing more: since #82, the deletion's own record says who caused it.
 
-  This is the first of the admin actions that ADR 0049 records. Deleting a user, and retrying or deleting a dead job, follow.
+  This is the first of the admin actions that ADR 0049 records.
 
   To deploy it, follow [RB-01](docs/product/runbook.md#rb-01-deploy-a-new-version-and-apply-migrations): run `migrate` with the new image, then start the new instances with `DATABASE_RUN_MIGRATIONS=false`. An instance of an earlier release that starts after the migration, during the rollout or after a rollback, needs `DATABASE_RUN_MIGRATIONS=false` too: with `true`, it refuses the newer migration history and stops. A rollback keeps `features.changes` and its records: there are no down migrations ([failure and recovery](docs/product/build-and-deployment.md#failure-and-recovery)). The one list now reads `features.changes` on every page, whatever its filter, through the features module's reader. It fails while that reader lacks the table, as a replica that has not yet replayed the migration does, or while the reader's login cannot read it, and `/health/ready` checks neither: check the list on a new instance before it takes traffic ([RB-03](docs/product/runbook.md#rb-03-check-health) step 9).
 
@@ -146,8 +146,6 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - Admins read them in the one list (#68), as `jobs:RetryDeadJob` and `jobs:DeleteDeadJob` on `urn:bento::jobs:dead-job/<id>`. The jobs module has no list of its own. A record holds neither the payload nor the error.
   - A retry queues the job first, maybe in SQS or RabbitMQ, so its record shares no transaction with the queue. It is saved with the forgetting of the dead job, even if the job died again meanwhile. If forgetting fails, the request fails, and the job runs without a record.
 
-  Deleting a user, the last of the admin actions that ADR 0049 names, follows.
-
   To deploy it, follow #79's steps above, with `jobs.changes` for `features.changes`: the one list now reads `jobs.changes` on every page too, through the jobs module's reader, so check the list on a new instance before it takes traffic ([RB-03](docs/product/runbook.md#rb-03-check-health) step 9).
 
   A project made from an earlier commit copies, each with the imports it needs:
@@ -159,6 +157,26 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - in `server`'s own tests, the calls to `JobsUseCases::new` in `src/jobs.rs`, and in `src/retention.rs` the store `FullBatches`, whose `delete` takes the `Change`, with `forget_retried`.
 
   Its own adapters of `DeadJobRepository` take the record in `delete`, and save it only when they delete a row, and in `forget_retried`, and save it either way.
+
+- **Deleting a user is recorded** (#82, [ADR 0049](docs/adr/0049-record-every-admin-action.md), [ADR 0052](docs/adr/0052-record-an-account-the-erasure-job-deletes-as-the-admins-deletion.md)): each user an admin deletes, over REST or GraphQL, saves a record of who deleted them and when, in the transaction that deletes the account.
+  - The records go in a new table, `users.changes`, which refuses edits as access's does (#51).
+  - Admins read them in the one list (#68), as `users:DeleteUser` on `urn:bento::users:user/<id>`, with the user as its principal. The users module has no list of its own.
+  - When the erasure job is the one that deletes the account, as when the request fails once the erasure is queued, it records that as the admin's deletion all the same: the job now carries who deleted the user, and `kernel::ErasedUser` names them (`deleted_by`), which amends [ADR 0042](docs/adr/0042-erase-a-user-in-every-module.md). A job that the previous release queued names no one, and its deletion is recorded as the system's. A job that finds the account gone records nothing.
+
+  With this, every admin action that ADR 0049 names is recorded.
+
+  To deploy it, follow #79's steps above, with `users.changes` for `features.changes`: the one list now reads `users.changes` on every page too, through the users module's reader, so check the list on a new instance before it takes traffic ([RB-03](docs/product/runbook.md#rb-03-check-health) step 9). The erasure job's payload gains `deletedBy`, which the previous release ignores, so each release runs the other's erasure jobs.
+
+  A project made from an earlier commit copies, each with the imports it needs:
+  - the migration `modules/users/infrastructure/migrations/20261207162349_create_changes.sql`;
+  - in `shared/kernel`, the field `deleted_by` of `ErasedUser`, which its `Debug` shows;
+  - in `users-domain`, `UserRepository::delete(id, change)` and the `ChangeLog` port, which `lib.rs` exports;
+  - both adapters, each of which implements both ports, and their tests: `tests/contract.rs` whole, whose checks all pass a `Change` to `delete`, and `tests/postgres.rs`;
+  - in `users-application`, `change_records.rs`, which `lib.rs` declares, with `change_records()`; `delete_user.rs` and `erase_user_data.rs` whole; `UsersUseCases::new(authorizer, users, changes, jobs, clock)`; and, for its tests, the store `Racing` in `register_user.rs`, whose `delete` takes the `Change`;
+  - the field `deleted_by` in each `ErasedUser` that a test builds: in kernel's `erasure.rs`, identity's and features' `erase_user.rs`, access's `grants.rs`, files' `erase_owner.rs`, orders' `erase_customer.rs` and notifications' `erase_recipient.rs`;
+  - in `server/src/modules.rs`, the `user_changes` adapter, which `UsersUseCases::new` takes, and the users source of the audit list.
+
+  Its own adapters of `UserRepository` take the record in `delete`, and save it only when they delete a row. Its own code and tests that build an `ErasedUser` give it `deleted_by`: `Author::System` in a test.
 
 ### Changed
 

@@ -1,8 +1,10 @@
-//! Users use cases, one file each, and the handlers of the module's jobs.
+//! Users use cases, one file each, the handlers of the module's jobs, and
+//! the records of the users that were deleted, for the audit module.
 //!
 //! A use case takes its ports as `Arc<dyn Trait>` and is built once, by the
 //! composition root (`server`), which decides what implements each port.
 
+mod change_records;
 mod delete_user;
 mod directory;
 mod erase_user_data;
@@ -13,8 +15,10 @@ mod view;
 
 use std::{sync::Arc, time::Duration};
 
-use kernel::{Authorizer, Clock, JobHandler, JobKind, Jobs, UserEraser};
-use users_domain::{UserRepository, jobs::ERASE_USER_DATA};
+use kernel::{Authorizer, ChangeRecords, Clock, JobHandler, JobKind, Jobs, UserEraser};
+use users_domain::{ChangeLog, UserRepository, jobs::ERASE_USER_DATA};
+
+use crate::change_records::Records;
 
 pub use delete_user::DeleteUser;
 pub use directory::{UserDirectoryService, UserRegistryService};
@@ -35,17 +39,20 @@ pub struct UsersUseCases {
     pub list_users: ListUsers,
     pub delete_user: DeleteUser,
     users: Arc<dyn UserRepository>,
+    changes: Arc<dyn ChangeLog>,
     jobs: Arc<dyn Jobs>,
     clock: Arc<dyn Clock>,
 }
 
 impl UsersUseCases {
     /// `authorizer` decides what each caller may do: the access module's,
-    /// in the server. `jobs` queues the module's jobs: the jobs module's,
+    /// in the server. `changes` reads the records that `users` saves with
+    /// each deletion. `jobs` queues the module's jobs: the jobs module's,
     /// in the server.
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
         users: Arc<dyn UserRepository>,
+        changes: Arc<dyn ChangeLog>,
         jobs: Arc<dyn Jobs>,
         clock: Arc<dyn Clock>,
     ) -> Self {
@@ -55,16 +62,23 @@ impl UsersUseCases {
             list_users: ListUsers::new(authorizer.clone(), users.clone()),
             delete_user: DeleteUser::new(authorizer, users.clone(), jobs.clone(), clock.clone()),
             users,
+            changes,
             jobs,
             clock,
         }
+    }
+
+    /// The records of the users that were deleted: `server` gives them to
+    /// the audit module, for admins' one list of changes (ADR 0047).
+    pub fn change_records(&self) -> Arc<dyn ChangeRecords> {
+        Arc::new(Records(self.changes.clone()))
     }
 
     /// What deletes the account when a deleted user's data is erased:
     /// `server` bounds it as it bounds the modules' erasers, and gives it
     /// back to [`job_handlers`](Self::job_handlers).
     pub fn account_eraser(&self) -> Arc<dyn UserEraser> {
-        Arc::new(EraseAccount::new(self.users.clone()))
+        Arc::new(EraseAccount::new(self.users.clone(), self.clock.clone()))
     }
 
     /// The handler of each kind of job the module runs, as

@@ -100,6 +100,8 @@ Creating and deleting a service account, and creating and revoking a client secr
 | `GET /users` | `users` | `users:ListUsers` (support) | 200 page | — |
 | `DELETE /users/{id}` | `deleteUser` | `users:DeleteUser`; readers 403 | 204 (GraphQL: `true`) once the account is gone; a `users:EraseUserData` job erases the rest of the user's data in every module ([erasing a user](../architecture.md#erasing-a-user)) | 404 `users.not_found` |
 
+Each deletion saves a record of who deleted the user, and when, in the transaction that deletes the account ([ADR 0049](../adr/0049-record-every-admin-action.md)). Admins read it in [the one list](#audit), at `GET /audit/changes`, as `users:DeleteUser` on `urn:bento::users:user/<id>`, with the user as its principal. If the request fails once the erasure is queued, the job deletes the account, and the record still names the admin ([ADR 0052](../adr/0052-record-an-account-the-erasure-job-deletes-as-the-admins-deletion.md)).
+
 ### Access
 
 [rest.rs](../../modules/access/api/src/rest.rs). The routes under `/service-accounts/{id}` act as those under `/users/{id}` do, with the same actions. Listing a service account's roles, groups and policies, and attaching or detaching a policy, act on `urn:bento::identity:service-account/<id>`. Giving and taking a role act on the role, `urn:bento::access:role/<role>`, with `access:AssignRole` and `access:RevokeRole`, for a user and a service account alike. A `/users/{id}` route given a service account's id, or the other way round, answers 404 `access.unknown_user` or `access.unknown_service_account`.
@@ -217,7 +219,7 @@ Each retry and each deletion saves a record of who did it, and when, with the fo
 |---|---|---|---|---|
 | `GET /audit/changes` | `auditChanges` | `audit:ListChanges`, and the own list of each module in it: `access:ListChanges`, and `identity:ListChanges` unless `AUTH_PROVIDER=oidc` | 200 page of every module's records, the newest first | 422 `request.invalid_query`, `page.invalid_cursor` |
 
-Every module's [records of changes](#records-of-changes) in one list: access's, features', jobs', and identity's unless `AUTH_PROVIDER=oidc`. It takes the same filters and pages, with one cursor for every module. A module that cannot answer fails the list: 500 over REST, and over GraphQL an error whose `extensions.code` is `INTERNAL_SERVER_ERROR`. A walk through the list that outlasts a change of its modules, such as a release that adds one or a change of `AUTH_PROVIDER`, does not show the added module's records in the pages it read before the change: start again to read them.
+Every module's [records of changes](#records-of-changes) in one list: access's, features', users', jobs', and identity's unless `AUTH_PROVIDER=oidc`. It takes the same filters and pages, with one cursor for every module. A module that cannot answer fails the list: 500 over REST, and over GraphQL an error whose `extensions.code` is `INTERNAL_SERVER_ERROR`. A walk through the list that outlasts a change of its modules, such as a release that adds one or a change of `AUTH_PROVIDER`, does not show the added module's records in the pages it read before the change: start again to read them.
 
 ### Operational endpoints
 

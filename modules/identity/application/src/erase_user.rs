@@ -125,6 +125,7 @@ mod tests {
             id,
             email: "ada@example.com".to_owned(),
             until: kernel::Clock::now(&kernel::SystemClock),
+            deleted_by: kernel::Author::System,
         }
     }
 

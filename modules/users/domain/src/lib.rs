@@ -15,5 +15,5 @@ mod user;
 pub use email::Email;
 pub use error::UserError;
 pub use name::UserName;
-pub use ports::UserRepository;
+pub use ports::{ChangeLog, UserRepository};
 pub use user::{User, UserId};

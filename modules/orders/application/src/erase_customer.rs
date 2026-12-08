@@ -60,6 +60,7 @@ mod tests {
             id: ada,
             email: "ada@example.com".to_owned(),
             until: kernel::Clock::now(&kernel::SystemClock),
+            deleted_by: kernel::Author::System,
         };
 
         eraser.erase_user(&user).await.unwrap();
