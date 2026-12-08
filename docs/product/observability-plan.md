@@ -163,7 +163,8 @@ None ships, there is no catalogue, and the template provisions nothing in the lo
 |---|---|---|---|---|---|
 | Request span and metric | named after the route, continuing the caller's trace, without the query; a 5xx is an error; series by route | unit tests ([observability.rs], [telemetry.rs]) | CI | PASS | CI run |
 | Jobs and deliveries | each try a trace linked to the one that queued it; tries and deliveries counted by outcome | unit tests ([jobs.rs], [enqueue_job.rs], [worker.rs]) | CI | PASS | CI run |
-| Logs and Sentry | log records in their trace; the exporters' crates on stdout only; nothing of the AWS SDK's past `DEBUG`, whatever `RUST_LOG` says; `ERROR` events as issues | unit tests ([telemetry.rs]) | CI | PASS | CI run |
+| Logs and Sentry | log records in their trace; the exporters' crates on stdout only; `ERROR` events as issues | unit tests ([telemetry.rs]) | CI | PASS | CI run |
+| The AWS SDK's logs | nothing of its crates' past `DEBUG`, whatever `RUST_LOG` says | unit tests ([telemetry.rs]) | CI | PASS | CI run [47944756415](https://github.com/nilesuan/bento-rs/actions/runs/47944756415/job/147067800600) on `0c1c029` (#78), 2026-12-07 |
 | Settings and redaction | bad OTLP settings stop the server; secrets stay out of `Debug` | unit tests ([config.rs], redaction tests) | CI | PASS | CI run |
 | The binary exports | the three signals over OTLP | [server/tests/telemetry.rs](../../server/tests/telemetry.rs) | CI | PASS | CI run |
 | Real backends: otel-lgtm at this revision, the named backends, Sentry | the signals arrive, jobs included | the guide's [steps](../guides/observability.md#try-it-on-your-machine) and settings | local; each service | NOT RUN | pull request 10 reports a manual otel-lgtm run before jobs existed; no output kept |
@@ -172,7 +173,7 @@ None ships, there is no catalogue, and the template provisions nothing in the lo
 | Missing data | silence is noticed | stop the collector | local | NOT RUN | no check ships |
 | Alert delivery | N/A: no alert ships | N/A | N/A | N/A | N/A |
 
-The CI run is GitHub Actions run 47364609118 (2026-12-04, commit `c615b15`, this branch's code, [ci.yml](../../.github/workflows/ci.yml)); its log lists each test as `ok`. A PASS holds for that commit, not a deployment ([test report](test-report.md)).
+The CI run is GitHub Actions run 47364609118 (2026-12-04, commit `c615b15`, this branch's code, [ci.yml](../../.github/workflows/ci.yml)); its log lists each test as `ok`. A row that names a run of its own passed in that run instead. A PASS holds for the commit its run tested, not a deployment ([test report](test-report.md)).
 
 ## Ownership and improvement
 
