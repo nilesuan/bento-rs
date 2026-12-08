@@ -76,6 +76,18 @@ git add -A && git commit -m "chore: start my-api from bento-rs" && git push
 A repository made from a template copies none of the template's settings. Once the first push is in, set yours, so that every later change passes CI before it lands:
 
 - Under "General", allow squash merging only, and delete head branches once merged.
-- Under "Rules", add a ruleset for the default branch. Private repositories need GitHub Pro, Team or Enterprise Cloud to use branch and tag rulesets. On GitHub Free, create a public repository with `--public` in step 1, or use one of those plans to keep the repository private. The default branch ruleset requires a linear history, refuses force pushes and deletion, and requires these checks, by name and from GitHub Actions: What changed, Format and lint, Tests without services, Migrations, Unused dependencies, Workflow lint and Doc warnings, from `commit.yml`, and What the pull request changes, Integration tests, Minimum Rust version and Docker image, from `pull-request.yml` (see [what CI runs](../testing.md#what-ci-runs)). Both What changed jobs are needed: when one fails, the jobs that wait on it are skipped, and a skipped job counts as passed. Let admins pass it only through a pull request. Add a second ruleset that lets only admins create, move or delete `v*` tags, since such a tag publishes the image.
+- Under "Rules", prepare the checks before adding a ruleset for the default branch. Private repositories need GitHub Pro, Team or Enterprise Cloud to use branch and tag rulesets. On GitHub Free, create a public repository with `--public` in step 1, or use one of those plans to keep the repository private.
+
+  Create a branch in your repository and add a small change, such as a sentence to `README.md`:
+
+  ```sh
+  git switch -c setup/ci-checks
+  # Edit README.md, then:
+  git add README.md && git commit -m "docs: update project readme" &&
+    git push -u origin setup/ci-checks &&
+    gh pr create --head setup/ci-checks --fill
+  ```
+
+  The branch push starts the seven Commit checks, and the pull request starts the four Pull request checks. Wait until each check succeeds or is skipped because it does not apply; fix or rerun checks that fail or are cancelled. This makes the eleven check names available to select in the ruleset. Then add the default branch ruleset. It requires a linear history, refuses force pushes and deletion, and requires these checks, by name and from GitHub Actions: What changed, Format and lint, Tests without services, Migrations, Unused dependencies, Workflow lint and Doc warnings, from `commit.yml`, and What the pull request changes, Integration tests, Minimum Rust version and Docker image, from `pull-request.yml` (see [what CI runs](../testing.md#what-ci-runs)). Both What changed jobs are needed: when one fails, the jobs that wait on it are skipped, and a skipped job counts as passed. Let admins pass it only through a pull request. Add a second ruleset that lets only admins create, move or delete `v*` tags, since such a tag publishes the image.
 - Under "Security", turn on Dependabot alerts and security updates. Enable code scanning's default setup if the repository is public or the plan includes GitHub Code Security and it is enabled for the repository. Use secret scanning with push protection on public repositories and on private repositories with an eligible plan. Scanning for non-provider patterns requires GitHub Secret Protection.
 - Under "Actions", keep the workflows' token read-only, and require approval to run workflows for all outside contributors.
