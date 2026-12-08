@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     error::Error as StdError,
+    num::NonZeroU32,
     sync::Arc,
 };
 
@@ -152,7 +153,7 @@ impl Resources {
 
 /// Builds [`Resources`], making each pool and connection once per URL.
 struct Connections {
-    max_connections: u32,
+    max_connections: NonZeroU32,
     pools: HashMap<String, PgPool>,
     caches: HashMap<String, ConnectionManager>,
     resources: Resources,

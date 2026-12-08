@@ -1,6 +1,6 @@
 //! Postgres: a module's database, pools, and the migration runner.
 
-use std::time::Duration;
+use std::{num::NonZeroU32, time::Duration};
 
 use kernel::{AppError, Author, Change, ChangeFilter, Direction, Page, PageRequest, TimeAndId};
 use sqlx::{
@@ -57,9 +57,9 @@ impl From<PgPool> for Database {
 
 /// A pool for `url` that connects on first use. Fails only if the URL is
 /// not a valid connection string; [`ping`] it to know that it answers.
-pub fn pool(url: &str, max_connections: u32) -> Result<PgPool, sqlx::Error> {
+pub fn pool(url: &str, max_connections: NonZeroU32) -> Result<PgPool, sqlx::Error> {
     PgPoolOptions::new()
-        .max_connections(max_connections)
+        .max_connections(max_connections.get())
         .acquire_timeout(Duration::from_secs(5))
         .connect_lazy(url)
 }

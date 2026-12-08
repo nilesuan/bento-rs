@@ -142,9 +142,10 @@ pub struct DatabaseConfig {
     /// (`DATABASE_READ_URL`) if it has one. Every module keeps its data
     /// there unless it has its own.
     pub central: Endpoints,
-    /// The size of each pool. There is one pool per distinct URL, so a
-    /// module with its own database adds one, and a replica another.
-    pub max_connections: u32,
+    /// The size of each pool, at least 1. There is one pool per distinct
+    /// URL, so a module with its own database adds one, and a replica
+    /// another.
+    pub max_connections: NonZeroU32,
     /// Apply pending migrations when the server starts.
     pub run_migrations: bool,
 }
@@ -1536,7 +1537,7 @@ mod tests {
         assert_eq!(config.http.web_url, "http://localhost:3000");
         assert_eq!(config.http.client_ip_header, None);
         assert!(config.http.cors_allowed_origins.is_empty(), "CORS is off");
-        assert_eq!(config.database.max_connections, 10);
+        assert_eq!(config.database.max_connections.get(), 10);
         assert!(config.database.run_migrations);
         assert_eq!(config.cache, None);
         assert_eq!(config.log.format, LogFormat::Pretty);
@@ -1696,6 +1697,19 @@ mod tests {
         assert!(
             none.to_string()
                 .starts_with("invalid value \"0\" for JOBS_CONCURRENCY"),
+            "{none}"
+        );
+    }
+
+    #[test]
+    fn a_pool_holds_at_least_one_connection() {
+        let one = config(&[DATABASE, SECRET, ("DATABASE_MAX_CONNECTIONS", "1")]).unwrap();
+        let none = config(&[DATABASE, SECRET, ("DATABASE_MAX_CONNECTIONS", "0")]).unwrap_err();
+
+        assert_eq!(one.database.max_connections.get(), 1);
+        assert!(
+            none.to_string()
+                .starts_with("invalid value \"0\" for DATABASE_MAX_CONNECTIONS"),
             "{none}"
         );
     }

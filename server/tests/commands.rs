@@ -7,7 +7,9 @@
 //! commands that repair access without either, still run. Where SES's
 //! settings name no region, `work`, and `serve` while it runs the workers,
 //! which send email, refuse to start, while `serve` without them, and the
-//! other commands, which read none of those settings, still run.
+//! other commands, which read none of those settings, still run. A pool of
+//! no connections is refused as every command starts, with an error rather
+//! than a panic.
 
 #![cfg(unix)]
 
@@ -138,6 +140,29 @@ mod binary {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_pool_of_no_connections_stops_a_command_with_an_error() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // Nothing answers there: the setting is read before anything connects.
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+
+        let output = bento_with(
+            &["migrate"],
+            nowhere,
+            dir.path(),
+            dir.path(),
+            &[JWT_SECRET, ("DATABASE_MAX_CONNECTIONS", "0")],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("invalid value \"0\" for DATABASE_MAX_CONNECTIONS"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("panicked"), "{stderr}");
     }
 
     #[test]

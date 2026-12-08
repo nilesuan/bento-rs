@@ -625,7 +625,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | --- | --- | --- |
 | `DATABASE_URL` | required | The central database: a Postgres connection string |
 | `DATABASE_READ_URL` | unset | A replica of it, for reads that may lag behind |
-| `DATABASE_MAX_CONNECTIONS` | `10` | The size of each pool: one per distinct database URL |
+| `DATABASE_MAX_CONNECTIONS` | `10` | The size of each pool, at least 1: one per distinct database URL |
 | `DATABASE_RUN_MIGRATIONS` | `true` | Apply pending migrations at startup |
 | `APP_HOST` | `127.0.0.1` | Bind address (the Docker image uses `0.0.0.0`) |
 | `APP_PORT` | `8080` | Bind port |
