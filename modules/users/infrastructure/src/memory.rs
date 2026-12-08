@@ -65,13 +65,22 @@ impl UserRepository for InMemoryUserRepository {
 
     async fn delete(&self, id: UserId, change: &Change) -> Result<bool, AppError> {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let before = state.users.len();
-        state.users.retain(|user| user.id() != id);
-        let deleted = state.users.len() < before;
-        if deleted {
-            state.changes.push(change.clone());
+        let Some(index) = state.users.iter().position(|user| user.id() == id) else {
+            return Ok(false);
+        };
+        if state
+            .changes
+            .iter()
+            .any(|existing| existing.id == change.id)
+        {
+            return Err(AppError::internal(format!(
+                "a change with id {} exists",
+                change.id
+            )));
         }
-        Ok(deleted)
+        state.users.remove(index);
+        state.changes.push(change.clone());
+        Ok(true)
     }
 }
 

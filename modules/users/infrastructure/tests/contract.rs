@@ -30,6 +30,7 @@ kernel::contract_tests! {
         a_new_user_does_not_move_the_next_page,
         users_registered_in_one_microsecond_are_listed_by_id,
         deleting_a_user_forgets_them_and_frees_their_email,
+        duplicate_change_leaves_the_user_and_log_intact,
         records_who_deleted_each_user,
     ];
 
@@ -344,6 +345,28 @@ mod pages {
             assert_eq!(err.code(), "internal");
         }
     }
+}
+
+async fn duplicate_change_leaves_the_user_and_log_intact(users: &dyn Store) {
+    let ada = user("ada@example.com");
+    let bob = user("bob@example.com");
+    users.insert(&ada).await.expect("insert Ada");
+    users.insert(&bob).await.expect("insert Bob");
+    let admin = Actor::user(Uuid::now_v7());
+    let now = SystemClock.now();
+    let first = deleted_by(&admin, &ada, now);
+    assert!(users.delete(ada.id(), &first).await.expect("delete Ada"));
+    assert!(!users.delete(ada.id(), &first).await.expect("Ada is gone"));
+
+    let mut duplicate = deleted_by(&admin, &bob, now);
+    duplicate.id = first.id;
+    let err = users
+        .delete(bob.id(), &duplicate)
+        .await
+        .expect_err("duplicate change id");
+    assert_eq!(err.code(), "internal");
+    assert_eq!(users.find_by_id(bob.id()).await.expect("by id"), Some(bob));
+    assert_eq!(recorded(users, &ChangeFilter::default()).await, [first]);
 }
 
 async fn records_who_deleted_each_user(users: &dyn Store) {
