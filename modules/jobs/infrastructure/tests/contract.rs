@@ -19,86 +19,6 @@ use kernel::{AppError, Clock, PageRequest, SystemClock, TimeAndId};
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
 
-/// Queues that keep one entry per id can fence the dead-record write.
-mod fenced_death {
-    use super::*;
-
-    #[tokio::test]
-    async fn in_memory() {
-        reverse_completion(
-            &InMemoryJobQueue::default(),
-            &InMemoryDeadJobRepository::default(),
-        )
-        .await;
-    }
-
-    mod postgres {
-        use super::*;
-
-        #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
-        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        async fn a_replaced_claim_cannot_overwrite_a_later_death(pool: PgPool) {
-            let db = with_read_only_reader(pool);
-            reverse_completion(&PgJobQueue::new(db.clone()), &PgDeadJobRepository::new(db)).await;
-        }
-    }
-
-    async fn reverse_completion(queue: &dyn JobQueue, dead: &dyn DeadJobRepository) {
-        let now = SystemClock.now().trunc_subsecs(6);
-        let job = super::queue::job_at(now);
-        let until = now + TimeDelta::minutes(1);
-        // An admin retry pushed the job but left its previous death behind.
-        dead.insert(&DeadJob::new(&job, 1, "previous death", now))
-            .await
-            .expect("save the previous death");
-        queue.push(&job).await.expect("push the first admin retry");
-        let a = queue
-            .claim(now, until, 1)
-            .await
-            .expect("claim the first retry")
-            .remove(0);
-
-        // Another admin retry displaces A. B dies and finishes first.
-        queue.push(&job).await.expect("push the second admin retry");
-        let b = queue
-            .claim(now, until, 1)
-            .await
-            .expect("claim the second retry")
-            .remove(0);
-        let winner = DeadJob::new(b.job(), 1, "B failed", now);
-        assert!(
-            queue
-                .keep_dead(&b, &winner, dead)
-                .await
-                .expect("save the current death")
-        );
-        assert!(
-            queue
-                .complete(&b)
-                .await
-                .expect("complete the current claim")
-        );
-
-        let stale = DeadJob::new(a.job(), 1, "A failed", now);
-        assert!(
-            !queue
-                .keep_dead(&a, &stale, dead)
-                .await
-                .expect("attempt to save the displaced death")
-        );
-        assert!(
-            !queue
-                .complete(&a)
-                .await
-                .expect("attempt to complete the displaced claim")
-        );
-        assert_eq!(
-            dead.find(job.id()).await.expect("find the saved death"),
-            Some(winner)
-        );
-    }
-}
-
 /// Where jobs wait for a worker.
 mod queue {
     use std::{
@@ -144,53 +64,6 @@ mod queue {
         #[tokio::test]
         #[ignore = "needs RabbitMQ on localhost:5672 (docker compose up -d); run with --include-ignored"]
         rabbitmq() => rabbitmq_queue().await;
-    }
-
-    mod fenced_death {
-        mod rabbitmq {
-            use super::super::*;
-
-            #[tokio::test]
-            #[ignore = "needs RabbitMQ on localhost:5672 (docker compose up -d); run with --include-ignored"]
-            async fn an_expired_delivery_cannot_replace_the_current_death() {
-                let queue = rabbitmq_queue().await;
-                let dead = InMemoryDeadJobRepository::default();
-                let now = queue.now();
-                let job = job_at(now);
-                queue.push(&job).await;
-                let first = queue.claim_one().await;
-                queue.wait(LEASE).await;
-                let second = queue.claim_one_returned().await;
-                let winner = DeadJob::new(second.job(), 2, "second delivery failed", now);
-                assert!(
-                    queue
-                        .queue
-                        .keep_dead(&second, &winner, &dead)
-                        .await
-                        .expect("save the current delivery death")
-                );
-                assert!(
-                    queue
-                        .queue
-                        .complete(&second)
-                        .await
-                        .expect("complete the current delivery")
-                );
-
-                let stale = DeadJob::new(first.job(), 1, "first delivery failed", now);
-                assert!(
-                    !queue
-                        .queue
-                        .keep_dead(&first, &stale, &dead)
-                        .await
-                        .expect("attempt to save the expired delivery death")
-                );
-                assert_eq!(
-                    dead.find(job.id()).await.expect("find the saved death"),
-                    Some(winner)
-                );
-            }
-        }
     }
 
     /// How long a claim leases its jobs. It is longer than a check that gives
@@ -352,7 +225,7 @@ mod queue {
     }
 
     /// A job queued at `run_at`, to run then.
-    pub(super) fn job_at(run_at: DateTime<Utc>) -> QueuedJob {
+    fn job_at(run_at: DateTime<Utc>) -> QueuedJob {
         QueuedJob::new(
             JobId::generate(),
             "files:DeleteContent",
@@ -958,17 +831,15 @@ mod dead_jobs {
     }
 
     async fn forgets_a_death_only_while_it_is_the_one_kept(dead_jobs: &dyn DeadJobRepository) {
-        let now = SystemClock.now().trunc_subsecs(6);
-        let first = dead(JobId::generate(), DELETE_CONTENT, 1, "not found", now)
-            .with_death_id(Some(uuid::Uuid::now_v7()));
+        let now = SystemClock.now();
+        let first = dead(JobId::generate(), DELETE_CONTENT, 1, "not found", now);
         let again = dead(
             first.id(),
             DELETE_CONTENT,
             10,
             "the store did not answer",
-            now,
-        )
-        .with_death_id(Some(uuid::Uuid::now_v7()));
+            now + TimeDelta::seconds(1),
+        );
         dead_jobs.insert(&first).await.expect("insert");
         dead_jobs.insert(&again).await.expect("insert again");
 

@@ -61,19 +61,6 @@ pub trait JobQueue: Send + Sync {
     /// tell, such as SQS, removes it if it can and returns `true`.
     async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError>;
 
-    /// Saves a death before completing its claim. Returns false without
-    /// writing if the queue knows the claim has been displaced. Queues that
-    /// can fence the write must keep the claim check and the save together.
-    async fn keep_dead(
-        &self,
-        _claim: &ClaimedJob,
-        record: &DeadJob,
-        dead: &dyn DeadJobRepository,
-    ) -> Result<bool, AppError> {
-        dead.insert(record).await?;
-        Ok(true)
-    }
-
     /// Gives the job back, due again at `run_at`, with the `error` of the
     /// try that failed and the tries made so far. A worker that knows its
     /// kind has tried it, so it forgets when it was passed over.

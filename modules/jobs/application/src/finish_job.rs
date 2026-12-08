@@ -111,9 +111,7 @@ pub(crate) async fn bury(
     // Kept before it leaves the queue: if taking it out fails, it is
     // claimed and dies again, but it is never lost.
     let record = DeadJob::new(job.job(), tries, error, now);
-    if !queue.keep_dead(job, &record, dead).await? {
-        return Ok(());
-    }
+    dead.insert(&record).await?;
     if !queue.complete(job).await? {
         // Only this death: if the other claim's try killed the job too, it
         // kept a dead job of its own in place of this one, which stays.
@@ -262,34 +260,6 @@ mod tests {
         assert_eq!(dead[0].attempts, 1);
         assert_eq!(dead[0].error, "files.not_found: no file has that id");
         assert_eq!(dead[0].payload, r#""files/1""#);
-    }
-
-    #[tokio::test]
-    async fn a_displaced_worker_finishing_last_leaves_the_other_workers_death() {
-        let jobs = Jobs::new();
-        enqueue(&jobs, at(0)).await;
-        let original = jobs.at(at(0)).claim_jobs.execute(1).await.unwrap();
-        let current = jobs.at(at(10_000)).claim_jobs.execute(1).await.unwrap();
-        let finish = jobs.at(at(10_001)).finish_job;
-
-        finish
-            .execute(
-                &current[0],
-                Err(AppError::not_found("files.gone", "B failed")),
-            )
-            .await
-            .unwrap();
-        finish
-            .execute(
-                &original[0],
-                Err(AppError::not_found("files.gone", "A failed")),
-            )
-            .await
-            .unwrap();
-
-        let deaths = jobs.dead_jobs().await;
-        assert_eq!(deaths.len(), 1);
-        assert_eq!(deaths[0].error, "files.gone: B failed");
     }
 
     #[tokio::test]

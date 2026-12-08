@@ -141,17 +141,6 @@ impl JobQueue for PgJobQueue {
         Ok(removed.rows_affected() == 1)
     }
 
-    async fn keep_dead(
-        &self,
-        claim: &ClaimedJob,
-        record: &DeadJob,
-        _dead: &dyn DeadJobRepository,
-    ) -> Result<bool, AppError> {
-        // The Postgres queue and dead store share the jobs database. Lock
-        // the matching queue row until the dead record has been written.
-        insert_death(&self.db, record, Some(lease(claim)?)).await
-    }
-
     async fn retry(
         &self,
         job: &ClaimedJob,
@@ -214,7 +203,7 @@ impl PgDeadJobRepository {
 
 macro_rules! dead_columns {
     () => {
-        "id, kind, payload, attempts, enqueued_at, died_at, error, trace, death_id"
+        "id, kind, payload, attempts, enqueued_at, died_at, error, trace"
     };
 }
 
@@ -226,7 +215,6 @@ struct DeadRow {
     attempts: i32,
     enqueued_at: DateTime<Utc>,
     died_at: DateTime<Utc>,
-    death_id: Option<Uuid>,
     error: String,
     trace: Option<String>,
 }
@@ -242,44 +230,32 @@ impl DeadRow {
             self.died_at,
             self.error,
             self.trace,
-        )
-        .with_death_id(self.death_id))
+        ))
     }
-}
-
-async fn insert_death(db: &Database, job: &DeadJob, claim: Option<Uuid>) -> Result<bool, AppError> {
-    let saved = sqlx::query(concat!(
-        "INSERT INTO jobs.dead_jobs (",
-        dead_columns!(),
-        ") SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9
-         WHERE $10::uuid IS NULL OR EXISTS (
-             SELECT 1 FROM jobs.jobs WHERE id = $1 AND lease = $10 FOR UPDATE
-         )
-         ON CONFLICT (id) DO UPDATE SET kind = EXCLUDED.kind, payload = EXCLUDED.payload,
-         attempts = EXCLUDED.attempts, enqueued_at = EXCLUDED.enqueued_at,
-         died_at = EXCLUDED.died_at, error = EXCLUDED.error, trace = EXCLUDED.trace,
-         death_id = EXCLUDED.death_id"
-    ))
-    .bind(job.id().as_uuid())
-    .bind(job.kind())
-    .bind(job.payload())
-    .bind(column(job.attempts())?)
-    .bind(job.enqueued_at())
-    .bind(job.died_at())
-    .bind(job.error())
-    .bind(job.trace())
-    .bind(job.death_id())
-    .bind(claim)
-    .execute(db.writer())
-    .await
-    .map_err(AppError::internal)?;
-    Ok(saved.rows_affected() == 1)
 }
 
 #[async_trait]
 impl DeadJobRepository for PgDeadJobRepository {
     async fn insert(&self, job: &DeadJob) -> Result<(), AppError> {
-        insert_death(&self.db, job, None).await?;
+        sqlx::query(concat!(
+            "INSERT INTO jobs.dead_jobs (",
+            dead_columns!(),
+            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+             ON CONFLICT (id) DO UPDATE SET kind = EXCLUDED.kind, payload = EXCLUDED.payload, \
+             attempts = EXCLUDED.attempts, enqueued_at = EXCLUDED.enqueued_at, \
+             died_at = EXCLUDED.died_at, error = EXCLUDED.error, trace = EXCLUDED.trace"
+        ))
+        .bind(job.id().as_uuid())
+        .bind(job.kind())
+        .bind(job.payload())
+        .bind(column(job.attempts())?)
+        .bind(job.enqueued_at())
+        .bind(job.died_at())
+        .bind(job.error())
+        .bind(job.trace())
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
         Ok(())
     }
 
@@ -328,10 +304,11 @@ impl DeadJobRepository for PgDeadJobRepository {
     }
 
     async fn forget(&self, job: &DeadJob) -> Result<bool, AppError> {
-        let deleted = sqlx::query("DELETE FROM jobs.dead_jobs WHERE id = $1 AND died_at = $2 AND death_id IS NOT DISTINCT FROM $3")
+        // When it died says which death it is: a job that died again since
+        // was kept with a later time, in place of this one.
+        let deleted = sqlx::query("DELETE FROM jobs.dead_jobs WHERE id = $1 AND died_at = $2")
             .bind(job.id().as_uuid())
             .bind(job.died_at())
-            .bind(job.death_id())
             .execute(self.db.writer())
             .await
             .map_err(AppError::internal)?;
@@ -340,10 +317,9 @@ impl DeadJobRepository for PgDeadJobRepository {
 
     async fn forget_retried(&self, job: &DeadJob, change: &Change) -> Result<bool, AppError> {
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
-        let deleted = sqlx::query("DELETE FROM jobs.dead_jobs WHERE id = $1 AND died_at = $2 AND death_id IS NOT DISTINCT FROM $3")
+        let deleted = sqlx::query("DELETE FROM jobs.dead_jobs WHERE id = $1 AND died_at = $2")
             .bind(job.id().as_uuid())
             .bind(job.died_at())
-            .bind(job.death_id())
             .execute(&mut *tx)
             .await
             .map_err(AppError::internal)?;
