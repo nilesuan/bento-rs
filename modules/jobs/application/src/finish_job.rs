@@ -52,9 +52,8 @@ impl FinishJob {
     ///   [`retry_delay`], while its kind allows more tries;
     /// - any other error, or one on the last try, keeps it as a dead job.
     ///
-    /// If the job is no longer the claim's, because its lease has run out and
-    /// another worker has claimed it since, or because an admin has retried
-    /// it, this changes nothing.
+    /// If the claim's lease has run out and another worker has claimed the
+    /// job since, this changes nothing.
     pub async fn execute(
         &self,
         claim: &Claim,
@@ -95,11 +94,9 @@ impl FinishJob {
 }
 
 /// Keeps `job` as a dead job, dead at `now` after `tries` tries because of
-/// `error`, then takes it out of the queue. If the job is no longer this
-/// claim's, because its lease ran out and another claim holds it, or because
-/// an admin retried the dead job in between and so queued it again, the dead
-/// job is forgotten again: the job is not dead, and its next try decides
-/// what becomes of it.
+/// `error`, then takes it out of the queue. If its lease has run out and
+/// another claim holds it, the dead job is forgotten again: the job is not
+/// dead, and the other claim's try decides what becomes of it.
 pub(crate) async fn bury(
     queue: &dyn JobQueue,
     dead: &dyn DeadJobRepository,
@@ -116,9 +113,7 @@ pub(crate) async fn bury(
         // Only this death: if the other claim's try killed the job too, it
         // kept a dead job of its own in place of this one, which stays.
         dead.forget(&record).await?;
-        tracing::warn!(
-            "the job left this claim before it died: its lease ran out, or an admin retried it"
-        );
+        tracing::warn!("the job's lease ran out before it died; another worker holds it");
     }
     Ok(())
 }

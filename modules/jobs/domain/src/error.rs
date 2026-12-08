@@ -23,6 +23,14 @@ pub enum JobsError {
          that does, or delete the dead job"
     )]
     KindNotDeclared(String),
+    /// An admin retried a dead job that the queue still holds: its worker
+    /// has yet to take it out, or an earlier retry queued it. The retry
+    /// changed nothing.
+    #[error(
+        "the queue still holds the job: its worker has yet to take it out, or an earlier retry \
+         queued it. Nothing changed; retry in a moment"
+    )]
+    StillQueued,
 }
 
 /// Where the module's error codes are defined. Codes are part of the API:
@@ -37,6 +45,7 @@ impl From<JobsError> for AppError {
             JobsError::KindNotDeclared(_) => {
                 AppError::conflict("jobs.kind_not_declared", err.to_string())
             }
+            JobsError::StillQueued => AppError::conflict("jobs.still_queued", err.to_string()),
         }
     }
 }

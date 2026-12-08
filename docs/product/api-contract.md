@@ -204,7 +204,7 @@ Each rollout set saves a record of who set it and when, in the same transaction 
 |---|---|---|---|---|
 | `GET /jobs/dead?kind` | `deadJobs` | `jobs:ListDeadJobs` | 200 page | — |
 | `GET /jobs/dead/{id}` | `deadJob` | `jobs:GetDeadJob`; hidden | 200 | 404 `jobs.not_found` |
-| `POST /jobs/dead/{id}/retry` | `retryDeadJob` | `jobs:RetryDeadJob`; readers 403 | 202 | 404 `jobs.not_found` |
+| `POST /jobs/dead/{id}/retry` | `retryDeadJob` | `jobs:RetryDeadJob`; readers 403 | 202 | 404 `jobs.not_found`; 409 `jobs.kind_not_declared`, `jobs.still_queued` |
 | `DELETE /jobs/dead/{id}` | `deleteDeadJob` | `jobs:DeleteDeadJob`; readers 403 | 204 | 404 `jobs.not_found` |
 
 Each retry and each deletion saves a record of who did it, and when, with the forgetting of the dead job ([ADR 0049](../adr/0049-record-every-admin-action.md)). Admins read them in [the one list](#audit), at `GET /audit/changes`, as `jobs:RetryDeadJob` and `jobs:DeleteDeadJob` on `urn:bento::jobs:dead-job/<id>`. A record holds neither the payload nor the error.

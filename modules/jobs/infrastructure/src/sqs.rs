@@ -158,9 +158,11 @@ impl SqsJobQueue {
 
 #[async_trait]
 impl JobQueue for SqsJobQueue {
-    async fn push(&self, job: &QueuedJob) -> Result<(), AppError> {
+    async fn push(&self, job: &QueuedJob) -> Result<bool, AppError> {
+        // A message each time, whatever else carries the job's id.
         self.send(&Body::of(job, job.run_at(), job.last_error()))
-            .await
+            .await?;
+        Ok(true)
     }
 
     async fn claim(
