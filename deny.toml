@@ -1,0 +1,50 @@
+# What `cargo deny --locked check` checks, in the Dependencies job of
+# .github/workflows/commit.yml (ADR 0056): every crate that cargo resolves
+# for the workspace, for every platform, with every feature and the
+# dev-dependencies. Never pass --exclude-unpublished: every workspace crate
+# is `publish = false`, so it would leave nothing to check.
+
+[graph]
+# The `testing` features too, which the tests build.
+all-features = true
+
+[advisories]
+# RustSec's database, fetched at each run. A vulnerability fails, whatever
+# its severity. So does a yanked version, and an unmaintained crate that a
+# workspace crate depends on itself.
+unmaintained = "workspace"
+yanked = "deny"
+# An ignore needs the maintainer's agreement, its reason, and the date it
+# ends, as an ignore of the image scan does (.github/AGENTS.md). Once that
+# date passes, the advisory fails the check again.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, and the workspace uses it throughout. Agreed by the maintainer on 2026-12-09, until #CHRONO replaces it, and at the latest until 2027-03-09.", expiry = "2027-03-09" },
+]
+
+[licenses]
+# The licences that the crates use today. Any other fails, so a crate under
+# a new licence waits for the maintainer's review.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+# A crate in more than one version is reported, and does not fail: many are
+# today, through crates that this workspace does not control.
+multiple-versions = "warn"
+
+[sources]
+# Only crates.io: a crate from another registry, or from a git repository,
+# fails.
+unknown-registry = "deny"
+unknown-git = "deny"

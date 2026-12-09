@@ -2,9 +2,10 @@ name: Commit
 
 # The checks that need no service, on each push to a branch other than
 # main: format and lint, the tests that need no service, the migrations,
-# unused dependencies, the workflows and the docs. A pull request adds the
-# tests that need a service (pull-request.yml), and a push to main runs
-# both, on everything (ci.yml). ADR 0045.
+# unused dependencies, the dependencies' advisories and licences, the
+# workflows and the docs. A pull request adds the tests that need a service
+# (pull-request.yml), and a push to main runs both, on everything (ci.yml).
+# ADR 0045.
 #
 # A pull request from a fork pushes no branch here, so these checks do not
 # run for it, and branch protection waits for them. Push its commits to a
@@ -202,6 +203,30 @@ jobs:
       # The binary itself: `cargo machete` would install the toolchain of
       # rust-toolchain.toml first, which it does not need.
       - run: cargo-machete
+
+  # Every crate that cargo resolves for the workspace, on every platform:
+  # RustSec's advisories, licences, duplicates and sources, as deny.toml
+  # says (ADR 0056). A branch that changes only docs skips it. Each push to
+  # main runs it, so an advisory published since the last one fails there.
+  dependencies:
+    name: Dependencies
+    needs: changes
+    if: needs.changes.outputs.packages != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # cargo-deny reads the crate graph with `cargo metadata`.
+      - uses: dtolnay/rust-toolchain@stable
+      # The release's binary, checked against the hash the action's
+      # manifest holds for that version, and nothing else: no build from
+      # source, and no other download, if the manifest lacks it.
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-deny@0.22.3
+          fallback: none
+      - run: cargo deny --locked check
 
   # actionlint, and shellcheck on each `run:` script, which its image holds.
   # The image is pinned by digest (ADR 0030); its settings are in

@@ -12,9 +12,11 @@
 //! package's tests affects that package alone.
 //!
 //! Files that every build reads, such as `Cargo.lock` or the CI workflow,
-//! affect every package. Files outside every package, such as the docs,
-//! affect none. Whenever a package is affected, so is `xtask`, whose
-//! architecture test reads every package's manifest and migrations.
+//! affect every package, and so does `deny.toml`, which the Dependencies job
+//! checks every package's dependencies against. Files outside every package,
+//! such as the docs, affect none. Whenever a package is affected, so is
+//! `xtask`, whose architecture test reads every package's manifest and
+//! migrations.
 //!
 //! The Docker image, and the build on the minimum Rust version, are checked
 //! again when the dependencies or the toolchain change: `Cargo.lock`, the
@@ -35,8 +37,10 @@ use crate::{
     metadata::{Metadata, cargo_metadata},
 };
 
-/// Files that every build reads: a change to one affects every package. An
-/// entry that ends in `/` stands for everything in that directory.
+/// Files that every build reads, and `deny.toml`, which the Dependencies job
+/// checks every package's dependencies against: a change to one affects
+/// every package. An entry that ends in `/` stands for everything in that
+/// directory.
 const EVERYTHING: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
@@ -48,6 +52,7 @@ const EVERYTHING: &[&str] = &[
     "rustfmt.toml",
     ".rustfmt.toml",
     ".github/workflows/",
+    "deny.toml",
 ];
 
 /// A package's manifest, which names its dependencies: a change to one is
@@ -575,6 +580,15 @@ mod tests {
             assert!(affected.image, "{path}");
             assert!(affected.msrv, "{path}");
         }
+    }
+
+    #[test]
+    fn the_dependency_checks_settings_affect_everything() {
+        // deny.toml belongs to no package, but it decides which of every
+        // package's dependencies the Dependencies job lets through.
+        let affected = changing(&["deny.toml"]);
+        assert!(affected.everything);
+        assert_eq!(affected.packages.len(), workspace().len());
     }
 
     #[test]
