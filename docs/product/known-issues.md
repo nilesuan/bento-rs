@@ -155,7 +155,7 @@ KI-04 is fixed by #32: sent and failed emails keep no body. What follows is abou
   - wait, with `main` and every pull request that builds the image failing until distroless publishes the fix, as [ADR 0030](../adr/0030-pin-scan-and-sign-the-image.md) and [ADR 0035](../adr/0035-image-without-openssl.md) foresee for glibc;
   - ignore the two in CI's scan alone, for a limited time;
   - move to another base image, which ADR 0035 weighed and set aside.
-- **Mitigation and monitoring:** each ignore names libc6's version, so it stops matching once the image holds another. Dependabot proposes the base image's new digest weekly, 3 days after it is published.
+- **Mitigation and monitoring:** each ignore names libc6's version, so it stops matching once the image holds another. Dependabot checks the `nonroot` tag's digest weekly, and should propose a new one at its first check after distroless publishes it. The 3-day cooldown in [`dependabot.yml`](../../.github/dependabot.yml) does not delay it: Dependabot's run on `ce0be9a`, [47574512211](https://github.com/nilesuan/bento-rs/actions/runs/47574512211), logged at 22:02Z on 2026-12-05 `No verified registry publication date source for gcr.io; skipping cooldown for distroless/base-nossl-debian13:nonroot`.
 - **Proposed decision:** ignore the two in CI's scan, until the Dockerfile pins a base image with the fix, and at the latest until 2026-12-23.
 - **Actual authorized decision and date:** as proposed, agreed by the maintainer on 2026-12-09.
 - **Review or expiry:** 2026-12-23, or as soon as the base image holds the fix, whichever comes first. Keeping the ignores past that date needs the maintainer's agreement again.
