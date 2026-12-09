@@ -171,7 +171,7 @@ The query takes `actor` (a UUID), `principal` (a UUID) and `resource` (a URN, ma
 | `POST /orders` | `placeOrder` | Signed in; `orders:PlaceOrder` (own) | 201 | 422 `orders.invalid_total`, `orders.total_too_large`, `orders.unknown_customer` |
 | `GET /orders?customerId` | `orders` | `orders:ListOrders` (own, support) | 200 page | — |
 | `GET /orders/{id}` | `order` | `orders:GetOrder` (own, support); hidden | 200 | 404 `orders.not_found` |
-| `POST /orders/{id}/cancel` | `cancelOrder` | `orders:CancelOrder` (own); readers 403 | 200 | 404 `orders.not_found`; 409 `orders.already_cancelled` |
+| `POST /orders/{id}/cancel` | `cancelOrder` | `orders:CancelOrder` (own); readers 403 | 200 | 404 `orders.not_found`; 409 `orders.already_cancelled`, `orders.changed_concurrently` |
 | `POST /orders/{id}/reorder` | `reorder` | Feature `orders:Reorder`; `orders:GetOrder`, `orders:PlaceOrder` (own) | 201 | 404 `feature.unavailable` while it is off |
 
 ### Files
@@ -273,7 +273,7 @@ No rate limits beyond the attempts above, which fixed [KI-02](known-issues.md). 
 No route reads an `Idempotency-Key` header.
 
 - **Safe to repeat:** every `GET` and GraphQL query; `PUT` of a policy, role or rollout; attach, detach, assign, revoke, revoking a client secret, and sign-out (204 again; a repeated access change or revocation records nothing, but a repeated `PUT` of a policy, role or group records each time); sign-in (another session), and the token endpoint (another access token); resending verification and requesting a password reset (maybe another email). Each repeat of these four counts against their [limits](#limits), as a repeated sign-up does.
-- **Safe, with another answer:** a second delete of a policy, role, file, service account, user or dead job, or retry of a dead job, gets 404, a second creation of a service account 409 `identity.service_account_name_taken`, and a second cancel 409 `orders.already_cancelled`. Either means it was done.
+- **Safe, with another answer:** a second delete of a policy, role, file, service account, user or dead job, or retry of a dead job, gets 404, a second creation of a service account 409 `identity.service_account_name_taken`. These answers mean the operation was already done. A second cancel returns 409 `orders.already_cancelled` if the caller may still cancel the order in its cancelled state. If the caller may still read it but may no longer cancel it, the response is 403 `authorization.denied`. Once all instances of the previous release have been replaced, if two initially authorised requests try to cancel the same placed order, one succeeds with 200 and the other gets the same answer as a second cancel after its policy is checked again.
 - **Not safe:** verifying an email or resetting a password (422 `identity.invalid_link`: sign in to find out; a reset saves the password and ends every session in one transaction, so if the new password signs in, the reset is complete); refreshing (a reuse revokes the session: refresh once at a time); sign-up (409: sign in instead); placing an order, reordering and uploading; creating a client secret (another secret: list first, and revoke the one that was not stored). Lists may lag behind writes, so an item missing from one does not prove that the write failed: list again once longer than the replicas lag has passed, and only then send the write again.
 - After a 500 or the timeout's 503, a write may have taken effect: the timeout does not undo what was committed.
 
@@ -319,6 +319,7 @@ No route reads an `Idempotency-Key` header.
 | 400 or 401 from `/auth/token`: `invalid_request`, `unsupported_grant_type`, `invalid_scope`, `invalid_client` | OAuth's errors ([service accounts](#service-accounts)) | Fix the request; for `invalid_client`, check the stored secret and alert a person | Never unchanged |
 | 409 `orders.already_cancelled`, `access.built_in_*`, `access.policy_in_use` | The state forbids the change | Read it. Detach a policy before deleting it; built-ins cannot change | After the state changes |
 | 409 `access.changed_concurrently` | Another request created a role, a policy or a group of the same name at the same moment | Try again: the `PUT` then updates it | At once |
+| 409 `orders.changed_concurrently` | Other requests changed the order while this one tried twice to cancel it. A cancel that loses a race tries once more by itself, so this is rare | Read the order, and cancel it again if it is still placed | At once |
 | 500 `internal`, or `server_error` from `/auth/token`; 503 `request.timeout` | A bug or an outage, logged with its cause; or the timeout. The limited identity flows also answer 500 while their counts cannot be had | Repeat a read with backoff; check before repeating a write | With backoff |
 
 `identity.invalid_token` (401) never reaches clients, and nor does `identity.invalid_client`: the token endpoint answers OAuth's `invalid_client` in its place.
