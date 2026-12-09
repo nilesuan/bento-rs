@@ -377,7 +377,8 @@ pub fn redis_connection(url: &str) -> Result<ConnectionManager, RedisError> {
     ConnectionManager::new_lazy_with_config(redis::Client::open(url)?, config)
 }
 
-/// A cheap round trip, used by the readiness probe.
+/// A cheap round trip. `Resources::check_caches` sends it to each cache
+/// server once, as `bento serve` starts. Readiness leaves caches out.
 pub async fn ping_redis(connection: &ConnectionManager) -> Result<(), RedisError> {
     redis::cmd("PING")
         .query_async::<String>(&mut connection.clone())

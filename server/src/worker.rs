@@ -30,9 +30,9 @@ pub fn notification_heartbeat() -> Heartbeat {
 /// `heartbeat` each time round. Then it sends the email in hand, gives the
 /// rest of its batch back to the outbox, due at once, within
 /// `DeliverDueNotifications::RETURN_TIMEOUT`, and returns: it waits for one
-/// send at most, not for a batch. `bento serve` runs it beside the HTTP
-/// server. Each instance runs one; leases in the outbox keep them from
-/// sending the same notification twice.
+/// send at most, not for a batch. `bento work` runs it, and so does
+/// `bento serve` while `APP_RUN_WORKERS` is true. Each instance runs one;
+/// leases in the outbox keep them from sending the same notification twice.
 pub async fn deliver_notifications(
     deliver: DeliverDueNotifications,
     mut shutdown: watch::Receiver<bool>,
