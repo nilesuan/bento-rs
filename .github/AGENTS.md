@@ -21,4 +21,5 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 - **Never put an event's text in `run:` with `${{ … }}`.** A title or a branch name becomes code there. Pass it through `env:`, and quote it. Never run a pull request's code from `pull_request_target`.
 - **Never push a fork's commits to a branch here unless the maintainer asks.** The push runs their workflows, as they define them, with this repository's secrets.
 - **Never lower the image scan's cutoff, or ignore a finding, to pass.** Update the base image or the crate. An ignore needs the maintainer's agreement, and its reason written beside it.
+- **Never dismiss a CodeQL alert to pass.** The `main` ruleset holds a pull request while CodeQL reports on it an alert of high or critical security severity, or one of error severity. The rule does not apply to Dependabot pull requests analyzed by default setup. Fix the code. A dismissal needs the maintainer's agreement, and its reason in the alert's comment.
 - **The issue and pull request templates** ask for what a reviewer and an agent need. Keep their fields.
