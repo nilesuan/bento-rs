@@ -25,7 +25,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0002](0002-layers-as-crates.md) | Clean-architecture layers are crates, and a test enforces the rule | accepted |
 | [0003](0003-modules-communicate-through-contracts.md) | Modules communicate through contracts and consumer-owned ports | superseded by 0014 |
 | [0004](0004-rest-and-graphql-share-use-cases.md) | REST and GraphQL are thin adapters over the same use cases | accepted |
-| [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted; amended by 0027 and 0028 |
+| [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted; amended by 0027, 0028 and 0055 |
 | [0006](0006-one-error-model.md) | One error model with stable codes | accepted; extended by 0011 and 0038, amended by 0034 |
 | [0007](0007-ai-first-repository.md) | An AI-first repository | accepted; amended by 0031 |
 | [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0026, 0038 and 0039 |
@@ -75,3 +75,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0052](0052-record-an-account-the-erasure-job-deletes-as-the-admins-deletion.md) | Record an account that the erasure job deletes as the deletion of whoever asked for it | accepted |
 | [0053](0053-reach-only-the-services-a-command-uses.md) | Reach, as each command starts, only the services it uses | accepted |
 | [0054](0054-record-what-someone-does-to-another-users-data.md) | Record what someone does to another user's data | accepted |
+| [0055](0055-a-build-script-watches-the-migrations.md) | Give each module with migrations a build script that watches them | accepted |

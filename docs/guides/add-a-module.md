@@ -61,6 +61,8 @@ create-schemas = ["billing"]
 table-name = "billing._sqlx_migrations"
 ```
 
+Keep the copied `build.rs`. `sqlx::migrate!` embeds the migrations, and the settings in `sqlx.toml`, as the crate compiles, and the script has Cargo compile it again when a migration is added or `sqlx.toml` changes. Without it, an incremental build can leave a new migration out of the binary, without a word. `cargo xtask architecture` checks that every module with migrations has it ([ADR 0055](../adr/0055-a-build-script-watches-the-migrations.md)).
+
 Delete the copied migrations and write the first one with a fresh timestamp:
 
 ```sh
@@ -140,7 +142,7 @@ If another module will need billing, add `modules/billing/contracts` (start from
 Add end-to-end tests for the new routes, for example `server/tests/api/billing.rs` registered in `server/tests/api/main.rs`. Sign users up with `app.sign_up(...)`, call the routes with `get_as` and `post_as`, and cover each kind of caller: the owner, someone a policy allows (`app.user_with_role(...)`), another user, and an anonymous caller. Then:
 
 ```sh
-cargo xtask architecture                                  # layer rules, migration names, sqlx.toml
+cargo xtask architecture                                  # layer rules, migration names, sqlx.toml, build.rs
 cargo xtask migrations                                    # the new migrations keep a running release working
 UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema # accept the new GraphQL fields
 cargo fmt --all
