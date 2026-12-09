@@ -203,7 +203,7 @@ sentry = { version = "0.49.6", default-features = false, features = [
     "rustls",
     "tracing",
 ] }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_urlencoded = "0.7.1"
 sha2 = "0.11.3"
