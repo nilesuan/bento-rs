@@ -13,6 +13,20 @@ pub enum OrderError {
     AlreadyCancelled,
     #[error("order not found")]
     NotFound,
+    /// Another request changed the order between this one's read and its
+    /// write: the stored order no longer has the status this one read.
+    #[error("another request changed the order at the same moment; try again")]
+    ChangedConcurrently,
+}
+
+const CHANGED_CONCURRENTLY: &str = "orders.changed_concurrently";
+
+impl OrderError {
+    /// Whether `error`, from [`OrderRepository::update`](crate::OrderRepository::update),
+    /// says that another request changed the order since it was read.
+    pub fn is_changed_concurrently(error: &AppError) -> bool {
+        error.code() == CHANGED_CONCURRENTLY
+    }
 }
 
 /// Where the module's error codes are defined. Codes are part of the API:
@@ -26,6 +40,7 @@ impl From<OrderError> for AppError {
             OrderError::UnknownCustomer => AppError::validation("orders.unknown_customer", message),
             OrderError::AlreadyCancelled => AppError::conflict("orders.already_cancelled", message),
             OrderError::NotFound => AppError::not_found("orders.not_found", message),
+            OrderError::ChangedConcurrently => AppError::conflict(CHANGED_CONCURRENTLY, message),
         }
     }
 }

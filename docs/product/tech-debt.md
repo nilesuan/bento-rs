@@ -46,7 +46,7 @@ DEBT-09's list, each checked against the code:
 - `orders-infrastructure`'s package description names "the users-backed customer directory", which is a bridge in `server`.
 - `EmailAddress` says "at most 254 characters", and counts bytes.
 - The invalid role name message leaves out the limit of 63 bytes.
-- The example's `CancelOrder` reads and then writes without a condition, so two cancels at once both succeed. Issue #54 fixes it apart from the rest, since it is a defect in behaviour, not in words.
+- The example's `CancelOrder` read and then wrote without a condition, so two cancels at once both succeeded. **Fixed by #108** (issue #54), apart from the rest, since it was a defect in behaviour, not in words: the order is saved only if it still has the status it was read with, and the cancel that loses the race answers `orders.already_cancelled`.
 - ADR 0005 names `server::migrators()`, now `server::migrations()`, and ADR 0006 lists six error kinds of today's eight. Accepted ADRs stay as written.
 - Comments in the orders and access migrations, written before the bridges, say each module checks users through the users contract. Each now asks a port of its own, which a bridge in `server` answers with that contract. They stay too: editing a merged migration changes its checksum, and sqlx then refuses to run.
 

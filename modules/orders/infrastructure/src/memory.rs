@@ -2,7 +2,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use async_trait::async_trait;
 use kernel::{AppError, Page, PageRequest};
-use orders_domain::{CustomerId, Order, OrderError, OrderId, OrderRepository};
+use orders_domain::{CustomerId, Order, OrderError, OrderId, OrderRepository, OrderStatus};
 
 /// [`OrderRepository`] kept in memory, for tests and for running the server
 /// without a database. Behaves like [`PgOrderRepository`](crate::PgOrderRepository).
@@ -19,12 +19,17 @@ impl OrderRepository for InMemoryOrderRepository {
         Ok(())
     }
 
-    async fn update(&self, order: &Order) -> Result<(), AppError> {
+    async fn update(&self, order: &Order, read: OrderStatus) -> Result<(), AppError> {
+        // Compared and replaced under one lock, as Postgres does in one
+        // statement.
         let mut orders = self.orders.write().unwrap_or_else(PoisonError::into_inner);
         let stored = orders
             .iter_mut()
             .find(|stored| stored.id() == order.id())
             .ok_or(OrderError::NotFound)?;
+        if stored.status() != read {
+            return Err(OrderError::ChangedConcurrently.into());
+        }
         *stored = order.clone();
         Ok(())
     }

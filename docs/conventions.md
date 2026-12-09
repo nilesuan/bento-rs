@@ -36,6 +36,7 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 - Time comes from the injected `Clock`; never call `Utc::now()` in domain or application code.
 - Money is an integer number of cents (`i64`).
 - State changes are methods that enforce their rules and return a domain error when they don't hold (`Order::cancel`).
+- A change decided on what was read is saved only if the row still holds what was read, so that it never overwrites a change made since. The port's write takes what was read, and fails with `<module>.changed_concurrently` when it no longer holds; the use case then decides once more, from a new read. `CancelOrder` passes `OrderRepository::update` the status it read, so of two cancels at once, the second answers `orders.already_cancelled`.
 
 ## Authorization
 

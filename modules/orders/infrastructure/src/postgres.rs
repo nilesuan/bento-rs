@@ -79,19 +79,38 @@ impl OrderRepository for PgOrderRepository {
         Ok(())
     }
 
-    async fn update(&self, order: &Order) -> Result<(), AppError> {
-        let result =
-            sqlx::query("UPDATE orders.orders SET status = $2, cancelled_at = $3 WHERE id = $1")
-                .bind(order.id().as_uuid())
-                .bind(status_column(order.status()))
-                .bind(order.cancelled_at())
-                .execute(self.db.writer())
-                .await
-                .map_err(AppError::internal)?;
-        if result.rows_affected() == 0 {
-            return Err(OrderError::NotFound.into());
+    async fn update(&self, order: &Order, read: OrderStatus) -> Result<(), AppError> {
+        // Only while the row still has the status that was read: of two
+        // writes decided on the same read, the second changes nothing.
+        let result = sqlx::query(
+            "UPDATE orders.orders SET status = $2, cancelled_at = $3 \
+             WHERE id = $1 AND status = $4",
+        )
+        .bind(order.id().as_uuid())
+        .bind(status_column(order.status()))
+        .bind(order.cancelled_at())
+        .bind(status_column(read))
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        if result.rows_affected() > 0 {
+            return Ok(());
         }
-        Ok(())
+        // Nothing changed: the order is missing, or its status is no longer
+        // the one that was read.
+        let exists = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM orders.orders WHERE id = $1)",
+        )
+        .bind(order.id().as_uuid())
+        .fetch_one(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Err(if exists {
+            OrderError::ChangedConcurrently
+        } else {
+            OrderError::NotFound
+        }
+        .into())
     }
 
     async fn find_by_id(&self, id: OrderId) -> Result<Option<Order>, AppError> {

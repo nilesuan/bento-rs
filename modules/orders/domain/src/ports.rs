@@ -1,16 +1,21 @@
 use async_trait::async_trait;
 use kernel::{AppError, Page, PageRequest};
 
-use crate::{CustomerId, Order, OrderId};
+use crate::{CustomerId, Order, OrderId, OrderStatus};
 
 /// Where orders are kept. Implemented in `orders-infrastructure`.
 #[async_trait]
 pub trait OrderRepository: Send + Sync {
     async fn insert(&self, order: &Order) -> Result<(), AppError>;
 
-    /// Saves the changes to an existing order. Fails with
-    /// [`OrderError::NotFound`](crate::OrderError::NotFound) if it does not exist.
-    async fn update(&self, order: &Order) -> Result<(), AppError>;
+    /// Saves the changes to an existing order, which was read with the
+    /// status `read`, only if the stored order still has it. Fails with
+    /// [`OrderError::NotFound`](crate::OrderError::NotFound) if it does not
+    /// exist, and with
+    /// [`OrderError::ChangedConcurrently`](crate::OrderError::ChangedConcurrently),
+    /// saving nothing, if another request changed its status since: a change
+    /// decided on what was read never overwrites one made since.
+    async fn update(&self, order: &Order, read: OrderStatus) -> Result<(), AppError>;
 
     async fn find_by_id(&self, id: OrderId) -> Result<Option<Order>, AppError>;
 

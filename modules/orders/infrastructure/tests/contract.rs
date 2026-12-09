@@ -30,6 +30,8 @@ mod orders {
             pages_through_a_customers_orders_both_ways,
             a_new_order_does_not_move_the_next_page,
             updating_a_missing_order_is_not_found,
+            an_update_decided_on_an_old_read_changes_nothing,
+            updates_decided_on_one_read_at_once_save_one,
             deleting_a_customers_orders_leaves_the_others,
         ];
 
@@ -63,7 +65,10 @@ mod orders {
         );
 
         placed.cancel(SystemClock.now()).expect("cancel");
-        orders.update(&placed).await.expect("update");
+        orders
+            .update(&placed, OrderStatus::Placed)
+            .await
+            .expect("update");
 
         let stored = orders
             .find_by_id(placed.id())
@@ -192,7 +197,10 @@ mod orders {
             orders.insert(order).await.expect("insert");
         }
         cancelled.cancel(now).expect("cancel");
-        orders.update(&cancelled).await.expect("update");
+        orders
+            .update(&cancelled, OrderStatus::Placed)
+            .await
+            .expect("update");
 
         assert_eq!(orders.delete_by_customer(ada).await.expect("delete"), 2);
         assert_eq!(
@@ -212,11 +220,86 @@ mod orders {
 
     async fn updating_a_missing_order_is_not_found(orders: &dyn OrderRepository) {
         let err = orders
-            .update(&order(customer()))
+            .update(&order(customer()), OrderStatus::Placed)
             .await
             .expect_err("missing order");
 
         assert_eq!(err.code(), "orders.not_found");
+    }
+
+    /// Two requests read the order placed, and each cancels it: the first
+    /// write wins, and the second, decided on a status the order no longer
+    /// has, changes nothing.
+    async fn an_update_decided_on_an_old_read_changes_nothing(orders: &dyn OrderRepository) {
+        let placed = order(customer());
+        orders.insert(&placed).await.expect("insert");
+        let (mut first, mut second) = (placed.clone(), placed.clone());
+        let now = SystemClock.now();
+        first.cancel(now).expect("cancel");
+        second.cancel(now + TimeDelta::seconds(1)).expect("cancel");
+
+        orders
+            .update(&first, OrderStatus::Placed)
+            .await
+            .expect("the first write");
+        let err = orders
+            .update(&second, OrderStatus::Placed)
+            .await
+            .expect_err("the second write");
+
+        assert_eq!(err.code(), "orders.changed_concurrently");
+        assert_eq!(
+            orders.find_by_id(placed.id()).await.expect("find"),
+            Some(first),
+            "the first write stays, with its cancelledAt"
+        );
+    }
+
+    /// Eight requests read the order placed, and cancel it at once, each at
+    /// a time of its own: one write is saved, whichever comes first, and the
+    /// others change nothing. In Postgres, up to five of them, as many as a
+    /// test's pool connects, wait on one another for the row.
+    async fn updates_decided_on_one_read_at_once_save_one(orders: &dyn OrderRepository) {
+        let placed = order(customer());
+        orders.insert(&placed).await.expect("insert");
+        let now = SystemClock.now();
+        let cancelled: Vec<Order> = (0..8)
+            .map(|second| {
+                let mut copy = placed.clone();
+                copy.cancel(now + TimeDelta::seconds(second))
+                    .expect("cancel");
+                copy
+            })
+            .collect();
+        let write = |n: usize| orders.update(&cancelled[n], OrderStatus::Placed);
+
+        let written = tokio::join!(
+            write(0),
+            write(1),
+            write(2),
+            write(3),
+            write(4),
+            write(5),
+            write(6),
+            write(7)
+        );
+
+        let written = [
+            written.0, written.1, written.2, written.3, written.4, written.5, written.6, written.7,
+        ];
+        let mut saved = Vec::new();
+        for (copy, result) in cancelled.iter().zip(&written) {
+            match result {
+                Ok(()) => saved.push(copy.clone()),
+                Err(err) => assert_eq!(err.code(), "orders.changed_concurrently", "{err:?}"),
+            }
+        }
+        assert_eq!(saved.len(), 1, "one write is saved: {written:?}");
+        assert_eq!(
+            orders.find_by_id(placed.id()).await.expect("find"),
+            saved.pop(),
+            "the saved write stays, with its cancelledAt"
+        );
     }
 }
 
