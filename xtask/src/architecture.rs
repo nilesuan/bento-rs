@@ -408,7 +408,7 @@ fn printed_lines(code: &str) -> Vec<String> {
 }
 
 /// Adds to `lines` what is printed from `cursor` to the end of its group,
-/// the groups within included, and returns the cursor at that end.
+/// skipping arguments to other macros, and returns the cursor at that end.
 fn printed_in<'c>(
     mut cursor: syn::buffer::Cursor<'c>,
     lines: &mut Vec<String>,
@@ -418,12 +418,22 @@ fn printed_in<'c>(
             printed_in(inside, lines);
             cursor = after;
         } else if let Some((name, after)) = cursor.ident() {
-            if name == "println"
-                && let Some(text) = first_string(after)
+            if let Some((bang, arguments)) = after.punct()
+                && bang.as_char() == '!'
+                && let Some((arguments, _, _, end)) = arguments.any_group()
+                // Keywords can precede a negated expression, as in `if !{ ... }`.
+                && syn::parse_str::<syn::Ident>(&name.to_string()).is_ok()
             {
-                lines.extend(text.lines().map(str::to_owned));
+                if name == "println" {
+                    if let Some(text) = first_string(arguments) {
+                        lines.extend(text.lines().map(str::to_owned));
+                    }
+                    printed_in(arguments, lines);
+                }
+                cursor = end;
+            } else {
+                cursor = after;
             }
-            cursor = after;
         } else if let Some((_, after)) = cursor.token_tree() {
             cursor = after;
         } else {
@@ -432,14 +442,8 @@ fn printed_in<'c>(
     }
 }
 
-/// The string that a macro's arguments start with, from the cursor at the
-/// `!` after its name.
-fn first_string(cursor: syn::buffer::Cursor<'_>) -> Option<String> {
-    let (bang, after) = cursor.punct()?;
-    if bang.as_char() != '!' {
-        return None;
-    }
-    let (arguments, ..) = after.any_group()?;
+/// The string that a macro's arguments start with.
+fn first_string(arguments: syn::buffer::Cursor<'_>) -> Option<String> {
     match syn::Lit::new(arguments.literal()?.0) {
         syn::Lit::Str(text) => Some(text.value()),
         _ => None,
@@ -658,6 +662,11 @@ mod tests {
         );
         let in_a_block = main(&["if true {", MIGRATIONS, SETTINGS, "}"]);
         assert!(reruns_on_migration_changes(&in_a_block), "{in_a_block}");
+        let in_a_negated_block = main(&["if !{", MIGRATIONS, SETTINGS, "false } {}"]);
+        assert!(
+            reruns_on_migration_changes(&in_a_negated_block),
+            "{in_a_negated_block}"
+        );
 
         let unbalanced = main(&[MIGRATIONS, SETTINGS]).replace('}', "");
         for refused in [
@@ -703,15 +712,20 @@ mod tests {
             "{missing}"
         );
 
-        fixture.write(
-            "modules/billing/infrastructure/build.rs",
-            "fn main() {\n    println!(\"cargo::rerun-if-changed=migrations\");\n}\n",
-        );
-        assert_eq!(
-            check_migrations(&fixture.0),
-            Ok(found),
-            "a script that does not watch sqlx.toml is refused the same way"
-        );
+        for script in [
+            r#"fn main() { println!("cargo::rerun-if-changed=migrations"); }"#,
+            r#"fn main() {
+                println!("cargo::rerun-if-changed=migrations");
+                let _ = stringify!(println!("cargo::rerun-if-changed=sqlx.toml"));
+            }"#,
+        ] {
+            fixture.write("modules/billing/infrastructure/build.rs", script);
+            assert_eq!(
+                check_migrations(&fixture.0),
+                Ok(found.clone()),
+                "a script that does not watch sqlx.toml is refused the same way: {script}"
+            );
+        }
 
         fixture.write(
             "modules/billing/infrastructure/build.rs",
