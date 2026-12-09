@@ -28,9 +28,9 @@ OpenTelemetry's settings are [its standard variables](https://opentelemetry.io/d
 | Variable | Default | |
 | --- | --- | --- |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset: nothing is exported | Where to send: the base URL, to which the SDK adds `/v1/traces`, `/v1/metrics` and `/v1/logs`. Setting it turns on every signal |
-| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `…_METRICS_ENDPOINT`, `…_LOGS_ENDPOINT` | unset | One signal's full URL, used as it is, path included. Setting one turns that signal on |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | unset | One signal's full URL, used as it is, path included. Setting one turns that signal on |
 | `OTEL_EXPORTER_OTLP_HEADERS` | none | Headers for every export, usually the backend's key: `name=value` pairs separated by commas. Write a space in a value as `%20` |
-| `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `…_METRICS_HEADERS`, `…_LOGS_HEADERS` | unset | One signal's headers. They **replace** the shared ones for that signal, so repeat the key |
+| `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_METRICS_HEADERS`, `OTEL_EXPORTER_OTLP_LOGS_HEADERS` | unset | One signal's headers. They **replace** the shared ones for that signal, so repeat the key |
 | `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER`, `OTEL_LOGS_EXPORTER` | `otlp` once an endpoint is set | `none` turns a signal off; `otlp` turns it on, to `http://localhost:4318` if no endpoint is set |
 | `OTEL_SDK_DISABLED` | `false` | `true` turns off every signal |
 | `OTEL_SERVICE_NAME` | `bento` | The service, as backends show it |
@@ -38,6 +38,9 @@ OpenTelemetry's settings are [its standard variables](https://opentelemetry.io/d
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | The only protocol built in: [below](#limits) |
 | `OTEL_EXPORTER_OTLP_COMPRESSION` | none | `gzip`, or `none` |
 | `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | How long an export may take, in milliseconds |
+| `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL`, `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL` | unset | One signal's protocol, checked as the shared one is |
+| `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION`, `OTEL_EXPORTER_OTLP_METRICS_COMPRESSION`, `OTEL_EXPORTER_OTLP_LOGS_COMPRESSION` | unset | One signal's compression, in place of the shared one |
+| `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT`, `OTEL_EXPORTER_OTLP_LOGS_TIMEOUT` | unset | One signal's timeout, in place of the shared one |
 | `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` | `cumulative` | `delta` for the backends that want it: New Relic, Dynatrace, Datadog. Or `lowmemory` |
 | `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | `parentbased_always_on` | Which traces to keep: `parentbased_traceidratio` with `0.1` keeps a tenth of new traces, and follows callers' decisions |
 | `OTEL_PROPAGATORS` | `tracecontext,baggage` | The headers that carry a caller's trace into a request; `none` to ignore them |

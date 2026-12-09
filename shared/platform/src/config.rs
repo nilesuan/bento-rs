@@ -1,5 +1,7 @@
 //! Configuration, read once at startup from environment variables.
-//! `.env.example` lists every variable and its default.
+//! `.env.example` lists the server's own variables, with their defaults but
+//! for those its header names. OpenTelemetry's, `OTEL_*`, are in
+//! docs/guides/observability.md.
 
 use std::{
     collections::BTreeMap,

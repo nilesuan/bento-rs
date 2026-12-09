@@ -75,5 +75,6 @@ ENV APP_HOST=0.0.0.0 \
 EXPOSE 8080
 # `bento` serves the API; `bento migrate` applies migrations and exits;
 # `bento work` runs the workers, and answers its probes on APP_HEALTH_PORT
-# when that is set.
+# when that is set; `bento grant-role`, `bento attach-policy` and
+# `bento detach-policy` change who may do what, and exit.
 ENTRYPOINT ["/usr/local/bin/bento"]
