@@ -96,7 +96,7 @@ The handbook's areas, and what this repository does with each. Every decision is
 | Specialist packs: billing, mobile, data pipelines, AI evaluation | N/A | The template has none of them | A project adds one |
 | Localization | Conditional | Errors and emails are in English; stored names keep any language | A project serves other languages |
 | Supply chain security | Combined | In the [maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop): `Cargo.lock`, Dependabot, push protection, and CI's check of every crate's advisories, licences and sources ([ADR 0056](../adr/0056-check-every-crates-advisories-and-licences.md)) | None |
-| Third-party notices | Missing | No list of the licences of the crates that the binary and the image ship with. Since #NNN, CI checks each crate's licence against those that `deny.toml` allows, but writes no notices ([risks](risks.md), RISK-05) | Before a project distributes the binary or the image |
+| Third-party notices | Missing | No list of the licences of the crates that the binary and the image ship with. Since #115, CI checks each crate's licence against those that `deny.toml` allows, but writes no notices ([risks](risks.md), RISK-05) | Before a project distributes the binary or the image |
 | Configuration and secrets | Combined | [architecture.md](../architecture.md#configuration) and `.env.example` | None |
 | Repository governance | Combined | [Risks](risks.md) (RISK-09) and [AI-assisted delivery](ai-assisted-delivery.md#enforcement-design) | None |
 | Infrastructure design, resilience experiments | N/A for the template | No infrastructure | A project deploys |
