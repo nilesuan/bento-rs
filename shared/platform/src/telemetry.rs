@@ -588,6 +588,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as _;
+
     use opentelemetry::{
         logs::{AnyValue, Severity},
         trace::{SpanKind, Status},
@@ -992,6 +994,45 @@ mod tests {
         };
         let exception = event.exception.last().expect("an exception");
         assert_eq!(exception.value.as_deref(), Some("disk full"));
+    }
+
+    /// A worker logs an internal error's cause as its error, and the whole
+    /// error in `details`. Given the `AppError` itself, Sentry would name
+    /// the issue after the last error of its chain, the `AppError`: every
+    /// internal error would read "internal error".
+    #[test]
+    fn an_internal_errors_cause_names_the_issue() {
+        let err = kernel::AppError::internal(std::io::Error::other("disk full"));
+
+        let events = sentry::test::with_captured_events(|| {
+            with_layers(&Providers::default(), true, || {
+                tracing::error!(
+                    error = err.source().unwrap_or(&err),
+                    details = ?err,
+                    "claiming jobs failed"
+                );
+            });
+        });
+
+        let [event] = events.as_slice() else {
+            panic!("expected one event, got {events:?}");
+        };
+        let exceptions: Vec<_> = event
+            .exception
+            .iter()
+            .map(|exception| exception.value.as_deref())
+            .collect();
+        assert_eq!(exceptions, [Some("disk full")]);
+        let Some(sentry::protocol::Context::Other(fields)) =
+            event.contexts.get("Rust Tracing Fields")
+        else {
+            panic!("no fields: {:?}", event.contexts);
+        };
+        let details = fields["details"].as_str().expect("details, as text");
+        assert!(
+            details.contains("internal") && details.contains("disk full"),
+            "{details}"
+        );
     }
 
     #[test]

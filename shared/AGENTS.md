@@ -8,6 +8,8 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
   - the ports `Authorizer`, `FeatureFlags` and `Jobs`; `UserEraser`, which each module with users' data implements; and `ChangeRecords`, which each module that records changes implements, for the audit module's one list, merged with `PageRequest::merge` ([ADR 0047](../docs/adr/0047-one-list-of-every-modules-changes.md)).
 
   Each of those ports has a fake in `kernel::testing` (`FakeAuthorizer`, `FakeFeatures`, `FakeJobs`, `FakeUserEraser`, `FakeChangeRecords`) for use-case tests: change the fake with the port. What only two modules share is a contract and a bridge instead (rule 3).
+
+  `kernel::testing::TracedErrors` catches the `ERROR` events that a test's thread logs, each with its error values' chains, so that a test can check what an error tracker gets: a worker's error, logged with its cause as the value ([the observability guide](../docs/guides/observability.md#record-your-own)).
 - **`platform`** holds what touches the outside world: configuration, telemetry, databases and caches.
   - A new setting is a field of `Config`, read once at startup. Give it a line and its default in `.env.example`, and a row in the [configuration table](../docs/architecture.md#configuration).
   - A setting that holds a secret shows `<redacted>` in `Debug` (rule 14).
