@@ -225,6 +225,14 @@ mod tests {
     }
 
     #[test]
+    fn a_role_name_has_at_most_63_characters_and_its_refusal_says_so() {
+        assert!(RoleName::parse(&"a".repeat(63)).is_ok());
+        let err = RoleName::parse(&"a".repeat(64)).unwrap_err();
+        assert_eq!(err, AccessError::InvalidRoleName);
+        assert!(err.to_string().contains("1 to 63"), "{err}");
+    }
+
+    #[test]
     fn authenticated_anonymous_and_service_are_implicit() {
         assert!(RoleName::authenticated().is_implicit());
         assert!(RoleName::anonymous().is_implicit());

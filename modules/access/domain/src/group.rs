@@ -146,6 +146,14 @@ mod tests {
     }
 
     #[test]
+    fn a_group_name_has_at_most_63_characters_and_its_refusal_says_so() {
+        assert!(GroupName::parse(&"a".repeat(63)).is_ok());
+        let err = GroupName::parse(&"a".repeat(64)).unwrap_err();
+        assert_eq!(err, AccessError::InvalidGroupName);
+        assert!(err.to_string().contains("1 to 63"), "{err}");
+    }
+
+    #[test]
     fn a_group_keeps_each_role_and_policy_once_in_order() {
         let role = |name| RoleName::parse(name).unwrap();
         let policy = |name| PolicyName::parse(name).unwrap();

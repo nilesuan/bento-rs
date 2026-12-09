@@ -3,9 +3,13 @@ use kernel::AppError;
 /// Everything that can go wrong in the access domain.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AccessError {
-    #[error("role names are lower-case letters, digits and underscores, starting with a letter")]
+    #[error(
+        "role names are 1 to 63 lower-case letters, digits and underscores, starting with a letter"
+    )]
     InvalidRoleName,
-    #[error("group names are lower-case letters, digits and underscores, starting with a letter")]
+    #[error(
+        "group names are 1 to 63 lower-case letters, digits and underscores, starting with a letter"
+    )]
     InvalidGroupName,
     #[error("policy names are 1 to 128 letters, digits and +=,.@_-, and not dots alone")]
     InvalidPolicyName,
