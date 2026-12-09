@@ -11,11 +11,11 @@ use crate::OrderView;
 
 /// Cancels an order. Needs `orders:CancelOrder` on `urn:bento::orders:order/<id>`,
 /// with the order's facts: customers cancel their own through
-/// `OrdersSelfService`. Fails with `orders.already_cancelled` the second
-/// time, even when two cancels come at once: the order is saved only if no
-/// other request changed it since it was read, and the cancel that loses
-/// tries once more, as if it had come just after. It fails with
-/// `orders.changed_concurrently` only if it loses again.
+/// `OrdersSelfService`. A second cancel fails with `orders.already_cancelled`
+/// if the caller can still cancel the order. When two cancels come at once,
+/// the order is saved only if it still has the status that was read. The
+/// cancel that loses reads the order and checks authorization again. It
+/// fails with `orders.changed_concurrently` only if it loses again.
 ///
 /// Someone who may read the order but not cancel it (support staff, with
 /// `OrdersReadOnlyAccess`) is told so (403); to anyone else the order does
@@ -231,6 +231,33 @@ mod tests {
             ],
             "asked again, with the order's facts as they are now"
         );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_that_loses_a_race_can_be_denied_on_retry() {
+        let orders = Arc::new(CancelledMeanwhile::default());
+        let ada = Uuid::now_v7();
+        let order = stored_order(&orders.orders, ada).await;
+        let authorizer = FakeAuthorizer::allowing(|_, request| {
+            request.action() == GET_ORDER
+                || (request.action() == CANCEL_ORDER
+                    && request
+                        .values(authorization::STATUS)
+                        .is_some_and(|status| status == ["PLACED"]))
+        });
+        let cancel = cancel(authorizer, orders.clone());
+
+        let err = cancel
+            .execute(&customer(ada), order.id().as_uuid())
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), "authorization.denied");
+        assert_eq!(err.kind(), kernel::ErrorKind::Forbidden);
+        assert_eq!(orders.reads.load(Ordering::SeqCst), 2, "read again");
+        let stored = orders.orders.find_by_id(order.id()).await.unwrap().unwrap();
+        assert_eq!(stored.status(), OrderStatus::Cancelled);
+        assert_eq!(stored.cancelled_at(), Some(others_time()));
     }
 
     /// Orders that always hold the order placed, and refuse every write as
