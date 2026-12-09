@@ -47,7 +47,17 @@ CI checks in three tiers, one workflow each, and each checks only what a change 
 | [Pull request](../.github/workflows/pull-request.yml) | Each pull request | What the pull request changes; Integration tests; Minimum Rust version; Docker image |
 | [CI](../.github/workflows/ci.yml) | Each push to `main`, and Run workflow (Actions, then CI) on any branch | Both of the others, on everything: every package, every service and every test, the minimum Rust version and the image |
 
-The default branch ruleset requires each check from Commit and Pull request by name but Dependencies, which it is to require once the job has passed on `main` ([ADR 0056](adr/0056-check-every-crates-advisories-and-licences.md)). Require both change detection jobs because a skipped check counts as passed. It also requires CodeQL's results, from code scanning's default setup: a pull request cannot merge while CodeQL reports on it an alert of high or critical security severity, or one of error severity, or while CodeQL is still running on it. The rule does not apply to Dependabot pull requests analyzed by default setup. Commit uses cargo-machete for unused dependencies, cargo-deny for the dependencies' advisories, licences and sources, as [`deny.toml`](../deny.toml) says, actionlint and shellcheck for workflows, and treats Rust documentation warnings as errors, including for private items. Pull request starts only the services the selected integration tests need.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:33b9b838365f8dc1044809149e894cdb1011273599d2fff28e8237541db9c9cd -->
+
+<!-- coderabbit-ai-generated-section:v1:1ae87d8cb8b9d0b4f47b2bb3a0c7cd0fb58a4faf91119a2e67f461f96f073caf -->
+
+The default branch ruleset requires each check from Commit and Pull request by name, Dependencies among them since 2026-12-09 ([ADR 0056](adr/0056-check-every-crates-advisories-and-licences.md)). Require both change detection jobs because a skipped check counts as passed. It also requires CodeQL's results, from code scanning's default setup: a pull request cannot merge while CodeQL reports on it an alert of high or critical security severity, or one of error severity, or while CodeQL is still running on it. The rule does not apply to Dependabot pull requests analyzed by default setup. Commit uses cargo-machete for unused dependencies, cargo-deny for the dependencies' advisories, licences and sources, as [`deny.toml`](../deny.toml) says, actionlint and shellcheck for workflows, and treats Rust documentation warnings as errors, including for private items. Pull request starts only the services the selected integration tests need.
+
+If your branch predates #115, merge `main` into it or rebase it onto `main`. For a branch in this repository, push again: the next Commit run reports the Dependencies check, even if it skips the job because no package is affected. Pushing to a fork does not run Commit in this repository. For a pull request from a fork, a maintainer must read the change, its workflows first, before pushing its commits to a branch here to run Commit ([build and deployment](product/build-and-deployment.md#build-and-verification)).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Each push checks what its branch has changed since it left `main`, so the checks of a pull request's last commit cover the whole pull request. What `cargo xtask affected` chooses, by change:
 
