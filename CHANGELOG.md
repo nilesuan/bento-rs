@@ -236,7 +236,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 <!-- /coderabbit-ai-generated:v1 -->
 
-- **The settings a project's repository needs** (#102). A repository made from a template copies none of the template's settings, so [the new-project guide](docs/guides/new-project.md#7-protect-the-repository) lists them: squash merges only; a ruleset for the default branch that requires a linear history and every CI job by name; a ruleset that lets only admins create, move or delete `v*` tags, since such a tag publishes the image; Dependabot, secret scanning with push protection, and code scanning; and approval to run the workflows of outside contributors. The template's own repository has used them since 2026-12-08.
+- **The settings a project's repository needs** (#102, #105). A repository made from a template copies none of the template's settings, so [the new-project guide](docs/guides/new-project.md#7-protect-the-repository) lists them: squash merges only; a ruleset for the default branch that requires a linear history and every CI job by name; a ruleset that lets only admins create, move or delete `v*` tags, since such a tag publishes the image; Dependabot, secret scanning with push protection, and code scanning, with a rule that holds a pull request on CodeQL's alerts; and approval to run the workflows of outside contributors. The template's own repository has used them since 2026-12-08.
 
   A project made from an earlier commit sets them in its repository's settings. Its code needs no change.
 
