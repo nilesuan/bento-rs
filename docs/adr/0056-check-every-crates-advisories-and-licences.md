@@ -30,6 +30,7 @@ The alternatives were (issue #69):
 
 - A known advisory, a licence not in `allow`, or a crate from outside crates.io fails CI on the push that brings it, before it merges.
 - An advisory published later fails at the next push to `main`, and at the next push to a branch that affects a package. An unchanged `main` learns of it at its next push; meanwhile, Dependabot's alerts cover the advisories that GitHub's database has.
+- So does a crate that its author yanks, until `Cargo.lock` moves off it. serde 1.0.229, yanked on 2026-12-08, failed this check's first run, and #113 moved to 1.0.230.
 - A new crate under one of the 11 licences, even a rare one such as `CDLA-Permissive-2.0`, passes without a review. A new licence needs a pull request that adds it to `allow`, which the maintainer reviews.
 - Projects made from the template copy `deny.toml` and the job, so the allow list becomes theirs.
 - Still not covered:
