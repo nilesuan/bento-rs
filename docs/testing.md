@@ -62,7 +62,7 @@ Each push checks what its branch has changed since it left `main`, so the checks
 | `server`'s code, but its bridges | `server` and `xtask` | The binary | Skipped |
 | `docker-compose.yml`, or a file of `docker/` that no integration lists | Nothing | Every integration, in every crate | Skipped |
 | The root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `clippy.toml`, `rustfmt.toml` or a workflow | Everything | Every integration | Checked |
-| The `Dockerfile` or `.dockerignore` | Nothing | None | The image alone |
+| The `Dockerfile`, `.dockerignore`, or the scan's settings, `.github/grype.yaml` | Nothing | None | The image alone |
 | An `AGENTS.md` or `CLAUDE.md`, in any folder | `xtask`, whose architecture test checks them | None | Skipped |
 | The docs, or any other file outside every crate | Nothing | None | Skipped |
 

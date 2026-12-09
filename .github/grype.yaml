@@ -1,0 +1,31 @@
+# Grype's settings for the image scan of pull requests and of `main`
+# (workflows/pull-request.yml). A release's scan does not read them
+# (workflows/release.yml): it never tags an image with a known
+# vulnerability, high or critical, that has a fix.
+#
+# Each ignore needs the maintainer's agreement, its reason beside it, and a
+# known issue that says until when (AGENTS.md). It names the package's
+# version, so that it stops matching once the image holds another.
+ignore:
+  # KI-25: Debian fixed both in libc6 2.41-12+deb13u6. The base image that
+  # the Dockerfile pins, distroless's newest, still holds 2.41-12+deb13u5.
+  - vulnerability: CVE-2026-84243
+    package:
+      name: libc6
+      version: 2.41-12+deb13u5
+      type: deb
+    reason: >-
+      KI-25: fixed in Debian's libc6 2.41-12+deb13u6, which no distroless
+      base image holds yet. Agreed by the maintainer on 2026-12-09, until
+      the Dockerfile pins a base image with the fix, and at the latest until
+      2026-12-23.
+  - vulnerability: CVE-2026-136270
+    package:
+      name: libc6
+      version: 2.41-12+deb13u5
+      type: deb
+    reason: >-
+      KI-25: fixed in Debian's libc6 2.41-12+deb13u6, which no distroless
+      base image holds yet. Agreed by the maintainer on 2026-12-09, until
+      the Dockerfile pins a base image with the fix, and at the latest until
+      2026-12-23.
