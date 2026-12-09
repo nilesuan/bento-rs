@@ -19,7 +19,7 @@
 //! app. This file reads configuration, builds the adapters that it chooses
 //! (`blob_store`, `email_sender`, `job_queue`: rule 5), and runs the process.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{error::Error as _, net::SocketAddr, sync::Arc};
 
 use access_application::Principal;
 use anyhow::{Context, bail};
@@ -593,7 +593,13 @@ fn shutdown_signal() -> impl Future<Output = ()> {
         use tokio::signal::unix::{SignalKind, signal};
         let listen = |kind, name: &str| {
             signal(kind)
-                .inspect_err(|err| tracing::error!(error = %err, "cannot listen for {name}"))
+                .inspect_err(|err| {
+                    tracing::error!(
+                        error = err.source().unwrap_or(err),
+                        details = ?err,
+                        "cannot listen for {name}"
+                    );
+                })
                 .ok()
         };
         (
@@ -621,7 +627,11 @@ fn shutdown_signal() -> impl Future<Output = ()> {
         }
         #[cfg(not(unix))]
         if let Err(err) = tokio::signal::ctrl_c().await {
-            tracing::error!(error = %err, "cannot listen for Ctrl-C");
+            tracing::error!(
+                error = err.source().unwrap_or(&err),
+                details = ?err,
+                "cannot listen for Ctrl-C"
+            );
             std::future::pending::<()>().await;
         }
         tracing::info!("shutting down");

@@ -12,7 +12,7 @@ Each can be on without the others, and switching between backends is a matter of
 - **Every request is a span** named after its route, such as `GET /api/v1/orders/{id}`, with the attributes of the [OpenTelemetry HTTP conventions](https://opentelemetry.io/docs/specs/semconv/http/http-spans/): the method, the route, the status code, the path (never the query string) and the request ID. A 5xx marks the span as an error. A request whose caller sends a `traceparent` header continues the caller's trace.
 - **Every request is measured**: `http.server.request.duration`, a histogram in seconds, by method, route and status code (`http_server_request_duration_seconds` in Prometheus). Never by path, so that ids in URLs do not make a series each.
 - **Each log event** goes to stdout, and to OpenTelemetry as a log record. Inside a request, it carries the request's trace and span IDs, so a backend can show the logs of a trace. On stdout, they carry `request_id`, and `trace_id` while traces are exported.
-- **Errors**: an internal error is logged once, at `ERROR`, with the error as its value, so that trackers get its type and the errors that caused it.
+- **Errors**: an internal error is logged once, at `ERROR`, with its cause as the error value, so that trackers get the cause's type and the errors that caused it, and with the cause's full `Debug` in `details`, for the logs.
 - **The notification worker** counts deliveries: `notifications.deliveries`, by `outcome` (`sent`, `retrying`, `failed`).
 - **The limits on attempts** count what they refuse: `identity.attempts.refused`, by `flow` (`sign_in`, `sign_up`, `password_reset`, `email_verification`, `client_credentials`), never by address or account. A rise in one flow is someone guessing passwords or sending emails in bulk, or a limit too low for your users ([ADR 0038](../adr/0038-limit-attempts.md)).
 - **Every try of a background job is a span**, `job <kind>` (`job files:DeleteContent`), of kind consumer, with `job.id`, `job.kind`, `job.attempt` and `job.outcome`. It starts a trace of its own, linked to the trace of the request that queued the job, so that hours of retries do not stretch that request's trace. Its duration goes into `jobs.try.duration`, a histogram in seconds, by `job.kind` and `outcome` (`done`, `retried`, `dead`). A job that dies is logged at `ERROR`, and reaches Sentry: as `job <kind>` when a try killed it.
@@ -220,7 +220,9 @@ async fn charge(&self, id: OrderId, amount: Money) -> Result<Receipt, AppError> 
 - **Use the [semantic conventions](https://opentelemetry.io/docs/specs/semconv/)'** names for attributes that have one.
 - **Never record a secret or personal data**: whatever is logged goes to every backend.
 - **Don't log errors that you return**: `shared/web` logs internal errors once, at the edge.
-- **Work outside a request**, such as a worker's, logs its errors at `ERROR`, with the error as a value: `tracing::error!(error = &err as &dyn std::error::Error, "…")`.
+- **Work outside a request**, such as a worker's, logs its errors at `ERROR`, with `std::error::Error` in scope: `tracing::error!(error = err.source().unwrap_or(&err), details = ?err, "…")`.
+  - **`error` is an internal error's cause**, as at the edge. Sentry names an issue after the outermost error of the chain it is given, and an internal `AppError` says only "internal error", so every issue would have that name. An error without a cause is its own value.
+  - **`details` keeps the whole error in the logs**, code and causes included. JSON logs and OpenTelemetry keep only an error value's message.
 
 **Metrics** come from OpenTelemetry's API, which inner layers may not use (the architecture test says so). Count where the I/O is: in an adapter, or in `server` from what a use case returns, as `server/src/worker.rs` counts deliveries.
 

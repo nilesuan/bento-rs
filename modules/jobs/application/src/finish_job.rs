@@ -276,7 +276,10 @@ mod tests {
             traced.events(),
             [
                 died("still down", "internal: still down"),
-                died("no file has that id", "files.not_found: no file has that id"),
+                died(
+                    "no file has that id",
+                    "files.not_found: no file has that id"
+                ),
             ]
         );
     }

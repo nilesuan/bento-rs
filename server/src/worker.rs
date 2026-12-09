@@ -397,7 +397,11 @@ mod tests {
         let deliveries = Deliveries::new(&global::meter("test"));
         let (_stop, stopped) = watch::channel(false);
 
-        assert!(deliver_batch(&deliver, &deliveries, &stopped).await.is_none());
+        assert!(
+            deliver_batch(&deliver, &deliveries, &stopped)
+                .await
+                .is_none()
+        );
 
         let events = traced.events();
         let [event] = events.as_slice() else {

@@ -1023,7 +1023,8 @@ mod tests {
             .map(|exception| exception.value.as_deref())
             .collect();
         assert_eq!(exceptions, [Some("disk full")]);
-        let Some(sentry::protocol::Context::Other(fields)) = event.contexts.get("Rust Tracing Fields")
+        let Some(sentry::protocol::Context::Other(fields)) =
+            event.contexts.get("Rust Tracing Fields")
         else {
             panic!("no fields: {:?}", event.contexts);
         };

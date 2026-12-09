@@ -330,7 +330,11 @@ mod tests {
             .iter()
             .map(|event| event.fields["module"].as_str())
             .collect();
-        assert_eq!(modules, ["notifications", "jobs"], "the next is swept all the same");
+        assert_eq!(
+            modules,
+            ["notifications", "jobs"],
+            "the next is swept all the same"
+        );
         for event in &events {
             assert_eq!(
                 event.message,

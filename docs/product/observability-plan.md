@@ -69,16 +69,16 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | ERROR | `a notification was given up on; its reason is in last_error` | `notification`, `attempts` | [deliver_due.rs] |
 | INFO | `told to stop: the rest of the batch is given back, due at once` | `given_back` | [deliver_due.rs] |
 | ERROR | `an outbox row cannot be read; it is marked failed` | `notification`, `error` (the field) | [outbox][outbox.rs] |
-| ERROR | `delivering notifications failed` | `error` | [worker.rs] |
+| ERROR | `delivering notifications failed` | `error` (an internal error's cause, else the error), `details` (the error's full `Debug`) | [worker.rs] |
 | INFO | `email (not sent: MAIL_TRANSPORT=log)` | `to`, `subject`; never exported | [senders.rs] |
 | WARN | `no email is sent (MAIL_TRANSPORT=log): …`, once at each start that uses it | none | [main.rs] |
 | WARN | `the job failed; it will be tried again` | `error`, `retry_at` | [finish_job.rs] |
-| ERROR | `the job died; an admin can retry it` | `error`; at claim time also `job.id`, `job.kind` | [finish_job.rs], [claim_jobs.rs] |
-| ERROR | `could not keep a dead job; …` | `error`, `job.id` | [claim_jobs.rs] |
+| ERROR | `the job died; an admin can retry it` | after a try, `error` (an internal error's cause, else the error) and `details` (the text admins read, with its code and causes); at claim time, `error` (the reason), `job.id` and `job.kind` | [finish_job.rs], [claim_jobs.rs] |
+| ERROR | `could not keep a dead job; …` | `error` (an internal error's cause, else the error), `details` (the error's full `Debug`), `job.id` | [claim_jobs.rs] |
 | WARN | `this release does not know the job's kind, and leaves it for one that does. …`, the first time a worker passes the job over | `job.id`, `job.kind`, `due_at` | [claim_jobs.rs] |
 | WARN | `could not pass over a job of a kind this release does not know; …` | `error`, `job.id`, `job.kind` | [claim_jobs.rs] |
-| ERROR | `claiming jobs failed` | `error` | [jobs.rs] |
-| ERROR | `ending the try failed; …` | `error` | [jobs.rs] |
+| ERROR | `claiming jobs failed` | `error` (an internal error's cause, else the error), `details` (the error's full `Debug`) | [jobs.rs] |
+| ERROR | `ending the try failed; …` | `error` (an internal error's cause, else the error), `details` (the error's full `Debug`) | [jobs.rs] |
 | ERROR | `a message on the job queue holds no job; …` | `message.id` | [sqs.rs], [rabbitmq.rs] |
 | WARN | `the channel to RabbitMQ closed; opening another` | `queue` | [rabbitmq.rs] |
 | WARN | `RabbitMQ handed out a job before its time: …` | `early_ms` | [rabbitmq.rs] |
@@ -91,7 +91,7 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | WARN | `could not erase a deleted user's data in a module; …` | `user.id`, `module`, `error` | [erase_user_data.rs] |
 | INFO | `a deleted user's data is erased in every module`, at each pass; after the first, `…; a last pass erases what is still being written` | `user.id`; after the first pass, `last_pass_at` | [erase_user_data.rs] |
 | INFO | `deleted rows kept past their retention period`, when a sweep deleted any | how many, for each table: `identity.refresh_tokens`, `identity.one_time_tokens`, `identity.client_secrets`, `notifications.notifications`, `jobs.dead_jobs` | [retention.rs] |
-| ERROR | `deleting rows past their retention period failed` | `module`, `error` | [retention.rs] |
+| ERROR | `deleting rows past their retention period failed` | `module`, `error` (an internal error's cause, else the error), `details` (the error's full `Debug`) | [retention.rs] |
 | WARN | `the cache failed; …`, until INFO `the cache answers again` | `cache` (its variable), `error` | [cache.rs] |
 | WARN | `the feature's rollout cannot be read, …` | `feature`, `error` | [flags.rs] |
 | INFO | `feature rollout set` | `feature`, `everyone`, `percent`, `users` (a count), `by` | [update_feature.rs] |
@@ -188,7 +188,6 @@ The maintainer owns the instrumentation, the guide and this plan ([definition of
 Findings, each checked against the code:
 
 - Three statements had fallen behind the code, and #16 corrects them. [conventions.md](../conventions.md) named `DatabaseConfig` among the types that write a redacting `Debug`; it derives `Debug`, and `Endpoint` redacts ([config.rs]). The [guide] said stdout lines carry `trace_id`, which they do only while traces are exported, and that a dropped batch logs a warning, where the SDK also logs an `ERROR`.
-- The [guide] asks workers to log errors as `&dyn Error`. [worker.rs] line 59, [jobs.rs] lines 159, 180 and 234, [finish_job.rs] line 89 and [claim_jobs.rs] line 80 use `?err` or `%error`, so Sentry gets no exception ([DEBT-08](tech-debt.md)).
 - A job that dies when claimed ([claim_jobs.rs] line 74) gets no `jobs.try.duration` point ([what is not measured](#what-is-not-measured)).
 
 Open questions for the maintainer, in the [PRD](prd.md#open-questions-and-decision): stable telemetry names; GraphQL operation names and error counts; outbox, queue and dead-job metrics; security events; an instance identifier by default; and `baggage` as a default propagator, given that jobs store it.
