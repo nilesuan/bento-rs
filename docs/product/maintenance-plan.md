@@ -116,7 +116,13 @@ This section is also the internal record behind [SECURITY.md](../../SECURITY.md)
 - **Deadlines:** none are promised in public. Internal targets are pending the maintainer's decision.
 - **Fixing:** in a private fork from the advisory. The advisory and the changelog then name the affected releases and what projects must change.
 - **Exceptions:** recorded in [known issues](known-issues.md).
-- **Dependencies:** Dependabot's alerts and security updates are on for `main`, and there were no alerts on 2026-12-04. Since #115, CI's Dependencies job checks each branch's crates, and `main`'s at each push, against RustSec's advisories ([risks](risks.md), RISK-05).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:60aec829c3893cc26514c7b0553ca419f31091e8a7c161c919c30c7ed81fcf7c -->
+
+- **Dependencies:** Dependabot's alerts and security updates are on for `main`, and there were no alerts on 2026-12-04. Since #115, CI's Dependencies job checks crates against RustSec's advisories on each push to a branch whose changes since it left `main` can affect a package, and on each push to `main` ([risks](risks.md), RISK-05).
+
+<!-- /coderabbit-ai-generated:v1 -->
 - **Secrets:** GitHub's secret scanning and push protection are on, for the patterns that GitHub knows.
 - **Publication record:**
   - SECURITY.md was prepared in #16.
