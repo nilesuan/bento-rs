@@ -111,6 +111,10 @@ What these runs do not cover: a rollout and a rollback against a deployment, a d
 
 ## Defects and gaps
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c84f3b94314d5412e3ad80a69d07d1552fbe6c28501a2f78830e1185261d00a9 -->
+
 | ID | Reproduction and impact | Severity | Priority | Owner | State | Evidence |
 |---|---|---|---|---|---|---|
 | DEF-01 | Three types that hold an email's body derived `Debug`, so any `{:?}` printed the link in it, and with it a working token. Found while building #6 | High | Fix before release | Maintainer | Closed: fixed in #7 | The `debug_output_leaves_out_the_body` tests |
@@ -123,9 +127,11 @@ What these runs do not cover: a rollout and a rollback against a deployment, a d
 | GAP-02 | The identity providers are tested through a fake OIDC provider, not through Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak | Medium | Before a project uses one | The project | Open | [provider.rs](../../server/tests/api/provider.rs) |
 | GAP-03 | The mail providers' APIs are tested against fakes, and SMTP against Mailpit | Low | Before a project uses one | The project | Open | The notifications tests |
 | GAP-04 | Telemetry was checked by hand against otel-lgtm and a fake Sentry DSN only, not against a hosted backend | Low | Before a project uses one | The project | Open | T-10 |
-| GAP-05 | No load, soak, fuzz or security testing. Dependabot watches `main`, which has none of the stack's new dependencies yet, and nothing checks the branches | Medium | Before a project faces the internet | Maintainer | Open | [Risks](risks.md), RISK-05 |
+| GAP-05 | No load, soak, fuzz or security testing. Dependabot watches `main`, and since #115, CI checks crates against RustSec's advisories and the licences that `deny.toml` allows when the branch's changes since it left `main` can affect a package, and on each push to `main` ([ADR 0056](../adr/0056-check-every-crates-advisories-and-licences.md)) | Medium | Before a project faces the internet | Maintainer | Open | [Risks](risks.md), RISK-05 |
 | GAP-06 | Shutdown is not tested with a request or a job in flight at the signal. Since #44, CI stops `serve` and `work` with SIGTERM (`server/tests/probes.rs`), a test checks that requests are served while readiness answers 503, and the notification worker's stop is tested with an email in hand | Low | Next release | Maintainer | Open | T-09; [CI runs on main](#ci-runs-on-main-since-the-stack) |
 | GAP-07 | Only Postgres 18 is tested | Low | When a project needs another version | The project | Open | [docker-compose.yml](../../docker-compose.yml), which CI starts Postgres from since #52 |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Quality attributes and operational checks
 

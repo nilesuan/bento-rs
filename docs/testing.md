@@ -43,11 +43,11 @@ CI checks in three tiers, one workflow each, and each checks only what a change 
 
 | Workflow | Runs on | Checks |
 | --- | --- | --- |
-| [Commit](../.github/workflows/commit.yml) | Each push to a branch other than `main` | What changed; Format and lint; Tests without services; Migrations; Unused dependencies; Workflow lint; Doc warnings |
+| [Commit](../.github/workflows/commit.yml) | Each push to a branch other than `main` | What changed; Format and lint; Tests without services; Migrations; Unused dependencies; Dependencies; Workflow lint; Doc warnings |
 | [Pull request](../.github/workflows/pull-request.yml) | Each pull request | What the pull request changes; Integration tests; Minimum Rust version; Docker image |
 | [CI](../.github/workflows/ci.yml) | Each push to `main`, and Run workflow (Actions, then CI) on any branch | Both of the others, on everything: every package, every service and every test, the minimum Rust version and the image |
 
-The default branch ruleset requires all eleven checks from Commit and Pull request by name. Require both change detection jobs because a skipped check counts as passed. It also requires CodeQL's results, from code scanning's default setup: a pull request cannot merge while CodeQL reports on it an alert of high or critical security severity, or one of error severity, or while CodeQL is still running on it. The rule does not apply to Dependabot pull requests analyzed by default setup. Commit uses cargo-machete for unused dependencies, actionlint and shellcheck for workflows, and treats Rust documentation warnings as errors, including for private items. Pull request starts only the services the selected integration tests need.
+The default branch ruleset requires each check from Commit and Pull request by name but Dependencies, which it is to require once the job has passed on `main` ([ADR 0056](adr/0056-check-every-crates-advisories-and-licences.md)). Require both change detection jobs because a skipped check counts as passed. It also requires CodeQL's results, from code scanning's default setup: a pull request cannot merge while CodeQL reports on it an alert of high or critical security severity, or one of error severity, or while CodeQL is still running on it. The rule does not apply to Dependabot pull requests analyzed by default setup. Commit uses cargo-machete for unused dependencies, cargo-deny for the dependencies' advisories, licences and sources, as [`deny.toml`](../deny.toml) says, actionlint and shellcheck for workflows, and treats Rust documentation warnings as errors, including for private items. Pull request starts only the services the selected integration tests need.
 
 Each push checks what its branch has changed since it left `main`, so the checks of a pull request's last commit cover the whole pull request. What `cargo xtask affected` chooses, by change:
 
@@ -61,7 +61,7 @@ Each push checks what its branch has changed since it left `main`, so the checks
 | A shared crate, such as `shared/kernel/` | Every crate built from it, `server` and `xtask` | The integrations whose tests are built from it, which for `kernel` is every adapter's. A file that an integration lists calls for it alone: `shared/platform/src/cache.rs` for Redis's | Skipped |
 | `server`'s code, but its bridges | `server` and `xtask` | The binary | Skipped |
 | `docker-compose.yml`, or a file of `docker/` that no integration lists | Nothing | Every integration, in every crate | Skipped |
-| The root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `clippy.toml`, `rustfmt.toml` or a workflow | Everything | Every integration | Checked |
+| The root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `clippy.toml`, `rustfmt.toml`, `deny.toml` or a workflow | Everything | Every integration | Checked |
 | The `Dockerfile`, `.dockerignore`, or the scan's settings, `.github/grype.yaml` | Nothing | None | The image alone |
 | An `AGENTS.md` or `CLAUDE.md`, in any folder | `xtask`, whose architecture test checks them | None | Skipped |
 | The docs, or any other file outside every crate | Nothing | None | Skipped |

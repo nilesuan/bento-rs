@@ -34,14 +34,20 @@
 
 The frequencies below are proposals. The maintainer has not agreed to them yet.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:525bbc1acd3cdff4d25b53a529772650ea24480551293a3168d7dcd6920a8958 -->
+
 | Activity | Asset or scope | Frequency or trigger | Owner and backup | Procedure | Evidence of completion | Escalation |
 |---|---|---|---|---|---|---|
-| Dependency and vulnerability review | `Cargo.lock`; the base and service images | Monthly and before each release; at once when an advisory names a crate in use | Maintainer; no backup | Read Dependabot's alerts and pull requests, which cover `main`. `cargo update`, which stays within the minimum Rust version. Check a branch's crates against the [RustSec advisories](https://rustsec.org/) with `cargo audit` or `cargo deny`: CI's image scan covers only the binary's crates, and high and critical vulnerabilities with a fix ([risks](risks.md), RISK-05). Review and merge Dependabot's weekly pull requests for the base images' digests and the actions' commits ([ADR 0030](../adr/0030-pin-scan-and-sign-the-image.md)), and update the Dockerfile frontend's digest by hand, which Dependabot does not read. Read the images' release notes | A pull request of updates, with CI passing | [SECURITY.md](../../SECURITY.md) |
+| Dependency and vulnerability review | `Cargo.lock`; the base and service images | Monthly and before each release; at once when an advisory names a crate in use | Maintainer; no backup | Read Dependabot's alerts and pull requests, which cover `main`. `cargo update`, which stays within the minimum Rust version. Since #115, CI's Dependencies job checks every crate against the [RustSec advisories](https://rustsec.org/), and its licence, on each push that can affect a package and each push to `main` ([ADR 0056](../adr/0056-check-every-crates-advisories-and-licences.md)). For each monthly and pre-release review, run `cargo deny --locked check` against the current `Cargo.lock` to catch advisories published since the last CI run. Read the warnings, such as crates in more than one version, and before an ignore in `deny.toml` ends, replace the crate or decide again ([risks](risks.md), RISK-05). Review and merge Dependabot's weekly pull requests for the base images' digests and the actions' commits ([ADR 0030](../adr/0030-pin-scan-and-sign-the-image.md)), and update the Dockerfile frontend's digest by hand, which Dependabot does not read. Read the images' release notes | A pull request of updates, with CI passing | [SECURITY.md](../../SECURITY.md) |
 | Patching and upgrades | The minimum Rust version; the actions; the service images | The minimum: every six months, or when a fix needs a newer Rust. The rest: before each release | Maintainer; no backup | Raising the minimum takes an ADR, and changes `rust-version` in `Cargo.toml`, which CI's job reads ([ADR 0023](../adr/0023-minimum-rust-1-94-1.md)) | A pull request, with CI passing | None |
 | Backup and recovery exercise | N/A: the template keeps no data, and GitHub holds the repository | None | None | None | None | None |
 | Access, key and certificate review | Who may push to and administer the repository, and who may pass the rulesets on `main` and the `v*` tags (`gh api repos/nilesuan/bento-rs/rulesets`); the GitHub credentials that agents use; the one repository secret, `CLAUDE_CODE_OAUTH_TOKEN`, which the Claude workflows of #15 use (`ci.yml` uses none) | Before each release | Maintainer; no backup | Review the repository's collaborators and the rulesets' bypass lists; revoke unused tokens | A line in [status](status.md) | None |
 | Capacity, cost and data retention review | N/A: no running service; CI is free for public repositories | None | None | None | None | None |
 | Runbook and contact validation | The reporting route in SECURITY.md; the [runbook](runbook.md) | Before each release | Maintainer; no backup | Check that private vulnerability reporting is on: `gh api repos/nilesuan/bento-rs/private-vulnerability-reporting` | A line in [status](status.md). Last: on, 2026-12-04 | None |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Change handling
 
@@ -76,7 +82,8 @@ The open maintenance work:
 - the actions in the [risk register](risks.md#actions);
 - the [known issues](known-issues.md);
 - the [technical debt register](tech-debt.md);
-- the "Next" items on the [roadmap](roadmap.md), of which an advisory check in CI is maintenance.
+- the "Next" items on the [roadmap](roadmap.md);
+- each ignore in [`deny.toml`](../../deny.toml), before it ends: chrono's, RUSTSEC-2026-0543, on 2027-03-09 (#114).
 
 No schedule has been agreed, so nothing is overdue yet. Review this plan before each release.
 
@@ -109,7 +116,13 @@ This section is also the internal record behind [SECURITY.md](../../SECURITY.md)
 - **Deadlines:** none are promised in public. Internal targets are pending the maintainer's decision.
 - **Fixing:** in a private fork from the advisory. The advisory and the changelog then name the affected releases and what projects must change.
 - **Exceptions:** recorded in [known issues](known-issues.md).
-- **Dependencies:** Dependabot's alerts and security updates are on for `main`, and there were no alerts on 2026-12-04. Pull requests are not checked yet ([risks](risks.md), RISK-05).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:60aec829c3893cc26514c7b0553ca419f31091e8a7c161c919c30c7ed81fcf7c -->
+
+- **Dependencies:** Dependabot's alerts and security updates are on for `main`, and there were no alerts on 2026-12-04. Since #115, CI's Dependencies job checks crates against RustSec's advisories on each push to a branch whose changes since it left `main` can affect a package, and on each push to `main` ([risks](risks.md), RISK-05).
+
+<!-- /coderabbit-ai-generated:v1 -->
 - **Secrets:** GitHub's secret scanning and push protection are on, for the patterns that GitHub knows.
 - **Publication record:**
   - SECURITY.md was prepared in #16.
