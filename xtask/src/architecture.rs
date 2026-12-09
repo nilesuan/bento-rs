@@ -318,7 +318,9 @@ fn hint(from: &Role, to: &Role) -> &'static str {
 
 /// Each module keeps its migrations in `infrastructure/migrations`, named
 /// `<UTC timestamp>_<description>.sql`, and its migration history in its own
-/// schema (configured in `infrastructure/sqlx.toml`).
+/// schema (configured in `infrastructure/sqlx.toml`). Its build script,
+/// `infrastructure/build.rs`, has Cargo compile the crate again when either
+/// changes ([ADR 0055](../../docs/adr/0055-a-build-script-watches-the-migrations.md)).
 fn check_migrations(root: &Path) -> Result<Vec<String>, String> {
     let mut violations = Vec::new();
     for module_dir in entries(&root.join("modules"))? {
@@ -353,8 +355,99 @@ fn check_migrations(root: &Path) -> Result<Vec<String>, String> {
                  table shared with other modules."
             ));
         }
+
+        let script = fs::read_to_string(infrastructure.join("build.rs")).unwrap_or_default();
+        if !reruns_on_migration_changes(&script) {
+            violations.push(format!(
+                "modules/{module}/infrastructure/build.rs must print \
+                 `cargo::rerun-if-changed=migrations` and `cargo::rerun-if-changed=sqlx.toml`. \
+                 `sqlx::migrate!` embeds the migrations, and the settings in sqlx.toml, as the \
+                 crate compiles, and Cargo compiles it again for a new migration, or for a change \
+                 to sqlx.toml alone, only when its build script names them. Without those lines, \
+                 an incremental build can leave a new migration out of the binary and the tests, \
+                 without a word. Copy modules/users/infrastructure/build.rs there."
+            ));
+        }
     }
     Ok(violations)
+}
+
+/// What a module's build script prints, after the `cargo::` (or the older
+/// `cargo:`) that starts each of Cargo's instructions, so that Cargo compiles
+/// the crate again when a migration is added or `sqlx.toml` changes.
+const RERUNS: [&str; 2] = ["rerun-if-changed=migrations", "rerun-if-changed=sqlx.toml"];
+
+/// Whether a build script prints both of [`RERUNS`], each written out whole
+/// in a string that `println!` prints. The script is read as Rust's tokens,
+/// so a line commented out does not count.
+fn reruns_on_migration_changes(script: &str) -> bool {
+    let printed = printed_lines(script);
+    RERUNS.iter().all(|rerun| {
+        printed.iter().any(|line| {
+            line.strip_prefix("cargo::")
+                .or_else(|| line.strip_prefix("cargo:"))
+                == Some(*rerun)
+        })
+    })
+}
+
+/// The lines that `code` prints with `println!` and a string, wherever it
+/// does: each line of the string that a `println!` starts with. Nothing if
+/// `code` is not made of Rust's tokens.
+fn printed_lines(code: &str) -> Vec<String> {
+    use syn::parse::Parser;
+
+    fn every_line(input: syn::parse::ParseStream<'_>) -> syn::Result<Vec<String>> {
+        input.step(|cursor| {
+            let mut lines = Vec::new();
+            let end = printed_in(*cursor, &mut lines);
+            Ok((lines, end))
+        })
+    }
+    every_line.parse_str(code).unwrap_or_default()
+}
+
+/// Adds to `lines` what is printed from `cursor` to the end of its group,
+/// skipping arguments to other macros, and returns the cursor at that end.
+fn printed_in<'c>(
+    mut cursor: syn::buffer::Cursor<'c>,
+    lines: &mut Vec<String>,
+) -> syn::buffer::Cursor<'c> {
+    loop {
+        if let Some((inside, _, _, after)) = cursor.any_group() {
+            printed_in(inside, lines);
+            cursor = after;
+        } else if let Some((name, after)) = cursor.ident() {
+            if let Some((bang, arguments)) = after.punct()
+                && bang.as_char() == '!'
+                && let Some((arguments, _, _, end)) = arguments.any_group()
+                // Keywords can precede a negated expression, as in `if !{ ... }`.
+                && syn::parse_str::<syn::Ident>(&name.to_string()).is_ok()
+            {
+                if name == "println" {
+                    if let Some(text) = first_string(arguments) {
+                        lines.extend(text.lines().map(str::to_owned));
+                    }
+                    printed_in(arguments, lines);
+                }
+                cursor = end;
+            } else {
+                cursor = after;
+            }
+        } else if let Some((_, after)) = cursor.token_tree() {
+            cursor = after;
+        } else {
+            return cursor;
+        }
+    }
+}
+
+/// The string that a macro's arguments start with.
+fn first_string(arguments: syn::buffer::Cursor<'_>) -> Option<String> {
+    match syn::Lit::new(arguments.literal()?.0) {
+        syn::Lit::Str(text) => Some(text.value()),
+        _ => None,
+    }
 }
 
 fn is_migration_file_name(name: &str) -> bool {
@@ -549,5 +642,95 @@ mod tests {
             "[migrate]\ntable-name = \"users._sqlx_migrations\"\n",
             "users"
         ));
+    }
+
+    /// The build script that the message tells a module to copy.
+    const USERS_BUILD_SCRIPT: &str = include_str!("../../modules/users/infrastructure/build.rs");
+
+    #[test]
+    fn a_build_script_reruns_when_the_migrations_or_their_settings_change() {
+        const MIGRATIONS: &str = "println!(\"cargo::rerun-if-changed=migrations\");";
+        const SETTINGS: &str = "println!(\"cargo::rerun-if-changed=sqlx.toml\");";
+        let main = |lines: &[&str]| format!("fn main() {{\n    {}\n}}\n", lines.join("\n    "));
+
+        assert!(reruns_on_migration_changes(USERS_BUILD_SCRIPT));
+        assert!(reruns_on_migration_changes(&main(&[SETTINGS, MIGRATIONS])));
+        let single_colons = main(&[MIGRATIONS, SETTINGS]).replace("cargo::", "cargo:");
+        assert!(
+            reruns_on_migration_changes(&single_colons),
+            "{single_colons}"
+        );
+        let in_a_block = main(&["if true {", MIGRATIONS, SETTINGS, "}"]);
+        assert!(reruns_on_migration_changes(&in_a_block), "{in_a_block}");
+        let in_a_negated_block = main(&["if !{", MIGRATIONS, SETTINGS, "false } {}"]);
+        assert!(
+            reruns_on_migration_changes(&in_a_negated_block),
+            "{in_a_negated_block}"
+        );
+
+        let unbalanced = main(&[MIGRATIONS, SETTINGS]).replace('}', "");
+        for refused in [
+            String::new(),
+            main(&[MIGRATIONS]),
+            main(&[SETTINGS]),
+            main(&[&format!("// {MIGRATIONS}"), SETTINGS]),
+            main(&[&format!("/* {MIGRATIONS} */"), SETTINGS]),
+            main(&[&MIGRATIONS.replace("println", "eprintln"), SETTINGS]),
+            main(&[
+                &MIGRATIONS.replace("migrations", "migrations/old"),
+                SETTINGS,
+            ]),
+            unbalanced,
+        ] {
+            assert!(!reruns_on_migration_changes(&refused), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_module_with_migrations_has_a_build_script_that_watches_them() {
+        let fixture = crate::Fixture::new();
+        fixture.write(
+            "modules/billing/infrastructure/migrations/20270101120000_create_invoices.sql",
+            "",
+        );
+        fixture.write(
+            "modules/billing/infrastructure/sqlx.toml",
+            "[migrate]\ncreate-schemas = [\"billing\"]\ntable-name = \"billing._sqlx_migrations\"\n",
+        );
+        // A module without migrations needs no build script.
+        fixture.write("modules/reports/infrastructure/src/lib.rs", "");
+
+        let found = check_migrations(&fixture.0).expect("the fixture can be read");
+        assert_eq!(found.len(), 1, "{found:#?}");
+        let missing = &found[0];
+        assert!(
+            missing.starts_with(
+                "modules/billing/infrastructure/build.rs must print \
+                 `cargo::rerun-if-changed=migrations` and `cargo::rerun-if-changed=sqlx.toml`."
+            ) && missing.contains("an incremental build can leave a new migration out")
+                && missing.ends_with("Copy modules/users/infrastructure/build.rs there."),
+            "{missing}"
+        );
+
+        for script in [
+            r#"fn main() { println!("cargo::rerun-if-changed=migrations"); }"#,
+            r#"fn main() {
+                println!("cargo::rerun-if-changed=migrations");
+                let _ = stringify!(println!("cargo::rerun-if-changed=sqlx.toml"));
+            }"#,
+        ] {
+            fixture.write("modules/billing/infrastructure/build.rs", script);
+            assert_eq!(
+                check_migrations(&fixture.0),
+                Ok(found.clone()),
+                "a script that does not watch sqlx.toml is refused the same way: {script}"
+            );
+        }
+
+        fixture.write(
+            "modules/billing/infrastructure/build.rs",
+            USERS_BUILD_SCRIPT,
+        );
+        assert_eq!(check_migrations(&fixture.0), Ok(Vec::new()));
     }
 }

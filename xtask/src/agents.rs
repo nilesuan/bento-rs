@@ -504,47 +504,18 @@ mod tests {
         );
     }
 
-    /// A folder of the test's own, made afresh so that nothing else's is
-    /// touched, and removed when the test ends, even when it fails.
-    struct Fixture(std::path::PathBuf);
-
-    impl Fixture {
-        fn new() -> Self {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("after 1970")
-                .as_nanos();
-            let root =
-                std::env::temp_dir().join(format!("xtask-agents-{}-{nanos}", std::process::id()));
-            fs::create_dir(&root).expect("a new folder");
-            Self(root)
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn collecting_skips_build_output_and_other_checkouts() {
-        let fixture = Fixture::new();
-        let root = &fixture.0;
-        let write = |path: &str, text: &str| {
-            let path = root.join(path);
-            fs::create_dir_all(path.parent().expect("a folder")).expect("create the folder");
-            fs::write(path, text).expect("write the file");
-        };
-        write("AGENTS.md", "root");
-        write(".github/AGENTS.md", "workflows");
-        write("target/debug/AGENTS.md", "build output");
-        write(".claude/worktrees/other/.git", "gitdir: elsewhere");
-        write(".claude/worktrees/other/AGENTS.md", "another checkout");
-        write("modules/notes.md", "not an instruction file");
+        let fixture = crate::Fixture::new();
+        fixture.write("AGENTS.md", "root");
+        fixture.write(".github/AGENTS.md", "workflows");
+        fixture.write("target/debug/AGENTS.md", "build output");
+        fixture.write(".claude/worktrees/other/.git", "gitdir: elsewhere");
+        fixture.write(".claude/worktrees/other/AGENTS.md", "another checkout");
+        fixture.write("modules/notes.md", "not an instruction file");
 
         let (mut files, mut unreadable) = (Vec::new(), Vec::new());
-        collect(root, Path::new(""), &mut files, &mut unreadable);
+        collect(&fixture.0, Path::new(""), &mut files, &mut unreadable);
 
         assert_eq!(unreadable, Vec::<String>::new());
         let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();

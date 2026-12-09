@@ -4,7 +4,7 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 
 | Command | Code | What it does |
 | --- | --- | --- |
-| `cargo xtask architecture` | `src/architecture.rs`, `src/agents.rs` | Checks the dependency rule, how migrations are named and where their history lives, and the AGENTS.md files. `cargo test` runs it too |
+| `cargo xtask architecture` | `src/architecture.rs`, `src/agents.rs` | Checks the dependency rule, how migrations are named, where their history lives and that a build script watches them, and the AGENTS.md files. `cargo test` runs it too |
 | `cargo xtask migrations` | `src/migrations.rs` | Checks new migrations against the rules for a running release |
 | `cargo xtask affected` | `src/affected.rs`, `src/integrations.rs` | Lists the packages a change can affect, and the integration tests it calls for, and says whether the image and the minimum Rust version must be checked |
 | `cargo xtask integrations` | `src/integrations.rs` | Lists the integrations, the services that some tests need. With `--check`, checks that each ignored test is in a module named after its integration, ignored for its reason, and declared in its test binary's files, which xtask reads |
