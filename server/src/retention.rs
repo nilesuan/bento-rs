@@ -2,7 +2,7 @@
 //! Each module deletes its own rows, through a use case only the system
 //! runs; the sweeper runs them, beside the other background workers.
 
-use std::time::Duration;
+use std::{error::Error as _, time::Duration};
 
 use identity_application::{DeleteExpiredTokens, DeletedTokens};
 use jobs_application::DeleteOldDeadJobs;
@@ -162,7 +162,12 @@ where
 
 fn failed(module: &'static str, result: Result<(), AppError>) {
     if let Err(err) = result {
-        tracing::error!(module, error = ?err, "deleting rows past their retention period failed");
+        tracing::error!(
+            module,
+            error = err.source().unwrap_or(&err),
+            details = ?err,
+            "deleting rows past their retention period failed"
+        );
     }
 }
 
@@ -177,7 +182,7 @@ mod tests {
     use chrono::{DateTime, TimeDelta, Utc};
     use jobs_application::DeleteOldDeadJobs;
     use jobs_domain::{DeadJob, DeadJobRepository, JobCatalog, JobId};
-    use kernel::{AppError, Clock, Page, PageRequest, SystemClock};
+    use kernel::{AppError, Clock, Page, PageRequest, SystemClock, testing::TracedErrors};
     use notifications_application::DeleteOldNotifications;
     use notifications_domain::{
         DeliveryHold, Notification, NotificationId, NotificationRepository,
@@ -309,6 +314,37 @@ mod tests {
         assert_eq!(dead_jobs.batches(), 0, "nor the next module's");
     }
 
+    /// Error trackers tell failures apart by the error, and a JSON log
+    /// keeps only its message: the rest is in `details`.
+    #[tokio::test]
+    async fn a_module_that_fails_is_logged_with_its_cause_as_the_error() {
+        let traced = TracedErrors::start();
+        let (_stop, stopped) = watch::channel(false);
+        let (outbox, dead_jobs) = (FullBatches::down(), FullBatches::down());
+
+        let swept = sweeper(&outbox, &dead_jobs).sweep(&stopped).await;
+
+        assert_eq!(swept, Swept::default());
+        let events = traced.events();
+        let modules: Vec<_> = events
+            .iter()
+            .map(|event| event.fields["module"].as_str())
+            .collect();
+        assert_eq!(modules, ["notifications", "jobs"], "the next is swept all the same");
+        for event in &events {
+            assert_eq!(
+                event.message,
+                "deleting rows past their retention period failed"
+            );
+            assert_eq!(event.errors["error"], ["the database does not answer"]);
+            let details = &event.fields["details"];
+            assert!(
+                details.contains("Internal") && details.contains("the database does not answer"),
+                "{details}"
+            );
+        }
+    }
+
     /// A sweeper of the outbox and the dead jobs alone.
     fn sweeper(outbox: &Arc<FullBatches>, dead_jobs: &Arc<FullBatches>) -> Sweeper {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -330,10 +366,11 @@ mod tests {
 
     /// A store whose every batch is full, which counts the batches it is
     /// asked for, and asks the sweeper to stop during them if it is given
-    /// the means.
+    /// the means. One that is `down` fails each batch instead.
     struct FullBatches {
         batches: AtomicU32,
         stop: Option<watch::Sender<bool>>,
+        down: bool,
     }
 
     impl FullBatches {
@@ -341,6 +378,16 @@ mod tests {
             Arc::new(Self {
                 batches: AtomicU32::new(0),
                 stop,
+                down: false,
+            })
+        }
+
+        /// A store that does not answer.
+        fn down() -> Arc<Self> {
+            Arc::new(Self {
+                batches: AtomicU32::new(0),
+                stop: None,
+                down: true,
             })
         }
 
@@ -350,6 +397,11 @@ mod tests {
 
         fn delete_batch(&self, limit: u32) -> Result<u64, AppError> {
             self.batches.fetch_add(1, Ordering::SeqCst);
+            if self.down {
+                return Err(AppError::internal(std::io::Error::other(
+                    "the database does not answer",
+                )));
+            }
             if let Some(stop) = &self.stop {
                 stop.send_replace(true);
             }

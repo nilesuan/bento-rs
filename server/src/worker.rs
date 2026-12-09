@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{error::Error as _, time::Duration};
 
 use notifications_application::{DeliverDueNotifications, DeliveryReport};
 use opentelemetry::{
@@ -84,7 +84,11 @@ async fn deliver_batch(
             Some(report)
         }
         Err(err) => {
-            tracing::error!(error = ?err, "delivering notifications failed");
+            tracing::error!(
+                error = err.source().unwrap_or(&err),
+                details = ?err,
+                "delivering notifications failed"
+            );
             None
         }
     }
@@ -131,7 +135,7 @@ mod tests {
 
     use async_trait::async_trait;
     use chrono::{DateTime, Utc};
-    use kernel::{AppError, Clock, SystemClock};
+    use kernel::{AppError, Clock, SystemClock, testing::TracedErrors};
     use notifications_application::{QueueEmail, QueueEmailInput};
     use notifications_domain::{
         DeliveryError, Email, EmailSender, Notification, NotificationRepository,
@@ -324,6 +328,88 @@ mod tests {
             .filter(|stored| stored.is_due(now))
             .count();
         assert_eq!(due, 1, "the one given back; two keep their leases");
+    }
+
+    /// An outbox that does not answer.
+    struct Down;
+
+    fn down() -> AppError {
+        AppError::internal(std::io::Error::other("connection reset"))
+    }
+
+    #[async_trait]
+    impl NotificationRepository for Down {
+        async fn insert(&self, _: &Notification) -> Result<(), AppError> {
+            Err(down())
+        }
+
+        async fn claim_due(
+            &self,
+            _: DateTime<Utc>,
+            _: DateTime<Utc>,
+            _: u32,
+        ) -> Result<Vec<Notification>, AppError> {
+            Err(down())
+        }
+
+        async fn update(
+            &self,
+            _: &Notification,
+            _: DateTime<Utc>,
+            _: DateTime<Utc>,
+        ) -> Result<bool, AppError> {
+            Err(down())
+        }
+
+        async fn hold_claimed(
+            &self,
+            _: notifications_domain::NotificationId,
+            _: DateTime<Utc>,
+            _: DateTime<Utc>,
+        ) -> Result<Option<notifications_domain::DeliveryHold>, AppError> {
+            Err(down())
+        }
+
+        async fn delete_addressed_to(
+            &self,
+            _: uuid::Uuid,
+            _: &str,
+            _: DateTime<Utc>,
+        ) -> Result<u64, AppError> {
+            Err(down())
+        }
+
+        async fn delete_settled(&self, _: DateTime<Utc>, _: u32) -> Result<u64, AppError> {
+            Err(down())
+        }
+    }
+
+    /// Error trackers tell failures apart by the error, and a JSON log
+    /// keeps only its message: the rest is in `details`.
+    #[tokio::test]
+    async fn a_batch_that_fails_is_logged_with_its_cause_as_the_error() {
+        let traced = TracedErrors::start();
+        let deliver = DeliverDueNotifications::new(
+            Arc::new(Down),
+            Arc::new(InMemoryMailbox::default()),
+            Arc::new(SystemClock),
+        );
+        let deliveries = Deliveries::new(&global::meter("test"));
+        let (_stop, stopped) = watch::channel(false);
+
+        assert!(deliver_batch(&deliver, &deliveries, &stopped).await.is_none());
+
+        let events = traced.events();
+        let [event] = events.as_slice() else {
+            panic!("expected one event, got {events:?}");
+        };
+        assert_eq!(event.message, "delivering notifications failed");
+        assert_eq!(event.errors["error"], ["connection reset"]);
+        let details = &event.fields["details"];
+        assert!(
+            details.contains("Internal") && details.contains("connection reset"),
+            "{details}"
+        );
     }
 
     #[test]

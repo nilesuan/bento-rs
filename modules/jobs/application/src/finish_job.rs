@@ -88,7 +88,11 @@ impl FinishJob {
             now,
         )
         .await?;
-        tracing::error!(error = %error, "the job died; an admin can retry it");
+        tracing::error!(
+            error = err.source().unwrap_or(&err),
+            details = %error,
+            "the job died; an admin can retry it"
+        );
         Ok(Outcome::Dead)
     }
 }
@@ -138,7 +142,10 @@ fn describe(err: &AppError) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use chrono::TimeDelta;
+    use kernel::testing::{ErrorEvent, TracedErrors};
 
     use super::*;
     use crate::testing::{Jobs, at, enqueue, internal};
@@ -227,6 +234,50 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    /// What killed the job is the event's error, so that an error tracker
+    /// files dead jobs by it: an internal error's cause, or the error
+    /// itself. `details` holds the text that admins read.
+    #[tokio::test]
+    async fn a_dead_job_is_logged_with_what_killed_it_as_the_error() {
+        let jobs = Jobs::new();
+        enqueue(&jobs, at(0)).await;
+        let first = jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
+        jobs.at(at(1))
+            .finish_job
+            .execute(&first[0], Err(internal("down")))
+            .await
+            .unwrap();
+        let second = jobs.at(at(60)).claim_jobs.execute(10).await.unwrap();
+        enqueue(&jobs, at(60)).await;
+        let other = jobs.at(at(60)).claim_jobs.execute(10).await.unwrap();
+        let traced = TracedErrors::start();
+
+        jobs.at(at(61))
+            .finish_job
+            .execute(&second[0], Err(internal("still down")))
+            .await
+            .unwrap();
+        let gone = AppError::not_found("files.not_found", "no file has that id");
+        jobs.at(at(61))
+            .finish_job
+            .execute(&other[0], Err(gone))
+            .await
+            .unwrap();
+
+        let died = |error: &str, details: &str| ErrorEvent {
+            message: "the job died; an admin can retry it".to_owned(),
+            errors: BTreeMap::from([("error".to_owned(), vec![error.to_owned()])]),
+            fields: BTreeMap::from([("details".to_owned(), details.to_owned())]),
+        };
+        assert_eq!(
+            traced.events(),
+            [
+                died("still down", "internal: still down"),
+                died("no file has that id", "files.not_found: no file has that id"),
+            ]
         );
     }
 

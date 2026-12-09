@@ -8,6 +8,8 @@
 
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
+    error::Error as StdError,
     fmt,
     sync::{Mutex, Once, PoisonError},
 };
@@ -266,16 +268,19 @@ impl ChangeRecords for FakeChangeRecords {
 /// case logged. A `#[tokio::test]` runs on one thread, so it catches what
 /// the use cases it awaits log, and nothing from the tests beside it.
 ///
-/// The first one makes itself the test binary's global subscriber.
-/// `tracing` asks whether anyone listens at a call site once, and keeps the
-/// answer for every thread, asking the subscriber of the thread that
-/// reaches it first: a subscriber set on one thread only would lose the
-/// event whenever another test got there first.
+/// The first one, or the first [`TracedErrors`], makes itself the test
+/// binary's global subscriber. `tracing` asks whether anyone listens at a
+/// call site once, and keeps the answer for every thread, asking the
+/// subscriber of the thread that reaches it first: a subscriber set on one
+/// thread only would lose the event whenever another test got there first.
 pub struct TracedChanges(());
 
 thread_local! {
     /// The actions caught on this thread, while a [`TracedChanges`] is held.
     static CAUGHT: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    /// The `ERROR` events caught on this thread, while a [`TracedErrors`]
+    /// is held.
+    static ERRORS: RefCell<Option<Vec<ErrorEvent>>> = const { RefCell::new(None) };
 }
 
 impl TracedChanges {
@@ -286,13 +291,7 @@ impl TracedChanges {
     /// If something else in the test binary set a global subscriber.
     #[must_use]
     pub fn start() -> Self {
-        static SUBSCRIBED: Once = Once::new();
-        SUBSCRIBED.call_once(|| {
-            tracing::subscriber::set_global_default(ChangeEvents)
-                .expect("no other global subscriber in a test binary that uses TracedChanges");
-            // A call site reached while it was being set asked no one.
-            tracing::callsite::rebuild_interest_cache();
-        });
+        subscribe();
         CAUGHT.with_borrow_mut(|caught| *caught = Some(Vec::new()));
         Self(())
     }
@@ -309,14 +308,80 @@ impl Drop for TracedChanges {
     }
 }
 
+/// Catches the `ERROR` events logged on this thread while it is held, for
+/// tests that check how a failure is logged. An error tracker such as
+/// Sentry makes an issue's exception, with the errors that caused it, only
+/// of a field recorded as an error value,
+/// `error = &err as &dyn std::error::Error`: [`ErrorEvent::errors`] holds
+/// those fields, and [`ErrorEvent::fields`] the others. A
+/// `#[tokio::test]` runs on one thread, so it catches what the code it
+/// awaits logs, and nothing from the tests beside it.
+///
+/// It shares the test binary's global subscriber with [`TracedChanges`].
+/// A subscriber that a test sets for its own thread, with
+/// `tracing::subscriber::set_default`, takes that thread's events instead.
+pub struct TracedErrors(());
+
+impl TracedErrors {
+    /// Starts catching them on this thread.
+    ///
+    /// # Panics
+    ///
+    /// If something else in the test binary set a global subscriber.
+    #[must_use]
+    pub fn start() -> Self {
+        subscribe();
+        ERRORS.with_borrow_mut(|caught| *caught = Some(Vec::new()));
+        Self(())
+    }
+
+    /// Each one caught so far, oldest first.
+    pub fn events(&self) -> Vec<ErrorEvent> {
+        ERRORS.with_borrow(|caught| caught.clone().unwrap_or_default())
+    }
+}
+
+impl Drop for TracedErrors {
+    fn drop(&mut self) {
+        ERRORS.with_borrow_mut(|caught| *caught = None);
+    }
+}
+
+/// An `ERROR` event that a [`TracedErrors`] caught.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ErrorEvent {
+    /// What it says.
+    pub message: String,
+    /// Each field recorded as an error value, by name: the error's message,
+    /// then that of each error that caused it, in turn.
+    pub errors: BTreeMap<String, Vec<String>>,
+    /// Each other field, by name: a string as it is, any other value as its
+    /// `Debug` writes it.
+    pub fields: BTreeMap<String, String>,
+}
+
+/// Makes [`CaughtEvents`] the test binary's global subscriber, the first
+/// time.
+fn subscribe() {
+    static SUBSCRIBED: Once = Once::new();
+    SUBSCRIBED.call_once(|| {
+        tracing::subscriber::set_global_default(CaughtEvents).expect(
+            "no other global subscriber in a test binary that uses TracedChanges or TracedErrors",
+        );
+        // A call site reached while it was being set asked no one.
+        tracing::callsite::rebuild_interest_cache();
+    });
+}
+
 /// Where [`Change::trace`](crate::Change::trace) emits its event.
 const AUDIT: &str = "kernel::audit";
 
-/// Listens to `kernel::audit` alone, and keeps the action of each
-/// `change recorded` event on a thread that holds a [`TracedChanges`].
-struct ChangeEvents;
+/// Listens to `kernel::audit` and to every `ERROR` event. On a thread that
+/// holds a [`TracedChanges`], it keeps the action of each `change recorded`
+/// event; on one that holds a [`TracedErrors`], each `ERROR` event.
+struct CaughtEvents;
 
-impl tracing::Subscriber for ChangeEvents {
+impl tracing::Subscriber for CaughtEvents {
     fn register_callsite(
         &self,
         metadata: &'static tracing::Metadata<'static>,
@@ -330,6 +395,7 @@ impl tracing::Subscriber for ChangeEvents {
 
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         metadata.target() == AUDIT
+            || (metadata.is_event() && *metadata.level() == tracing::Level::ERROR)
     }
 
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -341,13 +407,26 @@ impl tracing::Subscriber for ChangeEvents {
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
-        let mut fields = EventFields::default();
-        event.record(&mut fields);
-        if let (Some("change recorded"), Some(action)) = (fields.message.as_deref(), fields.action)
-        {
-            CAUGHT.with_borrow_mut(|caught| {
+        let metadata = event.metadata();
+        if metadata.target() == AUDIT {
+            let mut fields = ChangeFields::default();
+            event.record(&mut fields);
+            if let (Some("change recorded"), Some(action)) =
+                (fields.message.as_deref(), fields.action)
+            {
+                CAUGHT.with_borrow_mut(|caught| {
+                    if let Some(caught) = caught {
+                        caught.push(action);
+                    }
+                });
+            }
+        }
+        if *metadata.level() == tracing::Level::ERROR && ERRORS.with_borrow(Option::is_some) {
+            let mut fields = ErrorFields::default();
+            event.record(&mut fields);
+            ERRORS.with_borrow_mut(|caught| {
                 if let Some(caught) = caught {
-                    caught.push(action);
+                    caught.push(fields.0);
                 }
             });
         }
@@ -359,18 +438,51 @@ impl tracing::Subscriber for ChangeEvents {
 }
 
 #[derive(Default)]
-struct EventFields {
+struct ChangeFields {
     message: Option<String>,
     action: Option<String>,
 }
 
-impl tracing::field::Visit for EventFields {
+impl tracing::field::Visit for ChangeFields {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
         match field.name() {
             "message" => self.message = Some(format!("{value:?}")),
             "action" => self.action = Some(format!("{value:?}")),
             _ => {}
         }
+    }
+}
+
+#[derive(Default)]
+struct ErrorFields(ErrorEvent);
+
+impl ErrorFields {
+    fn insert(&mut self, field: &tracing::field::Field, value: String) {
+        if field.name() == "message" {
+            self.0.message = value;
+        } else {
+            self.0.fields.insert(field.name().to_owned(), value);
+        }
+    }
+}
+
+impl tracing::field::Visit for ErrorFields {
+    fn record_error(&mut self, field: &tracing::field::Field, value: &(dyn StdError + 'static)) {
+        let mut chain = vec![value.to_string()];
+        let mut cause = value.source();
+        while let Some(error) = cause {
+            chain.push(error.to_string());
+            cause = error.source();
+        }
+        self.0.errors.insert(field.name().to_owned(), chain);
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.insert(field, value.to_owned());
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        self.insert(field, format!("{value:?}"));
     }
 }
 

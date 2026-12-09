@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{error::Error as _, sync::Arc, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use jobs_domain::{
@@ -161,7 +161,8 @@ impl ClaimJobs {
                 "the job died; an admin can retry it"
             ),
             Err(err) => tracing::error!(
-                error = ?err,
+                error = err.source().unwrap_or(&err),
+                details = ?err,
                 job.id = %queued.id(),
                 "could not keep a dead job; it will be claimed again"
             ),
@@ -197,7 +198,9 @@ impl Claim {
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use jobs_domain::{JobId, QueuedJob};
+    use async_trait::async_trait;
+    use jobs_domain::{DeadJob, JobId, QueuedJob};
+    use kernel::{Change, FixedClock, Page, PageRequest, testing::TracedErrors};
 
     use super::*;
     use crate::testing::{DELETE_CONTENT, Jobs, SEND_RECEIPT, at, enqueue, internal};
@@ -233,6 +236,45 @@ mod tests {
                 later,
             }),
         )
+    }
+
+    /// A store of dead jobs that does not answer.
+    struct Down;
+
+    #[async_trait]
+    impl DeadJobRepository for Down {
+        async fn insert(&self, _: &DeadJob) -> Result<(), AppError> {
+            Err(internal("the store did not answer"))
+        }
+
+        async fn find(&self, _: JobId) -> Result<Option<DeadJob>, AppError> {
+            Err(internal("the store did not answer"))
+        }
+
+        async fn list(&self, _: Option<&str>, _: PageRequest) -> Result<Page<DeadJob>, AppError> {
+            Err(internal("the store did not answer"))
+        }
+
+        async fn delete(&self, _: JobId, _: &Change) -> Result<(), AppError> {
+            Err(internal("the store did not answer"))
+        }
+
+        async fn forget(&self, _: &DeadJob) -> Result<bool, AppError> {
+            Err(internal("the store did not answer"))
+        }
+
+        async fn forget_retried(&self, _: &DeadJob, _: &Change) -> Result<bool, AppError> {
+            Err(internal("the store did not answer"))
+        }
+
+        async fn delete_died_before(
+            &self,
+            _: DateTime<Utc>,
+            _: &[&str],
+            _: u32,
+        ) -> Result<u64, AppError> {
+            Err(internal("the store did not answer"))
+        }
     }
 
     /// Queues a job of a kind that no worker here knows, due at `run_at`.
@@ -300,6 +342,43 @@ mod tests {
         assert_eq!(claims[0].job().attempt(), 2, "DELETE_CONTENT's last try");
         let dead = jobs.dead_jobs().await;
         assert!(dead.is_empty(), "killed while it runs: {dead:?}");
+    }
+
+    /// Error trackers tell failures apart by the error, and a JSON log
+    /// keeps only its message: the rest is in `details`.
+    #[tokio::test]
+    async fn a_dead_job_that_cannot_be_kept_is_logged_with_its_cause_as_the_error() {
+        let jobs = Jobs::new();
+        enqueue(&jobs, at(0)).await;
+        let lease = 300 + 60; // SEND_RECEIPT's timeout, then the grace
+        // Both of DELETE_CONTENT's tries never end.
+        jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
+        jobs.at(at(lease)).claim_jobs.execute(10).await.unwrap();
+        let claim = ClaimJobs::new(
+            jobs.queue.clone(),
+            Arc::new(Down),
+            Arc::new(JobCatalog::new([DELETE_CONTENT, SEND_RECEIPT]).unwrap()),
+            Arc::new(FixedClock(at(2 * lease + 1))),
+        );
+        let traced = TracedErrors::start();
+
+        let claims = claim.execute(10).await.unwrap();
+
+        assert!(claims.is_empty(), "out of tries: {claims:?}");
+        let events = traced.events();
+        let [event] = events.as_slice() else {
+            panic!("expected one event, got {events:?}");
+        };
+        assert_eq!(
+            event.message,
+            "could not keep a dead job; it will be claimed again"
+        );
+        assert_eq!(event.errors["error"], ["the store did not answer"]);
+        let details = &event.fields["details"];
+        assert!(
+            details.contains("Internal") && details.contains("the store did not answer"),
+            "{details}"
+        );
     }
 
     #[tokio::test]

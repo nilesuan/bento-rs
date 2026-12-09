@@ -10,6 +10,7 @@
 
 use std::{
     collections::BTreeMap,
+    error::Error as _,
     num::NonZeroU32,
     sync::Arc,
     time::{Duration, Instant},
@@ -184,7 +185,11 @@ impl Worker {
                             continue;
                         }
                     }
-                    Err(err) => tracing::error!(error = ?err, "claiming jobs failed"),
+                    Err(err) => tracing::error!(
+                        error = err.source().unwrap_or(&err),
+                        details = ?err,
+                        "claiming jobs failed"
+                    ),
                 }
             }
             tokio::select! {
@@ -206,7 +211,11 @@ impl Worker {
         let claims = match self.claim.execute(self.concurrency).await {
             Ok(claims) => claims,
             Err(err) => {
-                tracing::error!(error = ?err, "claiming jobs failed");
+                tracing::error!(
+                    error = err.source().unwrap_or(&err),
+                    details = ?err,
+                    "claiming jobs failed"
+                );
                 return 0;
             }
         };
@@ -261,7 +270,8 @@ impl Worker {
                     self.metrics.record(kind, outcome, started.elapsed());
                 }
                 Err(err) => tracing::error!(
-                    error = ?err,
+                    error = err.source().unwrap_or(&err),
+                    details = ?err,
                     "ending the try failed; the job runs again once its lease runs out"
                 ),
             }
@@ -346,9 +356,13 @@ impl JobMetrics {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use chrono::DateTime;
+    use chrono::{DateTime, Utc};
+    use jobs_domain::{ClaimedJob, JobQueue, QueuedJob};
     use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue};
-    use kernel::{Actor, Clock, FixedClock, PageRequest, SystemClock, testing::FakeAuthorizer};
+    use kernel::{
+        Actor, Clock, FixedClock, PageRequest, SystemClock,
+        testing::{ErrorEvent, FakeAuthorizer, TracedErrors},
+    };
     use opentelemetry::{
         metrics::MeterProvider as _,
         trace::{SpanKind, TracerProvider as _},
@@ -439,10 +453,15 @@ mod tests {
     }
 
     fn setup() -> Setup {
+        setup_with(Arc::new(InMemoryJobQueue::default()))
+    }
+
+    /// As [`setup`], with `queue`.
+    fn setup_with(queue: Arc<dyn JobQueue>) -> Setup {
         let dead = Arc::new(InMemoryDeadJobRepository::default());
         let jobs = JobsUseCases::new(
             Arc::new(FakeAuthorizer::allow_all()),
-            Arc::new(InMemoryJobQueue::default()),
+            queue,
             dead.clone(),
             dead,
             JobCatalog::new([WORKS, SLOW, PANICS]).unwrap(),
@@ -663,6 +682,138 @@ mod tests {
             .expect("the worker returned");
 
         assert_eq!(setup.counted.done.load(Ordering::SeqCst), 0);
+    }
+
+    /// The in-memory queue, but for `fails`, which fails as a queue that
+    /// does not answer does.
+    struct Failing {
+        queue: InMemoryJobQueue,
+        fails: &'static str,
+    }
+
+    impl Failing {
+        fn on(fails: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                queue: InMemoryJobQueue::default(),
+                fails,
+            })
+        }
+
+        fn check(&self, method: &str) -> Result<(), AppError> {
+            if method == self.fails {
+                Err(AppError::internal(std::io::Error::other(
+                    "the queue did not answer",
+                )))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[async_trait]
+    impl JobQueue for Failing {
+        async fn push(&self, job: &QueuedJob) -> Result<bool, AppError> {
+            self.check("push")?;
+            self.queue.push(job).await
+        }
+
+        async fn claim(
+            &self,
+            now: DateTime<Utc>,
+            lease_until: DateTime<Utc>,
+            limit: u32,
+        ) -> Result<Vec<ClaimedJob>, AppError> {
+            self.check("claim")?;
+            self.queue.claim(now, lease_until, limit).await
+        }
+
+        async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError> {
+            self.check("complete")?;
+            self.queue.complete(job).await
+        }
+
+        async fn retry(
+            &self,
+            job: &ClaimedJob,
+            run_at: DateTime<Utc>,
+            error: &str,
+        ) -> Result<(), AppError> {
+            self.check("retry")?;
+            self.queue.retry(job, run_at, error).await
+        }
+
+        async fn pass_over(
+            &self,
+            job: &ClaimedJob,
+            run_at: DateTime<Utc>,
+            since: DateTime<Utc>,
+        ) -> Result<(), AppError> {
+            self.check("pass_over")?;
+            self.queue.pass_over(job, run_at, since).await
+        }
+    }
+
+    /// Checks that `event` says `message`, with the queue's failure as its
+    /// error, by which error trackers tell failures apart, and the whole
+    /// error in `details`, since a JSON log keeps only an error's message.
+    fn assert_queue_failed(event: &ErrorEvent, message: &str) {
+        assert_eq!(event.message, message);
+        assert_eq!(
+            event.errors["error"],
+            ["the queue did not answer"],
+            "{event:?}"
+        );
+        let details = &event.fields["details"];
+        assert!(
+            details.contains("Internal") && details.contains("the queue did not answer"),
+            "{details}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_fails_is_logged_with_its_cause_as_the_error() {
+        let traced = TracedErrors::start();
+        let setup = setup_with(Failing::on("claim"));
+
+        assert_eq!(setup.worker(2).run_due().await, 0);
+        let (stop, stopped) = watch::channel(false);
+        let running = tokio::spawn(setup.worker(2).run(stopped));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while traced.events().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the worker logged the claim that failed");
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), running)
+            .await
+            .expect("the worker stopped")
+            .unwrap();
+
+        let events = traced.events();
+        assert!(events.len() >= 2, "{events:?}");
+        for event in &events {
+            assert_queue_failed(event, "claiming jobs failed");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_try_whose_end_cannot_be_saved_is_logged_with_its_cause_as_the_error() {
+        let traced = TracedErrors::start();
+        let setup = setup_with(Failing::on("complete"));
+        setup.enqueue(WORKS).await;
+
+        assert_eq!(setup.worker(2).run_due().await, 1);
+
+        let events = traced.events();
+        let [event] = events.as_slice() else {
+            panic!("expected one event, got {events:?}");
+        };
+        assert_queue_failed(
+            event,
+            "ending the try failed; the job runs again once its lease runs out",
+        );
     }
 
     #[tokio::test]
