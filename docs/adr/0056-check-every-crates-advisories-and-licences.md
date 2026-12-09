@@ -21,7 +21,7 @@ The alternatives were (issue #69):
   - **bans:** a crate in more than one version is reported, and does not fail;
   - **sources:** crates.io only. A crate from another registry, or from a git repository, fails.
 - **cargo-deny 0.22.3 is installed by `taiki-e/install-action`, pinned by commit.** It checks the release's sha256 against its manifest, and `fallback: none` keeps it from building or downloading anything else.
-- **An ignore needs the maintainer's agreement, its reason, and its `expiry`**, as an ignore of the image scan does ([`.github/AGENTS.md`](../../.github/AGENTS.md)). Once that date passes, the advisory fails again. The first is RUSTSEC-2026-0543, chrono is unmaintained: until #CHRONO replaces it, and at the latest until 2027-03-09.
+- **An ignore needs the maintainer's agreement, its reason, and its `expiry`**, as an ignore of the image scan does ([`.github/AGENTS.md`](../../.github/AGENTS.md)). Once that date passes, the advisory fails again. The first is RUSTSEC-2026-0543, chrono is unmaintained: until #114 replaces it, and at the latest until 2027-03-09.
 - **`deny.toml` is in `EVERYTHING`** ([`xtask/src/affected.rs`](../../xtask/src/affected.rs)). It belongs to no package, so a change to it alone checks every package, this job included.
 - **No schedule.** A schedule on `ci.yml` would rerun every job, the image's build and scan included, to learn what the next push learns.
 - **The job is a required check of the `main` ruleset**, named "Dependencies", as each job of `commit.yml` is.

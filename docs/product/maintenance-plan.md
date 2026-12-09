@@ -77,7 +77,7 @@ The open maintenance work:
 - the [known issues](known-issues.md);
 - the [technical debt register](tech-debt.md);
 - the "Next" items on the [roadmap](roadmap.md);
-- each ignore in [`deny.toml`](../../deny.toml), before it ends: chrono's, RUSTSEC-2026-0543, on 2027-03-09 (#CHRONO).
+- each ignore in [`deny.toml`](../../deny.toml), before it ends: chrono's, RUSTSEC-2026-0543, on 2027-03-09 (#114).
 
 No schedule has been agreed, so nothing is overdue yet. Review this plan before each release.
 
