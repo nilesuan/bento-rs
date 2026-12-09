@@ -84,7 +84,7 @@ No risk has been accepted. RISK-03 was treated rather than accepted, as decided 
 | Decide whether a branch must be up to date with `main` before it merges | RISK-09 | Maintainer | When #52 merges | Pending. Each push checks the branch, not its merge ([ADR 0045](../adr/0045-test-in-tiers.md#consequences)) |
 | Limit `/graphql`'s body and batch, and refuse the example secret at startup | RISK-03, RISK-12 | Maintainer | Before 0.1.0 | Done on 2026-12-05 in #20 and #19, with tests |
 | Review and merge the stack from the bottom | RISK-02, DEP-01 | Maintainer | Before 0.1.0 | Done on 2026-12-05: the stack merged into `main` |
-| Add an advisory and licence check to CI (issue #69) | RISK-05, RISK-04 | Maintainer | Next release | Done on 2026-12-10 in #115: the Dependencies job fails on an advisory, a licence not allowed, or a source other than crates.io ([ADR 0056](../adr/0056-check-every-crates-advisories-and-licences.md)) |
+| Add an advisory and licence check to CI (issue #69) | RISK-05, RISK-04 | Maintainer | Next release | Done on 2026-12-09 in #115: the Dependencies job fails on an advisory, a licence not allowed, or a source other than crates.io ([ADR 0056](../adr/0056-check-every-crates-advisories-and-licences.md)) |
 | Require Dependencies on `main` | RISK-05, RISK-09 | Maintainer | Once the job has passed on `main` | Pending. Decided on 2026-12-09: the `main` ruleset requires it once it has passed on `main` |
 | Decide whether the template ships rate limiting and CORS | RISK-03 | Maintainer | Before the first project faces the internet | Decided on 2026-12-05: it ships both. Done on 2026-12-06 in #42 ([ADR 0038](../adr/0038-limit-attempts.md)) and #41, with tests |
 
