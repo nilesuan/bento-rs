@@ -8,6 +8,7 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 | `workflows/pull-request.yml` | On each pull request, and from `ci.yml` | Runs the integration tests the change calls for, with only their services, started from `docker-compose.yml`. When the dependencies or the toolchain change, it also checks the minimum Rust version. When those or the image's recipe change, it builds the image, starts its binary and scans it |
 | `workflows/ci.yml` | On each push to `main`, and from Run workflow | Calls both of the others, on everything ([ADR 0045](../docs/adr/0045-test-in-tiers.md)) |
 | `actionlint.yaml` | With the Workflow lint job | actionlint's settings: each finding it ignores, with the reason |
+| `grype.yaml` | With the Docker image job of `pull-request.yml` | Grype's settings for the image scan of pull requests and `main`: each finding it ignores, with the reason. A release's scan reads none |
 | `workflows/release.yml` | On a `v*` tag | Checks that the push run of `ci.yml` passed on the tag's commit of `main`, and that no migration of an earlier release changed, then publishes the image to the GitHub Container Registry, scanned and signed, with an SBOM and provenance ([run the image](../docs/guides/run-the-image.md)) |
 | `dependabot.yml` | Weekly | Proposes new digests for the base images, and new commits for the actions |
 
@@ -20,6 +21,6 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 - **Each `run:` script passes shellcheck**, which the Workflow lint job runs. Split a list of arguments into an array with `read -ra`, and quote each variable.
 - **Never put an event's text in `run:` with `${{ … }}`.** A title or a branch name becomes code there. Pass it through `env:`, and quote it. Never run a pull request's code from `pull_request_target`.
 - **Never push a fork's commits to a branch here unless the maintainer asks.** The push runs their workflows, as they define them, with this repository's secrets.
-- **Never lower the image scan's cutoff, or ignore a finding, to pass.** Update the base image or the crate. An ignore needs the maintainer's agreement, and its reason written beside it.
+- **Never lower the image scan's cutoff, or ignore a finding, to pass.** Update the base image or the crate. An ignore needs the maintainer's agreement, and its reason written beside it, in `grype.yaml`, which a release's scan does not read: a release never ignores one. Record it as a [known issue](../docs/product/known-issues.md), with the date it ends.
 - **Never dismiss a CodeQL alert to pass.** The `main` ruleset holds a pull request while CodeQL reports on it an alert of high or critical security severity, or one of error severity. The rule does not apply to Dependabot pull requests analyzed by default setup. Fix the code. A dismissal needs the maintainer's agreement, and its reason in the alert's comment.
 - **The issue and pull request templates** ask for what a reviewer and an agent need. Keep their fields.

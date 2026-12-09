@@ -19,7 +19,8 @@
 //! The Docker image, and the build on the minimum Rust version, are checked
 //! again when the dependencies or the toolchain change: `Cargo.lock`, the
 //! root `Cargo.toml` or a package's, or the toolchain file, and, for the
-//! image, the Dockerfile or `.dockerignore`. A change to code alone leaves
+//! image, the Dockerfile, `.dockerignore` or the scan's settings,
+//! `.github/grype.yaml`. A change to code alone leaves
 //! them to the run on `main`, which checks everything
 //! ([ADR 0045](../../docs/adr/0045-test-in-tiers.md)).
 
@@ -53,8 +54,8 @@ const EVERYTHING: &[&str] = &[
 /// built into the image, and on the minimum Rust version, again.
 const MANIFEST: &str = "Cargo.toml";
 
-/// Files that the image's build reads, besides the packages.
-const IMAGE_FILES: &[&str] = &["Dockerfile", ".dockerignore"];
+/// Files that the image's build, or its scan, reads, besides the packages.
+const IMAGE_FILES: &[&str] = &["Dockerfile", ".dockerignore", ".github/grype.yaml"];
 
 /// Instructions for coding agents, which any folder may hold
 /// ([ADR 0031](../../docs/adr/0031-instructions-per-folder.md)). No build
@@ -634,6 +635,12 @@ mod tests {
         assert!(affected.packages.is_empty());
         assert!(affected.image);
         assert!(!affected.msrv);
+
+        // What the scan ignores is checked by scanning the image again.
+        let ignores = changing(&[".github/grype.yaml"]);
+        assert!(ignores.packages.is_empty());
+        assert!(ignores.image);
+        assert!(!ignores.msrv);
     }
 
     #[test]

@@ -189,7 +189,9 @@ jobs:
       # Fails on a known vulnerability, high or critical, that has a fix: in
       # Debian's packages, or in a crate compiled into the binary, which
       # cargo-auditable lists inside it. A vulnerability with no fix yet is
-      # not counted: nothing in a pull request could remove it.
+      # not counted: nothing in a pull request could remove it. Nor is one
+      # that grype.yaml ignores, with the maintainer's agreement; a release's
+      # scan reads no such file.
       - name: Scan the image
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
@@ -198,3 +200,4 @@ jobs:
           severity-cutoff: high
           only-fixed: true
           output-format: table
+          config: .github/grype.yaml
