@@ -152,7 +152,7 @@ lapin = { version = "4.13.0", default-features = false, features = [
 # No `pool`: a send that the worker gives up on at its deadline leaves its
 # connection mid-transaction, and a pool would hand that connection, and the
 # reply still on its way, to the next email. Each send opens its own.
-lettre = { version = "0.11.25", default-features = false, features = [
+lettre = { version = "0.11.26", default-features = false, features = [
     "builder",
     "hostname",
     "smtp-transport",

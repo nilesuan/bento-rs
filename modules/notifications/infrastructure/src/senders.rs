@@ -123,3 +123,44 @@ impl EmailSender for LogEmailSender {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FROM: &str = "Shop <no-reply@shop.example>";
+
+    /// The forms that the doc comment of `SmtpEmailSender::new` and the
+    /// guide to sending email give.
+    #[test]
+    fn the_documented_urls_are_accepted() {
+        for url in [
+            "smtp://localhost:1025",
+            "smtp://user:password@smtp.example:587?tls=required",
+            "smtps://user:password@smtp.example:465",
+        ] {
+            assert!(SmtpEmailSender::new(url, FROM).is_ok(), "{url} is refused");
+        }
+    }
+
+    /// lettre 0.11.25 ignored any parameter but `tls`, so a misspelt `tls`
+    /// gave plain SMTP, which sends the password and every email
+    /// unencrypted. Since 0.11.26, a parameter other than `tls`, a second
+    /// `tls` or a fragment is refused, and the server does not start.
+    #[test]
+    fn a_url_with_a_parameter_other_than_one_tls_or_a_fragment_is_refused() {
+        for url in [
+            "smtp://user:password@smtp.example:587?tsl=required",
+            "smtp://user:password@smtp.example:587?tls=required&tls=none",
+            "smtp://user:password@smtp.example:587?tls=required#fragment",
+        ] {
+            assert!(
+                matches!(
+                    SmtpEmailSender::new(url, FROM),
+                    Err(MailSetupError::SmtpUrl(_))
+                ),
+                "{url} is accepted"
+            );
+        }
+    }
+}
