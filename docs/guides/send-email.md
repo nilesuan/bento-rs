@@ -152,6 +152,7 @@ Every one of these providers also runs an SMTP relay, and so do others, such as 
 - `smtps://…:465` for TLS from the start.
 - `smtp://…:587?tls=required` for STARTTLS.
 - Never use plain `smtp://` without `?tls=required` outside your machine, since it sends the password and every email unencrypted.
+- `tls` is the only parameter. Any other, such as a misspelt `tls`, a second `tls` or a fragment (`#…`), stops the server at start.
 
 | Provider | `MAIL_SMTP_URL` | User name | Password |
 | --- | --- | --- | --- |
@@ -162,7 +163,7 @@ Every one of these providers also runs an SMTP relay, and so do others, such as 
 | [Resend](https://resend.com/docs/send-with-smtp) | `smtps://resend:<api-key>@smtp.resend.com:465` | `resend` | An API key |
 | [Amazon SES](https://docs.aws.amazon.com/ses/latest/dg/smtp-connect.html) | `smtps://<user>:<password>@email-smtp.<region>.amazonaws.com:465` | SES SMTP credentials for that region, not an AWS access key | |
 
-Characters such as `@`, `:` and `/` in a user name or password must be percent-encoded: `@` is `%40` and `/` is `%2F`. Mailgun's logins contain an `@`, and SES passwords are base64, which can contain `/`. To encode one, run this, paste the value, then press Enter and Ctrl-D:
+Characters such as `@`, `:`, `/` and `#` in a user name or password must be percent-encoded: `@` is `%40`, `/` is `%2F` and `#` is `%23`. Mailgun's logins contain an `@`, and SES passwords are base64, which can contain `/`. To encode one, run this, paste the value, then press Enter and Ctrl-D:
 
 ```sh
 python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip(), safe=""))'
