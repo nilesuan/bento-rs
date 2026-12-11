@@ -27,7 +27,9 @@ impl From<DateTime> for Timestamp {
 
 // The description and the URL are those of async-graphql's scalar for
 // chrono, which the schema has always declared: the snapshot holds them byte
-// for byte, and introspection shows the URL.
+// for byte, and introspection shows the URL. rustdoc reads `<Utc>` as an HTML
+// tag that is never closed, but backticks would change the description.
+#[allow(rustdoc::invalid_html_tags)]
 /// Implement the DateTime<Utc> scalar
 ///
 /// The input/output is a string in RFC3339 format.
