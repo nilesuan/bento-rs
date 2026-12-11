@@ -141,6 +141,51 @@ mod tests {
     }
 
     #[test]
+    fn a_message_holds_its_times_as_it_always_has() {
+        // A message waits in the broker while a deploy runs, so a new time
+        // type writes the same text, and reads what this one wrote: 0, 3, 6
+        // or 9 digits, the fewest that hold the time (#114).
+        let at = |nanos| DateTime::from_timestamp(1_796_809_691, nanos).unwrap();
+        let job = QueuedJob::restore(
+            JobId::from_uuid(Uuid::nil()),
+            "files:DeleteContent".to_owned(),
+            "{}".to_owned(),
+            at(0),
+            1,
+            at(120_000_000),
+            None,
+            None,
+            None,
+        );
+
+        let text =
+            serde_json::to_string(&Body::passed_over(&job, at(123_456_789), at(123_456_000)))
+                .unwrap();
+
+        assert_eq!(
+            text,
+            r#"{"id":"00000000-0000-0000-0000-000000000000","kind":"files:DeleteContent","payload":"{}","runAt":"2026-12-09T09:48:11.123456789Z","tries":0,"enqueuedAt":"2026-12-09T09:48:11.120Z","passedOverAt":"2026-12-09T09:48:11.123456Z"}"#
+        );
+        for (time, nanos) in [
+            ("2026-12-09T09:48:11Z", 0),
+            ("2026-12-09T09:48:11.120Z", 120_000_000),
+            ("2026-12-09T09:48:11.123456Z", 123_456_000),
+            ("2026-12-09T09:48:11.123456789Z", 123_456_789),
+        ] {
+            let read: Body = serde_json::from_str(&format!(
+                r#"{{"id":"00000000-0000-0000-0000-000000000000","kind":"files:DeleteContent","payload":"{{}}","runAt":"{time}","tries":0,"enqueuedAt":"{time}","passedOverAt":"{time}"}}"#
+            ))
+            .unwrap();
+
+            assert_eq!(
+                (read.run_at, read.enqueued_at, read.passed_over_at),
+                (at(nanos), at(nanos), Some(at(nanos))),
+                "{time}"
+            );
+        }
+    }
+
+    #[test]
     fn a_job_sent_again_keeps_the_tries_the_broker_counted() {
         let at = DateTime::UNIX_EPOCH;
         let job = QueuedJob::restore(

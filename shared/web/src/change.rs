@@ -102,10 +102,82 @@ impl ChangeQuery {
 
 #[cfg(test)]
 mod tests {
+    use async_graphql::{EmptyMutation, EmptySubscription, Object, Schema};
     use kernel::{Action, Actor};
     use serde_json::json;
 
     use super::*;
+
+    /// Times of a change at 2026-12-09T09:48:11Z, plus the nanoseconds, as
+    /// REST and GraphQL write them: REST with `Z`, GraphQL with `+00:00`,
+    /// each with the fewest of 0, 3, 6 or 9 digits that hold the time.
+    /// Clients may compare the text, so a new time type writes it the same
+    /// (#114).
+    const TIMES: [(u32, &str, &str); 4] = [
+        (0, "2026-12-09T09:48:11Z", "2026-12-09T09:48:11+00:00"),
+        (
+            120_000_000,
+            "2026-12-09T09:48:11.120Z",
+            "2026-12-09T09:48:11.120+00:00",
+        ),
+        (
+            123_450_000,
+            "2026-12-09T09:48:11.123450Z",
+            "2026-12-09T09:48:11.123450+00:00",
+        ),
+        (
+            123_456_000,
+            "2026-12-09T09:48:11.123456Z",
+            "2026-12-09T09:48:11.123456+00:00",
+        ),
+    ];
+
+    fn change_at(nanos: u32) -> ChangeDto {
+        let at = DateTime::from_timestamp(1_796_809_691, nanos).expect("a time");
+        Change::new(&Actor::system(), Action::new("a:B"), "r", at).into()
+    }
+
+    struct Query(Vec<ChangeDto>);
+
+    #[Object]
+    impl Query {
+        async fn changes(&self) -> Vec<ChangeDto> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn rest_writes_a_time_as_it_always_has() {
+        for (nanos, rest, _) in TIMES {
+            let body = serde_json::to_value(change_at(nanos)).expect("JSON");
+
+            assert_eq!(body["changedAt"], rest);
+        }
+    }
+
+    #[tokio::test]
+    async fn graphql_writes_a_time_and_describes_its_type_as_it_always_has() {
+        let changes = TIMES.map(|(nanos, ..)| change_at(nanos)).to_vec();
+        let schema = Schema::new(Query(changes), EmptyMutation, EmptySubscription);
+
+        let response = schema
+            .execute(
+                r#"{ changes { changedAt } __type(name: "DateTime") { description specifiedByURL } }"#,
+            )
+            .await;
+
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert_eq!(
+            serde_json::to_value(&response.data).expect("JSON"),
+            json!({
+                "changes": TIMES.map(|(.., graphql)| json!({ "changedAt": graphql })),
+                "__type": {
+                    "description": "Implement the DateTime<Utc> scalar\n\nThe input/output is a string in RFC3339 format.",
+                    "specifiedByURL": "https://datatracker.ietf.org/doc/html/rfc3339",
+                },
+            })
+        );
+    }
 
     #[test]
     fn a_change_reads_the_same_over_rest_and_graphql() {

@@ -805,6 +805,34 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_holds_its_time_as_it_always_has() {
+        // Clients keep cursors between requests, so a new time type writes
+        // and reads these bytes: the seconds since 1970, rounded down, then
+        // the nanoseconds within the second, from 0 to 999,999,999 (#114).
+        for (key, pinned) in [
+            (
+                TimeAndId::new(
+                    DateTime::from_timestamp(1_800_000_000, 123_456_789).unwrap(),
+                    Uuid::from_u128(1),
+                ),
+                "AQEAAAAAa0nSAAdbzRUAAAAAAAAAAAAAAAAAAAAB",
+            ),
+            (
+                // 1.5 s before 1970: -2 seconds, and 500,000,000 nanoseconds.
+                TimeAndId::new(
+                    DateTime::UNIX_EPOCH - TimeDelta::milliseconds(1500),
+                    Uuid::from_u128(2),
+                ),
+                "AQH__________h3NZQAAAAAAAAAAAAAAAAAAAAAC",
+            ),
+        ] {
+            assert_eq!(key.to_cursor().as_str(), pinned);
+            let parsed = Cursor::parse(pinned).unwrap();
+            assert_eq!(TimeAndId::from_cursor(&parsed).unwrap(), key, "{pinned}");
+        }
+    }
+
+    #[test]
     fn a_cursor_that_no_page_gave_is_refused() {
         let wrong_version = URL_SAFE_NO_PAD.encode([2, 1, 0, 0]);
         let too_long = "A".repeat(200);

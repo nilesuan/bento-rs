@@ -617,6 +617,69 @@ mod tests {
     }
 
     #[test]
+    fn dates_read_as_they_always_have() {
+        // A policy keeps its dates as they were written, and is read again
+        // for each request, so a new time type reads and refuses what this
+        // one does (#114): a date it no longer read would fail every request
+        // that loads the policy.
+        let at = |seconds, nanos| DateTime::from_timestamp(seconds, nanos).unwrap();
+        for (value, instant) in [
+            ("2026-12-31T23:59:59Z", at(1_798_761_599, 0)),
+            ("2026-12-31t23:59:59z", at(1_798_761_599, 0)),
+            ("2026-12-31 23:59:59Z", at(1_798_761_599, 0)),
+            (
+                "2026-12-31T23:59:59.1234567891Z",
+                at(1_798_761_599, 123_456_789),
+            ),
+            ("2026-12-31T23:59:59+01:00", at(1_798_757_999, 0)),
+            ("2026-12-31T23:59:59-00:00", at(1_798_761_599, 0)),
+            // A date, at midnight UTC.
+            ("2026-12-31", at(1_798_675_200, 0)),
+            ("2026-1-5", at(1_767_571_200, 0)),
+            ("+2026-12-31", at(1_798_675_200, 0)),
+            (" 2026-12-31", at(1_798_675_200, 0)),
+            ("0000-01-01", at(-62_167_219_200, 0)),
+            // Seconds since 1970, which is what a date without dashes reads as.
+            ("20261231", at(20_261_231, 0)),
+            ("+5", at(5, 0)),
+            ("-1", at(-1, 0)),
+            ("253402300799", at(253_402_300_799, 0)),
+        ] {
+            assert_eq!(parse_date(value), Some(instant), "{value:?}");
+        }
+        // Read, though the instant may change with the type: a second 60,
+        // and a year beyond ±9999, up to the range's edges.
+        for value in [
+            "2026-12-31T23:59:60Z",
+            "2026-06-15T23:59:60Z",
+            "2026-12-31T23:59:60+01:00",
+            "-262143-01-01",
+            "+262142-12-31",
+            "253402300800",
+        ] {
+            assert!(parse_date(value).is_some(), "{value:?}");
+        }
+        for value in [
+            "2026-12-31T23:59:59+0100",
+            "2026-12-31T23:59:59+24:00",
+            "2026-12-31T23:59Z",
+            "2026-12-31T23:59:59",
+            "2026-12-31T23:59:59.Z",
+            "2026-12-31T23:59:59,5Z",
+            "2026-12-31_23:59:59Z",
+            "2026-12-31 ",
+            "02026-12-31",
+            "2026-02-30",
+            "-262144-01-01",
+            "+262143-01-01",
+            " 5",
+            "1.5",
+        ] {
+            assert_eq!(parse_date(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
     fn ip_ranges_of_both_families() {
         let v6 = context(&[("request:SourceIp", &["2001:db8::1"])]);
         let mapped = context(&[("request:SourceIp", &["::ffff:192.0.2.1"])]);
