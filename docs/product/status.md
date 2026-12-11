@@ -14,6 +14,10 @@
 
 ## Current position
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:d5d350d0f458348eebeff8370b57bcdaf4156ec52ddca35c835ca2ba2b7ba1ca -->
+
 | Field | Current value |
 |---|---|
 | Tracked scope and baseline | Release 0.1.0: `main`, which holds the whole stack of the [delivery plan](delivery-plan.md#ordered-work) since 2026-12-05 (`ce0be9a`), and every fix decided on 2026-12-05 since `f437cd4`, on 2026-12-06; the candidate is `main` |
@@ -21,9 +25,11 @@
 | Current delivery stage | S7 Launch: on 2026-12-11 the maintainer decided to release 0.1.0 with conditions ([below](#boundary-decision-and-updates)). S6 Verification closed with them: the stack was merged into `main` on 2026-12-05, and the fixes decided on 2026-12-05 by the end of 2026-12-06; CI passes there |
 | Active parallel work | S6: the [test report](test-report.md) and [known issues](known-issues.md); S8: the [maintenance plan](maintenance-plan.md), for after the release. #15 and #31, the Claude Code workflows, are merged |
 | Last completed boundary | S1 to S3 for 0.1.0, on 2026-12-04: the maintainer asked for each capability, and the order is the stack ([delivery plan](delivery-plan.md)) |
-| Next boundary and target scope | The release of 0.1.0: the tag `v0.1.0` on the commit of `main` that holds the release decision, once the run of `ci.yml` for its push passes; the image the tag publishes; and the GitHub release |
+| Next boundary and target scope | The release of 0.1.0: pass push CI on the candidate commit on `main` and record the pre-release reviews, then tag it `v0.1.0`. Publish the GitHub release once the tag’s image workflow succeeds |
 | Assessment | Ready with conditions, as the maintainer decided on 2026-12-11: the security review and the reviews of T-08, NFR-08, NFR-11 and NFR-17 did not run, and are accepted for 0.1.0 ([below](#boundary-decision-and-updates)) |
 | Next review and coordinator | Once 0.1.0 is tagged and published; Maintainer |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Stage position
 
@@ -44,6 +50,10 @@
 
 The boundary is the release decision for 0.1.0. The [register](register.md) holds every document's location; this table assesses only what the decision needs.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:84c4e64bf67f7e431f3266e4fe453955d0ca761c03138ffb5726c3284d4a9747 -->
+
 | Need and authoritative link | Timing or trigger | Action | Readiness | Gap and owner | Due before |
 |---|---|---|---|---|---|
 | Scope and acceptance: [PRD](prd.md) | Now | Create | In review | None: the open questions were decided on 2026-12-05 | 0.1.0 |
@@ -53,11 +63,13 @@ The boundary is the release decision for 0.1.0. The [register](register.md) hold
 | Risks: [risks](risks.md) | Now | Create | In review | No risk accepted: RISK-01, RISK-04, RISK-06, RISK-07, RISK-08 and RISK-10 stay open ([decision](#boundary-decision-and-updates)); Maintainer | Not set |
 | Design: [architecture](../architecture.md), [ADRs](../adr/README.md) | Now | Reuse | Sufficient | None | None |
 | Security: [threat model](threat-model.md), [SECURITY.md](../../SECURITY.md) | Now | Create | In review | No security review of the stack: NOT RUN and accepted for 0.1.0 (#132). No response time is promised, as the maintainer decided on 2026-12-11; Maintainer | Not set |
-| Release notes: [changelog](../../CHANGELOG.md) | Now | Create | Sufficient | None: the release has its dated section | None |
+| Release notes: [changelog](../../CHANGELOG.md) | Now | Create | Sufficient | The 0.1.0 section is ready; record the release date after tagging | None |
 | Versioning and release policy: [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md), [ADR 0037](../adr/0037-what-the-api-promises-its-clients.md) | Now | Create | Sufficient | None | None |
 | Operations: [build and deployment](build-and-deployment.md), [runbook](runbook.md), [observability plan](observability-plan.md) | Now | Create | In review | None for the template; each project completes its own; Maintainer | 0.1.0 |
 | Maintenance: [maintenance plan](maintenance-plan.md) | Later, after the release | Create | In review | The schedule is not agreed; Maintainer | The first maintenance cycle |
 | Production readiness, SLOs, incident response, backups | Conditional: a project deploys | N/A for the template | N/A | Each project | That project's launch |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Blockers and next actions
 
@@ -74,19 +86,33 @@ Done on 2026-12-05: the stack is merged into `main` (`ce0be9a`), with the fixes 
 Done on 2026-12-05: the maintainer decided KI-02, KI-03, KI-05 and KI-13 to KI-16, fix each before 0.1.0, and every open question of the PRD, all for 0.1.0 except moving the email outbox onto the jobs module and the new telemetry, deferred to 0.2.0 ([known issues](known-issues.md#risk-decision), [PRD](prd.md#open-questions-and-decision)). The versioning policy is [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md), and what the API promises its clients [ADR 0037](../adr/0037-what-the-api-promises-its-clients.md).
 
 Merged on 2026-12-06, each passing CI on `main` ([test report](test-report.md#ci-runs-on-main-since-the-stack)): #46, the warning at each start with the `log` mail transport (KI-12); #41, CORS (KI-03); #40, problem details for every error; #35, the decisions and ADRs 0036 and 0037; #37, retention (KI-05, [ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)); #43, records of changes to access (KI-15, [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)); #39, GraphQL's `Int`, which makes five fields nullable; #38, only confirmed provider addresses (KI-13, [ADR 0043](../adr/0043-only-confirmed-provider-addresses.md)); #45, the commands that run without the provider or RabbitMQ; #42, attempt limits (KI-02, [ADR 0038](../adr/0038-limit-attempts.md)); #44, draining, the workers' probes and the build's commit ([ADR 0044](../adr/0044-drain-probe-workers-and-name-the-commit.md)); #36, a newer release's jobs and built-ins that an older one leaves (KI-14, [ADR 0040](../adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)); #47, erasing a user in every module (KI-16, [ADR 0042](../adr/0042-erase-a-user-in-every-module.md)); and #48, the roadmap's plan for the OpenAPI document (KI-08). #34, which records that the stack is on `main`, merged at 22:57 UTC on 2026-12-05.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:be5904daa2eb56de54e504c8aa339c0cc0789375646e4707b0748345b3917932 -->
 
 The next actions, in order:
-1. Merge the release decision into `main`, and wait for the run of `ci.yml` for its push to pass: those are the release gates ([delivery plan](delivery-plan.md#ready-and-done)).
-2. Tag that commit `v0.1.0`, so that [`release.yml`](../../.github/workflows/release.yml) publishes its image, and publish the GitHub release, with the changelog's section as its notes.
-3. Record the release here: the tag, the image's digest, the runs and the date.
-4. Run the reviews that 0.1.0 shipped without, each in its issue: #132, #133, #134, #135 and #136.
+1. Merge the release decision into `main` and wait for the push run of `ci.yml` on that commit to pass ([release gates](delivery-plan.md#ready-and-done)).
+2. Before tagging, complete the reviews in the [maintenance schedule](maintenance-plan.md#maintenance-schedule) and record their results:
+   - Review Dependabot alerts and updates for dependencies and images, and run `cargo deny --locked check` against the candidate's `Cargo.lock`. Record the result with the candidate commit and UTC date. Put any updates in a pull request with passing CI, and use the resulting commit on `main` as the candidate once its push CI passes.
+   - Review repository collaborators, ruleset bypass lists and agent credentials; revoke unused tokens. Confirm GitHub private vulnerability reporting is enabled. Record the date and outcome of each check here, including any already completed for this release.
+3. Tag the qualified commit `v0.1.0` and wait for its [Release image workflow](../../.github/workflows/release.yml) to succeed before publishing the GitHub release. If it fails, hold publication, fix the cause and rerun on the tag. If the fix needs a different commit, follow the [procedure for giving up the failed tag](build-and-deployment.md#deployment-procedure) and qualify the new commit before tagging it. Use the changelog's 0.1.0 section as the GitHub release notes.
+4. Record the actual release date in the changelog after tagging. Record the release here: the tag, the image's digest, the runs and the date.
+5. Run the reviews that 0.1.0 shipped without, each in its issue: #132, #133, #134, #135 and #136.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are at their newest releases ([ADR 0023](../adr/0023-minimum-rust-1-94-1.md)).
 
 ## Boundary decision and updates
 
 **Release 0.1.0, with conditions: decided by the maintainer on 2026-12-11.** The [test report](test-report.md#recommendation) recommended a release with conditions. The decision:
-- **The release:** the commit of `main` that holds this decision, once the run of `ci.yml` for its push passes, since those checks are the release gates ([delivery plan](delivery-plan.md#ready-and-done)). That commit is the one to tag `v0.1.0`.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:63ca75ddb6a7e7670eb771b600d4fbf454d0bec79b7f686302dca97898b0ab5e -->
+
+- **The release:** tag the candidate commit on `main` that holds this decision after its push run of `ci.yml` passes and the pre-release reviews are recorded, as described in the [next actions](#blockers-and-next-actions).
+
+<!-- /coderabbit-ai-generated:v1 -->
 - **Not run, and accepted for 0.1.0:**
   - the security review of the stack, against the [threat model](threat-model.md) (#132);
   - the reviews that FR-19 and FR-20 (T-08, #133), NFR-08 (#134), NFR-11 (#135) and NFR-17 (#136) rest on;
