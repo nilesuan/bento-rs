@@ -201,4 +201,4 @@ AI: N/A, no AI input or model call at run time. Privacy: [DOC-14](privacy.md). A
 - [x] Scope, assets, actors, flows, trust boundaries and assumptions are explicit.
 - [x] Concrete threats cover the declared scope and legitimate business behaviour.
 - [ ] Treatments have owners, implementation state and observable verification. Three threats have no test, and many proposed controls are not built.
-- [ ] Residual decisions and omitted/unknown scope remain visible and time bounded. They are visible, but every decision is pending and none has an expiry.
+- [ ] Residual decisions and omitted/unknown scope remain visible and time bounded. They are visible. The known issues still open were decided on 2026-12-11, each reviewed at the next release decision, but the security review that did not run has no date (#132).

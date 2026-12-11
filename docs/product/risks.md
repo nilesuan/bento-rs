@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-06 |
+| Last reviewed | 2026-12-11 |
 | Review trigger | At each release decision, when a dependency changes, and when a risk's warning indicator fires |
 | Related work | [Delivery plan](delivery-plan.md), [assumptions](assumptions.md), [threat model](threat-model.md), [known issues](known-issues.md), [maintenance plan](maintenance-plan.md) |
 
@@ -70,14 +70,14 @@ The maintainer decides each case. There are no external commitments, so no date 
 
 ## Acceptance and closure
 
-No risk has been accepted. RISK-03 was treated rather than accepted, as decided on 2026-12-05, and closed when #42 and #41 merged on 2026-12-06; the other decisions below wait for the maintainer.
+No risk has been accepted. RISK-03 was treated rather than accepted, as decided on 2026-12-05, and closed when #42 and #41 merged on 2026-12-06; on 2026-12-11 the maintainer accepted none of the others, which stay open ([status](status.md#boundary-decision-and-updates)).
 
 | Risk ID | Residual risk | Actual decision | Authorized owner | Date and expiry | Evidence |
 |---|---|---|---|---|---|
 | RISK-03 | Projects must add rate limiting and CORS themselves; since #42 and #41, only limits on the rest of the API | Treat, not accept: the template ships both before 0.1.0 | Maintainer | Decided on 2026-12-05; closed on 2026-12-06, when #42 and #41 merged | [Known issues](known-issues.md#ki-02-no-rate-limiting), [PRD](prd.md#open-questions-and-decision), [ADR 0038](../adr/0038-limit-attempts.md) |
-| RISK-06 | One person reviews and releases | Pending | Maintainer | Before 0.1.0 | None |
-| RISK-08 | The RabbitMQ adapter needs 4.4 or later | Pending | Maintainer | Before 0.1.0 | [ADR 0021](../adr/0021-jobs-on-rabbitmq.md) |
-| RISK-10 | Floating image tags | Pending | Maintainer | Before 0.1.0 | None |
+| RISK-06 | One person reviews and releases | Not accepted: stays open | Maintainer | Decided on 2026-12-11; reviewed at each release decision | None |
+| RISK-08 | The RabbitMQ adapter needs 4.4 or later | Not accepted: stays open | Maintainer | Decided on 2026-12-11; reviewed at each release decision | [ADR 0021](../adr/0021-jobs-on-rabbitmq.md) |
+| RISK-10 | Floating image tags | Not accepted: stays open | Maintainer | Decided on 2026-12-11; reviewed at each release decision | None |
 
 ## Actions
 
@@ -110,4 +110,4 @@ The [threat model](threat-model.md) holds the security risks of the code, and th
 
 - [x] Material risks and dependencies have named owners and evidence.
 - [x] Mitigation, contingency, and escalation triggers are actionable.
-- [ ] Accepted risks have an actual authorized decision and review or expiry. No risk is accepted yet; the decisions are pending.
+- [x] Accepted risks have an actual authorized decision and review or expiry. No risk is accepted: on 2026-12-11 the maintainer accepted none, and RISK-06, RISK-08 and RISK-10 stay open, reviewed at each release decision ([status](status.md#boundary-decision-and-updates)).

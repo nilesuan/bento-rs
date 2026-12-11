@@ -14,7 +14,7 @@
 
 ## Product and scope
 
-- **Product and lifecycle stage:** bento-rs, a template for Rust APIs. It has not been released, and the candidate for 0.1.0 is in build and verification ([status](status.md)).
+- **Product and lifecycle stage:** bento-rs, a template for Rust APIs. It has not been released yet: on 2026-12-11 the maintainer decided to release 0.1.0 with conditions, and the candidate is in launch ([status](status.md)).
 - **Documentation coordinator:** Maintainer.
 - **Shared terms and naming:**
   - Terms are defined in [architecture.md](../architecture.md) and [conventions.md](../conventions.md).
@@ -128,7 +128,7 @@ The current stage, the next boundary and its readiness are in the [lifecycle sta
 
 - **Discovery decision:** proceed, from the maintainer's requests of 2026-12-04 ([product brief](product-brief.md#decision)).
 - **Build scope agreed:** each capability was asked for by the maintainer, with no separate sign-off ([PRD](prd.md#open-questions-and-decision)).
-- **Launch readiness:** pending, at the 0.1.0 release decision ([test report](test-report.md#recommendation)).
+- **Launch readiness:** ready with conditions, as the maintainer decided on 2026-12-11 ([status](status.md#boundary-decision-and-updates), [test report](test-report.md#recommendation)).
 - **Operational review:** N/A until a project deploys.
 - **Retirement decision:** N/A.
 
