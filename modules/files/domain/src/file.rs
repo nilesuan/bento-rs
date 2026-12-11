@@ -1,6 +1,6 @@
 use std::fmt;
 
-use chrono::{DateTime, Utc};
+use kernel::Timestamp;
 use uuid::Uuid;
 
 use crate::FileError;
@@ -196,7 +196,7 @@ pub struct File {
     content_type: ContentType,
     size_bytes: u64,
     blob_key: BlobKey,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 impl File {
@@ -206,7 +206,7 @@ impl File {
         name: FileName,
         content_type: ContentType,
         size_bytes: u64,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Self {
         let id = FileId::generate();
         Self {
@@ -228,7 +228,7 @@ impl File {
         content_type: ContentType,
         size_bytes: u64,
         blob_key: BlobKey,
-        created_at: DateTime<Utc>,
+        created_at: Timestamp,
     ) -> Self {
         Self {
             id,
@@ -265,7 +265,7 @@ impl File {
         &self.blob_key
     }
 
-    pub fn created_at(&self) -> DateTime<Utc> {
+    pub fn created_at(&self) -> Timestamp {
         self.created_at
     }
 }
@@ -391,7 +391,7 @@ mod tests {
             FileName::parse("a.txt").unwrap(),
             ContentType::octet_stream(),
             3,
-            DateTime::from_timestamp(0, 0).unwrap(),
+            Timestamp::from_timestamp(0, 0).unwrap(),
         );
 
         assert_eq!(file.blob_key(), &BlobKey::for_file(file.id()));

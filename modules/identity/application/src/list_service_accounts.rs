@@ -42,8 +42,7 @@ impl ListServiceAccounts {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
-    use kernel::PageRequest;
+    use kernel::{PageRequest, TimeDelta};
 
     use crate::testing::Harness;
 

@@ -12,7 +12,6 @@ publish.workspace = true
 kernel.workspace = true
 files-domain.workspace = true
 async-trait.workspace = true
-chrono.workspace = true
 serde.workspace = true
 tracing.workspace = true
 uuid.workspace = true

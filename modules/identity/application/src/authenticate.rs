@@ -87,9 +87,8 @@ impl Authenticate {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
     use identity_domain::{AccessClaims, Subject};
-    use kernel::ErrorKind;
+    use kernel::{ErrorKind, TimeDelta};
     use uuid::Uuid;
 
     use crate::testing::Harness;

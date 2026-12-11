@@ -8,7 +8,7 @@
 
 use std::{cmp::Ordering, net::IpAddr};
 
-use chrono::{DateTime, NaiveDate, Utc};
+use kernel::Timestamp;
 use serde_json::{Map, Value};
 
 use crate::{
@@ -404,18 +404,21 @@ fn parse_bool(value: &str) -> Option<bool> {
 }
 
 /// RFC 3339 (`2026-12-31T23:59:59Z`), a date (`2026-12-31`, midnight UTC),
-/// or seconds since 1970.
-fn parse_date(value: &str) -> Option<DateTime<Utc>> {
-    if let Ok(date) = DateTime::parse_from_rfc3339(value) {
-        return Some(date.with_timezone(&Utc));
+/// or seconds since 1970. Second 60 reads as the last nanosecond of second
+/// 59. A time past ±9999 reads as [`Timestamp::MIN`] or [`Timestamp::MAX`]
+/// up to the years -262,143 and 262,142, and is refused past them
+/// (ADR 0058).
+fn parse_date(value: &str) -> Option<Timestamp> {
+    if let Ok(date) = Timestamp::parse_from_rfc3339(value) {
+        return Some(date);
     }
-    if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-        return Some(date.and_hms_opt(0, 0, 0)?.and_utc());
+    if let Ok(date) = Timestamp::parse_from_ymd(value) {
+        return Some(date);
     }
     value
         .parse::<i64>()
         .ok()
-        .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+        .and_then(Timestamp::from_timestamp_clamped)
 }
 
 /// An IP address range: `203.0.113.0/24`, `2001:db8::/32`, or one address.
@@ -622,7 +625,7 @@ mod tests {
         // for each request, so a new time type reads and refuses what this
         // one does (#114): a date it no longer read would fail every request
         // that loads the policy.
-        let at = |seconds, nanos| DateTime::from_timestamp(seconds, nanos).unwrap();
+        let at = |seconds, nanos| Timestamp::from_timestamp(seconds, nanos).unwrap();
         for (value, instant) in [
             ("2026-12-31T23:59:59Z", at(1_798_761_599, 0)),
             ("2026-12-31t23:59:59z", at(1_798_761_599, 0)),

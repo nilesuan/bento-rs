@@ -1,6 +1,6 @@
 use std::fmt;
 
-use chrono::{DateTime, Utc};
+use kernel::Timestamp;
 use uuid::Uuid;
 
 use crate::OrderError;
@@ -63,8 +63,8 @@ pub struct Order {
     customer_id: CustomerId,
     total_cents: i64,
     status: OrderStatus,
-    placed_at: DateTime<Utc>,
-    cancelled_at: Option<DateTime<Utc>>,
+    placed_at: Timestamp,
+    cancelled_at: Option<Timestamp>,
 }
 
 impl Order {
@@ -73,7 +73,7 @@ impl Order {
     pub fn place(
         customer_id: CustomerId,
         total_cents: i64,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Self, OrderError> {
         if total_cents <= 0 {
             return Err(OrderError::InvalidTotal);
@@ -92,7 +92,7 @@ impl Order {
     }
 
     /// Cancels the order. An order can only be cancelled once.
-    pub fn cancel(&mut self, now: DateTime<Utc>) -> Result<(), OrderError> {
+    pub fn cancel(&mut self, now: Timestamp) -> Result<(), OrderError> {
         match self.status {
             OrderStatus::Placed => {
                 self.status = OrderStatus::Cancelled;
@@ -109,8 +109,8 @@ impl Order {
         customer_id: CustomerId,
         total_cents: i64,
         status: OrderStatus,
-        placed_at: DateTime<Utc>,
-        cancelled_at: Option<DateTime<Utc>>,
+        placed_at: Timestamp,
+        cancelled_at: Option<Timestamp>,
     ) -> Self {
         Self {
             id,
@@ -138,11 +138,11 @@ impl Order {
         self.status
     }
 
-    pub fn placed_at(&self) -> DateTime<Utc> {
+    pub fn placed_at(&self) -> Timestamp {
         self.placed_at
     }
 
-    pub fn cancelled_at(&self) -> Option<DateTime<Utc>> {
+    pub fn cancelled_at(&self) -> Option<Timestamp> {
         self.cancelled_at
     }
 }
@@ -151,8 +151,8 @@ impl Order {
 mod tests {
     use super::*;
 
-    fn now() -> DateTime<Utc> {
-        DateTime::from_timestamp(1_767_225_600, 0).unwrap()
+    fn now() -> Timestamp {
+        Timestamp::from_timestamp(1_767_225_600, 0).unwrap()
     }
 
     fn customer() -> CustomerId {

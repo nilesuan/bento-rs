@@ -2,11 +2,12 @@
 //! that it did not write itself. Ignored by default, like the contract's
 //! Postgres run.
 
-use chrono::{TimeDelta, Utc};
+use kernel::{TimeDelta, Timestamp};
 use notifications_domain::{
     DeliveryError, Email, EmailAddress, Message, Notification, NotificationRepository, Subject,
 };
 use notifications_infrastructure::PgNotificationRepository;
+use platform::database::PgTimestamp;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -21,7 +22,7 @@ mod postgres {
             Subject::parse("Reset your password").expect("valid subject"),
             body,
         );
-        Notification::new(Message::Email(email), Utc::now())
+        Notification::new(Message::Email(email), Timestamp::now())
     }
 
     async fn stored_body(pool: &PgPool, notification: &Notification) -> String {
@@ -48,7 +49,7 @@ mod postgres {
         for notification in [&sent, &refused, &retried] {
             outbox.insert(notification).await.expect("insert");
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         let lease = now + TimeDelta::minutes(5);
 
         for mut claimed in outbox.claim_due(now, lease, 10).await.expect("claim") {
@@ -88,7 +89,7 @@ mod postgres {
         // Due by the test's clock, which the claim uses. The database's own
         // clock may run ahead of it, as Docker Desktop's can by milliseconds:
         // a row due at its now() would not be due yet.
-        let now = Utc::now();
+        let now = Timestamp::now();
         // Written by hand, as a later build or an edit could: no address in it.
         let broken = Uuid::now_v7();
         sqlx::query(
@@ -97,7 +98,7 @@ mod postgres {
          VALUES ($1, 'email', 'not an address', 'Hello', 'Hi', 'pending', 0, $2, $2)",
         )
         .bind(broken)
-        .bind(now)
+        .bind(PgTimestamp::from(now))
         .execute(&pool)
         .await
         .expect("insert a broken row");

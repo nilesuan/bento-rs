@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-use chrono::TimeDelta;
-use kernel::{AppError, Clock};
+use kernel::{AppError, Clock, TimeDelta};
 use notifications_domain::NotificationRepository;
 
 /// Deletes the notifications that were sent or given up on more than the
@@ -48,8 +47,7 @@ impl DeleteOldNotifications {
 mod tests {
     use std::sync::Arc;
 
-    use chrono::{DateTime, TimeDelta, Utc};
-    use kernel::{AppError, Clock, FixedClock, SystemClock};
+    use kernel::{AppError, Clock, FixedClock, SystemClock, TimeDelta, Timestamp};
     use notifications_domain::{
         DeliveryError, Email, EmailAddress, Message, Notification, NotificationRepository,
         NotificationStatus, Subject,
@@ -61,7 +59,7 @@ mod tests {
     const RETENTION: TimeDelta = TimeDelta::days(30);
     const LEASE: TimeDelta = TimeDelta::minutes(5);
 
-    fn email(to: &str, now: DateTime<Utc>) -> Notification {
+    fn email(to: &str, now: Timestamp) -> Notification {
         let email = Email::new(
             EmailAddress::parse(to).unwrap(),
             Subject::parse("Confirm your address").unwrap(),
@@ -74,7 +72,7 @@ mod tests {
     /// still waiting, each tried with a lease that ends [`LEASE`] later.
     /// The outbox saves outcomes only before a lease ends by the real
     /// clock, so `now` is the real time.
-    async fn outbox(now: DateTime<Utc>) -> InMemoryNotificationRepository {
+    async fn outbox(now: Timestamp) -> InMemoryNotificationRepository {
         let outbox = InMemoryNotificationRepository::default();
         for to in ["sent@example.com", "failed@example.com", "busy@example.com"] {
             outbox.insert(&email(to, now)).await.unwrap();
@@ -96,7 +94,7 @@ mod tests {
 
     async fn sweep(
         outbox: &InMemoryNotificationRepository,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<u64, AppError> {
         DeleteOldNotifications::new(
             Arc::new(outbox.clone()),

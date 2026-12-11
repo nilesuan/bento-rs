@@ -3,10 +3,11 @@
 //! over REST and GraphQL.
 
 use async_graphql::{Enum, SimpleObject};
-use chrono::{DateTime, Utc};
 use kernel::{AppError, Author, Change, ChangeFilter, PageRequest};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::DateTime;
 
 /// Who made a change: `USER`, `SERVICE_ACCOUNT`, `SYSTEM` (startup, a
 /// command such as `bento grant-role`, or a job such as a deleted user's
@@ -28,7 +29,7 @@ pub enum ActorKindDto {
 #[graphql(name = "Change")]
 pub struct ChangeDto {
     pub id: Uuid,
-    pub changed_at: DateTime<Utc>,
+    pub changed_at: DateTime,
     pub actor_kind: ActorKindDto,
     /// The user or service account that made it: null for the system and
     /// for anonymous callers.
@@ -55,7 +56,7 @@ impl From<Change> for ChangeDto {
         };
         Self {
             id: change.id,
-            changed_at: change.at,
+            changed_at: change.at.into(),
             actor_kind,
             actor_id: change.by.id(),
             action: change.action,
@@ -103,7 +104,7 @@ impl ChangeQuery {
 #[cfg(test)]
 mod tests {
     use async_graphql::{EmptyMutation, EmptySubscription, Object, Schema};
-    use kernel::{Action, Actor};
+    use kernel::{Action, Actor, Timestamp};
     use serde_json::json;
 
     use super::*;
@@ -133,7 +134,7 @@ mod tests {
     ];
 
     fn change_at(nanos: u32) -> ChangeDto {
-        let at = DateTime::from_timestamp(1_796_809_691, nanos).expect("a time");
+        let at = Timestamp::from_timestamp(1_796_809_691, nanos).expect("a time");
         Change::new(&Actor::system(), Action::new("a:B"), "r", at).into()
     }
 
@@ -186,7 +187,7 @@ mod tests {
             &Actor::user(admin),
             Action::new("access:AssignRole"),
             "urn:bento::access:role/admin",
-            DateTime::from_timestamp(0, 0).expect("a time"),
+            Timestamp::from_timestamp(0, 0).expect("a time"),
         )
         .principal(ada);
         let id = change.id;
@@ -206,7 +207,7 @@ mod tests {
                 "principalId": ada,
             })
         );
-        let system = Change::new(&Actor::system(), Action::new("a:B"), "r", Utc::now());
+        let system = Change::new(&Actor::system(), Action::new("a:B"), "r", Timestamp::now());
         let body = serde_json::to_value(ChangeDto::from(system)).expect("JSON");
         assert_eq!(body["actorKind"], "SYSTEM");
         assert_eq!(body["actorId"], json!(null));

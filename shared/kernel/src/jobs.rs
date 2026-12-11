@@ -16,11 +16,10 @@
 use std::{fmt, time::Duration};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
-use crate::AppError;
+use crate::{AppError, Timestamp};
 
 /// A kind of job, named `<module>:<Job>` like an action:
 /// `files:DeleteContent`. Its module declares it in `domain/src/jobs.rs`
@@ -106,7 +105,7 @@ impl fmt::Display for JobKind {
 pub struct NewJob {
     kind: JobKind,
     payload: String,
-    run_at: Option<DateTime<Utc>>,
+    run_at: Option<Timestamp>,
 }
 
 impl NewJob {
@@ -124,7 +123,7 @@ impl NewJob {
 
     /// The same job, not run before `at`.
     #[must_use]
-    pub fn at(self, at: DateTime<Utc>) -> Self {
+    pub fn at(self, at: Timestamp) -> Self {
         Self {
             run_at: Some(at),
             ..self
@@ -141,7 +140,7 @@ impl NewJob {
     }
 
     /// The earliest the job may run: `None` for as soon as a worker is free.
-    pub fn run_at(&self) -> Option<DateTime<Utc>> {
+    pub fn run_at(&self) -> Option<Timestamp> {
         self.run_at
     }
 }
@@ -167,7 +166,7 @@ pub struct Job {
     kind: JobKind,
     payload: String,
     attempt: u32,
-    enqueued_at: DateTime<Utc>,
+    enqueued_at: Timestamp,
 }
 
 impl Job {
@@ -178,7 +177,7 @@ impl Job {
         kind: JobKind,
         payload: impl Into<String>,
         attempt: u32,
-        enqueued_at: DateTime<Utc>,
+        enqueued_at: Timestamp,
     ) -> Self {
         Self {
             id,
@@ -204,7 +203,7 @@ impl Job {
         self.attempt
     }
 
-    pub fn enqueued_at(&self) -> DateTime<Utc> {
+    pub fn enqueued_at(&self) -> Timestamp {
         self.enqueued_at
     }
 
@@ -272,7 +271,7 @@ mod tests {
         let payload = Payload {
             key: "files/1".to_owned(),
         };
-        let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let at = Timestamp::from_timestamp(1_800_000_000, 0).unwrap();
 
         let new = NewJob::new(DELETE_CONTENT, &payload).unwrap().at(at);
         let job = Job::new(Uuid::nil(), new.kind(), new.payload(), 1, at);
@@ -289,7 +288,7 @@ mod tests {
             DELETE_CONTENT,
             "[1, 2]",
             1,
-            DateTime::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
         );
 
         let err = job.payload::<Payload>().unwrap_err();

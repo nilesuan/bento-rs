@@ -5,8 +5,7 @@ use access_domain::{
     PRINCIPAL_ROLE, PolicySource, Principal, RoleName, SOURCE_IP, Verdict, evaluate,
 };
 use async_trait::async_trait;
-use chrono::SecondsFormat;
-use kernel::{AccessRequest, Actor, AppError, Authorizer, Clock, Decision};
+use kernel::{AccessRequest, Actor, AppError, Authorizer, Clock, Decision, SecondsFormat};
 
 /// The access module's [`Authorizer`], which `server` gives to every module.
 ///
@@ -110,7 +109,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     use access_infrastructure::InMemoryAccessStore;
-    use kernel::{Action, ConditionKey, FixedClock};
+    use kernel::{Action, ConditionKey, FixedClock, Timestamp};
     use serde_json::{Value, json};
     use uuid::Uuid;
 
@@ -372,7 +371,7 @@ mod tests {
             (123_450_000, "2026-12-09T09:48:11.123450Z"),
             (123_456_789, "2026-12-09T09:48:11.123456789Z"),
         ] {
-            let now = chrono::DateTime::from_timestamp(1_796_809_691, nanos).unwrap();
+            let now = Timestamp::from_timestamp(1_796_809_691, nanos).unwrap();
             let authorizer = PolicyAuthorizer::new(
                 Arc::new(InMemoryAccessStore::default()),
                 Arc::new(FixedClock(now)),

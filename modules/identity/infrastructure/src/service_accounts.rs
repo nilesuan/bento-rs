@@ -5,13 +5,12 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use identity_domain::{
     ChangeLog, ClientSecret, ClientSecretRepository, IdentityError, Revocation, ServiceAccount,
     ServiceAccountRepository, TokenHash,
 };
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId};
-use platform::database::{Database, list_changes, push_page, record_change};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId, Timestamp};
+use platform::database::{Database, PgTimestamp, list_changes, push_page, record_change};
 use sqlx::QueryBuilder;
 use uuid::Uuid;
 
@@ -140,7 +139,7 @@ impl ClientSecretRepository for InMemoryServiceAccountStore {
     async fn list_working(
         &self,
         service_account_id: Uuid,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Vec<ClientSecret>, AppError> {
         let mut working: Vec<ClientSecret> = self
             .state()
@@ -175,7 +174,7 @@ impl ClientSecretRepository for InMemoryServiceAccountStore {
         Ok(Revocation::Revoked)
     }
 
-    async fn record_use(&self, secret_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
+    async fn record_use(&self, secret_id: Uuid, at: Timestamp) -> Result<(), AppError> {
         if let Some(secret) = self
             .state()
             .secrets
@@ -187,9 +186,9 @@ impl ClientSecretRepository for InMemoryServiceAccountStore {
         Ok(())
     }
 
-    async fn delete_stopped(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+    async fn delete_stopped(&self, before: Timestamp, limit: u32) -> Result<u64, AppError> {
         let mut state = self.state();
-        let mut stopped: Vec<(DateTime<Utc>, Uuid)> = state
+        let mut stopped: Vec<(Timestamp, Uuid)> = state
             .secrets
             .iter()
             .filter(|secret| secret.works_until() < before)
@@ -243,7 +242,8 @@ struct AccountRow {
     id: Uuid,
     name: String,
     description: String,
-    created_at: DateTime<Utc>,
+    #[sqlx(try_from = "PgTimestamp")]
+    created_at: Timestamp,
 }
 
 impl From<AccountRow> for ServiceAccount {
@@ -257,10 +257,12 @@ struct SecretRow {
     id: Uuid,
     service_account_id: Uuid,
     token_hash: Vec<u8>,
-    created_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-    last_used_at: Option<DateTime<Utc>>,
-    revoked_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "PgTimestamp")]
+    created_at: Timestamp,
+    #[sqlx(try_from = "PgTimestamp")]
+    expires_at: Timestamp,
+    last_used_at: Option<PgTimestamp>,
+    revoked_at: Option<PgTimestamp>,
 }
 
 impl TryFrom<SecretRow> for ClientSecret {
@@ -277,8 +279,8 @@ impl TryFrom<SecretRow> for ClientSecret {
             hash,
             row.created_at,
             row.expires_at,
-            row.last_used_at,
-            row.revoked_at,
+            row.last_used_at.map(Timestamp::from),
+            row.revoked_at.map(Timestamp::from),
         ))
     }
 }
@@ -294,7 +296,7 @@ impl ServiceAccountRepository for PgServiceAccountStore {
         .bind(account.id())
         .bind(account.name())
         .bind(account.description())
-        .bind(account.created_at())
+        .bind(PgTimestamp::from(account.created_at()))
         .execute(&mut *tx)
         .await
         .map_err(|err| {
@@ -378,7 +380,7 @@ impl ClientSecretRepository for PgServiceAccountStore {
              WHERE service_account_id = $1 AND revoked_at IS NULL AND expires_at > $2",
         )
         .bind(secret.service_account_id())
-        .bind(change.at)
+        .bind(PgTimestamp::from(change.at))
         .fetch_one(&mut *tx)
         .await
         .map_err(AppError::internal)?;
@@ -394,10 +396,10 @@ impl ClientSecretRepository for PgServiceAccountStore {
         .bind(secret.id())
         .bind(secret.service_account_id())
         .bind(secret.hash().as_bytes().as_slice())
-        .bind(secret.created_at())
-        .bind(secret.expires_at())
-        .bind(secret.last_used_at())
-        .bind(secret.revoked_at())
+        .bind(PgTimestamp::from(secret.created_at()))
+        .bind(PgTimestamp::from(secret.expires_at()))
+        .bind(secret.last_used_at().map(PgTimestamp::from))
+        .bind(secret.revoked_at().map(PgTimestamp::from))
         .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
@@ -423,7 +425,7 @@ impl ClientSecretRepository for PgServiceAccountStore {
     async fn list_working(
         &self,
         service_account_id: Uuid,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Vec<ClientSecret>, AppError> {
         sqlx::query_as::<_, SecretRow>(concat!(
             "SELECT id, service_account_id, token_hash, created_at, expires_at, last_used_at, ",
@@ -432,7 +434,7 @@ impl ClientSecretRepository for PgServiceAccountStore {
             "ORDER BY created_at DESC, id DESC"
         ))
         .bind(service_account_id)
-        .bind(now)
+        .bind(PgTimestamp::from(now))
         .fetch_all(self.db.writer())
         .await
         .map_err(AppError::internal)?
@@ -454,7 +456,7 @@ impl ClientSecretRepository for PgServiceAccountStore {
         )
         .bind(secret_id)
         .bind(service_account_id)
-        .bind(change.at)
+        .bind(PgTimestamp::from(change.at))
         .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?
@@ -481,13 +483,13 @@ impl ClientSecretRepository for PgServiceAccountStore {
         })
     }
 
-    async fn record_use(&self, secret_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
+    async fn record_use(&self, secret_id: Uuid, at: Timestamp) -> Result<(), AppError> {
         sqlx::query(
             "UPDATE identity.client_secrets SET last_used_at = $2 \
              WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < $2)",
         )
         .bind(secret_id)
-        .bind(at)
+        .bind(PgTimestamp::from(at))
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
@@ -496,7 +498,7 @@ impl ClientSecretRepository for PgServiceAccountStore {
 
     // No index: a service account has two working secrets at most, and
     // keeps the others only until they are swept, so the table stays small.
-    async fn delete_stopped(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+    async fn delete_stopped(&self, before: Timestamp, limit: u32) -> Result<u64, AppError> {
         let deleted = sqlx::query(
             "WITH stopped AS ( \
                  SELECT id FROM identity.client_secrets \
@@ -508,7 +510,7 @@ impl ClientSecretRepository for PgServiceAccountStore {
              DELETE FROM identity.client_secrets USING stopped \
              WHERE identity.client_secrets.id = stopped.id",
         )
-        .bind(before)
+        .bind(PgTimestamp::from(before))
         .bind(i64::from(limit))
         .execute(self.db.writer())
         .await

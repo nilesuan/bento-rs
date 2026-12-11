@@ -61,8 +61,7 @@ impl EnqueueJob {
 mod tests {
     use std::error::Error as _;
 
-    use chrono::TimeDelta;
-    use kernel::ErrorKind;
+    use kernel::{ErrorKind, TimeDelta};
 
     use super::*;
     use crate::testing::{DELETE_CONTENT, Jobs, at};

@@ -7,13 +7,12 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use identity_domain::{
     Credential, CredentialRepository, ExternalIdentity, ExternalIdentityRepository, IdentityError,
     OneTimeToken, OneTimeTokenRepository, PasswordHash, RefreshToken, RefreshTokenRepository,
     SessionId, TokenHash, TokenPurpose,
 };
-use kernel::AppError;
+use kernel::{AppError, Timestamp};
 use uuid::Uuid;
 
 /// A map behind a mutex, shared by clones.
@@ -35,7 +34,7 @@ impl CredentialRepository for InMemoryCredentialRepository {
         Ok(lock(&self.credentials).get(&user_id).cloned())
     }
 
-    async fn verify_email(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
+    async fn verify_email(&self, user_id: Uuid, at: Timestamp) -> Result<(), AppError> {
         lock(&self.credentials)
             .get_mut(&user_id)
             .ok_or(IdentityError::InvalidLink)?
@@ -84,17 +83,13 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
         Ok(lock(&self.tokens).get(hash).cloned())
     }
 
-    async fn mark_used(&self, hash: &TokenHash, at: DateTime<Utc>) -> Result<bool, AppError> {
+    async fn mark_used(&self, hash: &TokenHash, at: Timestamp) -> Result<bool, AppError> {
         Ok(lock(&self.tokens)
             .get_mut(hash)
             .is_some_and(|token| token.mark_used(at)))
     }
 
-    async fn revoke_session(
-        &self,
-        session_id: SessionId,
-        at: DateTime<Utc>,
-    ) -> Result<(), AppError> {
+    async fn revoke_session(&self, session_id: SessionId, at: Timestamp) -> Result<(), AppError> {
         lock(&self.tokens)
             .values_mut()
             .filter(|token| token.session_id() == session_id)
@@ -105,8 +100,8 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
     async fn revoke_all(
         &self,
         user_id: Uuid,
-        at: DateTime<Utc>,
-        issued_since: DateTime<Utc>,
+        at: Timestamp,
+        issued_since: Timestamp,
     ) -> Result<Vec<SessionId>, AppError> {
         let mut sessions = Vec::new();
         let mut tokens = lock(&self.tokens);
@@ -127,7 +122,7 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
         Ok(())
     }
 
-    async fn delete_expired(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+    async fn delete_expired(&self, before: Timestamp, limit: u32) -> Result<u64, AppError> {
         let mut tokens = lock(&self.tokens);
         let expired = first_expired(
             tokens
@@ -146,8 +141,8 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
 /// The keys of up to `limit` of `entries`, each an expiry and a key, that
 /// expired before `before`, those that expired first first.
 fn first_expired<K>(
-    entries: impl Iterator<Item = (DateTime<Utc>, K)>,
-    before: DateTime<Utc>,
+    entries: impl Iterator<Item = (Timestamp, K)>,
+    before: Timestamp,
     limit: u32,
 ) -> Vec<K> {
     let mut expired: Vec<_> = entries
@@ -197,7 +192,7 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
         Ok(lock(&self.tokens).get(hash).cloned())
     }
 
-    async fn mark_used(&self, hash: &TokenHash, at: DateTime<Utc>) -> Result<bool, AppError> {
+    async fn mark_used(&self, hash: &TokenHash, at: Timestamp) -> Result<bool, AppError> {
         Ok(lock(&self.tokens)
             .get_mut(hash)
             .is_some_and(|token| token.mark_used(at)))
@@ -208,7 +203,7 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
         user_id: Uuid,
         hash: &TokenHash,
         password: PasswordHash,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<(), AppError> {
         let mut links = lock(&self.tokens);
         if !links.get(hash).is_some_and(|link| {
@@ -246,7 +241,7 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
         &self,
         user_id: Uuid,
         purpose: TokenPurpose,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<(), AppError> {
         lock(&self.tokens)
             .values_mut()
@@ -262,7 +257,7 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
         Ok(())
     }
 
-    async fn delete_expired(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+    async fn delete_expired(&self, before: Timestamp, limit: u32) -> Result<u64, AppError> {
         let mut tokens = lock(&self.tokens);
         let expired = first_expired(
             tokens
@@ -294,7 +289,7 @@ impl ExternalIdentityRepository for InMemoryExternalIdentityRepository {
         &self,
         identity: &ExternalIdentity,
         user_id: Uuid,
-        _at: DateTime<Utc>,
+        _at: Timestamp,
     ) -> Result<Uuid, AppError> {
         Ok(*lock(&self.links).entry(identity.clone()).or_insert(user_id))
     }

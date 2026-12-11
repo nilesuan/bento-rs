@@ -68,12 +68,12 @@ mod tests {
     #[tokio::test]
     async fn pages_keep_their_cursors() {
         let users = Arc::new(InMemoryUserRepository::default());
-        let now = chrono::Utc::now();
+        let now = kernel::Timestamp::now();
         for (email, minutes_ago) in [("older@example.com", 1), ("newer@example.com", 0)] {
             let user = users_domain::User::register(
                 users_domain::Email::parse(email).unwrap(),
                 users_domain::UserName::parse("Ada").unwrap(),
-                now - chrono::TimeDelta::minutes(minutes_ago),
+                now - kernel::TimeDelta::minutes(minutes_ago),
             );
             users.insert(&user).await.unwrap();
         }

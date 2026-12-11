@@ -13,7 +13,6 @@ kernel.workspace = true
 platform.workspace = true
 orders-domain.workspace = true
 async-trait.workspace = true
-chrono.workspace = true
 sqlx.workspace = true
 tracing.workspace = true
 uuid.workspace = true

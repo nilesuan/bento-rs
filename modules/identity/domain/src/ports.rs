@@ -2,8 +2,7 @@
 //! terms. `identity-infrastructure` implements each one.
 
 use async_trait::async_trait;
-use chrono::{DateTime, TimeDelta, Utc};
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeDelta, Timestamp};
 use uuid::Uuid;
 
 use crate::{
@@ -17,7 +16,7 @@ pub trait CredentialRepository: Send + Sync {
     async fn find(&self, user_id: Uuid) -> Result<Option<Credential>, AppError>;
 
     /// Confirms the current credential without replacing its password.
-    async fn verify_email(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError>;
+    async fn verify_email(&self, user_id: Uuid, at: Timestamp) -> Result<(), AppError>;
 
     /// Stores the user's first credential. Returns `false`, and changes
     /// nothing, if the user has one already: a password reset may have set
@@ -39,14 +38,10 @@ pub trait RefreshTokenRepository: Send + Sync {
     /// Marks the token used if it is neither used nor revoked, atomically.
     /// Returns whether this call did; `false` means another request got
     /// there first.
-    async fn mark_used(&self, hash: &TokenHash, at: DateTime<Utc>) -> Result<bool, AppError>;
+    async fn mark_used(&self, hash: &TokenHash, at: Timestamp) -> Result<bool, AppError>;
 
     /// Revokes every token of the session.
-    async fn revoke_session(
-        &self,
-        session_id: SessionId,
-        at: DateTime<Utc>,
-    ) -> Result<(), AppError>;
+    async fn revoke_session(&self, session_id: SessionId, at: Timestamp) -> Result<(), AppError>;
 
     /// Revokes every token of every session of the user: signs them out
     /// everywhere. Returns the sessions that issued a token at or after
@@ -56,8 +51,8 @@ pub trait RefreshTokenRepository: Send + Sync {
     async fn revoke_all(
         &self,
         user_id: Uuid,
-        at: DateTime<Utc>,
-        issued_since: DateTime<Utc>,
+        at: Timestamp,
+        issued_since: Timestamp,
     ) -> Result<Vec<SessionId>, AppError>;
 
     /// Deletes every token of every session of the user, whose account was
@@ -70,7 +65,7 @@ pub trait RefreshTokenRepository: Send + Sync {
     /// that is gone is unknown: if it comes back, it is refused, but no
     /// longer ends its session as a reuse. Callers that run at once delete
     /// different tokens, and none waits for a token another holds.
-    async fn delete_expired(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError>;
+    async fn delete_expired(&self, before: Timestamp, limit: u32) -> Result<u64, AppError>;
 }
 
 /// Where the tokens in email links are kept (Postgres and in-memory).
@@ -82,7 +77,7 @@ pub trait OneTimeTokenRepository: Send + Sync {
 
     /// Marks the token used if it is not yet, atomically. Returns whether
     /// this call did.
-    async fn mark_used(&self, hash: &TokenHash, at: DateTime<Utc>) -> Result<bool, AppError>;
+    async fn mark_used(&self, hash: &TokenHash, at: Timestamp) -> Result<bool, AppError>;
 
     /// Consumes a valid link, sets the verified credential, invalidates reset links and revokes sessions atomically.
     async fn reset_password(
@@ -90,7 +85,7 @@ pub trait OneTimeTokenRepository: Send + Sync {
         user_id: Uuid,
         hash: &TokenHash,
         password: PasswordHash,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<(), AppError>;
 
     /// Marks every unused token of the user for `purpose` used, so that
@@ -99,7 +94,7 @@ pub trait OneTimeTokenRepository: Send + Sync {
         &self,
         user_id: Uuid,
         purpose: TokenPurpose,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<(), AppError>;
 
     /// Deletes every token of the user, used or not, for any purpose: their
@@ -110,7 +105,7 @@ pub trait OneTimeTokenRepository: Send + Sync {
     /// not, those that expired first first, and returns how many it
     /// deleted. Callers that run at once delete different tokens, and none
     /// waits for a token another holds.
-    async fn delete_expired(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError>;
+    async fn delete_expired(&self, before: Timestamp, limit: u32) -> Result<u64, AppError>;
 }
 
 /// Hashes and checks passwords: Argon2id, slow on purpose.
@@ -156,8 +151,8 @@ pub struct AccessClaims {
     /// in a token signed before tokens carried it, which a session's end
     /// cannot stop; it expires within the access tokens' lifetime.
     pub session: Option<SessionId>,
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: Timestamp,
+    pub expires_at: Timestamp,
 }
 
 /// Signs and reads access tokens (JWT, HS256).
@@ -201,7 +196,7 @@ pub trait RevokedTokens: Send + Sync {
         &self,
         principal: Uuid,
         session: Option<SessionId>,
-        issued_at: DateTime<Utc>,
+        issued_at: Timestamp,
     ) -> Result<bool, AppError>;
 }
 
@@ -230,7 +225,7 @@ pub trait ExternalIdentityRepository: Send + Sync {
         &self,
         identity: &ExternalIdentity,
         user_id: Uuid,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<Uuid, AppError>;
 
     /// Unlinks every identity linked to the account `user_id`, which was
@@ -281,7 +276,7 @@ pub trait ClientSecretRepository: Send + Sync {
     async fn list_working(
         &self,
         service_account_id: Uuid,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Vec<ClientSecret>, AppError>;
 
     /// Revokes the service account's secret `secret_id` from `change.at`,
@@ -296,14 +291,14 @@ pub trait ClientSecretRepository: Send + Sync {
     /// Records that the secret was exchanged for an access token at `at`,
     /// unless it records a later use already: overlapping exchanges may
     /// record out of order.
-    async fn record_use(&self, secret_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError>;
+    async fn record_use(&self, secret_id: Uuid, at: Timestamp) -> Result<(), AppError>;
 
     /// Deletes up to `limit` secrets that stopped working before `before`,
     /// because they expired or were revoked then, and returns how many it
     /// deleted. Revoking one that is gone finds no secret. Callers that run
     /// at once delete different secrets, and none waits for a secret
     /// another holds.
-    async fn delete_stopped(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError>;
+    async fn delete_stopped(&self, before: Timestamp, limit: u32) -> Result<u64, AppError>;
 }
 
 /// What revoking a client secret did.

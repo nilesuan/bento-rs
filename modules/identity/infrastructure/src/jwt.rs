@@ -1,7 +1,6 @@
-use chrono::DateTime;
 use identity_domain::{AccessClaims, AccessTokens, SessionId, Subject};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use kernel::AppError;
+use kernel::{AppError, Timestamp};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -123,8 +122,8 @@ impl AccessTokens for JwtAccessTokens {
         Some(AccessClaims {
             subject,
             session: claims.sid.map(SessionId::from_uuid),
-            issued_at: DateTime::from_timestamp(claims.iat, 0)?,
-            expires_at: DateTime::from_timestamp(claims.exp, 0)?,
+            issued_at: Timestamp::from_timestamp_clamped(claims.iat)?,
+            expires_at: Timestamp::from_timestamp_clamped(claims.exp)?,
         })
     }
 }
@@ -136,7 +135,7 @@ fn service_account_subject(id: Uuid) -> String {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{TimeDelta, Utc};
+    use kernel::TimeDelta;
 
     use super::*;
 
@@ -147,7 +146,7 @@ mod tests {
     }
 
     fn claims_of(subject: Subject) -> AccessClaims {
-        let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+        let now = Timestamp::from_timestamp(Timestamp::now().timestamp(), 0).unwrap();
         AccessClaims {
             subject,
             session: Some(SessionId::new()),
@@ -164,6 +163,33 @@ mod tests {
 
             assert_eq!(tokens.read(&token), Some(claims));
         }
+    }
+
+    /// `iat` and `exp` past the year 9999 read as `Timestamp::MAX`, later
+    /// than any time before, and past the year +262142 not at all: what
+    /// read before ADR 0058 still reads.
+    #[test]
+    fn reads_times_past_the_year_9999_as_the_latest() {
+        let tokens = JwtAccessTokens::new(SECRET, "bento").unwrap();
+        let key = EncodingKey::from_secret(SECRET).unwrap();
+        let signed_at = |seconds: i64| {
+            let claims = Claims {
+                sub: Uuid::now_v7().to_string(),
+                client_id: None,
+                sid: None,
+                iss: "bento".to_owned(),
+                iat: seconds,
+                exp: seconds,
+            };
+            jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &key).unwrap()
+        };
+
+        for seconds in [253_402_300_800, 8_210_266_876_799] {
+            let claims = tokens.read(&signed_at(seconds)).expect("read");
+            assert_eq!(claims.issued_at, Timestamp::MAX, "{seconds}");
+            assert_eq!(claims.expires_at, Timestamp::MAX, "{seconds}");
+        }
+        assert_eq!(tokens.read(&signed_at(8_210_266_876_800)), None);
     }
 
     #[test]
@@ -190,8 +216,8 @@ mod tests {
             client_id: Some(Uuid::now_v7()),
             sid: None,
             iss: "bento".to_owned(),
-            iat: Utc::now().timestamp(),
-            exp: Utc::now().timestamp() + 60,
+            iat: Timestamp::now().timestamp(),
+            exp: Timestamp::now().timestamp() + 60,
         };
         let key = EncodingKey::from_secret(SECRET).unwrap();
         let forged = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &other, &key).unwrap();

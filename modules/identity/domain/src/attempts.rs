@@ -10,9 +10,8 @@
 use std::{fmt, net::IpAddr, num::NonZeroU32};
 
 use async_trait::async_trait;
-use chrono::TimeDelta;
 use hmac::{Hmac, KeyInit, Mac};
-use kernel::AppError;
+use kernel::{AppError, TimeDelta};
 use sha2::Sha256;
 use uuid::Uuid;
 

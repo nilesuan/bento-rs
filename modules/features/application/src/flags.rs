@@ -51,7 +51,7 @@ impl FeatureFlags for RolloutFlags {
 mod tests {
     use features_domain::{FeatureState, Rollout};
     use features_infrastructure::InMemoryFeatureStore;
-    use kernel::AppError;
+    use kernel::{AppError, Timestamp};
     use uuid::Uuid;
 
     use super::*;
@@ -129,11 +129,7 @@ mod tests {
             Err(AppError::internal("the database does not answer"))
         }
 
-        async fn forget_user(
-            &self,
-            _: Uuid,
-            _: chrono::DateTime<chrono::Utc>,
-        ) -> Result<(), AppError> {
+        async fn forget_user(&self, _: Uuid, _: Timestamp) -> Result<(), AppError> {
             Err(AppError::internal("the database does not answer"))
         }
     }

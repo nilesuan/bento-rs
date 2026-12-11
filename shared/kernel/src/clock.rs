@@ -1,9 +1,9 @@
-use chrono::{DateTime, SubsecRound, Utc};
+use crate::Timestamp;
 
-/// The source of "now". Inject it instead of calling `Utc::now()` so tests
+/// The source of "now". Inject it instead of calling `Timestamp::now()` so tests
 /// can pin time.
 pub trait Clock: Send + Sync {
-    fn now(&self) -> DateTime<Utc>;
+    fn now(&self) -> Timestamp;
 }
 
 /// The real clock, truncated to microseconds: the precision Postgres keeps,
@@ -12,17 +12,17 @@ pub trait Clock: Send + Sync {
 pub struct SystemClock;
 
 impl Clock for SystemClock {
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now().trunc_subsecs(6)
+    fn now(&self) -> Timestamp {
+        Timestamp::now().trunc_subsecs(6)
     }
 }
 
 /// A clock stopped at one instant. For tests.
 #[derive(Debug, Clone, Copy)]
-pub struct FixedClock(pub DateTime<Utc>);
+pub struct FixedClock(pub Timestamp);
 
 impl Clock for FixedClock {
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> Timestamp {
         self.0
     }
 }
@@ -30,10 +30,9 @@ impl Clock for FixedClock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Timelike;
 
     #[test]
     fn system_clock_has_microsecond_precision() {
-        assert_eq!(SystemClock.now().nanosecond() % 1_000, 0);
+        assert_eq!(SystemClock.now().timestamp_subsec_nanos() % 1_000, 0);
     }
 }

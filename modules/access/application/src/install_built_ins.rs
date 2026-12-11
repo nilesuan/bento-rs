@@ -5,8 +5,7 @@ use access_domain::{
     Synced,
     authorization::{self, BUILT_IN_ROLES, DELETE_POLICY, PUT_POLICY, PUT_ROLE, RETIRED_ROLES},
 };
-use chrono::{DateTime, Utc};
-use kernel::{Action, Actor, AppError, BuiltInPolicy, Change, Clock};
+use kernel::{Action, Actor, AppError, BuiltInPolicy, Change, Clock, Timestamp};
 
 /// Installs the roles and policies that ship with the code, and keeps the
 /// stored ones in step with it. `server` runs it at startup, before it
@@ -328,7 +327,7 @@ fn built_in_role(policy: &PolicyName, role: &str) -> Result<RoleName, AppError> 
 }
 
 /// The record of a change that the install makes, as the system.
-fn recorded(action: Action, resource: &str, at: DateTime<Utc>) -> Change {
+fn recorded(action: Action, resource: &str, at: Timestamp) -> Change {
     Change::new(&Actor::system(), action, resource, at)
 }
 

@@ -1,6 +1,6 @@
 use std::fmt;
 
-use chrono::{DateTime, Utc};
+use kernel::Timestamp;
 use uuid::Uuid;
 
 use crate::{Email, UserName};
@@ -39,17 +39,17 @@ pub struct User {
     id: UserId,
     email: Email,
     name: UserName,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 impl User {
-    pub fn register(email: Email, name: UserName, now: DateTime<Utc>) -> Self {
+    pub fn register(email: Email, name: UserName, now: Timestamp) -> Self {
         Self::register_with_id(UserId::generate(), email, name, now)
     }
 
     /// Registers a user under an id the caller chose, such as one derived
     /// from an identity provider's user, instead of a new one.
-    pub fn register_with_id(id: UserId, email: Email, name: UserName, now: DateTime<Utc>) -> Self {
+    pub fn register_with_id(id: UserId, email: Email, name: UserName, now: Timestamp) -> Self {
         Self {
             id,
             email,
@@ -59,7 +59,7 @@ impl User {
     }
 
     /// Rebuilds a user from storage. For repository adapters only.
-    pub fn restore(id: UserId, email: Email, name: UserName, created_at: DateTime<Utc>) -> Self {
+    pub fn restore(id: UserId, email: Email, name: UserName, created_at: Timestamp) -> Self {
         Self {
             id,
             email,
@@ -80,7 +80,7 @@ impl User {
         &self.name
     }
 
-    pub fn created_at(&self) -> DateTime<Utc> {
+    pub fn created_at(&self) -> Timestamp {
         self.created_at
     }
 }

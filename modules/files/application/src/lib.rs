@@ -91,14 +91,13 @@ impl FilesUseCases {
 /// allow is tested end to end, in `server/tests/api/`.
 #[cfg(test)]
 mod testing {
-    use chrono::DateTime;
     use files_domain::{BlobStore, ContentType, File, FileName, FileRepository, OwnerId};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
-    use kernel::{Actor, FixedClock};
+    use kernel::{Actor, FixedClock, Timestamp};
     use uuid::Uuid;
 
     pub fn clock() -> FixedClock {
-        FixedClock(DateTime::from_timestamp(1_767_225_600, 0).unwrap())
+        FixedClock(Timestamp::from_timestamp(1_767_225_600, 0).unwrap())
     }
 
     /// A signed-in user.

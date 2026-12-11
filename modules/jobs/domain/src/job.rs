@@ -1,7 +1,6 @@
 use std::fmt;
 
-use chrono::{DateTime, TimeDelta, Utc};
-use kernel::{Job, JobKind};
+use kernel::{Job, JobKind, TimeDelta, Timestamp};
 use uuid::Uuid;
 
 /// A job's id: the same on every try, and after an admin retries the job.
@@ -36,12 +35,12 @@ pub struct QueuedJob {
     id: JobId,
     kind: String,
     payload: String,
-    run_at: DateTime<Utc>,
+    run_at: Timestamp,
     attempts: u32,
-    enqueued_at: DateTime<Utc>,
+    enqueued_at: Timestamp,
     last_error: Option<String>,
     trace: Option<String>,
-    passed_over_at: Option<DateTime<Utc>>,
+    passed_over_at: Option<Timestamp>,
 }
 
 impl QueuedJob {
@@ -52,8 +51,8 @@ impl QueuedJob {
         id: JobId,
         kind: impl Into<String>,
         payload: impl Into<String>,
-        run_at: DateTime<Utc>,
-        now: DateTime<Utc>,
+        run_at: Timestamp,
+        now: Timestamp,
         trace: Option<String>,
     ) -> Self {
         Self {
@@ -71,7 +70,7 @@ impl QueuedJob {
 
     /// `dead`, queued again at `now` by an admin: the same job, with all
     /// its tries ahead of it once more.
-    pub fn retry_dead(dead: &DeadJob, now: DateTime<Utc>) -> Self {
+    pub fn retry_dead(dead: &DeadJob, now: Timestamp) -> Self {
         Self {
             id: dead.id,
             kind: dead.kind.clone(),
@@ -90,12 +89,12 @@ impl QueuedJob {
         id: JobId,
         kind: String,
         payload: String,
-        run_at: DateTime<Utc>,
+        run_at: Timestamp,
         attempts: u32,
-        enqueued_at: DateTime<Utc>,
+        enqueued_at: Timestamp,
         last_error: Option<String>,
         trace: Option<String>,
-        passed_over_at: Option<DateTime<Utc>>,
+        passed_over_at: Option<Timestamp>,
     ) -> Self {
         Self {
             id,
@@ -125,7 +124,7 @@ impl QueuedJob {
     }
 
     /// When it is due: when it may next be claimed.
-    pub fn run_at(&self) -> DateTime<Utc> {
+    pub fn run_at(&self) -> Timestamp {
         self.run_at
     }
 
@@ -134,7 +133,7 @@ impl QueuedJob {
         self.attempts
     }
 
-    pub fn enqueued_at(&self) -> DateTime<Utc> {
+    pub fn enqueued_at(&self) -> Timestamp {
         self.enqueued_at
     }
 
@@ -151,7 +150,7 @@ impl QueuedJob {
     /// When a worker that does not know its kind first passed it over,
     /// leaving it for one that does, if one has since its last try ended
     /// ([`JobQueue::pass_over`](crate::JobQueue::pass_over)).
-    pub fn passed_over_at(&self) -> Option<DateTime<Utc>> {
+    pub fn passed_over_at(&self) -> Option<Timestamp> {
         self.passed_over_at
     }
 }
@@ -214,15 +213,15 @@ pub struct DeadJob {
     kind: String,
     payload: String,
     attempts: u32,
-    enqueued_at: DateTime<Utc>,
-    died_at: DateTime<Utc>,
+    enqueued_at: Timestamp,
+    died_at: Timestamp,
     error: String,
     trace: Option<String>,
 }
 
 impl DeadJob {
     /// `job`, dead at `now` after `tries` tries, because of `error`.
-    pub fn new(job: &QueuedJob, tries: u32, error: &str, now: DateTime<Utc>) -> Self {
+    pub fn new(job: &QueuedJob, tries: u32, error: &str, now: Timestamp) -> Self {
         Self {
             id: job.id,
             kind: job.kind.clone(),
@@ -241,8 +240,8 @@ impl DeadJob {
         kind: String,
         payload: String,
         attempts: u32,
-        enqueued_at: DateTime<Utc>,
-        died_at: DateTime<Utc>,
+        enqueued_at: Timestamp,
+        died_at: Timestamp,
         error: String,
         trace: Option<String>,
     ) -> Self {
@@ -275,11 +274,11 @@ impl DeadJob {
         self.attempts
     }
 
-    pub fn enqueued_at(&self) -> DateTime<Utc> {
+    pub fn enqueued_at(&self) -> Timestamp {
         self.enqueued_at
     }
 
-    pub fn died_at(&self) -> DateTime<Utc> {
+    pub fn died_at(&self) -> Timestamp {
         self.died_at
     }
 
@@ -363,8 +362,8 @@ fn spread(id: JobId, attempts: u32) -> i64 {
 mod tests {
     use super::*;
 
-    fn at(seconds: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap()
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::from_timestamp(1_800_000_000 + seconds, 0).unwrap()
     }
 
     #[test]

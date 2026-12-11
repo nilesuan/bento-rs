@@ -11,10 +11,9 @@ mod support;
 
 use std::{error::Error as _, sync::Arc, time::Duration};
 
-use chrono::{DateTime, TimeDelta, Utc};
 use jobs_domain::{ClaimedJob, JobId, JobQueue, QueuedJob};
 use jobs_infrastructure::RabbitJobQueue;
-use kernel::{Clock, SystemClock};
+use kernel::{Clock, SystemClock, TimeDelta, Timestamp};
 use lapin::{
     BasicProperties, Channel, Connection, ConnectionProperties,
     options::{
@@ -45,7 +44,7 @@ mod rabbitmq {
         (connection, channel)
     }
 
-    fn job_at(run_at: DateTime<Utc>) -> QueuedJob {
+    fn job_at(run_at: Timestamp) -> QueuedJob {
         QueuedJob::new(
             JobId::generate(),
             "files:DeleteContent",
@@ -77,7 +76,7 @@ mod rabbitmq {
     struct Behind(TimeDelta);
 
     impl Clock for Behind {
-        fn now(&self) -> DateTime<Utc> {
+        fn now(&self) -> Timestamp {
             SystemClock.now() - self.0
         }
     }
@@ -301,7 +300,7 @@ mod rabbitmq {
             .expect("a classic queue");
         let queue = RabbitJobQueue::new(RABBITMQ, name, Arc::new(SystemClock));
 
-        let Err(err) = queue.push(&job_at(Utc::now())).await else {
+        let Err(err) = queue.push(&job_at(Timestamp::now())).await else {
             panic!("a classic queue is refused");
         };
 

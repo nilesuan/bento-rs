@@ -25,13 +25,12 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use identity_domain::{ExternalClaims, ExternalIdentity, ExternalTokens};
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation,
     jwk::{Jwk, PublicKeyUse},
 };
-use kernel::AppError;
+use kernel::{AppError, Timestamp};
 use reqwest::{Url, header, redirect};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -395,7 +394,7 @@ impl OidcTokens {
             expires_at: claims
                 .get("exp")
                 .and_then(Value::as_i64)
-                .and_then(|exp| DateTime::<Utc>::from_timestamp(exp, 0))?,
+                .and_then(Timestamp::from_timestamp_clamped)?,
         })
     }
 
@@ -677,7 +676,7 @@ mod tests {
         assert_eq!(claims.email.as_deref(), Some("ada@example.com"));
         assert_eq!(claims.email_verified, Some(true));
         assert_eq!(claims.name.as_deref(), Some("Ada Lovelace"));
-        assert!(claims.expires_at > Utc::now());
+        assert!(claims.expires_at > Timestamp::now());
     }
 
     #[tokio::test]
@@ -704,7 +703,7 @@ mod tests {
             ("no expiry", with(json!({"exp": null}))),
             (
                 "not valid yet",
-                with(json!({"nbf": Utc::now().timestamp() + 3600})),
+                with(json!({"nbf": Timestamp::now().timestamp() + 3600})),
             ),
         ] {
             assert_eq!(verify(&tokens, &token).await, None, "{case}");
@@ -714,6 +713,26 @@ mod tests {
             verify(&tokens, &audiences).await.is_some(),
             "one of its audiences"
         );
+    }
+
+    /// An expiry past the year 9999 reads as `Timestamp::MAX`, still later
+    /// than now, and one past the year +262142 not at all: a token that
+    /// worked before ADR 0058 still works.
+    #[tokio::test]
+    async fn reads_an_expiry_past_the_year_9999_as_the_latest() {
+        let provider = FakeProvider::start().await;
+        let tokens = tokens(&provider).await;
+        let expiring = |exp: i64| {
+            let mut claims = provider.claims("ada");
+            claims["exp"] = json!(exp);
+            provider.sign(&claims)
+        };
+
+        for exp in [253_402_300_800, 8_210_266_876_799] {
+            let claims = verify(&tokens, &expiring(exp)).await.expect("read");
+            assert_eq!(claims.expires_at, Timestamp::MAX, "{exp}");
+        }
+        assert_eq!(verify(&tokens, &expiring(8_210_266_876_800)).await, None);
     }
 
     #[tokio::test]

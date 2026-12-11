@@ -1,5 +1,5 @@
 use access_domain::{Group, Member, Policy, Role};
-use chrono::{DateTime, Utc};
+use kernel::Timestamp;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -12,8 +12,8 @@ pub struct PolicyView {
     /// The document in canonical form: `Version` first, `Statement` an array.
     pub document: Value,
     pub built_in: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 impl From<&Policy> for PolicyView {
@@ -82,7 +82,7 @@ impl From<&Group> for GroupView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemberView {
     pub id: Uuid,
-    pub added_at: DateTime<Utc>,
+    pub added_at: Timestamp,
 }
 
 impl From<Member> for MemberView {

@@ -134,8 +134,7 @@ mod tests {
     };
 
     use async_trait::async_trait;
-    use chrono::{DateTime, Utc};
-    use kernel::{AppError, Clock, SystemClock, testing::TracedErrors};
+    use kernel::{AppError, Clock, SystemClock, Timestamp, testing::TracedErrors};
     use notifications_application::{QueueEmail, QueueEmailInput};
     use notifications_domain::{
         DeliveryError, Email, EmailSender, Notification, NotificationRepository,
@@ -226,8 +225,8 @@ mod tests {
 
         async fn claim_due(
             &self,
-            now: DateTime<Utc>,
-            lease_until: DateTime<Utc>,
+            now: Timestamp,
+            lease_until: Timestamp,
             limit: u32,
         ) -> Result<Vec<Notification>, AppError> {
             self.outbox.claim_due(now, lease_until, limit).await
@@ -236,8 +235,8 @@ mod tests {
         async fn update(
             &self,
             notification: &Notification,
-            lease_until: DateTime<Utc>,
-            now: DateTime<Utc>,
+            lease_until: Timestamp,
+            now: Timestamp,
         ) -> Result<bool, AppError> {
             if self.updates.fetch_add(1, Ordering::SeqCst) >= 2 {
                 std::future::pending::<()>().await;
@@ -248,8 +247,8 @@ mod tests {
         async fn hold_claimed(
             &self,
             id: notifications_domain::NotificationId,
-            lease_until: DateTime<Utc>,
-            now: DateTime<Utc>,
+            lease_until: Timestamp,
+            now: Timestamp,
         ) -> Result<Option<notifications_domain::DeliveryHold>, AppError> {
             self.outbox.hold_claimed(id, lease_until, now).await
         }
@@ -258,14 +257,14 @@ mod tests {
             &self,
             account_id: uuid::Uuid,
             address: &str,
-            until: DateTime<Utc>,
+            until: Timestamp,
         ) -> Result<u64, AppError> {
             self.outbox
                 .delete_addressed_to(account_id, address, until)
                 .await
         }
 
-        async fn delete_settled(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+        async fn delete_settled(&self, before: Timestamp, limit: u32) -> Result<u64, AppError> {
             self.outbox.delete_settled(before, limit).await
         }
     }
@@ -345,8 +344,8 @@ mod tests {
 
         async fn claim_due(
             &self,
-            _: DateTime<Utc>,
-            _: DateTime<Utc>,
+            _: Timestamp,
+            _: Timestamp,
             _: u32,
         ) -> Result<Vec<Notification>, AppError> {
             Err(down())
@@ -355,8 +354,8 @@ mod tests {
         async fn update(
             &self,
             _: &Notification,
-            _: DateTime<Utc>,
-            _: DateTime<Utc>,
+            _: Timestamp,
+            _: Timestamp,
         ) -> Result<bool, AppError> {
             Err(down())
         }
@@ -364,8 +363,8 @@ mod tests {
         async fn hold_claimed(
             &self,
             _: notifications_domain::NotificationId,
-            _: DateTime<Utc>,
-            _: DateTime<Utc>,
+            _: Timestamp,
+            _: Timestamp,
         ) -> Result<Option<notifications_domain::DeliveryHold>, AppError> {
             Err(down())
         }
@@ -374,12 +373,12 @@ mod tests {
             &self,
             _: uuid::Uuid,
             _: &str,
-            _: DateTime<Utc>,
+            _: Timestamp,
         ) -> Result<u64, AppError> {
             Err(down())
         }
 
-        async fn delete_settled(&self, _: DateTime<Utc>, _: u32) -> Result<u64, AppError> {
+        async fn delete_settled(&self, _: Timestamp, _: u32) -> Result<u64, AppError> {
             Err(down())
         }
     }

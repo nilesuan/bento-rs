@@ -1,10 +1,10 @@
 //! The wire types, shared by REST and GraphQL so the two APIs stay identical.
 
 use async_graphql::{ComplexObject, SimpleObject};
-use chrono::{DateTime, Utc};
 use files_application::FileView;
 use serde::Serialize;
 use uuid::Uuid;
+use web::DateTime;
 
 /// A file's record. Its content is at `GET /api/v1/files/{id}/content`.
 #[derive(Debug, Clone, Serialize, SimpleObject)]
@@ -21,7 +21,7 @@ pub struct FileDto {
     /// resolver below.
     #[graphql(skip)]
     pub size_bytes: u64,
-    pub created_at: DateTime<Utc>,
+    pub created_at: DateTime,
 }
 
 #[ComplexObject]
@@ -43,7 +43,7 @@ impl From<FileView> for FileDto {
             name: file.name,
             content_type: file.content_type,
             size_bytes: file.size_bytes,
-            created_at: file.created_at,
+            created_at: file.created_at.into(),
         }
     }
 }
@@ -55,7 +55,7 @@ mod tests {
         connection::{Connection, Edge},
         value,
     };
-    use chrono::Utc;
+    use kernel::Timestamp;
     use uuid::Uuid;
 
     use super::FileDto;
@@ -67,7 +67,7 @@ mod tests {
             name: "a.txt".to_owned(),
             content_type: "text/plain".to_owned(),
             size_bytes,
-            created_at: Utc::now(),
+            created_at: Timestamp::now().into(),
         }
     }
 

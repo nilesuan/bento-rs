@@ -1,7 +1,6 @@
 use async_trait::async_trait;
-use chrono::{DateTime, SubsecRound, Utc};
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId};
-use platform::database::{Database, list_changes, push_page, record_change};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId, Timestamp};
+use platform::database::{Database, PgTimestamp, list_changes, push_page, record_change};
 use sqlx::QueryBuilder;
 use users_domain::{ChangeLog, Email, User, UserError, UserId, UserName, UserRepository};
 use uuid::Uuid;
@@ -27,7 +26,8 @@ struct UserRow {
     id: Uuid,
     email: String,
     name: String,
-    created_at: DateTime<Utc>,
+    #[sqlx(try_from = "PgTimestamp")]
+    created_at: Timestamp,
 }
 
 impl UserRow {
@@ -60,7 +60,7 @@ impl UserRepository for PgUserRepository {
         .bind(user.id().as_uuid())
         .bind(user.email().as_str())
         .bind(user.name().as_str())
-        .bind(user.created_at())
+        .bind(PgTimestamp::from(user.created_at()))
         .execute(self.db.writer())
         .await
         .map_err(|err| match unique_violation(&err) {

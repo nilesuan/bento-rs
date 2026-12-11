@@ -13,7 +13,6 @@ kernel.workspace = true
 notifications-contracts.workspace = true
 notifications-domain.workspace = true
 async-trait.workspace = true
-chrono.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 

@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use jobs_domain::DeadJob;
+use kernel::Timestamp;
 use uuid::Uuid;
 
 /// A dead job as use cases return it: plain data, safe to hand to any
@@ -13,8 +13,8 @@ pub struct DeadJobView {
     pub payload: String,
     /// How many times it was tried.
     pub attempts: u32,
-    pub enqueued_at: DateTime<Utc>,
-    pub died_at: DateTime<Utc>,
+    pub enqueued_at: Timestamp,
+    pub died_at: Timestamp,
     /// Why it died.
     pub error: String,
 }

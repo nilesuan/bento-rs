@@ -4,8 +4,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use kernel::AppError;
+use kernel::{AppError, Timestamp};
 use notifications_domain::{
     DeliveryHold, Message, Notification, NotificationId, NotificationRepository, NotificationStatus,
 };
@@ -60,8 +59,8 @@ impl NotificationRepository for InMemoryNotificationRepository {
 
     async fn claim_due(
         &self,
-        now: DateTime<Utc>,
-        lease_until: DateTime<Utc>,
+        now: Timestamp,
+        lease_until: Timestamp,
         limit: u32,
     ) -> Result<Vec<Notification>, AppError> {
         let mut notifications = self
@@ -86,8 +85,8 @@ impl NotificationRepository for InMemoryNotificationRepository {
     async fn update(
         &self,
         notification: &Notification,
-        lease_until: DateTime<Utc>,
-        now: DateTime<Utc>,
+        lease_until: Timestamp,
+        now: Timestamp,
     ) -> Result<bool, AppError> {
         // A write, so it waits for a send that holds the notification, as
         // Postgres waits for the row's lock.
@@ -104,7 +103,7 @@ impl NotificationRepository for InMemoryNotificationRepository {
         };
         // Like Postgres, which also checks its own clock: a worker that read
         // `now` before the lease ended may save after it did.
-        let now = now.max(Utc::now());
+        let now = now.max(Timestamp::now());
         let mut notifications = self
             .notifications
             .lock()
@@ -124,8 +123,8 @@ impl NotificationRepository for InMemoryNotificationRepository {
     async fn hold_claimed(
         &self,
         id: NotificationId,
-        lease_until: DateTime<Utc>,
-        now: DateTime<Utc>,
+        lease_until: Timestamp,
+        now: Timestamp,
     ) -> Result<Option<DeliveryHold>, AppError> {
         // Nothing to hold once it is gone. Else its lock, which deleting it
         // takes too, as Postgres holds the row's; then the check, against
@@ -140,7 +139,7 @@ impl NotificationRepository for InMemoryNotificationRepository {
             return Ok(None);
         }
         let held = self.lock_of(id).lock_owned().await;
-        let now = now.max(Utc::now());
+        let now = now.max(Timestamp::now());
         let claimed = self
             .notifications
             .lock()
@@ -159,7 +158,7 @@ impl NotificationRepository for InMemoryNotificationRepository {
         &self,
         account_id: Uuid,
         address: &str,
-        until: DateTime<Utc>,
+        until: Timestamp,
     ) -> Result<u64, AppError> {
         let address = address.to_lowercase();
         let theirs = |notification: &Notification| {
@@ -202,7 +201,7 @@ impl NotificationRepository for InMemoryNotificationRepository {
         Ok(u64::try_from(deleted).unwrap_or(u64::MAX))
     }
 
-    async fn delete_settled(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+    async fn delete_settled(&self, before: Timestamp, limit: u32) -> Result<u64, AppError> {
         let mut notifications = self
             .notifications
             .lock()

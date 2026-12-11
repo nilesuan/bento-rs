@@ -1,12 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use chrono::TimeDelta;
 use identity_domain::{
     CredentialRepository, ExternalIdentityRepository, OneTimeTokenRepository,
     RefreshTokenRepository, RevokedTokens,
 };
-use kernel::{AppError, ErasedUser, UserEraser};
+use kernel::{AppError, ErasedUser, TimeDelta, UserEraser};
 
 use crate::sessions::REVOCATION_TTL;
 
@@ -60,7 +59,7 @@ impl EraseUserIdentity {
     pub fn new(stores: IdentityStores, request_timeout: Duration) -> Self {
         let revocation = TimeDelta::from_std(request_timeout)
             .ok()
-            .and_then(|timeout| REVOCATION_TTL.checked_add(&timeout))
+            .and_then(|timeout| REVOCATION_TTL.checked_add(timeout))
             .unwrap_or(TimeDelta::MAX);
         Self { stores, revocation }
     }
@@ -87,13 +86,12 @@ impl UserEraser for EraseUserIdentity {
 mod tests {
     use std::sync::Mutex;
 
-    use chrono::{DateTime, Utc};
     use identity_domain::{
         Account, Credential, ExternalIdentityRepository, OneTimeToken, PasswordHash, SessionId,
         TokenHash, TokenPurpose, UserAccounts,
     };
     use identity_infrastructure::InMemoryExternalIdentityRepository;
-    use kernel::{Actor, ErrorKind};
+    use kernel::{Actor, ErrorKind, Timestamp};
     use uuid::Uuid;
 
     use super::*;
@@ -233,7 +231,7 @@ mod tests {
             self.inner.find(user_id).await
         }
 
-        async fn verify_email(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
+        async fn verify_email(&self, user_id: Uuid, at: Timestamp) -> Result<(), AppError> {
             self.inner.verify_email(user_id, at).await
         }
 
@@ -353,7 +351,7 @@ mod tests {
             &self,
             principal: Uuid,
             session: Option<SessionId>,
-            issued_at: DateTime<Utc>,
+            issued_at: Timestamp,
         ) -> Result<bool, AppError> {
             self.inner.is_revoked(principal, session, issued_at).await
         }
@@ -506,7 +504,7 @@ mod tests {
             self.inner.find(hash).await
         }
 
-        async fn mark_used(&self, hash: &TokenHash, at: DateTime<Utc>) -> Result<bool, AppError> {
+        async fn mark_used(&self, hash: &TokenHash, at: Timestamp) -> Result<bool, AppError> {
             self.inner.mark_used(hash, at).await
         }
 
@@ -515,7 +513,7 @@ mod tests {
             user_id: Uuid,
             hash: &TokenHash,
             password: PasswordHash,
-            at: DateTime<Utc>,
+            at: Timestamp,
         ) -> Result<(), AppError> {
             self.inner.reset_password(user_id, hash, password, at).await
         }
@@ -524,7 +522,7 @@ mod tests {
             &self,
             user_id: Uuid,
             purpose: TokenPurpose,
-            at: DateTime<Utc>,
+            at: Timestamp,
         ) -> Result<(), AppError> {
             self.inner.invalidate_all(user_id, purpose, at).await
         }
@@ -542,7 +540,7 @@ mod tests {
             self.inner.delete_all(user_id).await
         }
 
-        async fn delete_expired(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+        async fn delete_expired(&self, before: Timestamp, limit: u32) -> Result<u64, AppError> {
             self.inner.delete_expired(before, limit).await
         }
     }

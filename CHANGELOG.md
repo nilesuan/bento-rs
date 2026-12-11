@@ -192,6 +192,13 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 ### Changed
 
+- **Times are the kernel's own types, on the time crate, where they were chrono's** (#114, [ADR 0058](docs/adr/0058-hold-times-in-the-kernels-own-types.md)). chrono is unmaintained, and `deny.toml` ignored its advisory, RUSTSEC-2026-0543, only until 2027-03-09:
+  - `kernel::Timestamp` and `kernel::TimeDelta` hold every time and span, on time 0.3.55, where chrono's `DateTime<Utc>` and `TimeDelta` did. A DTO's time is a `web::DateTime`, and a `timestamptz` is bound and read as a `platform::database::PgTimestamp`;
+  - nothing that leaves the process changes: not the API's text, `server/schema.graphql`, a page's cursor, a job's message or payload, nor what a policy's dates read. The one exception is a time past the year 9999, which only a request or job timeout of nearly 8,000 years makes: it is held at the year's last instant;
+  - no workspace crate depends on chrono, and `deny.toml` ignores no advisory. chrono stays in `Cargo.lock` as a dependency of object_store, which the files module's S3 store uses, and which the check allows.
+
+  A project made from an earlier commit takes `shared/kernel/src/timestamp.rs`, `shared/web/src/date_time.rs` and `PgTimestamp` in `shared/platform/src/database.rs`, with `time` and sqlx's `time` feature in the root's `Cargo.toml`. In its own modules, `DateTime<Utc>` becomes `Timestamp`, and `Utc::now()` `Timestamp::now()`. A DTO's time becomes a `web::DateTime`, a bind of a time `PgTimestamp::from(at)`, and a `FromRow` field of one takes `#[sqlx(try_from = "PgTimestamp")]`. It then drops chrono from its manifests, the `chrono` features of async-graphql and sqlx, and the ignore from its `deny.toml`.
+
 - **CI checks in three tiers: each push, each pull request, and `main`** (#52, [ADR 0045](docs/adr/0045-test-in-tiers.md), which amends [ADR 0022](docs/adr/0022-check-what-a-change-affects.md)):
   - each push to a branch checks what needs no service, for the packages the branch can affect since it left `main`: format and lint, the tests, the migrations, and three new checks, unused dependencies (cargo-machete), the workflows (actionlint, with shellcheck) and the docs, private items included, with warnings as errors (`commit.yml`);
   - a pull request runs only the integration tests its change calls for, with only their services, started from `docker-compose.yml`: a change to the RabbitMQ adapter starts RabbitMQ and runs its 19 tests. It checks the minimum Rust version only when a manifest, `Cargo.lock` or the toolchain changes, and the image for those and for the Dockerfile or `.dockerignore` (`pull-request.yml`);

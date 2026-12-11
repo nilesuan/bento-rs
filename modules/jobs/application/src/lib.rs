@@ -17,9 +17,8 @@ mod view;
 
 use std::sync::Arc;
 
-use chrono::TimeDelta;
 use jobs_domain::{ChangeLog, DeadJobRepository, JobCatalog, JobQueue};
-use kernel::{Authorizer, ChangeRecords, Clock};
+use kernel::{Authorizer, ChangeRecords, Clock, TimeDelta};
 
 use crate::change_records::Records;
 
@@ -104,12 +103,11 @@ impl JobsUseCases {
 mod testing {
     use std::{sync::Arc, time::Duration};
 
-    use chrono::{DateTime, TimeDelta, Utc};
     use jobs_domain::{ChangeLog, JobCatalog};
     use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue};
     use kernel::{
-        Actor, AppError, Change, ChangeFilter, FixedClock, JobKind, NewJob, PageRequest,
-        testing::FakeAuthorizer,
+        Actor, AppError, Change, ChangeFilter, FixedClock, JobKind, NewJob, PageRequest, TimeDelta,
+        Timestamp, testing::FakeAuthorizer,
     };
     use uuid::Uuid;
 
@@ -123,8 +121,8 @@ mod testing {
     /// One whose dead jobs wait for an admin however long that takes.
     pub const ERASE_USER_DATA: JobKind = JobKind::new("users:EraseUserData").never_swept();
 
-    pub fn at(seconds: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap()
+    pub fn at(seconds: i64) -> Timestamp {
+        Timestamp::from_timestamp(1_800_000_000 + seconds, 0).unwrap()
     }
 
     pub fn internal(why: &str) -> AppError {
@@ -153,17 +151,17 @@ mod testing {
         }
 
         /// The use cases, with the clock at `now`.
-        pub fn at(&self, now: DateTime<Utc>) -> JobsUseCases {
+        pub fn at(&self, now: Timestamp) -> JobsUseCases {
             self.with_kinds(now, &[DELETE_CONTENT, SEND_RECEIPT, ERASE_USER_DATA])
         }
 
         /// The use cases of a release that also knows `kind`, such as a
         /// newer one, with the clock at `now`.
-        pub fn knowing(&self, now: DateTime<Utc>, kind: JobKind) -> JobsUseCases {
+        pub fn knowing(&self, now: Timestamp, kind: JobKind) -> JobsUseCases {
             self.with_kinds(now, &[DELETE_CONTENT, SEND_RECEIPT, ERASE_USER_DATA, kind])
         }
 
-        fn with_kinds(&self, now: DateTime<Utc>, kinds: &[JobKind]) -> JobsUseCases {
+        fn with_kinds(&self, now: Timestamp, kinds: &[JobKind]) -> JobsUseCases {
             JobsUseCases::new(
                 self.authorizer.clone(),
                 self.queue.clone(),
@@ -199,18 +197,18 @@ mod testing {
     }
 
     /// Queues a `files:DeleteContent` job at `now`, due then.
-    pub async fn enqueue(jobs: &Jobs, now: DateTime<Utc>) -> Uuid {
+    pub async fn enqueue(jobs: &Jobs, now: Timestamp) -> Uuid {
         let job = NewJob::new(DELETE_CONTENT, &"files/1").unwrap();
         jobs.at(now).enqueue_job.execute(job, None).await.unwrap()
     }
 
     /// Queues a job at `now` that dies of its first try.
-    pub async fn kill(jobs: &Jobs, now: DateTime<Utc>) -> Uuid {
+    pub async fn kill(jobs: &Jobs, now: Timestamp) -> Uuid {
         kill_one_of(jobs, DELETE_CONTENT, now).await
     }
 
     /// Queues a job of `kind` at `now` that dies of its first try.
-    pub async fn kill_one_of(jobs: &Jobs, kind: JobKind, now: DateTime<Utc>) -> Uuid {
+    pub async fn kill_one_of(jobs: &Jobs, kind: JobKind, now: Timestamp) -> Uuid {
         let job = NewJob::new(kind, &"files/1").unwrap();
         let id = jobs.at(now).enqueue_job.execute(job, None).await.unwrap();
         let claims = jobs.at(now).claim_jobs.execute(10).await.unwrap();

@@ -179,10 +179,12 @@ mod tests {
     };
 
     use async_trait::async_trait;
-    use chrono::{DateTime, TimeDelta, Utc};
     use jobs_application::DeleteOldDeadJobs;
     use jobs_domain::{DeadJob, DeadJobRepository, JobCatalog, JobId};
-    use kernel::{AppError, Clock, Page, PageRequest, SystemClock, testing::TracedErrors};
+    use kernel::{
+        AppError, Clock, Page, PageRequest, SystemClock, TimeDelta, Timestamp,
+        testing::TracedErrors,
+    };
     use notifications_application::DeleteOldNotifications;
     use notifications_domain::{
         DeliveryHold, Notification, NotificationId, NotificationRepository,
@@ -421,8 +423,8 @@ mod tests {
 
         async fn claim_due(
             &self,
-            _: DateTime<Utc>,
-            _: DateTime<Utc>,
+            _: Timestamp,
+            _: Timestamp,
             _: u32,
         ) -> Result<Vec<Notification>, AppError> {
             unreachable!("a sweep only deletes")
@@ -431,8 +433,8 @@ mod tests {
         async fn update(
             &self,
             _: &Notification,
-            _: DateTime<Utc>,
-            _: DateTime<Utc>,
+            _: Timestamp,
+            _: Timestamp,
         ) -> Result<bool, AppError> {
             unreachable!("a sweep only deletes")
         }
@@ -440,8 +442,8 @@ mod tests {
         async fn hold_claimed(
             &self,
             _: NotificationId,
-            _: DateTime<Utc>,
-            _: DateTime<Utc>,
+            _: Timestamp,
+            _: Timestamp,
         ) -> Result<Option<DeliveryHold>, AppError> {
             unreachable!("a sweep only deletes")
         }
@@ -450,12 +452,12 @@ mod tests {
             &self,
             _: uuid::Uuid,
             _: &str,
-            _: DateTime<Utc>,
+            _: Timestamp,
         ) -> Result<u64, AppError> {
             unreachable!("a sweep deletes only what was settled")
         }
 
-        async fn delete_settled(&self, _: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+        async fn delete_settled(&self, _: Timestamp, limit: u32) -> Result<u64, AppError> {
             self.delete_batch(limit)
         }
     }
@@ -488,7 +490,7 @@ mod tests {
 
         async fn delete_died_before(
             &self,
-            _: DateTime<Utc>,
+            _: Timestamp,
             _: &[&str],
             limit: u32,
         ) -> Result<u64, AppError> {

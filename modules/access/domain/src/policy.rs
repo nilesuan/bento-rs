@@ -1,6 +1,6 @@
 use std::fmt;
 
-use chrono::{DateTime, Utc};
+use kernel::Timestamp;
 
 use crate::{AccessError, PolicyDocument, PolicyId, Synced, built_in::is_newer, id::built_in_id};
 
@@ -65,8 +65,8 @@ pub struct Policy {
     /// The revision of the built-ins that last wrote it: none for a policy
     /// an admin made, or one written before revisions were recorded.
     built_in_revision: Option<u32>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
 }
 
 impl Policy {
@@ -75,7 +75,7 @@ impl Policy {
         name: PolicyName,
         description: &str,
         document: PolicyDocument,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Self, AccessError> {
         check_description(description)?;
         Ok(Self {
@@ -98,7 +98,7 @@ impl Policy {
         description: &str,
         document: PolicyDocument,
         revision: u32,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Self, AccessError> {
         Ok(Self {
             id: PolicyId::from_uuid(built_in_id("policy", name.as_str())),
@@ -117,8 +117,8 @@ impl Policy {
         document: PolicyDocument,
         built_in: bool,
         built_in_revision: Option<u32>,
-        created_at: DateTime<Utc>,
-        updated_at: DateTime<Utc>,
+        created_at: Timestamp,
+        updated_at: Timestamp,
     ) -> Self {
         Self {
             id,
@@ -138,7 +138,7 @@ impl Policy {
         &mut self,
         description: &str,
         document: PolicyDocument,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), AccessError> {
         if self.built_in {
             return Err(AccessError::BuiltInPolicy);
@@ -158,7 +158,7 @@ impl Policy {
         description: &str,
         document: PolicyDocument,
         revision: u32,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Synced {
         if is_newer(self.built_in_revision, revision) {
             return Synced::Newer;
@@ -205,11 +205,11 @@ impl Policy {
         self.built_in_revision
     }
 
-    pub fn created_at(&self) -> DateTime<Utc> {
+    pub fn created_at(&self) -> Timestamp {
         self.created_at
     }
 
-    pub fn updated_at(&self) -> DateTime<Utc> {
+    pub fn updated_at(&self) -> Timestamp {
         self.updated_at
     }
 }
@@ -227,8 +227,8 @@ mod tests {
         .unwrap()
     }
 
-    fn at(seconds: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(seconds, 0).unwrap()
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::from_timestamp(seconds, 0).unwrap()
     }
 
     #[test]

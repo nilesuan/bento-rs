@@ -13,7 +13,6 @@ features-application.workspace = true
 web.workspace = true
 async-graphql.workspace = true
 axum.workspace = true
-chrono.workspace = true
 serde.workspace = true
 uuid.workspace = true
 

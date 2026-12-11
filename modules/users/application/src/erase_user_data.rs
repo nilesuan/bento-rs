@@ -1,9 +1,9 @@
 use std::{fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use chrono::{DateTime, TimeDelta, Utc};
 use kernel::{
-    Actor, AppError, Author, Change, Clock, ErasedUser, Job, JobHandler, Jobs, NewJob, UserEraser,
+    Actor, AppError, Author, Change, Clock, ErasedUser, Job, JobHandler, Jobs, NewJob, TimeDelta,
+    Timestamp, UserEraser,
 };
 use serde::{Deserialize, Serialize};
 use users_domain::{
@@ -25,7 +25,7 @@ pub(crate) struct UserToErase {
     /// Read just before the account was looked up, so at or before the
     /// moment it was deleted: someone who signs up with the address since
     /// has emails from later.
-    pub deleted_at: DateTime<Utc>,
+    pub deleted_at: Timestamp,
     /// Who deleted the user, so that the job records the account's deletion
     /// as theirs if it is the one that deletes it (ADR 0052). A job that an
     /// earlier release queued names no one: the system, then.
@@ -34,7 +34,7 @@ pub(crate) struct UserToErase {
     /// On the last pass only: when it was due, once nothing that began
     /// while the account existed could still be writing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_pass_at: Option<DateTime<Utc>>,
+    pub last_pass_at: Option<Timestamp>,
 }
 
 /// An [`Author`], as a job's payload holds it: its kind and its id, as the
@@ -161,7 +161,7 @@ impl EraseUserData {
     ) -> Self {
         let settle = TimeDelta::from_std(longest_run)
             .ok()
-            .and_then(|run| run.checked_add(&Self::MARGIN))
+            .and_then(|run| run.checked_add(Self::MARGIN))
             .unwrap_or(TimeDelta::MAX);
         Self {
             account,
@@ -240,7 +240,7 @@ impl JobHandler for EraseUserData {
             .clock
             .now()
             .checked_add_signed(self.settle)
-            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+            .unwrap_or(Timestamp::MAX);
         let last = UserToErase {
             last_pass_at: Some(at),
             ..erase
@@ -259,9 +259,8 @@ impl JobHandler for EraseUserData {
 
 #[cfg(test)]
 mod tests {
-    use chrono::DateTime;
     use kernel::{
-        Author, ChangeFilter, ErrorKind, FixedClock, Page, PageRequest, SystemClock,
+        Author, ChangeFilter, ErrorKind, FixedClock, Page, PageRequest, SystemClock, Timestamp,
         testing::{FakeJobs, FakeUserEraser},
     };
     use users_domain::{ChangeLog, Email, User, jobs::ERASE_USER_DATA};
@@ -284,7 +283,7 @@ mod tests {
             ERASE_USER_DATA,
             payload,
             1,
-            DateTime::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
         )
     }
 
@@ -456,7 +455,7 @@ mod tests {
         // it, so a new time type writes the same text, and reads what this
         // one wrote: 0, 3, 6 or 9 digits, the fewest that hold the time
         // (#114).
-        let at = |nanos| DateTime::from_timestamp(1_796_809_691, nanos).unwrap();
+        let at = |nanos| Timestamp::from_timestamp(1_796_809_691, nanos).unwrap();
         let erase = UserToErase {
             user_id: Uuid::nil(),
             email: "ada@example.com".to_owned(),

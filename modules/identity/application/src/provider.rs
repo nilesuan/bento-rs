@@ -118,9 +118,8 @@ impl ProviderSignIn {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
     use identity_domain::{ExternalIdentity, ExternalIdentityRepository};
-    use kernel::ErrorKind;
+    use kernel::{ErrorKind, TimeDelta};
 
     use crate::{
         ProviderSettings,

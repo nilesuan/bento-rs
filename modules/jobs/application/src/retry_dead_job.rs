@@ -100,11 +100,10 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use chrono::{DateTime, Utc};
     use jobs_domain::ClaimedJob;
     use jobs_infrastructure::InMemoryJobQueue;
     use kernel::{
-        Author, FixedClock,
+        Author, FixedClock, Timestamp,
         testing::{FakeAuthorizer, TracedChanges},
     };
 
@@ -178,8 +177,8 @@ mod tests {
 
         async fn claim(
             &self,
-            now: DateTime<Utc>,
-            lease_until: DateTime<Utc>,
+            now: Timestamp,
+            lease_until: Timestamp,
             limit: u32,
         ) -> Result<Vec<ClaimedJob>, AppError> {
             self.queue.claim(now, lease_until, limit).await
@@ -194,7 +193,7 @@ mod tests {
         async fn retry(
             &self,
             job: &ClaimedJob,
-            run_at: DateTime<Utc>,
+            run_at: Timestamp,
             error: &str,
         ) -> Result<(), AppError> {
             self.queue.retry(job, run_at, error).await
@@ -203,8 +202,8 @@ mod tests {
         async fn pass_over(
             &self,
             job: &ClaimedJob,
-            run_at: DateTime<Utc>,
-            since: DateTime<Utc>,
+            run_at: Timestamp,
+            since: Timestamp,
         ) -> Result<(), AppError> {
             self.queue.pass_over(job, run_at, since).await
         }
@@ -309,7 +308,7 @@ mod tests {
             jobs.dead.clone(),
             JobCatalog::new([crate::testing::SEND_RECEIPT]).unwrap(),
             Arc::new(kernel::FixedClock(at(60))),
-            chrono::TimeDelta::days(90),
+            kernel::TimeDelta::days(90),
         )
         .retry_dead_job;
 

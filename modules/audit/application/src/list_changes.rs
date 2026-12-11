@@ -101,17 +101,16 @@ impl Error for Unlisted {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, TimeDelta, Utc};
     use kernel::{
-        Action, Cursor,
+        Action, Cursor, TimeDelta, Timestamp,
         testing::{FakeAuthorizer, FakeChangeRecords},
     };
     use uuid::Uuid;
 
     use super::*;
 
-    fn at(second: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(1_800_000_000, 0).expect("a time") + TimeDelta::seconds(second)
+    fn at(second: i64) -> Timestamp {
+        Timestamp::from_timestamp(1_800_000_000, 0).expect("a time") + TimeDelta::seconds(second)
     }
 
     /// `actor` did `action` at `second`.

@@ -17,9 +17,7 @@ yanked = "deny"
 # An ignore needs the maintainer's agreement, its reason, and the date it
 # ends, as an ignore of the image scan does (.github/AGENTS.md). Once that
 # date passes, the advisory fails the check again.
-ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, and the workspace uses it throughout. Agreed by the maintainer on 2026-12-09, until #114 replaces it, and at the latest until 2027-03-09.", expiry = "2027-03-09" },
-]
+ignore = []
 
 [licenses]
 # The licences that the crates use today. Any other fails, so a crate under

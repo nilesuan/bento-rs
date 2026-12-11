@@ -109,9 +109,9 @@ impl DeleteUser {
 mod tests {
     use std::{sync::Mutex, time::Duration};
 
-    use chrono::{DateTime, TimeDelta, Utc};
     use kernel::{
         ChangeFilter, ErrorKind, FixedClock, Job, JobHandler, Page, PageRequest, SystemClock,
+        TimeDelta, Timestamp,
         testing::{FakeAuthorizer, FakeJobs, TracedChanges},
     };
     use users_domain::{ChangeLog, Email, User};
@@ -121,10 +121,10 @@ mod tests {
     use crate::{EraseAccount, EraseUserData, RegisterUser, RegisterUserInput};
 
     /// A clock that the test moves on.
-    struct MovingClock(Mutex<DateTime<Utc>>);
+    struct MovingClock(Mutex<Timestamp>);
 
     impl Clock for MovingClock {
-        fn now(&self) -> DateTime<Utc> {
+        fn now(&self) -> Timestamp {
             *self.0.lock().unwrap()
         }
     }
@@ -352,7 +352,7 @@ mod tests {
             ERASE_USER_DATA,
             queued[0].payload(),
             1,
-            DateTime::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
         );
         let clock = Arc::new(FixedClock("2026-01-01T00:00:05Z".parse().unwrap()));
         EraseUserData::new(
@@ -378,7 +378,7 @@ mod tests {
     #[tokio::test]
     async fn the_time_it_records_is_read_before_the_account_is_found() {
         let setup = Setup::new(FakeAuthorizer::allow_all(), FakeJobs::new()).await;
-        let before: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        let before: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
         let clock = Arc::new(MovingClock(Mutex::new(before)));
         let users = Arc::new(SlowLookup {
             users: setup.users.clone(),

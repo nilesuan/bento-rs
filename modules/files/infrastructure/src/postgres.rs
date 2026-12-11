@@ -1,11 +1,10 @@
 use async_trait::async_trait;
-use chrono::{DateTime, SubsecRound, Utc};
 use files_domain::{
     BlobKey, ContentType, File, FileError, FileId, FileInsertNotSaved, FileName, FileRepository,
     OwnerId,
 };
-use kernel::{AppError, Page, PageRequest, TimeAndId};
-use platform::database::{Database, push_page};
+use kernel::{AppError, Page, PageRequest, TimeAndId, Timestamp};
+use platform::database::{Database, PgTimestamp, push_page};
 use sqlx::QueryBuilder;
 use uuid::Uuid;
 
@@ -36,7 +35,8 @@ struct FileRow {
     content_type: String,
     size_bytes: i64,
     blob_key: String,
-    created_at: DateTime<Utc>,
+    #[sqlx(try_from = "PgTimestamp")]
+    created_at: Timestamp,
 }
 
 impl FileRow {
@@ -80,7 +80,7 @@ impl FileRepository for PgFileRepository {
         .bind(file.content_type().as_str())
         .bind(size)
         .bind(file.blob_key().as_str())
-        .bind(file.created_at())
+        .bind(PgTimestamp::from(file.created_at()))
         .execute(&mut *connection)
         .await
         // Once sent, an error can mean the reply was lost after the insert.

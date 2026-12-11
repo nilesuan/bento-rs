@@ -1,6 +1,6 @@
 use std::fmt;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use kernel::{TimeDelta, Timestamp};
 use uuid::Uuid;
 
 use crate::Email;
@@ -90,9 +90,9 @@ pub struct Notification {
     status: NotificationStatus,
     attempts: u32,
     last_error: Option<String>,
-    created_at: DateTime<Utc>,
-    next_attempt_at: DateTime<Utc>,
-    sent_at: Option<DateTime<Utc>>,
+    created_at: Timestamp,
+    next_attempt_at: Timestamp,
+    sent_at: Option<Timestamp>,
 }
 
 impl Notification {
@@ -100,7 +100,7 @@ impl Notification {
     pub const MAX_ATTEMPTS: u32 = 5;
 
     /// A new notification, due at once.
-    pub fn new(message: Message, now: DateTime<Utc>) -> Self {
+    pub fn new(message: Message, now: Timestamp) -> Self {
         Self {
             id: NotificationId::generate(),
             account_id: None,
@@ -116,7 +116,7 @@ impl Notification {
 
     /// Records a successful delivery. The message's contents are dropped:
     /// nothing sends it again, and an email's body may hold a working link.
-    pub fn record_delivery(&mut self, now: DateTime<Utc>) {
+    pub fn record_delivery(&mut self, now: Timestamp) {
         self.attempts += 1;
         self.status = NotificationStatus::Sent;
         self.last_error = None;
@@ -128,7 +128,7 @@ impl Notification {
     /// 2, 4 and 8 minutes; after [`Self::MAX_ATTEMPTS`] attempts, or at the
     /// first permanent failure, the notification is given up on, and its
     /// contents are dropped as after a delivery.
-    pub fn record_failure(&mut self, error: &DeliveryError, now: DateTime<Utc>) {
+    pub fn record_failure(&mut self, error: &DeliveryError, now: Timestamp) {
         self.attempts += 1;
         self.last_error = Some(error.reason.clone());
         if error.permanent || self.attempts >= Self::MAX_ATTEMPTS {
@@ -152,9 +152,9 @@ impl Notification {
         status: NotificationStatus,
         attempts: u32,
         last_error: Option<String>,
-        created_at: DateTime<Utc>,
-        next_attempt_at: DateTime<Utc>,
-        sent_at: Option<DateTime<Utc>>,
+        created_at: Timestamp,
+        next_attempt_at: Timestamp,
+        sent_at: Option<Timestamp>,
     ) -> Self {
         Self {
             id,
@@ -200,26 +200,26 @@ impl Notification {
         self.last_error.as_deref()
     }
 
-    pub fn created_at(&self) -> DateTime<Utc> {
+    pub fn created_at(&self) -> Timestamp {
         self.created_at
     }
 
-    pub fn next_attempt_at(&self) -> DateTime<Utc> {
+    pub fn next_attempt_at(&self) -> Timestamp {
         self.next_attempt_at
     }
 
-    pub fn sent_at(&self) -> Option<DateTime<Utc>> {
+    pub fn sent_at(&self) -> Option<Timestamp> {
         self.sent_at
     }
 
     /// Whether a worker may try to deliver it at `now`.
-    pub fn is_due(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_due(&self, now: Timestamp) -> bool {
         self.status == NotificationStatus::Pending && self.next_attempt_at <= now
     }
 
     /// Leases a due notification to one worker until `until`, so no other
     /// worker picks it up meanwhile. If the worker dies, it is due again then.
-    pub fn lease(&mut self, until: DateTime<Utc>) {
+    pub fn lease(&mut self, until: Timestamp) {
         self.next_attempt_at = until;
     }
 
@@ -227,7 +227,7 @@ impl Notification {
     /// pending: the end of the lease of its last try, since an outcome is
     /// saved only while the lease holds. At most a lease, 5 minutes, after
     /// the outcome.
-    pub fn settled_by(&self) -> Option<DateTime<Utc>> {
+    pub fn settled_by(&self) -> Option<Timestamp> {
         (self.status != NotificationStatus::Pending).then_some(self.next_attempt_at)
     }
 }
@@ -237,8 +237,8 @@ mod tests {
     use super::*;
     use crate::{EmailAddress, Subject};
 
-    fn now() -> DateTime<Utc> {
-        DateTime::from_timestamp(1_767_225_600, 0).unwrap()
+    fn now() -> Timestamp {
+        Timestamp::from_timestamp(1_767_225_600, 0).unwrap()
     }
 
     fn notification() -> Notification {

@@ -66,7 +66,7 @@ pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
 
 #[cfg(test)]
 mod tests {
-    use chrono::DateTime;
+    use kernel::Timestamp;
     use uuid::Uuid;
 
     use super::*;
@@ -80,7 +80,7 @@ mod tests {
             FileName::parse("notes.txt").unwrap(),
             ContentType::parse("text/plain; charset=utf-8").unwrap(),
             42,
-            DateTime::from_timestamp(0, 0).unwrap(),
+            Timestamp::from_timestamp(0, 0).unwrap(),
         );
 
         let request = on_file(DELETE_FILE, &file);

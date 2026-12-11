@@ -1,6 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use kernel::AppError;
+use kernel::{AppError, Timestamp};
 use uuid::Uuid;
 
 use crate::{DeliveryError, Email, Notification, NotificationId};
@@ -22,8 +21,8 @@ pub trait NotificationRepository: Send + Sync {
     /// [`Notification::lease`]). Two workers never get the same one.
     async fn claim_due(
         &self,
-        now: DateTime<Utc>,
-        lease_until: DateTime<Utc>,
+        now: Timestamp,
+        lease_until: Timestamp,
         limit: u32,
     ) -> Result<Vec<Notification>, AppError>;
 
@@ -31,8 +30,8 @@ pub trait NotificationRepository: Send + Sync {
     async fn update(
         &self,
         notification: &Notification,
-        lease_until: DateTime<Utc>,
-        now: DateTime<Utc>,
+        lease_until: Timestamp,
+        now: Timestamp,
     ) -> Result<bool, AppError>;
 
     /// Holds the notification for its send, if it may be sent now: it is
@@ -49,8 +48,8 @@ pub trait NotificationRepository: Send + Sync {
     async fn hold_claimed(
         &self,
         id: NotificationId,
-        lease_until: DateTime<Utc>,
-        now: DateTime<Utc>,
+        lease_until: Timestamp,
+        now: Timestamp,
     ) -> Result<Option<DeliveryHold>, AppError>;
 
     /// Deletes the emails of a user being erased, whatever their status,
@@ -67,7 +66,7 @@ pub trait NotificationRepository: Send + Sync {
         &self,
         account_id: Uuid,
         address: &str,
-        until: DateTime<Utc>,
+        until: Timestamp,
     ) -> Result<u64, AppError>;
 
     /// Deletes up to `limit` notifications that were sent or given up on
@@ -75,7 +74,7 @@ pub trait NotificationRepository: Send + Sync {
     /// first first, and returns how many it deleted. Never a pending one.
     /// Callers that run at once delete different notifications, and none
     /// waits for one another holds.
-    async fn delete_settled(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError>;
+    async fn delete_settled(&self, before: Timestamp, limit: u32) -> Result<u64, AppError>;
 }
 
 /// Hands emails to a mail server. Implemented in

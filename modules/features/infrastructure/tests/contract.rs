@@ -4,13 +4,12 @@
 //! Postgres is ignored by default; see
 //! `modules/users/infrastructure/tests/contract.rs`.
 
-use chrono::TimeDelta;
 use features_domain::{
     ChangeLog, FeatureState, FeatureStore, Rollout,
     authorization::{UPDATE_FEATURE, feature},
 };
 use features_infrastructure::{InMemoryFeatureStore, PgFeatureStore};
-use kernel::{Actor, Change, ChangeFilter, Clock, PageRequest, SystemClock};
+use kernel::{Actor, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeDelta};
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
 use uuid::Uuid;

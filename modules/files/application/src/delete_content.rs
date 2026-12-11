@@ -52,10 +52,9 @@ impl JobHandler for DeleteContent {
 
 #[cfg(test)]
 mod tests {
-    use chrono::DateTime;
     use files_domain::jobs::DELETE_CONTENT;
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
-    use kernel::ErrorKind;
+    use kernel::{ErrorKind, Timestamp};
     use uuid::Uuid;
 
     use super::*;
@@ -67,7 +66,7 @@ mod tests {
             DELETE_CONTENT,
             payload,
             1,
-            DateTime::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
         )
     }
 

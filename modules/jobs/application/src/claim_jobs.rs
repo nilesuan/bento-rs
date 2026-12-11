@@ -1,10 +1,9 @@
 use std::{error::Error as _, sync::Arc, time::Duration};
 
-use chrono::{DateTime, TimeDelta, Utc};
 use jobs_domain::{
     ClaimedJob, DeadJobRepository, JobCatalog, JobQueue, UNKNOWN_KIND_PATIENCE, pass_over_delay,
 };
-use kernel::{AppError, Clock, Job, JobKind};
+use kernel::{AppError, Clock, Job, JobKind, TimeDelta, Timestamp};
 
 use crate::finish_job::bury;
 
@@ -93,7 +92,7 @@ impl ClaimJobs {
 
     /// Keeps `job` as a dead job: it was claimed again after the last try
     /// its `kind` allows, which never ended.
-    async fn out_of_tries(&self, job: &ClaimedJob, kind: JobKind, now: DateTime<Utc>) {
+    async fn out_of_tries(&self, job: &ClaimedJob, kind: JobKind, now: Timestamp) {
         let before = job
             .job()
             .last_error()
@@ -110,7 +109,7 @@ impl ClaimJobs {
     /// Leaves `job`, of a kind that this catalog does not hold, for a worker
     /// that knows the kind, untried. Once workers have passed it over for
     /// [`UNKNOWN_KIND_PATIENCE`], keeps it as a dead job instead.
-    async fn pass_over(&self, job: &ClaimedJob, now: DateTime<Utc>) {
+    async fn pass_over(&self, job: &ClaimedJob, now: Timestamp) {
         let queued = job.job();
         let since = queued.passed_over_at().unwrap_or(now);
         if now - since >= UNKNOWN_KIND_PATIENCE {
@@ -149,7 +148,7 @@ impl ClaimJobs {
     }
 
     /// Keeps `job` as a dead job, because of `reason`.
-    async fn bury(&self, job: &ClaimedJob, reason: &str, now: DateTime<Utc>) {
+    async fn bury(&self, job: &ClaimedJob, reason: &str, now: Timestamp) {
         let queued = job.job();
         // This claim runs nothing: the job was tried one time fewer.
         let tries = queued.attempts().saturating_sub(1);
@@ -209,12 +208,12 @@ mod tests {
     /// claim took had taken that long, one write for each job.
     struct Slow {
         read: AtomicBool,
-        first: DateTime<Utc>,
-        later: DateTime<Utc>,
+        first: Timestamp,
+        later: Timestamp,
     }
 
     impl Clock for Slow {
-        fn now(&self) -> DateTime<Utc> {
+        fn now(&self) -> Timestamp {
             if self.read.swap(true, Ordering::SeqCst) {
                 self.later
             } else {
@@ -225,7 +224,7 @@ mod tests {
 
     /// `ClaimJobs` on `jobs`' queue, with a clock that reads `first`, then
     /// `later`.
-    fn slow(jobs: &Jobs, first: DateTime<Utc>, later: DateTime<Utc>) -> ClaimJobs {
+    fn slow(jobs: &Jobs, first: Timestamp, later: Timestamp) -> ClaimJobs {
         ClaimJobs::new(
             jobs.queue.clone(),
             jobs.dead.clone(),
@@ -269,7 +268,7 @@ mod tests {
 
         async fn delete_died_before(
             &self,
-            _: DateTime<Utc>,
+            _: Timestamp,
             _: &[&str],
             _: u32,
         ) -> Result<u64, AppError> {
@@ -278,7 +277,7 @@ mod tests {
     }
 
     /// Queues a job of a kind that no worker here knows, due at `run_at`.
-    async fn unknown(jobs: &Jobs, run_at: DateTime<Utc>) {
+    async fn unknown(jobs: &Jobs, run_at: Timestamp) {
         let job = QueuedJob::new(
             JobId::generate(),
             "reports:Build",

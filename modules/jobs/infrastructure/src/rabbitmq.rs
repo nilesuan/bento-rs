@@ -5,9 +5,8 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::{DateTime, TimeDelta, Utc};
 use jobs_domain::{ClaimedJob, JobQueue, Lease, QueuedJob};
-use kernel::{AppError, Clock};
+use kernel::{AppError, Clock, TimeDelta, Timestamp};
 use lapin::{
     Acker, BasicProperties, Channel, Confirmation, Connection, ConnectionProperties,
     message::Delivery,
@@ -193,7 +192,7 @@ impl RabbitJobQueue {
     /// then, or of the claim that took it, which its worker waits for. A
     /// broker short of memory or disk holds a publisher until it recovers. A
     /// copy that the broker keeps after all runs too.
-    async fn publish_by(&self, body: &Body, deadline: DateTime<Utc>) -> Result<(), AppError> {
+    async fn publish_by(&self, body: &Body, deadline: Timestamp) -> Result<(), AppError> {
         let left = (deadline - self.clock.now()).to_std().unwrap_or_default();
         tokio::time::timeout(left, self.publish(body))
             .await
@@ -246,9 +245,9 @@ impl RabbitJobQueue {
     async fn take(
         &self,
         delivery: Delivery,
-        now: DateTime<Utc>,
-        lease_until: DateTime<Utc>,
-        ends: DateTime<Utc>,
+        now: Timestamp,
+        lease_until: Timestamp,
+        ends: Timestamp,
     ) -> Result<Taken, AppError> {
         let Ok(body) = serde_json::from_slice::<Body>(&delivery.data) else {
             tracing::error!(
@@ -306,9 +305,9 @@ impl RabbitJobQueue {
     async fn claim_into(
         &self,
         session: &Session,
-        now: DateTime<Utc>,
-        lease_until: DateTime<Utc>,
-        ends: DateTime<Utc>,
+        now: Timestamp,
+        lease_until: Timestamp,
+        ends: Timestamp,
         limit: u32,
         claimed: &mut Vec<ClaimedJob>,
     ) -> Result<(), AppError> {
@@ -342,7 +341,7 @@ impl RabbitJobQueue {
 
     /// Holds `acker`'s delivery under `token` until `lease_until`, then
     /// gives it back, unless its claim ended first.
-    fn hold(&self, token: String, acker: Acker, lease_until: DateTime<Utc>) {
+    fn hold(&self, token: String, acker: Acker, lease_until: Timestamp) {
         let left = (lease_until - self.clock.now())
             .to_std()
             .unwrap_or_default();
@@ -382,8 +381,8 @@ impl JobQueue for RabbitJobQueue {
 
     async fn claim(
         &self,
-        now: DateTime<Utc>,
-        lease_until: DateTime<Utc>,
+        now: Timestamp,
+        lease_until: Timestamp,
         limit: u32,
     ) -> Result<Vec<ClaimedJob>, AppError> {
         // Measured by this queue's clock, as its leases are.
@@ -426,7 +425,7 @@ impl JobQueue for RabbitJobQueue {
     async fn retry(
         &self,
         job: &ClaimedJob,
-        run_at: DateTime<Utc>,
+        run_at: Timestamp,
         error: &str,
     ) -> Result<(), AppError> {
         self.send_back(job, &Body::retried(job.job(), run_at, error))
@@ -436,8 +435,8 @@ impl JobQueue for RabbitJobQueue {
     async fn pass_over(
         &self,
         job: &ClaimedJob,
-        run_at: DateTime<Utc>,
-        since: DateTime<Utc>,
+        run_at: Timestamp,
+        since: Timestamp,
     ) -> Result<(), AppError> {
         // A new message, which RabbitMQ counts from nothing, without the try
         // this claim counted.
@@ -606,7 +605,7 @@ async fn close(connection: &Connection) {
 
 /// The properties to send `body` with at `now`: JSON, persistent, and kept
 /// by the queue until its time if that is later.
-fn properties(body: &Body, now: DateTime<Utc>) -> BasicProperties {
+fn properties(body: &Body, now: Timestamp) -> BasicProperties {
     let properties = BasicProperties::default()
         .with_content_type("application/json".into())
         // Persistent, as a quorum queue keeps every message anyway.
@@ -662,7 +661,7 @@ mod tests {
     async fn a_queue_made_with_new_reaches_the_broker_only_when_first_used() {
         let jobs = RabbitJobQueue::new(nowhere(), "bento-jobs", Arc::new(SystemClock));
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let job = QueuedJob::new(
             JobId::from_uuid(Uuid::nil()),
             "files:DeleteContent",
@@ -680,7 +679,7 @@ mod tests {
         );
     }
 
-    fn body(run_at: DateTime<Utc>) -> Body {
+    fn body(run_at: Timestamp) -> Body {
         let job = QueuedJob::new(
             JobId::from_uuid(Uuid::nil()),
             "files:DeleteContent",
@@ -694,7 +693,7 @@ mod tests {
 
     #[test]
     fn a_job_that_waits_is_sent_with_its_time_and_a_due_one_without() {
-        let now = DateTime::UNIX_EPOCH + TimeDelta::days(1);
+        let now = Timestamp::UNIX_EPOCH + TimeDelta::days(1);
         let later = now + TimeDelta::milliseconds(1_500);
 
         let waits = properties(&body(later), now);

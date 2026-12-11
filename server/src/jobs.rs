@@ -356,11 +356,10 @@ impl JobMetrics {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use chrono::{DateTime, Utc};
     use jobs_domain::{ClaimedJob, JobQueue, QueuedJob};
     use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue};
     use kernel::{
-        Actor, Clock, FixedClock, PageRequest, SystemClock,
+        Actor, Clock, FixedClock, PageRequest, SystemClock, TimeDelta, Timestamp,
         testing::{ErrorEvent, FakeAuthorizer, TracedErrors},
     };
     use opentelemetry::{
@@ -466,7 +465,7 @@ mod tests {
             dead,
             JobCatalog::new([WORKS, SLOW, PANICS]).unwrap(),
             Arc::new(SystemClock),
-            chrono::TimeDelta::days(90),
+            TimeDelta::days(90),
         );
         let counted = Arc::new(Counted::default());
         let mut handlers = Handlers::default();
@@ -557,7 +556,7 @@ mod tests {
                 dead.clone(),
                 JobCatalog::new(kinds.iter().copied()).unwrap(),
                 Arc::new(FixedClock(at)),
-                chrono::TimeDelta::days(90),
+                TimeDelta::days(90),
             );
             let mut handlers = Handlers::default();
             let handlers_of = kinds
@@ -576,7 +575,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(older.run_due().await, 0, "left for a newer worker");
-        let later = now + chrono::TimeDelta::seconds(15);
+        let later = now + TimeDelta::seconds(15);
         let (newer, newer_worker) = release(&[WORKS, NEW], newer_ran.clone(), later);
         assert_eq!(newer_worker.run_due().await, 1);
 
@@ -719,8 +718,8 @@ mod tests {
 
         async fn claim(
             &self,
-            now: DateTime<Utc>,
-            lease_until: DateTime<Utc>,
+            now: Timestamp,
+            lease_until: Timestamp,
             limit: u32,
         ) -> Result<Vec<ClaimedJob>, AppError> {
             self.check("claim")?;
@@ -735,7 +734,7 @@ mod tests {
         async fn retry(
             &self,
             job: &ClaimedJob,
-            run_at: DateTime<Utc>,
+            run_at: Timestamp,
             error: &str,
         ) -> Result<(), AppError> {
             self.check("retry")?;
@@ -745,8 +744,8 @@ mod tests {
         async fn pass_over(
             &self,
             job: &ClaimedJob,
-            run_at: DateTime<Utc>,
-            since: DateTime<Utc>,
+            run_at: Timestamp,
+            since: Timestamp,
         ) -> Result<(), AppError> {
             self.check("pass_over")?;
             self.queue.pass_over(job, run_at, since).await
@@ -859,7 +858,7 @@ mod tests {
             .build();
         let metrics = JobMetrics::new(&provider.meter("test"));
         let later = Outcome::Retried {
-            at: DateTime::UNIX_EPOCH,
+            at: Timestamp::UNIX_EPOCH,
         };
 
         metrics.record(WORKS, Outcome::Done, Duration::from_millis(30));

@@ -9,10 +9,9 @@ use aws_sdk_sqs::{
     Client,
     config::{BehaviorVersion, Credentials, Region},
 };
-use chrono::{SecondsFormat, TimeDelta};
 use jobs_domain::JobQueue;
 use jobs_infrastructure::SqsJobQueue;
-use kernel::{Clock, SystemClock};
+use kernel::{Clock, SecondsFormat, SystemClock, TimeDelta};
 use uuid::Uuid;
 
 // The tests are in a module named after the integration whose service

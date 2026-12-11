@@ -1,11 +1,10 @@
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use identity_domain::{
     CredentialRepository, IdentityError, RefreshTokenRepository, RefreshTokenState, RevokedTokens,
     SessionId, TokenHash, UserAccounts,
 };
-use kernel::{AppError, Clock};
+use kernel::{AppError, Clock, Timestamp};
 
 use crate::{
     IdentityPorts, Session, SessionSettings,
@@ -52,7 +51,7 @@ impl RefreshSession {
 
     /// Ends a session whose refresh token came back: its refresh tokens,
     /// then its access tokens.
-    async fn end(&self, session: SessionId, now: DateTime<Utc>) -> Result<(), AppError> {
+    async fn end(&self, session: SessionId, now: Timestamp) -> Result<(), AppError> {
         self.refresh_tokens.revoke_session(session, now).await?;
         self.list(session).await
     }
@@ -115,7 +114,7 @@ impl RefreshSession {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
+    use kernel::TimeDelta;
 
     use crate::testing::Harness;
 

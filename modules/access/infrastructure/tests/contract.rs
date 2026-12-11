@@ -9,9 +9,9 @@ use access_domain::{
     RoleRepository, Synced,
 };
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
-use chrono::{DateTime, TimeDelta, Utc};
 use kernel::{
     Action, Actor, AppError, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeAndId,
+    TimeDelta, Timestamp,
 };
 use platform::testing::with_read_only_reader;
 use serde_json::json;
@@ -61,7 +61,7 @@ impl<T> AccessStore for T where
 }
 
 /// The record of a change that a check makes, as the system, at `time`.
-fn change_at(time: DateTime<Utc>) -> Change {
+fn change_at(time: Timestamp) -> Change {
     Change::new(
         &Actor::system(),
         Action::new("access:Test"),

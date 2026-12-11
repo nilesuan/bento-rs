@@ -6,9 +6,8 @@ use access_domain::{
     PolicySource, Role, RoleId, RoleName, RoleRepository,
 };
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId};
-use platform::database::{Database, list_changes, push_page, record_change};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId, Timestamp};
+use platform::database::{Database, PgTimestamp, list_changes, push_page, record_change};
 use sqlx::{Postgres, QueryBuilder, Transaction, postgres::PgDatabaseError};
 use uuid::Uuid;
 
@@ -66,8 +65,10 @@ struct PolicyRow {
     document: String,
     built_in: bool,
     built_in_revision: Option<i32>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    #[sqlx(try_from = "PgTimestamp")]
+    created_at: Timestamp,
+    #[sqlx(try_from = "PgTimestamp")]
+    updated_at: Timestamp,
 }
 
 impl PolicyRow {
@@ -211,7 +212,8 @@ macro_rules! group_id {
 #[derive(sqlx::FromRow)]
 struct MemberRow {
     principal_id: Uuid,
-    added_at: DateTime<Utc>,
+    #[sqlx(try_from = "PgTimestamp")]
+    added_at: Timestamp,
 }
 
 /// A member's place in a group's list: when it was added, then its id.
@@ -230,8 +232,8 @@ struct CallerRow {
     document: Option<String>,
     built_in: Option<bool>,
     built_in_revision: Option<i32>,
-    created_at: Option<DateTime<Utc>>,
-    updated_at: Option<DateTime<Utc>>,
+    created_at: Option<PgTimestamp>,
+    updated_at: Option<PgTimestamp>,
 }
 
 impl CallerRow {
@@ -243,8 +245,8 @@ impl CallerRow {
             document: self.document?,
             built_in: self.built_in?,
             built_in_revision: self.built_in_revision,
-            created_at: self.created_at?,
-            updated_at: self.updated_at?,
+            created_at: self.created_at.map(Timestamp::from)?,
+            updated_at: self.updated_at.map(Timestamp::from)?,
         })
     }
 }
@@ -377,8 +379,8 @@ impl PolicyRepository for PgAccessStore {
         .bind(policy.document().to_value().to_string())
         .bind(policy.is_built_in())
         .bind(revision_column(policy.built_in_revision())?)
-        .bind(policy.created_at())
-        .bind(policy.updated_at())
+        .bind(PgTimestamp::from(policy.created_at()))
+        .bind(PgTimestamp::from(policy.updated_at()))
         .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?
@@ -406,8 +408,8 @@ impl PolicyRepository for PgAccessStore {
         .bind(policy.document().to_value().to_string())
         .bind(policy.is_built_in())
         .bind(revision_column(policy.built_in_revision())?)
-        .bind(policy.created_at())
-        .bind(policy.updated_at())
+        .bind(PgTimestamp::from(policy.created_at()))
+        .bind(PgTimestamp::from(policy.updated_at()))
         .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
@@ -419,7 +421,7 @@ impl PolicyRepository for PgAccessStore {
             ))
             .bind(role.as_str())
             .bind(policy.id().as_uuid())
-            .bind(change.at)
+            .bind(PgTimestamp::from(change.at))
             .execute(&mut *tx)
             .await
             .map_err(unknown)?;
@@ -510,7 +512,7 @@ impl PolicyRepository for PgAccessStore {
         ))
         .bind(principal_id)
         .bind(policy.as_str())
-        .bind(change.at)
+        .bind(PgTimestamp::from(change.at))
         .execute(&mut *tx)
         .await
         .map_err(unknown)?;
@@ -627,7 +629,7 @@ impl RoleRepository for PgAccessStore {
             ))
             .bind(role.id().as_uuid())
             .bind(policy.as_str())
-            .bind(change.at)
+            .bind(PgTimestamp::from(change.at))
             .execute(&mut *tx)
             .await
             .map_err(unknown)?;
@@ -663,7 +665,7 @@ impl RoleRepository for PgAccessStore {
         ))
         .bind(role.as_str())
         .bind(policy.as_str())
-        .bind(change.at)
+        .bind(PgTimestamp::from(change.at))
         .execute(&mut *tx)
         .await
         .map_err(unknown)?;
@@ -724,7 +726,7 @@ impl RoleRepository for PgAccessStore {
         ))
         .bind(principal_id)
         .bind(role.as_str())
-        .bind(change.at)
+        .bind(PgTimestamp::from(change.at))
         .execute(&mut *tx)
         .await
         .map_err(unknown)?;
@@ -826,7 +828,7 @@ impl GroupRepository for PgAccessStore {
         ))
         .bind(group.as_str())
         .bind(role.as_str())
-        .bind(change.at)
+        .bind(PgTimestamp::from(change.at))
         .execute(&mut *tx)
         .await
         .map_err(unknown)?;
@@ -870,7 +872,7 @@ impl GroupRepository for PgAccessStore {
         ))
         .bind(group.as_str())
         .bind(policy.as_str())
-        .bind(change.at)
+        .bind(PgTimestamp::from(change.at))
         .execute(&mut *tx)
         .await
         .map_err(unknown)?;
@@ -912,7 +914,7 @@ impl GroupRepository for PgAccessStore {
         ))
         .bind(group.as_str())
         .bind(principal_id)
-        .bind(change.at)
+        .bind(PgTimestamp::from(change.at))
         .execute(&mut *tx)
         .await
         .map_err(unknown)?;

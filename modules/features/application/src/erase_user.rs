@@ -32,10 +32,9 @@ impl UserEraser for RemoveFromRollouts {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
     use features_domain::{FeatureState, Rollout};
     use features_infrastructure::InMemoryFeatureStore;
-    use kernel::FixedClock;
+    use kernel::{FixedClock, TimeDelta};
     use uuid::Uuid;
 
     use super::*;

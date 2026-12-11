@@ -249,7 +249,7 @@ mod tests {
             async fn verify_email(
                 &self,
                 user_id: uuid::Uuid,
-                at: chrono::DateTime<chrono::Utc>,
+                at: kernel::Timestamp,
             ) -> Result<(), AppError> {
                 self.0.verify_email(user_id, at).await
             }

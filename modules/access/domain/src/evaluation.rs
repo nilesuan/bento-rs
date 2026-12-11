@@ -116,7 +116,7 @@ pub fn evaluate<'a>(
 
 #[cfg(test)]
 mod tests {
-    use chrono::DateTime;
+    use kernel::Timestamp;
     use serde_json::json;
 
     use super::*;
@@ -127,7 +127,7 @@ mod tests {
             PolicyName::parse(name).unwrap(),
             "",
             PolicyDocument::from_value(&document).unwrap(),
-            DateTime::from_timestamp(0, 0).unwrap(),
+            Timestamp::from_timestamp(0, 0).unwrap(),
         )
         .unwrap()
     }

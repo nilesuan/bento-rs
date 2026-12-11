@@ -12,7 +12,6 @@ publish.workspace = true
 kernel.workspace = true
 async-trait.workspace = true
 base64.workspace = true
-chrono.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 sha2.workspace = true

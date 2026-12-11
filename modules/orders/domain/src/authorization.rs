@@ -77,7 +77,7 @@ pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
 
 #[cfg(test)]
 mod tests {
-    use chrono::DateTime;
+    use kernel::Timestamp;
     use uuid::Uuid;
 
     use super::*;
@@ -89,7 +89,7 @@ mod tests {
         let order = Order::place(
             CustomerId::from_uuid(customer),
             4_200,
-            DateTime::from_timestamp(0, 0).unwrap(),
+            Timestamp::from_timestamp(0, 0).unwrap(),
         )
         .unwrap();
 

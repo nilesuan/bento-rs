@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use kernel::Timestamp;
 use users_domain::User;
 use uuid::Uuid;
 
@@ -8,7 +8,7 @@ pub struct UserView {
     pub id: Uuid,
     pub email: String,
     pub name: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 impl From<&User> for UserView {

@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
-use kernel::Actor;
+use kernel::{Actor, Timestamp};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -113,7 +112,7 @@ pub struct FeatureState {
     /// The feature's name: `orders:Reorder`.
     pub name: String,
     pub rollout: Rollout,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     /// Who set it: a user's or a service account's id; `None` for the
     /// system.
     pub updated_by: Option<Uuid>,
