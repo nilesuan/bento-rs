@@ -81,13 +81,17 @@ No risk has been accepted. RISK-03 was treated rather than accepted, as decided 
 
 ## Actions
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c76a91f063b7b99175de671a98773584a700cb28fa7127ebc174bd629f0b4d0d -->
+
 | Action | Risk or dependency | Owner | Due | Closure evidence |
 |---|---|---|---|---|
 | Build the image on Debian 13, in a pull request of its own | RISK-11 | Maintainer | Before 0.1.0 | Done on 2026-12-05 in #18, with CI's image job passing |
 | Require the six CI checks on `main` | RISK-09 | Maintainer | Before 0.1.0 | Done on 2026-12-05: branch protection set |
 | Require the eleven jobs of the tiers on `main`, in place of the six | RISK-09 | Maintainer | When #52 merges | Set on 2026-12-07, before #52 merges, so that it can: branch protection requires the eleven and no other, with `strict: false`, and #52 reports each of them. Done when the next pull request does too. If the workflows are reverted, require the six again |
 | Move `main`'s protection to a ruleset, and protect the release tags | RISK-09 | Maintainer | 2026-12-08 | Done on 2026-12-08. The `main` ruleset requires the eleven jobs and a linear history, and refuses a force push and a deletion; an admin passes it only through a pull request. The repository allows squash merges only. The `release tags` ruleset lets only an admin create, move or delete a `v*` tag, and since 2026-12-09 one under `v*/` too, since a ruleset's `*` does not match `/` |
-| Hold a pull request on CodeQL's alerts | RISK-09 | Maintainer | 2026-12-09 | Done on 2026-12-09. The `main` ruleset requires CodeQL's results: an alert of high or critical security severity, or one of error severity, holds a pull request. The rule does not apply to Dependabot pull requests analyzed by default setup. The 23 alerts open on `main` that day, all in test code, are not yet triaged |
+| Hold a pull request on CodeQL's alerts | RISK-09 | Maintainer | 2026-12-09 | Done on 2026-12-09. The `main` ruleset requires CodeQL's results: an alert of high or critical security severity, or one of error severity, holds a pull request. The rule does not apply to Dependabot pull requests analyzed by default setup. Issue #106 recorded 23 open alerts on `main` at `e3d983c` on 2026-12-09, all in code compiled only for tests. The Rust analysis for that commit ran in [CodeQL run 48166306956](https://github.com/nilesuan/bento-rs/actions/runs/48166306956) on 2026-12-08. The alerts were dismissed on 2026-12-11 between 13:11:04Z and 13:11:39Z, as `used in tests`, each with a comment that names its test (#106). `gh api 'repos/nilesuan/bento-rs/code-scanning/alerts?state=open&tool_name=CodeQL' --jq length` then gave 0. CI verification of the dismissals: NOT RUN; the alert count was checked through the API |
 | Decide whether a branch must be up to date with `main` before it merges | RISK-09 | Maintainer | When #52 merges | Pending. Each push checks the branch, not its merge ([ADR 0045](../adr/0045-test-in-tiers.md#consequences)) |
 | Limit `/graphql`'s body and batch, and refuse the example secret at startup | RISK-03, RISK-12 | Maintainer | Before 0.1.0 | Done on 2026-12-05 in #20 and #19, with tests |
 | Review and merge the stack from the bottom | RISK-02, DEP-01 | Maintainer | Before 0.1.0 | Done on 2026-12-05: the stack merged into `main` |
@@ -95,6 +99,8 @@ No risk has been accepted. RISK-03 was treated rather than accepted, as decided 
 | Require Dependencies on `main` | RISK-05, RISK-09 | Maintainer | Once the job has passed on `main` | Done on 2026-12-09: the job passed on `main` in run [48316321753](https://github.com/nilesuan/bento-rs/actions/runs/48316321753), on `805e734`, and the `main` ruleset requires it from then on |
 | Keep the signing key to version tags (issue #111) | RISK-14 | Maintainer | Before 0.1.0 | Done on 2026-12-11 in #126: `release.yml` stops on any ref but a version tag, and its `image` job runs in the `release` environment, created on 2026-12-09, whose one rule lets only `v*` tags use it ([ADR 0057](../adr/0057-keep-the-signing-key-to-version-tags.md)) |
 | Decide whether the template ships rate limiting and CORS | RISK-03 | Maintainer | Before the first project faces the internet | Decided on 2026-12-05: it ships both. Done on 2026-12-06 in #42 ([ADR 0038](../adr/0038-limit-attempts.md)) and #41, with tests |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Cybersecurity risk and response dependencies
 
