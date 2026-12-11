@@ -5,6 +5,7 @@
 - Amended by [0035](0035-image-without-openssl.md): the runtime base is `distroless/base-nossl`, with libgcc from the build stage
 - Amended by [0045](0045-test-in-tiers.md): a pull request scans the image when the dependencies, the toolchain or the image's recipe change, and every push to `main` scans it
 - Amended by [0056](0056-check-every-crates-advisories-and-licences.md): CI checks every crate, those outside the binary too, for RustSec's advisories of any severity, and its licence and source
+- Amended by [0057](0057-keep-the-signing-key-to-version-tags.md): only a version tag's run publishes and signs, in the `release` environment, which only `v*` tags may use, and a signing key is kept in its secrets alone
 
 ## Context
 

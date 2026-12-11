@@ -50,7 +50,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0027](0027-merged-means-on-the-default-branch.md) | A migration is merged once it is on the default branch: until then, a pull request may rewrite it | accepted |
 | [0028](0028-uuid-primary-keys.md) | Every table's primary key is made of UUIDs | accepted |
 | [0029](0029-urn-resource-names.md) | Name resources with URNs | accepted |
-| [0030](0030-pin-scan-and-sign-the-image.md) | Pin what builds the image, scan it, describe it and sign it | accepted; amended by 0035, 0045 and 0056 |
+| [0030](0030-pin-scan-and-sign-the-image.md) | Pin what builds the image, scan it, describe it and sign it | accepted; amended by 0035, 0045, 0056 and 0057 |
 | [0031](0031-instructions-per-folder.md) | Give each folder with rules of its own an AGENTS.md | accepted |
 | [0032](0032-retire-built-ins-by-name.md) | Retire built-in roles and policies by name, and leave the ones a build does not know | accepted; amended by 0040 |
 | [0033](0033-who-authorizes.md) | Authorize before returning or changing anything, and let identity's own flows prove who is calling instead | accepted; amended by 0038 |
@@ -65,7 +65,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0042](0042-erase-a-user-in-every-module.md) | Erase a deleted user in every module, through a port each module implements and one job that runs them all | accepted; amended by 0052 |
 | [0043](0043-only-confirmed-provider-addresses.md) | Use only the addresses a provider says it has confirmed, unless the operator vouches for every address it sends | accepted |
 | [0044](0044-drain-probe-workers-and-name-the-commit.md) | Drain before stopping, probe the workers on a port of their own, and name the build's commit | accepted |
-| [0045](0045-test-in-tiers.md) | Check each push without services, a pull request with the services its change touches, and `main` with everything | accepted |
+| [0045](0045-test-in-tiers.md) | Check each push without services, a pull request with the services its change touches, and `main` with everything | accepted; amended by 0057 |
 | [0046](0046-refuse-edits-to-records-of-changes.md) | Refuse, in the database, to edit or remove a record of changes | accepted |
 | [0047](0047-one-list-of-every-modules-changes.md) | Give admins every module's records of changes in one list | accepted; amended by 0049 |
 | [0048](0048-amazon-ses-api.md) | Send email through Amazon SES's API, signed with the AWS SDK's credentials | accepted; amended by 0050 |
@@ -77,3 +77,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0054](0054-record-what-someone-does-to-another-users-data.md) | Record what someone does to another user's data | accepted |
 | [0055](0055-a-build-script-watches-the-migrations.md) | Give each module with migrations a build script that watches them | accepted |
 | [0056](0056-check-every-crates-advisories-and-licences.md) | Check every crate's advisories, licences and sources | accepted |
+| [0057](0057-keep-the-signing-key-to-version-tags.md) | Keep the signing key to version tags, in an environment only they may use | accepted |

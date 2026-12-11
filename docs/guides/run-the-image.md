@@ -10,12 +10,12 @@ Find the digest a tag points at, check that digest's signature, then run that di
 IMAGE=ghcr.io/<owner>/<repo>
 DIGEST=$(docker buildx imagetools inspect "$IMAGE:0.1.0" --format '{{ .Manifest.Digest }}')
 cosign verify "$IMAGE@$DIGEST" \
-  --certificate-identity-regexp '^https://github\.com/<owner>/<repo>/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-identity-regexp '^https://github\.com/<owner>/<repo>/\.github/workflows/release\.yml@refs/tags/v[^/]+$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null \
   && echo "$IMAGE@$DIGEST"
 ```
 
-The identity says that this repository's release workflow built the image, from a version tag. A project that signs with a key, as a private one does, checks with `cosign verify --key cosign.pub -a ref=refs/tags/v0.1.0 "$IMAGE@$DIGEST"` instead. The key signs branch runs too, so the `ref` says that a version release signed this digest, and which one.
+The identity says that this repository's release workflow built the image, from a version tag. cosign matches the pattern anywhere in the identity, so it ends with `$`: without it, a tag such as `v1/x` would pass too, which a ruleset for `v*` alone does not protect. A project that signs with a key, as a private one does, checks with `cosign verify --key cosign.pub -a ref=refs/tags/v0.1.0 "$IMAGE@$DIGEST"` instead, where the `ref` says which version signed this digest. Only a job in the `release` environment can read the key, and only a run on a `v*` tag, which only an admin may push, can use that environment, so a key signature means a version tag's run made it. That holds only while the key lives in that environment alone: a copy kept as a repository or organization secret can be read by a run on any branch, which could sign anything with it ([ADR 0057](../adr/0057-keep-the-signing-key-to-version-tags.md)).
 
 What is in the image, and how it was built, both covered by that signature:
 

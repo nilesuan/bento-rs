@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-07
+- Amended by [0057](0057-keep-the-signing-key-to-version-tags.md): a release runs only on a version tag, so a branch can no longer try one
 
 ## Context
 
