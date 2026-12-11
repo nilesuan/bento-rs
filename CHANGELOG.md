@@ -6,17 +6,11 @@ Projects copy the template rather than depend on it, so they receive no change b
 
 ## [Unreleased]
 
-<!-- coderabbit-ai-generated:v1 -->
+## [0.1.0] - 2026-12-11
 
-<!-- coderabbit-ai-generated-section:v1:2205cead66a351d1ebdd71cc0e0a07d9cabeb201ec381aff3857124f89ac5d15 -->
+The first release: the initial template, with the pull requests below.
 
-## [0.1.0] - Pending
-
-The planned first release: the initial template, with the pull requests below. Record the actual release date after the release commit passes CI and is tagged.
-
-The maintainer approved releasing it without a security review of the code against the [threat model](docs/product/threat-model.md), and without the reviews that FR-19 and FR-20 (T-08), NFR-08, NFR-11 and NFR-17 rest on. The maintainer accepted that for 0.1.0 on 2026-12-11, and each review has an issue of its own: #132, #133, #134, #135 and #136. The same day, the maintainer decided the known issues still open, each as proposed ([known issues](docs/product/known-issues.md#ki-06-to-ki-09-and-ki-17-to-ki-20)).
-
-<!-- /coderabbit-ai-generated:v1 -->
+It is released without a security review of the code against the [threat model](docs/product/threat-model.md), and without the reviews that FR-19 and FR-20 (T-08), NFR-08, NFR-11 and NFR-17 rest on. The maintainer accepted that for 0.1.0 on 2026-12-11, and each review has an issue of its own: #132, #133, #134, #135 and #136. The same day, the maintainer decided the known issues still open, each as proposed ([known issues](docs/product/known-issues.md#ki-06-to-ki-09-and-ki-17-to-ki-20)).
 
 ### Added
 
