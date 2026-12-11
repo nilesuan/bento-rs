@@ -77,7 +77,7 @@ Merged on 2026-12-06, each passing CI on `main` ([test report](test-report.md#ci
 
 The next actions, in order:
 1. Merge the release decision into `main`, and wait for the run of `ci.yml` for its push to pass: those are the release gates ([delivery plan](delivery-plan.md#ready-and-done)).
-2. Tag that commit `v0.1.0`, so that [`release.yml`](../../.github/workflows/release.yml) publishes its image. Once that run passes, publish the GitHub release, with the changelog's section as its notes. If it fails, publish no GitHub release: fix the cause, then run it again on the tag, or give the tag up ([deployment procedure](build-and-deployment.md#deployment-procedure)).
+2. Tag that commit `v0.1.0`, so that [`release.yml`](../../.github/workflows/release.yml) publishes its image. Once that run passes, publish the GitHub release, with the changelog's section as its notes. If it fails, publish no GitHub release: fix the cause, then run it again on the tag. When the fix needs a new commit, give the tag up ([deployment procedure](build-and-deployment.md#deployment-procedure)): the decision below names this commit, so the maintainer decides again for the new one.
 3. Record the release here: the tag, the image's digest, the runs and the date.
 4. Run the reviews accepted as NOT RUN for 0.1.0, each in its issue: #132, #133, #134, #135 and #136.
 

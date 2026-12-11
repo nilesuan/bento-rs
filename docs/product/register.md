@@ -140,4 +140,4 @@ N/A: no acquisition is in scope.
 
 - [x] Every applicable lifecycle area has an owner and an authoritative location.
 - [x] Combined or inapplicable documents have a recorded rationale.
-- [x] Documentation gaps have owners and follow-up dates.
+- [ ] Documentation gaps have owners and follow-up dates: each has an owner, but the security review's date is not set (#132).
