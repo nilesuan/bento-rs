@@ -79,7 +79,7 @@ The next actions, in order:
 1. Merge the release decision into `main`, and wait for the run of `ci.yml` for its push to pass: those are the release gates ([delivery plan](delivery-plan.md#ready-and-done)).
 2. Tag that commit `v0.1.0`, so that [`release.yml`](../../.github/workflows/release.yml) publishes its image. Once that run passes, publish the GitHub release, with the changelog's section as its notes. If it fails, publish no GitHub release: fix the cause, then run it again on the tag, or give the tag up ([deployment procedure](build-and-deployment.md#deployment-procedure)).
 3. Record the release here: the tag, the image's digest, the runs and the date.
-4. Run the reviews that 0.1.0 shipped without, each in its issue: #132, #133, #134, #135 and #136.
+4. Run the reviews accepted as NOT RUN for 0.1.0, each in its issue: #132, #133, #134, #135 and #136.
 
 DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are at their newest releases ([ADR 0023](../adr/0023-minimum-rust-1-94-1.md)).
 
@@ -98,7 +98,7 @@ DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are a
 - **SECURITY.md's response targets:** none. It promises no response time, and stays as it is.
 - **Risks:** none is accepted. RISK-01, RISK-04, RISK-06, RISK-07, RISK-08 and RISK-10 stay open ([risks](risks.md)).
 
-**Checks before the release, on 2026-12-11.** The [maintenance plan](maintenance-plan.md#maintenance-schedule) lists them before each release, in a schedule that is still a proposal:
+**Checks before the release, on 2026-12-11, about 21:15Z.** The [maintenance plan](maintenance-plan.md#maintenance-schedule) lists them before each release, in a schedule that is still a proposal. They were read from GitHub's API while `main` was at `a349dc5`, and no CI run makes them:
 - **Access:** one collaborator, with the admin role, and no outside collaborator, pending invitation or deploy key. Each ruleset lists one bypass actor, a repository role, through which the admin's account may bypass it: `main` only in pull requests, `release tags` always. The one repository secret is `CLAUDE_CODE_OAUTH_TOKEN`, and the `release` environment holds none. NOT RUN: the review of the GitHub credentials that agents use, and of unused tokens.
 - **Reporting:** private vulnerability reporting is on.
 - **Dependencies:** no Dependabot, code scanning or secret scanning alert is open, and no Dependabot pull request. `cargo deny --locked check` runs in the Dependencies job of the push run of `ci.yml` on the release commit, one of the release gates. NOT RUN: updating the actions and the pinned service images, and checking RabbitMQ's supported series.

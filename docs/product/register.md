@@ -118,7 +118,7 @@ The handbook's areas, and what this repository does with each. Every decision is
 
 | Missing or outdated information | Impact | Required evidence | Owner | Due |
 |---|---|---|---|---|
-| Security review of the stack | Defects that no test shows may ship | A review of the stack and of the fixes decided on 2026-12-05 against the [threat model](threat-model.md). 0.1.0 is released without it, as the maintainer decided on 2026-12-11 | Maintainer | Not set: #132 |
+| Security review of the stack | Defects that no test shows may ship | A review of the stack and of the fixes decided on 2026-12-05 against the [threat model](threat-model.md). The maintainer decided on 2026-12-11 to release 0.1.0 without it | Maintainer | Not set: #132 |
 | Third-party notices | The licence terms of the shipped crates are not shown | A generated list, such as from `cargo about` | Maintainer | Before a project distributes the image |
 | User research | The template fits one maintainer's needs, unconfirmed by anyone else | Interviews or the use of a second adopter | Maintainer | A second adopter |
 
