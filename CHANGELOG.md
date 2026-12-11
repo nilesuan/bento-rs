@@ -192,14 +192,10 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
 ### Changed
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:273675aefbcb5433c50ce56477642d861fdc167755a418cf67c21e08dc647ded -->
-
 - **Times are the kernel's own types, on the time crate, where they were chrono's** (#114, [ADR 0058](docs/adr/0058-hold-times-in-the-kernels-own-types.md)). chrono is unmaintained, and `deny.toml` ignored its advisory, RUSTSEC-2026-0543, only until 2027-03-09:
   - `kernel::Timestamp` and `kernel::TimeDelta` hold every time and span, on time 0.3.55, where chrono's `DateTime<Utc>` and `TimeDelta` did. A DTO's time is a `web::DateTime`, and a `timestamptz` is bound and read as a `platform::database::PgTimestamp`;
-  - the API's text, `server/schema.graphql`, page cursors and job messages and payloads keep their formats. A request or job timeout of nearly 8,000 years can push the erasure job's final pass past year 9999. Its payload then records `Timestamp::MAX`, the last instant of year 9999, where chrono recorded a later date;
-  - policies still accept the same date inputs, but distinct dates beyond year 9999 that chrono could represent can both become `Timestamp::MAX` and compare equal. The same applies below year −9999 with `Timestamp::MIN`. This can change the result of a policy date condition;
+  - nothing that leaves the process changes: not the API's text, `server/schema.graphql`, a page's cursor, nor a job's message or payload. The one exception is a time past the year 9999, which only a request or job timeout of nearly 8,000 years makes: the erasure's last pass then records `Timestamp::MAX`, the last instant of 9999, where chrono recorded a later date;
+  - a policy reads or refuses each date as chrono did. A date past ±9999 reads as `Timestamp::MAX` or `Timestamp::MIN`, which compares with every time before it as chrono's date did, so no condition on the template's keys changes its result. Two such dates compare equal, which only a project's own condition key could show, if it held a date past 9999;
   - no workspace crate depends on chrono, and `deny.toml` ignores no advisory. chrono stays in `Cargo.lock` as a dependency of object_store, which the files module's S3 store uses, and which the check allows.
 
   A project made from an earlier commit takes:
@@ -210,8 +206,6 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - in the manifests, `time` and sqlx's `time` feature in the root's `Cargo.toml`, `time.workspace = true` in `shared/kernel/Cargo.toml`, and `time = { workspace = true, features = ["macros", "parsing"] }` in `shared/platform/Cargo.toml`.
 
   In the shared crates and its own modules, `DateTime<Utc>` becomes `Timestamp`, `chrono::TimeDelta` `kernel::TimeDelta`, `chrono::SecondsFormat` `kernel::SecondsFormat`, and `Utc::now()` `Timestamp::now()`. Their methods keep chrono's names, but for a few: `parse_from_rfc3339` gives a `Timestamp`, with no `with_timezone(&Utc)`; `Timestamp::parse_from_ymd` reads what `NaiveDate` read with `%Y-%m-%d`; `DateTime::<Utc>::MAX_UTC` is `Timestamp::MAX`; `nanosecond()` is `timestamp_subsec_nanos()`; `trunc_subsecs` needs no `SubsecRound`; and a span's `checked_add` and `checked_sub` take it by value. A DTO's time becomes a `web::DateTime`, from `at.into()`, or an `Option<web::DateTime>`, from `at.map(Into::into)`. A bind of a time becomes `PgTimestamp::from(at)`, or `at.map(PgTimestamp::from)` where it may be null. A `FromRow` field of one takes `#[sqlx(try_from = "PgTimestamp")]`, and one that may be null becomes an `Option<PgTimestamp>`, read with `.map(Timestamp::from)`. It then drops chrono from its manifests, the `chrono` features of async-graphql and sqlx, and the ignore from its `deny.toml`.
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 - **CI checks in three tiers: each push, each pull request, and `main`** (#52, [ADR 0045](docs/adr/0045-test-in-tiers.md), which amends [ADR 0022](docs/adr/0022-check-what-a-change-affects.md)):
   - each push to a branch checks what needs no service, for the packages the branch can affect since it left `main`: format and lint, the tests, the migrations, and three new checks, unused dependencies (cargo-machete), the workflows (actionlint, with shellcheck) and the docs, private items included, with warnings as errors (`commit.yml`);
