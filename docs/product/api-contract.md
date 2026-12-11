@@ -14,7 +14,7 @@
 
 ## Contract identity
 
-- **API or event name and version:** the bento HTTP API: REST under `/api/v1`, and a GraphQL schema without a version at `/graphql`. The software is 0.1.0 ([Cargo.toml](../../Cargo.toml)); no release is tagged, and no route reports the version.
+- **API or event name and version:** the bento HTTP API: REST under `/api/v1`, and a GraphQL schema without a version at `/graphql`. The software is 0.1.0 ([Cargo.toml](../../Cargo.toml)), released as `v0.1.0` on 2026-12-11; no route reports the version.
 - **Producer and consumers:** the `bento` binary ([app.rs](../../server/src/app.rs)), owned by the Maintainer. Consumers: Unknown; no client is in the repository. The identity emails assume a web app at `APP_WEB_URL` whose `/verify-email` and `/reset-password` pages post the token to the API ([mailer.rs](../../modules/identity/infrastructure/src/mailer.rs)).
 - **Authoritative machine-readable schema:** for GraphQL, [`server/schema.graphql`](../../server/schema.graphql), generated and checked by a test. For REST, none ([KI-08](known-issues.md)), so each module's `api/src/rest.rs` and `api/src/dto.rs` are the contract. GraphQL shares the wire types ([ADR 0004](../adr/0004-rest-and-graphql-share-use-cases.md)), and the schema's descriptions name the REST bodies.
 - **Environments and base addresses:** `http://localhost:8080` in development ([README](../../README.md)), and port 8080 in the image ([Dockerfile](../../Dockerfile)). Plain HTTP, so TLS ends in front. No deployed environment is defined ([build and deployment](build-and-deployment.md)).
