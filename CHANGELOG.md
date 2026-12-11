@@ -252,6 +252,10 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
 
   A project made from an earlier commit sets them in its repository's settings. Its code needs no change.
 
+- **An agent may dismiss a CodeQL alert in code compiled only for tests** (#PR106, issue #106). The rule that holds a pull request on CodeQL's alerts (#105) held one for a test's password literal until the maintainer dismissed its alert. [`.github/AGENTS.md`](.github/AGENTS.md) now lets an agent or the maintainer dismiss an alert in a `#[cfg(test)]` module, a module declared only under `#[cfg(test)]`, or a file under a crate's `tests/`, as `used in tests`, with a comment that names the test. Any other dismissal needs the maintainer, and an alert in code that ships is fixed. A test takes a password from the shared `PASSWORD` constants where one fits. The 23 alerts open on `main`, all in test code, were dismissed on 2026-12-11.
+
+  A project made from the template holds the same tests, so CodeQL will probably report the same alerts once it runs on the project's repository. The project checks each line, then dismisses each alert the same way.
+
 ### Fixed
 
 - **Changes to who may do what are recorded** (#43, [ADR 0041](docs/adr/0041-record-changes-to-who-may-do-what.md), [KI-15](docs/product/known-issues.md)):
