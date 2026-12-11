@@ -1,17 +1,22 @@
 //! Postgres: a module's database, pools, and the migration runner.
 
-use std::{num::NonZeroU32, time::Duration};
+use std::{mem, num::NonZeroU32, time::Duration};
 
-use kernel::{AppError, Author, Change, ChangeFilter, Direction, Page, PageRequest, TimeAndId};
+use kernel::{
+    AppError, Author, Change, ChangeFilter, Direction, Page, PageRequest, TimeAndId, Timestamp,
+};
 use sqlx::{
-    PgConnection, PgPool, Postgres, QueryBuilder,
+    Decode, Encode, PgConnection, PgPool, Postgres, QueryBuilder, Type,
+    encode::IsNull,
+    error::BoxDynError,
     migrate::{MigrateError, Migrator},
-    postgres::PgPoolOptions,
+    postgres::{PgArgumentBuffer, PgPoolOptions, PgTypeInfo, PgValueFormat, PgValueRef},
     types::{
         Uuid,
         chrono::{DateTime, Utc},
     },
 };
+use time::{OffsetDateTime, macros::format_description};
 
 /// A module's database, as its Postgres adapters see it: a writer, and a
 /// reader that may lag behind it.
@@ -79,6 +84,120 @@ pub async fn migrate(pool: &PgPool, migrators: &[&Migrator]) -> Result<(), Migra
 /// A cheap round trip, used by the readiness probe.
 pub async fn ping(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT 1").execute(pool).await.map(drop)
+}
+
+/// A [`Timestamp`] as a `timestamptz` column holds it (ADR 0058). Bind
+/// `PgTimestamp::from(at)`; read a column into
+/// `#[sqlx(try_from = "PgTimestamp")] at: Timestamp`, or into
+/// `Option<PgTimestamp>` where it may be null.
+///
+/// It writes and reads what chrono's `DateTime<Utc>` did:
+/// - Postgres keeps whole microseconds since 2000-01-01, so a bind cuts the
+///   rest of the fraction toward that date, as chrono's did. Code that
+///   compares what it wrote with what it reads cuts first, with
+///   `trunc_subsecs(6)`.
+/// - A stored time past the years ±9999 that [`Timestamp`] holds, but in
+///   those that chrono could, such as one that saturated at chrono's latest
+///   instant, reads as [`Timestamp::MAX`] or [`Timestamp::MIN`]. One past
+///   those, `infinity` included, is refused, as chrono refused it.
+/// - A prepared query reads it in binary. Over the simple query protocol
+///   (`sqlx::raw_sql`), Postgres sends text, in the session's time zone,
+///   which is UTC unless the session sets another. It writes a year before
+///   1 with `BC`, and one past 9999 with five digits: both are refused, as
+///   chrono refused them, so read such a time with a prepared query. Only
+///   an offset with seconds, which Postgres writes for a place's local mean
+///   time, before standard time, reads where chrono refused it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PgTimestamp(pub Timestamp);
+
+/// 2000-01-01T00:00:00Z, from which Postgres counts, in microseconds since
+/// 1970.
+const POSTGRES_EPOCH_MICROS: i128 = 946_684_800_000_000;
+
+impl PgTimestamp {
+    /// The microseconds since 2000-01-01 that Postgres stores, the rest of
+    /// the fraction cut toward that date.
+    fn to_postgres(self) -> i64 {
+        let nanos = i128::from(self.0.timestamp()) * 1_000_000_000
+            + i128::from(self.0.timestamp_subsec_nanos());
+        i64::try_from((nanos - POSTGRES_EPOCH_MICROS * 1_000) / 1_000)
+            .expect("the years ±9999 hold fewer microseconds than an i64")
+    }
+
+    /// The instant `micros` microseconds after 2000-01-01, or `None` past
+    /// the years chrono could hold.
+    fn from_postgres(micros: i64) -> Option<Self> {
+        let micros = i128::from(micros) + POSTGRES_EPOCH_MICROS;
+        let seconds = i64::try_from(micros.div_euclid(1_000_000)).ok()?;
+        let nanos = u32::try_from(micros.rem_euclid(1_000_000) * 1_000).ok()?;
+        Self::from_unix(seconds, nanos)
+    }
+
+    /// The instant `seconds` and `nanos` after 1970. Past the years
+    /// [`Timestamp`] holds, but in those chrono could, it is the nearer of
+    /// [`Timestamp::MIN`] and [`Timestamp::MAX`], and past those `None`.
+    fn from_unix(seconds: i64, nanos: u32) -> Option<Self> {
+        Timestamp::from_timestamp(seconds, nanos)
+            .or_else(|| Timestamp::from_timestamp_clamped(seconds))
+            .map(Self)
+    }
+}
+
+impl From<Timestamp> for PgTimestamp {
+    fn from(at: Timestamp) -> Self {
+        Self(at)
+    }
+}
+
+impl From<PgTimestamp> for Timestamp {
+    fn from(at: PgTimestamp) -> Self {
+        at.0
+    }
+}
+
+impl Type<Postgres> for PgTimestamp {
+    fn type_info() -> PgTypeInfo {
+        <OffsetDateTime as Type<Postgres>>::type_info()
+    }
+}
+
+impl Encode<'_, Postgres> for PgTimestamp {
+    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+        Encode::<Postgres>::encode(self.to_postgres(), buf)
+    }
+
+    fn size_hint(&self) -> usize {
+        mem::size_of::<i64>()
+    }
+}
+
+impl<'r> Decode<'r, Postgres> for PgTimestamp {
+    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+        match value.format() {
+            PgValueFormat::Binary => {
+                let micros = <i64 as Decode<Postgres>>::decode(value)?;
+                Self::from_postgres(micros).ok_or_else(|| {
+                    format!("the timestamptz {micros} µs after 2000-01-01 is out of range").into()
+                })
+            }
+            PgValueFormat::Text => {
+                // `2026-12-09 15:18:11.1+05:30`, in the session's time zone:
+                // the fraction only when it is not zero, and the offset's
+                // minutes and seconds only when they are not. A time that
+                // the offset moves past the year 9999 reads as binary does.
+                let text = value.as_str()?;
+                let at = OffsetDateTime::parse(
+                    text,
+                    format_description!(
+                        version = 2,
+                        "[year]-[month]-[day] [hour]:[minute]:[second][optional [.[subsecond]]][offset_hour sign:mandatory][optional [:[offset_minute][optional [:[offset_second]]]]]"
+                    ),
+                )?;
+                Self::from_unix(at.unix_timestamp(), at.nanosecond())
+                    .ok_or_else(|| format!("the timestamptz {text} is out of range").into())
+            }
+        }
+    }
 }
 
 /// Ends a query with the page that `page` asks for, in a list ordered by a
@@ -245,6 +364,76 @@ mod tests {
         }
         push_page(&mut query, page, ("placed_at", "id"), filtered).unwrap();
         query.into_string()
+    }
+
+    fn at(seconds: i64, nanos: u32) -> Timestamp {
+        Timestamp::from_timestamp(seconds, nanos).unwrap()
+    }
+
+    #[test]
+    fn a_time_is_bound_as_the_microseconds_since_2000_that_chrono_bound() {
+        let cases = [
+            (at(1_796_809_691, 123_456_789), 850_124_891_123_456),
+            // The rest of the fraction is cut toward 2000-01-01.
+            (at(946_684_799, 999_999_500), 0),
+            (at(946_684_799, 999_999_000), -1),
+            (Timestamp::UNIX_EPOCH, -946_684_800_000_000),
+            (Timestamp::MAX, 252_455_615_999_999_999),
+            (Timestamp::MIN, -378_651_801_600_000_000),
+        ];
+        for (at, micros) in cases {
+            let mut buffer = PgArgumentBuffer::default();
+            let bound = PgTimestamp(at).encode_by_ref(&mut buffer);
+
+            assert!(matches!(bound, Ok(IsNull::No)), "{at:?}");
+            assert_eq!(buffer.as_slice(), i64::to_be_bytes(micros), "{at:?}");
+        }
+    }
+
+    #[test]
+    fn a_stored_time_reads_as_chrono_read_it() {
+        let read = |micros| PgTimestamp::from_postgres(micros).map(Timestamp::from);
+
+        assert_eq!(read(0), Some(at(946_684_800, 0)));
+        assert_eq!(
+            read(850_124_891_123_456),
+            Some(at(1_796_809_691, 123_456_000))
+        );
+        assert_eq!(read(-1), Some(at(946_684_799, 999_999_000)));
+        assert_eq!(read(-946_684_800_000_000), Some(Timestamp::UNIX_EPOCH));
+        assert_eq!(
+            read(252_455_615_999_999_999),
+            Some(at(253_402_300_799, 999_999_000))
+        );
+        assert_eq!(read(-378_651_801_600_000_000), Some(Timestamp::MIN));
+        // Past the years ±9999, in those chrono could hold, up to its
+        // latest instant, +262142-12-31T23:59:59.999999Z, and its earliest,
+        // -262143-01-01T00:00:00Z.
+        assert_eq!(read(252_455_616_000_000_000), Some(Timestamp::MAX));
+        assert_eq!(read(8_209_320_191_999_999_999), Some(Timestamp::MAX));
+        assert_eq!(read(-378_651_801_600_000_001), Some(Timestamp::MIN));
+        assert_eq!(read(-8_335_547_913_600_000_000), Some(Timestamp::MIN));
+        // Past those, and `infinity` and `-infinity`, refused.
+        assert_eq!(read(8_209_320_192_000_000_000), None);
+        assert_eq!(read(-8_335_547_913_600_000_001), None);
+        assert_eq!(read(i64::MAX), None);
+        assert_eq!(read(i64::MIN), None);
+    }
+
+    #[test]
+    fn a_time_in_whole_microseconds_reads_back_as_it_was_bound() {
+        for at in [
+            at(1_796_809_691, 123_456_000),
+            at(946_684_799, 999_999_000),
+            at(-1, 999_999_000),
+            Timestamp::UNIX_EPOCH,
+            Timestamp::MIN,
+            Timestamp::MAX.trunc_subsecs(6),
+        ] {
+            let bound = PgTimestamp(at).to_postgres();
+
+            assert_eq!(PgTimestamp::from_postgres(bound), Some(PgTimestamp(at)));
+        }
     }
 
     #[test]

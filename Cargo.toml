@@ -214,6 +214,9 @@ sqlx = { version = "0.9.1", default-features = false, features = [
     "postgres",
     "runtime-tokio",
     "sqlx-toml",
+    # platform's PgTimestamp names its column type through time's
+    # OffsetDateTime (ADR 0058).
+    "time",
     "tls-rustls-ring-webpki",
     "uuid",
 ] }
@@ -222,6 +225,10 @@ sqlx = { version = "0.9.1", default-features = false, features = [
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing"] }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+# The kernel's Timestamp and TimeDelta wrap its types, and platform's
+# PgTimestamp reads Postgres's text with it (ADR 0058). Without its
+# `large-dates` feature, years stay within ±9999.
+time = { version = "0.3.55", default-features = false, features = ["std"] }
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors", "request-id", "trace"] }

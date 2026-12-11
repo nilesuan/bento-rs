@@ -78,3 +78,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0055](0055-a-build-script-watches-the-migrations.md) | Give each module with migrations a build script that watches them | accepted |
 | [0056](0056-check-every-crates-advisories-and-licences.md) | Check every crate's advisories, licences and sources | accepted |
 | [0057](0057-keep-the-signing-key-to-version-tags.md) | Keep the signing key to version tags, in an environment only they may use | accepted |
+| [0058](0058-hold-times-in-the-kernels-own-types.md) | Hold times in the kernel's own types, on the time crate | accepted |
