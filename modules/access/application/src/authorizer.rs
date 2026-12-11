@@ -109,7 +109,8 @@ impl Authorizer for PolicyAuthorizer {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use kernel::{Action, ConditionKey};
+    use access_infrastructure::InMemoryAccessStore;
+    use kernel::{Action, ConditionKey, FixedClock};
     use serde_json::{Value, json};
     use uuid::Uuid;
 
@@ -357,6 +358,37 @@ mod tests {
             Decision::ImplicitDeny,
             "nor does a user hold service"
         );
+    }
+
+    #[test]
+    fn the_current_time_reads_as_it_always_has() {
+        // Policies read `request:CurrentTime` as a date, and a string
+        // operator can test its text, so a new time type writes it the same:
+        // with `Z`, and the fewest of 0, 3, 6 or 9 digits that hold the time
+        // (#114).
+        for (nanos, text) in [
+            (0, "2026-12-09T09:48:11Z"),
+            (120_000_000, "2026-12-09T09:48:11.120Z"),
+            (123_450_000, "2026-12-09T09:48:11.123450Z"),
+            (123_456_789, "2026-12-09T09:48:11.123456789Z"),
+        ] {
+            let now = chrono::DateTime::from_timestamp(1_796_809_691, nanos).unwrap();
+            let authorizer = PolicyAuthorizer::new(
+                Arc::new(InMemoryAccessStore::default()),
+                Arc::new(FixedClock(now)),
+            );
+
+            let context = authorizer.context(
+                &Actor::anonymous(),
+                &GET_ORDER.on("urn:bento::orders:order/1"),
+                &CallerPolicies::default(),
+            );
+
+            assert_eq!(
+                context.get(CURRENT_TIME),
+                Some([text.to_owned()].as_slice())
+            );
+        }
     }
 
     #[tokio::test]

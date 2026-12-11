@@ -450,6 +450,47 @@ mod tests {
         assert_eq!(queued[0].payload(), last_pass(ada, due));
     }
 
+    #[test]
+    fn a_payload_holds_its_times_as_it_always_has() {
+        // A payload waits with a dead job until an admin retries or deletes
+        // it, so a new time type writes the same text, and reads what this
+        // one wrote: 0, 3, 6 or 9 digits, the fewest that hold the time
+        // (#114).
+        let at = |nanos| DateTime::from_timestamp(1_796_809_691, nanos).unwrap();
+        let erase = UserToErase {
+            user_id: Uuid::nil(),
+            email: "ada@example.com".to_owned(),
+            deleted_at: at(123_456_000),
+            deleted_by: None,
+            last_pass_at: Some(at(120_000_000)),
+        };
+
+        let queued = NewJob::new(ERASE_USER_DATA, &erase).unwrap();
+
+        assert_eq!(
+            queued.payload(),
+            r#"{"userId":"00000000-0000-0000-0000-000000000000","email":"ada@example.com","deletedAt":"2026-12-09T09:48:11.123456Z","lastPassAt":"2026-12-09T09:48:11.120Z"}"#
+        );
+        for (time, nanos) in [
+            ("2026-12-09T09:48:11Z", 0),
+            ("2026-12-09T09:48:11.120Z", 120_000_000),
+            ("2026-12-09T09:48:11.123456Z", 123_456_000),
+            ("2026-12-09T09:48:11.123456789Z", 123_456_789),
+        ] {
+            let read: UserToErase = job(&format!(
+                r#"{{"userId":"00000000-0000-0000-0000-000000000000","email":"ada@example.com","deletedAt":"{time}","lastPassAt":"{time}"}}"#
+            ))
+            .payload()
+            .unwrap();
+
+            assert_eq!(
+                (read.deleted_at, read.last_pass_at),
+                (at(nanos), Some(at(nanos))),
+                "{time}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn the_last_pass_erases_what_came_until_it_was_due_and_ends_the_erasure() {
         let users = Arc::new(InMemoryUserRepository::default());
