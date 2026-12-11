@@ -197,10 +197,6 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - nothing that leaves the process changes: not the API's text, `server/schema.graphql`, a page's cursor, a job's message or payload, nor what a policy's dates read. The one exception is a time past the year 9999, which only a request or job timeout of nearly 8,000 years makes: it is held at the year's last instant;
   - no workspace crate depends on chrono, and `deny.toml` ignores no advisory. chrono stays in `Cargo.lock` as a dependency of object_store, which the files module's S3 store uses, and which the check allows.
 
-  <!-- coderabbit-ai-generated:v1 -->
-
-  <!-- coderabbit-ai-generated-section:v1:c6ffa1964e3e03e4c4782ce30c1223ecb251ef1ed1aaca27748705969b7214b5 -->
-
   A project made from an earlier commit takes:
 
   - `shared/kernel/src/timestamp.rs`, with `mod timestamp;` and `pub use timestamp::{OutOfRangeError, ParseTimeError, SecondsFormat, TimeDelta, Timestamp};` in `shared/kernel/src/lib.rs`;
@@ -208,9 +204,7 @@ Planned as 0.1.0, the first release: the initial template, with the pull request
   - `PgTimestamp` in `shared/platform/src/database.rs`;
   - in the manifests, `time` and sqlx's `time` feature in the root's `Cargo.toml`, `time.workspace = true` in `shared/kernel/Cargo.toml`, and `time = { workspace = true, features = ["macros", "parsing"] }` in `shared/platform/Cargo.toml`.
 
-  In the shared crates and its own modules, `DateTime<Utc>` becomes `Timestamp`, and `Utc::now()` `Timestamp::now()`. A DTO's time becomes a `web::DateTime`, a bind of a time `PgTimestamp::from(at)`, and a `FromRow` field of one takes `#[sqlx(try_from = "PgTimestamp")]`. It then drops chrono from its manifests, the `chrono` features of async-graphql and sqlx, and the ignore from its `deny.toml`.
-
-  <!-- /coderabbit-ai-generated:v1 -->
+  In the shared crates and its own modules, `DateTime<Utc>` becomes `Timestamp`, `chrono::TimeDelta` `kernel::TimeDelta`, `chrono::SecondsFormat` `kernel::SecondsFormat`, and `Utc::now()` `Timestamp::now()`. Their methods keep chrono's names, but for a few: `parse_from_rfc3339` gives a `Timestamp`, with no `with_timezone(&Utc)`; `Timestamp::parse_from_ymd` reads what `NaiveDate` read with `%Y-%m-%d`; `DateTime::<Utc>::MAX_UTC` is `Timestamp::MAX`; `nanosecond()` is `timestamp_subsec_nanos()`; `trunc_subsecs` needs no `SubsecRound`; and a span's `checked_add` and `checked_sub` take it by value. A DTO's time becomes a `web::DateTime`, a bind of a time `PgTimestamp::from(at)`, and a `FromRow` field of one takes `#[sqlx(try_from = "PgTimestamp")]`. It then drops chrono from its manifests, the `chrono` features of async-graphql and sqlx, and the ignore from its `deny.toml`.
 
 - **CI checks in three tiers: each push, each pull request, and `main`** (#52, [ADR 0045](docs/adr/0045-test-in-tiers.md), which amends [ADR 0022](docs/adr/0022-check-what-a-change-affects.md)):
   - each push to a branch checks what needs no service, for the packages the branch can affect since it left `main`: format and lint, the tests, the migrations, and three new checks, unused dependencies (cargo-machete), the workflows (actionlint, with shellcheck) and the docs, private items included, with warnings as errors (`commit.yml`);
