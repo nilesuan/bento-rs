@@ -4,8 +4,9 @@ name: Pull request
 # tests that need a service, for the integrations its change calls for, with
 # their services alone; the build on the minimum Rust version, when it
 # changes a manifest, the lockfile or the toolchain; and the Docker image,
-# for those and for the Dockerfile or .dockerignore. A push to main runs all
-# of them, on everything (ci.yml). ADR 0045.
+# for those, for the Dockerfile or .dockerignore, and for the scan's
+# settings, grype.yaml. A push to main runs all of them, on everything
+# (ci.yml). ADR 0045.
 on:
   pull_request:
   workflow_call:
@@ -154,8 +155,9 @@ jobs:
 
   # The image holds one binary, with every module in it (ADR 0001). A pull
   # request builds it when what its crates and packages come from changes: a
-  # manifest, the lockfile, the toolchain, the Dockerfile or .dockerignore.
-  # The run on main builds it for every change.
+  # manifest, the lockfile, the toolchain, the Dockerfile or .dockerignore;
+  # and when the scan's settings, grype.yaml, change. The run on main builds
+  # it for every change.
   docker:
     name: Docker image
     needs: changes
