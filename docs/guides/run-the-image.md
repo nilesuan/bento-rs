@@ -10,7 +10,7 @@ Find the digest a tag points at, check that digest's signature, then run that di
 IMAGE=ghcr.io/<owner>/<repo>
 DIGEST=$(docker buildx imagetools inspect "$IMAGE:0.1.0" --format '{{ .Manifest.Digest }}')
 cosign verify "$IMAGE@$DIGEST" \
-  --certificate-identity-regexp '^https://github\.com/<owner>/<repo>/\.github/workflows/release\.yml@refs/tags/v[^/]+$' \
+  --certificate-identity-regexp '^https://github\.com/<owner>/<repo>/\.github/workflows/release\.yml@refs/tags/v[^/]*$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null \
   && echo "$IMAGE@$DIGEST"
 ```
