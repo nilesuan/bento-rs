@@ -37,6 +37,10 @@ Standing authorization covers the routine work. Anything beyond it needs a new d
 
 ## Action matrix
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c4f8ac594829d201de3dda97b57624a85c96ba12c982edb8370dd3f425c4aa19 -->
+
 | Action and target | Allowed scope and prerequisites | Identity and enforcement point | Decision or escalation | Evidence |
 |---|---|---|---|---|
 | Read the repository and the maintainer's handbook | Both, in full | The agent tool's permission mode, which the maintainer chooses | Standing | The session |
@@ -47,10 +51,12 @@ Standing authorization covers the routine work. Anything beyond it needs a new d
 | Look things up outside | Public documentation and registries, with generic clients and no personal details | Instruction only | Standing | Sources cited in ADRs and pull requests |
 | Merge, push to `main`, or delete a branch | Not allowed | Instruction only: the credentials allow it. Since 2026-12-05, `main` requires CI's checks, so a failing change merges only with `--admin` | The maintainer, alone | None |
 | Change the repository's settings | Not allowed | Instruction only | The maintainer, alone | None |
-| Dismiss a CodeQL alert in code compiled only for tests | A `#[cfg(test)]` module, a module declared only under `#[cfg(test)]`, or a file under a crate's `tests/`; reason `used in tests`, and a comment that names the test ([.github/AGENTS.md](../../.github/AGENTS.md)). Any other alert is fixed, or dismissed by the maintainer | The GitHub CLI's credentials; instruction only | Standing, since the maintainer decided on 2026-12-09 (#106) | The alert's dismissal, with its reason and comment |
+| Dismiss a CodeQL alert in code compiled only for tests | A `#[cfg(test)]` module, a module declared only under `#[cfg(test)]`, or a file under a crate's `tests/`; reason `used in tests`, and a comment that names the test and explains why the value is not a real secret ([.github/AGENTS.md](../../.github/AGENTS.md)). Alerts in shipped code must be fixed and cannot be dismissed. Any other dismissal requires the maintainer's agreement | The GitHub CLI's credentials; instruction only | Standing, since the maintainer decided on 2026-12-09 (#106) | The alert's dismissal, with its reason and comment |
 | Publish outside the repository, or send personal details anywhere | Not allowed unless the maintainer asks | Instruction only | The maintainer, explicitly | None |
 | Deploy | N/A: nothing is deployed | None | None | None |
 | Review a pull request, or act on an `@claude` mention, in GitHub Actions (#15, once merged) | Comments, branches and commits, as the workflow allows | The Claude GitHub App, the workflows' permissions, and `CLAUDE_CODE_OAUTH_TOKEN` | Standing, once the maintainer merges #15 | The Actions history |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Shell commands, scripts and subagents are alternate routes to every action above, and they carry the same credentials. A subagent gets no more than its parent: in #16, subagents drafted documents, and the parent reviewed them before they were committed.
 
