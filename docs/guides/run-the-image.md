@@ -26,6 +26,15 @@ docker buildx imagetools inspect "$IMAGE@sha256:<digest>" --format '{{ json .Pro
 
 The SBOM, in SPDX, lists Debian's packages and the crates compiled into the binary, which `cargo auditable` records inside it. The provenance names the commit, the workflow and the build's inputs. A scanner reads the crates too: `grype "$IMAGE@sha256:<digest>"`, or `trivy image`.
 
+### Replace the signing key
+
+A project that signs with a key replaces it when a copy may exist: a key that was ever a repository or organization secret, which a run on any branch could read, counts ([ADR 0057](../adr/0057-keep-the-signing-key-to-version-tags.md)). Do it in this order, so that no image is signed with the old key once deployers trust the new one, and the image you would roll back to still passes the check:
+
+1. Let each run of `release.yml` end, or cancel it, and push no version tag until step 4.
+2. Make the new pair with `cosign generate-key-pair`. Before you delete `cosign.key`, check each digest you may roll back to with the old `cosign.pub`, as above, then sign it with the new key and its tag's ref, which needs write access to the registry: `cosign sign --key cosign.key -a ref=refs/tags/v0.1.0 "$IMAGE@$DIGEST"`.
+3. Set `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` in the `release` environment, delete every other copy of the old key and `cosign.key`, and publish the new `cosign.pub`.
+4. Give deployers and admission policies the new `cosign.pub`, and remove the old one everywhere: a copy of the old key could still sign. Check the next release's digest with the new key before you deploy it.
+
 ## 2. Run it with Docker
 
 ```sh
@@ -144,4 +153,4 @@ spec:
 
 ## 4. Build it yourself
 
-`docker build --build-arg GIT_COMMIT=$(git rev-parse HEAD) -t bento .` builds from the same pinned base images as a release, and names the commit in the binary's telemetry and Sentry release, as CI and a release do ([name the commit](observability.md#name-the-commit)). Without the argument, the binary names no commit. CI builds and scans the image on every change that can change it. A release, run by a version tag (`git tag v0.1.0 && git push origin v0.1.0`), builds from nothing, scans, publishes and signs ([`release.yml`](../../.github/workflows/release.yml)). The first release of a private repository needs a signing key first: `cosign generate-key-pair github://<owner>/<repo>` stores it in the repository's secrets.
+`docker build --build-arg GIT_COMMIT=$(git rev-parse HEAD) -t bento .` builds from the same pinned base images as a release, and names the commit in the binary's telemetry and Sentry release, as CI and a release do ([name the commit](observability.md#name-the-commit)). Without the argument, the binary names no commit. CI builds and scans the image on every change that can change it. A release, run by a version tag (`git tag v0.1.0 && git push origin v0.1.0`), builds from nothing, scans, publishes and signs ([`release.yml`](../../.github/workflows/release.yml)). The first release of a private repository needs a signing key first, kept in the `release` environment alone: section 7 of the [new project guide](new-project.md#7-protect-the-repository) sets it, and says what a private repository on GitHub Free does instead.

@@ -125,6 +125,10 @@ jobs:
   # repository on GitHub Free has no environment secrets: it keeps its key
   # in the repository, takes `environment: release` off the image job, and
   # sets the repository variable COSIGN_KEY_IN_REPOSITORY to `accepted`.
+  # The variable counts only in a private repository: every current plan
+  # gives a public one environments. It must be deleted once a private one
+  # has them too: nothing here can tell the plan, so it would still turn
+  # the check off.
   key-scope:
     name: Check where the signing key is kept
     runs-on: ubuntu-latest
@@ -135,16 +139,20 @@ jobs:
           KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
           ACCEPTED: ${{ vars.COSIGN_KEY_IN_REPOSITORY }}
+          PRIVATE: ${{ github.event.repository.private }}
         run: |
           if [ -z "$KEY" ] && [ -z "$PASSWORD" ]; then
             echo "No signing key is kept outside the release environment"
             exit 0
           fi
-          if [ "$ACCEPTED" = accepted ]; then
-            echo "::warning::COSIGN_PRIVATE_KEY or COSIGN_PASSWORD is a repository or organization secret, which a run on any branch can read. COSIGN_KEY_IN_REPOSITORY accepts that"
+          if [ "$ACCEPTED" = accepted ] && [ "$PRIVATE" = true ]; then
+            echo "::warning::COSIGN_PRIVATE_KEY or COSIGN_PASSWORD is a repository or organization secret, which a run on any branch can read. COSIGN_KEY_IN_REPOSITORY accepts that, for a private repository on GitHub Free, which has no environments: delete the variable once this one has them"
             exit 0
           fi
-          echo "::error::COSIGN_PRIVATE_KEY or COSIGN_PASSWORD is a repository or organization secret, which a run on any branch can read and sign with. Make a new key pair, set both secrets in the release environment alone (gh secret set COSIGN_PRIVATE_KEY --env release < cosign.key), delete the repository's and the organization's copies, and publish the new cosign.pub"
+          if [ "$ACCEPTED" = accepted ]; then
+            echo "::error::COSIGN_KEY_IN_REPOSITORY counts only in a private repository: a public one keeps its key in the release environment"
+          fi
+          echo "::error::COSIGN_PRIVATE_KEY or COSIGN_PASSWORD is a repository or organization secret, which a run on any branch can read and sign with. Replace the key, and keep the new one in the release environment alone, as docs/guides/run-the-image.md says under Replace the signing key"
           exit 1
 
   image:
