@@ -16,14 +16,14 @@
 
 | Field | Current value |
 |---|---|
-| Tracked scope and baseline | Release 0.1.0: `main`, which holds the whole stack of the [delivery plan](delivery-plan.md#ordered-work) since 2026-12-05 (`ce0be9a`), and every fix decided on 2026-12-05 since `f437cd4`, on 2026-12-06; the candidate is `main` |
-| Parent product operating state | Not live: nothing has been released, and no project has been made from the template |
-| Current delivery stage | S7 Launch: on 2026-12-11 the maintainer decided to release 0.1.0 with conditions ([below](#boundary-decision-and-updates)). S6 Verification closed with them: the stack was merged into `main` on 2026-12-05, and the fixes decided on 2026-12-05 by the end of 2026-12-06; CI passes there |
-| Active parallel work | S6: the [test report](test-report.md) and [known issues](known-issues.md); S8: the [maintenance plan](maintenance-plan.md), for after the release. #15 and #31, the Claude Code workflows, are merged |
-| Last completed boundary | S1 to S3 for 0.1.0, on 2026-12-04: the maintainer asked for each capability, and the order is the stack ([delivery plan](delivery-plan.md)) |
-| Next boundary and target scope | The release of 0.1.0: the tag `v0.1.0` on the commit of `main` that holds the release decision, once the run of `ci.yml` for its push passes; the image the tag publishes; and the GitHub release |
-| Assessment | Ready with conditions, as the maintainer decided on 2026-12-11: the security review and the reviews of T-08, NFR-08, NFR-11 and NFR-17 did not run, and are accepted for 0.1.0 ([below](#boundary-decision-and-updates)) |
-| Next review and coordinator | Once 0.1.0 is tagged and published; Maintainer |
+| Tracked scope and baseline | Release 0.1.0: `main`, which holds the whole stack of the [delivery plan](delivery-plan.md#ordered-work) since 2026-12-05 (`ce0be9a`), and every fix decided on 2026-12-05 since `f437cd4`, on 2026-12-06; 0.1.0 is the tag `v0.1.0`, on `d4873ee` |
+| Parent product operating state | Released: 0.1.0, on 2026-12-11. No project has been made from the template yet, and the template runs nowhere |
+| Current delivery stage | S8 Operations, since 0.1.0 was released on 2026-12-11, with conditions ([below](#boundary-decision-and-updates)). S7 Launch closed with the release: the tag, its image and its GitHub release |
+| Active parallel work | The reviews that 0.1.0 was released without, each in its issue: #132 to #136. The [maintenance plan](maintenance-plan.md), whose schedule is not agreed. #15 and #31, the Claude Code workflows, are merged |
+| Last completed boundary | S7 Launch for 0.1.0, on 2026-12-11: the tag `v0.1.0`, its image and its GitHub release ([below](#boundary-decision-and-updates)) |
+| Next boundary and target scope | The next release, whose scope is not set. The [roadmap](roadmap.md)'s Next holds the candidates, and KI-08, KI-17 and KI-19 are due in it ([known issues](known-issues.md#ki-06-to-ki-09-and-ki-17-to-ki-20)) |
+| Assessment | Released with conditions on 2026-12-11: the security review and the reviews of T-08, NFR-08, NFR-11 and NFR-17 did not run, and follow in #132 to #136 ([below](#boundary-decision-and-updates)) |
+| Next review and coordinator | At the next release decision, when a project is made from the template, or when one of #132 to #136 ends; Maintainer |
 
 ## Stage position
 
@@ -34,15 +34,15 @@
 | S3 Planning | Complete for 0.1.0 | [Roadmap](roadmap.md), [delivery plan](delivery-plan.md) and [risks](risks.md) | Agree the release gates and the maintenance schedule |
 | S4 Design and build readiness | Complete for 0.1.0 | Each step's design was recorded before or with its build, in the [ADRs](../adr/README.md) and [architecture](../architecture.md). The [C4 views](c4.md), [data model](data-model.md), [API contract](api-contract.md) and [threat model](threat-model.md) were written afterwards, in #16 | Review the threat model against the code |
 | S5 Build | Complete for 0.1.0 | The stack, each pull request with its own CI run, merged on 2026-12-05 ([delivery plan](delivery-plan.md#ordered-work)). The fixes decided on 2026-12-05 merged on 2026-12-06, each passing CI on `main` ([test report](test-report.md#ci-runs-on-main-since-the-stack)) | A fix, if the security review or a decision on another known issue calls for one |
-| S6 Verification and operational readiness | Complete for 0.1.0, with conditions, on 2026-12-11 | [Test report](test-report.md): passing on `c615b15`, with gaps; the push run of `ci.yml` on `main` passed at each merge since, except on `de152b8`, whose image scan failed ([48251622126](https://github.com/nilesuan/bento-rs/actions/runs/48251622126), [KI-25](known-issues.md)), and on `bfd8afc`, whose Dependencies job failed ([48446664158](https://github.com/nilesuan/bento-rs/actions/runs/48446664158)). The last before the release decision passed, on `a349dc5`, in run [48833479604](https://github.com/nilesuan/bento-rs/actions/runs/48833479604), and the report's other checks have not run again on `main`. [Known issues](known-issues.md): those decided on 2026-12-05 are fixed, and the rest were decided on 2026-12-11 | The reviews accepted as NOT RUN, each in its issue: #132, #133, #134, #135 and #136 |
-| S7 Launch | Active since 2026-12-11 | The release is a merge, a tag and a GitHub release ([delivery plan](delivery-plan.md#milestones-and-decisions)). The decision is recorded [below](#boundary-decision-and-updates) | Tag `v0.1.0`, publish its image and its GitHub release, then record them here |
-| S8 Operations | Not started | The [maintenance plan](maintenance-plan.md) is ready to use | After the release |
+| S6 Verification and operational readiness | Complete for 0.1.0, with conditions, on 2026-12-11 | [Test report](test-report.md): passing on `c615b15`, with gaps; the push run of `ci.yml` on `main` passed at each merge since, except on `de152b8`, whose image scan failed ([48251622126](https://github.com/nilesuan/bento-rs/actions/runs/48251622126), [KI-25](known-issues.md)), and on `bfd8afc`, whose Dependencies job failed ([48446664158](https://github.com/nilesuan/bento-rs/actions/runs/48446664158)). The last before the release decision passed, on `a349dc5`, in run [48833479604](https://github.com/nilesuan/bento-rs/actions/runs/48833479604), and so did the release commit's, on `d4873ee`, in run [48884832750](https://github.com/nilesuan/bento-rs/actions/runs/48884832750). The report's other checks have not run again on `main`. [Known issues](known-issues.md): those decided on 2026-12-05 are fixed, and the rest were decided on 2026-12-11 | The reviews accepted as NOT RUN, each in its issue: #132, #133, #134, #135 and #136 |
+| S7 Launch | Complete for 0.1.0 on 2026-12-11 | The tag `v0.1.0` on `d4873ee`, whose push run of `ci.yml` passed ([48884832750](https://github.com/nilesuan/bento-rs/actions/runs/48884832750)); its image, `ghcr.io/nilesuan/bento-rs@sha256:4b2f72979df6c82f0c1ee6e8283a116ffece4a80c9b5952d24707cdeafe22b1d`, published, scanned and signed by run [48886273034](https://github.com/nilesuan/bento-rs/actions/runs/48886273034); and its [GitHub release](https://github.com/nilesuan/bento-rs/releases/tag/v0.1.0). The record is [below](#boundary-decision-and-updates) | None |
+| S8 Operations | Active since 2026-12-11 | The [maintenance plan](maintenance-plan.md), whose schedule is a proposal | Agree the schedule; run the reviews in #132 to #136 |
 | S9 Improvement | Not started | The first project's experience ([assumptions](assumptions.md#validation-plan)) | After the first project |
 | S10 Retirement | N/A | Not planned | None |
 
 ## Documents needed for the next boundary
 
-The boundary is the release decision for 0.1.0. The [register](register.md) holds every document's location; this table assesses only what the decision needs.
+The boundary was the release decision for 0.1.0, made on 2026-12-11, and the table is as it stood then. What the next release needs is not assessed yet. The [register](register.md) holds every document's location.
 
 | Need and authoritative link | Timing or trigger | Action | Readiness | Gap and owner | Due before |
 |---|---|---|---|---|---|
@@ -75,11 +75,11 @@ Done on 2026-12-05: the maintainer decided KI-02, KI-03, KI-05 and KI-13 to KI-1
 
 Merged on 2026-12-06, each passing CI on `main` ([test report](test-report.md#ci-runs-on-main-since-the-stack)): #46, the warning at each start with the `log` mail transport (KI-12); #41, CORS (KI-03); #40, problem details for every error; #35, the decisions and ADRs 0036 and 0037; #37, retention (KI-05, [ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)); #43, records of changes to access (KI-15, [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)); #39, GraphQL's `Int`, which makes five fields nullable; #38, only confirmed provider addresses (KI-13, [ADR 0043](../adr/0043-only-confirmed-provider-addresses.md)); #45, the commands that run without the provider or RabbitMQ; #42, attempt limits (KI-02, [ADR 0038](../adr/0038-limit-attempts.md)); #44, draining, the workers' probes and the build's commit ([ADR 0044](../adr/0044-drain-probe-workers-and-name-the-commit.md)); #36, a newer release's jobs and built-ins that an older one leaves (KI-14, [ADR 0040](../adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)); #47, erasing a user in every module (KI-16, [ADR 0042](../adr/0042-erase-a-user-in-every-module.md)); and #48, the roadmap's plan for the OpenAPI document (KI-08). #34, which records that the stack is on `main`, merged at 22:57 UTC on 2026-12-05.
 
-The next actions, in order:
-1. Merge the release decision into `main`, and wait for the run of `ci.yml` for its push to pass: those are the release gates ([delivery plan](delivery-plan.md#ready-and-done)).
-2. Tag that commit `v0.1.0`, so that [`release.yml`](../../.github/workflows/release.yml) publishes its image. Once that run passes, publish the GitHub release, with the changelog's section as its notes. If it fails, publish no GitHub release: fix the cause, then run it again on the tag. When the fix needs a new commit, give the tag up ([deployment procedure](build-and-deployment.md#deployment-procedure)): the decision below names this commit, so the maintainer decides again for the new one.
-3. Record the release here: the tag, the image's digest, the runs and the date.
-4. Run the reviews accepted as NOT RUN for 0.1.0, each in its issue: #132, #133, #134, #135 and #136.
+Done on 2026-12-11: the release decision merged, the release gates passed on its commit, and the tag published the image and the GitHub release ([below](#boundary-decision-and-updates)).
+
+The next actions:
+1. Run the reviews accepted as NOT RUN for 0.1.0, each in its issue: #132, #133, #134, #135 and #136.
+2. Set the security review's date (#132), which the [register](register.md)'s gaps lack.
 
 DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are at their newest releases ([ADR 0023](../adr/0023-minimum-rust-1-94-1.md)).
 
@@ -102,6 +102,14 @@ DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are a
 - **Access:** one collaborator, with the admin role, and no outside collaborator, pending invitation or deploy key. Each ruleset lists one bypass actor, a repository role, through which the admin's account may bypass it: `main` only in pull requests, `release tags` always. The one repository secret is `CLAUDE_CODE_OAUTH_TOKEN`, and the `release` environment holds none. NOT RUN: the review of the GitHub credentials that agents use, and of unused tokens.
 - **Reporting:** private vulnerability reporting is on.
 - **Dependencies:** no Dependabot, code scanning or secret scanning alert is open, and no Dependabot pull request. `cargo deny --locked check` runs in the Dependencies job of the push run of `ci.yml` on the release commit, one of the release gates. NOT RUN: updating the actions and the pinned service images, and checking RabbitMQ's supported series.
+
+**Released on 2026-12-11.** The evidence:
+- **The release commit:** `d4873ee`, #137 squash-merged into `main` at 22:00:46Z.
+- **The release gates:** the push run of `ci.yml` on it, [48884832750](https://github.com/nilesuan/bento-rs/actions/runs/48884832750), passed all 12 jobs, from 22:00:49Z to 22:08:48Z.
+- **The tag:** `v0.1.0`, on `d4873ee`, pushed at 22:09:34Z.
+- **The image:** run [48886273034](https://github.com/nilesuan/bento-rs/actions/runs/48886273034) of [`release.yml`](../../.github/workflows/release.yml), from 22:09:35Z to 22:17:44Z, checked the commit and where the signing key is kept, built `ghcr.io/nilesuan/bento-rs@sha256:4b2f72979df6c82f0c1ee6e8283a116ffece4a80c9b5952d24707cdeafe22b1d` without a cache, started its binary, scanned it, signed it without a key, verified the signature, then tagged it `0.1.0`, `0.1` and `sha-d4873ee2268f7bfc9467296a2197c51cf7e22aa0`. Its package is public: on 2026-12-11, a client that had not signed in could pull `0.1.0` and the digest.
+- **Checked again from outside, the same day:** each of the three tags names that digest. `cosign verify` 3.1.6 passes with the identity that [run the image](../guides/run-the-image.md#1-check-the-image) gives. Grype 0.122.1, the scan's version, matches 24 vulnerabilities in its 454 packages, none with a fix: 6 High, 6 Medium and 3 Low that Debian will not fix, and 9 Negligible. The release's scan, which fails only on a High or Critical one with a fix, logged the 24 as ignored by its rules: those of `only-fixed` alone, since it reads no `grype.yaml`.
+- **The [GitHub release](https://github.com/nilesuan/bento-rs/releases/tag/v0.1.0):** published at 22:24:12Z, with the changelog's section as its notes.
 
 This record is maintained by hand. Update it when evidence, ownership, requirements, dependencies or the release state change.
 

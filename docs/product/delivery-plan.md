@@ -79,7 +79,7 @@ Each pull request of the stack is based on the one before it, so each holds ever
 | 44 | #36 fix: an older release leaves a newer one's jobs and built-ins (KI-14, ADR 0040) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
 | 45 | #47 erasing a user and their data in every module (KI-16, ADR 0042) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
 | 46 | #48 docs: the roadmap plans the OpenAPI document (KI-08) | Maintainer | `main` | Merged, 2026-12-06 | CI on `main` |
-| Release | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Merge, and steps 32 to 46 | Unknown | The tag and the release on GitHub |
+| Release | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Merge, and steps 32 to 46 | Done, 2026-12-11 | The tag `v0.1.0` on `d4873ee`, and its [GitHub release](https://github.com/nilesuan/bento-rs/releases/tag/v0.1.0) ([status](status.md#boundary-decision-and-updates)) |
 | First project | The first project made from 0.1.0 | Maintainer | Release | Unknown | The project builds and passes CI after `cargo xtask rename` |
 
 **#15 and #31 were not part of the stack.** #15 added the Claude Code GitHub workflows, and #31 made the review check a pull request's head and base before it queues. Both were squash-merged into `main` on 2026-12-05, before the stack. Since 2026-12-05 the review workflow is turned off, and only the maintainer starts Claude in GitHub, until the maintainer decides otherwise ([AI-assisted delivery](ai-assisted-delivery.md#enforcement-design)).
@@ -92,7 +92,7 @@ Each pull request of the stack is based on the one before it, so each holds ever
 |---|---|---|---|---|
 | The stack is complete | Every requested capability has a pull request | #1 to #14, #16 and #17 open, each with CI passing | Reached on 2026-12-04. The fixes before 0.1.0 follow it | Maintainer |
 | The fixes decided on 2026-12-05 are merged | The maintainer's decisions on the known issues and the PRD's questions | #35 to #47 merged, each passing CI on `main` ([test report](test-report.md#ci-runs-on-main-since-the-stack)) | Reached on 2026-12-06 | Maintainer |
-| Release 0.1.0 | The stack is reviewed and merged in order; the release gates below pass on `main` | A `v0.1.0` tag, a GitHub release and a dated section in the [changelog](../../CHANGELOG.md) | Not set | Maintainer |
+| Release 0.1.0 | The stack is reviewed and merged in order; the release gates below pass on `main` | A `v0.1.0` tag, a GitHub release and a dated section in the [changelog](../../CHANGELOG.md) | Reached on 2026-12-11 | Maintainer |
 | The first project | 0.1.0 released | A repository created from the template that builds and passes CI | Not set | Maintainer |
 
 ## Capacity and budget

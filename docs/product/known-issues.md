@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Document ID | DOC-19 |
-| Product or service | bento-rs, the Rust API template: the candidate for its first release (0.1.0) |
+| Product or service | bento-rs, the Rust API template: its first release (0.1.0) |
 | Owner | Maintainer |
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
