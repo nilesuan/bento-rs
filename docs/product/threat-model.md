@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-06 |
+| Last reviewed | 2026-12-11 |
 | Review trigger | A new module, adapter, route, mutation, role or built-in policy; a change to authentication, authorization, an input-parsing dependency, or what a module stores or logs; a security report, or an incident that reaches the template. A project reviews its own copy before it faces the internet, and on the same triggers |
 | Related work | [FR-04 to FR-08, FR-11](prd.md); [NFR-06 to NFR-08](nonfunctional-requirements.md); ADRs [0008](../adr/0008-identity-module.md), [0009](../adr/0009-access-module.md), [0015](../adr/0015-identity-providers.md), [0025](../adr/0025-service-accounts.md); [architecture: security](../architecture.md#security); [risks](risks.md); [known issues](known-issues.md); [SECURITY.md](../../SECURITY.md) |
 
@@ -167,7 +167,7 @@ Unmarked controls exist; "Proposed" ones lower no risk until built and tested. P
 
 **Verified.** The tests labeled PASS for `c615b15` in the ledger passed in CI run 47364609118 with `cargo test --workspace --locked -- --include-ignored` (pull request #14, 2026-12-04; [test report](test-report.md)), which tests the merge with its base. THR-05 records the newer regression result separately. The rows of threats that later pull requests treat name their tests, and the CI runs in which those passed, on `main` by 2026-12-06, or, for #72 and #78, in a run of their pull requests. Denials are tested for status and code.
 
-**Not done.** No penetration test, fuzzing or load test; no security review record. The scans of THR-24 check the supply chain, not the code. This model reads the code; it is not evidence. THR-22, THR-24 and THR-25 have no test.
+**Not done.** No penetration test, fuzzing or load test; no security review record. The maintainer decided on 2026-12-11 to release 0.1.0 without a security review, which follows in #132 ([status](status.md#boundary-decision-and-updates)). The scans of THR-24 check the supply chain, not the code. This model reads the code; it is not evidence. THR-22, THR-24 and THR-25 have no test.
 
 **Detection.** No alerts are raised, and few security events are logged. Identity logs at INFO a refused exchange whose client id is a UUID (`client credentials refused`, with `client_id`), and, since #42, an attempt refused past its limit (`too many attempts: refused`, with its flow alone, and a point of `identity.attempts.refused`). Since #43, each change to who may do what, service accounts and client secrets included, is saved with the principal that made it in `access.changes` and `identity.changes`, and logged as `change recorded`, with `actor.kind` and `actor.id`; it replaces identity's events for service accounts and client secrets, which named no one ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). A refused exchange at the token endpoint also shows as a 401 on its route. Failed REST sign-ins show as 401s in `http.server.request.duration`; GraphQL answers 200 even when an operation fails, so the HTTP request metric cannot identify failed GraphQL operations. Failed guesses below the limit do not increment `identity.attempts.refused`; attempts refused at the limit do, through either API ([observability plan](observability-plan.md)).
 
@@ -177,7 +177,7 @@ AI: N/A, no AI input or model call at run time. Privacy: [DOC-14](privacy.md). A
 
 ## Change and completion
 
-**Review.** 2026-12-04, against `c615b15`; brought up to date on 2026-12-06 with the fixes merged that day, up to `f437cd4`, which is no security review. Nothing is accepted and no exception exists; decisions are pending with the Maintainer, and with each project for its deployment. A review trigger reopens the threats it touches.
+**Review.** 2026-12-04, against `c615b15`; brought up to date on 2026-12-06 with the fixes merged that day, up to `f437cd4`, which is no security review. No exception exists. On 2026-12-11 the Maintainer decided the known issues still open, KI-06 to KI-09 and KI-17 to KI-20, each as proposed ([known issues](known-issues.md#ki-06-to-ki-09-and-ki-17-to-ki-20)), and to release 0.1.0 without a security review. The other decisions are each project's, for its deployment. A review trigger reopens the threats it touches.
 
 **Open residual risks**, most serious first: THR-01 and THR-04, at the pace the attempt limits allow, with no limit on the rest of the API ([ASM-07](assumptions.md)); THR-03, THR-06, THR-05, THR-07, THR-08, THR-14, THR-27, THR-26; THR-22 to THR-24; no second factor or lockout without a provider, nor security headers such as HSTS, which belong at the proxy ([not included](../architecture.md#not-included-yet)).
 
@@ -201,4 +201,4 @@ AI: N/A, no AI input or model call at run time. Privacy: [DOC-14](privacy.md). A
 - [x] Scope, assets, actors, flows, trust boundaries and assumptions are explicit.
 - [x] Concrete threats cover the declared scope and legitimate business behaviour.
 - [ ] Treatments have owners, implementation state and observable verification. Three threats have no test, and many proposed controls are not built.
-- [ ] Residual decisions and omitted/unknown scope remain visible and time bounded. They are visible, but every decision is pending and none has an expiry.
+- [ ] Residual decisions and omitted/unknown scope remain visible and time bounded. They are visible. The known issues still open were decided on 2026-12-11, each reviewed at the next release decision, but the security review that did not run has no date (#132).

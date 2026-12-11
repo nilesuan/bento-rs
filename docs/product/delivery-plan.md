@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-06 |
+| Last reviewed | 2026-12-11 |
 | Review trigger | When a pull request is added to, merged from or dropped from the release, or a gate changes |
 | Related work | [PRD](prd.md), [roadmap](roadmap.md), [risks](risks.md), [status](status.md), [test report](test-report.md), [open pull requests](https://github.com/nilesuan/bento-rs/pulls) |
 
@@ -119,6 +119,8 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
   - the [known issue gate](known-issues.md#known-issues) is met: KI-06 to KI-09 and KI-17 to KI-20 have recorded decisions, the other open issues are closed, and closure evidence covers every fix required for 0.1.0;
   - the [changelog](../../CHANGELOG.md) has the release's section, and its number follows [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md): a patch only fixes, a minor adds, and a major, or a minor before 1.0.0, changes what a project's modules are built on;
   - [status](status.md) records the release.
+
+  For 0.1.0, the maintainer decided on 2026-12-11 to release without the security review and the reviews that FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on, each accepted as NOT RUN, with an issue to follow it up ([status](status.md#boundary-decision-and-updates)).
 
 **Release gates.** The CI checks on the release commit, from a run that checks everything, as each push to `main` does ([ADR 0045](../adr/0045-test-in-tiers.md)):
 - the checks of each push: What changed, Format and lint, Tests without services, Migrations, Unused dependencies, Dependencies (since #115), Workflow lint and Doc warnings;

@@ -8,13 +8,13 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-06 |
+| Last reviewed | 2026-12-11 |
 | Review trigger | When a document, owner, scope or authoritative location changes |
 | Related work | [Status](status.md), [docs index](../README.md), [AGENTS.md](../../AGENTS.md) |
 
 ## Product and scope
 
-- **Product and lifecycle stage:** bento-rs, a template for Rust APIs. It has not been released, and the candidate for 0.1.0 is in build and verification ([status](status.md)).
+- **Product and lifecycle stage:** bento-rs, a template for Rust APIs. It has not been released yet: on 2026-12-11 the maintainer decided to release 0.1.0 with conditions, and the candidate is in launch ([status](status.md)).
 - **Documentation coordinator:** Maintainer.
 - **Shared terms and naming:**
   - Terms are defined in [architecture.md](../architecture.md) and [conventions.md](../conventions.md).
@@ -91,7 +91,7 @@ The handbook's areas, and what this repository does with each. Every decision is
 | Team delivery and engineering leadership | N/A | One maintainer | A second maintainer |
 | Branching strategy, commit messages, pull requests, code review | Combined | The [delivery plan](delivery-plan.md#ordered-work), [AGENTS.md](../../AGENTS.md), [CONTRIBUTING.md](../../CONTRIBUTING.md) and the [pull request template](../../.github/pull_request_template.md) | None |
 | Versioning and release policy | Combined | [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md) for what a number promises, [ADR 0037](../adr/0037-what-the-api-promises-its-clients.md) for the API's clients, and the release steps in the [delivery plan](delivery-plan.md#ready-and-done) | When a release breaks either promise |
-| Security review of the stack | Missing | The threat model reviews the design; no review of the changes as a whole has been run | Before 0.1.0 |
+| Security review of the stack | Missing | The threat model reviews the design; no review of the changes as a whole has been run. The maintainer decided on 2026-12-11 to release 0.1.0 without it ([status](status.md#boundary-decision-and-updates)) | Not set: #132 |
 | Governance and commercial: strategy, budget, terms, agreements | N/A | MIT-licensed, unfunded, with no service agreement. The product brief holds the strategy | Funding or a commercial use |
 | Specialist packs: billing, mobile, data pipelines, AI evaluation | N/A | The template has none of them | A project adds one |
 | Localization | Conditional | Errors and emails are in English; stored names keep any language | A project serves other languages |
@@ -103,7 +103,7 @@ The handbook's areas, and what this repository does with each. Every decision is
 | Feature flag register and change records | N/A for the template | The template's features are declared in code (`FEATURES`); their rollouts are data in each deployment, and who set each one, and when, is recorded ([ADR 0049](../adr/0049-record-every-admin-action.md)). An instance of an earlier release can still save a rollout without a record during deployment or after a rollback, so the audit list may be incomplete during those periods | A project deploys |
 | RFCs and deprecations | Combined | Decisions go in [ADRs](../adr/README.md) | None |
 | AI evaluation, AI security and model lifecycle | N/A | The template has no AI features | A project adds an AI feature |
-| Vulnerability register and security test report | Conditional and Missing | No report yet; no security test has been run | The first report; before 0.1.0 for the test |
+| Vulnerability register and security test report | Conditional and Missing | No report yet; no security test has been run, and none ran for 0.1.0 ([status](status.md#boundary-decision-and-updates)) | The first report; a security test when the maintainer schedules one |
 | Inherited software assessment | N/A | New code, not inherited | None |
 | Identity and access operations, access reviews | Combined | The design in [architecture.md](../architecture.md#security); who changed access, and when, in the records of changes ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)), which admins read in one list ([ADR 0047](../adr/0047-one-list-of-every-modules-changes.md)); repository access in the [maintenance plan](maintenance-plan.md#maintenance-schedule) | A project deploys |
 | Test data and suite maintenance | Combined | [testing.md](../testing.md) and the [test report](test-report.md#input-qualification-and-exclusions) | None |
@@ -118,8 +118,7 @@ The handbook's areas, and what this repository does with each. Every decision is
 
 | Missing or outdated information | Impact | Required evidence | Owner | Due |
 |---|---|---|---|---|
-| Security review of the stack | Defects that no test shows may ship | A review of the stack and of the fixes decided on 2026-12-05 against the [threat model](threat-model.md) | Maintainer | Before 0.1.0 |
-| Response targets in SECURITY.md | Reporters are promised no time | The maintainer's decision | Maintainer | Before 0.1.0 |
+| Security review of the stack | Defects that no test shows may ship | A review of the stack and of the fixes decided on 2026-12-05 against the [threat model](threat-model.md). The maintainer decided on 2026-12-11 to release 0.1.0 without it | Maintainer | Not set: #132 |
 | Third-party notices | The licence terms of the shipped crates are not shown | A generated list, such as from `cargo about` | Maintainer | Before a project distributes the image |
 | User research | The template fits one maintainer's needs, unconfirmed by anyone else | Interviews or the use of a second adopter | Maintainer | A second adopter |
 
@@ -129,7 +128,7 @@ The current stage, the next boundary and its readiness are in the [lifecycle sta
 
 - **Discovery decision:** proceed, from the maintainer's requests of 2026-12-04 ([product brief](product-brief.md#decision)).
 - **Build scope agreed:** each capability was asked for by the maintainer, with no separate sign-off ([PRD](prd.md#open-questions-and-decision)).
-- **Launch readiness:** pending, at the 0.1.0 release decision ([test report](test-report.md#recommendation)).
+- **Launch readiness:** ready with conditions, as the maintainer decided on 2026-12-11 ([status](status.md#boundary-decision-and-updates), [test report](test-report.md#recommendation)).
 - **Operational review:** N/A until a project deploys.
 - **Retirement decision:** N/A.
 
@@ -141,4 +140,4 @@ N/A: no acquisition is in scope.
 
 - [x] Every applicable lifecycle area has an owner and an authoritative location.
 - [x] Combined or inapplicable documents have a recorded rationale.
-- [x] Documentation gaps have owners and follow-up dates.
+- [ ] Documentation gaps have owners and follow-up dates: each has an owner, but the security review's date is not set (#132).

@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-06 |
+| Last reviewed | 2026-12-11 |
 | Review trigger | When a capability is added to or dropped from the release, or a requirement's acceptance changes |
 | Related work | [Product brief](product-brief.md), [nonfunctional requirements](nonfunctional-requirements.md), [delivery plan](delivery-plan.md), [architecture](../architecture.md), [test report](test-report.md) |
 
@@ -122,7 +122,7 @@ The release depends on the stack's pull requests being merged onto `main`, from 
 | Which data does the template delete, and when? Periods for tokens, sent emails and dead jobs; erasing a person's data ([KI-16](known-issues.md)); dropping a removed module's schema | The [privacy](privacy.md) and [data model](data-model.md) records | Maintainer | Before the first project holds real users' data | Decided on 2026-12-05: the template deletes expired and used tokens, sent and failed emails and dead jobs after periods that settings set ([KI-05](known-issues.md)), and erases a user's data in every module when an admin asks ([KI-16](known-issues.md)), each in a pull request of its own. A removed module's schema is dropped by hand, once no running release uses it ([new project](../guides/new-project.md#3-keep-or-drop-the-example-modules)). Done: the periods in #37 ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)), erasing in #47 ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)) |
 | Should the server refuse, outside development, what is unsafe in production: the `log` mail transport, which since #32 logs no body but sends nothing ([KI-12](known-issues.md)), and provider tokens without `email_verified` ([KI-13](known-issues.md))? The example `AUTH_JWT_SECRET` is refused everywhere since #19 ([KI-11](known-issues.md)), so it needed no such rule. | A rule for telling development from production | Maintainer | Before 0.1.0 | Decided on 2026-12-05: no rule tells development from production. What is unsafe is refused everywhere unless a setting says otherwise: the example secret since #19, and a provider's token without `email_verified` unless the provider is declared to confirm every address ([KI-13](known-issues.md)). `MAIL_TRANSPORT=log` stays an explicit choice, and each start that uses it warns that no email is sent. Done: #38 and #46 |
 
-Scope agreement: the maintainer asked for each capability above. No separate scope sign-off has been recorded. The release decision is open ([status](status.md)).
+Scope agreement: the maintainer asked for each capability above. No separate scope sign-off has been recorded. On 2026-12-11 the maintainer decided to release 0.1.0 with conditions ([status](status.md#boundary-decision-and-updates)).
 
 ## Business modeling and architecture handoff
 

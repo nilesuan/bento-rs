@@ -45,7 +45,7 @@ The frequencies below are proposals. The maintainer has not agreed to them yet.
 | Backup and recovery exercise | N/A: the template keeps no data, and GitHub holds the repository | None | None | None | None | None |
 | Access, key and certificate review | Who may push to and administer the repository, and who may pass the rulesets on `main` and the `v*` tags (`gh api repos/nilesuan/bento-rs/rulesets`); the GitHub credentials that agents use; the one repository secret, `CLAUDE_CODE_OAUTH_TOKEN`, which the Claude workflows of #15 use (`ci.yml` uses none) | Before each release | Maintainer; no backup | Review the repository's collaborators and the rulesets' bypass lists; revoke unused tokens | A line in [status](status.md) | None |
 | Capacity, cost and data retention review | N/A: no running service; CI is free for public repositories | None | None | None | None | None |
-| Runbook and contact validation | The reporting route in SECURITY.md; the [runbook](runbook.md) | Before each release | Maintainer; no backup | Check that private vulnerability reporting is on: `gh api repos/nilesuan/bento-rs/private-vulnerability-reporting` | A line in [status](status.md). Last: on, 2026-12-04 | None |
+| Runbook and contact validation | The reporting route in SECURITY.md; the [runbook](runbook.md) | Before each release | Maintainer; no backup | Check that private vulnerability reporting is on: `gh api repos/nilesuan/bento-rs/private-vulnerability-reporting` | A line in [status](status.md). Last: on, 2026-12-11 ([status](status.md#boundary-decision-and-updates)) | None |
 
 <!-- /coderabbit-ai-generated:v1 -->
 
