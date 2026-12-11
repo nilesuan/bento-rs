@@ -27,6 +27,7 @@
 mod actor;
 mod change;
 mod costly;
+mod date_time;
 mod error;
 mod extract;
 mod nullable_int_object;
@@ -35,6 +36,7 @@ mod page;
 pub use actor::{CurrentActor, graphql_actor};
 pub use change::{ActorKindDto, ChangeDto, ChangeQuery};
 pub use costly::{Costly, CostlyCalls};
+pub use date_time::DateTime;
 pub use error::{
     ApiError, ApiResult, graphql_error, graphql_int, log_if_internal, problem, retry_after_secs,
 };

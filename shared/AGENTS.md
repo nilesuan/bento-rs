@@ -4,6 +4,7 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 
 - **`kernel`** holds what every module needs, with no I/O, framework or async runtime (rule 2):
   - `Actor`, `AppError`, `Clock`, pages, and `kernel::urn`;
+  - `Timestamp` and `TimeDelta`, a time in UTC and a span of time, which write and read the text that chrono's types did ([ADR 0058](../docs/adr/0058-hold-times-in-the-kernels-own-types.md));
   - `Change`: the record of a change, which access and identity save with each change to who may do what ([ADR 0041](../docs/adr/0041-record-changes-to-who-may-do-what.md)), and other modules with each admin action ([ADR 0049](../docs/adr/0049-record-every-admin-action.md)) and each change someone makes to another user's data ([ADR 0054](../docs/adr/0054-record-what-someone-does-to-another-users-data.md)); `kernel::testing::TracedChanges` catches the events that log them, for tests;
   - the ports `Authorizer`, `FeatureFlags` and `Jobs`; `UserEraser`, which each module with users' data implements; and `ChangeRecords`, which each module that records changes implements, for the audit module's one list, merged with `PageRequest::merge` ([ADR 0047](../docs/adr/0047-one-list-of-every-modules-changes.md)).
 
@@ -15,12 +16,14 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
   - A setting that holds a secret shows `<redacted>` in `Debug` (rule 14).
   - Only `platform::telemetry` knows the vendors, OpenTelemetry and Sentry.
   - `platform::telemetry` holds the AWS SDK's crates at `DEBUG`, whatever `RUST_LOG` says: at `TRACE`, they log each request whole, emails and jobs included ([ADR 0050](../docs/adr/0050-hold-the-aws-sdk-at-debug.md)).
+  - `platform::database::PgTimestamp` binds and reads a `Timestamp` in a `timestamptz` column. It reads a stored time that chrono held past the years ±9999 as `Timestamp::MIN` or `Timestamp::MAX` ([ADR 0058](../docs/adr/0058-hold-times-in-the-kernels-own-types.md)).
   - `platform::database::record_change` and `list_changes` save and read a module's records of changes, in its own `<module>.changes` table. The migration that creates the table gives it the trigger that refuses `UPDATE`, `DELETE` and `TRUNCATE`, and the module's `tests/postgres.rs` runs `platform::testing::changes_refuse_edits` on it ([ADR 0046](../docs/adr/0046-refuse-edits-to-records-of-changes.md)).
 - **`web`** holds what every module's API shares (rules 8 and 9):
   - the extractors `Json`, `Path`, `Query` and `Bytes`;
   - problem details, and GraphQL's errors;
   - `graphql_int`, which sends a wider number as GraphQL's 32-bit `Int`, or a field error when it does not fit, and `NullableIntObject` and `NullableIntConnection`, which then make the object that holds it `null`, alone or in a page, with `NullableIntPropagation` on the schema;
   - `CurrentActor`;
+  - `DateTime`, the GraphQL scalar of a `Timestamp`, which writes `+00:00` where REST writes `Z`;
   - `PageDto` and GraphQL connections;
   - `ChangeDto` and `ChangeQuery`, a record of a change and the filters of its list;
   - the `Costly` guard.
