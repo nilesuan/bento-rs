@@ -149,7 +149,7 @@ impl Timestamp {
     /// - an instant that the offset moves past the range reads as
     ///   [`MIN`](Self::MIN) or [`MAX`](Self::MAX).
     pub fn parse_from_rfc3339(text: &str) -> Result<Self, ParseTimeError> {
-        parse_rfc3339(text, Years::FourDigits)
+        parse_rfc3339(text, Rfc3339Mode::Strict)
     }
 
     /// Reads a date as midnight UTC, as chrono's `%Y-%m-%d` read it: a
@@ -215,13 +215,12 @@ impl std::error::Error for ParseTimeError {}
 impl FromStr for Timestamp {
     type Err = ParseTimeError;
 
-    /// Reads what [`parse_from_rfc3339`](Self::parse_from_rfc3339) does,
-    /// and a year of any number of digits after a sign, which chrono wrote
-    /// for a year past 0 to 9999: `+262142-12-31T23:59:59.999999999Z`. As
-    /// chrono did, it refuses an instant past the years chrono could hold,
-    /// even one that only the offset moves there.
+    /// Reads chrono's relaxed RFC 3339: signed years, unpadded fields,
+    /// whitespace between fields, and offsets without a colon or written
+    /// as `UTC`. Like chrono, it refuses an instant past the years chrono
+    /// could hold, even one that only the offset moves there.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        parse_rfc3339(text, Years::Signed)
+        parse_rfc3339(text, Rfc3339Mode::Relaxed)
     }
 }
 
@@ -602,63 +601,43 @@ impl Date {
     }
 }
 
-/// Which years RFC 3339 text may hold.
+/// The RFC 3339 dialects that chrono used for policy dates and `FromStr`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Years {
-    /// Four digits, as RFC 3339 says, and chrono's `parse_from_rfc3339`
-    /// read.
-    FourDigits,
-    /// Also a sign and any number of digits, which chrono wrote for a year
-    /// past 0 to 9999, and its `FromStr` read.
-    Signed,
+enum Rfc3339Mode {
+    Strict,
+    Relaxed,
 }
 
-fn parse_rfc3339(text: &str, years: Years) -> Result<Timestamp, ParseTimeError> {
-    let (year, rest) = match text.as_bytes().first() {
-        Some(b'+' | b'-') if years == Years::Signed => signed_number(text, 4)?,
-        _ => {
-            let digits = text.get(..4).ok_or(ParseTimeError::TOO_SHORT)?;
-            if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(ParseTimeError::INVALID);
-            }
-            (
-                digits.parse().map_err(|_| ParseTimeError::INVALID)?,
-                &text[4..],
-            )
-        }
-    };
-    // "-MM-DDTHH:MM:SS", each part of a fixed width.
-    let fixed = rest.as_bytes();
-    if fixed.len() < 15 {
-        return Err(ParseTimeError::TOO_SHORT);
+fn parse_rfc3339(text: &str, mode: Rfc3339Mode) -> Result<Timestamp, ParseTimeError> {
+    fn trim(text: &str, relaxed: bool) -> &str {
+        if relaxed { text.trim_start() } else { text }
     }
-    let two = |at: usize| -> Result<i64, ParseTimeError> {
-        match (fixed[at], fixed[at + 1]) {
-            (tens @ b'0'..=b'9', ones @ b'0'..=b'9') => {
-                Ok(i64::from((tens - b'0') * 10 + (ones - b'0')))
-            }
-            _ => Err(ParseTimeError::INVALID),
-        }
+
+    let relaxed = mode == Rfc3339Mode::Relaxed;
+    let (year, rest) = if relaxed {
+        signed_number(text.trim_start(), 4)?
+    } else {
+        number(text, 4, 4)?
     };
-    let separator = |at: usize, allowed: &[u8]| -> Result<(), ParseTimeError> {
-        if allowed.contains(&fixed[at]) {
-            Ok(())
-        } else {
-            Err(ParseTimeError::INVALID)
-        }
+    let min_digits = if relaxed { 1 } else { 2 };
+    let field = |text, separator| {
+        number(
+            trim(literal(trim(text, relaxed), separator)?, relaxed),
+            min_digits,
+            2,
+        )
     };
-    separator(0, b"-")?;
-    let month = two(1)?;
-    separator(3, b"-")?;
-    let day = two(4)?;
+    let (month, rest) = field(rest, b'-')?;
+    let (day, rest) = field(rest, b'-')?;
     let date = Date::new(year, month, day)?;
-    separator(6, b"Tt ")?;
-    let hour = two(7)?;
-    separator(9, b":")?;
-    let minute = two(10)?;
-    separator(12, b":")?;
-    let second = two(13)?;
-    let mut rest = &rest[15..];
+    let rest = match rest.as_bytes().first() {
+        Some(b'T' | b't' | b' ') => &rest[1..],
+        Some(_) => return Err(ParseTimeError::INVALID),
+        None => return Err(ParseTimeError::TOO_SHORT),
+    };
+    let (hour, rest) = number(trim(rest, relaxed), min_digits, 2)?;
+    let (minute, rest) = field(rest, b':')?;
+    let (second, mut rest) = field(rest, b':')?;
 
     let mut nanos = 0;
     if let Some(fraction) = rest.strip_prefix('.') {
@@ -676,7 +655,7 @@ fn parse_rfc3339(text: &str, years: Years) -> Result<Timestamp, ParseTimeError> 
             * 10_i64.pow(9 - u32::try_from(kept.len()).expect("at most nine"));
         rest = &fraction[digits..];
     }
-    let offset = offset(rest)?;
+    let offset = offset(rest, mode)?;
 
     if hour > 23 || minute > 59 || second > 60 {
         return Err(ParseTimeError::OUT_OF_RANGE);
@@ -698,51 +677,41 @@ fn parse_rfc3339(text: &str, years: Years) -> Result<Timestamp, ParseTimeError> 
     ))
 }
 
-/// An offset that ends the text, in seconds east of UTC: `Z` or `z`, or a
-/// sign, either `-` or `−` (U+2212), then hours, a colon and minutes.
-fn offset(text: &str) -> Result<i64, ParseTimeError> {
-    let rest = match text.as_bytes().first() {
-        Some(b'Z' | b'z') => {
-            return if text.len() == 1 {
-                Ok(0)
-            } else {
-                Err(ParseTimeError::TOO_LONG)
-            };
-        }
-        Some(_) => text,
-        None => return Err(ParseTimeError::TOO_SHORT),
-    };
-    let (sign, rest) = if let Some(rest) = rest.strip_prefix('+') {
+/// An offset that ends the text, in seconds east of UTC.
+fn offset(text: &str, mode: Rfc3339Mode) -> Result<i64, ParseTimeError> {
+    let relaxed = mode == Rfc3339Mode::Relaxed;
+    let text = if relaxed { text.trim() } else { text };
+    if relaxed && text.eq_ignore_ascii_case("UTC") {
+        return Ok(0);
+    }
+    if matches!(text.as_bytes().first(), Some(b'Z' | b'z')) {
+        return if text.len() == 1 {
+            Ok(0)
+        } else {
+            Err(ParseTimeError::TOO_LONG)
+        };
+    }
+    let (sign, rest) = if let Some(rest) = text.strip_prefix('+') {
         (1, rest)
-    } else if let Some(rest) = rest.strip_prefix('-') {
+    } else if let Some(rest) = text.strip_prefix('-') {
         (-1, rest)
-    } else if let Some(rest) = rest.strip_prefix('\u{2212}') {
+    } else if let Some(rest) = text.strip_prefix('\u{2212}') {
         (-1, rest)
     } else {
         return Err(ParseTimeError::INVALID);
     };
-    let bytes = rest.as_bytes();
-    let hours = match bytes {
-        [tens @ b'0'..=b'9', ones @ b'0'..=b'9', ..] => {
-            i64::from((tens - b'0') * 10 + (ones - b'0'))
-        }
-        [_, _, ..] => return Err(ParseTimeError::INVALID),
-        _ => return Err(ParseTimeError::TOO_SHORT),
+    let (hours, rest) = number(rest, 2, 2)?;
+    let rest = if relaxed {
+        rest.trim_start_matches(|c: char| c == ':' || c.is_whitespace())
+    } else {
+        literal(rest, b':')?
     };
-    let minutes = match &bytes[2..] {
-        [b':', tens @ b'0'..=b'5', ones @ b'0'..=b'9', rest @ ..] => {
-            if !rest.is_empty() {
-                return Err(ParseTimeError::TOO_LONG);
-            }
-            i64::from((tens - b'0') * 10 + (ones - b'0'))
-        }
-        [b':', b'6'..=b'9', b'0'..=b'9', ..] => return Err(ParseTimeError::OUT_OF_RANGE),
-        [b':', _, _, ..] => return Err(ParseTimeError::INVALID),
-        [b':', ..] | [] => return Err(ParseTimeError::TOO_SHORT),
-        [_, ..] => return Err(ParseTimeError::INVALID),
-    };
+    let (minutes, rest) = number(rest, 2, 2)?;
+    if !rest.is_empty() {
+        return Err(ParseTimeError::TOO_LONG);
+    }
     let seconds = hours * 3_600 + minutes * 60;
-    if seconds >= 86_400 {
+    if minutes >= 60 || seconds >= 86_400 {
         return Err(ParseTimeError::OUT_OF_RANGE);
     }
     Ok(sign * seconds)
@@ -999,6 +968,22 @@ mod tests {
         }
         assert!(serde_json::from_str::<Timestamp>("\"2026-12-09\"").is_err());
         assert!(serde_json::from_str::<Timestamp>("1796809691").is_err());
+    }
+
+    #[test]
+    fn from_str_and_json_accept_legacy_forms_that_policy_dates_reject() {
+        for (legacy, canonical) in [
+            ("2026-12-09T15:18:11.12+0530", "2026-12-09T09:48:11.12Z"),
+            ("2026-1-2T3:4:5Z", "2026-01-02T03:04:05Z"),
+            (" 2026 - 1-2T 3: 4: 5 UTC ", "2026-01-02T03:04:05Z"),
+            ("1-1-2T3:4:5-05 30", "0001-01-02T08:34:05Z"),
+        ] {
+            let expected = Timestamp::parse_from_rfc3339(canonical).unwrap();
+            assert_eq!(legacy.parse::<Timestamp>(), Ok(expected), "{legacy}");
+            let from_json: Timestamp = serde_json::from_value(serde_json::json!(legacy)).unwrap();
+            assert_eq!(from_json, expected, "{legacy}");
+            assert!(Timestamp::parse_from_rfc3339(legacy).is_err(), "{legacy}");
+        }
     }
 
     #[test]

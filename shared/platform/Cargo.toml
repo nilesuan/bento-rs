@@ -25,6 +25,7 @@ reqwest = { workspace = true, features = ["blocking"] }
 sentry.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
+time = { workspace = true, features = ["macros", "parsing"] }
 tokio.workspace = true
 tracing.workspace = true
 tracing-opentelemetry.workspace = true

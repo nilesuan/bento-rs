@@ -5,7 +5,7 @@
 
 use kernel::Timestamp;
 use platform::database::PgTimestamp;
-use sqlx::{PgPool, Row as _};
+use sqlx::{PgConnection, PgPool, Row as _};
 
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
@@ -18,12 +18,12 @@ mod postgres {
 
     /// What `sql`, a query of one `timestamptz`, reads as: in binary, then
     /// in text. `None` where the value is refused.
-    async fn read(pool: &PgPool, sql: &'static str) -> [Option<Timestamp>; 2] {
+    async fn read(connection: &mut PgConnection, sql: &'static str) -> [Option<Timestamp>; 2] {
         let binary = sqlx::query_scalar::<_, PgTimestamp>(sql)
-            .fetch_one(pool)
+            .fetch_one(&mut *connection)
             .await;
         let text = sqlx::raw_sql(sql)
-            .fetch_one(pool)
+            .fetch_one(&mut *connection)
             .await
             .expect("Postgres runs the query")
             .try_get::<PgTimestamp, _>(0);
@@ -73,16 +73,29 @@ mod postgres {
     #[sqlx::test]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_stored_time_reads_as_chrono_read_it(pool: PgPool) {
+        let mut connection = pool.acquire().await.unwrap();
         let now = at(1_796_809_691, 123_456_000);
         assert_eq!(
-            read(&pool, "SELECT '2026-12-09 09:48:11.123456+00'::timestamptz").await,
+            read(
+                &mut connection,
+                "SELECT '2026-12-09 09:48:11.123456+00'::timestamptz"
+            )
+            .await,
             [Some(now); 2]
+        );
+        assert_eq!(
+            read(
+                &mut connection,
+                "SELECT '2026-12-09 09:48:11+00'::timestamptz"
+            )
+            .await,
+            [Some(at(1_796_809_691, 0)); 2]
         );
         // In text, Postgres writes a year before 1 with `BC`, and one past
         // 9999 with five digits or more, neither of which chrono read.
         assert_eq!(
             read(
-                &pool,
+                &mut connection,
                 "SELECT '0001-12-31 23:59:59.999999+00 BC'::timestamptz"
             )
             .await,
@@ -91,12 +104,16 @@ mod postgres {
         // Past the year 9999, but in those chrono could hold, up to its
         // latest instant: the latest one.
         assert_eq!(
-            read(&pool, "SELECT '10000-01-01 00:00:00+00'::timestamptz").await,
+            read(
+                &mut connection,
+                "SELECT '10000-01-01 00:00:00+00'::timestamptz"
+            )
+            .await,
             [Some(Timestamp::MAX), None]
         );
         assert_eq!(
             read(
-                &pool,
+                &mut connection,
                 "SELECT '262142-12-31 23:59:59.999999+00'::timestamptz"
             )
             .await,
@@ -108,7 +125,51 @@ mod postgres {
             "SELECT 'infinity'::timestamptz",
             "SELECT '-infinity'::timestamptz",
         ] {
-            assert_eq!(read(&pool, sql).await, [None, None], "{sql}");
+            assert_eq!(read(&mut connection, sql).await, [None, None], "{sql}");
+        }
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn both_protocols_read_the_same_instant_in_the_session_time_zone(pool: PgPool) {
+        let mut connection = pool.acquire().await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE timestamp_cases AS SELECT
+                '2026-12-09 09:48:11+00'::timestamptz AS whole,
+                '2026-12-09 09:48:11.123456+00'::timestamptz AS fractional,
+                '1900-01-01 00:00:00+00'::timestamptz AS historical",
+        )
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+
+        for set_zone in [
+            "SET TIME ZONE 'Asia/Kolkata'",
+            "SET TIME ZONE 'America/St_Johns'",
+            "SET TIME ZONE INTERVAL '-00:30' HOUR TO MINUTE",
+        ] {
+            sqlx::raw_sql(set_zone)
+                .execute(&mut *connection)
+                .await
+                .unwrap();
+            for (sql, expected) in [
+                ("SELECT whole FROM timestamp_cases", at(1_796_809_691, 0)),
+                (
+                    "SELECT fractional FROM timestamp_cases",
+                    at(1_796_809_691, 123_456_000),
+                ),
+                // Historical Kolkata emits an offset with seconds (+05:21:10).
+                (
+                    "SELECT historical FROM timestamp_cases",
+                    at(-2_208_988_800, 0),
+                ),
+            ] {
+                assert_eq!(
+                    read(&mut connection, sql).await,
+                    [Some(expected); 2],
+                    "{set_zone}: {sql}"
+                );
+            }
         }
     }
 }

@@ -14,9 +14,9 @@ use sqlx::{
     types::{
         Uuid,
         chrono::{DateTime, Utc},
-        time::OffsetDateTime,
     },
 };
+use time::{OffsetDateTime, macros::format_description};
 
 /// A module's database, as its Postgres adapters see it: a writer, and a
 /// reader that may lag behind it.
@@ -91,15 +91,17 @@ pub async fn ping(pool: &PgPool) -> Result<(), sqlx::Error> {
 /// `#[sqlx(try_from = "PgTimestamp")] at: Timestamp`, or into
 /// `Option<PgTimestamp>` where it may be null.
 ///
-/// It writes and reads what chrono's `DateTime<Utc>` did:
+/// Postgres stores the instant at microsecond precision:
 /// - Postgres keeps whole microseconds since 2000-01-01, so a bind cuts the
 ///   rest of the fraction toward that date, as chrono's did. Code that
 ///   compares what it wrote with what it reads cuts first, with
 ///   `trunc_subsecs(6)`.
-/// - A stored time past the years ±9999 that [`Timestamp`] holds, but in
-///   those that chrono could, such as one that saturated at chrono's latest
-///   instant, reads as [`Timestamp::MAX`] or [`Timestamp::MIN`]. One past
-///   those, `infinity` included, is refused, as chrono refused it.
+/// - Binary reads clamp a stored time outside years ±9999 but within
+///   chrono's range to [`Timestamp::MAX`] or [`Timestamp::MIN`]. A time
+///   outside chrono's range, including `infinity`, is refused.
+/// - Text protocol reads (for example, `sqlx::raw_sql`) may return a decode
+///   error for legacy dates outside ±9999. Use a prepared query to read
+///   those dates in binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PgTimestamp(pub Timestamp);
 
@@ -166,11 +168,17 @@ impl<'r> Decode<'r, Postgres> for PgTimestamp {
                     format!("the timestamptz {micros} µs after 2000-01-01 is out of range").into()
                 })
             }
-            // Text comes only from the simple query protocol, such as
-            // `sqlx::raw_sql`. Postgres writes a year past 9999 there with
-            // no sign, which chrono could not read either.
             PgValueFormat::Text => {
-                let at = <OffsetDateTime as Decode<Postgres>>::decode(value)?;
+                // The simple query protocol renders ISO timestamps in the
+                // session time zone, omitting zero fractions and trailing
+                // zero offset components.
+                let at = OffsetDateTime::parse(
+                    value.as_str()?,
+                    format_description!(
+                        version = 2,
+                        "[year]-[month]-[day] [hour]:[minute]:[second][optional [.[subsecond]]][offset_hour sign:mandatory][optional [:[offset_minute][optional [:[offset_second]]]]]"
+                    ),
+                )?;
                 Timestamp::from_timestamp(at.unix_timestamp(), at.nanosecond())
                     .map(Self)
                     .ok_or_else(|| format!("the timestamptz {at} is out of range").into())
