@@ -197,6 +197,14 @@ Four behaviours to plan for in operations ([runbook](runbook.md)):
 | KI-24 | #97: `DatabaseConfig::max_connections` is a `NonZeroU32`, as `JOBS_CONCURRENCY` is, so 0 is refused with the variable's name as the configuration is read, before any pool is built; `pool` takes a `NonZeroU32` | `a_pool_holds_at_least_one_connection` reads 1, and refuses 0 with `invalid value "0" for DATABASE_MAX_CONNECTIONS`. `a_pool_of_no_connections_stops_a_command_with_an_error` runs `bento migrate` with 0 and finds exit code 1, that message, and no panic; run without the fix, it failed with exit code 101 and "capacity must be non-zero". On `ea82ed7`, 2026-12-08, both passed: locally, and in CI in run [48037649764](https://github.com/nilesuan/bento-rs/actions/runs/48037649764) (Tests without services). The Postgres suites that the change affects passed in run [48037717309](https://github.com/nilesuan/bento-rs/actions/runs/48037717309) (Integration tests) |
 | KI-25 | #119: the run stage pins `gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ec…`, whose libc6 is 2.41-12+deb13u6. #125: `.github/grype.yaml` ignores nothing (`ignore: []`) | The base image's libc6, read from its package record in a container created on each platform and never started, on 2026-12-11 at 10:37Z: `2.41-12+deb13u6` on linux/amd64 and on linux/arm64; the `nonroot` tag still named that digest. CI's Docker image job scanned the image with `.github/grype.yaml` as #125 leaves it, `ignore: []`, in run [48766379117](https://github.com/nilesuan/bento-rs/actions/runs/48766379117) on `9cd657c` (#125), 2026-12-11, with Grype 0.122.1 and its database built at 06:24Z that day: it ignored the 24 matches that have no fix, as `only-fixed` asks, listed neither CVE, and found no vulnerability at or above the cutoff. On `main`, run [48639373765](https://github.com/nilesuan/bento-rs/actions/runs/48639373765) on `f18db2d`, 2026-12-10, had passed on the new base with the two ignores still in the file |
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:35cec804e172a96e8c204f53b1455f2d8b0ab89116c44e83a7959f29a4b5f260 -->
+
+KI-25's scan without the two glibc ignores passed on 2026-12-11 in #125's [Docker image job](https://github.com/nilesuan/bento-rs/actions/runs/48766379117/job/149919260401) (run 48766379117). The job built PR head `9cd657c` as test merge commit `3be51a6` and scanned the image with `.github/grype.yaml` set to `ignore: []`.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 The defects fixed within the stack are in the [test report](test-report.md#defects-and-gaps).
 
 ## Security exceptions and remaining exposure
