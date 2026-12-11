@@ -31,8 +31,14 @@ The SBOM, in SPDX, lists Debian's packages and the crates compiled into the bina
 A project that signs with a key replaces it when a copy may exist: a key that was ever a repository or organization secret, which a run on any branch could read, counts ([ADR 0057](../adr/0057-keep-the-signing-key-to-version-tags.md)). Do it in this order, so that no image is signed with the old key once deployers trust the new one, and the image you would roll back to still passes the check:
 
 1. Let each run of `release.yml` end, or cancel it, and push no version tag until step 4.
-2. Make the new pair with `cosign generate-key-pair`. Before you delete `cosign.key`, check each digest you may roll back to with the old `cosign.pub`, as above, then sign it with the new key and its tag's ref, which needs write access to the registry: `cosign sign --key cosign.key -a ref=refs/tags/v0.1.0 "$IMAGE@$DIGEST"`.
-3. Set `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` in the `release` environment, delete every other copy of the old key and `cosign.key`, and publish the new `cosign.pub`.
+   <!-- coderabbit-ai-generated:v1 -->
+
+   <!-- coderabbit-ai-generated-section:v1:91fa989f8813c131d3be888e23f5e13786ee7f8569c97d03df30b72d683d76bc -->
+
+2. Make the new pair with `cosign generate-key-pair`. Before re-signing a rollback image, check its old signature as above and independently verify that its exact digest matches a trusted record of the version tag run, such as the digest recorded by the release operator from that run at deployment time. The old signature and its tag annotation do not establish that the tag run built the image: someone with a copy of the old key could have signed any digest. Skip any digest you cannot independently verify. For a verified digest, use its original tag ref and an account with registry write access: `cosign sign --key cosign.key -a ref=refs/tags/v0.1.0 "$IMAGE@$DIGEST"`.
+3. Set both `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` in the `release` environment if your plan supports it, then remove any repository copies of both secrets and remove this repository's access to any organization copies. If the repository is private and still on GitHub Free, replace both repository secrets using the commands in the [new project guide](new-project.md#7-protect-the-repository) and keep its Free plan configuration. Delete `cosign.key` and publish the new `cosign.pub`.
+
+   <!-- /coderabbit-ai-generated:v1 -->
 4. Give deployers and admission policies the new `cosign.pub`, and remove the old one everywhere: a copy of the old key could still sign. Check the next release's digest with the new key before you deploy it.
 
 ## 2. Run it with Docker

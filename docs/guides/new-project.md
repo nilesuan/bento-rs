@@ -102,5 +102,15 @@ A repository made from a template copies none of the template's settings. Once t
   EOF
   ```
 
-  A repository that signs with a key, as a private one does, keeps it in this environment alone. Make the pair with `cosign generate-key-pair`, run `gh secret set COSIGN_PRIVATE_KEY --env release < cosign.key` and `gh secret set COSIGN_PASSWORD --env release`, delete `cosign.key`, and publish `cosign.pub`. A repository or organization secret reaches a run on any branch, so the release workflow publishes nothing while either secret is kept there. GitHub's plans set what a repository can do: environments with deployment rules, and their secrets, are available to every public repository, and to private ones on GitHub Pro, Team or Enterprise. A private repository on GitHub Free has neither. It keeps its key as a repository secret, removes `environment: release` from the `image` job of `release.yml`, and sets the repository variable `COSIGN_KEY_IN_REPOSITORY` to `accepted`. The variable counts only in a private repository; delete it, and move the key, once the repository has environments, since the workflow cannot tell the plan and would go on accepting it. Its key signature then proves only that someone who can push to it signed. To replace a key later, follow [run the image](run-the-image.md#replace-the-signing-key).
+  <!-- coderabbit-ai-generated:v1 -->
+
+  <!-- coderabbit-ai-generated-section:v1:3c549dbc6029271ac62f9ac1da9384d22d8b5c73146562912c7dfc7d634a1e8e -->
+
+  A repository that signs with a key, as a private one does, keeps it in this environment alone. Make the pair with `cosign generate-key-pair`, run `gh secret set COSIGN_PRIVATE_KEY --env release < cosign.key` and `gh secret set COSIGN_PASSWORD --env release`, delete `cosign.key`, and publish `cosign.pub`. Environments with deployment rules and their secrets are available to public repositories and to private ones on GitHub Pro, Team or Enterprise.
+
+  A private repository on GitHub Free has neither. Remove `environment: release` from the `image` job of `.github/workflows/release.yml`, set the repository variable `COSIGN_KEY_IN_REPOSITORY` to `accepted`, and set both repository secrets with `gh secret set COSIGN_PRIVATE_KEY < cosign.key` and `gh secret set COSIGN_PASSWORD`. Delete `cosign.key` and publish `cosign.pub`. A run on any branch can read repository secrets, so the signature does not prove the image came from a version tag run.
+
+  After upgrading a private repository from GitHub Free, pause releases and create the `release` environment with the tag restriction above. Restore `environment: release` on the `image` job before moving signing to environment secrets. Follow [replace the signing key](run-the-image.md#replace-the-signing-key) to install a fresh key in the environment alone and remove both secrets from outside it. Delete the `COSIGN_KEY_IN_REPOSITORY` repository variable before resuming releases; the workflow cannot detect a private repository's plan.
+
+  <!-- /coderabbit-ai-generated:v1 -->
 - Under "Actions", keep the workflows' token read-only, and require approval to run workflows for all outside contributors.
