@@ -6,6 +6,10 @@ Projects copy the template rather than depend on it, so they receive no change b
 
 ## [Unreleased]
 
+### Fixed
+
+- **RabbitMQ's health check no longer fills memory** (#138): the `rabbitmq` service of `docker-compose.yml` checks its health with `nc -z 127.0.0.1 5672`, where it ran `rabbitmq-diagnostics -q check_port_connectivity` every 5 seconds. Each of those runs started an Erlang VM, and a check that Docker stopped at its timeout could leave that VM running until the container stopped: one stack that ran for 6 hours held 41 of them, about 2 GiB. The new check starts no VM, and passes once the AMQP port, the last listener RabbitMQ opens, takes a connection. A project made from an earlier commit changes the `test:` line of that service's `healthcheck` in its own `docker-compose.yml`, then runs `docker compose up -d rabbitmq`, which recreates the container and frees what the old checks held.
+
 ## [0.1.0] - 2026-12-11
 
 The first release: the initial template, with the pull requests below.
