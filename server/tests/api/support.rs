@@ -10,12 +10,11 @@ use axum::{
     body::Body,
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
 };
-use chrono::{DateTime, TimeDelta, Utc};
 use files_infrastructure::InMemoryBlobStore;
 use http_body_util::BodyExt;
 use identity_application::{AttemptLimits, ProviderSettings};
 use identity_infrastructure::testing::FakeProvider;
-use kernel::{Actor, Clock, NewJob, SystemClock};
+use kernel::{Actor, Clock, NewJob, SystemClock, TimeDelta, Timestamp};
 use notifications_domain::Email;
 use notifications_infrastructure::InMemoryMailbox;
 use orders_domain::{CustomerId, Order, OrderId, OrderRepository, OrderStatus};
@@ -57,7 +56,7 @@ pub struct TestApp {
 struct TestClock(Mutex<TimeDelta>);
 
 impl Clock for TestClock {
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> Timestamp {
         SystemClock.now() + *self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

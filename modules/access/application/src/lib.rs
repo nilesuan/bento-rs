@@ -265,10 +265,9 @@ mod testing {
     };
     use access_infrastructure::InMemoryAccessStore;
     use async_trait::async_trait;
-    use chrono::{DateTime, Utc};
     use kernel::{
         AccessRequest, Action, Actor, AppError, Change, Clock, ConditionKey, Decision, FixedClock,
-        ModuleAccess, SystemClock,
+        ModuleAccess, SystemClock, Timestamp,
     };
     use serde_json::Value;
     use uuid::Uuid;
@@ -344,16 +343,14 @@ mod testing {
         pub store: InMemoryAccessStore,
         pub use_cases: AccessUseCases,
         principals: Arc<Principals>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     }
 
     impl Harness {
         pub async fn new() -> Self {
             let store = InMemoryAccessStore::default();
             let principals = Arc::new(Principals::default());
-            let now = DateTime::parse_from_rfc3339("2026-12-04T09:00:00Z")
-                .expect("a valid time")
-                .to_utc();
+            let now = Timestamp::parse_from_rfc3339("2026-12-04T09:00:00Z").expect("a valid time");
             let ports = AccessPorts {
                 policies: Arc::new(store.clone()),
                 roles: Arc::new(store.clone()),
@@ -379,7 +376,7 @@ mod testing {
         }
 
         /// The time on the use cases' clock.
-        pub fn now(&self) -> DateTime<Utc> {
+        pub fn now(&self) -> Timestamp {
             self.now
         }
 

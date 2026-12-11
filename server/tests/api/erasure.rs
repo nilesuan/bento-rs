@@ -2,10 +2,9 @@
 //! then erases what it held about them (ADR 0042).
 
 use axum::http::StatusCode;
-use chrono::TimeDelta;
 use files_application::UploadFileInput;
 use identity_infrastructure::testing::FakeProvider;
-use kernel::Actor;
+use kernel::{Actor, TimeDelta};
 use notifications_application::QueueEmailInput;
 use orders_application::PlaceOrderInput;
 use serde_json::{Value, json};

@@ -11,10 +11,9 @@
 use std::fmt;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::{AppError, Author};
+use crate::{AppError, Author, Timestamp};
 
 /// A user whose data is being erased, as their account named them before
 /// it was deleted. The account may still be there when an eraser runs: the
@@ -40,7 +39,7 @@ pub struct ErasedUser {
     /// the address alone erases only what it got until then. An id is
     /// never given to another person: behind an identity provider, only
     /// the same identity gets the same id back.
-    pub until: DateTime<Utc>,
+    pub until: Timestamp,
     /// Who deleted the user: the caller whose request queued the erasure.
     /// The users module records the account's deletion as theirs when the
     /// job is the one that deletes it (ADR 0052); a module's eraser needs
@@ -89,7 +88,7 @@ mod tests {
         let user = ErasedUser {
             id: Uuid::nil(),
             email: "ada@example.com".to_owned(),
-            until: DateTime::UNIX_EPOCH,
+            until: Timestamp::UNIX_EPOCH,
             deleted_by: Author::System,
         };
 

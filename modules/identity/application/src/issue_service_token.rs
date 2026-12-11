@@ -88,9 +88,8 @@ impl IssueServiceToken {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
     use identity_domain::{ClientSecretRepository, TokenHash};
-    use kernel::{Actor, ErrorKind};
+    use kernel::{Actor, ErrorKind, TimeDelta};
     use uuid::Uuid;
 
     use crate::{

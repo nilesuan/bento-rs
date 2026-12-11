@@ -3,7 +3,6 @@
 //! database (ignored by default; see
 //! `modules/users/infrastructure/tests/contract.rs`).
 
-use chrono::{DateTime, TimeDelta, Utc};
 use identity_domain::{
     ChangeLog, ClientSecret, ClientSecretRepository, Credential, CredentialRepository,
     ExternalIdentity, ExternalIdentityRepository, OneTimeToken, OneTimeTokenRepository,
@@ -16,7 +15,9 @@ use identity_infrastructure::{
     PgCredentialRepository, PgExternalIdentityRepository, PgOneTimeTokenRepository,
     PgRefreshTokenRepository, PgServiceAccountStore,
 };
-use kernel::{Action, Actor, Change, ChangeFilter, Clock, PageRequest, SystemClock};
+use kernel::{
+    Action, Actor, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeDelta, Timestamp,
+};
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -437,7 +438,7 @@ trait ServiceAccountStore: ServiceAccountRepository + ClientSecretRepository + C
 impl<T: ServiceAccountRepository + ClientSecretRepository + ChangeLog> ServiceAccountStore for T {}
 
 /// The record of a change that a check makes, as the system, at `time`.
-fn change_at(time: DateTime<Utc>) -> Change {
+fn change_at(time: Timestamp) -> Change {
     Change::new(
         &Actor::system(),
         Action::new("identity:Test"),
@@ -912,9 +913,9 @@ mod service_accounts {
 mod revoked_tokens {
     use std::time::Duration;
 
-    use chrono::{TimeDelta, Utc};
     use identity_domain::{RevokedTokens, SessionId};
     use identity_infrastructure::{InMemoryRevokedTokens, RedisRevokedTokens};
+    use kernel::{TimeDelta, Timestamp};
     use platform::cache::{RedisCache, redis_connection};
     use uuid::Uuid;
 
@@ -929,7 +930,7 @@ mod revoked_tokens {
         ];
 
         #[tokio::test]
-        in_memory() => InMemoryRevokedTokens::starting_at(Utc::now());
+        in_memory() => InMemoryRevokedTokens::starting_at(Timestamp::now());
 
         #[tokio::test]
         #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
@@ -960,7 +961,7 @@ mod revoked_tokens {
         principal: Uuid,
         session: Option<SessionId>,
     ) -> bool {
-        let issued_at = Utc::now() + TimeDelta::hours(1);
+        let issued_at = Timestamp::now() + TimeDelta::hours(1);
         list.is_revoked(principal, session, issued_at)
             .await
             .expect("ask")
@@ -968,7 +969,7 @@ mod revoked_tokens {
 
     async fn a_token_issued_before_the_list_began_is_refused(list: &dyn RevokedTokens) {
         let (user, session) = (Uuid::now_v7(), SessionId::new());
-        let before = Utc::now() - MINUTE;
+        let before = Timestamp::now() - MINUTE;
 
         for _ in 0..2 {
             assert!(
@@ -1043,11 +1044,11 @@ mod revoked_tokens {
 mod attempts {
     use std::{num::NonZeroU32, time::Duration};
 
-    use chrono::TimeDelta;
     use identity_domain::{
         Attempt, AttemptFlow, AttemptKey, AttemptKeys, AttemptLimit, AttemptLimiter, Limit,
     };
     use identity_infrastructure::{InMemoryAttemptLimiter, RedisAttemptLimiter};
+    use kernel::TimeDelta;
     use platform::cache::{RedisCache, redis_connection};
     use uuid::Uuid;
 

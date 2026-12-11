@@ -135,8 +135,7 @@ impl ResetPassword {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
-    use kernel::ErrorKind;
+    use kernel::{ErrorKind, TimeDelta};
 
     use super::*;
     use crate::{

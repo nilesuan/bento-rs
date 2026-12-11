@@ -3,8 +3,7 @@
 //! real database (ignored by default; see
 //! `modules/users/infrastructure/tests/contract.rs`).
 
-use chrono::{DateTime, TimeDelta, Utc};
-use kernel::{Clock, SystemClock};
+use kernel::{Clock, SystemClock, TimeDelta, Timestamp};
 use notifications_domain::{
     DeliveryError, Email, EmailAddress, Message, Notification, NotificationRepository,
     NotificationStatus, Subject,
@@ -36,7 +35,7 @@ kernel::contract_tests! {
     postgres(pool: PgPool) => PgNotificationRepository::new(with_read_only_reader(pool));
 }
 
-fn email_at(to: &str, at: DateTime<Utc>) -> Notification {
+fn email_at(to: &str, at: Timestamp) -> Notification {
     let email = Email::new(
         EmailAddress::parse(to).expect("valid address"),
         Subject::parse("Hello").expect("valid subject"),

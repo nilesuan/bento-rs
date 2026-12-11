@@ -12,7 +12,6 @@ publish.workspace = true
 kernel.workspace = true
 orders-domain.workspace = true
 async-trait.workspace = true
-chrono.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

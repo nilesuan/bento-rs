@@ -4,9 +4,8 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use features_domain::{ChangeLog, FeatureState, FeatureStore};
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 use uuid::Uuid;
 
 /// [`FeatureStore`] and [`ChangeLog`] kept in memory, for tests and for
@@ -44,7 +43,7 @@ impl FeatureStore for InMemoryFeatureStore {
         Ok(())
     }
 
-    async fn forget_user(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
+    async fn forget_user(&self, user_id: Uuid, at: Timestamp) -> Result<(), AppError> {
         let mut stored = self.state.write().unwrap_or_else(PoisonError::into_inner);
         for state in stored
             .rollouts

@@ -11,10 +11,7 @@ use sqlx::{
     error::BoxDynError,
     migrate::{MigrateError, Migrator},
     postgres::{PgArgumentBuffer, PgPoolOptions, PgTypeInfo, PgValueFormat, PgValueRef},
-    types::{
-        Uuid,
-        chrono::{DateTime, Utc},
-    },
+    types::Uuid,
 };
 use time::{OffsetDateTime, macros::format_description};
 
@@ -229,7 +226,7 @@ pub fn push_page(
         query
             .push(if filtered { " AND (" } else { " WHERE (" })
             .push(format_args!("{time}, {id}) {operator} ("))
-            .push_bind(position.time)
+            .push_bind(PgTimestamp::from(position.time))
             .push(", ")
             .push_bind(position.id)
             .push(")");
@@ -261,7 +258,7 @@ pub async fn record_change(
     query
         .separated(", ")
         .push_bind(change.id)
-        .push_bind(change.at)
+        .push_bind(PgTimestamp::from(change.at))
         .push_bind(change.by.kind())
         .push_bind(change.by.id())
         .push_bind(change.action.as_str())
@@ -280,7 +277,8 @@ pub async fn record_change(
 #[derive(sqlx::FromRow)]
 struct ChangeRow {
     id: Uuid,
-    changed_at: DateTime<Utc>,
+    #[sqlx(try_from = "PgTimestamp")]
+    changed_at: Timestamp,
     actor_kind: String,
     actor_id: Option<Uuid>,
     action: String,
@@ -438,7 +436,7 @@ mod tests {
 
     #[test]
     fn a_page_seeks_past_its_cursor_in_the_direction_it_reads() {
-        let epoch = sqlx::types::chrono::DateTime::from_timestamp(0, 0).unwrap();
+        let epoch = Timestamp::UNIX_EPOCH;
         let cursor = TimeAndId::new(epoch, Uuid::nil()).to_cursor();
 
         assert_eq!(

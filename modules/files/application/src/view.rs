@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use files_domain::File;
+use kernel::Timestamp;
 use uuid::Uuid;
 
 /// A file's record as use cases return it: plain data, safe to hand to any
@@ -12,7 +12,7 @@ pub struct FileView {
     /// With its parameters: `text/plain; charset=utf-8`.
     pub content_type: String,
     pub size_bytes: u64,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 impl From<&File> for FileView {

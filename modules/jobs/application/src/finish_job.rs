@@ -1,8 +1,7 @@
 use std::{error::Error as _, sync::Arc};
 
-use chrono::{DateTime, Utc};
 use jobs_domain::{ClaimedJob, DeadJob, DeadJobRepository, JobQueue, clip_error, retry_delay};
-use kernel::{AppError, Clock, ErrorKind};
+use kernel::{AppError, Clock, ErrorKind, Timestamp};
 
 use crate::Claim;
 
@@ -20,7 +19,7 @@ pub enum Outcome {
     /// The try succeeded: the job is done.
     Done,
     /// The try failed, and the job will be tried again from `at`.
-    Retried { at: DateTime<Utc> },
+    Retried { at: Timestamp },
     /// The job is kept as a dead job: the try failed for good, or it was
     /// the last one the job's kind allows.
     Dead,
@@ -107,7 +106,7 @@ pub(crate) async fn bury(
     job: &ClaimedJob,
     tries: u32,
     error: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<(), AppError> {
     // Kept before it leaves the queue: if taking it out fails, it is
     // claimed and dies again, but it is never lost.
@@ -144,8 +143,10 @@ fn describe(err: &AppError) -> String {
 mod tests {
     use std::collections::BTreeMap;
 
-    use chrono::TimeDelta;
-    use kernel::testing::{ErrorEvent, TracedErrors};
+    use kernel::{
+        TimeDelta,
+        testing::{ErrorEvent, TracedErrors},
+    };
 
     use super::*;
     use crate::testing::{Jobs, at, enqueue, internal};

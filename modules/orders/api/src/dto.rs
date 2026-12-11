@@ -1,10 +1,10 @@
 //! The wire types, shared by REST and GraphQL so the two APIs stay identical.
 
 use async_graphql::{ComplexObject, Enum, InputObject, SimpleObject};
-use chrono::{DateTime, Utc};
 use orders_application::{OrderStatus, OrderView, PlaceOrderInput};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use web::DateTime;
 
 /// `PLACED` or `CANCELLED`, the same in JSON and GraphQL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Enum)]
@@ -35,8 +35,8 @@ pub struct OrderDto {
     #[graphql(skip)]
     pub total_cents: i64,
     pub status: OrderStatusDto,
-    pub placed_at: DateTime<Utc>,
-    pub cancelled_at: Option<DateTime<Utc>>,
+    pub placed_at: DateTime,
+    pub cancelled_at: Option<DateTime>,
 }
 
 #[ComplexObject]
@@ -60,8 +60,8 @@ impl From<OrderView> for OrderDto {
             customer_id: order.customer_id,
             total_cents: order.total_cents,
             status: order.status.into(),
-            placed_at: order.placed_at,
-            cancelled_at: order.cancelled_at,
+            placed_at: order.placed_at.into(),
+            cancelled_at: order.cancelled_at.map(Into::into),
         }
     }
 }
@@ -93,7 +93,7 @@ mod tests {
         connection::{Connection, Edge},
         value,
     };
-    use chrono::Utc;
+    use kernel::Timestamp;
     use uuid::Uuid;
 
     use super::{OrderDto, OrderStatusDto};
@@ -104,7 +104,7 @@ mod tests {
             customer_id: Uuid::nil(),
             total_cents,
             status: OrderStatusDto::Placed,
-            placed_at: Utc::now(),
+            placed_at: Timestamp::now().into(),
             cancelled_at: None,
         }
     }

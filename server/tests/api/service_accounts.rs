@@ -97,7 +97,7 @@ async fn an_address_that_asks_for_too_many_tokens_is_told_to_wait_in_oauth_form(
     let app = TestApp::with_attempt_limits(|limits| {
         limits.client_credentials.per_address = Some(identity_domain::Limit {
             max: std::num::NonZeroU32::new(2).expect("not zero"),
-            window: chrono::TimeDelta::minutes(15),
+            window: kernel::TimeDelta::minutes(15),
         });
     })
     .await;

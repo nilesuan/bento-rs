@@ -1,7 +1,7 @@
 use std::fmt;
 
-use chrono::{DateTime, Utc};
 use identity_domain::{ClientSecret, ServiceAccount};
+use kernel::Timestamp;
 use uuid::Uuid;
 
 /// A service account, as the use cases return it.
@@ -11,7 +11,7 @@ pub struct ServiceAccountView {
     pub id: Uuid,
     pub name: String,
     pub description: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 impl From<ServiceAccount> for ServiceAccountView {
@@ -30,10 +30,10 @@ impl From<ServiceAccount> for ServiceAccountView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientSecretView {
     pub id: Uuid,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub expires_at: Timestamp,
     /// When it was last exchanged for an access token.
-    pub last_used_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<Timestamp>,
 }
 
 impl From<&ClientSecret> for ClientSecretView {

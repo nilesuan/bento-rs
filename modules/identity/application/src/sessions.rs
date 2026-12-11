@@ -1,11 +1,10 @@
 use std::{fmt, sync::Arc};
 
-use chrono::TimeDelta;
 use identity_domain::{
     AccessClaims, AccessTokens, RefreshToken, RefreshTokenRepository, SecretToken, SessionId,
     Subject,
 };
-use kernel::{AppError, Clock};
+use kernel::{AppError, Clock, TimeDelta};
 use uuid::Uuid;
 
 use crate::IdentityPorts;

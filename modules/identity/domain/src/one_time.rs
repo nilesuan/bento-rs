@@ -1,4 +1,4 @@
-use chrono::{DateTime, TimeDelta, Utc};
+use kernel::{TimeDelta, Timestamp};
 use uuid::Uuid;
 
 use crate::TokenHash;
@@ -28,18 +28,13 @@ pub struct OneTimeToken {
     hash: TokenHash,
     user_id: Uuid,
     purpose: TokenPurpose,
-    issued_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-    used_at: Option<DateTime<Utc>>,
+    issued_at: Timestamp,
+    expires_at: Timestamp,
+    used_at: Option<Timestamp>,
 }
 
 impl OneTimeToken {
-    pub fn issue(
-        hash: TokenHash,
-        user_id: Uuid,
-        purpose: TokenPurpose,
-        now: DateTime<Utc>,
-    ) -> Self {
+    pub fn issue(hash: TokenHash, user_id: Uuid, purpose: TokenPurpose, now: Timestamp) -> Self {
         Self {
             hash,
             user_id,
@@ -55,9 +50,9 @@ impl OneTimeToken {
         hash: TokenHash,
         user_id: Uuid,
         purpose: TokenPurpose,
-        issued_at: DateTime<Utc>,
-        expires_at: DateTime<Utc>,
-        used_at: Option<DateTime<Utc>>,
+        issued_at: Timestamp,
+        expires_at: Timestamp,
+        used_at: Option<Timestamp>,
     ) -> Self {
         Self {
             hash,
@@ -71,7 +66,7 @@ impl OneTimeToken {
 
     /// Records that the token was used. Returns `false`, changing nothing,
     /// if it already was.
-    pub fn mark_used(&mut self, at: DateTime<Utc>) -> bool {
+    pub fn mark_used(&mut self, at: Timestamp) -> bool {
         if self.used_at.is_some() {
             return false;
         }
@@ -80,7 +75,7 @@ impl OneTimeToken {
     }
 
     /// Whether the token can be used for `purpose` now.
-    pub fn is_usable_for(&self, purpose: TokenPurpose, now: DateTime<Utc>) -> bool {
+    pub fn is_usable_for(&self, purpose: TokenPurpose, now: Timestamp) -> bool {
         self.purpose == purpose && self.used_at.is_none() && now < self.expires_at
     }
 
@@ -96,15 +91,15 @@ impl OneTimeToken {
         self.purpose
     }
 
-    pub fn issued_at(&self) -> DateTime<Utc> {
+    pub fn issued_at(&self) -> Timestamp {
         self.issued_at
     }
 
-    pub fn expires_at(&self) -> DateTime<Utc> {
+    pub fn expires_at(&self) -> Timestamp {
         self.expires_at
     }
 
-    pub fn used_at(&self) -> Option<DateTime<Utc>> {
+    pub fn used_at(&self) -> Option<Timestamp> {
         self.used_at
     }
 }

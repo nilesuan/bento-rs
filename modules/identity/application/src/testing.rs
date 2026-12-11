@@ -12,7 +12,6 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::{DateTime, TimeDelta, Utc};
 use identity_domain::{
     AccessClaims, Account, Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter,
     ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer, Limit, Password,
@@ -25,7 +24,10 @@ use identity_infrastructure::{
     InMemoryRefreshTokenRepository, InMemoryRevokedTokens, InMemoryServiceAccountStore,
     JwtAccessTokens,
 };
-use kernel::{Actor, AppError, Change, Clock, FixedClock, SystemClock, testing::FakeAuthorizer};
+use kernel::{
+    Actor, AppError, Change, Clock, FixedClock, SystemClock, TimeDelta, Timestamp,
+    testing::FakeAuthorizer,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -139,23 +141,19 @@ impl RefreshTokenRepository for IssuedRefreshTokens {
         self.inner.find(hash).await
     }
 
-    async fn mark_used(&self, hash: &TokenHash, at: DateTime<Utc>) -> Result<bool, AppError> {
+    async fn mark_used(&self, hash: &TokenHash, at: Timestamp) -> Result<bool, AppError> {
         self.inner.mark_used(hash, at).await
     }
 
-    async fn revoke_session(
-        &self,
-        session_id: SessionId,
-        at: DateTime<Utc>,
-    ) -> Result<(), AppError> {
+    async fn revoke_session(&self, session_id: SessionId, at: Timestamp) -> Result<(), AppError> {
         self.inner.revoke_session(session_id, at).await
     }
 
     async fn revoke_all(
         &self,
         user_id: Uuid,
-        at: DateTime<Utc>,
-        issued_since: DateTime<Utc>,
+        at: Timestamp,
+        issued_since: Timestamp,
     ) -> Result<Vec<SessionId>, AppError> {
         self.inner.revoke_all(user_id, at, issued_since).await
     }
@@ -164,7 +162,7 @@ impl RefreshTokenRepository for IssuedRefreshTokens {
         self.inner.delete_all(user_id).await
     }
 
-    async fn delete_expired(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+    async fn delete_expired(&self, before: Timestamp, limit: u32) -> Result<u64, AppError> {
         self.inner.delete_expired(before, limit).await
     }
 }
@@ -348,7 +346,7 @@ impl RevokedTokens for UnreachableRevokedTokens {
         &self,
         _: Uuid,
         _: Option<SessionId>,
-        _: DateTime<Utc>,
+        _: Timestamp,
     ) -> Result<bool, AppError> {
         Err(unreachable())
     }
@@ -375,7 +373,7 @@ pub struct Harness {
     /// [`Harness::service_accounts_limited`] set some.
     limits: AttemptLimits,
     ports: IdentityPorts,
-    now: DateTime<Utc>,
+    now: Timestamp,
 }
 
 impl Harness {
@@ -473,7 +471,7 @@ impl Harness {
     }
 
     /// The harness's clock.
-    pub fn now(&self) -> DateTime<Utc> {
+    pub fn now(&self) -> Timestamp {
         self.now
     }
 
@@ -656,7 +654,7 @@ pub struct ProviderHarness {
     pub tokens: Arc<FakeExternalTokens>,
     pub identities: Arc<InMemoryExternalIdentityRepository>,
     pub users: Arc<Accounts>,
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
 }
 
 impl ProviderHarness {

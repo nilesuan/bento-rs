@@ -1,11 +1,10 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use kernel::AppError;
+use kernel::{AppError, Timestamp};
 use notifications_domain::{
     DeliveryHold, Email, EmailAddress, Message, Notification, NotificationId,
     NotificationRepository, NotificationStatus, Subject,
 };
-use platform::database::Database;
+use platform::database::{Database, PgTimestamp};
 use uuid::Uuid;
 
 /// [`NotificationRepository`] backed by the `notifications.notifications`
@@ -40,9 +39,11 @@ struct NotificationRow {
     status: String,
     attempts: i32,
     last_error: Option<String>,
-    created_at: DateTime<Utc>,
-    next_attempt_at: DateTime<Utc>,
-    sent_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "PgTimestamp")]
+    created_at: Timestamp,
+    #[sqlx(try_from = "PgTimestamp")]
+    next_attempt_at: Timestamp,
+    sent_at: Option<PgTimestamp>,
     account_id: Option<Uuid>,
 }
 
@@ -75,7 +76,7 @@ impl NotificationRow {
             self.last_error,
             self.created_at,
             self.next_attempt_at,
-            self.sent_at,
+            self.sent_at.map(Timestamp::from),
         )
         .for_account(self.account_id))
     }
@@ -109,9 +110,9 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(status_name(notification.status()))
         .bind(attempts(notification)?)
         .bind(notification.last_error())
-        .bind(notification.created_at())
-        .bind(notification.next_attempt_at())
-        .bind(notification.sent_at())
+        .bind(PgTimestamp::from(notification.created_at()))
+        .bind(PgTimestamp::from(notification.next_attempt_at()))
+        .bind(notification.sent_at().map(PgTimestamp::from))
         .bind(notification.account_id())
         .execute(self.db.writer())
         .await
@@ -121,8 +122,8 @@ impl NotificationRepository for PgNotificationRepository {
 
     async fn claim_due(
         &self,
-        now: DateTime<Utc>,
-        lease_until: DateTime<Utc>,
+        now: Timestamp,
+        lease_until: Timestamp,
         limit: u32,
     ) -> Result<Vec<Notification>, AppError> {
         // SKIP LOCKED: concurrent workers each claim different rows instead
@@ -150,8 +151,8 @@ impl NotificationRepository for PgNotificationRepository {
             columns!(),
             " FROM claimed ORDER BY due_at, id"
         ))
-        .bind(now)
-        .bind(lease_until)
+        .bind(PgTimestamp::from(now))
+        .bind(PgTimestamp::from(lease_until))
         .bind(i64::from(limit))
         .fetch_all(self.db.writer())
         .await
@@ -181,7 +182,7 @@ impl NotificationRepository for PgNotificationRepository {
                     )
                     .bind(id)
                     .bind(format!("unreadable: {err}"))
-                    .bind(lease_until)
+                    .bind(PgTimestamp::from(lease_until))
                     .execute(self.db.writer())
                     .await
                     .map_err(AppError::internal)?;
@@ -194,8 +195,8 @@ impl NotificationRepository for PgNotificationRepository {
     async fn update(
         &self,
         notification: &Notification,
-        lease_until: DateTime<Utc>,
-        now: DateTime<Utc>,
+        lease_until: Timestamp,
+        now: Timestamp,
     ) -> Result<bool, AppError> {
         // The body too: the domain drops it once nothing will send it again.
         let Message::Email(email) = notification.message();
@@ -210,10 +211,10 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(status_name(notification.status()))
         .bind(attempts(notification)?)
         .bind(notification.last_error())
-        .bind(notification.next_attempt_at())
-        .bind(notification.sent_at())
-        .bind(lease_until)
-        .bind(now)
+        .bind(PgTimestamp::from(notification.next_attempt_at()))
+        .bind(notification.sent_at().map(PgTimestamp::from))
+        .bind(PgTimestamp::from(lease_until))
+        .bind(PgTimestamp::from(now))
         .bind(email.body())
         .execute(self.db.writer())
         .await
@@ -224,8 +225,8 @@ impl NotificationRepository for PgNotificationRepository {
     async fn hold_claimed(
         &self,
         id: NotificationId,
-        lease_until: DateTime<Utc>,
-        now: DateTime<Utc>,
+        lease_until: Timestamp,
+        now: Timestamp,
     ) -> Result<Option<DeliveryHold>, AppError> {
         // FOR UPDATE: a deletion that holds the row is waited for, and then
         // the row is gone. The lock lasts as long as the transaction, which
@@ -240,8 +241,8 @@ impl NotificationRepository for PgNotificationRepository {
              FOR UPDATE",
         )
         .bind(id.as_uuid())
-        .bind(lease_until)
-        .bind(now)
+        .bind(PgTimestamp::from(lease_until))
+        .bind(PgTimestamp::from(now))
         .fetch_optional(&mut *held)
         .await
         .map_err(AppError::internal)?;
@@ -252,7 +253,7 @@ impl NotificationRepository for PgNotificationRepository {
         &self,
         account_id: Uuid,
         address: &str,
-        until: DateTime<Utc>,
+        until: Timestamp,
     ) -> Result<u64, AppError> {
         // On notifications_account_idx and notifications_recipient_idx. Only
         // emails have an address.
@@ -263,7 +264,7 @@ impl NotificationRepository for PgNotificationRepository {
                     OR (account_id IS NULL AND lower(recipient) = lower($1) AND created_at <= $2))",
         )
         .bind(address)
-        .bind(until)
+        .bind(PgTimestamp::from(until))
         .bind(account_id)
         .execute(self.db.writer())
         .await
@@ -271,7 +272,7 @@ impl NotificationRepository for PgNotificationRepository {
         Ok(result.rows_affected())
     }
 
-    async fn delete_settled(&self, before: DateTime<Utc>, limit: u32) -> Result<u64, AppError> {
+    async fn delete_settled(&self, before: Timestamp, limit: u32) -> Result<u64, AppError> {
         // A settled notification's next_attempt_at is the end of its last
         // lease (Notification::settled_by), which notifications_settled_idx
         // orders. The status test is the index's, word for word.
@@ -286,7 +287,7 @@ impl NotificationRepository for PgNotificationRepository {
              DELETE FROM notifications.notifications USING settled \
              WHERE notifications.notifications.id = settled.id",
         )
-        .bind(before)
+        .bind(PgTimestamp::from(before))
         .bind(i64::from(limit))
         .execute(self.db.writer())
         .await

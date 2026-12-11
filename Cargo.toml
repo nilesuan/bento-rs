@@ -106,7 +106,7 @@ audit-api = { path = "modules/audit/api" }
 # External crates. Add new ones here and use `{ workspace = true }` in members.
 anyhow = "1.0.105"
 argon2 = "0.6.0"
-async-graphql = { version = "7.2.1", default-features = false, features = ["chrono", "graphiql", "uuid"] }
+async-graphql = { version = "7.2.1", default-features = false, features = ["graphiql", "uuid"] }
 async-graphql-axum = "7.2.1"
 async-trait = "0.1.92"
 # SQS, for the job queue, and SES's API v2, for email. The AWS SDK reads
@@ -133,7 +133,6 @@ aws-sdk-sqs = { version = "1.123.0", default-features = false, features = [
 ] }
 axum = { version = "0.8.9", features = ["macros"] }
 base64 = "0.22.1"
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
 dotenvy = "0.15.7"
 getrandom = "0.4.3"
 # Keys the hashes of what attempts are counted by (identity's limits), so
@@ -208,7 +207,6 @@ serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_urlencoded = "0.7.1"
 sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = [
-    "chrono",
     "macros",
     "migrate",
     "postgres",

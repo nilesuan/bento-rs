@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use kernel::Timestamp;
 use orders_domain::{Order, OrderStatus};
 use uuid::Uuid;
 
@@ -9,8 +9,8 @@ pub struct OrderView {
     pub customer_id: Uuid,
     pub total_cents: i64,
     pub status: OrderStatus,
-    pub placed_at: DateTime<Utc>,
-    pub cancelled_at: Option<DateTime<Utc>>,
+    pub placed_at: Timestamp,
+    pub cancelled_at: Option<Timestamp>,
 }
 
 impl From<&Order> for OrderView {

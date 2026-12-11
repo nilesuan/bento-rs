@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use kernel::Timestamp;
 use uuid::Uuid;
 
 use crate::PasswordHash;
@@ -9,13 +9,13 @@ use crate::PasswordHash;
 pub struct Credential {
     user_id: Uuid,
     password_hash: PasswordHash,
-    email_verified_at: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    email_verified_at: Option<Timestamp>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
 }
 
 impl Credential {
-    pub fn new(user_id: Uuid, password_hash: PasswordHash, now: DateTime<Utc>) -> Self {
+    pub fn new(user_id: Uuid, password_hash: PasswordHash, now: Timestamp) -> Self {
         Self {
             user_id,
             password_hash,
@@ -29,9 +29,9 @@ impl Credential {
     pub fn restore(
         user_id: Uuid,
         password_hash: PasswordHash,
-        email_verified_at: Option<DateTime<Utc>>,
-        created_at: DateTime<Utc>,
-        updated_at: DateTime<Utc>,
+        email_verified_at: Option<Timestamp>,
+        created_at: Timestamp,
+        updated_at: Timestamp,
     ) -> Self {
         Self {
             user_id,
@@ -42,14 +42,14 @@ impl Credential {
         }
     }
 
-    pub fn change_password(&mut self, password_hash: PasswordHash, now: DateTime<Utc>) {
+    pub fn change_password(&mut self, password_hash: PasswordHash, now: Timestamp) {
         self.password_hash = password_hash;
         self.updated_at = now;
     }
 
     /// Records that the user proved they read their email. Keeps the first
     /// time if it happens again.
-    pub fn verify_email(&mut self, now: DateTime<Utc>) {
+    pub fn verify_email(&mut self, now: Timestamp) {
         if self.email_verified_at.is_none() {
             self.email_verified_at = Some(now);
             self.updated_at = now;
@@ -64,7 +64,7 @@ impl Credential {
         &self.password_hash
     }
 
-    pub fn email_verified_at(&self) -> Option<DateTime<Utc>> {
+    pub fn email_verified_at(&self) -> Option<Timestamp> {
         self.email_verified_at
     }
 
@@ -72,19 +72,18 @@ impl Credential {
         self.email_verified_at.is_some()
     }
 
-    pub fn created_at(&self) -> DateTime<Utc> {
+    pub fn created_at(&self) -> Timestamp {
         self.created_at
     }
 
-    pub fn updated_at(&self) -> DateTime<Utc> {
+    pub fn updated_at(&self) -> Timestamp {
         self.updated_at
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
-    use kernel::{Clock, SystemClock};
+    use kernel::{Clock, SystemClock, TimeDelta};
 
     use super::*;
 

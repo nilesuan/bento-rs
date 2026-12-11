@@ -1,6 +1,5 @@
-use chrono::{DateTime, Utc};
 use features_domain::{FeatureState, Rollout};
-use kernel::Feature;
+use kernel::{Feature, Timestamp};
 use uuid::Uuid;
 
 /// A feature as use cases return it, with who it is on for: plain data,
@@ -11,7 +10,7 @@ pub struct FeatureView {
     pub description: String,
     pub rollout: RolloutView,
     /// When its rollout was last set. `None` if it never was: it is off.
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Timestamp>,
     /// Who set it: `None` if no one has, or if the system did.
     pub updated_by: Option<Uuid>,
 }

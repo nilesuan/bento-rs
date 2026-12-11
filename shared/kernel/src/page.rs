@@ -15,10 +15,9 @@
 use std::{cmp::Ordering, fmt};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::AppError;
+use crate::{AppError, Timestamp};
 
 /// Which page of a list to read: up to `limit` items, from one end of the
 /// list or next to a cursor. Build it at the edge, with [`PageRequest::new`]
@@ -513,14 +512,14 @@ pub trait CursorKey: Sized {
 /// lesser of two keys is the newer, and comes first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TimeAndId {
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     pub id: Uuid,
 }
 
 impl TimeAndId {
     const KIND: u8 = 1;
 
-    pub fn new(time: DateTime<Utc>, id: impl Into<Uuid>) -> Self {
+    pub fn new(time: Timestamp, id: impl Into<Uuid>) -> Self {
         Self {
             time,
             id: id.into(),
@@ -556,7 +555,7 @@ impl CursorKey for TimeAndId {
         let (nanos, id) = rest.split_first_chunk::<4>().ok_or_else(not_this_kind)?;
         let id = Uuid::from_slice(id).map_err(|_| not_this_kind())?;
         let time =
-            DateTime::from_timestamp(i64::from_be_bytes(*seconds), u32::from_be_bytes(*nanos))
+            Timestamp::from_timestamp(i64::from_be_bytes(*seconds), u32::from_be_bytes(*nanos))
                 .ok_or_else(not_this_kind)?;
         Ok(Self { time, id })
     }
@@ -575,7 +574,7 @@ fn invalid_cursor(message: &str) -> AppError {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
+    use crate::TimeDelta;
 
     use super::*;
 
@@ -583,7 +582,7 @@ mod tests {
     /// list's order: newest first.
     fn keys() -> Vec<TimeAndId> {
         // Not a whole microsecond, so that a cursor that kept less would show.
-        let start = DateTime::from_timestamp(1_800_000_000, 123_456_789).unwrap();
+        let start = Timestamp::from_timestamp(1_800_000_000, 123_456_789).unwrap();
         let mut keys: Vec<TimeAndId> = (0..11u8)
             .map(|n| {
                 let time = start + TimeDelta::seconds(i64::from(n));
@@ -812,7 +811,7 @@ mod tests {
         for (key, pinned) in [
             (
                 TimeAndId::new(
-                    DateTime::from_timestamp(1_800_000_000, 123_456_789).unwrap(),
+                    Timestamp::from_timestamp(1_800_000_000, 123_456_789).unwrap(),
                     Uuid::from_u128(1),
                 ),
                 "AQEAAAAAa0nSAAdbzRUAAAAAAAAAAAAAAAAAAAAB",
@@ -820,7 +819,7 @@ mod tests {
             (
                 // 1.5 s before 1970: -2 seconds, and 500,000,000 nanoseconds.
                 TimeAndId::new(
-                    DateTime::UNIX_EPOCH - TimeDelta::milliseconds(1500),
+                    Timestamp::UNIX_EPOCH - TimeDelta::milliseconds(1500),
                     Uuid::from_u128(2),
                 ),
                 "AQH__________h3NZQAAAAAAAAAAAAAAAAAAAAAC",

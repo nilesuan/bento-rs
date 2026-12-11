@@ -1,10 +1,9 @@
 use async_trait::async_trait;
-use chrono::{DateTime, SubsecRound, Utc};
 use jobs_domain::{
     ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease, QueuedJob,
 };
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId};
-use platform::database::{Database, list_changes, push_page, record_change};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId, Timestamp};
+use platform::database::{Database, PgTimestamp, list_changes, push_page, record_change};
 use sqlx::QueryBuilder;
 use uuid::Uuid;
 
@@ -33,12 +32,14 @@ struct JobRow {
     id: Uuid,
     kind: String,
     payload: String,
-    run_at: DateTime<Utc>,
+    #[sqlx(try_from = "PgTimestamp")]
+    run_at: Timestamp,
     attempts: i32,
-    enqueued_at: DateTime<Utc>,
+    #[sqlx(try_from = "PgTimestamp")]
+    enqueued_at: Timestamp,
     last_error: Option<String>,
     trace: Option<String>,
-    passed_over_at: Option<DateTime<Utc>>,
+    passed_over_at: Option<PgTimestamp>,
 }
 
 impl JobRow {
@@ -52,7 +53,7 @@ impl JobRow {
             self.enqueued_at,
             self.last_error,
             self.trace,
-            self.passed_over_at,
+            self.passed_over_at.map(Timestamp::from),
         ))
     }
 }
@@ -70,12 +71,12 @@ impl JobQueue for PgJobQueue {
         .bind(job.id().as_uuid())
         .bind(job.kind())
         .bind(job.payload())
-        .bind(job.run_at())
+        .bind(PgTimestamp::from(job.run_at()))
         .bind(column(job.attempts())?)
-        .bind(job.enqueued_at())
+        .bind(PgTimestamp::from(job.enqueued_at()))
         .bind(job.last_error())
         .bind(job.trace())
-        .bind(job.passed_over_at())
+        .bind(job.passed_over_at().map(PgTimestamp::from))
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
@@ -84,8 +85,8 @@ impl JobQueue for PgJobQueue {
 
     async fn claim(
         &self,
-        now: DateTime<Utc>,
-        lease_until: DateTime<Utc>,
+        now: Timestamp,
+        lease_until: Timestamp,
         limit: u32,
     ) -> Result<Vec<ClaimedJob>, AppError> {
         // SKIP LOCKED: concurrent claims each take different rows instead
@@ -111,8 +112,8 @@ impl JobQueue for PgJobQueue {
             job_columns!(),
             " FROM claimed ORDER BY due_at, id"
         ))
-        .bind(now)
-        .bind(lease_until)
+        .bind(PgTimestamp::from(now))
+        .bind(PgTimestamp::from(lease_until))
         .bind(i64::from(limit))
         .bind(lease)
         .fetch_all(self.db.writer())
@@ -137,7 +138,7 @@ impl JobQueue for PgJobQueue {
     async fn retry(
         &self,
         job: &ClaimedJob,
-        run_at: DateTime<Utc>,
+        run_at: Timestamp,
         error: &str,
     ) -> Result<(), AppError> {
         sqlx::query(
@@ -147,7 +148,7 @@ impl JobQueue for PgJobQueue {
         )
         .bind(job.job().id().as_uuid())
         .bind(lease(job)?)
-        .bind(run_at)
+        .bind(PgTimestamp::from(run_at))
         .bind(error)
         .execute(self.db.writer())
         .await
@@ -158,8 +159,8 @@ impl JobQueue for PgJobQueue {
     async fn pass_over(
         &self,
         job: &ClaimedJob,
-        run_at: DateTime<Utc>,
-        since: DateTime<Utc>,
+        run_at: Timestamp,
+        since: Timestamp,
     ) -> Result<(), AppError> {
         // The claim counted a try, which this takes back.
         sqlx::query(
@@ -169,8 +170,8 @@ impl JobQueue for PgJobQueue {
         )
         .bind(job.job().id().as_uuid())
         .bind(lease(job)?)
-        .bind(run_at)
-        .bind(since)
+        .bind(PgTimestamp::from(run_at))
+        .bind(PgTimestamp::from(since))
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
@@ -206,8 +207,10 @@ struct DeadRow {
     kind: String,
     payload: String,
     attempts: i32,
-    enqueued_at: DateTime<Utc>,
-    died_at: DateTime<Utc>,
+    #[sqlx(try_from = "PgTimestamp")]
+    enqueued_at: Timestamp,
+    #[sqlx(try_from = "PgTimestamp")]
+    died_at: Timestamp,
     error: String,
     trace: Option<String>,
 }
@@ -242,8 +245,8 @@ impl DeadJobRepository for PgDeadJobRepository {
         .bind(job.kind())
         .bind(job.payload())
         .bind(column(job.attempts())?)
-        .bind(job.enqueued_at())
-        .bind(job.died_at())
+        .bind(PgTimestamp::from(job.enqueued_at()))
+        .bind(PgTimestamp::from(job.died_at()))
         .bind(job.error())
         .bind(job.trace())
         .execute(self.db.writer())
@@ -301,7 +304,7 @@ impl DeadJobRepository for PgDeadJobRepository {
         // was kept with a later time, in place of this one.
         let deleted = sqlx::query("DELETE FROM jobs.dead_jobs WHERE id = $1 AND died_at = $2")
             .bind(job.id().as_uuid())
-            .bind(job.died_at())
+            .bind(PgTimestamp::from(job.died_at()))
             .execute(self.db.writer())
             .await
             .map_err(AppError::internal)?;
@@ -312,7 +315,7 @@ impl DeadJobRepository for PgDeadJobRepository {
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         let deleted = sqlx::query("DELETE FROM jobs.dead_jobs WHERE id = $1 AND died_at = $2")
             .bind(job.id().as_uuid())
-            .bind(job.died_at())
+            .bind(PgTimestamp::from(job.died_at()))
             .execute(&mut *tx)
             .await
             .map_err(AppError::internal)?;
@@ -323,7 +326,7 @@ impl DeadJobRepository for PgDeadJobRepository {
 
     async fn delete_died_before(
         &self,
-        before: DateTime<Utc>,
+        before: Timestamp,
         kept: &[&str],
         limit: u32,
     ) -> Result<u64, AppError> {
@@ -340,7 +343,7 @@ impl DeadJobRepository for PgDeadJobRepository {
              ) \
              DELETE FROM jobs.dead_jobs USING old WHERE jobs.dead_jobs.id = old.id",
         )
-        .bind(before)
+        .bind(PgTimestamp::from(before))
         .bind(i64::from(limit))
         .bind(kept)
         .execute(self.db.writer())

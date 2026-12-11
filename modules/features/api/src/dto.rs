@@ -1,10 +1,10 @@
 //! The wire types, shared by REST and GraphQL so the two APIs stay identical.
 
 use async_graphql::{InputObject, SimpleObject};
-use chrono::{DateTime, Utc};
 use features_application::{FeatureView, RolloutView, UpdateFeatureInput};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use web::DateTime;
 
 /// A feature that is being released, and who it is on for.
 #[derive(Debug, Clone, Serialize, SimpleObject)]
@@ -17,7 +17,7 @@ pub struct FeatureDto {
     pub description: String,
     pub rollout: RolloutDto,
     /// When its rollout was last set. Null if it never was: it is off.
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<DateTime>,
     /// Who set it: a user's or a service account's id. Null if no one has,
     /// or if the system did.
     pub updated_by: Option<Uuid>,
@@ -68,7 +68,7 @@ impl From<FeatureView> for FeatureDto {
             name: feature.name,
             description: feature.description,
             rollout: feature.rollout.into(),
-            updated_at: feature.updated_at,
+            updated_at: feature.updated_at.map(Into::into),
             updated_by: feature.updated_by,
         }
     }

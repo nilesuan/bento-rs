@@ -6,9 +6,8 @@ use aws_sdk_sqs::{
     operation::delete_message::DeleteMessageError,
     types::{Message, MessageSystemAttributeName},
 };
-use chrono::{DateTime, TimeDelta, Utc};
 use jobs_domain::{ClaimedJob, JobQueue, Lease, QueuedJob};
-use kernel::{AppError, Clock};
+use kernel::{AppError, Clock, TimeDelta, Timestamp};
 use tokio::time::{Instant, timeout_at};
 
 use crate::{CLAIM_BUDGET, message::Body};
@@ -120,8 +119,8 @@ impl SqsJobQueue {
     async fn take(
         &self,
         message: &Message,
-        now: DateTime<Utc>,
-        lease_until: DateTime<Utc>,
+        now: Timestamp,
+        lease_until: Timestamp,
     ) -> Result<Option<ClaimedJob>, AppError> {
         let Some(receipt) = message.receipt_handle() else {
             return Ok(None);
@@ -167,8 +166,8 @@ impl JobQueue for SqsJobQueue {
 
     async fn claim(
         &self,
-        now: DateTime<Utc>,
-        lease_until: DateTime<Utc>,
+        now: Timestamp,
+        lease_until: Timestamp,
         limit: u32,
     ) -> Result<Vec<ClaimedJob>, AppError> {
         let mut claimed = Vec::new();
@@ -249,7 +248,7 @@ impl JobQueue for SqsJobQueue {
     async fn retry(
         &self,
         job: &ClaimedJob,
-        run_at: DateTime<Utc>,
+        run_at: Timestamp,
         error: &str,
     ) -> Result<(), AppError> {
         // Sent before the message is deleted: if this stops in between, the
@@ -261,8 +260,8 @@ impl JobQueue for SqsJobQueue {
     async fn pass_over(
         &self,
         job: &ClaimedJob,
-        run_at: DateTime<Utc>,
-        since: DateTime<Utc>,
+        run_at: Timestamp,
+        since: Timestamp,
     ) -> Result<(), AppError> {
         // A new message, which SQS counts from nothing, without the try
         // this claim counted. Sent first, as for a retry.

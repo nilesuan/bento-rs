@@ -67,14 +67,14 @@ pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
 
 #[cfg(test)]
 mod tests {
-    use chrono::DateTime;
+    use kernel::Timestamp;
 
     use super::*;
     use crate::QueuedJob;
 
     #[test]
     fn requests_about_a_dead_job_carry_its_kind() {
-        let at = DateTime::from_timestamp(0, 0).unwrap();
+        let at = Timestamp::from_timestamp(0, 0).unwrap();
         let job = QueuedJob::new(JobId::generate(), "files:DeleteContent", "{}", at, at, None);
         let dead = DeadJob::new(&job, 1, "gone", at);
 

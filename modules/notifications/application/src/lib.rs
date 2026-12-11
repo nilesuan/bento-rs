@@ -13,8 +13,7 @@ mod queue_email;
 
 use std::sync::Arc;
 
-use chrono::TimeDelta;
-use kernel::{Clock, UserEraser};
+use kernel::{Clock, TimeDelta, UserEraser};
 use notifications_domain::{EmailSender, NotificationRepository};
 
 pub use delete_old::DeleteOldNotifications;

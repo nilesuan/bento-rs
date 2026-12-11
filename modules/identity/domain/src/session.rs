@@ -1,4 +1,4 @@
-use chrono::{DateTime, TimeDelta, Utc};
+use kernel::{TimeDelta, Timestamp};
 use uuid::Uuid;
 
 use crate::TokenHash;
@@ -50,10 +50,10 @@ pub struct RefreshToken {
     hash: TokenHash,
     session_id: SessionId,
     user_id: Uuid,
-    issued_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-    used_at: Option<DateTime<Utc>>,
-    revoked_at: Option<DateTime<Utc>>,
+    issued_at: Timestamp,
+    expires_at: Timestamp,
+    used_at: Option<Timestamp>,
+    revoked_at: Option<Timestamp>,
 }
 
 impl RefreshToken {
@@ -61,7 +61,7 @@ impl RefreshToken {
         hash: TokenHash,
         session_id: SessionId,
         user_id: Uuid,
-        now: DateTime<Utc>,
+        now: Timestamp,
         lifetime: TimeDelta,
     ) -> Self {
         Self {
@@ -80,10 +80,10 @@ impl RefreshToken {
         hash: TokenHash,
         session_id: SessionId,
         user_id: Uuid,
-        issued_at: DateTime<Utc>,
-        expires_at: DateTime<Utc>,
-        used_at: Option<DateTime<Utc>>,
-        revoked_at: Option<DateTime<Utc>>,
+        issued_at: Timestamp,
+        expires_at: Timestamp,
+        used_at: Option<Timestamp>,
+        revoked_at: Option<Timestamp>,
     ) -> Self {
         Self {
             hash,
@@ -98,7 +98,7 @@ impl RefreshToken {
 
     /// Records that the token was exchanged. Returns `false`, changing
     /// nothing, if it was already used or revoked.
-    pub fn mark_used(&mut self, at: DateTime<Utc>) -> bool {
+    pub fn mark_used(&mut self, at: Timestamp) -> bool {
         if self.used_at.is_some() || self.revoked_at.is_some() {
             return false;
         }
@@ -107,11 +107,11 @@ impl RefreshToken {
     }
 
     /// Revokes the token. Keeps the first time if it happens again.
-    pub fn revoke(&mut self, at: DateTime<Utc>) {
+    pub fn revoke(&mut self, at: Timestamp) {
         self.revoked_at.get_or_insert(at);
     }
 
-    pub fn state(&self, now: DateTime<Utc>) -> RefreshTokenState {
+    pub fn state(&self, now: Timestamp) -> RefreshTokenState {
         if self.revoked_at.is_some() {
             RefreshTokenState::Revoked
         } else if self.used_at.is_some() {
@@ -135,19 +135,19 @@ impl RefreshToken {
         self.user_id
     }
 
-    pub fn issued_at(&self) -> DateTime<Utc> {
+    pub fn issued_at(&self) -> Timestamp {
         self.issued_at
     }
 
-    pub fn expires_at(&self) -> DateTime<Utc> {
+    pub fn expires_at(&self) -> Timestamp {
         self.expires_at
     }
 
-    pub fn used_at(&self) -> Option<DateTime<Utc>> {
+    pub fn used_at(&self) -> Option<Timestamp> {
         self.used_at
     }
 
-    pub fn revoked_at(&self) -> Option<DateTime<Utc>> {
+    pub fn revoked_at(&self) -> Option<Timestamp> {
         self.revoked_at
     }
 }

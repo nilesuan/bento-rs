@@ -9,8 +9,10 @@
 //! `cargo test -- --include-ignored`; CI does. `#[sqlx::test]` creates a
 //! fresh database for each test and applies this module's migrations.
 
-use chrono::{DateTime, TimeDelta, Utc};
-use kernel::{Actor, AppError, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeAndId};
+use kernel::{
+    Actor, AppError, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeAndId, TimeDelta,
+    Timestamp,
+};
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
 use users_domain::{
@@ -48,7 +50,7 @@ trait Store: UserRepository + ChangeLog {}
 impl<T: UserRepository + ChangeLog> Store for T {}
 
 /// The record of `by` deleting `user`, `at`.
-fn deleted_by(by: &Actor, user: &User, at: DateTime<Utc>) -> Change {
+fn deleted_by(by: &Actor, user: &User, at: Timestamp) -> Change {
     let id = user.id().as_uuid();
     Change::new(by, DELETE_USER, authorization::user(id), at).principal(id)
 }
@@ -60,7 +62,7 @@ async fn recorded(users: &dyn Store, filter: &ChangeFilter) -> Vec<Change> {
         .into_items()
 }
 
-fn user_at(email: &str, at: DateTime<Utc>) -> User {
+fn user_at(email: &str, at: Timestamp) -> User {
     User::register(
         Email::parse(email).expect("valid email"),
         UserName::parse("Ada Lovelace").expect("valid name"),
@@ -271,7 +273,7 @@ async fn pages_through_users_both_ways(users: &dyn UserRepository) {
 /// Postgres keeps time to the microsecond, so users registered within one
 /// are listed by id alone; in memory too, or the adapters would disagree.
 async fn users_registered_in_one_microsecond_are_listed_by_id(users: &dyn UserRepository) {
-    let at = DateTime::from_timestamp(1_800_000_000, 0).expect("a time");
+    let at = Timestamp::from_timestamp(1_800_000_000, 0).expect("a time");
     let user = |id: u128, nanos: i64| {
         User::restore(
             UserId::from_uuid(uuid::Uuid::from_u128(id)),

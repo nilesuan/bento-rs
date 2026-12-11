@@ -1,4 +1,4 @@
-use chrono::{DateTime, TimeDelta, Utc};
+use kernel::{TimeDelta, Timestamp};
 use uuid::Uuid;
 
 use crate::{IdentityError, SecretToken, TokenHash};
@@ -16,7 +16,7 @@ pub struct ServiceAccount {
     id: Uuid,
     name: String,
     description: String,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 impl ServiceAccount {
@@ -26,11 +26,7 @@ impl ServiceAccount {
     /// A new service account. Its name is 1 to 63 characters: a lowercase
     /// letter, then lowercase letters, digits, `-` and `_`, such as
     /// `billing-worker`. Names are unique.
-    pub fn create(
-        name: &str,
-        description: &str,
-        now: DateTime<Utc>,
-    ) -> Result<Self, IdentityError> {
+    pub fn create(name: &str, description: &str, now: Timestamp) -> Result<Self, IdentityError> {
         let mut chars = name.chars();
         let valid = chars.next().is_some_and(|c| c.is_ascii_lowercase())
             && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
@@ -55,7 +51,7 @@ impl ServiceAccount {
     }
 
     /// Rebuilds a stored service account.
-    pub fn restore(id: Uuid, name: String, description: String, created_at: DateTime<Utc>) -> Self {
+    pub fn restore(id: Uuid, name: String, description: String, created_at: Timestamp) -> Self {
         Self {
             id,
             name,
@@ -76,7 +72,7 @@ impl ServiceAccount {
         &self.description
     }
 
-    pub fn created_at(&self) -> DateTime<Utc> {
+    pub fn created_at(&self) -> Timestamp {
         self.created_at
     }
 }
@@ -95,10 +91,10 @@ pub struct ClientSecret {
     id: Uuid,
     service_account_id: Uuid,
     hash: TokenHash,
-    created_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-    last_used_at: Option<DateTime<Utc>>,
-    revoked_at: Option<DateTime<Utc>>,
+    created_at: Timestamp,
+    expires_at: Timestamp,
+    last_used_at: Option<Timestamp>,
+    revoked_at: Option<Timestamp>,
 }
 
 impl ClientSecret {
@@ -115,7 +111,7 @@ impl ClientSecret {
     pub fn issue(
         service_account_id: Uuid,
         lifetime_days: Option<u32>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(Self, SecretToken), IdentityError> {
         let days = lifetime_days.unwrap_or(Self::DEFAULT_LIFETIME_DAYS);
         if !(1..=Self::MAX_LIFETIME_DAYS).contains(&days) {
@@ -139,10 +135,10 @@ impl ClientSecret {
         id: Uuid,
         service_account_id: Uuid,
         hash: TokenHash,
-        created_at: DateTime<Utc>,
-        expires_at: DateTime<Utc>,
-        last_used_at: Option<DateTime<Utc>>,
-        revoked_at: Option<DateTime<Utc>>,
+        created_at: Timestamp,
+        expires_at: Timestamp,
+        last_used_at: Option<Timestamp>,
+        revoked_at: Option<Timestamp>,
     ) -> Self {
         Self {
             id,
@@ -157,26 +153,26 @@ impl ClientSecret {
 
     /// Whether it proves who its service account is at `now`: it is neither
     /// revoked nor expired.
-    pub fn works_at(&self, now: DateTime<Utc>) -> bool {
+    pub fn works_at(&self, now: Timestamp) -> bool {
         self.revoked_at.is_none() && now < self.expires_at
     }
 
     /// When it stops working, or stopped: when it expires, or when it was
     /// revoked, if that came first.
-    pub fn works_until(&self) -> DateTime<Utc> {
+    pub fn works_until(&self) -> Timestamp {
         self.revoked_at
             .map_or(self.expires_at, |revoked| revoked.min(self.expires_at))
     }
 
     /// Stops it working from `at`. Revoking it again changes nothing.
-    pub fn revoke(&mut self, at: DateTime<Utc>) {
+    pub fn revoke(&mut self, at: Timestamp) {
         self.revoked_at.get_or_insert(at);
     }
 
     /// Records that it was exchanged for an access token at `at`. Two
     /// exchanges that overlap may record out of order, so the latest time
     /// stays.
-    pub fn record_use(&mut self, at: DateTime<Utc>) {
+    pub fn record_use(&mut self, at: Timestamp) {
         if self.last_used_at.is_none_or(|last| last < at) {
             self.last_used_at = Some(at);
         }
@@ -194,19 +190,19 @@ impl ClientSecret {
         &self.hash
     }
 
-    pub fn created_at(&self) -> DateTime<Utc> {
+    pub fn created_at(&self) -> Timestamp {
         self.created_at
     }
 
-    pub fn expires_at(&self) -> DateTime<Utc> {
+    pub fn expires_at(&self) -> Timestamp {
         self.expires_at
     }
 
-    pub fn last_used_at(&self) -> Option<DateTime<Utc>> {
+    pub fn last_used_at(&self) -> Option<Timestamp> {
         self.last_used_at
     }
 
-    pub fn revoked_at(&self) -> Option<DateTime<Utc>> {
+    pub fn revoked_at(&self) -> Option<Timestamp> {
         self.revoked_at
     }
 }
@@ -215,10 +211,8 @@ impl ClientSecret {
 mod tests {
     use super::*;
 
-    fn now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-12-05T09:00:00Z")
-            .unwrap()
-            .to_utc()
+    fn now() -> Timestamp {
+        Timestamp::parse_from_rfc3339("2026-12-05T09:00:00Z").unwrap()
     }
 
     #[test]

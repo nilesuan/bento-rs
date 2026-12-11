@@ -4,11 +4,10 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use jobs_domain::{
     ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease, QueuedJob,
 };
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 use uuid::Uuid;
 
 /// [`JobQueue`] kept in memory, for tests and for running the server
@@ -46,12 +45,12 @@ impl JobQueue for InMemoryJobQueue {
 
     async fn claim(
         &self,
-        now: DateTime<Utc>,
-        lease_until: DateTime<Utc>,
+        now: Timestamp,
+        lease_until: Timestamp,
         limit: u32,
     ) -> Result<Vec<ClaimedJob>, AppError> {
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut due: Vec<(DateTime<Utc>, JobId)> = jobs
+        let mut due: Vec<(Timestamp, JobId)> = jobs
             .values()
             .filter(|entry| entry.job.run_at() <= now)
             .map(|entry| (entry.job.run_at(), entry.job.id()))
@@ -89,7 +88,7 @@ impl JobQueue for InMemoryJobQueue {
     async fn retry(
         &self,
         job: &ClaimedJob,
-        run_at: DateTime<Utc>,
+        run_at: Timestamp,
         error: &str,
     ) -> Result<(), AppError> {
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
@@ -106,8 +105,8 @@ impl JobQueue for InMemoryJobQueue {
     async fn pass_over(
         &self,
         job: &ClaimedJob,
-        run_at: DateTime<Utc>,
-        since: DateTime<Utc>,
+        run_at: Timestamp,
+        since: Timestamp,
     ) -> Result<(), AppError> {
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = jobs
@@ -138,10 +137,10 @@ fn holds(entry: &Entry, job: &ClaimedJob) -> bool {
 /// with `last_error`, and passed over since `passed_over_at`.
 fn with(
     job: &QueuedJob,
-    run_at: DateTime<Utc>,
+    run_at: Timestamp,
     attempts: u32,
     last_error: Option<&str>,
-    passed_over_at: Option<DateTime<Utc>>,
+    passed_over_at: Option<Timestamp>,
 ) -> QueuedJob {
     QueuedJob::restore(
         job.id(),
@@ -239,13 +238,13 @@ impl DeadJobRepository for InMemoryDeadJobRepository {
 
     async fn delete_died_before(
         &self,
-        before: DateTime<Utc>,
+        before: Timestamp,
         kept: &[&str],
         limit: u32,
     ) -> Result<u64, AppError> {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         let jobs = &mut state.jobs;
-        let mut old: Vec<(DateTime<Utc>, JobId)> = jobs
+        let mut old: Vec<(Timestamp, JobId)> = jobs
             .values()
             .filter(|job| job.died_at() < before && !kept.contains(&job.kind()))
             .map(|job| (job.died_at(), job.id()))

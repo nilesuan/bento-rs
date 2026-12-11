@@ -6,8 +6,8 @@
 use std::num::NonZeroU32;
 
 use axum::http::{HeaderName, Method, StatusCode, header};
-use chrono::TimeDelta;
 use identity_domain::Limit;
+use kernel::TimeDelta;
 use serde_json::{Value, json};
 
 use crate::support::{CLIENT_IP_HEADER, PASSWORD, TestApp, TestResponse};

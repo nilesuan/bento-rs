@@ -81,14 +81,13 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use chrono::DateTime;
-    use kernel::{Change, ErrorKind, FixedClock, Page, PageRequest};
+    use kernel::{Change, ErrorKind, FixedClock, Page, PageRequest, Timestamp};
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
 
     fn register_user() -> RegisterUser {
-        let now = DateTime::from_timestamp(1_767_225_600, 0).unwrap();
+        let now = Timestamp::from_timestamp(1_767_225_600, 0).unwrap();
         RegisterUser::new(
             Arc::new(InMemoryUserRepository::default()),
             Arc::new(FixedClock(now)),
@@ -231,7 +230,7 @@ mod tests {
     async fn two_registrations_racing_under_one_id_get_the_same_user() {
         for before_email_lookup in [false, true] {
             let id = Uuid::now_v7();
-            let now = DateTime::from_timestamp(1_767_225_600, 0).unwrap();
+            let now = Timestamp::from_timestamp(1_767_225_600, 0).unwrap();
             let winner = User::register_with_id(
                 UserId::from_uuid(id),
                 Email::parse("ada@example.com").unwrap(),

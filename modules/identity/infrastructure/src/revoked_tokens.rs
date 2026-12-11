@@ -10,9 +10,8 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::{DateTime, TimeDelta, Utc};
 use identity_domain::{RevokedTokens, SessionId};
-use kernel::AppError;
+use kernel::{AppError, TimeDelta, Timestamp};
 use platform::cache::RedisCache;
 use uuid::Uuid;
 
@@ -41,7 +40,7 @@ impl Entry {
 /// Whether a token issued at `issued_at` may be older than a list that
 /// began in the second `began` (since the epoch). `iat` has whole seconds,
 /// so a token of that very second may be older, and is refused too.
-fn predates(issued_at: DateTime<Utc>, began: i64) -> bool {
+fn predates(issued_at: Timestamp, began: i64) -> bool {
     issued_at.timestamp() <= began
 }
 
@@ -84,7 +83,7 @@ impl InMemoryRevokedTokens {
     /// A list that begins `now`, as a server's does when it starts: it
     /// refuses every token issued before, which a process before this one
     /// may have revoked.
-    pub fn starting_at(now: DateTime<Utc>) -> Self {
+    pub fn starting_at(now: Timestamp) -> Self {
         Self {
             entries: Arc::default(),
             began: now.timestamp(),
@@ -120,7 +119,7 @@ impl RevokedTokens for InMemoryRevokedTokens {
         &self,
         principal: Uuid,
         session: Option<SessionId>,
-        issued_at: DateTime<Utc>,
+        issued_at: Timestamp,
     ) -> Result<bool, AppError> {
         let now = Instant::now();
         let kept = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -195,7 +194,7 @@ impl RedisRevokedTokens {
     async fn begin(&self) -> Result<i64, AppError> {
         let mut set = redis::cmd("SET");
         set.arg(self.began_key())
-            .arg(Utc::now().timestamp())
+            .arg(Timestamp::now().timestamp())
             .arg("NX");
         let written: Option<String> = self.server.command(set).await?;
         if written.is_some() {
@@ -234,7 +233,7 @@ impl RevokedTokens for RedisRevokedTokens {
         &self,
         principal: Uuid,
         session: Option<SessionId>,
-        issued_at: DateTime<Utc>,
+        issued_at: Timestamp,
     ) -> Result<bool, AppError> {
         // One command: when the list began, and the token's entries.
         let mut command = redis::cmd("MGET");

@@ -3,13 +3,13 @@
 //! `Debug`, so they cannot end up in a log.
 
 use async_graphql::{InputObject, SimpleObject};
-use chrono::{DateTime, Utc};
 use identity_application::{
     ClientSecretView, NewClientSecret, ResetPasswordInput, ServiceAccountView, Session,
     SignInInput, SignUpInput,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use web::DateTime;
 
 /// Body of `POST /api/v1/auth/sign-up`, input of the `signUp` mutation.
 #[derive(Clone, Deserialize, InputObject)]
@@ -135,7 +135,7 @@ pub struct ServiceAccountDto {
     pub id: Uuid,
     pub name: String,
     pub description: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: DateTime,
 }
 
 impl From<ServiceAccountView> for ServiceAccountDto {
@@ -144,7 +144,7 @@ impl From<ServiceAccountView> for ServiceAccountDto {
             id: account.id,
             name: account.name,
             description: account.description,
-            created_at: account.created_at,
+            created_at: account.created_at.into(),
         }
     }
 }
@@ -171,20 +171,20 @@ pub struct CreateServiceAccountRequest {
 #[graphql(name = "ClientSecret")]
 pub struct ClientSecretDto {
     pub id: Uuid,
-    pub created_at: DateTime<Utc>,
+    pub created_at: DateTime,
     /// It stops working then: create the next one before.
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: DateTime,
     /// When it was last exchanged for an access token.
-    pub last_used_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime>,
 }
 
 impl From<ClientSecretView> for ClientSecretDto {
     fn from(secret: ClientSecretView) -> Self {
         Self {
             id: secret.id,
-            created_at: secret.created_at,
-            expires_at: secret.expires_at,
-            last_used_at: secret.last_used_at,
+            created_at: secret.created_at.into(),
+            expires_at: secret.expires_at.into(),
+            last_used_at: secret.last_used_at.map(DateTime::from),
         }
     }
 }
@@ -202,8 +202,8 @@ pub struct NewClientSecretDto {
     pub client_id: Uuid,
     /// The OAuth client secret. Keep it in a secret store.
     pub client_secret: String,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime,
+    pub expires_at: DateTime,
 }
 
 impl From<NewClientSecret> for NewClientSecretDto {
@@ -212,8 +212,8 @@ impl From<NewClientSecret> for NewClientSecretDto {
             id: new.secret.id,
             client_id: new.service_account_id,
             client_secret: new.value,
-            created_at: new.secret.created_at,
-            expires_at: new.secret.expires_at,
+            created_at: new.secret.created_at.into(),
+            expires_at: new.secret.expires_at.into(),
         }
     }
 }

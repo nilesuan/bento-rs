@@ -2,10 +2,9 @@
 //! retention period has passed, and not before (ADR 0039).
 
 use axum::http::StatusCode;
-use chrono::TimeDelta;
 use files_domain::jobs::{DELETE_CONTENT, ERASE_OWNER_FILES};
 use identity_application::DeletedTokens;
-use kernel::NewJob;
+use kernel::{NewJob, TimeDelta};
 use serde_json::json;
 use server::Swept;
 use users_domain::jobs::ERASE_USER_DATA;

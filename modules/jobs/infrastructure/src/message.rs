@@ -2,8 +2,8 @@
 //! body of an SQS or a RabbitMQ message, in JSON. A message cannot change
 //! once sent, so giving a job back sends a new one.
 
-use chrono::{DateTime, Utc};
 use jobs_domain::{JobId, QueuedJob};
+use kernel::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -14,11 +14,11 @@ pub(crate) struct Body {
     id: Uuid,
     kind: String,
     payload: String,
-    pub(crate) run_at: DateTime<Utc>,
+    pub(crate) run_at: Timestamp,
     /// The tries made before the message was sent. The broker counts those
     /// since.
     tries: u32,
-    enqueued_at: DateTime<Utc>,
+    enqueued_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -26,12 +26,12 @@ pub(crate) struct Body {
     /// Absent from the messages of a release that does not pass jobs over,
     /// and ignored by one: serde skips a field it does not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    passed_over_at: Option<DateTime<Utc>>,
+    passed_over_at: Option<Timestamp>,
 }
 
 impl Body {
     /// `job`, due at `run_at` after the tries it has had.
-    pub(crate) fn of(job: &QueuedJob, run_at: DateTime<Utc>, last_error: Option<&str>) -> Self {
+    pub(crate) fn of(job: &QueuedJob, run_at: Timestamp, last_error: Option<&str>) -> Self {
         Self {
             id: job.id().as_uuid(),
             kind: job.kind().to_owned(),
@@ -48,7 +48,7 @@ impl Body {
     /// `job` after a try that failed with `error`, due again at `run_at`.
     /// A worker that knows its kind has tried it, so it is no longer passed
     /// over.
-    pub(crate) fn retried(job: &QueuedJob, run_at: DateTime<Utc>, error: &str) -> Self {
+    pub(crate) fn retried(job: &QueuedJob, run_at: Timestamp, error: &str) -> Self {
         Self {
             passed_over_at: None,
             ..Self::of(job, run_at, Some(error))
@@ -58,11 +58,7 @@ impl Body {
     /// `job`, which a worker that does not know its kind has claimed and
     /// passes over, due again at `run_at`: without the try the claim
     /// counted, and passed over since `since`.
-    pub(crate) fn passed_over(
-        job: &QueuedJob,
-        run_at: DateTime<Utc>,
-        since: DateTime<Utc>,
-    ) -> Self {
+    pub(crate) fn passed_over(job: &QueuedJob, run_at: Timestamp, since: Timestamp) -> Self {
         Self {
             tries: job.attempts().saturating_sub(1),
             passed_over_at: Some(since),
@@ -85,7 +81,7 @@ impl Body {
     /// The job, claimed until `lease_until`, after the tries its message
     /// holds and the `tries_since` that the broker counted, this one
     /// included.
-    pub(crate) fn into_job(self, lease_until: DateTime<Utc>, tries_since: u32) -> QueuedJob {
+    pub(crate) fn into_job(self, lease_until: Timestamp, tries_since: u32) -> QueuedJob {
         QueuedJob::restore(
             JobId::from_uuid(self.id),
             self.kind,
@@ -102,11 +98,13 @@ impl Body {
 
 #[cfg(test)]
 mod tests {
+    use kernel::TimeDelta;
+
     use super::*;
 
     #[test]
     fn a_message_holds_the_job_and_its_tries() {
-        let enqueued = DateTime::UNIX_EPOCH;
+        let enqueued = Timestamp::UNIX_EPOCH;
         let job = QueuedJob::restore(
             JobId::from_uuid(Uuid::nil()),
             "files:DeleteContent".to_owned(),
@@ -126,7 +124,7 @@ mod tests {
             r#"{"id":"00000000-0000-0000-0000-000000000000","kind":"files:DeleteContent","payload":"{\"key\":\"files/1\"}","runAt":"1970-01-01T00:00:00Z","tries":3,"enqueuedAt":"1970-01-01T00:00:00Z","lastError":"down"}"#
         );
         let read: Body = serde_json::from_str(&text).unwrap();
-        let lease_until = enqueued + chrono::TimeDelta::minutes(2);
+        let lease_until = enqueued + TimeDelta::minutes(2);
         let claimed = read.into_job(lease_until, 2);
         assert_eq!(
             (
@@ -145,7 +143,7 @@ mod tests {
         // A message waits in the broker while a deploy runs, so a new time
         // type writes the same text, and reads what this one wrote: 0, 3, 6
         // or 9 digits, the fewest that hold the time (#114).
-        let at = |nanos| DateTime::from_timestamp(1_796_809_691, nanos).unwrap();
+        let at = |nanos| Timestamp::from_timestamp(1_796_809_691, nanos).unwrap();
         let job = QueuedJob::restore(
             JobId::from_uuid(Uuid::nil()),
             "files:DeleteContent".to_owned(),
@@ -187,7 +185,7 @@ mod tests {
 
     #[test]
     fn a_job_sent_again_keeps_the_tries_the_broker_counted() {
-        let at = DateTime::UNIX_EPOCH;
+        let at = Timestamp::UNIX_EPOCH;
         let job = QueuedJob::restore(
             JobId::from_uuid(Uuid::nil()),
             "files:DeleteContent".to_owned(),
@@ -211,8 +209,8 @@ mod tests {
 
     #[test]
     fn a_job_passed_over_is_sent_without_the_try_of_its_claim() {
-        let at = DateTime::UNIX_EPOCH;
-        let since = at + chrono::TimeDelta::seconds(30);
+        let at = Timestamp::UNIX_EPOCH;
+        let since = at + TimeDelta::seconds(30);
         let claimed = QueuedJob::restore(
             JobId::from_uuid(Uuid::nil()),
             "files:DeleteContent".to_owned(),
@@ -249,7 +247,7 @@ mod tests {
         let read: Body = serde_json::from_str(text).unwrap();
 
         assert_eq!(
-            read.into_job(DateTime::UNIX_EPOCH, 1).passed_over_at(),
+            read.into_job(Timestamp::UNIX_EPOCH, 1).passed_over_at(),
             None
         );
     }

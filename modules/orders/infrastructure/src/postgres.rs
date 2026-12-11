@@ -1,8 +1,7 @@
 use async_trait::async_trait;
-use chrono::{DateTime, SubsecRound, Utc};
-use kernel::{AppError, Page, PageRequest, TimeAndId};
+use kernel::{AppError, Page, PageRequest, TimeAndId, Timestamp};
 use orders_domain::{CustomerId, Order, OrderError, OrderId, OrderRepository, OrderStatus};
-use platform::database::{Database, push_page};
+use platform::database::{Database, PgTimestamp, push_page};
 use sqlx::QueryBuilder;
 use uuid::Uuid;
 
@@ -24,8 +23,9 @@ struct OrderRow {
     customer_id: Uuid,
     total_cents: i64,
     status: String,
-    placed_at: DateTime<Utc>,
-    cancelled_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "PgTimestamp")]
+    placed_at: Timestamp,
+    cancelled_at: Option<PgTimestamp>,
 }
 
 impl OrderRow {
@@ -46,7 +46,7 @@ impl OrderRow {
             self.total_cents,
             status,
             self.placed_at,
-            self.cancelled_at,
+            self.cancelled_at.map(Timestamp::from),
         ))
     }
 }
@@ -71,8 +71,8 @@ impl OrderRepository for PgOrderRepository {
         .bind(order.customer_id().as_uuid())
         .bind(order.total_cents())
         .bind(status_column(order.status()))
-        .bind(order.placed_at())
-        .bind(order.cancelled_at())
+        .bind(PgTimestamp::from(order.placed_at()))
+        .bind(order.cancelled_at().map(PgTimestamp::from))
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
@@ -88,7 +88,7 @@ impl OrderRepository for PgOrderRepository {
         )
         .bind(order.id().as_uuid())
         .bind(status_column(order.status()))
-        .bind(order.cancelled_at())
+        .bind(order.cancelled_at().map(PgTimestamp::from))
         .bind(status_column(read))
         .execute(self.db.writer())
         .await

@@ -9,8 +9,7 @@ use access_domain::{
     RoleName, RoleRepository,
 };
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 use uuid::Uuid;
 
 use crate::postgres::member_sort_key;
@@ -38,7 +37,7 @@ struct State {
     group_roles: BTreeSet<(GroupName, RoleName)>,
     group_policies: BTreeSet<(GroupName, PolicyName)>,
     /// When each member was added to each group.
-    members: BTreeMap<(GroupName, Uuid), DateTime<Utc>>,
+    members: BTreeMap<(GroupName, Uuid), Timestamp>,
     principal_policies: BTreeSet<(Uuid, PolicyName)>,
     /// The record of every change, in the order made.
     changes: Vec<Change>,

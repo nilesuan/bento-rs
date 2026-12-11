@@ -15,7 +15,6 @@ dependencies = [
  "access-application",
  "async-graphql",
  "axum",
- "chrono",
  "kernel",
  "serde",
  "serde_json",
@@ -31,7 +30,6 @@ dependencies = [
  "access-domain",
  "access-infrastructure",
  "async-trait",
- "chrono",
  "kernel",
  "serde_json",
  "tokio",
@@ -52,7 +50,6 @@ name = "access-domain"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "kernel",
  "serde_json",
  "sha2 0.11.3",
@@ -66,7 +63,6 @@ version = "0.1.0"
 dependencies = [
  "access-domain",
  "async-trait",
- "chrono",
  "kernel",
  "platform",
  "serde_json",
@@ -329,7 +325,6 @@ dependencies = [
  "asynk-strim",
  "base64 0.22.1",
  "bytes",
- "chrono",
  "fnv",
  "futures-util",
  "handlebars",
@@ -510,7 +505,6 @@ name = "audit-application"
 version = "0.1.0"
 dependencies = [
  "audit-domain",
- "chrono",
  "kernel",
  "tokio",
  "uuid",
@@ -1866,7 +1860,6 @@ version = "0.1.0"
 dependencies = [
  "async-graphql",
  "axum",
- "chrono",
  "features-application",
  "serde",
  "uuid",
@@ -1878,7 +1871,6 @@ name = "features-application"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "features-domain",
  "features-infrastructure",
  "kernel",
@@ -1892,7 +1884,6 @@ name = "features-domain"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "kernel",
  "sha2 0.11.3",
  "thiserror",
@@ -1904,7 +1895,6 @@ name = "features-infrastructure"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "features-domain",
  "kernel",
  "platform",
@@ -1935,7 +1925,6 @@ version = "0.1.0"
 dependencies = [
  "async-graphql",
  "axum",
- "chrono",
  "files-application",
  "kernel",
  "serde",
@@ -1949,7 +1938,6 @@ name = "files-application"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "files-domain",
  "files-infrastructure",
  "kernel",
@@ -1964,7 +1952,6 @@ name = "files-domain"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "kernel",
  "thiserror",
  "uuid",
@@ -1975,7 +1962,6 @@ name = "files-infrastructure"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "files-domain",
  "kernel",
  "object_store",
@@ -2664,7 +2650,6 @@ dependencies = [
  "async-graphql",
  "axum",
  "base64 0.22.1",
- "chrono",
  "identity-application",
  "kernel",
  "serde",
@@ -2680,7 +2665,6 @@ name = "identity-application"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "identity-contracts",
  "identity-domain",
  "identity-infrastructure",
@@ -2705,7 +2689,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
- "chrono",
  "getrandom 0.4.3",
  "hmac 0.13.0",
  "kernel",
@@ -2721,7 +2704,6 @@ dependencies = [
  "argon2",
  "async-trait",
  "base64 0.22.1",
- "chrono",
  "getrandom 0.4.3",
  "identity-domain",
  "jsonwebtoken",
@@ -2873,7 +2855,6 @@ version = "0.1.0"
 dependencies = [
  "async-graphql",
  "axum",
- "chrono",
  "jobs-application",
  "kernel",
  "serde",
@@ -2887,7 +2868,6 @@ name = "jobs-application"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "jobs-domain",
  "jobs-infrastructure",
  "kernel",
@@ -2901,7 +2881,6 @@ name = "jobs-domain"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "kernel",
  "thiserror",
  "uuid",
@@ -2914,7 +2893,6 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-sdk-sqs",
- "chrono",
  "jobs-domain",
  "kernel",
  "lapin",
@@ -2975,7 +2953,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
- "chrono",
  "serde",
  "serde_json",
  "time",
@@ -3250,7 +3227,6 @@ name = "notifications-application"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "kernel",
  "notifications-contracts",
  "notifications-domain",
@@ -3274,7 +3250,6 @@ name = "notifications-domain"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "kernel",
  "thiserror",
  "uuid",
@@ -3288,7 +3263,6 @@ dependencies = [
  "aws-config",
  "aws-sdk-sesv2",
  "base64 0.22.1",
- "chrono",
  "kernel",
  "lettre",
  "notifications-domain",
@@ -3701,7 +3675,6 @@ version = "0.1.0"
 dependencies = [
  "async-graphql",
  "axum",
- "chrono",
  "kernel",
  "orders-application",
  "serde",
@@ -3715,7 +3688,6 @@ name = "orders-application"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "kernel",
  "orders-domain",
  "orders-infrastructure",
@@ -3728,7 +3700,6 @@ name = "orders-domain"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "kernel",
  "thiserror",
  "uuid",
@@ -3739,7 +3710,6 @@ name = "orders-infrastructure"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "kernel",
  "orders-domain",
  "platform",
@@ -4961,7 +4931,6 @@ dependencies = [
  "audit-domain",
  "axum",
  "base64 0.22.1",
- "chrono",
  "dotenvy",
  "features-api",
  "features-application",
@@ -5195,7 +5164,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "cfg-if",
- "chrono",
  "crc",
  "crossbeam-queue",
  "either",
@@ -5274,7 +5242,6 @@ dependencies = [
  "bitflags",
  "byteorder",
  "bytes",
- "chrono",
  "crc",
  "digest 0.11.3",
  "dotenvy",
@@ -5304,7 +5271,6 @@ dependencies = [
  "base64 0.22.1",
  "bitflags",
  "byteorder",
- "chrono",
  "crc",
  "dotenvy",
  "etcetera",
@@ -5339,7 +5305,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88b6b78a34ddcb1db4046d462db8f79cee811019d7297b99fca8fac5de26672e"
 dependencies = [
  "atoi",
- "chrono",
  "flume",
  "form_urlencoded",
  "futures-channel",
@@ -6045,7 +6010,6 @@ version = "0.1.0"
 dependencies = [
  "async-graphql",
  "axum",
- "chrono",
  "kernel",
  "serde",
  "users-application",
@@ -6058,7 +6022,6 @@ name = "users-application"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "kernel",
  "serde",
  "tokio",
@@ -6083,7 +6046,6 @@ name = "users-domain"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "kernel",
  "thiserror",
  "uuid",
@@ -6094,7 +6056,6 @@ name = "users-infrastructure"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "kernel",
  "platform",
  "sqlx",
@@ -6268,7 +6229,6 @@ version = "0.1.0"
 dependencies = [
  "async-graphql",
  "axum",
- "chrono",
  "kernel",
  "serde",
  "serde_json",

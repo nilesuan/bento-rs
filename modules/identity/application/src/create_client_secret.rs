@@ -60,7 +60,7 @@ impl CreateClientSecret {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
+    use kernel::TimeDelta;
     use uuid::Uuid;
 
     use crate::testing::Harness;

@@ -1,6 +1,6 @@
 use std::fmt;
 
-use chrono::{DateTime, Utc};
+use kernel::Timestamp;
 use uuid::Uuid;
 
 use crate::{AccessError, GroupId, PolicyName, RoleName, policy::check_description};
@@ -117,7 +117,7 @@ impl Group {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Member {
     pub principal_id: Uuid,
-    pub added_at: DateTime<Utc>,
+    pub added_at: Timestamp,
 }
 
 #[cfg(test)]

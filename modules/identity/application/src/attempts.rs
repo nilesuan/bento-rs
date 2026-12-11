@@ -146,9 +146,8 @@ mod tests {
     };
 
     use async_trait::async_trait;
-    use chrono::TimeDelta;
     use identity_domain::AttemptKey;
-    use kernel::ErrorKind;
+    use kernel::{ErrorKind, TimeDelta};
 
     use super::*;
 

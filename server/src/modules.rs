@@ -8,7 +8,6 @@ use access_domain::{
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
 use anyhow::Context;
 use audit_application::{AuditUseCases, ChangeSources};
-use chrono::TimeDelta;
 use features_application::FeaturesUseCases;
 use features_domain::{ChangeLog as FeatureChangeLog, FeatureCatalog, FeatureStore};
 use features_infrastructure::{InMemoryFeatureStore, PgFeatureStore};
@@ -36,7 +35,7 @@ use identity_infrastructure::{
 use jobs_application::JobsUseCases;
 use jobs_domain::{ChangeLog as JobChangeLog, DeadJobRepository, JobCatalog, JobQueue};
 use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue, PgDeadJobRepository};
-use kernel::{Clock, FeatureFlags, Jobs};
+use kernel::{Clock, FeatureFlags, Jobs, TimeDelta};
 use notifications_application::{NotificationsUseCases, NotifierService};
 use notifications_contracts::Notifier;
 use notifications_domain::{EmailSender, NotificationRepository};
@@ -938,7 +937,7 @@ mod tests {
                 r#"{{"userId":"{id}","email":"ada@example.com","deletedAt":"2026-01-01T00:00:00Z"}}"#
             ),
             1,
-            chrono::Utc::now(),
+            kernel::Timestamp::now(),
         );
         tokio::time::timeout(Duration::from_secs(2), handler.handle(&job))
             .await

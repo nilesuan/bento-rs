@@ -87,8 +87,7 @@ mod tests {
     };
 
     use async_trait::async_trait;
-    use chrono::{DateTime, TimeDelta, Utc};
-    use kernel::{FixedClock, Page, PageRequest, testing::FakeAuthorizer};
+    use kernel::{FixedClock, Page, PageRequest, TimeDelta, Timestamp, testing::FakeAuthorizer};
     use orders_domain::{CustomerId, Order, OrderStatus};
     use orders_infrastructure::InMemoryOrderRepository;
     use tokio::{sync::Barrier, task::JoinSet, time::timeout};
@@ -157,7 +156,7 @@ mod tests {
     }
 
     /// When another request cancelled the order, a minute before the clock.
-    fn others_time() -> DateTime<Utc> {
+    fn others_time() -> Timestamp {
         clock().0 - TimeDelta::minutes(1)
     }
 

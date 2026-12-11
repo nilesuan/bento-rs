@@ -6,8 +6,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::TimeDelta;
-use kernel::{AppError, Clock};
+use kernel::{AppError, Clock, TimeDelta};
 use notifications_domain::{
     EmailSender, Message, Notification, NotificationRepository, NotificationStatus,
 };
@@ -243,7 +242,7 @@ impl DeliverDueNotifications {
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
-    use kernel::SystemClock;
+    use kernel::{SystemClock, Timestamp};
     use notifications_domain::{DeliveryError, Email};
     use notifications_infrastructure::{InMemoryMailbox, InMemoryNotificationRepository};
 
@@ -254,11 +253,7 @@ mod tests {
         queue_at(outbox, to, SystemClock.now()).await;
     }
 
-    async fn queue_at(
-        outbox: &Arc<InMemoryNotificationRepository>,
-        to: &str,
-        at: chrono::DateTime<chrono::Utc>,
-    ) {
+    async fn queue_at(outbox: &Arc<InMemoryNotificationRepository>, to: &str, at: Timestamp) {
         QueueEmail::new(outbox.clone(), Arc::new(kernel::FixedClock(at)))
             .execute(QueueEmailInput {
                 account_id: None,
@@ -422,7 +417,7 @@ mod tests {
     async fn assert_batch_does_not_send(elapsed: TimeDelta) {
         struct DelayedClaimClock(std::sync::atomic::AtomicBool, TimeDelta);
         impl Clock for DelayedClaimClock {
-            fn now(&self) -> chrono::DateTime<chrono::Utc> {
+            fn now(&self) -> Timestamp {
                 let after_claim = self.0.swap(true, std::sync::atomic::Ordering::SeqCst);
                 SystemClock.now()
                     + if after_claim {
@@ -550,8 +545,8 @@ mod tests {
 
         async fn claim_due(
             &self,
-            _: chrono::DateTime<chrono::Utc>,
-            _: chrono::DateTime<chrono::Utc>,
+            _: Timestamp,
+            _: Timestamp,
             _: u32,
         ) -> Result<Vec<Notification>, AppError> {
             Err(AppError::internal("the outbox cannot be reached"))
@@ -560,8 +555,8 @@ mod tests {
         async fn update(
             &self,
             _: &Notification,
-            _: chrono::DateTime<chrono::Utc>,
-            _: chrono::DateTime<chrono::Utc>,
+            _: Timestamp,
+            _: Timestamp,
         ) -> Result<bool, AppError> {
             Err(AppError::internal("the outbox cannot be reached"))
         }
@@ -569,8 +564,8 @@ mod tests {
         async fn hold_claimed(
             &self,
             _: notifications_domain::NotificationId,
-            _: chrono::DateTime<chrono::Utc>,
-            _: chrono::DateTime<chrono::Utc>,
+            _: Timestamp,
+            _: Timestamp,
         ) -> Result<Option<notifications_domain::DeliveryHold>, AppError> {
             Err(AppError::internal("the outbox cannot be reached"))
         }
@@ -579,16 +574,12 @@ mod tests {
             &self,
             _: uuid::Uuid,
             _: &str,
-            _: chrono::DateTime<chrono::Utc>,
+            _: Timestamp,
         ) -> Result<u64, AppError> {
             Err(AppError::internal("the outbox cannot be reached"))
         }
 
-        async fn delete_settled(
-            &self,
-            _: chrono::DateTime<chrono::Utc>,
-            _: u32,
-        ) -> Result<u64, AppError> {
+        async fn delete_settled(&self, _: Timestamp, _: u32) -> Result<u64, AppError> {
             Err(AppError::internal("the outbox cannot be reached"))
         }
     }
@@ -626,8 +617,8 @@ mod tests {
 
         async fn claim_due(
             &self,
-            now: chrono::DateTime<chrono::Utc>,
-            lease_until: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
+            lease_until: Timestamp,
             limit: u32,
         ) -> Result<Vec<Notification>, AppError> {
             self.outbox.claim_due(now, lease_until, limit).await
@@ -636,8 +627,8 @@ mod tests {
         async fn update(
             &self,
             notification: &Notification,
-            lease_until: chrono::DateTime<chrono::Utc>,
-            now: chrono::DateTime<chrono::Utc>,
+            lease_until: Timestamp,
+            now: Timestamp,
         ) -> Result<bool, AppError> {
             let update = self
                 .updates
@@ -656,8 +647,8 @@ mod tests {
         async fn hold_claimed(
             &self,
             id: notifications_domain::NotificationId,
-            lease_until: chrono::DateTime<chrono::Utc>,
-            now: chrono::DateTime<chrono::Utc>,
+            lease_until: Timestamp,
+            now: Timestamp,
         ) -> Result<Option<notifications_domain::DeliveryHold>, AppError> {
             self.outbox.hold_claimed(id, lease_until, now).await
         }
@@ -666,18 +657,14 @@ mod tests {
             &self,
             account_id: uuid::Uuid,
             address: &str,
-            until: chrono::DateTime<chrono::Utc>,
+            until: Timestamp,
         ) -> Result<u64, AppError> {
             self.outbox
                 .delete_addressed_to(account_id, address, until)
                 .await
         }
 
-        async fn delete_settled(
-            &self,
-            before: chrono::DateTime<chrono::Utc>,
-            limit: u32,
-        ) -> Result<u64, AppError> {
+        async fn delete_settled(&self, before: Timestamp, limit: u32) -> Result<u64, AppError> {
             self.outbox.delete_settled(before, limit).await
         }
     }

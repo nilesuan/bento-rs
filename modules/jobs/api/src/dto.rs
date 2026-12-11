@@ -1,11 +1,11 @@
 //! The wire types, shared by REST and GraphQL so the two APIs stay identical.
 
 use async_graphql::{Json as JsonScalar, SimpleObject};
-use chrono::{DateTime, Utc};
 use jobs_application::DeadJobView;
 use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
+use web::DateTime;
 
 /// A job that died: it could never succeed, or it ran out of tries. Retry
 /// it once what killed it is fixed, or delete it.
@@ -20,8 +20,8 @@ pub struct DeadJobDto {
     pub payload: JsonScalar<Value>,
     /// How many times it was tried.
     pub attempts: u32,
-    pub enqueued_at: DateTime<Utc>,
-    pub died_at: DateTime<Utc>,
+    pub enqueued_at: DateTime,
+    pub died_at: DateTime,
     /// Why it died: the error of its last try, with its causes.
     pub error: String,
 }
@@ -36,8 +36,8 @@ impl From<DeadJobView> for DeadJobDto {
                 serde_json::from_str(&job.payload).unwrap_or_else(|_| Value::String(job.payload)),
             ),
             attempts: job.attempts,
-            enqueued_at: job.enqueued_at,
-            died_at: job.died_at,
+            enqueued_at: job.enqueued_at.into(),
+            died_at: job.died_at.into(),
             error: job.error,
         }
     }

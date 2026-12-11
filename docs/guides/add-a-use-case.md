@@ -126,7 +126,7 @@ async fn update(&self, _: &User, _: Option<&Change>) -> Result<(), AppError> {
 
 ```rust
 /// The record of `by` renaming `user`, `at`.
-fn renamed_by(by: &Actor, user: &User, at: DateTime<Utc>) -> Change {
+fn renamed_by(by: &Actor, user: &User, at: Timestamp) -> Change {
     let id = user.id().as_uuid();
     Change::new(by, UPDATE_USER, authorization::user(id), at).principal(id)
 }

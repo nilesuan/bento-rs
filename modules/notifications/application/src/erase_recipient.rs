@@ -39,8 +39,7 @@ impl UserEraser for EraseRecipient {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, TimeDelta, Utc};
-    use kernel::{Clock, FixedClock, SystemClock};
+    use kernel::{Clock, FixedClock, SystemClock, TimeDelta, Timestamp};
     use notifications_domain::Message;
     use notifications_infrastructure::InMemoryNotificationRepository;
     use uuid::Uuid;
@@ -52,7 +51,7 @@ mod tests {
         outbox: &Arc<InMemoryNotificationRepository>,
         account: Option<Uuid>,
         to: &str,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) {
         QueueEmail::new(outbox.clone(), Arc::new(FixedClock(at)))
             .execute(QueueEmailInput {
@@ -65,7 +64,7 @@ mod tests {
             .unwrap();
     }
 
-    fn left(outbox: &InMemoryNotificationRepository) -> Vec<(Option<Uuid>, String, DateTime<Utc>)> {
+    fn left(outbox: &InMemoryNotificationRepository) -> Vec<(Option<Uuid>, String, Timestamp)> {
         outbox
             .all()
             .iter()

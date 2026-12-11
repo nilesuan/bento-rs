@@ -5,7 +5,7 @@
 //! in gets an account here the first time they call, which other modules
 //! know them by, linked to their [`ExternalIdentity`].
 
-use chrono::{DateTime, Utc};
+use kernel::Timestamp;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -55,7 +55,7 @@ pub struct ExternalClaims {
     /// nor no is `Some(false)`.
     pub email_verified: Option<bool>,
     pub name: Option<String>,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 #[cfg(test)]

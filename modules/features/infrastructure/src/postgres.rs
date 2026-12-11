@@ -1,8 +1,7 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use features_domain::{ChangeLog, FeatureState, FeatureStore, Rollout};
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
-use platform::database::{Database, list_changes, record_change};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
+use platform::database::{Database, PgTimestamp, list_changes, record_change};
 use uuid::Uuid;
 
 /// The module's records of changes (ADR 0049).
@@ -39,7 +38,8 @@ struct RolloutRow {
     everyone: bool,
     percent: i16,
     users: Vec<Uuid>,
-    updated_at: DateTime<Utc>,
+    #[sqlx(try_from = "PgTimestamp")]
+    updated_at: Timestamp,
     updated_by: Option<Uuid>,
 }
 
@@ -107,7 +107,7 @@ impl FeatureStore for PgFeatureStore {
         .bind(state.rollout.everyone())
         .bind(i16::from(state.rollout.percent()))
         .bind(users)
-        .bind(state.updated_at)
+        .bind(PgTimestamp::from(state.updated_at))
         .bind(state.updated_by)
         // The row's key, made with its first rollout and kept after
         // (ADR 0028): a rollout is found by its feature.
@@ -120,14 +120,14 @@ impl FeatureStore for PgFeatureStore {
         Ok(())
     }
 
-    async fn forget_user(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError> {
+    async fn forget_user(&self, user_id: Uuid, at: Timestamp) -> Result<(), AppError> {
         sqlx::query(
             "UPDATE features.rollouts \
              SET users = array_remove(users, $1), updated_at = $2, updated_by = NULL \
              WHERE $1 = ANY (users)",
         )
         .bind(user_id)
-        .bind(at)
+        .bind(PgTimestamp::from(at))
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;

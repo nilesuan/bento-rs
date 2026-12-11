@@ -2,10 +2,10 @@
 //! GraphQL (async-graphql, camelCase fields) so the two APIs stay identical.
 
 use async_graphql::SimpleObject;
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use users_application::UserView;
 use uuid::Uuid;
+use web::DateTime;
 
 /// A registered user.
 #[derive(Debug, Clone, Serialize, SimpleObject)]
@@ -15,7 +15,7 @@ pub struct UserDto {
     pub id: Uuid,
     pub email: String,
     pub name: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: DateTime,
 }
 
 impl From<UserView> for UserDto {
@@ -24,7 +24,7 @@ impl From<UserView> for UserDto {
             id: user.id,
             email: user.email,
             name: user.name,
-            created_at: user.created_at,
+            created_at: user.created_at.into(),
         }
     }
 }

@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
-use chrono::TimeDelta;
 use identity_domain::{ClientSecretRepository, OneTimeTokenRepository, RefreshTokenRepository};
-use kernel::{AppError, Clock};
+use kernel::{AppError, Clock, TimeDelta};
 
 use crate::{IdentityPorts, SessionSettings};
 
@@ -91,11 +90,10 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use chrono::{DateTime, TimeDelta, Utc};
     use identity_domain::{
         OneTimeToken, OneTimeTokenRepository, PasswordHash, TokenHash, TokenPurpose,
     };
-    use kernel::{AppError, ErrorKind, FixedClock};
+    use kernel::{AppError, ErrorKind, FixedClock, TimeDelta, Timestamp};
     use uuid::Uuid;
 
     use super::{DeleteExpiredTokens, DeletedTokens};
@@ -329,7 +327,7 @@ mod tests {
             unreachable!("a sweep only deletes")
         }
 
-        async fn mark_used(&self, _: &TokenHash, _: DateTime<Utc>) -> Result<bool, AppError> {
+        async fn mark_used(&self, _: &TokenHash, _: Timestamp) -> Result<bool, AppError> {
             unreachable!("a sweep only deletes")
         }
 
@@ -338,7 +336,7 @@ mod tests {
             _: Uuid,
             _: &TokenHash,
             _: PasswordHash,
-            _: DateTime<Utc>,
+            _: Timestamp,
         ) -> Result<(), AppError> {
             unreachable!("a sweep only deletes")
         }
@@ -347,12 +345,12 @@ mod tests {
             &self,
             _: Uuid,
             _: TokenPurpose,
-            _: DateTime<Utc>,
+            _: Timestamp,
         ) -> Result<(), AppError> {
             unreachable!("a sweep only deletes")
         }
 
-        async fn delete_expired(&self, _: DateTime<Utc>, _: u32) -> Result<u64, AppError> {
+        async fn delete_expired(&self, _: Timestamp, _: u32) -> Result<u64, AppError> {
             Err(AppError::internal("email link store unavailable"))
         }
 

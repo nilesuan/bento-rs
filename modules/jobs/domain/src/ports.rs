@@ -1,6 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 
 use crate::{ClaimedJob, DeadJob, JobId, QueuedJob};
 
@@ -49,8 +48,8 @@ pub trait JobQueue: Send + Sync {
     /// another claim holds them; the worker claims again.
     async fn claim(
         &self,
-        now: DateTime<Utc>,
-        lease_until: DateTime<Utc>,
+        now: Timestamp,
+        lease_until: Timestamp,
         limit: u32,
     ) -> Result<Vec<ClaimedJob>, AppError>;
 
@@ -63,12 +62,8 @@ pub trait JobQueue: Send + Sync {
     /// Gives the job back, due again at `run_at`, with the `error` of the
     /// try that failed and the tries made so far. A worker that knows its
     /// kind has tried it, so it forgets when it was passed over.
-    async fn retry(
-        &self,
-        job: &ClaimedJob,
-        run_at: DateTime<Utc>,
-        error: &str,
-    ) -> Result<(), AppError>;
+    async fn retry(&self, job: &ClaimedJob, run_at: Timestamp, error: &str)
+    -> Result<(), AppError>;
 
     /// Gives the job back untried, due again at `run_at`: a worker that does
     /// not know its kind, such as an older release's during a rollout,
@@ -80,8 +75,8 @@ pub trait JobQueue: Send + Sync {
     async fn pass_over(
         &self,
         job: &ClaimedJob,
-        run_at: DateTime<Utc>,
-        since: DateTime<Utc>,
+        run_at: Timestamp,
+        since: Timestamp,
     ) -> Result<(), AppError>;
 }
 
@@ -126,7 +121,7 @@ pub trait DeadJobRepository: Send + Sync {
     /// once forget different jobs, and none waits for one another holds.
     async fn delete_died_before(
         &self,
-        before: DateTime<Utc>,
+        before: Timestamp,
         kept: &[&str],
         limit: u32,
     ) -> Result<u64, AppError>;

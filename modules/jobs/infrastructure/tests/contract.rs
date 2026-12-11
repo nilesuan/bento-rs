@@ -10,12 +10,11 @@
 
 mod support;
 
-use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use jobs_domain::{ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob};
 use jobs_infrastructure::{
     InMemoryDeadJobRepository, InMemoryJobQueue, PgDeadJobRepository, PgJobQueue,
 };
-use kernel::{AppError, Clock, PageRequest, SystemClock, TimeAndId};
+use kernel::{AppError, Clock, PageRequest, SystemClock, TimeAndId, TimeDelta, Timestamp};
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
 
@@ -87,7 +86,7 @@ mod queue {
     }
 
     enum Time {
-        Told(Mutex<DateTime<Utc>>),
+        Told(Mutex<Timestamp>),
         Live,
     }
 
@@ -108,7 +107,7 @@ mod queue {
             }
         }
 
-        fn now(&self) -> DateTime<Utc> {
+        fn now(&self) -> Timestamp {
             match &self.time {
                 Time::Told(now) => *now.lock().expect("the time"),
                 Time::Live => SystemClock.now(),
@@ -225,7 +224,7 @@ mod queue {
     }
 
     /// A job queued at `run_at`, to run then.
-    fn job_at(run_at: DateTime<Utc>) -> QueuedJob {
+    fn job_at(run_at: Timestamp) -> QueuedJob {
         QueuedJob::new(
             JobId::generate(),
             "files:DeleteContent",
@@ -376,7 +375,7 @@ mod queue {
 
     /// When a worker first passed a job over: to the millisecond, which
     /// every queue keeps exactly.
-    fn passed_over_at(queue: &Queue) -> DateTime<Utc> {
+    fn passed_over_at(queue: &Queue) -> Timestamp {
         queue.now().trunc_subsecs(3) - TimeDelta::minutes(1)
     }
 
@@ -585,7 +584,7 @@ mod dead_jobs {
     impl<T: DeadJobRepository + ChangeLog> Store for T {}
 
     /// The record of an admin doing `action` to `job`, `at`.
-    fn by_an_admin(action: Action, job: &DeadJob, at: DateTime<Utc>) -> Change {
+    fn by_an_admin(action: Action, job: &DeadJob, at: Timestamp) -> Change {
         Change::new(&Actor::user(Uuid::now_v7()), action, dead_job(job.id()), at)
     }
 
@@ -596,7 +595,7 @@ mod dead_jobs {
             .into_items()
     }
 
-    fn dead_at(kind: &str, died_at: DateTime<Utc>) -> DeadJob {
+    fn dead_at(kind: &str, died_at: Timestamp) -> DeadJob {
         dead(
             JobId::generate(),
             kind,
@@ -606,7 +605,7 @@ mod dead_jobs {
         )
     }
 
-    fn dead(id: JobId, kind: &str, attempts: u32, error: &str, died_at: DateTime<Utc>) -> DeadJob {
+    fn dead(id: JobId, kind: &str, attempts: u32, error: &str, died_at: Timestamp) -> DeadJob {
         DeadJob::restore(
             id,
             kind.to_owned(),

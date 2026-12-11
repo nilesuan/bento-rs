@@ -13,7 +13,6 @@ kernel.workspace = true
 platform.workspace = true
 features-domain.workspace = true
 async-trait.workspace = true
-chrono.workspace = true
 sqlx.workspace = true
 uuid.workspace = true
 

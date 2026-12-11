@@ -4,8 +4,8 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use chrono::Utc;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, jwk::Jwk};
+use kernel::Timestamp;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -169,7 +169,7 @@ impl FakeProvider {
     /// for an hour, for `<subject>@example.com`, a confirmed address, and
     /// Ada Lovelace.
     pub fn claims(&self, subject: &str) -> Value {
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().timestamp();
         json!({
             "iss": self.issuer,
             "aud": AUDIENCE,

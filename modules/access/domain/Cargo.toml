@@ -11,7 +11,6 @@ publish.workspace = true
 [dependencies]
 kernel.workspace = true
 async-trait.workspace = true
-chrono.workspace = true
 serde_json.workspace = true
 # Built-in roles' and policies' ids, derived from their names.
 sha2.workspace = true

@@ -11,8 +11,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::{DateTime, TimeDelta, Utc};
-use kernel::{AppError, Clock, PageRequest, SystemClock, TimeAndId};
+use kernel::{AppError, Clock, PageRequest, SystemClock, TimeAndId, TimeDelta, Timestamp};
 use orders_domain::{CustomerDirectory, CustomerId, Order, OrderRepository, OrderStatus};
 use orders_infrastructure::{CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository};
 use platform::{cache::MemoryCache, testing::with_read_only_reader};
@@ -47,7 +46,7 @@ mod orders {
         CustomerId::from_uuid(Uuid::now_v7())
     }
 
-    fn order_at(customer_id: CustomerId, at: DateTime<Utc>) -> Order {
+    fn order_at(customer_id: CustomerId, at: Timestamp) -> Order {
         Order::place(customer_id, 4_200, at).expect("valid order")
     }
 

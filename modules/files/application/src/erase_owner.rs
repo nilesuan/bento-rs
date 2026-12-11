@@ -97,7 +97,7 @@ impl EraseOwnerFiles {
 mod tests {
     use files_domain::{BlobStore, File, FileId, jobs::DELETE_CONTENT};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
-    use kernel::{Page, PageRequest, testing::FakeJobs};
+    use kernel::{Page, PageRequest, Timestamp, testing::FakeJobs};
     use uuid::Uuid;
 
     use super::*;
@@ -147,7 +147,7 @@ mod tests {
                 continuation.kind(),
                 continuation.payload(),
                 1,
-                chrono::Utc::now(),
+                Timestamp::now(),
             ),
         )
         .await
@@ -266,7 +266,7 @@ mod tests {
             ERASE_OWNER_FILES,
             format!(r#""{ada}""#),
             1,
-            chrono::Utc::now(),
+            Timestamp::now(),
         );
         let next = || {
             jobs.enqueued()

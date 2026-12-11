@@ -2,7 +2,6 @@
 //! so that any of them can replace another. `kernel::contract_tests!` runs
 //! each check against each adapter, as `<adapter>::<check>`.
 
-use chrono::{DateTime, TimeDelta, Utc};
 use files_domain::{
     BlobKey, BlobStore, ContentType, File, FileId, FileName, FileRepository, OwnerId,
 };
@@ -10,7 +9,7 @@ use files_infrastructure::{
     InMemoryBlobStore, InMemoryFileRepository, LocalBlobStore, PgFileRepository, S3BlobStore,
     S3Settings,
 };
-use kernel::{AppError, PageRequest, TimeAndId};
+use kernel::{AppError, PageRequest, TimeAndId, TimeDelta, Timestamp};
 use object_store::aws::AmazonS3Builder;
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
@@ -39,14 +38,14 @@ mod records {
         postgres(pool: PgPool) => PgFileRepository::new(with_read_only_reader(pool));
     }
 
-    fn file_at(owner: OwnerId, name: &str, at: DateTime<Utc>) -> File {
+    fn file_at(owner: OwnerId, name: &str, at: Timestamp) -> File {
         File::upload(
             owner,
             FileName::parse(name).expect("a valid name"),
             ContentType::parse("text/plain; charset=utf-8").expect("a valid content type"),
             1_234,
             // Postgres keeps microseconds.
-            DateTime::from_timestamp_micros(at.timestamp_micros()).expect("a time in range"),
+            Timestamp::from_timestamp_micros(at.timestamp_micros()).expect("a time in range"),
         )
     }
 
@@ -55,7 +54,7 @@ mod records {
     }
 
     async fn stores_and_finds_files(files: &dyn FileRepository) {
-        let file = file_at(owner(), "Résumé.pdf", Utc::now());
+        let file = file_at(owner(), "Résumé.pdf", Timestamp::now());
 
         files.insert(&file).await.expect("insert");
 
@@ -68,7 +67,7 @@ mod records {
 
     async fn lists_an_owners_files_newest_first(files: &dyn FileRepository) {
         let ada = owner();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let newer = file_at(ada, "b.txt", now);
         let older = file_at(ada, "a.txt", now - TimeDelta::hours(1));
         let someone_elses = file_at(owner(), "c.txt", now);
@@ -88,7 +87,7 @@ mod records {
     /// third uploaded at the same moment, so that a page of two ends
     /// between them; and someone else's file at that moment too.
     async fn five_files(files: &dyn FileRepository, ada: OwnerId) -> Vec<File> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut all = Vec::new();
         for (n, minutes_ago) in [3, 2, 1, 1, 0].into_iter().enumerate() {
             let file = file_at(
@@ -181,8 +180,8 @@ mod records {
     }
 
     async fn deletes_files(files: &dyn FileRepository) {
-        let file = file_at(owner(), "a.txt", Utc::now());
-        let kept = file_at(file.owner_id(), "b.txt", Utc::now());
+        let file = file_at(owner(), "a.txt", Timestamp::now());
+        let kept = file_at(file.owner_id(), "b.txt", Timestamp::now());
         files.insert(&file).await.expect("insert");
         files.insert(&kept).await.expect("insert");
 
@@ -203,7 +202,7 @@ mod records {
 
     async fn finds_some_of_an_owners_files_up_to_a_limit(files: &dyn FileRepository) {
         let ada = owner();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut adas: Vec<File> = (0..3)
             .map(|minutes| file_at(ada, "a.txt", now - TimeDelta::minutes(minutes)))
             .collect();

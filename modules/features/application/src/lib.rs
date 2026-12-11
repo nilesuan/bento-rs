@@ -91,20 +91,19 @@ impl FeaturesUseCases {
 mod testing {
     use std::sync::Arc;
 
-    use chrono::DateTime;
     use features_domain::{
         FeatureCatalog, FeatureState, FeatureStore, Rollout,
         authorization::{UPDATE_FEATURE, feature},
     };
     use features_infrastructure::InMemoryFeatureStore;
-    use kernel::{Actor, Change, Feature, FixedClock};
+    use kernel::{Actor, Change, Feature, FixedClock, Timestamp};
     use uuid::Uuid;
 
     pub const REORDER: Feature = Feature::new("orders:Reorder", "Place an order again.");
     pub const THUMBNAILS: Feature = Feature::new("files:Thumbnails", "Thumbnails of images.");
 
     pub fn clock() -> FixedClock {
-        FixedClock(DateTime::from_timestamp(1_767_225_600, 0).unwrap())
+        FixedClock(Timestamp::from_timestamp(1_767_225_600, 0).unwrap())
     }
 
     pub fn catalog() -> Arc<FeatureCatalog> {

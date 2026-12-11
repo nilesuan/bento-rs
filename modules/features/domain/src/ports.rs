@@ -1,6 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 use uuid::Uuid;
 
 use crate::FeatureState;
@@ -26,7 +25,7 @@ pub trait FeatureStore: Send + Sync {
     /// names them. Each rollout it changes is then the system's, set `at`;
     /// the others are left as they are. It records nothing: the users
     /// module's record of the deletion says who caused it (ADR 0049).
-    async fn forget_user(&self, user_id: Uuid, at: DateTime<Utc>) -> Result<(), AppError>;
+    async fn forget_user(&self, user_id: Uuid, at: Timestamp) -> Result<(), AppError>;
 }
 
 /// The records of the rollouts that were set (ADR 0049). Read only: nothing

@@ -13,10 +13,9 @@
 use std::fmt;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::{AccessRequest, Action, Actor, AppError, Page, PageRequest, TimeAndId};
+use crate::{AccessRequest, Action, Actor, AppError, Page, PageRequest, TimeAndId, Timestamp};
 
 /// Who made a change: the actor of the request, without its address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -98,7 +97,7 @@ pub struct Change {
     /// A version 7 UUID, made with the record.
     pub id: Uuid,
     /// When the change was made.
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     pub by: Author,
     /// The action the use case asked the authorizer about, such as
     /// `access:AssignRole`.
@@ -120,12 +119,7 @@ impl Change {
     /// `actor` did `action` on `resource` at `at`. Name the other resource
     /// and the principal, if any, with [`related`](Self::related) and
     /// [`principal`](Self::principal).
-    pub fn new(
-        actor: &Actor,
-        action: Action,
-        resource: impl Into<String>,
-        at: DateTime<Utc>,
-    ) -> Self {
+    pub fn new(actor: &Actor, action: Action, resource: impl Into<String>, at: Timestamp) -> Self {
         Self {
             id: Uuid::now_v7(),
             at,
@@ -236,10 +230,8 @@ mod tests {
 
     const ASSIGN_ROLE: Action = Action::new("access:AssignRole");
 
-    fn now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-12-06T09:00:00Z")
-            .expect("a valid time")
-            .to_utc()
+    fn now() -> Timestamp {
+        Timestamp::parse_from_rfc3339("2026-12-06T09:00:00Z").expect("a valid time")
     }
 
     #[test]

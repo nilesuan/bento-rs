@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
-use chrono::TimeDelta;
 use jobs_domain::{DeadJobRepository, JobCatalog};
-use kernel::{AppError, Clock};
+use kernel::{AppError, Clock, TimeDelta};
 
 /// Forgets the dead jobs that died more than the retention period ago
 /// (`JOBS_DEAD_RETENTION_DAYS`, 90 days by default) without an admin
@@ -64,8 +63,7 @@ impl DeleteOldDeadJobs {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
-    use kernel::{Actor, AppError};
+    use kernel::{Actor, AppError, TimeDelta};
     use uuid::Uuid;
 
     use crate::testing::{ERASE_USER_DATA, Jobs, at, kill, kill_one_of};

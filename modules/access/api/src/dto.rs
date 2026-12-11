@@ -2,10 +2,10 @@
 
 use access_application::{GroupView, MemberView, PolicyView, PutPolicyInput, RoleView};
 use async_graphql::{InputObject, Json as JsonScalar, SimpleObject};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
+use web::DateTime;
 
 /// A policy: statements that allow or deny actions on resources, in the
 /// grammar of AWS IAM. It applies to the roles, groups and users it is
@@ -24,8 +24,8 @@ pub struct PolicyDto {
     /// Ships with the code: it changes with the code, and cannot be changed
     /// or deleted through the API.
     pub built_in: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: DateTime,
+    pub updated_at: DateTime,
 }
 
 impl From<PolicyView> for PolicyDto {
@@ -36,8 +36,8 @@ impl From<PolicyView> for PolicyDto {
             description: policy.description,
             document: JsonScalar(policy.document),
             built_in: policy.built_in,
-            created_at: policy.created_at,
-            updated_at: policy.updated_at,
+            created_at: policy.created_at.into(),
+            updated_at: policy.updated_at.into(),
         }
     }
 }
@@ -142,14 +142,14 @@ pub struct MemberDto {
     /// The id of the user or service account.
     pub id: Uuid,
     /// When it was added to the group.
-    pub added_at: DateTime<Utc>,
+    pub added_at: DateTime,
 }
 
 impl From<MemberView> for MemberDto {
     fn from(member: MemberView) -> Self {
         Self {
             id: member.id,
-            added_at: member.added_at,
+            added_at: member.added_at.into(),
         }
     }
 }

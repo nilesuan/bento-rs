@@ -9,9 +9,8 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::TimeDelta;
 use identity_domain::{Attempt, AttemptFlow, AttemptKey, AttemptLimit, AttemptLimiter};
-use kernel::AppError;
+use kernel::{AppError, TimeDelta};
 use platform::cache::RedisCache;
 
 /// A window in whole milliseconds, at least one.
