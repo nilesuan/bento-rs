@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-06 |
+| Last reviewed | 2026-12-11 |
 | Review trigger | When the candidate changes: a new commit on a pull request in the stack, or the merge onto `main` |
 | Related work | [Testing](../testing.md), [PRD](prd.md), [nonfunctional requirements](nonfunctional-requirements.md), [known issues](known-issues.md), [delivery plan](delivery-plan.md) |
 
@@ -36,7 +36,7 @@
 | T-05 Fast tests, no services (FR-18, NFR-03) | `cargo test --workspace --locked`, with the tests already built | Passes with no service running, in seconds | 493 passed, 0 failed, 85 ignored, in 5 seconds | NOT RUN: no retained evidence | Local run on `c615b15`, 2026-12-04 |
 | T-06 Each lower pull request on its own | The four CI checks at the head of each of #1 to #13 | All pass | All four pass on each ([runs](#ci-runs-of-the-stack)) | PASS | CI runs below |
 | T-07 FR-01 to FR-17 | The tests named in each acceptance criterion of the [PRD](prd.md#prioritized-requirements), within T-03 | They pass | They passed | PASS | T-03 |
-| T-08 FR-19 and FR-20 | Review: AGENTS.md and the ADRs match the code; the [register](register.md) covers every subject | They match | Not reviewed yet | NOT RUN | Review of #16 |
+| T-08 FR-19 and FR-20 | Review: AGENTS.md and the ADRs match the code; the [register](register.md) covers every subject | They match | Not reviewed yet | NOT RUN: accepted for 0.1.0 on 2026-12-11 | Review of #16; it follows in #133 |
 | T-09 Shutdown (NFR-10) | `bento serve` and `bento work` against local Postgres, each sent SIGTERM while idle | Each exits 0 after its workers stop | Both exited 0 within 0.03 seconds of the signal, after logging "notification worker stopped", "job worker stopped" and "stopped" | NOT RUN: no retained evidence | Local run on `c615b15`, 2026-12-04. Also by hand in #13 and #14, after running jobs |
 | T-10 Telemetry, by hand (FR-15) | Against Grafana's otel-lgtm image and a fake Sentry DSN: an upload that fails, sent with a known `traceparent` | A trace, metrics and logs in one trace; a Sentry event; no token or query string in any of them | As expected. SIGTERM stopped the server in under a second | PASS | The description of #10, at its own head; not repeated on `c615b15` |
 | T-11 Jobs in SQS, end to end, by hand (FR-12) | The real binary on ElasticMQ, with `APP_RUN_WORKERS=false`, then `bento work` | A deleted file's job waits in the queue, and `bento work` runs it | As expected | PASS | The description of #13 |
@@ -145,10 +145,10 @@ What these runs do not cover: a rollout and a rollback against a deployment, a d
 
 ## Recommendation
 
-- **Acceptance criteria met:** FR-01 to FR-17 have passing evidence on `c615b15`, and so do the gates NFR-01, NFR-02, NFR-04 to NFR-06, NFR-09 and NFR-12. NFR-07 has passing evidence for `Debug` output only: logs are not tested, and KI-18 is open; KI-12 was fixed by #32. FR-18, NFR-03 and NFR-10 have no retained evidence: T-05 and T-09 ran locally, but their output was not kept. Since #44, CI sends SIGTERM to `serve` and `work` on `main`, with no email or job in hand; the notification worker's stop with an email in hand is tested by telling it to stop, as SIGTERM does, not by the signal itself ([nonfunctional requirements](nonfunctional-requirements.md)). A job in progress at the signal has not been run. FR-21's rules pass in #17's own CI run (T-15); its timings ran locally only. FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on review, which has not happened yet.
-- **Remaining risks:** the [known issues](known-issues.md): KI-06 to KI-09 and KI-17 to KI-20 until they are decided; the [risks](risks.md).
+- **Acceptance criteria met:** FR-01 to FR-17 have passing evidence on `c615b15`, and so do the gates NFR-01, NFR-02, NFR-04 to NFR-06, NFR-09 and NFR-12. NFR-07 has passing evidence for `Debug` output only: logs are not tested, and KI-18 is open; KI-12 was fixed by #32. FR-18, NFR-03 and NFR-10 have no retained evidence: T-05 and T-09 ran locally, but their output was not kept. Since #44, CI sends SIGTERM to `serve` and `work` on `main`, with no email or job in hand; the notification worker's stop with an email in hand is tested by telling it to stop, as SIGTERM does, not by the signal itself ([nonfunctional requirements](nonfunctional-requirements.md)). A job in progress at the signal has not been run. FR-21's rules pass in #17's own CI run (T-15); its timings ran locally only. FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on review, which has not happened yet: 0.1.0 is released without it, as the maintainer decided on 2026-12-11 (#133, #134, #135, #136).
+- **Remaining risks:** the [known issues](known-issues.md), KI-06 to KI-09 and KI-17 to KI-20 among them, decided on 2026-12-11; the [risks](risks.md).
 - **Recommendation:** ready with conditions. Release 0.1.0 after the maintainer's review, once the [release gates](status.md#blockers-and-next-actions) pass on the candidate: KI-06 to KI-09 and KI-17 to KI-20 have recorded decisions, the other open issues are closed, and closure evidence covers every fix required for 0.1.0.
-- **Actual release decision:** pending ([status](status.md)).
+- **Actual release decision:** release 0.1.0 with conditions, decided by the maintainer on 2026-12-11 ([status](status.md#boundary-decision-and-updates)).
 
 ## Review assessment
 

@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-06 |
+| Last reviewed | 2026-12-11 |
 | Review trigger | When a quality property changes, a check is added or removed from CI, or a project sets targets of its own |
 | Related work | [PRD](prd.md), [test report](test-report.md), [threat model](threat-model.md), [privacy](privacy.md), [observability plan](observability-plan.md), [testing](../testing.md) |
 
@@ -68,7 +68,7 @@
 | NFR-07 | `c615b15`, GitHub Actions | PASS for `Debug` output | The same run: six tests show that the types holding a password, a key or an email body leave it out of their `Debug` output. Logs are not tested, and one exception is known ([KI-18](known-issues.md)); KI-12 was fixed by #32 | Decide KI-18; Maintainer |
 | NFR-10, idle | `c615b15`, an Apple M1 laptop, local Postgres | NOT RUN: no retained evidence | T-09: `bento serve` and `bento work`, idle, each exited 0 within 0.03 seconds of SIGTERM, 2026-12-04, but the output was not kept | Rerun, and keep the output; Maintainer |
 | NFR-10, work in progress | `c615b15`; since #44, `50c9b32`, GitHub Actions | PASS for an email in hand; NOT RUN for a job | Checked by hand only, in #13 and #14. Since #44, CI stops `serve` and `work` with SIGTERM (`server/tests/probes.rs`), and `told_to_stop_it_sends_the_email_in_hand_and_gives_the_rest_back_due_at_once` and `told_to_stop_in_a_batch_it_sends_the_email_in_hand_and_returns` passed in CI run [47618145960](https://github.com/nilesuan/bento-rs/actions/runs/47618145960) on `50c9b32`, 2026-12-06: told to stop, as SIGTERM tells it, the notification worker sends the email in hand, and gives the rest of its batch back. No test sends SIGTERM with an email in hand. No run starts a job before SIGTERM and shows that it finishes (GAP-06) | A test that does, for a job; Maintainer |
-| NFR-08, NFR-11, NFR-17 | `c615b15` | NOT RUN | Review only | Maintainer, at the release review |
+| NFR-08, NFR-11, NFR-17 | `c615b15` | NOT RUN: accepted for 0.1.0 on 2026-12-11 | Review only | Maintainer: NFR-08 in #134, NFR-11 in #135, NFR-17 in #136 |
 | NFR-13, NFR-15, NFR-16 | Not applicable to the template | NOT RUN | No targets | The project sets targets and tests them |
 | NFR-18 | #28, GitHub Actions | NOT RUN for a release | The scan runs in each Docker image job ([test report](test-report.md)) | The release workflow runs on the first tag |
 | NFR-14 | Not applicable | N/A | No user interface | The project, if it adds one |
