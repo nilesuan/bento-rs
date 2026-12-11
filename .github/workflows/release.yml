@@ -126,9 +126,9 @@ jobs:
   # in the repository, takes `environment: release` off the image job, and
   # sets the repository variable COSIGN_KEY_IN_REPOSITORY to `accepted`.
   # The variable counts only in a private repository: every current plan
-  # gives a public one environments. It must be deleted once a private one
-  # has them too: nothing here can tell the plan, so it would still turn
-  # the check off.
+  # gives a public one environments. Nothing here can tell a private one's
+  # plan, so once it has them, the project undoes all three, with a new key
+  # in the environment (docs/guides/new-project.md, section 7).
   key-scope:
     name: Check where the signing key is kept
     runs-on: ubuntu-latest
@@ -146,7 +146,7 @@ jobs:
             exit 0
           fi
           if [ "$ACCEPTED" = accepted ] && [ "$PRIVATE" = true ]; then
-            echo "::warning::COSIGN_PRIVATE_KEY or COSIGN_PASSWORD is a repository or organization secret, which a run on any branch can read. COSIGN_KEY_IN_REPOSITORY accepts that, for a private repository on GitHub Free, which has no environments: delete the variable once this one has them"
+            echo "::warning::COSIGN_PRIVATE_KEY or COSIGN_PASSWORD is a repository or organization secret, which a run on any branch can read. COSIGN_KEY_IN_REPOSITORY accepts that, for a private repository on GitHub Free, which has no environments. Once this one has them, move to a new key in the release environment, as docs/guides/new-project.md says in section 7"
             exit 0
           fi
           if [ "$ACCEPTED" = accepted ]; then
