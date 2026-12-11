@@ -10,12 +10,12 @@ Find the digest a tag points at, check that digest's signature, then run that di
 IMAGE=ghcr.io/<owner>/<repo>
 DIGEST=$(docker buildx imagetools inspect "$IMAGE:0.1.0" --format '{{ .Manifest.Digest }}')
 cosign verify "$IMAGE@$DIGEST" \
-  --certificate-identity-regexp '^https://github\.com/<owner>/<repo>/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-identity-regexp '^https://github\.com/<owner>/<repo>/\.github/workflows/release\.yml@refs/tags/v[^/]*$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null \
   && echo "$IMAGE@$DIGEST"
 ```
 
-The identity says that this repository's release workflow built the image, from a version tag. A project that signs with a key, as a private one does, checks with `cosign verify --key cosign.pub -a ref=refs/tags/v0.1.0 "$IMAGE@$DIGEST"` instead. The key signs branch runs too, so the `ref` says that a version release signed this digest, and which one.
+The identity says that this repository's release workflow built the image, from a version tag. cosign matches the pattern anywhere in the identity, so it ends with `$`: without it, a tag such as `v1/x` would pass too, which a ruleset for `v*` alone does not protect. A project that signs with a key, as a private one does, checks with `cosign verify --key cosign.pub -a ref=refs/tags/v0.1.0 "$IMAGE@$DIGEST"` instead, where the `ref` says which version signed this digest. Only a job in the `release` environment can read the key, and only a run on a `v*` tag, which only an admin may push, can use that environment, so a key signature means a version tag's run made it. That holds only while the key lives in that environment alone: a copy kept as a repository or organization secret can be read by a run on any branch, which could sign anything with it ([ADR 0057](../adr/0057-keep-the-signing-key-to-version-tags.md)).
 
 What is in the image, and how it was built, both covered by that signature:
 
@@ -25,6 +25,21 @@ docker buildx imagetools inspect "$IMAGE@sha256:<digest>" --format '{{ json .Pro
 ```
 
 The SBOM, in SPDX, lists Debian's packages and the crates compiled into the binary, which `cargo auditable` records inside it. The provenance names the commit, the workflow and the build's inputs. A scanner reads the crates too: `grype "$IMAGE@sha256:<digest>"`, or `trivy image`.
+
+### Replace the signing key
+
+A project that signs with a key replaces it when a copy may exist: a key that was ever a repository or organization secret, which a run on any branch could read, counts ([ADR 0057](../adr/0057-keep-the-signing-key-to-version-tags.md)). Do it in this order, so that no image is signed with the old key once deployers trust the new one, and each image you may roll back to whose digest a trusted record names still passes the check:
+
+1. In the project's checkout, run `unset GH_REPO`, then `export GH_REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner)`, and check that it names this repository: each `gh` command below acts on it wherever you run it, and `gh repo view` would read a `GH_REPO` left from another repository. Disable the release workflow, `gh workflow disable release.yml`, so that neither a tag's push nor Run workflow starts it. Let each run that is going end, or cancel it, and wait until `gh run list --workflow release.yml` shows every run completed, since a cancelled job may still be finishing a step. Enable the workflow again once step 4 is done, `gh workflow enable release.yml`, so that no release reaches deployers who do not trust the new key yet.
+   <!-- coderabbit-ai-generated:v1 -->
+
+   <!-- coderabbit-ai-generated-section:v1:91fa989f8813c131d3be888e23f5e13786ee7f8569c97d03df30b72d683d76bc -->
+
+2. Make the new pair with `cosign generate-key-pair` in an empty directory, since it overwrites any `cosign.pub` there. Re-sign with it the digest that serves now, from which new instances start, and each one you may roll back to. Before re-signing one, verify that its exact digest matches a trusted record of the version tag run, such as the build summary of the successful `release.yml` run that published that version or a deployment record that independently captured the digest from that run. Neither the old signature nor the current registry tag provides that evidence: someone with the old key and registry write access could sign another image and move the tag to it. Skip any digest you cannot independently verify: once deployers trust the new key alone, it fails the check. Never roll back to it, and if no earlier image qualifies, fix forward with a new release. If the one that serves now is skipped, release again as soon as releases resume, since no new instance of it can start after step 4. For a verified digest, use its original tag ref and an account with registry write access: `cosign sign --key cosign.key -a ref=refs/tags/v0.1.0 "$IMAGE@$DIGEST"`.
+3. Set both `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` in the `release` environment if your plan supports it: run `gh secret set COSIGN_PRIVATE_KEY --env release < cosign.key` and `gh secret set COSIGN_PASSWORD --env release`, then remove any repository copies of both secrets and remove this repository's access to any organization copies. If the repository is private and still on GitHub Free, replace both repository secrets using the commands in the [new project guide](new-project.md#7-protect-the-repository) and keep its Free plan configuration. Delete `cosign.key` and any other stored copies of the old key that you control, then publish the new `cosign.pub`.
+
+   <!-- /coderabbit-ai-generated:v1 -->
+4. Give deployers and admission policies the new `cosign.pub`, and remove the old one everywhere: a copy of the old key could still sign. Check the next release's digest with the new key before you deploy it.
 
 ## 2. Run it with Docker
 
@@ -144,4 +159,4 @@ spec:
 
 ## 4. Build it yourself
 
-`docker build --build-arg GIT_COMMIT=$(git rev-parse HEAD) -t bento .` builds from the same pinned base images as a release, and names the commit in the binary's telemetry and Sentry release, as CI and a release do ([name the commit](observability.md#name-the-commit)). Without the argument, the binary names no commit. CI builds and scans the image on every change that can change it. A release, run by a version tag (`git tag v0.1.0 && git push origin v0.1.0`), builds from nothing, scans, publishes and signs ([`release.yml`](../../.github/workflows/release.yml)). The first release of a private repository needs a signing key first: `cosign generate-key-pair github://<owner>/<repo>` stores it in the repository's secrets.
+`docker build --build-arg GIT_COMMIT=$(git rev-parse HEAD) -t bento .` builds from the same pinned base images as a release, and names the commit in the binary's telemetry and Sentry release, as CI and a release do ([name the commit](observability.md#name-the-commit)). Without the argument, the binary names no commit. CI builds and scans the image on every change that can change it. A release, run by a version tag (`git tag v0.1.0 && git push origin v0.1.0`), builds from nothing, scans, publishes and signs ([`release.yml`](../../.github/workflows/release.yml)). The first release of a private repository needs a signing key first, kept in the `release` environment alone: section 7 of the [new project guide](new-project.md#7-protect-the-repository) sets it, and says what a private repository on GitHub Free does instead.
