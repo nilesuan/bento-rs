@@ -91,17 +91,22 @@ pub async fn ping(pool: &PgPool) -> Result<(), sqlx::Error> {
 /// `#[sqlx(try_from = "PgTimestamp")] at: Timestamp`, or into
 /// `Option<PgTimestamp>` where it may be null.
 ///
-/// Postgres stores the instant at microsecond precision:
+/// It writes and reads what chrono's `DateTime<Utc>` did:
 /// - Postgres keeps whole microseconds since 2000-01-01, so a bind cuts the
 ///   rest of the fraction toward that date, as chrono's did. Code that
 ///   compares what it wrote with what it reads cuts first, with
 ///   `trunc_subsecs(6)`.
-/// - Binary reads clamp a stored time outside years ±9999 but within
-///   chrono's range to [`Timestamp::MAX`] or [`Timestamp::MIN`]. A time
-///   outside chrono's range, including `infinity`, is refused.
-/// - Text protocol reads (for example, `sqlx::raw_sql`) may return a decode
-///   error for legacy dates outside ±9999. Use a prepared query to read
-///   those dates in binary.
+/// - A stored time past the years ±9999 that [`Timestamp`] holds, but in
+///   those that chrono could, such as one that saturated at chrono's latest
+///   instant, reads as [`Timestamp::MAX`] or [`Timestamp::MIN`]. One past
+///   those, `infinity` included, is refused, as chrono refused it.
+/// - A prepared query reads it in binary. Over the simple query protocol
+///   (`sqlx::raw_sql`), Postgres sends text, in the session's time zone,
+///   which is UTC unless the session sets another. It writes a year before
+///   1 with `BC`, and one past 9999 with five digits: both are refused, as
+///   chrono refused them, so read such a time with a prepared query. Only
+///   an offset with seconds, which Postgres writes for a place's local mean
+///   time, before standard time, reads where chrono refused it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PgTimestamp(pub Timestamp);
 
@@ -125,6 +130,13 @@ impl PgTimestamp {
         let micros = i128::from(micros) + POSTGRES_EPOCH_MICROS;
         let seconds = i64::try_from(micros.div_euclid(1_000_000)).ok()?;
         let nanos = u32::try_from(micros.rem_euclid(1_000_000) * 1_000).ok()?;
+        Self::from_unix(seconds, nanos)
+    }
+
+    /// The instant `seconds` and `nanos` after 1970. Past the years
+    /// [`Timestamp`] holds, but in those chrono could, it is the nearer of
+    /// [`Timestamp::MIN`] and [`Timestamp::MAX`], and past those `None`.
+    fn from_unix(seconds: i64, nanos: u32) -> Option<Self> {
         Timestamp::from_timestamp(seconds, nanos)
             .or_else(|| Timestamp::from_timestamp_clamped(seconds))
             .map(Self)
@@ -169,19 +181,20 @@ impl<'r> Decode<'r, Postgres> for PgTimestamp {
                 })
             }
             PgValueFormat::Text => {
-                // The simple query protocol renders ISO timestamps in the
-                // session time zone, omitting zero fractions and trailing
-                // zero offset components.
+                // `2026-12-09 15:18:11.1+05:30`, in the session's time zone:
+                // the fraction only when it is not zero, and the offset's
+                // minutes and seconds only when they are not. A time that
+                // the offset moves past the year 9999 reads as binary does.
+                let text = value.as_str()?;
                 let at = OffsetDateTime::parse(
-                    value.as_str()?,
+                    text,
                     format_description!(
                         version = 2,
                         "[year]-[month]-[day] [hour]:[minute]:[second][optional [.[subsecond]]][offset_hour sign:mandatory][optional [:[offset_minute][optional [:[offset_second]]]]]"
                     ),
                 )?;
-                Timestamp::from_timestamp(at.unix_timestamp(), at.nanosecond())
-                    .map(Self)
-                    .ok_or_else(|| format!("the timestamptz {at} is out of range").into())
+                Self::from_unix(at.unix_timestamp(), at.nanosecond())
+                    .ok_or_else(|| format!("the timestamptz {text} is out of range").into())
             }
         }
     }

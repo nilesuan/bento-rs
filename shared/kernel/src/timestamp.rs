@@ -215,10 +215,15 @@ impl std::error::Error for ParseTimeError {}
 impl FromStr for Timestamp {
     type Err = ParseTimeError;
 
-    /// Reads chrono's relaxed RFC 3339: signed years, unpadded fields,
-    /// whitespace between fields, and offsets without a colon or written
-    /// as `UTC`. Like chrono, it refuses an instant past the years chrono
-    /// could hold, even one that only the offset moves there.
+    /// Reads what chrono's `FromStr`, and so its serde, read: RFC 3339
+    /// loosened, with whitespace before and between the fields, one digit
+    /// where RFC 3339 has two, an offset without its colon or written as
+    /// `UTC`, and a year of any number of digits after a sign, which chrono
+    /// wrote for a year past 0 to 9999: `+262142-12-31T23:59:59.999999999Z`.
+    /// An instant past this type's range, but in the years chrono could
+    /// hold, reads as [`MIN`](Self::MIN) or [`MAX`](Self::MAX). As chrono
+    /// did, it refuses one past those, even one that only the offset moves
+    /// there.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         parse_rfc3339(text, Rfc3339Mode::Relaxed)
     }
@@ -601,10 +606,14 @@ impl Date {
     }
 }
 
-/// The RFC 3339 dialects that chrono used for policy dates and `FromStr`.
+/// Which of chrono's two readings of RFC 3339 to use.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rfc3339Mode {
+    /// Its `parse_from_rfc3339`'s, for a policy's dates: RFC 3339, each
+    /// field of a fixed width.
     Strict,
+    /// Its `FromStr`'s, and so its serde's: whitespace, fewer digits, a
+    /// signed year and a looser offset too.
     Relaxed,
 }
 

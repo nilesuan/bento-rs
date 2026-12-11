@@ -1,7 +1,8 @@
 //! What only Postgres can show about `PgTimestamp` (ADR 0058): a time reads
 //! back as it was bound, and a stored time reads as chrono read it, in the
 //! binary form of a prepared query and in the text form of the simple query
-//! protocol. Ignored by default, like the contracts' Postgres runs.
+//! protocol, in any session time zone. Ignored by default, like the
+//! contracts' Postgres runs.
 
 use kernel::Timestamp;
 use platform::database::PgTimestamp;
@@ -143,7 +144,10 @@ mod postgres {
         .await
         .unwrap();
 
+        // Postgres writes `+05` in Karachi, `+05:30` in Kolkata, `-03:30` in
+        // St. John's, and `-00:30` in the last.
         for set_zone in [
+            "SET TIME ZONE 'Asia/Karachi'",
             "SET TIME ZONE 'Asia/Kolkata'",
             "SET TIME ZONE 'America/St_Johns'",
             "SET TIME ZONE INTERVAL '-00:30' HOUR TO MINUTE",
@@ -158,7 +162,9 @@ mod postgres {
                     "SELECT fractional FROM timestamp_cases",
                     at(1_796_809_691, 123_456_000),
                 ),
-                // Historical Kolkata emits an offset with seconds (+05:21:10).
+                // In 1900 Karachi, Kolkata and St. John's kept local mean
+                // time, whose offset Postgres writes with seconds, as
+                // `+04:28:12`, and chrono refused.
                 (
                     "SELECT historical FROM timestamp_cases",
                     at(-2_208_988_800, 0),
@@ -171,5 +177,17 @@ mod postgres {
                 );
             }
         }
+
+        // The session is still west of UTC, where a time past the year 9999
+        // is written in 9999: the text reads too, as the latest instant, as
+        // binary does.
+        assert_eq!(
+            read(
+                &mut connection,
+                "SELECT '10000-01-01 00:00:00+00'::timestamptz"
+            )
+            .await,
+            [Some(Timestamp::MAX); 2]
+        );
     }
 }

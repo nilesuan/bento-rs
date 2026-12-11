@@ -16,13 +16,7 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
   - A setting that holds a secret shows `<redacted>` in `Debug` (rule 14).
   - Only `platform::telemetry` knows the vendors, OpenTelemetry and Sentry.
   - `platform::telemetry` holds the AWS SDK's crates at `DEBUG`, whatever `RUST_LOG` says: at `TRACE`, they log each request whole, emails and jobs included ([ADR 0050](../docs/adr/0050-hold-the-aws-sdk-at-debug.md)).
-  <!-- coderabbit-ai-generated:v1 -->
-
-  <!-- coderabbit-ai-generated-section:v1:2c80b7aabac1022e4d6bb7059440b9696bb56491d0011179691a265e06fb5d7e -->
-
-  - `platform::database::PgTimestamp` binds and reads a `Timestamp` in a `timestamptz` column. Prepared queries read in binary and clamp a stored time outside ±9999 but within chrono's range to `Timestamp::MIN` or `Timestamp::MAX`. Text protocol reads such as `sqlx::raw_sql` may return a decode error for those dates; use a prepared query to read them ([ADR 0058](../docs/adr/0058-hold-times-in-the-kernels-own-types.md)).
-
-  <!-- /coderabbit-ai-generated:v1 -->
+  - `platform::database::PgTimestamp` binds and reads a `Timestamp` in a `timestamptz` column. It reads a stored time that chrono held past the years ±9999 as `Timestamp::MIN` or `Timestamp::MAX`. Over the simple query protocol (`sqlx::raw_sql`), Postgres sends text, with `BC` for a year before 1 and five digits for one past 9999, and it refuses those, as chrono did: read such a time with a prepared query ([ADR 0058](../docs/adr/0058-hold-times-in-the-kernels-own-types.md)).
   - `platform::database::record_change` and `list_changes` save and read a module's records of changes, in its own `<module>.changes` table. The migration that creates the table gives it the trigger that refuses `UPDATE`, `DELETE` and `TRUNCATE`, and the module's `tests/postgres.rs` runs `platform::testing::changes_refuse_edits` on it ([ADR 0046](../docs/adr/0046-refuse-edits-to-records-of-changes.md)).
 - **`web`** holds what every module's API shares (rules 8 and 9):
   - the extractors `Json`, `Path`, `Query` and `Bytes`;
