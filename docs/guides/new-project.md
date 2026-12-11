@@ -93,10 +93,11 @@ A repository made from a template copies none of the template's settings. Once t
 - Under "Environments", create `release` before the release workflow first runs: a run that names an environment that does not exist creates it, with no rules. Its one deployment rule lets only tags `v*` use it, so that only a version tag's run can publish and sign ([ADR 0057](../adr/0057-keep-the-signing-key-to-version-tags.md)):
 
   ```sh
-  gh api -X PUT repos/<owner>/<repo>/environments/release --input - <<'EOF'
+  repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner) &&
+  gh api -X PUT "repos/$repo/environments/release" --input - <<'EOF' &&
   {"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
   EOF
-  gh api -X POST repos/<owner>/<repo>/environments/release/deployment-branch-policies --input - <<'EOF'
+  gh api -X POST "repos/$repo/environments/release/deployment-branch-policies" --input - <<'EOF'
   {"name":"v*","type":"tag"}
   EOF
   ```
