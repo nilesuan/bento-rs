@@ -6,8 +6,13 @@ Projects copy the template rather than depend on it, so they receive no change b
 
 ## [Unreleased]
 
+### Changed
+
+- **A migration validates the check on policy names** (#135): `20261212024739_validate_policy_names_not_only_dots.sql` validates `policies_name_not_only_dots`, which 0.1.0 added `NOT VALID`, so that Postgres knows the rows written before it pass too. Postgres has checked every write since the check was added, so no write that passed before is refused, and the lock that validating takes lets reads and writes go on. A project made from an earlier commit copies that file into its `modules/access/infrastructure/migrations/`.
+
 ### Fixed
 
+- **The schema guide rolls back with `DATABASE_RUN_MIGRATIONS=false`** (#135): it said only to run the previous release. With `DATABASE_RUN_MIGRATIONS=true`, the default, the previous release stops as it starts, since the history holds migrations that it does not have, as [build and deployment](docs/product/build-and-deployment.md#failure-and-recovery) already said. A project made from an earlier commit corrects its copy of [the guide](docs/guides/change-the-database-schema.md#releasing).
 - **RabbitMQ's health check no longer fills memory** (#138): the `rabbitmq` service of `docker-compose.yml` checks its health with `nc -z 127.0.0.1 5672`, where it ran `rabbitmq-diagnostics -q check_port_connectivity` every 5 seconds. Each of those runs started an Erlang VM, and a check that Docker stopped at its timeout could leave that VM running until the container stopped: one stack that ran for 6 hours held 41 of them, about 2 GiB. The new check starts no VM, and passes once the AMQP port, the last listener RabbitMQ opens, takes a connection. A project made from an earlier commit changes the `test:` line of that service's `healthcheck` in its own `docker-compose.yml`, then runs `docker compose up -d rabbitmq`, which recreates the container and frees what the old checks held.
 
 ## [0.1.0] - 2026-12-11

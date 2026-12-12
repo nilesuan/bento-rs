@@ -85,7 +85,7 @@ To scale the workers apart, set `APP_RUN_WORKERS=false` on C-SERVE, and run C-WO
 
 **A tag that the workflow refuses** publishes nothing. Run the workflow again once the run of `ci.yml` for the commit's push has passed: `gh run rerun <run id>`. To give the tag up instead, delete it, `git push origin --delete vX.Y.Z`: while it exists, the line's tag, `X.Y`, stays where it is when a lower patch of the line publishes, since it moves only to the newest tag of the line, published or not. If one did, point `X.Y` at the newest patch of the line that published, unless it names that one already, and while no release of the line is queued or running (`gh run list --workflow release.yml`): `docker buildx imagetools inspect <image>:X.Y` prints the digest it names, and `docker buildx imagetools create --tag <image>:X.Y <image>:<that version>` moves it. That digest is the one already signed.
 
-Where processes migrate at start, leave out step 5, and roll out step 6 with `DATABASE_RUN_MIGRATIONS=true` instead: the first instance migrates, and the others wait for its lock. RB-01 checks the versions afterwards.
+Where processes migrate at start, leave out step 5, and roll out step 6 with `DATABASE_RUN_MIGRATIONS=true` instead: the first instance migrates, and the others wait for its lock. While a migration that builds an index `CONCURRENTLY` is pending, start one instance, and the others once it is ready: two that migrate at once can deadlock ([KI-26](known-issues.md)). RB-01 checks the versions afterwards.
 
 ## Configuration and data changes
 
