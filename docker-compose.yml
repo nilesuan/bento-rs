@@ -71,8 +71,14 @@ services:
     ports:
       - "127.0.0.1:5672:5672"
       - "127.0.0.1:15672:15672"
+    # Ready once the AMQP port, the last one RabbitMQ opens, takes a
+    # connection; `docker compose up --wait` waits for it. The image's
+    # BusyBox nc checks it, not `rabbitmq-diagnostics`: each run of that
+    # starts an Erlang VM, and a check that runs out of time is killed
+    # without its VM, which can stay, holding about 50 MB, until the
+    # container stops.
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      test: ["CMD", "nc", "-z", "127.0.0.1", "5672"]
       interval: 5s
       timeout: 10s
       retries: 20
