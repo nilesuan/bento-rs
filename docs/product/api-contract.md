@@ -227,7 +227,7 @@ Every module's [records of changes](#records-of-changes) in one list: access's, 
 
 | Route | Who may call | Success | Notable errors |
 |---|---|---|---|
-| `POST /graphql` | Each field as its row | 200 `application/graphql-response+json`, errors included | 413 `request.too_large` over 2 MB, `graphql.batch_too_long` over 10 operations, or `graphql.query_too_large` or `graphql.too_many_fields` past the limits below; 422 `request.invalid_body` if the body is not a GraphQL request |
+| `POST /graphql` | Each field as its row | 200 `application/graphql-response+json`, errors included | 413 `request.too_large` over 64 KiB, `graphql.batch_too_long` over 10 operations, or `graphql.query_too_large` or `graphql.too_many_fields` past the limits below; 422 `request.invalid_body` if the body is not a GraphQL request |
 | `GET /graphql` | Public | 200 GraphiQL, with scripts from unpkg.com | — |
 | `GET /health/live` | Public | 200 `{"status":"ok"}` | — |
 | `GET /health/ready` | Public | 200 `{"status":"ok"}` if every database answers (not caches) | 503 `{"status":"unavailable"}`; since #44, 503 `{"status":"stopping"}` from SIGTERM on, while the server still serves for `APP_SHUTDOWN_DELAY_SECS` |
@@ -257,9 +257,9 @@ N/A: no events, webhooks or GraphQL subscriptions (`EmptySubscription` in [graph
 
 | Limit | Value | Over it |
 |---|---|---|
-| REST body | JSON: 2,097,152 bytes, axum's default. Uploads: `FILES_MAX_BYTES`, 10 MiB by default and at most 2,147,483,647, held in memory ([KI-06](known-issues.md)) | 413 `request.too_large` |
+| REST body | JSON: 65,536 bytes (`MAX_BODY_BYTES` in [app.rs](../../server/src/app.rs)), refused unread. Uploads: `FILES_MAX_BYTES`, 10 MiB by default and at most 2,147,483,647, held in memory ([KI-06](known-issues.md)) | 413 `request.too_large` |
 | Order total | 1 to 2,147,483,647 cents, so that GraphQL's 32-bit `Int` holds it ([order.rs](../../modules/orders/domain/src/order.rs)) | 422 `orders.invalid_total` or `orders.total_too_large` |
-| GraphQL body and batch | JSON, up to 2,097,152 bytes, axum's default; a batch of up to 10 operations ([graphql.rs](../../server/src/graphql.rs)) | 413 `request.too_large` or `graphql.batch_too_long` |
+| GraphQL body and batch | JSON, up to 65,536 bytes (`MAX_BODY_BYTES`); a batch of up to 10 operations ([graphql.rs](../../server/src/graphql.rs)) | 413 `request.too_large` or `graphql.batch_too_long` |
 | GraphQL query size | Across a request's operations, up to 10,000 fields, fragment spreads, inline fragments, arguments, directives and values: a fragment counts where it is defined and at each place it is spread, a variable at each place it is used, and a string one more for each KiB in it. Braces, brackets and parentheses nest up to 64 deep, and selections too once fragments are expanded; no fragment is spread inside itself. Names and numbers are up to 1,024 bytes long. Fields that share a name in a selection set differ in name or arguments up to 100 times, counted as async-graphql's check counts them ([graphql.rs](../../server/src/graphql.rs)) | 413 `graphql.query_too_large` |
 | GraphQL block strings | A block string that a query opens is closed, as GraphQL's grammar requires; async-graphql's parser alone would read it as other strings | 422 `request.invalid_body` |
 | GraphQL root fields | Up to 50 fields of `Query` and `Mutation` across a request's operations, each alias counted, `__typename` not ([graphql.rs](../../server/src/graphql.rs)) | 413 `graphql.too_many_fields` |

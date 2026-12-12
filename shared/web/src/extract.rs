@@ -26,9 +26,10 @@ impl<T: Serialize> IntoResponse for Json<T> {
 }
 
 /// The raw body, as `axum::body::Bytes`, but a body over the route's limit
-/// becomes a 413 problem response (`request.too_large`). Set the limit on
-/// the route with `axum::extract::DefaultBodyLimit::max`; it is 2 MB if
-/// not set.
+/// becomes a 413 problem response (`request.too_large`). Set the limit with
+/// `axum::extract::DefaultBodyLimit::max`: `server` sets 64 KiB for every
+/// route, and the upload route its own. Where nothing sets one, axum's
+/// default is 2 MB.
 #[derive(Debug, Clone, Default)]
 pub struct Bytes(pub axum::body::Bytes);
 

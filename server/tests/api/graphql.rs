@@ -489,7 +489,7 @@ async fn fragments_are_measured_before_async_graphql_expands_them() {
     spread += "fragment f30 on Query { __typename }";
     // No operation spreads these, and each goes a call deeper.
     let mut chained = String::from("{ __typename }\n");
-    for i in 0..10_000 {
+    for i in 0..1_000 {
         chained += &format!("fragment f{i} on Query {{ a ...f{} }}\n", i + 1);
     }
     chained += "fragment f10000 on Query { a }";
@@ -536,7 +536,7 @@ async fn a_block_string_left_open_is_refused_before_it_is_parsed() {
     // It looks for the end of each `"""` as far as the end of the query.
     let slow = format!(
         "{{ enabledFeatures @include(if: [{}]) }}",
-        r#""""x\\""#.repeat(8_000)
+        r#""""x\\""#.repeat(4_000)
     );
 
     for query in [hidden, slow] {
@@ -578,10 +578,10 @@ async fn a_query_that_async_graphql_would_answer_with_millions_of_errors_is_refu
         arguments.join(", "),
         " a".repeat(2_000)
     );
-    // A name of 100 KB, which each conflict's error would repeat.
+    // A name of 2 KiB, which each conflict's error would repeat.
     let name = format!(
         "{{ __typename }} fragment F on Query {{ a: {}{} }}",
-        "z".repeat(100_000),
+        "z".repeat(2 * 1024),
         " a: b".repeat(1_000)
     );
 
@@ -647,19 +647,19 @@ async fn a_request_asks_for_up_to_fifty_fields_of_query_and_mutation() {
 }
 
 #[tokio::test]
-async fn a_body_over_two_megabytes_is_refused_unread() {
+async fn a_body_over_64_kib_is_refused_unread() {
     let app = TestApp::in_memory().await;
-    let padding = " ".repeat(2 * 1024 * 1024);
-    let body = json!({ "query": format!("{{ __typename }}{padding}") }).to_string();
+    let body = |len: usize| {
+        let query = r#"{"query": "{ __typename }"}"#;
+        format!("{query}{}", " ".repeat(len - query.len()))
+    };
 
-    let response = app.post_raw("/graphql", &body).await;
+    let at_the_limit = app.post_raw("/graphql", &body(64 * 1024)).await;
+    let over = app.post_raw("/graphql", &body(64 * 1024 + 1)).await;
 
-    assert_eq!(
-        response.status,
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "{response:?}"
-    );
-    assert_eq!(response.body["code"], "request.too_large");
+    assert_eq!(at_the_limit.status, StatusCode::OK, "{at_the_limit:?}");
+    assert_eq!(over.status, StatusCode::PAYLOAD_TOO_LARGE, "{over:?}");
+    assert_eq!(over.body["code"], "request.too_large");
 }
 
 #[tokio::test]
