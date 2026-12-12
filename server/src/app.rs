@@ -210,10 +210,11 @@ fn cors(origins: Vec<HeaderValue>) -> Option<CorsLayer> {
 /// `web::graphql_actor`.
 ///
 /// The body is read up to axum's default limit, 2 MB, and holds at most
-/// `graphql::MAX_BATCH` operations; past either, and when it is not a
-/// GraphQL request, the caller gets a problem response, as over REST. The
-/// operations share one `web::CostlyCalls`, so the request runs one field
-/// that checks a password or sends an email.
+/// `graphql::MAX_BATCH` operations, which `graphql::read_operations`
+/// measures before async-graphql checks them. Past a limit, and when it is
+/// not a GraphQL request, the caller gets a problem response, as over REST.
+/// The operations share one `web::CostlyCalls`, so the request runs one
+/// field that checks a password or sends an email.
 async fn graphql(
     State(schema): State<AppSchema>,
     CurrentActor(actor): CurrentActor,
