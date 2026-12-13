@@ -6,3 +6,9 @@ paths:
       # (https://github.blog/changelog/2026-05-07-github-actions-concurrency-groups-now-allow-larger-queues),
       # after actionlint 1.7.12, its newest release, which does not know it.
       - 'unexpected key "queue" for "concurrency" section'
+  .github/workflows/scorecard.yml:
+    ignore:
+      # `cache-mode` is GitHub's since September 2026
+      # (https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#cache-mode),
+      # after actionlint 1.7.12, its newest release, which does not know it.
+      - 'unexpected key "cache-mode" for "workflow" section'

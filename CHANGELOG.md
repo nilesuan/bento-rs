@@ -14,6 +14,10 @@ Projects copy the template rather than depend on it, so they receive no change b
 
   A project made from an earlier commit copies `.github/zizmor.yml`, the Workflow security job, and the `# zizmor: ignore` comments of `ci.yml`, `claude.yml` and `dependabot.yml`, with their reasons; adds `persist-credentials: false` to each other checkout; and makes the job a required check of its `main` ruleset once it passes there.
 
+- **OpenSSF Scorecard** (#156): a new workflow, `scorecard.yml`, scores how the repository guards its supply chain, on each push to `main` and weekly. It publishes the score, which the README's badge shows, and uploads what falls short to code scanning, where it holds no pull request ([ADR 0060](docs/adr/0060-score-the-supply-chain-with-openssf-scorecard.md)).
+
+  A project made from an earlier commit copies `.github/workflows/scorecard.yml` and its entry in `.github/actionlint.yaml`, and points the badge at its own repository.
+
 ### Changed
 
 <!-- coderabbit-ai-generated:v1 -->

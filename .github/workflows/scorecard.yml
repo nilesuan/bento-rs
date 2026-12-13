@@ -1,0 +1,73 @@
+name: Scorecard
+
+# OpenSSF Scorecard scores how the repository guards its supply chain: how
+# its dependencies and actions are pinned, what its workflows' tokens may do,
+# dangerous workflow patterns, branch protection, code review, signed
+# releases, a security policy, fuzzing and static analysis among them (ADR
+# 0060). It runs on each push to main, and weekly, so that the checks of the
+# repository's settings and of what it does over time, such as
+# Branch-Protection and Maintained, stay current: GitHub starts no workflow
+# when a ruleset changes.
+#
+# It publishes its results to api.scorecard.dev, for the README's badge, and
+# uploads them to code scanning, where each check that falls short is an
+# alert of the Scorecard tool. The main ruleset's code scanning rule names
+# CodeQL alone, so these alerts hold no pull request.
+#
+# api.scorecard.dev accepts results only from a workflow that keeps to its
+# rules: no `env` or `defaults`, no write permission for the whole workflow,
+# `id-token: write` in this job alone, no container or service, a hosted
+# Ubuntu runner, and no step but actions/checkout, actions/upload-artifact,
+# github/codeql-action/upload-sarif, ossf/scorecard-action and
+# step-security/harden-runner: no `run:` step. A run whose results it rejects
+# fails.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "27 4 * * 1"
+
+# Nothing by default: the job asks for what it needs.
+permissions: {}
+
+# No cache to restore or save: the code this job runs, which may ask for an
+# OIDC token, can leave no cache for main's other jobs to restore. actionlint 1.7.12 does not know the key yet
+# (.github/actionlint.yaml).
+cache-mode: none
+
+# A newer run of the same ref replaces one still going.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scorecard:
+    name: Scorecard
+    runs-on: ubuntu-latest
+    permissions:
+      # To upload the results to code scanning.
+      security-events: write
+      # To sign the results it publishes, with the workflow's identity.
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: results.sarif
+          results_format: sarif
+          publish_results: true
+          fail_on_publish_error: true
+      # The results, for five days, to anyone who reads the run.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: SARIF file
+          path: results.sarif
+          retention-days: 5
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        if: always()
+        with:
+          sarif_file: results.sarif
