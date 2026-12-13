@@ -47,9 +47,6 @@ jobs:
       # To read the history, and compare the commit with the default branch.
       contents: read
     steps:
-      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
       # Only a version tag's run publishes, as the release environment
       # allows: a tag whose name starts with `v` and holds no `/`. Any other
       # run stops here, before it reads or builds anything (ADR 0057).
@@ -202,9 +199,6 @@ jobs:
     outputs:
       attempt: ${{ github.run_attempt }}
     steps:
-      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
       - name: Check that no signing key is a repository or organization secret
         env:
           KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}

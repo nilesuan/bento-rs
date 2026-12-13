@@ -26,7 +26,7 @@ In audit mode, the telemetry cannot be turned off: `disable-telemetry` takes eff
 
 ## Decision
 
-- **Every job that has steps starts with Harden-Runner, in audit mode**, but three: 28 of the 31 jobs, in 11 workflows. The three jobs of `ci.yml` only call the other workflows, and have no steps of their own.
+- **Every job that has steps starts with Harden-Runner, in audit mode**, but seven: 24 of the 31 jobs, in 9 workflows. The three jobs of `ci.yml` only call the other workflows, and have no steps of their own.
 
   ```yaml
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -34,20 +34,27 @@ In audit mode, the telemetry cannot be turned off: `disable-telemetry` takes eff
           egress-policy: audit
   ```
 
-  It is the first step, so that it sees every step after it. A new job starts with it too, unless it publishes or signs a release, or uploads to code scanning, as [`.github/AGENTS.md`](../../.github/AGENTS.md) says.
+  It is the first step, so that it sees every step after it. A new job starts with it too, unless it is the release's, or uploads to code scanning, as [`.github/AGENTS.md`](../../.github/AGENTS.md) says.
 - **It reports and fails no check for what it finds.** Each job's summary links to StepSecurity's report of its run, at `app.stepsecurity.io`: the connections of each step, and, once a few runs have built a baseline for the job, the ones outside it. The post step prints the agent's log in the job's log.
-- **No permission is added, and no other input is set**: no secure registry, which the free tier offers for JavaScript's package managers alone; no policy store, API key or OIDC token. The job whose token has no permission, `release.yml`'s check of the signing key's scope, needs none for it.
+- **No permission is added, and no other input is set**: no secure registry, which the free tier offers for JavaScript's package managers alone; no policy store, API key or OIDC token.
 - **It is pinned by commit, as every action is**, and Dependabot proposes its new commits, as it does for the others. The pin fixes the agent too, through the SHA-256 that the action holds.
-- **The three jobs whose token can publish, sign or write code scanning's alerts leave it out**: `release.yml`'s image job, which publishes the image and signs it, with the signing key or an OIDC token ([ADR 0057](0057-keep-the-signing-key-to-version-tags.md)); `rescan.yml`'s Released image; and Scorecard's upload job. The agent runs as root through every step, part of it from code that cannot be read, and a setting of StepSecurity's sends the files that a job writes to that code. In the first two, `docker/login-action` writes the job's token to disk; the last two upload to code scanning, with a token that can also dismiss a CodeQL alert that holds a merge. There, a record would cost more than it gives:
+- **Seven jobs leave it out, so that it can neither take what they hold nor change what they decide.** The agent runs as root through every step, part of it from code that cannot be read, and a setting of StepSecurity's sends the files that a job writes to that code.
+  - The release's three jobs. The image job publishes the image and signs it, with the signing key or an OIDC token ([ADR 0057](0057-keep-the-signing-key-to-version-tags.md)), and `docker/login-action` writes its token to disk. It publishes on the word of the other two, which check the commit and where the signing key is kept; a private repository on GitHub Free keeps its key as a repository secret, which reaches the second.
+  - The two that upload to code scanning, with a token that can also dismiss a CodeQL alert that holds a merge: `rescan.yml`'s Released image, which logs in with `docker/login-action` too, and Scorecard's upload job.
+  - Workflow security and Secrets, so that what zizmor and Betterleaks scan, and what they report, depends on no code but theirs and the checkout's.
+
+  There, a record would cost more than it gives:
   - `ci.yml`'s Docker image job builds the same Dockerfile, with Harden-Runner, on the commit that a release publishes, and a release needs it to have passed.
   - The image job's first step stays the check that its attempt ran both checks, so that a stale attempt runs no other code.
   - Scorecard's upload job stays as [ADR 0060](0060-score-the-supply-chain-with-openssf-scorecard.md) made it: only GitHub's own actions hold its token.
-  - The release's other two jobs, and the rescan's Advisories, have it.
+  - The rescan's Advisories has it.
+
+  Every other job trusts the agent as it trusts its pinned actions: a compromised agent could change that job's result.
 - **Block mode is left for later.** A job's allow list can be made from its baseline once that is stable, in a decision of its own.
 
 ## Consequences
 
-- **What a job connects to is on record**, step by step, except in those three jobs, and a connection that a job never made before is flagged in StepSecurity's report. Nothing tells the maintainer of one: reading the reports is part of the [maintenance plan](../product/maintenance-plan.md)'s review of the supply chain. Alerts by email or Slack are in the paid tier.
+- **What a job connects to is on record**, step by step, except in those seven jobs, and a connection that a job never made before is flagged in StepSecurity's report. Nothing tells the maintainer of one: reading the reports is part of the [maintenance plan](../product/maintenance-plan.md)'s review of the supply chain. Alerts by email or Slack are in the paid tier.
 - **The reports are about a public repository.** The README links to other public projects' reports on `app.stepsecurity.io`: treat this one's as public too, as its logs are. StepSecurity holds the record of every run, by the repository's name.
 - **The agent's log, in the job's log, records the arguments of each process started with `sudo`.** No workflow here runs `sudo`. GitHub masks a secret it knows in the log, but keep secrets out of a `sudo` command's arguments.
 - **Every job takes a few seconds more**, to download and start the agent. The agent changes the runner's DNS, and Docker's in `/etc/docker/daemon.json`, to send lookups through itself, and restarts Docker: it does so in the first step, before any job's own use of Docker.
