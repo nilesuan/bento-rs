@@ -19,10 +19,16 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 
 Run them from the root.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:9c4418bc0148f8d3cf6929762ee1315bf0f82f3fb77e2a37f1a6c77e88f7396a -->
+
 | What | Command |
 | --- | --- |
 | Check the workflows' security, as CI does but offline | `docker run --rm -v "$PWD":/repo:ro -w /repo ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516 --min-severity low .`. Without a token, zizmor skips the online audits that CI runs with its job's token, which can only read. Don't hand it yours, which may reach more than this repository |
-| Scan every commit for secrets, as CI does | `c=$(git rev-parse --path-format=absolute --git-common-dir); docker run --rm -v "$PWD":"$PWD":ro -v "$c":"$c":ro -w "$PWD" ghcr.io/betterleaks/betterleaks:v1.10.1@sha256:f345c1ac502abc51ec334c3d815ad18a79fb1509555fc4496b2cb88e760681b3 git . --config .github/betterleaks.toml --log-opts=HEAD --redact --no-banner --verbose`. It mounts the clone's git directory too, which a worktree keeps outside it |
+| Scan history for secrets, including merge resolutions and files with NUL bytes | `c=$(git rev-parse --path-format=absolute --git-common-dir); docker run --rm -v "$PWD":"$PWD":ro -v "$c":"$c":ro -w "$PWD" ghcr.io/betterleaks/betterleaks:v1.10.1@sha256:f345c1ac502abc51ec334c3d815ad18a79fb1509555fc4496b2cb88e760681b3 git . --config .github/betterleaks.toml --log-opts="--diff-merges=first-parent --text HEAD" --redact --no-banner --verbose`. Run again with <code>--log-opts="--diff-merges=first-parent HEAD"</code> so Betterleaks can open archives. It mounts the clone's git directory too, which a worktree keeps outside it |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Rules
 
@@ -37,7 +43,13 @@ Run them from the root.
 - **Never put an event's text in `run:` with `${{ … }}`.** A title or a branch name becomes code there. Pass it through `env:`, and quote it. Never run a pull request's code from `pull_request_target`.
 - **Never push a fork's commits to a branch here unless the maintainer asks.** The push runs their workflows, as they define them, with this repository's secrets.
 - **Never ignore a zizmor finding to pass.** Fix the workflow. An ignore needs the maintainer's agreement, and a `# zizmor: ignore[<audit>]` comment within the lines zizmor names, with its reason beside it. `zizmor.yml` holds settings, never an ignore. When zizmor's image is updated, in `commit.yml` and in the command above, its new findings are fixed in the same pull request.
-- **Never allow a value in `betterleaks.toml`, or skip the Secrets job, to pass.** A secret that the job finds was pushed, and is public: rotate it, then take it out of the branch's history. Allow only a value shown to be no secret, by its exact text, for the one rule that reports it, with the maintainer's agreement and the reason beside it. Keep `--redact` wherever it runs in CI, whose logs anyone can read, and never run it with `--validation`, which sends what it finds to the service that issued it. When Betterleaks' image is updated, in `commit.yml`, in the hook of CONTRIBUTING.md and in the command above, its new findings are fixed in the same pull request ([ADR 0061](../docs/adr/0061-scan-every-commit-for-secrets-with-betterleaks.md)).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8f67c484113b269d23dabf5bcd3bc646e6977b496b939dc2bd0039d6f902e8cf -->
+
+- **Never allow a value in `betterleaks.toml`, or skip the Secrets job, to pass.** A secret that the job finds was pushed, and is public: rotate it, then take it out of the branch's history before it merges. If it reaches `main`, revoke or rotate it immediately and keep the check required on the protected history. The maintainer decides whether to resume delivery from a clean successor repository initialized from a snapshot with the exposed value removed. Require the same protections and Secrets check there before resuming delivery. Allow only a value shown to be no secret, by its exact text, for the one rule that reports it, with the maintainer's agreement and the reason beside it. Keep `--redact` wherever it runs in CI, whose logs anyone can read, and never run it with `--validation`, which sends what it finds to the service that issued it. When Betterleaks' image is updated, in both scan steps in `commit.yml`, in the hook of CONTRIBUTING.md and in the command above, its new findings are fixed in the same pull request ([ADR 0061](../docs/adr/0061-scan-every-commit-for-secrets-with-betterleaks.md)).
+
+<!-- /coderabbit-ai-generated:v1 -->
 - **Never lower the image scan's cutoff, or ignore a finding, to pass.** Update the base image or the crate. An ignore needs the maintainer's agreement, and its reason written beside it, in `grype.yaml`, which a release's scan does not read: a release never ignores one. Record it as a [known issue](../docs/product/known-issues.md), with the date it ends.
 - **Never ignore an advisory in `deny.toml`, or widen what it allows, to pass.** Update the crate, or replace it. An ignore needs the maintainer's agreement, its reason, the issue that ends it, and an `expiry`, after which the advisory fails again. A licence joins `allow` only once the maintainer has read it ([ADR 0056](../docs/adr/0056-check-every-crates-advisories-and-licences.md)).
 - **Never dismiss a CodeQL alert to pass, unless it is in code compiled only for tests.** The `main` ruleset holds a pull request while CodeQL reports on it an alert of high or critical security severity, or one of error severity. The rule does not apply to Dependabot pull requests analyzed by default setup.
