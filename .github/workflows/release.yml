@@ -130,8 +130,14 @@ jobs:
           # GitHub answers there with a 403 whose message, in the body that
           # gh prints, says to upgrade: that answer alone means that no
           # ruleset requires a check. Any other failure fails the step, and
-          # gh has printed why.
-          if response=$(gh api --include "repos/$GITHUB_REPOSITORY/rules/branches/$DEFAULT_BRANCH"); then
+          # gh has printed why. The rules come a page at a time, and this
+          # reads one page of 100: a Link to a next page fails the step,
+          # rather than leave out the checks that page requires.
+          if response=$(gh api --include "repos/$GITHUB_REPOSITORY/rules/branches/$DEFAULT_BRANCH?per_page=100"); then
+            if grep -qi '^link:.*rel="next"' <<< "${response%%$'\r\n\r\n'*}"; then
+              echo "::error::$DEFAULT_BRANCH has more than 100 rules, and this step reads the first 100. Make it read them all before a release"
+              exit 1
+            fi
             rules=${response#*$'\r\n\r\n'}
           else
             status=${response%%$'\n'*}
