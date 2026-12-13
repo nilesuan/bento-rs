@@ -397,4 +397,128 @@ mod tests {
         assert_eq!(file.blob_key(), &BlobKey::for_file(file.id()));
         assert_eq!(file.size_bytes(), 3);
     }
+
+    mod properties {
+        use proptest::prelude::*;
+        use proptest::string::string_regex;
+
+        use super::*;
+
+        /// The text-direction marks, embeddings, overrides and isolates
+        /// that a file name may not hold.
+        const DIRECTION: [char; 11] = [
+            '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}',
+            '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+
+        /// Text made mostly of `special` characters, with any others among
+        /// them.
+        fn text_of(special: &'static [char], max: usize) -> impl Strategy<Value = String> {
+            prop::collection::vec(
+                prop_oneof![3 => prop::sample::select(special), 1 => any::<char>()],
+                0..=max,
+            )
+            .prop_map(String::from_iter)
+        }
+
+        /// Mostly names that pass, some past the longest, and mostly what
+        /// names may not hold.
+        fn file_name_text() -> impl Strategy<Value = String> {
+            prop_oneof![
+                string_regex("[ .a-zA-Z0-9é報_-]{0,260}").unwrap(),
+                text_of(
+                    &[
+                        'a', '.', ' ', '/', '\\', '\t', '\n', '\u{0}', '\u{85}', '\u{a0}',
+                        '\u{3000}', '報', '\u{200e}', '\u{202e}', '\u{2066}', '\u{2069}',
+                    ],
+                    24,
+                ),
+            ]
+        }
+
+        /// Mostly media types, in any case and with parameters, some past
+        /// the longest, and mostly what media types may not hold.
+        fn content_type_text() -> impl Strategy<Value = String> {
+            prop_oneof![
+                string_regex(concat!(
+                    " {0,2}[A-Za-z0-9!#$%&'*+.^_`|~-]{1,12}",
+                    "/[A-Za-z0-9!#$%&'*+.^_`|~-]{1,12} {0,2}(; ?[ -~]{0,24})?",
+                ))
+                .unwrap(),
+                string_regex("[a-z]{1,8}/[a-z]{1,8};[ -~]{230,250}").unwrap(),
+                text_of(
+                    &[
+                        'a', 'B', '/', ';', ' ', '=', '"', '\t', '\r', '\n', '\u{0}', '\u{7f}',
+                        'é', '\u{a0}',
+                    ],
+                    24,
+                ),
+            ]
+        }
+
+        /// A key as its docs describe one: 1 to 200 characters out of
+        /// `a-z`, `0-9`, `.`, `_` and `-`, starting with a letter or a
+        /// digit.
+        fn is_portable(key: &str) -> bool {
+            let letter_or_digit = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+            (1..=BlobKey::MAX_LENGTH).contains(&key.chars().count())
+                && key.starts_with(letter_or_digit)
+                && key
+                    .chars()
+                    .all(|c| letter_or_digit(c) || matches!(c, '.' | '_' | '-'))
+        }
+
+        proptest! {
+            #[test]
+            fn a_file_name_is_never_a_path_and_never_misleads(raw in file_name_text()) {
+                if let Ok(name) = FileName::parse(&raw) {
+                    let text = name.as_str();
+                    prop_assert_eq!(text, raw.trim());
+                    prop_assert!((1..=FileName::MAX_CHARS).contains(&text.chars().count()));
+                    prop_assert!(text != "." && text != "..");
+                    let forbidden =
+                        |c: char| c == '/' || c == '\\' || c.is_control() || DIRECTION.contains(&c);
+                    prop_assert!(!text.chars().any(forbidden));
+                    prop_assert_eq!(FileName::parse(text), Ok(name.clone()));
+                }
+            }
+
+            #[test]
+            fn a_content_type_is_the_same_in_any_case_and_reads_back_the_same(
+                raw in content_type_text(),
+            ) {
+                if let Ok(content_type) = ContentType::parse(&raw) {
+                    let essence = content_type.essence();
+                    let parameters = content_type.as_str().strip_prefix(essence);
+                    let shouted = format!(
+                        "{}{}",
+                        essence.to_ascii_uppercase(),
+                        parameters.unwrap_or_default(),
+                    );
+                    let stored = content_type.as_str();
+                    prop_assert_eq!(essence, essence.to_ascii_lowercase());
+                    prop_assert!(stored.len() <= ContentType::MAX_LENGTH);
+                    prop_assert_eq!(ContentType::parse(&shouted), Ok(content_type.clone()));
+                    prop_assert_eq!(ContentType::parse(stored), Ok(content_type.clone()));
+                }
+            }
+
+            #[test]
+            fn blob_keys_are_exactly_the_portable_names(
+                raw in prop_oneof![
+                    string_regex("[a-z0-9._-]{0,205}").unwrap(),
+                    text_of(&['a', '0', '.', '_', '-', 'A', '/', '\\', ' ', 'ü', '\u{0}'], 12),
+                ],
+            ) {
+                prop_assert_eq!(BlobKey::parse(&raw).is_some(), is_portable(&raw));
+            }
+
+            #[test]
+            fn every_file_s_content_is_kept_under_a_valid_key(id in any::<u128>()) {
+                let key = BlobKey::for_file(FileId::from_uuid(Uuid::from_u128(id)));
+
+                prop_assert_eq!(BlobKey::parse(key.as_str()), Some(key));
+            }
+        }
+    }
 }

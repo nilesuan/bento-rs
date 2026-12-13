@@ -86,4 +86,33 @@ mod tests {
         assert!(!format!("{password:?}{hash:?}").contains("horse"));
         assert!(!format!("{hash:?}").contains("secret"));
     }
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn a_password_is_any_12_to_128_characters_kept_as_typed(
+                raw in prop::collection::vec(prop_oneof![any::<char>(), Just(' ')], 0..=140)
+                    .prop_map(String::from_iter),
+            ) {
+                let long_enough = (Password::MIN_CHARS..=Password::MAX_CHARS)
+                    .contains(&raw.chars().count());
+
+                match Password::parse(&raw) {
+                    Ok(password) => {
+                        prop_assert!(long_enough);
+                        prop_assert_eq!(password.expose(), raw.as_str());
+                        prop_assert_eq!(format!("{password:?}"), "Password(<redacted>)");
+                    }
+                    Err(err) => {
+                        prop_assert!(!long_enough);
+                        prop_assert_eq!(err, IdentityError::WeakPassword);
+                    }
+                }
+            }
+        }
+    }
 }

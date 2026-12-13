@@ -55,4 +55,42 @@ mod tests {
             "Adá Lovelace"
         );
     }
+
+    mod properties {
+        use proptest::prelude::*;
+        use proptest::string::string_regex;
+
+        use super::*;
+
+        /// Mostly names, some past the longest, and mostly what names may
+        /// not hold.
+        fn name_text() -> impl Strategy<Value = String> {
+            let special = prop::sample::select(
+                &[
+                    'a', ' ', '\r', '\n', '\t', '\u{0}', '\u{1b}', '\u{85}', '\u{a0}', '\u{3000}',
+                    'é',
+                ][..],
+            );
+            prop_oneof![
+                string_regex(" {0,2}[a-zA-Z0-9 .'é報-]{0,105} {0,2}").unwrap(),
+                prop::collection::vec(prop_oneof![3 => special, 1 => any::<char>()], 0..30)
+                    .prop_map(String::from_iter),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn a_name_is_trimmed_without_control_characters_and_reads_back_the_same(
+                raw in name_text(),
+            ) {
+                if let Ok(name) = UserName::parse(&raw) {
+                    let text = name.as_str();
+                    prop_assert_eq!(text, raw.trim());
+                    prop_assert!((1..=UserName::MAX_CHARS).contains(&text.chars().count()));
+                    prop_assert!(!text.chars().any(char::is_control));
+                    prop_assert_eq!(UserName::parse(text), Ok(name.clone()));
+                }
+            }
+        }
+    }
 }

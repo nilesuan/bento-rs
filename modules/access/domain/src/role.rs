@@ -288,4 +288,43 @@ mod tests {
         assert_eq!(role.sync_built_in(None, 4), Synced::Stamped);
         assert_eq!(role.built_in_revision(), Some(4));
     }
+
+    mod properties {
+        use proptest::prelude::*;
+        use proptest::string::string_regex;
+
+        use super::*;
+
+        /// A name as the docs describe one, and as the migration's check
+        /// lets `access.roles` hold it: `^[a-z][a-z0-9_]{0,62}$`.
+        fn is_role_name(name: &str) -> bool {
+            name.chars().count() <= 63
+                && name.starts_with(|c: char| c.is_ascii_lowercase())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        }
+
+        proptest! {
+            #[test]
+            fn a_role_name_is_what_its_docs_and_its_table_allow(
+                raw in prop_oneof![
+                    string_regex("[a-z0-9_]{0,66}").unwrap(),
+                    string_regex("[a-z][a-z0-9_]{60,64}").unwrap(),
+                    prop::collection::vec(
+                        prop_oneof![
+                            3 => prop::sample::select(
+                                &['a', '0', '_', 'A', '-', ' ', 'é', '\u{0}'][..]
+                            ),
+                            1 => any::<char>(),
+                        ],
+                        0..12,
+                    )
+                    .prop_map(String::from_iter),
+                ],
+            ) {
+                prop_assert_eq!(RoleName::parse(&raw).is_ok(), is_role_name(&raw));
+            }
+        }
+    }
 }

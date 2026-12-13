@@ -82,4 +82,62 @@ mod tests {
             assert_eq!(Email::parse(raw), Err(UserError::InvalidEmail), "{raw:?}");
         }
     }
+
+    mod properties {
+        use proptest::prelude::*;
+        use proptest::string::string_regex;
+
+        use super::*;
+
+        /// Mostly addresses, in any case and with letters whose lower case
+        /// is longer or not ASCII, some past the longest, and mostly what
+        /// addresses may not hold.
+        fn email_text() -> impl Strategy<Value = String> {
+            let special = prop::sample::select(
+                &[
+                    'a', 'A', '@', '.', ' ', '\t', '\n', '\u{0}', '\u{a0}', '<', '>', '"', '(',
+                    ')', ',', ';', ':', '[', ']', '\\', 'É', 'Σ', 'İ', 'Ⱥ', '\u{212a}',
+                ][..],
+            );
+            prop_oneof![
+                string_regex(concat!(
+                    " ?[a-zA-Z0-9.+_ÉΣİȺß\u{212a}-]{1,20}",
+                    "@[a-zA-Z0-9Σ\u{212a}-]{0,10}(\\.[a-zA-Z0-9-]{0,10}){0,3} ?",
+                ))
+                .unwrap(),
+                string_regex("[a-zA-Z]{60,64}@[a-z]{60,64}\\.[a-z]{60,64}\\.[a-zȺ]{60,64}")
+                    .unwrap(),
+                prop::collection::vec(prop_oneof![3 => special, 1 => any::<char>()], 0..30)
+                    .prop_map(String::from_iter),
+            ]
+        }
+
+        /// `local@domain.tld`: one `@`, something before it, and a domain of
+        /// two labels or more, none of them empty.
+        fn is_local_at_domain_tld(address: &str) -> bool {
+            address.split_once('@').is_some_and(|(local, domain)| {
+                !local.is_empty()
+                    && !domain.contains('@')
+                    && domain.contains('.')
+                    && domain.split('.').all(|label| !label.is_empty())
+            })
+        }
+
+        proptest! {
+            #[test]
+            fn an_email_is_lowercased_and_the_same_in_any_case(raw in email_text()) {
+                if let Ok(email) = Email::parse(&raw) {
+                    let text = email.as_str();
+                    prop_assert_eq!(text, text.to_lowercase());
+                    prop_assert!(text.len() <= Email::MAX_LEN);
+                    prop_assert!(is_local_at_domain_tld(text));
+                    let forbidden =
+                        |c: char| c.is_whitespace() || c.is_control() || SPECIALS.contains(&c);
+                    prop_assert!(!text.chars().any(forbidden));
+                    prop_assert_eq!(Email::parse(&text.to_ascii_uppercase()), Ok(email.clone()));
+                    prop_assert_eq!(Email::parse(text), Ok(email.clone()));
+                }
+            }
+        }
+    }
 }

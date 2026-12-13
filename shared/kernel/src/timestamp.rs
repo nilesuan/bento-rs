@@ -1146,4 +1146,103 @@ mod tests {
         assert_eq!(TimeDelta::nanoseconds(1).to_string(), "PT0.000000001S");
         assert_eq!(format!("{:?}", TimeDelta::seconds(-1)), "-PT1S");
     }
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        /// Any instant in the range, with each length of fraction that
+        /// `AutoSi` writes: none, 3, 6 or 9 digits.
+        fn any_time() -> impl Strategy<Value = Timestamp> {
+            let nanos = prop_oneof![
+                Just(0),
+                (0..1_000_u32).prop_map(|millis| millis * 1_000_000),
+                (0..1_000_000_u32).prop_map(|micros| micros * 1_000),
+                0..NANOS_PER_SECOND,
+            ];
+            (
+                Timestamp::MIN.timestamp()..=Timestamp::MAX.timestamp(),
+                nanos,
+            )
+                .prop_map(|(seconds, nanos)| at(seconds, nanos))
+        }
+
+        /// Text near a time's: what times are written with, in any order,
+        /// or a written time with one character added, dropped or changed.
+        fn time_text() -> impl Strategy<Value = String> {
+            const WRITTEN_WITH: &[char] = &[
+                '0', '1', '2', '5', '9', '-', '+', '\u{2212}', ':', '.', ' ', 'T', 't', 'Z', 'z',
+                'U', 'C',
+            ];
+            let character =
+                prop_oneof![3 => prop::sample::select(WRITTEN_WITH), 1 => any::<char>()];
+            let written = (any_time(), 0..3_u8).prop_map(|(at, form)| match form {
+                0 => at.to_string(),
+                1 => format!("{at:?}"),
+                _ => at.to_rfc3339_opts(SecondsFormat::Nanos, false),
+            });
+            let edited = (
+                written,
+                any::<prop::sample::Index>(),
+                character.clone(),
+                0..3_u8,
+            )
+                .prop_map(|(text, index, character, edit)| {
+                    let mut characters: Vec<char> = text.chars().collect();
+                    let at = index.index(characters.len());
+                    match edit {
+                        0 => characters.insert(at, character),
+                        1 => {
+                            characters.remove(at);
+                        }
+                        _ => {
+                            if let Some(changed) = characters.get_mut(at) {
+                                *changed = character;
+                            }
+                        }
+                    }
+                    String::from_iter(characters)
+                });
+            prop_oneof![
+                prop::collection::vec(character, 0..40).prop_map(String::from_iter),
+                edited,
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn reading_any_text_as_a_time_never_panics(text in time_text()) {
+                let _ = text.parse::<Timestamp>();
+                let _ = Timestamp::parse_from_rfc3339(&text);
+                let _ = Timestamp::parse_from_ymd(&text);
+            }
+
+            #[test]
+            fn every_time_reads_back_from_its_log_text_and_its_json(at in any_time()) {
+                let json = format!("{at:?}");
+
+                prop_assert_eq!(at.to_string().parse::<Timestamp>(), Ok(at));
+                prop_assert_eq!(json.parse::<Timestamp>(), Ok(at));
+                prop_assert_eq!(json, at.to_rfc3339_opts(SecondsFormat::AutoSi, true));
+            }
+
+            #[test]
+            fn rfc_3339_with_every_digit_reads_back_as_a_policy_date_in_years_of_four_digits(
+                at in any_time(),
+                every_digit in prop_oneof![Just(SecondsFormat::Nanos), Just(SecondsFormat::AutoSi)],
+                use_z in any::<bool>(),
+            ) {
+                let text = at.to_rfc3339_opts(every_digit, use_z);
+
+                let read = Timestamp::parse_from_rfc3339(&text);
+
+                if (0..=9999).contains(&at.0.year()) {
+                    prop_assert_eq!(read, Ok(at));
+                } else {
+                    prop_assert!(read.is_err(), "{} has a sign before its year", text);
+                }
+            }
+        }
+    }
 }

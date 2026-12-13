@@ -6,6 +6,10 @@ Projects copy the template rather than depend on it, so they receive no change b
 
 ## [Unreleased]
 
+### Added
+
+- **Property tests of the parsers of untrusted text**: `proptest`, a dev-dependency, generates 256 cases for each property, and checks that reading any text never panics, that what a parser accepts keeps the promises its docs make, and that what the code writes or stores reads back the same. They cover page cursors and limits; times, in log text, JSON, GraphQL's scalar and policies' dates; file names, content types and blob keys; email addresses and subjects; users' emails and names; passwords; policy documents, their conditions and patterns, and how long matching many wildcards takes; and the names of policies, roles and groups. [Testing](docs/testing.md#writing-tests) says how to write them. A project made from an earlier commit copies the `properties` modules, and adds `proptest` to its `[workspace.dependencies]` and to the crates' `[dev-dependencies]`.
+
 ### Changed
 
 - **A migration validates the check on policy names** (#135): `20261212024739_validate_policy_names_not_only_dots.sql` validates `policies_name_not_only_dots`, which 0.1.0 added `NOT VALID`, so that Postgres knows the rows written before it pass too. Postgres has checked every write since the check was added, so no write that passed before is refused, and the lock that validating takes lets reads and writes go on. A project made from an earlier commit copies that file into its `modules/access/infrastructure/migrations/`.

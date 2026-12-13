@@ -335,4 +335,44 @@ mod tests {
             Err(AccessError::InvalidDescription)
         );
     }
+
+    mod properties {
+        use proptest::prelude::*;
+        use proptest::string::string_regex;
+
+        use super::*;
+
+        /// A name as the docs describe one, and as the migrations' checks
+        /// let `access.policies` hold it: `^[A-Za-z0-9+=,.@_-]{1,128}$`,
+        /// but not `^\.+$`.
+        fn is_policy_name(name: &str) -> bool {
+            (1..=128).contains(&name.chars().count())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+=,.@_-".contains(c))
+                && !name.chars().all(|c| c == '.')
+        }
+
+        proptest! {
+            #[test]
+            fn a_policy_name_is_what_its_docs_and_its_table_allow(
+                raw in prop_oneof![
+                    string_regex("[A-Za-z0-9+=,.@_-]{0,130}").unwrap(),
+                    string_regex("\\.{1,3}").unwrap(),
+                    prop::collection::vec(
+                        prop_oneof![
+                            3 => prop::sample::select(
+                                &['a', 'Z', '0', '.', '+', '@', ' ', '/', '*', 'é', '\u{0}'][..]
+                            ),
+                            1 => any::<char>(),
+                        ],
+                        0..12,
+                    )
+                    .prop_map(String::from_iter),
+                ],
+            ) {
+                prop_assert_eq!(PolicyName::parse(&raw).is_ok(), is_policy_name(&raw));
+            }
+        }
+    }
 }
