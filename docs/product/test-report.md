@@ -111,10 +111,6 @@ What these runs do not cover: a rollout and a rollback against a deployment, a d
 
 ## Defects and gaps
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:c84f3b94314d5412e3ad80a69d07d1552fbe6c28501a2f78830e1185261d00a9 -->
-
 | ID | Reproduction and impact | Severity | Priority | Owner | State | Evidence |
 |---|---|---|---|---|---|---|
 | DEF-01 | Three types that hold an email's body derived `Debug`, so any `{:?}` printed the link in it, and with it a working token. Found while building #6 | High | Fix before release | Maintainer | Closed: fixed in #7 | The `debug_output_leaves_out_the_body` tests |
@@ -130,8 +126,6 @@ What these runs do not cover: a rollout and a rollback against a deployment, a d
 | GAP-05 | No load, soak or security testing. Since #160, property tests generate inputs for the parsers of untrusted text, 256 for each of 34 properties at every run of the tests ([testing](../testing.md#writing-tests)). Fuzzing covers the domain's parsers of untrusted text alone: CI is set to fuzz them on each pull request that can affect a package, and each night ([ADR 0062](../adr/0062-fuzz-the-parsers-of-untrusted-text.md)). #159's run [49096801892](https://github.com/nilesuan/bento-rs/actions/runs/49096801892) fuzzed each of the 12 targets for about 25 seconds, from an empty corpus, on `b041974` on 2026-12-13, and found no crash; the nightly hour has not run yet: NOT RUN. Dependabot watches `main`, and since #115, CI checks crates against RustSec's advisories and the licences that `deny.toml` allows when the branch's changes since it left `main` can affect a package, and on each push to `main` ([ADR 0056](../adr/0056-check-every-crates-advisories-and-licences.md)). The DAST workflow tests the running server from outside, on each pull request that can change it and on `main` ([ADR 0065](../adr/0065-test-the-running-server-from-outside.md)): NOT RUN in CI yet | Medium | Before a project faces the internet | Maintainer | Open | [Risks](risks.md), RISK-05 |
 | GAP-06 | Shutdown is not tested with a request or a job in flight at the signal. Since #44, CI stops `serve` and `work` with SIGTERM (`server/tests/probes.rs`), a test checks that requests are served while readiness answers 503, and the notification worker's stop is tested with an email in hand | Low | Next release | Maintainer | Open | T-09; [CI runs on main](#ci-runs-on-main-since-the-stack) |
 | GAP-07 | Only Postgres 18 is tested | Low | When a project needs another version | The project | Open | [docker-compose.yml](../../docker-compose.yml), which CI starts Postgres from since #52 |
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ## Quality attributes and operational checks
 

@@ -37,10 +37,6 @@
 
 The frequencies below are proposals. The maintainer has not agreed to them yet.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:525bbc1acd3cdff4d25b53a529772650ea24480551293a3168d7dcd6920a8958 -->
-
 | Activity | Asset or scope | Frequency or trigger | Owner and backup | Procedure | Evidence of completion | Escalation |
 |---|---|---|---|---|---|---|
 | Dependency and vulnerability review | `Cargo.lock`; the base and service images | Monthly and before each release; at once when an advisory names a crate in use, or a run of `rescan.yml` fails | Maintainer; no backup | Read Dependabot's alerts and pull requests, which cover `main`. `cargo update`, which stays within the minimum Rust version. Since #115, CI's Dependencies job checks every crate against the [RustSec advisories](https://rustsec.org/), and its licence, on each push that can affect a package and each push to `main` ([ADR 0056](../adr/0056-check-every-crates-advisories-and-licences.md)). For each monthly and pre-release review, run `cargo deny --locked check` against the current `Cargo.lock` to catch advisories published since the last CI run. Every Monday, `rescan.yml` checks `main`'s crates for advisories and scans the newest release's image again: read its failed runs, and its alerts in code scanning (`released-image`). A fix for the image ships in a patch release ([ADR 0066](../adr/0066-rescan-the-released-image-and-mains-crates-every-week.md)). Read the warnings, such as crates in more than one version, and before an ignore in `deny.toml` ends, replace the crate or decide again ([risks](risks.md), RISK-05). Review and merge Dependabot's weekly pull requests for the base images' digests and the actions' commits ([ADR 0030](../adr/0030-pin-scan-and-sign-the-image.md)), and update the Dockerfile frontend's digest by hand, which Dependabot does not read. Read the images' release notes. Since #166, for every workflow run on `main` or in a pull request since the previous review, read the Harden-Runner reports linked in the job summaries for connections StepSecurity flags outside the job's baseline. Include both nightly `fuzz.yml` runs (batch fuzzing and corpus pruning), and pull request runs of `claude-code-review.yml` and `mutants.yml`. With StepSecurity Enterprise, the Detections page's Anomalous Network Calls tab can be used to review flagged calls across runs. A job with no report was not recorded ([ADR 0068](../adr/0068-record-what-each-ci-job-connects-to-with-harden-runner.md)) | A pull request of updates, with CI passing | [SECURITY.md](../../SECURITY.md) |
@@ -49,8 +45,6 @@ The frequencies below are proposals. The maintainer has not agreed to them yet.
 | Access, key and certificate review | Who may push to and administer the repository, and who may pass the rulesets on `main` and the `v*` tags (`gh api repos/nilesuan/bento-rs/rulesets`); the GitHub credentials that agents use; the one repository secret, `CLAUDE_CODE_OAUTH_TOKEN`, which the Claude workflows of #15 use (`ci.yml` uses none) | Before each release | Maintainer; no backup | Review the repository's collaborators and the rulesets' bypass lists; revoke unused tokens | A line in [status](status.md) | None |
 | Capacity, cost and data retention review | N/A: no running service; CI is free for public repositories | None | None | None | None | None |
 | Runbook and contact validation | The reporting route in SECURITY.md; the [runbook](runbook.md) | Before each release | Maintainer; no backup | Check that private vulnerability reporting is on: `gh api repos/nilesuan/bento-rs/private-vulnerability-reporting` | A line in [status](status.md). Last: on, 2026-12-11 ([status](status.md#boundary-decision-and-updates)) | None |
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ## Change handling
 
@@ -119,13 +113,7 @@ This section is also the internal record behind [SECURITY.md](../../SECURITY.md)
 - **Deadlines:** none are promised in public. Internal targets are pending the maintainer's decision.
 - **Fixing:** in a private fork from the advisory. The advisory and the changelog then name the affected releases and what projects must change.
 - **Exceptions:** recorded in [known issues](known-issues.md).
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:60aec829c3893cc26514c7b0553ca419f31091e8a7c161c919c30c7ed81fcf7c -->
-
 - **Dependencies:** Dependabot's alerts and security updates are on for `main`, and there were no alerts on 2026-12-04. Since #115, CI's Dependencies job checks crates against RustSec's advisories on each push to a branch whose changes since it left `main` can affect a package, and on each push to `main` ([risks](risks.md), RISK-05). Every Monday, [`rescan.yml`](../../.github/workflows/rescan.yml) checks `main`'s crates against RustSec's advisories, and scans the newest release's image with Grype, as its release did. GitHub notifies the maintainer of a failed run, and each vulnerability with a fix in the image is an alert in code scanning, under the category `released-image` ([ADR 0066](../adr/0066-rescan-the-released-image-and-mains-crates-every-week.md)).
-
-<!-- /coderabbit-ai-generated:v1 -->
 - **Secrets:** GitHub's secret scanning and push protection are on, for the patterns that GitHub knows. Since #157, CI's Secrets job scans every commit of each push with Betterleaks, whose rules also find private keys, passwords in URLs and credentials beside a name, and [CONTRIBUTING.md](../../CONTRIBUTING.md#keep-secrets-out-of-commits) installs the same scan as a pre-commit hook ([ADR 0061](../adr/0061-scan-every-commit-for-secrets-with-betterleaks.md)).
 - **Publication record:**
   - SECURITY.md was prepared in #16.

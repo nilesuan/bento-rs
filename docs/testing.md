@@ -68,19 +68,9 @@ Outside the tiers, [Scorecard](../.github/workflows/scorecard.yml) scores how th
 
 Every job of these workflows starts with [Harden-Runner](https://github.com/step-security/harden-runner), in audit mode, but What changed, What the pull request changes, DAST scope, Workflow security, Secrets, and the two that upload to code scanning, Released image and Scorecard's upload. It records each domain the job resolves and each connection it makes, with the process that made it, and the job's summary links to StepSecurity's report of them. It fails no check for what it finds, and blocks only what StepSecurity's global block list names ([ADR 0068](adr/0068-record-what-each-ci-job-connects-to-with-harden-runner.md)). A job can end with no report: when StepSecurity's service cannot be reached, or when the agent could not be installed, which its step logs as an error. That job was not recorded.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:15a7231fd7c68bdff93148d822e867dc4eb3ec0b30a8ef2a92eed53c16edef64 -->
-
-<!-- coderabbit-ai-generated-section:v1:33b9b838365f8dc1044809149e894cdb1011273599d2fff28e8237541db9c9cd -->
-
-<!-- coderabbit-ai-generated-section:v1:1ae87d8cb8b9d0b4f47b2bb3a0c7cd0fb58a4faf91119a2e67f461f96f073caf -->
-
 The default branch ruleset requires each check from Commit, Secrets and Pull request by name, once it has passed on `main`, as Dependencies has since 2026-12-09 ([ADR 0056](adr/0056-check-every-crates-advisories-and-licences.md)). A release of a commit from #155 on needs them too: `release.yml` publishes a commit only if its push run of `ci.yml` passed each check that the ruleset requires, and a tag runs the `release.yml` of the commit it names ([ADR 0059](adr/0059-check-the-workflows-security-with-zizmor.md)). Require both change detection jobs because a skipped check counts as passed. It also requires CodeQL's results, from code scanning's default setup, which runs the extended query suite since 2026-12-13 ([ADR 0064](adr/0064-run-codeqls-extended-query-suite.md)): a pull request cannot merge while CodeQL reports on it an alert of high or critical security severity, or one of error severity, or while CodeQL is still running on it. The rule does not apply to Dependabot pull requests analyzed by default setup. Commit uses cargo-machete for unused dependencies, cargo-deny for the dependencies' advisories, licences and sources, as [`deny.toml`](../deny.toml) says, actionlint and shellcheck for workflows, zizmor for their security ([ADR 0059](adr/0059-check-the-workflows-security-with-zizmor.md)), ast-grep for the patterns in the code that the rules forbid, such as a secret in a log or SQL built with `format!` ([ADR 0067](adr/0067-check-the-code-for-forbidden-patterns-with-ast-grep.md)), and treats Rust documentation warnings as errors, including for private items. Pull request starts only the services the selected integration tests need.
 
 If your branch predates #115, merge `main` into it or rebase it onto `main`. For a branch in this repository, push again: the next Commit run reports the Dependencies check, even if it skips the job because no package is affected. Pushing to a fork does not run Commit in this repository. For a pull request from a fork, a maintainer must read the change, its workflows first, before pushing its commits to a branch here to run Commit ([build and deployment](product/build-and-deployment.md#build-and-verification)).
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 Each push checks what its branch has changed since it left `main`, so the checks of a pull request's last commit cover the whole pull request. What `cargo xtask affected` chooses, by change:
 

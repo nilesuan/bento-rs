@@ -159,10 +159,6 @@ None ships, there is no catalogue, and the template provisions nothing in the lo
 
 ## Verification
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:b1bd2d9b38a09fa451cb0d6887dcdc4f9cd648d85a8bdc5bbd42fc2f781af8ee -->
-
 | Scenario | Expected signal and action | Safe exercise method | Environment | Actual result | Evidence |
 |---|---|---|---|---|---|
 | Request span and metric | named after the route, continuing the caller's trace, without the query; a 5xx is an error; series by route | unit tests ([observability.rs], [telemetry.rs]) | CI | PASS | CI run |
@@ -176,8 +172,6 @@ None ships, there is no catalogue, and the template provisions nothing in the lo
 | Trace sampling | a ratio sampler keeps its share | count the traces | local | NOT RUN | only the setting is checked |
 | Missing data | silence is noticed | stop the collector | local | NOT RUN | no check ships |
 | Alert delivery | N/A: no alert ships | N/A | N/A | N/A | N/A |
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 The CI run is GitHub Actions run 47364609118 (2026-12-04, commit `c615b15`, this branch's code, [ci.yml](../../.github/workflows/ci.yml)); its log lists each test as `ok`. A row that names a run of its own passed in that run instead. A PASS holds for the commit its run tested, not a deployment ([test report](test-report.md)).
 
