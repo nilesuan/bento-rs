@@ -259,23 +259,24 @@ mod tests {
         assert_eq!(stored.cancelled_at(), Some(others_time()));
     }
 
-    /// Orders that always hold the order placed, and refuse every write as
-    /// changed since its read: a race lost every time.
-    struct AlwaysChanged {
+    /// Orders that always hold the order placed, and refuse every write with
+    /// the error that `refusal` makes, such as a race lost every time.
+    struct AlwaysRefused {
         order: Order,
+        refusal: fn() -> AppError,
         reads: AtomicUsize,
         writes: AtomicUsize,
     }
 
     #[async_trait]
-    impl OrderRepository for AlwaysChanged {
+    impl OrderRepository for AlwaysRefused {
         async fn insert(&self, _: &Order) -> Result<(), AppError> {
             unreachable!("nothing is placed")
         }
 
         async fn update(&self, _: &Order, _: OrderStatus) -> Result<(), AppError> {
             self.writes.fetch_add(1, Ordering::SeqCst);
-            Err(OrderError::ChangedConcurrently.into())
+            Err((self.refusal)())
         }
 
         async fn find_by_id(&self, _: OrderId) -> Result<Option<Order>, AppError> {
@@ -300,8 +301,9 @@ mod tests {
     async fn a_cancel_that_loses_twice_gives_up() {
         let ada = Uuid::now_v7();
         let order = Order::place(CustomerId::from_uuid(ada), 4_200, clock().0).unwrap();
-        let orders = Arc::new(AlwaysChanged {
+        let orders = Arc::new(AlwaysRefused {
             order: order.clone(),
+            refusal: || OrderError::ChangedConcurrently.into(),
             reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
         });
@@ -321,6 +323,34 @@ mod tests {
             ),
             (2, 2),
             "tried twice, and no more"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_that_fails_for_another_reason_is_not_tried_again() {
+        let ada = Uuid::now_v7();
+        let order = Order::place(CustomerId::from_uuid(ada), 4_200, clock().0).unwrap();
+        let orders = Arc::new(AlwaysRefused {
+            order: order.clone(),
+            refusal: || AppError::internal("the database went away"),
+            reads: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        });
+        let cancel = cancel(FakeAuthorizer::allow_all(), orders.clone());
+
+        let err = cancel
+            .execute(&customer(ada), order.id().as_uuid())
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), kernel::ErrorKind::Internal);
+        assert_eq!(
+            (
+                orders.reads.load(Ordering::SeqCst),
+                orders.writes.load(Ordering::SeqCst)
+            ),
+            (1, 1),
+            "only a lost race is tried again"
         );
     }
 
