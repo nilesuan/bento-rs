@@ -10,9 +10,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    # Three days, so that fixes to Debian's packages arrive soon.
+    # Three days, so that fixes to Debian's packages arrive soon. zizmor asks
+    # for seven, to wait out a release that turns out bad; for the base
+    # images, Debian's fixes arriving sooner was chosen over that wait.
     cooldown:
-      default-days: 3
+      default-days: 3 # zizmor: ignore[dependabot-cooldown] the reason is above
     commit-message:
       prefix: build
       include: scope

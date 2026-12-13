@@ -1,0 +1,17 @@
+# Settings of zizmor, which the Workflow security job of commit.yml runs over
+# every workflow and Dependabot's settings (ADR 0059). A finding that zizmor
+# should not report is ignored where it is found, with a
+# `# zizmor: ignore[<audit>]` comment and its reason beside it, never here.
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        # ADR 0030's one exception: dtolnay/rust-toolchain has branches, not
+        # versions, so it is named `@stable` in jobs that ship nothing.
+        # zizmor cannot tell which jobs those are, so here it may go by any
+        # branch or tag; #145 asks for a check that holds it to `@stable`, in
+        # jobs whose token can only read.
+        dtolnay/rust-toolchain: ref-pin
+        # Every other action and reusable workflow by a full commit, and every
+        # image by digest.
+        "*": hash-pin
