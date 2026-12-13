@@ -3,6 +3,10 @@
 //! it in its logs; a start that sends no email, such as `migrate`, and one
 //! with another transport, say nothing.
 
+// These are tests: a panic in one, or in a helper of one, fails that
+// test, as it should (ADR 0063).
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
+
 #[path = "support/database.rs"]
 mod database;
 

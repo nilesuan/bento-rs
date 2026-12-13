@@ -6,6 +6,8 @@
 //! A variable's value always matches literally: a `*` inside it cannot turn
 //! into a wildcard.
 
+use std::iter;
+
 use crate::Context;
 
 /// What a pattern may contain. Where wildcards are off, `*` and `?` are
@@ -123,7 +125,7 @@ impl Pattern {
     /// Like [`Self::could_match_from`], for text that goes on past `prefix`.
     pub(crate) fn could_match_past(&self, prefix: &str) -> bool {
         self.after(prefix)
-            .is_some_and(|reached| reached[..self.tokens.len()].contains(&true))
+            .is_some_and(|reached| reached.iter().take(self.tokens.len()).any(|&here| here))
     }
 
     /// Where the pattern may stand once it has matched `prefix`, as in a
@@ -131,22 +133,10 @@ impl Pattern {
     /// may have matched it all, and `reached[len]` at the pattern's end.
     /// `None` when no way through matches `prefix`.
     fn after(&self, prefix: &str) -> Option<Vec<bool>> {
-        let mut reached = vec![false; self.tokens.len() + 1];
-        reached[0] = true;
-        self.skip_empty(&mut reached);
+        let start = iter::once(true).chain(iter::repeat_n(false, self.tokens.len()));
+        let mut reached = self.skip_empty(start);
         for c in prefix.chars() {
-            let mut next = vec![false; reached.len()];
-            for (i, token) in self.tokens.iter().enumerate() {
-                if !reached[i] {
-                    continue;
-                }
-                match token {
-                    Token::Char(expected) => next[i + 1] |= *expected == c,
-                    Token::AnyChar => next[i + 1] = true,
-                    Token::AnyRun | Token::Variable(_) => next[i] = true,
-                }
-            }
-            self.skip_empty(&mut next);
+            let next = self.skip_empty(self.step(&reached, c));
             if !next.contains(&true) {
                 return None;
             }
@@ -155,14 +145,39 @@ impl Pattern {
         Some(reached)
     }
 
+    /// Where the pattern may stand once the places it stood at, `reached`,
+    /// take `c`: past a character or a `?` that matches it, or still at a
+    /// `*` or a variable.
+    fn step(&self, reached: &[bool], c: char) -> Vec<bool> {
+        let mut next = Vec::with_capacity(reached.len());
+        // Whether the token before the next place took `c` and moved past it.
+        let mut moved = false;
+        for (token, &here) in self.tokens.iter().zip(reached) {
+            let (stays, moves) = match token {
+                Token::Char(expected) => (false, here && *expected == c),
+                Token::AnyChar => (false, here),
+                Token::AnyRun | Token::Variable(_) => (here, false),
+            };
+            next.push(stays || moved);
+            moved = moves;
+        }
+        next.push(moved);
+        next
+    }
+
     /// A `*` or a variable may match nothing: reaching one reaches the
     /// token after it too.
-    fn skip_empty(&self, reached: &mut [bool]) {
-        for (i, token) in self.tokens.iter().enumerate() {
-            if reached[i] && matches!(token, Token::AnyRun | Token::Variable(_)) {
-                reached[i + 1] = true;
-            }
+    fn skip_empty(&self, reached: impl IntoIterator<Item = bool>) -> Vec<bool> {
+        let mut tokens = self.tokens.iter();
+        let mut skipped = false;
+        let mut closed = Vec::with_capacity(self.tokens.len() + 1);
+        for here in reached {
+            let token = tokens.next();
+            let here = here || skipped;
+            skipped = here && matches!(token, Some(Token::AnyRun | Token::Variable(_)));
+            closed.push(here);
         }
+        closed
     }
 }
 
@@ -198,7 +213,7 @@ fn glob(pattern: &[Glob], text: &[char], ignore_case: bool) -> bool {
     let (mut p, mut t) = (0, 0);
     // The pattern position after the last `*`, and how much text it has taken.
     let mut last_star: Option<(usize, usize)> = None;
-    while t < text.len() {
+    while let Some(&character) = text.get(t) {
         match pattern.get(p) {
             Some(Glob::AnyRun) => {
                 last_star = Some((p + 1, t));
@@ -208,7 +223,7 @@ fn glob(pattern: &[Glob], text: &[char], ignore_case: bool) -> bool {
                 p += 1;
                 t += 1;
             }
-            Some(Glob::Char(c)) if same(*c, text[t]) => {
+            Some(Glob::Char(c)) if same(*c, character) => {
                 p += 1;
                 t += 1;
             }
@@ -222,7 +237,7 @@ fn glob(pattern: &[Glob], text: &[char], ignore_case: bool) -> bool {
             },
         }
     }
-    pattern[p..].iter().all(|glob| *glob == Glob::AnyRun)
+    pattern.iter().skip(p).all(|glob| *glob == Glob::AnyRun)
 }
 
 #[cfg(test)]
@@ -363,5 +378,223 @@ mod tests {
     fn broken_variables_are_refused() {
         assert!(Pattern::parse("urn:bento::users:user/${principal:Id", FULL).is_err());
         assert!(Pattern::parse("urn:bento::users:user/${}", FULL).is_err());
+    }
+
+    mod properties {
+        use std::time::{Duration, Instant};
+
+        use proptest::prelude::*;
+
+        use super::*;
+
+        const PLAIN: Syntax = Syntax {
+            wildcards: false,
+            variables: false,
+        };
+
+        /// Text with what patterns are written with among any other
+        /// characters.
+        fn any_text() -> impl Strategy<Value = String> {
+            let written_with = prop::sample::select(&['*', '?', '$', '{', '}', 'a', ':', '/'][..]);
+            prop::collection::vec(prop_oneof![3 => written_with, 1 => any::<char>()], 0..24)
+                .prop_map(String::from_iter)
+        }
+
+        /// Up to `max` characters out of `alphabet`, so that patterns and
+        /// texts often match.
+        fn characters(alphabet: &'static [char], max: usize) -> impl Strategy<Value = Vec<char>> {
+            prop::collection::vec(prop::sample::select(alphabet), 0..=max)
+        }
+
+        fn small(alphabet: &'static [char], max: usize) -> impl Strategy<Value = String> {
+            characters(alphabet, max).prop_map(String::from_iter)
+        }
+
+        /// `text` with each `*`, `?` and `$` written as `${*}`, `${?}` and
+        /// `${$}`.
+        fn escape(text: &str) -> String {
+            text.chars()
+                .map(|c| match c {
+                    '*' | '?' | '$' => format!("${{{c}}}"),
+                    c => c.to_string(),
+                })
+                .collect()
+        }
+
+        /// Whether `pattern` matches the whole of `text`, read as the module
+        /// says: `*` matches any run of characters, none included, `?` any
+        /// one character, and any other character itself.
+        fn reference(pattern: &[char], text: &[char]) -> bool {
+            match (pattern.split_first(), text.split_first()) {
+                (None, _) => text.is_empty(),
+                (Some(('*', rest)), _) => {
+                    reference(rest, text)
+                        || text
+                            .split_first()
+                            .is_some_and(|(_, after)| reference(pattern, after))
+                }
+                (Some(_), None) => false,
+                (Some(('?', rest)), Some((_, after))) => reference(rest, after),
+                (Some((expected, rest)), Some((found, after))) => {
+                    expected == found && reference(rest, after)
+                }
+            }
+        }
+
+        /// Whether some text that starts with `prefix` matches `pattern`:
+        /// whether the pattern, up to some point, matches all of `prefix`.
+        fn reference_from(pattern: &[char], prefix: &[char]) -> bool {
+            (0..=pattern.len())
+                .filter_map(|end| pattern.get(..end))
+                .any(|start| reference(start, prefix))
+        }
+
+        proptest! {
+            #[test]
+            fn any_text_parses_as_written_and_only_a_variable_is_refused(
+                source in any_text(),
+                wildcards in any::<bool>(),
+                variables in any::<bool>(),
+            ) {
+                match Pattern::parse(&source, Syntax { wildcards, variables }) {
+                    Ok(pattern) => prop_assert_eq!(pattern.source(), source.as_str()),
+                    Err(_) => prop_assert!(variables),
+                }
+            }
+
+            #[test]
+            fn without_wildcards_or_variables_a_pattern_matches_only_itself(
+                source in any_text(),
+                other in any_text(),
+            ) {
+                let pattern = Pattern::parse(&source, PLAIN).unwrap();
+                let context = Context::new();
+
+                prop_assert!(pattern.matches(&source, &context, false));
+                prop_assert_eq!(pattern.matches(&other, &context, false), other == source);
+            }
+
+            #[test]
+            fn escaped_text_matches_only_itself(text in any_text(), other in any_text()) {
+                let pattern = Pattern::parse(&escape(&text), FULL).unwrap();
+                let context = Context::new();
+
+                prop_assert!(pattern.matches(&text, &context, false));
+                prop_assert_eq!(pattern.matches(&other, &context, false), other == text);
+            }
+
+            #[test]
+            fn a_variable_matches_its_value_literally(value in any_text(), other in any_text()) {
+                let pattern = Pattern::parse("${test:Key}", FULL).unwrap();
+                let mut context = Context::new();
+                context.set("test:Key", vec![value.clone()]);
+
+                prop_assert!(pattern.matches(&value, &context, false));
+                prop_assert_eq!(pattern.matches(&other, &context, false), other == value);
+            }
+
+            #[test]
+            fn a_variable_without_exactly_one_value_matches_nothing(
+                values in prop::option::of(prop_oneof![
+                    Just(Vec::new()),
+                    prop::collection::vec(any_text(), 2..4),
+                ]),
+                other in any_text(),
+            ) {
+                let pattern = Pattern::parse("${test:Key}", FULL).unwrap();
+                let mut context = Context::new();
+                let texts: Vec<String> = values.iter().flatten().cloned().chain([other]).collect();
+                if let Some(values) = values {
+                    context.set("test:Key", values);
+                }
+
+                for text in texts {
+                    prop_assert!(!pattern.matches(&text, &context, false), "{:?}", text);
+                }
+            }
+
+            #[test]
+            fn wildcards_match_as_the_module_says_and_ignore_case_when_asked(
+                pattern in small(&['a', 'b', 'A', '*', '?'], 8),
+                text in small(&['a', 'b', 'A'], 10),
+                ignore_case in any::<bool>(),
+            ) {
+                let read = |text: &str| -> Vec<char> {
+                    if ignore_case {
+                        text.to_ascii_lowercase().chars().collect()
+                    } else {
+                        text.chars().collect()
+                    }
+                };
+                let parsed = Pattern::parse(&pattern, FULL).unwrap();
+
+                prop_assert_eq!(
+                    parsed.matches(&text, &Context::new(), ignore_case),
+                    reference(&read(&pattern), &read(&text))
+                );
+            }
+
+            /// `V` stands for a variable, which may stand for any text here,
+            /// as `*` does.
+            #[test]
+            fn a_pattern_could_match_from_or_past_a_prefix_as_the_module_says(
+                tokens in characters(&['a', 'b', '*', '?', 'V'], 6),
+                prefix in characters(&['a', 'b'], 7),
+            ) {
+                let source: String = tokens
+                    .iter()
+                    .map(|token| match token {
+                        'V' => "${test:Key}".to_owned(),
+                        token => token.to_string(),
+                    })
+                    .collect();
+                let as_stars: Vec<char> = tokens
+                    .iter()
+                    .map(|token| if *token == 'V' { '*' } else { *token })
+                    .collect();
+                let pattern = Pattern::parse(&source, FULL).unwrap();
+                let text = String::from_iter(&prefix);
+                let from = reference_from(&as_stars, &prefix);
+                // `c` is a character that the pattern does not name.
+                let past = ['a', 'b', 'c'].into_iter().any(|next| {
+                    let mut longer = prefix.clone();
+                    longer.push(next);
+                    reference_from(&as_stars, &longer)
+                });
+
+                prop_assert_eq!(pattern.could_match_from(&text), from);
+                prop_assert_eq!(pattern.could_match_past(&text), past);
+            }
+
+            /// `*a*aa…*b` against a long run of `a`: a matcher that went
+            /// back to every `*` would take exponential time, where this one
+            /// takes about a millisecond. The bound is a thousand times
+            /// that, so that only such a matcher fails it.
+            #[test]
+            fn matching_stays_fast_however_many_wildcards(
+                runs in prop::collection::vec(1..=12_usize, 1..=8),
+                length in prop_oneof![0..=100_usize, 200..=1_000_usize],
+                last in prop::sample::select(&['a', 'b'][..]),
+            ) {
+                let mut source: String =
+                    runs.iter().map(|run| format!("*{}", "a".repeat(*run))).collect();
+                source.push_str("*b");
+                let text = format!("{}{last}", "a".repeat(length));
+                let pattern = Pattern::parse(&source, FULL).unwrap();
+                let needed: usize = runs.iter().sum();
+
+                let start = Instant::now();
+                let matched = pattern.matches(&text, &Context::new(), false);
+                let could_match_from = pattern.could_match_from(&text);
+                let could_match_past = pattern.could_match_past(&text);
+                let took = start.elapsed();
+
+                prop_assert_eq!(matched, last == 'b' && length >= needed);
+                // The pattern starts with `*`: some longer text that starts
+                // with any text matches.
+                prop_assert!(could_match_from && could_match_past);
+                prop_assert!(took < Duration::from_secs(1), "took {:?}", took);
+            }
+        }
     }
 }

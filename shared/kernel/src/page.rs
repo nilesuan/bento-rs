@@ -881,4 +881,89 @@ mod tests {
             assert_eq!(err.code(), "page.invalid_cursor");
         }
     }
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        /// What a client could send as a cursor: text in the cursors'
+        /// alphabet, up to past the longest accepted, or any characters.
+        fn cursor_text() -> impl Strategy<Value = String> {
+            prop_oneof![
+                proptest::string::string_regex("[A-Za-z0-9_-]{0,140}").unwrap(),
+                prop::collection::vec(any::<char>(), 0..140).prop_map(String::from_iter),
+            ]
+        }
+
+        /// What a client could send as a limit: mostly what numbers are
+        /// written with.
+        fn limit_text() -> impl Strategy<Value = String> {
+            let written_with = prop::sample::select(&['0', '1', '9', '+', '-', ' ', '.', 'e'][..]);
+            prop::collection::vec(prop_oneof![3 => written_with, 1 => any::<char>()], 0..12)
+                .prop_map(String::from_iter)
+        }
+
+        proptest! {
+            #[test]
+            fn any_text_reads_as_a_cursor_or_fails_as_an_invalid_cursor(text in cursor_text()) {
+                match Cursor::parse(&text) {
+                    Ok(cursor) => {
+                        prop_assert!(text.len() <= Cursor::MAX_LEN);
+                        prop_assert_eq!(Cursor::parse(cursor.as_str()).unwrap(), cursor);
+                    }
+                    Err(err) => prop_assert_eq!(err.code(), "page.invalid_cursor"),
+                }
+            }
+
+            #[test]
+            fn every_cursor_that_a_key_writes_reads_back_for_that_kind_alone(
+                kind in any::<u8>(),
+                payload in prop::collection::vec(any::<u8>(), 0..=Cursor::MAX_PAYLOAD),
+            ) {
+                let written = Cursor::encode(kind, &payload);
+
+                let read = Cursor::parse(written.as_str()).unwrap();
+
+                prop_assert_eq!(&read, &written);
+                prop_assert_eq!(read.payload(kind).unwrap(), payload);
+                let other_kind = read.payload(kind.wrapping_add(1)).unwrap_err();
+                prop_assert_eq!(other_kind.code(), "page.invalid_cursor");
+            }
+
+            #[test]
+            fn every_time_and_id_reads_back_from_its_cursor(
+                seconds in Timestamp::MIN.timestamp()..=Timestamp::MAX.timestamp(),
+                nanos in 0..1_000_000_000_u32,
+                id in any::<u128>(),
+            ) {
+                let time = Timestamp::from_timestamp(seconds, nanos).unwrap();
+                let key = TimeAndId::new(time, Uuid::from_u128(id));
+
+                let cursor = Cursor::parse(key.to_cursor().as_str()).unwrap();
+
+                prop_assert_eq!(TimeAndId::from_cursor(&cursor).unwrap(), key);
+            }
+
+            #[test]
+            fn a_limit_is_a_whole_number_from_1_to_100(
+                number in prop_oneof![-5_i64..=105, any::<i64>()],
+                text in limit_text(),
+            ) {
+                let request = PageRequest::new(Some(&number.to_string()), None, None);
+                if (1..=i64::from(PageRequest::MAX_LIMIT)).contains(&number) {
+                    prop_assert_eq!(i64::from(request.unwrap().limit()), number);
+                } else {
+                    prop_assert_eq!(request.unwrap_err().code(), "page.invalid_limit");
+                }
+
+                match PageRequest::new(Some(&text), None, None) {
+                    Ok(request) => {
+                        prop_assert!((1..=PageRequest::MAX_LIMIT).contains(&request.limit()));
+                    }
+                    Err(err) => prop_assert_eq!(err.code(), "page.invalid_limit"),
+                }
+            }
+        }
+    }
 }

@@ -29,11 +29,11 @@ impl JobCatalog {
                 kind.name()
             ));
         }
-        if let Some(pair) = kinds
+        if let Some([kind, _]) = kinds
             .windows(2)
-            .find(|pair| pair[0].name() == pair[1].name())
+            .find(|pair| matches!(pair, [a, b] if a.name() == b.name()))
         {
-            return Err(format!("the job {} is declared twice", pair[0].name()));
+            return Err(format!("the job {} is declared twice", kind.name()));
         }
         if let Some(kind) = kinds.iter().find(|kind| kind.timeout() > LONGEST_TIMEOUT) {
             return Err(format!(
@@ -57,7 +57,7 @@ impl JobCatalog {
         self.kinds
             .binary_search_by(|kind| kind.name().cmp(name))
             .ok()
-            .map(|index| self.kinds[index])
+            .and_then(|index| self.kinds.get(index).copied())
     }
 
     /// The longest that a try of any kind may take.

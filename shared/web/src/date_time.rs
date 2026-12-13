@@ -146,4 +146,47 @@ mod tests {
             assert_eq!(response.errors.len(), 1, "{argument}");
         }
     }
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        /// Any time in the range, with fractions of 0, 3 and 9 digits.
+        fn any_time() -> impl Strategy<Value = DateTime> {
+            let nanos = prop_oneof![
+                Just(0),
+                (0..1_000_u32).prop_map(|millis| millis * 1_000_000),
+                0..1_000_000_000_u32,
+            ];
+            (
+                Timestamp::MIN.timestamp()..=Timestamp::MAX.timestamp(),
+                nanos,
+            )
+                .prop_map(|(seconds, nanos)| {
+                    Timestamp::from_timestamp(seconds, nanos)
+                        .expect("a time in range")
+                        .into()
+                })
+        }
+
+        proptest! {
+            #[test]
+            fn graphql_reads_any_string_without_panicking(
+                text in prop::collection::vec(any::<char>(), 0..40).prop_map(String::from_iter),
+            ) {
+                let _ = DateTime::parse(Value::String(text));
+            }
+
+            #[test]
+            fn graphql_and_rest_read_back_every_time_they_write(at in any_time()) {
+                let graphql = DateTime::parse(at.to_value());
+                let rest: DateTime =
+                    serde_json::from_value(serde_json::to_value(at).unwrap()).unwrap();
+
+                prop_assert_eq!(graphql.ok(), Some(at));
+                prop_assert_eq!(rest, at);
+            }
+        }
+    }
 }

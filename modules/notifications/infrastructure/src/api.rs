@@ -311,7 +311,7 @@ async fn read(mut response: Response) -> Vec<u8> {
     let mut answer = Vec::new();
     while let Ok(Some(chunk)) = response.chunk().await {
         let room = MAX_ANSWER_BYTES - answer.len();
-        answer.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        answer.extend(chunk.iter().take(room));
         if answer.len() == MAX_ANSWER_BYTES {
             break;
         }

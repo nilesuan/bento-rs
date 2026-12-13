@@ -3,6 +3,10 @@
 //! real database (ignored by default; see
 //! `modules/users/infrastructure/tests/contract.rs`).
 
+// These are tests: a panic in one, or in a helper of one, fails that
+// test, as it should (ADR 0063).
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
+
 use kernel::{Clock, SystemClock, TimeDelta, Timestamp};
 use notifications_domain::{
     DeliveryError, Email, EmailAddress, Message, Notification, NotificationRepository,

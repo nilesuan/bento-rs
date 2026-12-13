@@ -304,9 +304,12 @@ pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// `error`, cut to [`MAX_ERROR_CHARS`].
 pub fn clip_error(error: &str) -> String {
-    match error.char_indices().nth(MAX_ERROR_CHARS) {
-        Some((end, _)) => format!("{}…", &error[..end]),
-        None => error.to_owned(),
+    let mut chars = error.chars();
+    let kept: String = chars.by_ref().take(MAX_ERROR_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{kept}…")
+    } else {
+        kept
     }
 }
 
@@ -462,6 +465,17 @@ mod tests {
             again.passed_over_at(),
             None,
             "all its waits ahead of it too"
+        );
+    }
+
+    #[test]
+    fn an_error_past_the_limit_is_cut_between_characters() {
+        let longest = "é".repeat(MAX_ERROR_CHARS);
+        assert_eq!(clip_error(&longest), longest, "at the limit, kept whole");
+        assert_eq!(
+            clip_error(&format!("{longest}ü")),
+            format!("{longest}…"),
+            "past it, cut after the limit's last character"
         );
     }
 }

@@ -2,6 +2,10 @@
 //! with in-memory adapters, so no database is needed. One test binary with
 //! one module per area keeps linking fast.
 
+// These are tests: a panic in one, or in a helper of one, fails that
+// test, as it should (ADR 0063).
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
+
 mod access;
 mod attempts;
 mod built_ins;

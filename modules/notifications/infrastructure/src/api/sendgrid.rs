@@ -9,7 +9,9 @@ use super::Outgoing;
 pub(super) fn request(post: RequestBuilder, api_key: &str, email: &Outgoing<'_>) -> RequestBuilder {
     let mut from = json!({ "email": email.from.email.to_string() });
     if let Some(name) = &email.from.name {
-        from["name"] = json!(name);
+        from.as_object_mut()
+            .expect("json!({ … }) makes an object")
+            .insert("name".to_owned(), json!(name));
     }
     post.bearer_auth(api_key).json(&json!({
         "personalizations": [{ "to": [{ "email": email.to }] }],

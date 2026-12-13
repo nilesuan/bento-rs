@@ -2,6 +2,10 @@
 //! so that any of them can replace another. `kernel::contract_tests!` runs
 //! each check against each adapter, as `<adapter>::<check>`.
 
+// These are tests: a panic in one, or in a helper of one, fails that
+// test, as it should (ADR 0063).
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
+
 use files_domain::{
     BlobKey, BlobStore, ContentType, File, FileId, FileName, FileRepository, OwnerId,
 };

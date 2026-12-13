@@ -185,4 +185,91 @@ mod tests {
             Err(NotificationError::InvalidSubject)
         );
     }
+
+    mod properties {
+        use proptest::prelude::*;
+        use proptest::string::string_regex;
+
+        use super::*;
+
+        /// Text made mostly of `special` characters, with any others among
+        /// them.
+        fn text_of(special: &'static [char], max: usize) -> impl Strategy<Value = String> {
+            prop::collection::vec(
+                prop_oneof![3 => prop::sample::select(special), 1 => any::<char>()],
+                0..=max,
+            )
+            .prop_map(String::from_iter)
+        }
+
+        /// Mostly addresses, some past the longest, and mostly what
+        /// addresses may not hold.
+        fn address_text() -> impl Strategy<Value = String> {
+            prop_oneof![
+                string_regex(
+                    " ?[a-zA-Z0-9.+_é-]{1,20}@[a-zA-Z0-9-]{0,10}(\\.[a-zA-Z0-9-]{0,10}){0,3} ?"
+                )
+                .unwrap(),
+                string_regex("[a-z]{60,64}@[a-z]{60,64}\\.[a-z]{60,64}\\.[a-z]{60,64}").unwrap(),
+                text_of(
+                    &[
+                        'a', '@', '.', ' ', '\t', '\n', '\u{0}', '\u{a0}', '<', '>', '"', '(', ')',
+                        ',', ';', ':', '[', ']', '\\', 'é',
+                    ],
+                    30,
+                ),
+            ]
+        }
+
+        /// Mostly subjects, some past the longest, and mostly what subjects
+        /// may not hold.
+        fn subject_text() -> impl Strategy<Value = String> {
+            prop_oneof![
+                string_regex(" {0,2}[a-zA-Z0-9 ,.!?é報-]{0,210} {0,2}").unwrap(),
+                text_of(
+                    &[
+                        'a', ' ', '\r', '\n', '\t', '\u{0}', '\u{85}', '\u{a0}', '\u{3000}', 'é'
+                    ],
+                    30,
+                ),
+            ]
+        }
+
+        /// `local@domain.tld`: one `@`, something before it, and a domain of
+        /// two labels or more, none of them empty.
+        fn is_local_at_domain_tld(address: &str) -> bool {
+            address.split_once('@').is_some_and(|(local, domain)| {
+                !local.is_empty()
+                    && !domain.contains('@')
+                    && domain.contains('.')
+                    && domain.split('.').all(|label| !label.is_empty())
+            })
+        }
+
+        proptest! {
+            #[test]
+            fn an_address_looks_deliverable_and_reads_back_the_same(raw in address_text()) {
+                if let Ok(address) = EmailAddress::parse(&raw) {
+                    let text = address.as_str();
+                    prop_assert!(text.len() <= EmailAddress::MAX_LEN);
+                    prop_assert!(is_local_at_domain_tld(text));
+                    let forbidden =
+                        |c: char| c.is_whitespace() || c.is_control() || SPECIALS.contains(&c);
+                    prop_assert!(!text.chars().any(forbidden));
+                    prop_assert_eq!(EmailAddress::parse(text), Ok(address.clone()));
+                }
+            }
+
+            #[test]
+            fn a_subject_is_one_trimmed_line_and_reads_back_the_same(raw in subject_text()) {
+                if let Ok(subject) = Subject::parse(&raw) {
+                    let text = subject.as_str();
+                    prop_assert_eq!(text, raw.trim());
+                    prop_assert!((1..=Subject::MAX_CHARS).contains(&text.chars().count()));
+                    prop_assert!(!text.contains(['\r', '\n']));
+                    prop_assert_eq!(Subject::parse(text), Ok(subject.clone()));
+                }
+            }
+        }
+    }
 }
