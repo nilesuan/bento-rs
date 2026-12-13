@@ -30,7 +30,15 @@ The alternatives were:
 - **Every job checks out with `persist-credentials: false`**, not only those that build what ships. No job uses git over the network after its checkout.
 - **The job is a required check of the `main` ruleset**, as each job of `commit.yml` is, once it has passed on `main`.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a0a33fdefa420bde8120be960cc513977c9ae4d8a9eff451b11e07747955280b -->
+
 ## Consequences
+
+The digest pinning policy still applies to workflow images. In zizmor 1.33.1, the `unpinned-uses` policy applies to repository action and reusable workflow references. The separate `unpinned-images` audit reports a version-tagged `docker://` image without a digest only in pedantic mode, which CI does not enable. Those references therefore do not fail Workflow security.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 - A change that names an action by a tag or a branch, puts an event's text in a script, adds a dangerous trigger, or keeps the token on disk fails before it merges, in this repository and in each project made from the template.
 - The token is no longer on disk while CI compiles dependencies.
