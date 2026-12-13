@@ -18,6 +18,7 @@
   - the workspace's crates and `Cargo.lock`;
   - the Rust toolchain: the minimum, 1.94.1, and CI's stable;
   - the CI workflows, [`commit.yml`](../../.github/workflows/commit.yml), [`pull-request.yml`](../../.github/workflows/pull-request.yml) and [`ci.yml`](../../.github/workflows/ci.yml), and the actions and tools they use: cargo-machete, actionlint and zizmor, whose versions are written in `commit.yml`;
+  - the [Scorecard workflow](../../.github/workflows/scorecard.yml), and the actions it uses;
   - the [Dockerfile](../../Dockerfile)'s base images;
   - the service images in [docker-compose.yml](../../docker-compose.yml) and CI;
   - the documentation;

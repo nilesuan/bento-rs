@@ -47,6 +47,8 @@ CI checks in three tiers, one workflow each, and each checks only what a change 
 | [Pull request](../.github/workflows/pull-request.yml) | Each pull request | What the pull request changes; Integration tests; Minimum Rust version; Docker image |
 | [CI](../.github/workflows/ci.yml) | Each push to `main`, and Run workflow (Actions, then CI) on any branch | Both of the others, on everything: every package, every service and every test, the minimum Rust version and the image |
 
+Outside the tiers, [Scorecard](../.github/workflows/scorecard.yml) scores how the repository guards its supply chain, on each push to `main` and weekly. It holds nothing: what falls short is an alert in code scanning ([ADR 0060](adr/0060-score-the-supply-chain-with-openssf-scorecard.md)).
+
 <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:15a7231fd7c68bdff93148d822e867dc4eb3ec0b30a8ef2a92eed53c16edef64 -->
