@@ -12,11 +12,12 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     // What `UserName` promises: trimmed, 1 to 100 characters, with no
-    // control character, line breaks included.
+    // control character or line break, U+2028 and U+2029 included.
     let value = name.as_str();
     assert_eq!(value, text.trim());
     assert!((1..=UserName::MAX_CHARS).contains(&value.chars().count()));
     assert!(!value.chars().any(char::is_control), "{value:?}");
+    assert!(!value.contains(['\u{2028}', '\u{2029}']), "{value:?}");
     // The Postgres adapter reads a stored name back with `parse`.
     assert_eq!(UserName::parse(value).ok(), Some(name.clone()));
 });
