@@ -93,6 +93,9 @@ jobs:
       SERVICES: ${{ needs.changes.outputs.services }}
       RUNS: ${{ needs.changes.outputs.runs }}
     steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -134,6 +137,9 @@ jobs:
     env:
       PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -173,6 +179,9 @@ jobs:
     if: needs.changes.outputs.image == 'true'
     runs-on: ubuntu-latest
     steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -184,7 +193,10 @@ jobs:
           tags: bento:ci
           # The commit that telemetry and Sentry name, as in a release.
           build-args: GIT_COMMIT=${{ github.sha }}
-          cache-from: type=gha
+          # Full CI must execute the cargo-auditable install layer so
+          # Harden-Runner can record its connections before a release.
+          no-cache: ${{ inputs.all == true }}
+          cache-from: ${{ inputs.all != true && 'type=gha' || '' }}
           cache-to: type=gha,mode=max
       # The run stage holds only the libraries the binary is known to need
       # (ADR 0035). When one is missing, the loader stops the binary before
@@ -243,6 +255,9 @@ jobs:
       SANITIZER: address
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - name: Build the fuzz targets
         uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-build-fuzzers:v1@sha256:c71f997e0399ad3cb205bcfbb112751cb3fba588567c3dceccc68fd697d6c2da
         env:
