@@ -1,0 +1,49 @@
+# Fuzz targets for the access module's policies: their documents, their
+# patterns and conditions, and how they are evaluated (ADR 0062).
+#
+# A workspace of its own, outside the root one: cargo-fuzz builds it on
+# nightly, with a sanitizer, and .clusterfuzzlite/build.sh builds it with
+# the root's Cargo.lock. How to run a target: docs/testing.md#fuzzing.
+[package]
+name = "access-domain-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+access-domain = { path = ".." }
+kernel = { path = "../../../../shared/kernel" }
+# The JSON that `PolicyDocument::from_value` takes. The root's Cargo.lock
+# picks the version.
+serde_json = "1.0.157"
+# Not in the root's Cargo.lock, so pinned here, and bumped by hand.
+libfuzzer-sys = "=0.4.13"
+arbitrary = "=1.5.0"
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "access_policy_document"
+path = "fuzz_targets/access_policy_document.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "access_pattern"
+path = "fuzz_targets/access_pattern.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "access_policy_evaluation"
+path = "fuzz_targets/access_policy_evaluation.rs"
+test = false
+doc = false
+bench = false

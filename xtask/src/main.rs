@@ -16,9 +16,9 @@ commands:
                     branch left it, uncommitted and new files included
                     (default: origin/main)
     --all           every package, whatever changed
-    --github        print, for $GITHUB_OUTPUT, `packages`, `all`, `image`
-                    and `msrv`, and the integration tests the change calls
-                    for: `integrations`, `services` and `runs`
+    --github        print, for $GITHUB_OUTPUT, `packages`, `all`, `image`,
+                    `msrv` and `fuzz`, and the integration tests the change
+                    calls for: `integrations`, `services` and `runs`
                     (xtask/src/integrations.rs)
   architecture    check crate dependencies and migrations against the rules
                   in docs/architecture.md (also runs as part of `cargo test`)
@@ -238,7 +238,7 @@ fn affected(root: &Path, options: &[&str]) -> ExitCode {
     };
 
     if affected.everything {
-        eprintln!("Every package is affected, and the Docker image.");
+        eprintln!("Every package is affected, and the Docker image and the fuzz targets.");
     } else if affected.packages.is_empty() {
         eprintln!("No package is affected: nothing to build or test.");
     } else {
@@ -266,6 +266,14 @@ fn affected(root: &Path, options: &[&str]) -> ExitCode {
                 "is affected"
             } else {
                 "is not"
+            }
+        );
+        eprintln!(
+            "The fuzz targets {}.",
+            if affected.fuzz {
+                "are built and run"
+            } else {
+                "are not"
             }
         );
     }
@@ -382,7 +390,9 @@ fn explain(packages: &[xtask::affected::Package], changed: &[std::path::PathBuf]
         let owner = match xtask::affected::owner(packages, path) {
             Owner::Everything => "every package: every build reads it".to_owned(),
             Owner::Image => "the Docker image".to_owned(),
+            Owner::Fuzzing => "the fuzz targets".to_owned(),
             Owner::Code(name) => name.to_owned(),
+            Owner::Instructions(name) => format!("{name}, instruction checks only"),
             Owner::Tests(name) => format!("{name}, its tests only"),
             Owner::Nothing => "no package".to_owned(),
         };

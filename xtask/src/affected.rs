@@ -5,11 +5,11 @@
 //!
 //! A changed file belongs to the package whose directory holds it, the
 //! deepest one. A change to a package's code, which is anything but its
-//! `tests/`, `benches/` and `examples/`, reaches every package built from
-//! it: those that depend on it, directly or not, through normal or build
-//! dependencies. All of those are affected, and so is each package with a
-//! dev-dependency on one of them, since its tests use it. A change to a
-//! package's tests affects that package alone.
+//! `tests/`, `benches/`, `examples/` and `fuzz/`, reaches every package
+//! built from it: those that depend on it, directly or not, through normal
+//! or build dependencies. All of those are affected, and so is each package
+//! with a dev-dependency on one of them, since its tests use it. A change
+//! to a package's tests affects that package alone.
 //!
 //! Files that every build reads, such as `Cargo.lock` or the CI workflow,
 //! affect every package, and so does `deny.toml`, which the Dependencies job
@@ -25,6 +25,11 @@
 //! `.github/grype.yaml`. A change to code alone leaves
 //! them to the run on `main`, which checks everything
 //! ([ADR 0045](../../docs/adr/0045-test-in-tiers.md)).
+//!
+//! The fuzz targets are built and run whenever a package is affected, by
+//! more than agents' instructions, and when ClusterFuzzLite's settings,
+//! `.clusterfuzzlite/`, change
+//! ([ADR 0062](../../docs/adr/0062-fuzz-the-parsers-of-untrusted-text.md)).
 
 use std::{
     collections::BTreeSet,
@@ -62,6 +67,11 @@ const MANIFEST: &str = "Cargo.toml";
 /// Files that the image's build, or its scan, reads, besides the packages.
 const IMAGE_FILES: &[&str] = &["Dockerfile", ".dockerignore", ".github/grype.yaml"];
 
+/// Files that the fuzz targets' build reads, besides the packages and
+/// their `fuzz/` directories: ClusterFuzzLite's image, build script and
+/// settings.
+const FUZZ_FILES: &[&str] = &[".clusterfuzzlite/"];
+
 /// Instructions for coding agents, which any folder may hold
 /// ([ADR 0031](../../docs/adr/0031-instructions-per-folder.md)). No build
 /// reads them, even inside a package: only the architecture test of
@@ -72,9 +82,10 @@ const AGENT_FILES: &[&str] = &[agents::AGENTS, agents::CLAUDE];
 /// package's manifest and migrations.
 const TOOLING: &str = "xtask";
 
-/// A package's directories that only its own tests, benchmarks and examples
-/// use.
-const TEST_DIRS: &[&str] = &["tests", "benches", "examples"];
+/// A package's directories that only its own tests, benchmarks, examples
+/// and fuzz targets use. A `fuzz/` directory is a cargo-fuzz project, a
+/// workspace of its own that no other package builds from.
+const TEST_DIRS: &[&str] = &["tests", "benches", "examples", "fuzz"];
 
 /// A workspace package, and the workspace packages it depends on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,9 +107,13 @@ pub enum Owner<'a> {
     Everything,
     /// A file that only the image's build reads.
     Image,
+    /// A file that only the fuzz targets' build reads.
+    Fuzzing,
+    /// Instructions that only the tooling package checks.
+    Instructions(&'a str),
     /// A package's code.
     Code(&'a str),
-    /// A package's tests, benchmarks or examples.
+    /// A package's tests, benchmarks, examples or fuzz targets.
     Tests(&'a str),
     /// No package: documentation, for instance.
     Nothing,
@@ -116,6 +131,10 @@ pub struct Affected {
     pub image: bool,
     /// Whether the build on the minimum Rust version must be checked again.
     pub msrv: bool,
+    /// Whether the fuzz targets must be built and run again: a package is
+    /// affected, by more than agents' instructions, or a file that only
+    /// their build reads changed.
+    pub fuzz: bool,
 }
 
 impl Affected {
@@ -130,6 +149,7 @@ impl Affected {
                 .collect(),
             image: true,
             msrv: true,
+            fuzz: true,
         }
     }
 
@@ -149,14 +169,15 @@ impl Affected {
 
     /// Lines for `$GITHUB_OUTPUT`, which CI's jobs read: `packages`, the
     /// arguments above, empty when no package is affected; `all`; `image`;
-    /// and `msrv`.
+    /// `msrv`; and `fuzz`.
     pub fn github_output(&self) -> String {
         format!(
-            "packages={}\nall={}\nimage={}\nmsrv={}\n",
+            "packages={}\nall={}\nimage={}\nmsrv={}\nfuzz={}\n",
             self.cargo_args().join(" "),
             self.everything,
             self.image,
-            self.msrv
+            self.msrv,
+            self.fuzz
         )
     }
 }
@@ -186,7 +207,7 @@ pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
         .is_some_and(|name| AGENT_FILES.iter().any(|agent| name == *agent))
     {
         return match packages.iter().find(|package| package.name == TOOLING) {
-            Some(tooling) => Owner::Tests(&tooling.name),
+            Some(tooling) => Owner::Instructions(&tooling.name),
             None => Owner::Nothing,
         };
     }
@@ -195,6 +216,9 @@ pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
     }
     if matches_any(path, IMAGE_FILES) {
         return Owner::Image;
+    }
+    if matches_any(path, FUZZ_FILES) {
+        return Owner::Fuzzing;
     }
     let deepest = packages
         .iter()
@@ -225,17 +249,24 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
     let mut code = BTreeSet::new();
     let mut tests = BTreeSet::new();
     let mut image = false;
+    let mut fuzz = false;
     let mut dependencies = false;
     for path in changed {
         match owner(packages, path) {
             Owner::Everything => return Affected::all(packages),
             Owner::Image => image = true,
+            Owner::Fuzzing => fuzz = true,
+            Owner::Instructions(name) => {
+                tests.insert(name);
+            }
             Owner::Code(name) => {
                 code.insert(name);
+                fuzz = true;
                 dependencies |= path.file_name().is_some_and(|file| file == MANIFEST);
             }
             Owner::Tests(name) => {
                 tests.insert(name);
+                fuzz = true;
             }
             Owner::Nothing => {}
         }
@@ -249,6 +280,7 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
 
     Affected {
         everything: false,
+        fuzz,
         packages: names.into_iter().map(str::to_owned).collect(),
         image: image || dependencies,
         msrv: dependencies,
@@ -516,6 +548,19 @@ mod tests {
     }
 
     #[test]
+    fn a_change_to_fuzz_targets_affects_only_their_package() {
+        // A cargo-fuzz project of its own, which no package builds from:
+        // its manifest names none of the workspace's dependencies.
+        let affected = changing(&[
+            "modules/users/domain/fuzz/fuzz_targets/users_email.rs",
+            "modules/users/domain/fuzz/Cargo.toml",
+        ]);
+        assert_eq!(names(&affected), ["users-domain", "xtask"]);
+        assert!(!affected.image && !affected.msrv);
+        assert!(affected.fuzz, "the fuzz targets are built and run again");
+    }
+
+    #[test]
     fn a_dev_dependency_brings_in_the_package_but_not_its_dependents() {
         let mut packages = workspace();
         packages.push(package("checks", "tools/checks", &[], &["orders-domain"]));
@@ -620,7 +665,7 @@ mod tests {
         assert!(affected.cargo_args().is_empty());
         assert_eq!(
             affected.github_output(),
-            "packages=\nall=false\nimage=false\nmsrv=false\n"
+            "packages=\nall=false\nimage=false\nmsrv=false\nfuzz=false\n"
         );
     }
 
@@ -637,10 +682,15 @@ mod tests {
             ".github/AGENTS.md",
         ]);
         assert_eq!(names(&affected), ["xtask"]);
-        assert!(!affected.image);
+        assert!(!affected.image && !affected.msrv && !affected.fuzz);
 
-        let code = changing(&["server/src/AGENTS.rs"]);
+        let code = changing(&["server/AGENTS.md", "server/src/AGENTS.rs"]);
         assert_eq!(names(&code), ["server", "xtask"], "only those two names");
+        assert!(code.fuzz);
+
+        for path in ["server/tests/api/users.rs", ".clusterfuzzlite/build.sh"] {
+            assert!(changing(&["AGENTS.md", path]).fuzz, "{path}");
+        }
     }
 
     #[test]
@@ -655,6 +705,21 @@ mod tests {
         assert!(ignores.packages.is_empty());
         assert!(ignores.image);
         assert!(!ignores.msrv);
+    }
+
+    #[test]
+    fn the_fuzz_targets_have_files_of_their_own() {
+        let affected = changing(&[".clusterfuzzlite/build.sh", "docs/testing.md"]);
+        assert!(affected.packages.is_empty());
+        assert!(affected.fuzz);
+        assert!(!affected.image && !affected.msrv);
+        assert_eq!(
+            affected.github_output(),
+            "packages=\nall=false\nimage=false\nmsrv=false\nfuzz=true\n"
+        );
+
+        let docs = changing(&["docs/testing.md"]);
+        assert!(!docs.fuzz, "nothing they are built from changed");
     }
 
     #[test]
@@ -696,13 +761,13 @@ mod tests {
         );
         assert_eq!(
             some.github_output(),
-            "packages=-p orders-application -p server -p xtask\nall=false\nimage=false\nmsrv=false\n"
+            "packages=-p orders-application -p server -p xtask\nall=false\nimage=false\nmsrv=false\nfuzz=true\n"
         );
         let all = changing(&["Cargo.lock"]);
         assert_eq!(all.cargo_args(), ["--workspace"]);
         assert_eq!(
             all.github_output(),
-            "packages=--workspace\nall=true\nimage=true\nmsrv=true\n"
+            "packages=--workspace\nall=true\nimage=true\nmsrv=true\nfuzz=true\n"
         );
     }
 }

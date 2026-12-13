@@ -3,10 +3,11 @@ name: Pull request
 # What a pull request adds to the checks of each push (commit.yml): the
 # tests that need a service, for the integrations its change calls for, with
 # their services alone; the build on the minimum Rust version, when it
-# changes a manifest, the lockfile or the toolchain; and the Docker image,
-# for those, for the Dockerfile or .dockerignore, and for the scan's
-# settings, grype.yaml. A push to main runs all of them, on everything
-# (ci.yml). ADR 0045.
+# changes a manifest, the lockfile or the toolchain; the Docker image, for
+# those, for the Dockerfile or .dockerignore, and for the scan's settings,
+# grype.yaml; and five minutes of fuzzing, when it changes a package or
+# .clusterfuzzlite/, and not only agents' instructions. A push to main runs
+# all of them, on everything (ci.yml). ADRs 0045 and 0062.
 on:
   pull_request:
   workflow_call:
@@ -49,6 +50,7 @@ jobs:
       all: ${{ steps.affected.outputs.all }}
       image: ${{ steps.affected.outputs.image }}
       msrv: ${{ steps.affected.outputs.msrv }}
+      fuzz: ${{ steps.affected.outputs.fuzz }}
       integrations: ${{ steps.affected.outputs.integrations }}
       services: ${{ steps.affected.outputs.services }}
       runs: ${{ steps.affected.outputs.runs }}
@@ -61,9 +63,9 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Prints `packages`, `all`, `image` and `msrv`, and `integrations`,
-      # `services` and `runs`, which select the integration tests, and
-      # explains them in the log.
+      # Prints `packages`, `all`, `image`, `msrv` and `fuzz`, and
+      # `integrations`, `services` and `runs`, which select the integration
+      # tests, and explains them in the log.
       - name: Find what the change calls for
         id: affected
         env:
@@ -210,3 +212,45 @@ jobs:
           only-fixed: true
           output-format: table
           config: .github/grype.yaml
+
+  # The parsers of what clients send, fed random input for five minutes,
+  # shared by the targets (ADR 0062). ClusterFuzzLite builds each crate's
+  # fuzz/ targets with AddressSanitizer, from .clusterfuzzlite/, and runs
+  # them in code-change mode: from the corpus that the nightly run keeps
+  # (fuzz.yml), to the first crash, whose input becomes an artifact. On a
+  # pull request, it runs when a package or .clusterfuzzlite/ changes, and
+  # not only agents' instructions.
+  fuzzing:
+    name: Fuzzing
+    needs: changes
+    if: needs.changes.outputs.fuzz == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read # ClusterFuzzLite clones the repository with the token
+      actions: read # to download the corpus that fuzz.yml keeps
+    env:
+      # ClusterFuzzLite's actions run its images by their v1 tag, which can
+      # move, so the steps run them by digest (ADR 0030), with the
+      # environment that the actions give them, as of commit
+      # 884713a6c30a92e5e8544c39945cd7cb630abcd1. The variables left out
+      # default to the same values in the images. Dependabot does not move a
+      # docker:// step: move the digests and the environment together, here
+      # and in fuzz.yml.
+      CFL_PLATFORM: github
+      LOW_DISK_SPACE: 'True'
+      LANGUAGE: rust
+      SANITIZER: address
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Build the fuzz targets
+        uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-build-fuzzers:v1@sha256:c71f997e0399ad3cb205bcfbb112751cb3fba588567c3dceccc68fd697d6c2da
+        env:
+          BAD_BUILD_CHECK: 'true'
+      - name: Run the fuzz targets
+        uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-run-fuzzers:v1@sha256:431e9064aaa4681bdb85d8cb940646fddde0aa562d8a174f060c3b3cede5885b
+        env:
+          FUZZ_SECONDS: '300'
+          MODE: code-change
+          GIT_STORE_BRANCH: main
+          GIT_STORE_BRANCH_COVERAGE: gh-pages

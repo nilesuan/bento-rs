@@ -1,0 +1,8 @@
+# What cargo-fuzz writes.
+target/
+corpus/
+artifacts/
+coverage/
+# The root's, copied in before a build: .clusterfuzzlite/build.sh does it,
+# and docs/testing.md#fuzzing shows how by hand.
+Cargo.lock

@@ -22,6 +22,10 @@ Projects copy the template rather than depend on it, so they receive no change b
 
   A project made from an earlier commit copies `.github/betterleaks.toml` and `.github/workflows/secrets.yml`, calls it from `ci.yml`, allows the values of its own that are no secret, keeps `b[e]nto` for the template's commits in its history, and makes its Secrets job a required check of its `main` ruleset once it passes there.
 
+- **Fuzzing of the parsers of untrusted text** (#159): cargo-fuzz targets beside the kernel and the access, files, notifications and users domains check that what parses keeps its type's promises and reads back as itself. ClusterFuzzLite runs them in the Fuzzing job, for five minutes, on each pull request that can affect a package by more than agents' instructions, and in `fuzz.yml`, for an hour each night ([ADR 0062](docs/adr/0062-fuzz-the-parsers-of-untrusted-text.md)). `cargo xtask affected --github` prints `fuzz`.
+
+  A project made from an earlier commit copies `.clusterfuzzlite/`, the `fuzz/` directories of the crates it keeps, `fuzz.yml`, the Fuzzing job of `pull-request.yml` and the `fuzz` output of its `changes` job, and the `actions: read` that `ci.yml` grants its call of `pull-request.yml`. It copies `xtask/src/affected.rs`, adds the `Owner::Fuzzing` and `Owner::Instructions` arms of `xtask/src/main.rs` and `xtask/src/integrations.rs`, and makes Fuzzing a required check once it has passed on `main`.
+
 ### Changed
 
 - **CodeQL runs its extended query suite** (#158): code scanning's default setup adds CodeQL's queries of lower precision or severity to those of high precision, for the Rust code and the workflows. Its first run raised 8 alerts of medium security severity, on the `dtolnay/rust-toolchain@stable` lines, which hold no pull request ([ADR 0064](docs/adr/0064-run-codeqls-extended-query-suite.md)). A project made from an earlier commit chooses the Extended suite in its code scanning settings.

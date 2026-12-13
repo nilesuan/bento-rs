@@ -19,6 +19,20 @@ updates:
       prefix: build
       include: scope
 
+  # The image that ClusterFuzzLite builds the fuzz targets in (ADR 0062).
+  # The Rust nightly that its Dockerfile installs is moved on by hand.
+  - package-ecosystem: docker
+    directory: /.clusterfuzzlite
+    schedule:
+      interval: weekly
+    # Seven days, to wait out a release that turns out bad: nothing that
+    # ships is built in this image, so none of its fixes is urgent.
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: build
+      include: scope
+
   # The actions of .github/workflows, in one pull request a week.
   - package-ecosystem: github-actions
     directory: /
