@@ -9,6 +9,10 @@
 //! `cargo test -- --include-ignored`; CI does. `#[sqlx::test]` creates a
 //! fresh database for each test and applies this module's migrations.
 
+// These are tests: a panic in one, or in a helper of one, fails that
+// test, as it should (ADR 0063).
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
+
 use kernel::{
     Actor, AppError, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeAndId, TimeDelta,
     Timestamp,

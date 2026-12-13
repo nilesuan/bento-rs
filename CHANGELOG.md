@@ -13,6 +13,7 @@ Projects copy the template rather than depend on it, so they receive no change b
 ### Changed
 
 - **A migration validates the check on policy names** (#135): `20261212024739_validate_policy_names_not_only_dots.sql` validates `policies_name_not_only_dots`, which 0.1.0 added `NOT VALID`, so that Postgres knows the rows written before it pass too. Postgres has checked every write since the check was added, so no write that passed before is refused, and the lock that validating takes lets reads and writes go on. A project made from an earlier commit copies that file into its `modules/access/infrastructure/migrations/`.
+- **Clippy refuses indexing, slicing and `panic!` outside tests** (#161), since a panic fails the request or the job it happens in ([ADR 0063](docs/adr/0063-refuse-indexing-slicing-and-panic-outside-tests.md)). The root `Cargo.toml` sets `clippy::indexing_slicing`, `clippy::string_slice` and `clippy::panic` to `warn`, which `-D warnings` makes errors, and `clippy.toml` allows the first and the last in tests. The template's own code now reads with `get()`, `split_at_checked`, iterators and patterns, or an `expect` that names its invariant, and does what it did; xtask and the test crates' helpers allow the lints, with a comment. A project made from an earlier commit copies the three lints into its root `Cargo.toml` and the two settings into its `clippy.toml`. Its own shipped code must then pass them, fixed the same way, and each test crate whose helpers index or panic allows them at its root.
 
 ### Fixed
 

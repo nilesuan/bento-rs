@@ -8,6 +8,10 @@
 //! `docker-compose.yml`, in a queue of their own for each check, and wait
 //! for time to pass where Postgres is told it has.
 
+// These are tests: a panic in one, or in a helper of one, fails that
+// test, as it should (ADR 0063).
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
+
 mod support;
 
 use jobs_domain::{ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob};

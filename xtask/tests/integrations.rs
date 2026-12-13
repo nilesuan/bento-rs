@@ -5,6 +5,10 @@
 //! a health check that says when each is ready; and the files they name are
 //! there.
 
+// These are tests: a panic in one, or in a helper of one, fails that
+// test, as it should (ADR 0063).
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
+
 use std::{collections::BTreeSet, fs, path::Path};
 
 use xtask::integrations::{Build, INTEGRATIONS, declared, mispaired, test_roots};

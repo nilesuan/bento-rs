@@ -161,16 +161,21 @@ impl ClientSecretRepository for InMemoryServiceAccountStore {
         change: &Change,
     ) -> Result<Revocation, AppError> {
         let mut state = self.state();
-        let Some(index) = state.secrets.iter().position(|secret| {
+        let is_it = |secret: &ClientSecret| {
             secret.id() == secret_id && secret.service_account_id() == service_account_id
-        }) else {
-            return Ok(Revocation::Unknown);
         };
-        if state.secrets[index].revoked_at().is_some() {
-            return Ok(Revocation::AlreadyRevoked);
+        match state.secrets.iter().find(|secret| is_it(secret)) {
+            None => return Ok(Revocation::Unknown),
+            Some(secret) if secret.revoked_at().is_some() => {
+                return Ok(Revocation::AlreadyRevoked);
+            }
+            Some(_) => {}
         }
         state.record(change)?;
-        state.secrets[index].revoke(change.at);
+        // Found above, under the same lock.
+        if let Some(secret) = state.secrets.iter_mut().find(|secret| is_it(secret)) {
+            secret.revoke(change.at);
+        }
         Ok(Revocation::Revoked)
     }
 

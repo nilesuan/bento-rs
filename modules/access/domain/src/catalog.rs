@@ -30,7 +30,11 @@ impl Catalog {
             if !is_module(prefix) {
                 return Err(format!("{prefix:?} is not a valid module prefix"));
             }
-            if modules[..index].iter().any(|other| other.module == prefix) {
+            if modules
+                .iter()
+                .take(index)
+                .any(|other| other.module == prefix)
+            {
                 return Err(format!("two modules declare the prefix {prefix:?}"));
             }
             let own = |name: &str| {
@@ -57,8 +61,11 @@ impl Catalog {
             .map(|policy| policy.name)
             .collect();
         names.sort_unstable();
-        if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
-            return Err(format!("two built-in policies are named {:?}", pair[0]));
+        if let Some([name, _]) = names
+            .windows(2)
+            .find(|pair| matches!(pair, [a, b] if a == b))
+        {
+            return Err(format!("two built-in policies are named {name:?}"));
         }
         Ok(Self {
             modules,

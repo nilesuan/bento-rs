@@ -26,11 +26,11 @@ impl FeatureCatalog {
         if let Some(feature) = features.iter().find(|feature| !is_name(feature.name())) {
             return Err(FeatureCatalogError::MalformedName(feature.name()));
         }
-        if let Some(pair) = features
+        if let Some([feature, _]) = features
             .windows(2)
-            .find(|pair| pair[0].name() == pair[1].name())
+            .find(|pair| matches!(pair, [a, b] if a.name() == b.name()))
         {
-            return Err(FeatureCatalogError::DuplicateName(pair[0].name()));
+            return Err(FeatureCatalogError::DuplicateName(feature.name()));
         }
         Ok(Self { features })
     }
@@ -45,7 +45,7 @@ impl FeatureCatalog {
         self.features
             .binary_search_by(|feature| feature.name().cmp(name))
             .ok()
-            .map(|index| self.features[index])
+            .and_then(|index| self.features.get(index).copied())
     }
 }
 

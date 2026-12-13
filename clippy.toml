@@ -1,1 +1,7 @@
 allow-unwrap-in-tests = true
+# In a `#[test]` function or a `#[cfg(test)]` module, an index out of
+# bounds fails the test, as it should (ADR 0063). Clippy has no such
+# option for `string_slice`.
+allow-indexing-slicing-in-tests = true
+# There, `panic!` is how a test says what went wrong (ADR 0063).
+allow-panic-in-tests = true

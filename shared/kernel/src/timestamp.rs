@@ -639,10 +639,10 @@ fn parse_rfc3339(text: &str, mode: Rfc3339Mode) -> Result<Timestamp, ParseTimeEr
     let (month, rest) = field(rest, b'-')?;
     let (day, rest) = field(rest, b'-')?;
     let date = Date::new(year, month, day)?;
-    let rest = match rest.as_bytes().first() {
-        Some(b'T' | b't' | b' ') => &rest[1..],
-        Some(_) => return Err(ParseTimeError::INVALID),
-        None => return Err(ParseTimeError::TOO_SHORT),
+    let rest = match rest.strip_prefix(['T', 't', ' ']) {
+        Some(rest) => rest,
+        None if rest.is_empty() => return Err(ParseTimeError::TOO_SHORT),
+        None => return Err(ParseTimeError::INVALID),
     };
     let (hour, rest) = number(trim(rest, relaxed), min_digits, 2)?;
     let (minute, rest) = field(rest, b':')?;
@@ -650,19 +650,11 @@ fn parse_rfc3339(text: &str, mode: Rfc3339Mode) -> Result<Timestamp, ParseTimeEr
 
     let mut nanos = 0;
     if let Some(fraction) = rest.strip_prefix('.') {
-        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 {
-            return Err(if fraction.is_empty() {
-                ParseTimeError::TOO_SHORT
-            } else {
-                ParseTimeError::INVALID
-            });
-        }
         // Nine digits are kept, and the rest skipped.
-        let kept = &fraction[..digits.min(9)];
-        nanos = kept.parse::<i64>().map_err(|_| ParseTimeError::INVALID)?
-            * 10_i64.pow(9 - u32::try_from(kept.len()).expect("at most nine"));
-        rest = &fraction[digits..];
+        let (kept, after) = number(fraction, 1, 9)?;
+        let places = u32::try_from(fraction.len() - after.len()).expect("at most nine");
+        nanos = kept * 10_i64.pow(9 - places);
+        rest = after.trim_start_matches(|c: char| c.is_ascii_digit());
     }
     let offset = offset(rest, mode)?;
 
@@ -754,20 +746,24 @@ fn number(text: &str, min: usize, max: usize) -> Result<(i64, &str), ParseTimeEr
             ParseTimeError::INVALID
         });
     }
-    let value = text[..digits]
+    let (digits, rest) = text
+        .split_at_checked(digits)
+        .expect("ASCII digits end where a character starts");
+    let value = digits
         .bytes()
         .try_fold(0_i64, |value, digit| {
             value.checked_mul(10)?.checked_add(i64::from(digit - b'0'))
         })
         .ok_or(ParseTimeError::OUT_OF_RANGE)?;
-    Ok((value, &text[digits..]))
+    Ok((value, rest))
 }
 
+/// What follows `byte`, an ASCII separator, at the start of `text`.
 fn literal(text: &str, byte: u8) -> Result<&str, ParseTimeError> {
-    match text.as_bytes().first() {
-        Some(found) if *found == byte => Ok(&text[1..]),
-        Some(_) => Err(ParseTimeError::INVALID),
-        None => Err(ParseTimeError::TOO_SHORT),
+    match text.strip_prefix(char::from(byte)) {
+        Some(rest) => Ok(rest),
+        None if text.is_empty() => Err(ParseTimeError::TOO_SHORT),
+        None => Err(ParseTimeError::INVALID),
     }
 }
 

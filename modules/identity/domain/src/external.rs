@@ -37,9 +37,10 @@ impl ExternalIdentity {
         hash.update(self.issuer.as_bytes());
         hash.update(self.subject.as_bytes());
         let digest = hash.finalize();
-        let mut bytes = [0; 16];
-        bytes.copy_from_slice(&digest[..16]);
-        uuid::Builder::from_custom_bytes(bytes).into_uuid()
+        let bytes = digest
+            .first_chunk()
+            .expect("a SHA-256 digest is 32 bytes long");
+        uuid::Builder::from_custom_bytes(*bytes).into_uuid()
     }
 }
 

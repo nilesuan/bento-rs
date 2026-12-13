@@ -1,5 +1,9 @@
 //! Helpers for tests of Postgres adapters (feature `testing`).
 
+// Helpers for tests: a panic here fails the test that called it, as it
+// should (ADR 0063).
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
+
 use kernel::{Action, Actor, Change, ChangeFilter, Clock, PageRequest, SystemClock};
 use sqlx::{AssertSqlSafe, PgConnection, PgPool, postgres::PgPoolOptions};
 

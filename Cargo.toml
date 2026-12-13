@@ -248,6 +248,15 @@ todo = "warn"
 # Use `?`, or `expect("why this cannot fail")` for real invariants.
 # Allowed in tests (see clippy.toml).
 unwrap_used = "warn"
+# A panic fails the request or the job it happens in: the client gets no
+# answer, and a job that panics on every try dies. So shipped code does
+# not index or slice with `[]`, or call `panic!`: it uses `get()`,
+# `split_at_checked`, an iterator or a pattern, or `expect("why this
+# cannot fail")` for real invariants (ADR 0063). `indexing_slicing` and
+# `panic` are allowed in tests (see clippy.toml).
+indexing_slicing = "warn"
+panic = "warn"
+string_slice = "warn"
 
 # The docs are for those who work on the code, and hold private items too
 # (`cargo doc --document-private-items`, as CI builds them): a link to one

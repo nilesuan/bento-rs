@@ -1,5 +1,10 @@
 //! Repository automation, run as `cargo xtask <command>` (see `main.rs`).
 
+// xtask reads only the repository's own files, on a developer's machine
+// or in CI, and serves no request: a panic here fails the check that
+// ran it, and nothing else (ADR 0063).
+#![allow(clippy::indexing_slicing, clippy::string_slice)]
+
 pub mod affected;
 pub mod agents;
 pub mod architecture;

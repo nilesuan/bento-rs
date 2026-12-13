@@ -1,6 +1,11 @@
 //! An email provider's API for tests: an HTTP server on 127.0.0.1 that
 //! records each request and gives the answer it is told to.
 
+// A fake for tests: a panic here fails the test that called it, as it
+// should. clippy.toml allows indexing and `panic!` in tests, but no
+// option allows slicing a `str` there (ADR 0063).
+#![allow(clippy::string_slice)]
+
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use reqwest::StatusCode;
