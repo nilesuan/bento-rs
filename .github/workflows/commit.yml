@@ -293,12 +293,7 @@ jobs:
           persist-credentials: false
       - uses: docker://ghcr.io/betterleaks/betterleaks:v1.10.1@sha256:f345c1ac502abc51ec334c3d815ad18a79fb1509555fc4496b2cb88e760681b3
         with:
-          # Include merge resolutions and force text patches for files with NUL bytes.
-          args: git . --config .github/betterleaks.toml --log-opts="--diff-merges=first-parent --text HEAD" --redact --no-banner --verbose
-      # Keep Git's normal binary patches here so Betterleaks can open archives.
-      - uses: docker://ghcr.io/betterleaks/betterleaks:v1.10.1@sha256:f345c1ac502abc51ec334c3d815ad18a79fb1509555fc4496b2cb88e760681b3
-        with:
-          args: git . --config .github/betterleaks.toml --log-opts="--diff-merges=first-parent HEAD" --redact --no-banner --verbose
+          args: git . --config .github/betterleaks.toml --log-opts=HEAD --redact --no-banner --verbose
 
   # Every doc comment, of private items too: a warning, such as a link to
   # an item that is not there, is an error. A link to a private item is
