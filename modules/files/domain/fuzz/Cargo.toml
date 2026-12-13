@@ -14,6 +14,12 @@ publish = false
 [package.metadata]
 cargo-fuzz = true
 
+# `arbitrary`, below, pins the version that libfuzzer-sys reads the
+# targets' input with. The targets do not name it, so cargo-machete is told
+# that it is used.
+[package.metadata.cargo-machete]
+ignored = ["arbitrary"]
+
 [dependencies]
 files-domain = { path = ".." }
 # Not in the root's Cargo.lock, so pinned here, and bumped by hand.

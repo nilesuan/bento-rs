@@ -36,6 +36,6 @@ The alternatives were:
 - Still not covered:
   - the HTTP and GraphQL layers, and the parsers of the crates beneath them, such as serde_json's and the JWT library's; the names of roles, groups and policies; identity's tokens;
   - the images that the actions run, which their `v1` tag names: the pin by commit fixes the actions' code, not those images, and Dependabot does not see them;
-  - the fuzz projects' own dependencies, `libfuzzer-sys` and `arbitrary`, which are pinned exactly and moved by hand: cargo-deny and Dependabot read the root workspace alone, and so do the format and lint jobs;
+  - the fuzz projects' own dependencies, `libfuzzer-sys` and `arbitrary`, which are pinned exactly and moved by hand: cargo-deny and Dependabot read the root workspace alone, and so do the format and lint jobs. Unused dependencies reads them, and is told that `arbitrary` is a pin in the projects whose targets do not name it;
   - where the corpus comes from: ClusterFuzzLite takes the newest artifact of a target's name from any run of the repository, so a pull request's run can leave inputs that later runs start from. They only feed the targets;
   - coverage reports, ClusterFuzzLite's coverage mode, which would let a pull request run only the targets its change reaches.
