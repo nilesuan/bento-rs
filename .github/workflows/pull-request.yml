@@ -142,9 +142,11 @@ jobs:
           version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
           test -n "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      # Pinned to a reviewed commit of its master branch, which takes any
-      # toolchain: the compiler comes from Cargo.toml, the installer from here.
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-11-15
+      # Pinned to a commit of its master branch, which takes any toolchain:
+      # the compiler comes from Cargo.toml, the installer from here.
+      # Dependabot moves the pin to master's newest commit, and leaves this
+      # line's comment as it is, so the comment names no date.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
