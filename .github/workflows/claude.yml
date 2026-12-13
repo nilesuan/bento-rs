@@ -28,9 +28,6 @@ jobs:
       id-token: write
       actions: read # Required for Claude to read CI results on PRs
     steps:
-      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
       # Left as the action's setup has it: the maintainer changes this
       # workflow. The token left on disk can only read.
       - name: Checkout repository # zizmor: ignore[artipacked] the reason is above

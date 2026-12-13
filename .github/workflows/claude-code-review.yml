@@ -67,9 +67,6 @@ jobs:
       id-token: write
 
     steps:
-      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
       # A review ahead of this run may have posted the marker while it waited.
       - *review-needed
 
