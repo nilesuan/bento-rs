@@ -98,7 +98,7 @@ jobs:
       - name: Run Claude Code Review
         if: steps.review-needed.outputs.needed == 'true'
         id: claude-review
-        uses: anthropics/claude-code-action@79726e053e92242dd7646f03bbe761ca2a2a6aa6 # v1.0.293
+        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # Post inline findings at the tool call, immediately after the PR check.
