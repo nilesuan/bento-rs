@@ -49,4 +49,10 @@ On 2026-12-13, it read this repository's 256 commits with those rules, in under 
 - **The command of `.github/AGENTS.md` and the hook mount the clone read-only**, and hand the container no token: Betterleaks only reads the history.
 - **The scan reads only commits.** A secret kept out of the repository, in `.env`, which git ignores, or in a CI variable, is the project's to guard ([threat model](../product/threat-model.md)).
 - **A pull request from a fork gets the scan only once its commits are pushed to a branch here**, as for every Commit check ([ADR 0045](0045-test-in-tiers.md)).
-- **A project made from the template gets the job and its settings.** It adds Secrets to its required checks, and replaces the allowed values when its development credentials or examples change, but keeps `b[e]nto`: its first commit is the template's, which holds the template's credentials, and `cargo xtask rename` leaves that value.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8fbc2a0be7e4224d7fe2d9f761a55235b80996527b4117cd18161b031f7fa9d7 -->
+
+- **A project made from the template gets the job and its settings.** Add Secrets to the required checks. When development credentials or examples change, add exact allowances for new values only once they are shown to be no secret, with the maintainer's agreement and only for the rules that report them. Keep allowances for earlier values while they occur in the scanned history, even after a README example changes or is removed. This includes the template's development credentials: `cargo xtask rename` leaves `b[e]nto` in place for the template commits.
+
+<!-- /coderabbit-ai-generated:v1 -->
