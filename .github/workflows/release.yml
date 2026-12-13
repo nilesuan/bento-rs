@@ -38,6 +38,9 @@ jobs:
     name: Check the commit
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # The image job publishes only after checks of its own attempt.
+    outputs:
+      attempt: ${{ github.run_attempt }}
     permissions:
       # To read the runs of ci.yml.
       actions: read
@@ -141,9 +144,20 @@ jobs:
             echo "This private repository's plan gives it no rulesets"
             rules='[]'
           fi
+          # Each check that a ruleset requires, with the app that must report
+          # it where the ruleset names one. The run's jobs are the checks of
+          # GitHub Actions, app 15368 on github.com, and cannot stand in for
+          # another app's.
+          checks=$(jq -r '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[] | "\(.integration_id // "any")\t\(.context)"' <<< "$rules" | sort -u)
+          others=$(awk -F '\t' 'NF && $1 != "any" && $1 != "15368" { print $2 }' <<< "$checks")
+          if [ -n "$others" ]; then
+            echo "::error::The $DEFAULT_BRANCH ruleset requires checks from another app than GitHub Actions, which this step does not read. Make it read them before a release:"
+            printf '%s\n' "$others"
+            exit 1
+          fi
           # ci.yml calls commit.yml and pull-request.yml, so each job's name
           # starts with its caller's, as in "Commit checks / Format and lint".
-          required=$(jq -r '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context' <<< "$rules" | sort -u)
+          required=$(cut -f 2 <<< "$checks" | sed '/^$/d' | sort -u)
           if [ -z "$required" ]; then
             echo "No ruleset of $DEFAULT_BRANCH requires a check"
             exit 0
@@ -174,6 +188,9 @@ jobs:
     name: Check where the signing key is kept
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # The image job publishes only after checks of its own attempt.
+    outputs:
+      attempt: ${{ github.run_attempt }}
     steps:
       - name: Check that no signing key is a repository or organization secret
         env:
@@ -211,6 +228,20 @@ jobs:
       # For a keyless signature: Sigstore certifies the workflow's identity.
       id-token: write
     steps:
+      # A re-run of the failed jobs alone keeps the results of the jobs that
+      # passed before, though the ruleset or the secrets may have changed
+      # since: this job publishes only once both checks ran in its attempt.
+      - name: Check that this attempt checked the commit
+        env:
+          CHECKED: ${{ needs.checked.outputs.attempt }}
+          KEY_SCOPE: ${{ needs.key-scope.outputs.attempt }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          if [ "$CHECKED" != "$ATTEMPT" ] || [ "$KEY_SCOPE" != "$ATTEMPT" ]; then
+            echo "::error::Attempt $ATTEMPT kept the checks of an earlier attempt. Re-run the whole workflow, gh run rerun <run id>, not only its failed jobs, so that it checks the commit as the ruleset and the secrets are now"
+            exit 1
+          fi
+
       # A registry's names are lower case; an owner's need not be.
       - name: Name the image
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
