@@ -1,0 +1,253 @@
+name: DAST
+
+# Tests the running server from outside, as a client or an attacker would
+# (ADR 0065). It starts Postgres and Mailpit from docker-compose.yml, builds
+# and starts the server, signs a user up, then:
+#
+# - on a pull request that can change the server, Schemathesis sends the
+#   GraphQL API queries and mutations made from its schema, and fails on a
+#   server error; graphql-cop checks GraphQL's own risks, and reports;
+# - on each push to main, weekly, and from Run workflow, ZAP scans the
+#   GraphQL API, and Nuclei runs its templates against the server; both
+#   report.
+#
+# The server has no OpenAPI document: GraphQL reaches the same use cases as
+# REST (AGENTS.md, rule 9). Schemathesis and ZAP read its schema from
+# server/schema.graphql, which the schema test keeps equal to the server's:
+# the usual introspection query is deeper than the server allows. Each tool
+# runs from its image, pinned by digest, and Nuclei's templates are pinned
+# by commit. Neither job is a required check yet.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "47 4 * * 2"
+  workflow_dispatch:
+
+# A push to a pull request stops the scan of the one before it. On main, a
+# scan always finishes.
+concurrency:
+  group: dast-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Every job reads the code and nothing more. The reports are artifacts and
+# job summaries, not code scanning alerts: these findings name requests,
+# not lines of code.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Whether the change can affect the server or its scans (ADRs 0022 and
+  # 0045): a change to a crate that the binary links, to its dependencies,
+  # to the toolchain, to a workflow, or to .github/dast/. Outside a pull
+  # request, always.
+  scope:
+    name: DAST scope
+    runs-on: ubuntu-latest
+    outputs:
+      server: ${{ steps.affected.outputs.server }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          # A pull request is checked out as its merge into the base branch,
+          # whose first parent is the base: those two commits hold the change.
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        if: github.event_name == 'pull_request'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.event_name == 'pull_request'
+      - name: Find whether the server is affected
+        id: affected
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            echo "server=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          packages=$(cargo --locked xtask affected --base HEAD^1)
+          case " $packages " in
+            *" --workspace "* | *" -p server "*) server=true ;;
+            *) server=false ;;
+          esac
+          # xtask gives the scans' own settings to no package.
+          if [ -n "$(git diff --name-only HEAD^1 HEAD -- .github/dast)" ]; then
+            server=true
+          fi
+          echo "Packages: ${packages:-none}; the server is affected: $server"
+          echo "server=$server" >> "$GITHUB_OUTPUT"
+
+  dast:
+    name: DAST
+    needs: scope
+    if: needs.scope.outputs.server == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # The tools' images, pinned by digest, and updated by hand (ADR 0065).
+      SCHEMATHESIS: schemathesis/schemathesis:v4.35.3@sha256:2ecd870f728df128546c8515c75f37060879ba998c19913a5fd1fdfe631ae3b5
+      # graphql-cop publishes no versioned image: its newest, of 2025-05-24,
+      # holds graphql-cop 1.14.
+      GRAPHQL_COP: dolevf/graphql-cop:latest@sha256:fc0a02cd61076a4092703f7e48e9b1f340a8f61c1ee38539201a8bb47c5bc88d
+      ZAP: ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
+      NUCLEI: projectdiscovery/nuclei:v3.11.1@sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb
+      # The server's settings: those of .env.example, but for a signing key
+      # made for the run, and access tokens that outlast the scans.
+      APP_HOST: 127.0.0.1
+      APP_PORT: "8080"
+      DATABASE_URL: postgres://bento:bento@localhost:5432/bento
+      MAIL_SMTP_URL: smtp://localhost:1025
+      AUTH_ACCESS_TOKEN_TTL_SECS: "3600"
+      RUST_LOG: info
+      LOG_FORMAT: json
+      SERVER: http://127.0.0.1:8080
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only a run outside a pull request saves the cache, which pull
+          # requests then restore. A pull request's save would be kept for
+          # that pull request alone, and push other caches out of the
+          # repository's 10 GB, which held 10,154 MiB on 2026-12-13.
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Start Postgres and Mailpit
+        run: docker compose up --detach --wait --wait-timeout 180 postgres mailpit
+      - name: Build the server
+        run: cargo build -p server --locked
+      # It migrates as it starts. The reports, and its log, go to dast/,
+      # which the tools' containers write to as users of their own.
+      - name: Start the server
+        run: |
+          mkdir -p dast/schemathesis dast/zap dast/nuclei
+          chmod -R a+w dast
+          AUTH_JWT_SECRET=$(openssl rand -base64 48)
+          export AUTH_JWT_SECRET
+          nohup target/debug/bento > dast/server.log 2>&1 &
+          for _ in $(seq 1 90); do
+            if curl -fsS "$SERVER/health/ready" > /dev/null 2>&1; then
+              echo "The server is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::The server was not ready after 3 minutes"
+          tail -n 50 dast/server.log
+          exit 1
+      # A user signs up, so that the scans reach what a signed-in user may
+      # do, and not only the refusals of anonymous callers. Its token is
+      # masked in the log, and Schemathesis filters it from its reports.
+      - name: Sign a user up
+        run: |
+          body=$(jq -n --arg email "dast-$(openssl rand -hex 6)@example.com" \
+            --arg password "$(openssl rand -base64 24)" \
+            '{email: $email, name: "DAST", password: $password}')
+          response=$(curl -fsS -X POST "$SERVER/api/v1/auth/sign-up" \
+            -H 'Content-Type: application/json' -d "$body")
+          token=$(jq -er .accessToken <<< "$response")
+          echo "::add-mask::$token"
+          echo "DAST_TOKEN=$token" >> "$GITHUB_ENV"
+
+      # Fails on a server error: a 5xx, or a GraphQL error marked
+      # INTERNAL_SERVER_ERROR. Its own check, server_failure, and values for
+      # the JSON scalar are in .github/dast/schemathesis_hooks.py.
+      - name: Schemathesis
+        if: github.event_name == 'pull_request'
+        run: |
+          docker run --rm --network host \
+            -e SCHEMATHESIS_HOOKS=/hooks/schemathesis_hooks.py \
+            -v "$PWD/.github/dast:/hooks:ro" \
+            -v "$PWD/server/schema.graphql:/schema.graphql:ro" \
+            -v "$PWD/dast/schemathesis:/out" \
+            "$SCHEMATHESIS" run /schema.graphql --url "$SERVER/graphql" \
+            --header "Authorization: Bearer $DAST_TOKEN" \
+            --checks server_failure \
+            --max-examples 25 \
+            --report junit,html --report-dir /out
+      # Reports what it finds. What the threat model accepts is marked so, by
+      # its title, beside the record that accepts it:
+      # - KI-17, decided on 2026-12-11: introspection, field suggestions and
+      #   GraphiQL are on in every environment;
+      # - THR-03, done in #20: a batch of up to 10 operations, depth 10 and
+      #   complexity 1,000 per operation, and one field that checks a
+      #   password or sends an email per request bound what many aliases,
+      #   operations or repeated fields can cost.
+      - name: graphql-cop
+        if: github.event_name == 'pull_request' && !cancelled()
+        run: |
+          docker run --rm --network host "$GRAPHQL_COP" -t "$SERVER/graphql" -o json > dast/graphql-cop.json
+          accepted='{
+            "Introspection": "KI-17",
+            "Field Suggestions": "KI-17",
+            "GraphQL IDE": "KI-17",
+            "Alias Overloading": "THR-03",
+            "Array-based Query Batching": "THR-03",
+            "Field Duplication": "THR-03"
+          }'
+          {
+            echo "## graphql-cop"
+            echo
+            echo "| Result | Severity | Test | Impact |"
+            echo "| --- | --- | --- | --- |"
+            jq -r --argjson accepted "$accepted" '.[] | select(.result) |
+              [(if $accepted[.title] then "Accepted (\($accepted[.title]))" else "Found" end),
+               .severity, .title, .impact] | "| " + join(" | ") + " |"' dast/graphql-cop.json
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -r --argjson accepted "$accepted" '.[] | select(.result and ($accepted[.title] | not)) |
+            "::warning::graphql-cop: \(.title) (\(.severity)): \(.description)"' dast/graphql-cop.json
+
+      # An active scan of the GraphQL API, with the user's token, which ZAP
+      # adds to each request. A warning does not fail the step (-I); an
+      # error of ZAP's own does. ZAP reads the schema from its work folder.
+      - name: ZAP
+        if: github.event_name != 'pull_request'
+        run: |
+          cp server/schema.graphql dast/zap/
+          ZAP_AUTH_HEADER_VALUE="Bearer $DAST_TOKEN" docker run --rm --network host \
+            -e ZAP_AUTH_HEADER_VALUE -v "$PWD/dast/zap:/zap/wrk:rw" "$ZAP" \
+            zap-api-scan.py -t "$SERVER/graphql" -f graphql --schema schema.graphql -I \
+            -J zap.json -w zap.md -r zap.html
+          cat dast/zap/zap.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name != 'pull_request' && !cancelled()
+        with:
+          repository: projectdiscovery/nuclei-templates
+          ref: e7a2f7f0267cc447568b0463bf398a85685e6793 # v10.5.4
+          path: nuclei-templates
+          persist-credentials: false
+      # Its HTTP templates, but those that may harm a service or reach
+      # another host: no denial of service, fuzzing, intrusive or brute
+      # force templates (-etags); none of those that send requests to other
+      # services, such as to check a token or a username with the service
+      # that issued it (-et); no out-of-band server (-ni); no update check
+      # (-duc).
+      - name: Nuclei
+        if: github.event_name != 'pull_request' && !cancelled()
+        run: |
+          docker run --rm --network host -v "$PWD/nuclei-templates:/templates:ro" \
+            -v "$PWD/dast/nuclei:/out" "$NUCLEI" -u "$SERVER" -t /templates/http \
+            -et /templates/http/osint,/templates/http/token-spray,/templates/http/credential-stuffing,/templates/http/exposed-panels/symantec/symantec-phishing-panel.yaml \
+            -etags dos,fuzz,intrusive,bruteforce,osint \
+            -ni -duc -silent -jsonl -o /out/nuclei.jsonl
+          {
+            echo "## Nuclei"
+            echo
+            echo "| Severity | Template | Name | Matched | Where |"
+            echo "| --- | --- | --- | --- | --- |"
+            jq -r '"| \(.info.severity) | \(.["template-id"]) | \(.info.name) | \(.["matcher-name"] // "") | \(.["matched-at"]) |"' \
+              dast/nuclei/nuclei.jsonl
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dast
+          path: dast/
+          retention-days: 14
