@@ -98,6 +98,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PRIVATE: ${{ github.event.repository.private }}
         run: |
           set -euo pipefail
           on=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$DEFAULT_BRANCH" --jq .status)
@@ -122,10 +123,20 @@ jobs:
             run=$going
           fi
           echo "Run $run of ci.yml passed on $GITHUB_SHA"
+          # GitHub Free private repositories cannot use rulesets. Only the
+          # plan-specific 403 means there are no rules to check.
+          if ! rules=$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/$DEFAULT_BRANCH" 2>&1); then
+            if [ "$PRIVATE" = true ] && grep -Fxq \
+              'gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)' <<< "$rules"; then
+              rules='[]'
+            else
+              printf '%s\n' "$rules" >&2
+              exit 1
+            fi
+          fi
           # ci.yml calls commit.yml and pull-request.yml, so each job's name
           # starts with its caller's, as in "Commit checks / Format and lint".
-          required=$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/$DEFAULT_BRANCH" \
-            --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context' | sort -u)
+          required=$(jq -r '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context' <<< "$rules" | sort -u)
           if [ -z "$required" ]; then
             echo "No ruleset of $DEFAULT_BRANCH requires a check"
             exit 0
