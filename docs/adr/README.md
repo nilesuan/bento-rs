@@ -87,3 +87,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0064](0064-run-codeqls-extended-query-suite.md) | Run CodeQL's extended query suite | accepted |
 | [0066](0066-rescan-the-released-image-and-mains-crates-every-week.md) | Rescan the released image and `main`'s crates every week | accepted |
 | [0067](0067-check-the-code-for-forbidden-patterns-with-ast-grep.md) | Check the code for the patterns that the rules forbid, with ast-grep | accepted |
+| [0069](0069-report-the-mutants-no-test-catches.md) | Report the mutants that no test catches, on each pull request, with cargo-mutants | accepted |

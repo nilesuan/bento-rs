@@ -1,0 +1,180 @@
+name: Mutants
+
+# Reports the mutants of a pull request's change that no test catches, with
+# cargo-mutants (ADR 0069). A mutant is the change's code with one small
+# edit, such as `>` made `>=`, or a function's body made to return a
+# default: a test should fail on each.
+#
+# It reports and never gates. No ruleset requires it, and ci.yml does not
+# call it, so a release does not wait for it either. It passes whatever it
+# finds: the mutants that no test caught are in the job's summary, and
+# annotated on the change, and mutants.out, with each mutant's diff and
+# log, is kept as an artifact.
+on:
+  pull_request:
+    # Only Rust code has mutants. A change to this workflow runs it too.
+    paths: ['**.rs', .github/workflows/mutants.yml]
+
+# A push to a pull request stops the run before it.
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+# The job reads the code and nothing more.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Actions are pinned by commit, as in commit.yml (ADR 0030).
+
+jobs:
+  mutants:
+    name: Mutants of the change
+    runs-on: ubuntu-latest
+    # cargo-mutants stops at 45 minutes, which leaves the steps before it
+    # time to build and test, and the summary and the artifact time to be
+    # written.
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A pull request is checked out as its merge into the base branch,
+          # whose first parent is the base: those two commits hold the change.
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      # The build that Tests without services, whose job id is `test`, saves
+      # on main: restored, never saved.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          save-if: false
+      # The release's binary, checked against the hash that the action's
+      # manifest holds for that version: no build from source, and no other
+      # download, if the manifest lacks it.
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-mutants@27.1.0
+          fallback: none
+      # The packages that the change can affect, as Tests without services
+      # chooses them (ADR 0022): their tests are the ones each mutant runs.
+      - name: Find what the change can affect
+        id: affected
+        run: cargo --locked xtask affected --base HEAD^1 --github >> "$GITHUB_OUTPUT"
+      # The mutants of the lines that the change adds or alters. Tests are
+      # never mutated.
+      - name: List the mutants of the change
+        id: list
+        if: steps.affected.outputs.packages != ''
+        run: |
+          git diff HEAD^1 HEAD > "$RUNNER_TEMP/change.diff"
+          cargo mutants --list --in-diff "$RUNNER_TEMP/change.diff" | tee "$RUNNER_TEMP/mutants.txt"
+          if [ -s "$RUNNER_TEMP/mutants.txt" ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+      # Each mutant runs these tests, which must pass without one, or every
+      # mutant would count as caught. cargo-mutants' own baseline runs only
+      # the tests of the packages that it mutates, so the job runs them all
+      # here, once, as Tests without services does, and skips that baseline.
+      # When they fail, Tests without services reports it, and this job
+      # tests no mutant.
+      - name: Test the change without a mutant
+        id: unmutated
+        if: steps.list.outputs.found == 'true'
+        continue-on-error: true
+        env:
+          PACKAGES: ${{ steps.affected.outputs.packages }}
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo test "${packages[@]}" --locked
+      # Each mutant is built in the checkout itself, and tested with the
+      # tests that need no service of the packages that the change can
+      # affect. A test run stops at 5 minutes, a build at 10, and the whole
+      # at 45.
+      #
+      # Missed mutants (exit 2), timeouts (3) and the 45 minutes (124) pass
+      # the job. Any other exit is this job's own fault, or cargo-mutants',
+      # and fails it.
+      - name: Test the mutants of the change
+        id: mutants
+        if: steps.unmutated.outcome == 'success'
+        env:
+          PACKAGES: ${{ steps.affected.outputs.packages }}
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          tests=()
+          previous=""
+          for word in "${packages[@]}"; do
+            if [ "$word" = --workspace ]; then
+              tests=(--test-workspace=true)
+              break
+            fi
+            if [ "$previous" = -p ]; then
+              tests+=(--test-package "$word")
+            fi
+            previous=$word
+          done
+          status=0
+          timeout 45m cargo mutants --baseline=skip --in-place --no-shuffle \
+            --in-diff "$RUNNER_TEMP/change.diff" --timeout 300 --build-timeout 600 \
+            --cargo-arg=--locked "${tests[@]}" || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          case "$status" in
+            0 | 2 | 3 | 124) ;;
+            *) exit "$status" ;;
+          esac
+      - name: Summarize
+        if: always() && steps.list.outcome == 'success'
+        env:
+          FOUND: ${{ steps.list.outputs.found }}
+          UNMUTATED: ${{ steps.unmutated.outcome }}
+          STATUS: ${{ steps.mutants.outputs.status }}
+        run: |
+          {
+            echo "### Mutants of the change"
+            echo
+            if [ "$FOUND" != true ]; then
+              echo "The change has no mutant: cargo-mutants mutates only Rust code that is not a test."
+            elif [ "$UNMUTATED" != success ]; then
+              echo "The tests fail without a mutant, so no mutant was tested. Tests without services reports why."
+            elif [ -f mutants.out/outcomes.json ]; then
+              found=$(wc -l < "$RUNNER_TEMP/mutants.txt")
+              read -r tested caught missed timeouts unviable < <(jq -r '[.total_mutants, .caught, .missed, .timeout, .unviable] | @tsv' mutants.out/outcomes.json)
+              echo "| Found | Tested | Caught | Missed | Timed out | Did not build |"
+              echo "| --- | --- | --- | --- | --- | --- |"
+              echo "| $found | $tested | $caught | $missed | $timeouts | $unviable |"
+              if [ "$STATUS" = 124 ]; then
+                echo
+                echo "cargo-mutants stopped at 45 minutes, before it had tested them all."
+              fi
+              if [ -s mutants.out/missed.txt ]; then
+                echo
+                echo "Missed: the tests that this job runs, which need no service, passed on each of these mutants. Each line may need a closer test, unless a test that needs a service checks it:"
+                echo
+                echo "~~~text"
+                cat mutants.out/missed.txt
+                echo "~~~"
+              fi
+              if [ -s mutants.out/timeout.txt ]; then
+                echo
+                echo "Timed out: these mutants made the tests run past 5 minutes, as an endless loop would:"
+                echo
+                echo "~~~text"
+                cat mutants.out/timeout.txt
+                echo "~~~"
+              fi
+            else
+              echo "cargo-mutants recorded no outcome. The job's log says why."
+            fi
+            echo
+            echo "This check reports and never gates (ADR 0069). The artifact mutants.out holds each mutant's diff and log."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.unmutated.outcome == 'success'
+        with:
+          name: mutants.out
+          path: mutants.out
+          if-no-files-found: ignore
+          retention-days: 7
