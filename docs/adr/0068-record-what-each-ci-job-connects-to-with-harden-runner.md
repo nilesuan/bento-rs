@@ -26,7 +26,7 @@ In audit mode, the telemetry cannot be turned off: `disable-telemetry` takes eff
 
 ## Decision
 
-- **Every job that has steps starts with Harden-Runner, in audit mode**, but eleven: 20 of the 31 jobs, in 8 workflows. The three jobs of `ci.yml` only call the other workflows, and have no steps of their own.
+- **Every job that has steps starts with Harden-Runner, in audit mode**, but twelve: 19 of the 31 jobs, in 8 workflows. The three jobs of `ci.yml` only call the other workflows, and have no steps of their own.
 
   ```yaml
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -34,15 +34,15 @@ In audit mode, the telemetry cannot be turned off: `disable-telemetry` takes eff
           egress-policy: audit
   ```
 
-  It is the first step, so that it sees every step after it. A new job starts with it too, as [`.github/AGENTS.md`](../../.github/AGENTS.md) says, unless it is of a kind left out below: it releases, uploads to code scanning, is given a secret, picks the required checks that run, or scans the workflows or the history for secrets.
+  It is the first step, so that it sees every step after it. A new job starts with it too, as [`.github/AGENTS.md`](../../.github/AGENTS.md) says, unless it is of a kind left out below: it releases, uploads to code scanning, is given a secret, picks whether a check runs that is required or that a decision record plans to require, or scans the workflows or the history for secrets.
 - **It reports and fails no check for what it finds.** Each job's summary links to StepSecurity's report of its run, at `app.stepsecurity.io`: the connections of each step, and, once a few runs have built a baseline for the job, the ones outside it. The post step prints the agent's log in the job's log.
 - **No permission is added, and no other input is set**: no secure registry, which the free tier offers for JavaScript's package managers alone; no policy store, API key or OIDC token.
 - **It is pinned by commit, as every action is**, and Dependabot proposes its new commits, as it does for the others. The pin fixes the agent too, through the SHA-256 that the action holds.
-- **Eleven jobs leave it out, so that it can neither take what they hold nor change what they decide.** The agent runs as root through every step, part of it from code that cannot be read, and a setting of StepSecurity's sends the files that a job writes to that code.
+- **Twelve jobs leave it out, so that it can neither take what they hold nor change what they decide.** The agent runs as root through every step, part of it from code that cannot be read, and a setting of StepSecurity's sends the files that a job writes to that code.
   - The release's three jobs. The image job publishes the image and signs it, with the signing key or an OIDC token ([ADR 0057](0057-keep-the-signing-key-to-version-tags.md)), and `docker/login-action` writes its token to disk. It publishes on the word of the other two, which check the commit and where the signing key is kept; a private repository on GitHub Free keeps its key as a repository secret, which reaches the second.
   - The two that upload to code scanning, with a token that can also dismiss a CodeQL alert that holds a merge: `rescan.yml`'s Released image, which logs in with `docker/login-action` too, and Scorecard's upload job.
   - Workflow security and Secrets, so that what zizmor and Betterleaks scan, and what they report, depends on no code but theirs and the checkout's.
-  - What changed and What the pull request changes, which pick the required checks that run. A required check that they skip counts as passed, so a compromised agent in them could have ten required checks skipped at once. DAST scope and the Claude review's check of whether a head needs a review keep it: no ruleset requires what they pick.
+  - What changed, What the pull request changes and DAST scope, which pick whether required checks run. A required check that they skip counts as passed, so a compromised agent in the first two could have ten required checks skipped at once. DAST is not required yet, but [ADR 0065](0065-test-the-running-server-from-outside.md) makes DAST scope and DAST required once DAST has passed for four weeks, and DAST scope could then have DAST skipped. The Claude review's check of whether a head needs a review keeps it: no ruleset requires the review, and no decision record plans to.
   - The two Claude jobs, `claude.yml`'s and `claude-code-review.yml`'s review, which are given the Claude OAuth token, a credential for an account outside GitHub. `claude.yml` is the maintainer's own again; the review workflow's check of whether a head needs a review keeps it.
 
   There, a record would cost more than it gives:
@@ -50,14 +50,14 @@ In audit mode, the telemetry cannot be turned off: `disable-telemetry` takes eff
   - The image job's first step stays the check that its attempt ran both checks, so that a stale attempt runs no other code.
   - Scorecard's upload job stays as [ADR 0060](0060-score-the-supply-chain-with-openssf-scorecard.md) made it: only GitHub's own actions hold its token.
   - The rescan's Advisories has it.
-  - The two that pick the required checks build xtask, which the Migrations job builds again, with Harden-Runner, on `main` and whenever a package changes.
+  - The three that pick whether required checks run build xtask, which the Migrations job builds again, with Harden-Runner, on `main` and whenever a package changes.
 
   Every other job trusts the agent with its own result, as it trusts its pinned actions: a compromised agent could change that result. The maintainer accepted this on 2026-12-13, for the record that the agent gives.
 - **Block mode is left for later.** A job's allow list can be made from its baseline once that is stable, in a decision of its own.
 
 ## Consequences
 
-- **What a job connects to is on record**, step by step, except in those eleven jobs, and a connection that a job never made before is flagged in StepSecurity's report. Nothing tells the maintainer of one: reading the reports is part of the [maintenance plan](../product/maintenance-plan.md)'s review of the supply chain. Alerts by email or Slack are in the paid tier.
+- **What a job connects to is on record**, step by step, except in those twelve jobs, and a connection that a job never made before is flagged in StepSecurity's report. Nothing tells the maintainer of one: reading the reports is part of the [maintenance plan](../product/maintenance-plan.md)'s review of the supply chain. Alerts by email or Slack are in the paid tier.
 - **The reports are about a public repository.** The README links to other public projects' reports on `app.stepsecurity.io`: treat this one's as public too, as its logs are. StepSecurity holds the record of every run, by the repository's name.
 - **The agent's log, in the job's log, records the arguments of each process started with `sudo`.** No workflow here runs `sudo`. GitHub masks a secret it knows in the log, but keep secrets out of a `sudo` command's arguments.
 - **Every job takes a few seconds more**, to download and start the agent. The agent changes the runner's DNS, and Docker's in `/etc/docker/daemon.json`, to send lookups through itself, and restarts Docker: it does so in the first step, before any job's own use of Docker.
