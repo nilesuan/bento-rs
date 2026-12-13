@@ -22,13 +22,7 @@ Projects copy the template rather than depend on it, so they receive no change b
 
 <!-- /coderabbit-ai-generated:v1 -->
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:b2d24a2361d848647694e377d7c47b2d607df9a6b244c2e060ebc0d236d578be -->
-
-- **A release needs every check that `main` requires** (#155): `release.yml` publishes a commit only if its push run of `ci.yml` passed every check that the `main` ruleset requires when the release runs. A commit from before a check was required, such as Workflow security, is no longer released ([ADR 0059](docs/adr/0059-check-the-workflows-security-with-zizmor.md)). A project made from an earlier commit copies the step "Check that ci.yml passed on the commit" of `release.yml`. Where no ruleset requires checks, including on private GitHub Free repositories where GitHub reports that rulesets are unavailable, it checks the run's result alone.
-
-<!-- /coderabbit-ai-generated:v1 -->
+- **A release needs every check that `main` requires** (#155): `release.yml` publishes a commit only if its push run of `ci.yml` passed every check that the `main` ruleset requires when the release runs. A commit whose run lacks one, such as one from before that check was required, is refused: release a later commit ([ADR 0059](docs/adr/0059-check-the-workflows-security-with-zizmor.md)). A tag runs the `release.yml` of the commit it names, so a commit from before this change is still held to its run's result alone: tag a later one. Where no ruleset requires checks, as in a private repository on GitHub Free, which GitHub gives no rulesets, the step checks the run's result alone. A project made from an earlier commit copies the step "Check that ci.yml passed on the commit" of `release.yml`, with its `PRIVATE` variable.
 - **A migration validates the check on policy names** (#135): `20261212024739_validate_policy_names_not_only_dots.sql` validates `policies_name_not_only_dots`, which 0.1.0 added `NOT VALID`, so that Postgres knows the rows written before it pass too. Postgres has checked every write since the check was added, so no write that passed before is refused, and the lock that validating takes lets reads and writes go on. A project made from an earlier commit copies that file into its `modules/access/infrastructure/migrations/`.
 
 ### Fixed

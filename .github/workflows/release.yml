@@ -123,16 +123,18 @@ jobs:
             run=$going
           fi
           echo "Run $run of ci.yml passed on $GITHUB_SHA"
-          # GitHub Free private repositories cannot use rulesets. Only the
-          # plan-specific 403 means there are no rules to check.
-          if ! rules=$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/$DEFAULT_BRANCH" 2>&1); then
-            if [ "$PRIVATE" = true ] && grep -Fxq \
-              'gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)' <<< "$rules"; then
-              rules='[]'
-            else
-              printf '%s\n' "$rules" >&2
+          # A private repository on GitHub Free cannot have rulesets, and
+          # GitHub answers there with a 403 whose message, in the body that
+          # gh prints, says to upgrade: that answer alone means that no
+          # ruleset requires a check. Any other failure fails the step, and
+          # gh has printed why.
+          if ! rules=$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/$DEFAULT_BRANCH"); then
+            message=$(jq -r '.message? // empty' <<< "$rules" 2> /dev/null || true)
+            if [ "$PRIVATE" != true ] || [[ $message != 'Upgrade to GitHub '*' to enable this feature.' ]]; then
               exit 1
             fi
+            echo "This private repository's plan gives it no rulesets"
+            rules='[]'
           fi
           # ci.yml calls commit.yml and pull-request.yml, so each job's name
           # starts with its caller's, as in "Commit checks / Format and lint".
