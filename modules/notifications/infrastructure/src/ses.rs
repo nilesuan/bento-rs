@@ -414,14 +414,14 @@ fn encoded_words(text: &str) -> String {
     /// `?=`.
     const MOST_BYTES: usize = 45;
     let mut parts = Vec::new();
-    let mut start = 0;
-    for (at, character) in text.char_indices() {
-        if at + character.len_utf8() - start > MOST_BYTES {
-            parts.push(&text[start..at]);
-            start = at;
+    let mut part = String::new();
+    for character in text.chars() {
+        if part.len() + character.len_utf8() > MOST_BYTES {
+            parts.push(std::mem::take(&mut part));
         }
+        part.push(character);
     }
-    parts.push(&text[start..]);
+    parts.push(part);
     parts
         .into_iter()
         .map(|part| format!("=?UTF-8?B?{}?=", STANDARD.encode(part)))

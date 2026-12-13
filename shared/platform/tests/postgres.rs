@@ -4,6 +4,10 @@
 //! protocol, in any session time zone. Ignored by default, like the
 //! contracts' Postgres runs.
 
+// These are tests: a panic in one, or in a helper of one, fails that
+// test, as it should (ADR 0063).
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
+
 use kernel::Timestamp;
 use platform::database::PgTimestamp;
 use sqlx::{PgConnection, PgPool, Row as _};

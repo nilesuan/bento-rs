@@ -2,6 +2,10 @@
 //! and a key set, served over HTTP on 127.0.0.1, and the tokens it signs.
 //! Enabled by the `testing` feature.
 
+// Helpers for tests: a panic here fails the test that called it, as it
+// should (ADR 0063).
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
+
 use std::sync::{Arc, Mutex, PoisonError};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header, jwk::Jwk};

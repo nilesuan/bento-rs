@@ -4,6 +4,9 @@
 //! `APP_HEALTH_PORT`, and its readiness fails while it cannot reach the job
 //! queue.
 
+// These are tests: a panic in one, or in a helper of one, fails that
+// test, as it should (ADR 0063).
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
 #![cfg(unix)]
 
 #[path = "support/database.rs"]

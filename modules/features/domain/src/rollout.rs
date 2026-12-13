@@ -101,9 +101,10 @@ impl Rollout {
 /// it out too. Changing it would reshuffle every rollout.
 pub fn bucket(feature: &str, user: Uuid) -> u8 {
     let digest = Sha256::digest(format!("{feature}/{user}").as_bytes());
-    let mut first = [0; 8];
-    first.copy_from_slice(&digest[..8]);
-    u8::try_from(u64::from_be_bytes(first) % 100).expect("a number below 100 fits in a u8")
+    let first = digest
+        .first_chunk()
+        .expect("a SHA-256 digest is 32 bytes long");
+    u8::try_from(u64::from_be_bytes(*first) % 100).expect("a number below 100 fits in a u8")
 }
 
 /// A feature's rollout, as an admin last set it.

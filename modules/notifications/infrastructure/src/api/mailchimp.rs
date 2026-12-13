@@ -16,7 +16,10 @@ pub(super) fn request(post: RequestBuilder, api_key: &str, email: &Outgoing<'_>)
         "text": email.text,
     });
     if let Some(name) = &email.from.name {
-        message["from_name"] = json!(name);
+        message
+            .as_object_mut()
+            .expect("json!({ … }) makes an object")
+            .insert("from_name".to_owned(), json!(name));
     }
     post.json(&json!({ "key": api_key, "message": message }))
 }

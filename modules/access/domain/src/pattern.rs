@@ -6,6 +6,8 @@
 //! A variable's value always matches literally: a `*` inside it cannot turn
 //! into a wildcard.
 
+use std::iter;
+
 use crate::Context;
 
 /// What a pattern may contain. Where wildcards are off, `*` and `?` are
@@ -123,7 +125,7 @@ impl Pattern {
     /// Like [`Self::could_match_from`], for text that goes on past `prefix`.
     pub(crate) fn could_match_past(&self, prefix: &str) -> bool {
         self.after(prefix)
-            .is_some_and(|reached| reached[..self.tokens.len()].contains(&true))
+            .is_some_and(|reached| reached.iter().take(self.tokens.len()).any(|&here| here))
     }
 
     /// Where the pattern may stand once it has matched `prefix`, as in a
@@ -131,22 +133,10 @@ impl Pattern {
     /// may have matched it all, and `reached[len]` at the pattern's end.
     /// `None` when no way through matches `prefix`.
     fn after(&self, prefix: &str) -> Option<Vec<bool>> {
-        let mut reached = vec![false; self.tokens.len() + 1];
-        reached[0] = true;
-        self.skip_empty(&mut reached);
+        let start = iter::once(true).chain(iter::repeat_n(false, self.tokens.len()));
+        let mut reached = self.skip_empty(start);
         for c in prefix.chars() {
-            let mut next = vec![false; reached.len()];
-            for (i, token) in self.tokens.iter().enumerate() {
-                if !reached[i] {
-                    continue;
-                }
-                match token {
-                    Token::Char(expected) => next[i + 1] |= *expected == c,
-                    Token::AnyChar => next[i + 1] = true,
-                    Token::AnyRun | Token::Variable(_) => next[i] = true,
-                }
-            }
-            self.skip_empty(&mut next);
+            let next = self.skip_empty(self.step(&reached, c));
             if !next.contains(&true) {
                 return None;
             }
@@ -155,14 +145,39 @@ impl Pattern {
         Some(reached)
     }
 
+    /// Where the pattern may stand once the places it stood at, `reached`,
+    /// take `c`: past a character or a `?` that matches it, or still at a
+    /// `*` or a variable.
+    fn step(&self, reached: &[bool], c: char) -> Vec<bool> {
+        let mut next = Vec::with_capacity(reached.len());
+        // Whether the token before the next place took `c` and moved past it.
+        let mut moved = false;
+        for (token, &here) in self.tokens.iter().zip(reached) {
+            let (stays, moves) = match token {
+                Token::Char(expected) => (false, here && *expected == c),
+                Token::AnyChar => (false, here),
+                Token::AnyRun | Token::Variable(_) => (here, false),
+            };
+            next.push(stays || moved);
+            moved = moves;
+        }
+        next.push(moved);
+        next
+    }
+
     /// A `*` or a variable may match nothing: reaching one reaches the
     /// token after it too.
-    fn skip_empty(&self, reached: &mut [bool]) {
-        for (i, token) in self.tokens.iter().enumerate() {
-            if reached[i] && matches!(token, Token::AnyRun | Token::Variable(_)) {
-                reached[i + 1] = true;
-            }
+    fn skip_empty(&self, reached: impl IntoIterator<Item = bool>) -> Vec<bool> {
+        let mut tokens = self.tokens.iter();
+        let mut skipped = false;
+        let mut closed = Vec::with_capacity(self.tokens.len() + 1);
+        for here in reached {
+            let token = tokens.next();
+            let here = here || skipped;
+            skipped = here && matches!(token, Some(Token::AnyRun | Token::Variable(_)));
+            closed.push(here);
         }
+        closed
     }
 }
 
@@ -198,7 +213,7 @@ fn glob(pattern: &[Glob], text: &[char], ignore_case: bool) -> bool {
     let (mut p, mut t) = (0, 0);
     // The pattern position after the last `*`, and how much text it has taken.
     let mut last_star: Option<(usize, usize)> = None;
-    while t < text.len() {
+    while let Some(&character) = text.get(t) {
         match pattern.get(p) {
             Some(Glob::AnyRun) => {
                 last_star = Some((p + 1, t));
@@ -208,7 +223,7 @@ fn glob(pattern: &[Glob], text: &[char], ignore_case: bool) -> bool {
                 p += 1;
                 t += 1;
             }
-            Some(Glob::Char(c)) if same(*c, text[t]) => {
+            Some(Glob::Char(c)) if same(*c, character) => {
                 p += 1;
                 t += 1;
             }
@@ -222,7 +237,7 @@ fn glob(pattern: &[Glob], text: &[char], ignore_case: bool) -> bool {
             },
         }
     }
-    pattern[p..].iter().all(|glob| *glob == Glob::AnyRun)
+    pattern.iter().skip(p).all(|glob| *glob == Glob::AnyRun)
 }
 
 #[cfg(test)]

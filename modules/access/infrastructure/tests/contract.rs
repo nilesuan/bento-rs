@@ -3,6 +3,10 @@
 //! default; see `modules/users/infrastructure/tests/contract.rs`). Passing
 //! both shows that the adapters can replace each other.
 
+// These are tests: a panic in one, or in a helper of one, fails that
+// test, as it should (ADR 0063).
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
+
 use access_domain::{
     CallerPolicies, ChangeLog, GrantRepository, Group, GroupName, GroupRepository, Member, Policy,
     PolicyDocument, PolicyName, PolicyRepository, PolicySource, Role, RoleId, RoleName,
