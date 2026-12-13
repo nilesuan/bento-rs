@@ -26,8 +26,9 @@
 //! them to the run on `main`, which checks everything
 //! ([ADR 0045](../../docs/adr/0045-test-in-tiers.md)).
 //!
-//! The fuzz targets are built and run for package changes other than agent
-//! instructions, and when ClusterFuzzLite's configuration changes
+//! The fuzz targets are built and run whenever a package is affected, by
+//! more than agents' instructions, and when ClusterFuzzLite's settings,
+//! `.clusterfuzzlite/`, change
 //! ([ADR 0062](../../docs/adr/0062-fuzz-the-parsers-of-untrusted-text.md)).
 
 use std::{
@@ -130,8 +131,9 @@ pub struct Affected {
     pub image: bool,
     /// Whether the build on the minimum Rust version must be checked again.
     pub msrv: bool,
-    /// Whether the fuzz targets must be built and run again: a package
-    /// changed beyond agent instructions, or a fuzzing input changed.
+    /// Whether the fuzz targets must be built and run again: a package is
+    /// affected, by more than agents' instructions, or a file that only
+    /// their build reads changed.
     pub fuzz: bool,
 }
 

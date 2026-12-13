@@ -104,7 +104,7 @@ As a pull request does, they stop if a service does not start, make every run wh
 
 Each package runs the tests of the integrations that the change calls for there. When a change calls for RabbitMQ's tests in `jobs-infrastructure` and Postgres's in `users-infrastructure`, a run with both filters would also run the Postgres tests of `jobs-infrastructure`, which the change does not call for, so each package gets a run of its own.
 
-**Fuzzing.** A pull request fuzzes for five minutes whenever a package is affected or `.clusterfuzzlite/` changes, which `cargo xtask affected --github` prints as `fuzz=true` ([below](#fuzzing)).
+**Fuzzing.** A pull request fuzzes for five minutes whenever a package is affected or `.clusterfuzzlite/` changes, which `cargo xtask affected --github` prints as `fuzz=true` ([below](#fuzzing)). A change to agents' instructions alone does not count.
 
 ## Fuzzing
 
@@ -124,11 +124,7 @@ docker run --rm --platform linux/amd64 -v "$out":/out bento-fuzz \
   /out/users_email -max_total_time=60 /out/corpus  # one target, for a minute
 ```
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:7deea5f167ebc58763fb268c71b70fe70f2577adf253ba4e6f6f90dbc6ca98ba -->
-
-Or, with rustup's nightly and `cargo install cargo-fuzz`, start at the repository root. Copy its `Cargo.lock` as CI does, then run the target from its crate:
+Or, with rustup's nightly and `cargo install cargo-fuzz`, from the root: copy its `Cargo.lock` into the fuzz project, as CI builds with it, then run the target from its crate:
 
 ```sh
 cp Cargo.lock modules/users/domain/fuzz/
@@ -139,9 +135,7 @@ libFuzzer keeps the inputs that reach new code in the first directory it is give
 
 A new target is a file in the project's `fuzz_targets/`, named after its crate and what it parses, such as `users_email.rs`, with its `[[bin]]` in the project's `Cargo.toml`. `build.sh` builds every one it finds, in a `fuzz/` beside a crate of `shared/` or of a module.
 
-A crash leaves its input in `fuzz/artifacts/`, which git ignores, or in the run's artifacts on CI. Treat it as a vulnerability: never put the input or the stack trace in a public report, an issue, a pull request or a commit. For a CI crash, download the artifact privately and preserve the input in a secure location before deleting the run. Follow [SECURITY.md](../SECURITY.md).
-
-<!-- /coderabbit-ai-generated:v1 -->
+A crash leaves its input in `fuzz/artifacts/`, which git ignores, or in the run's artifacts on CI. Treat it as a vulnerability: never put the input or the stack trace anywhere public, such as an issue, a pull request or a commit. On CI, download the input and keep it privately, then delete the run. Follow [SECURITY.md](../SECURITY.md).
 
 ## Writing tests
 

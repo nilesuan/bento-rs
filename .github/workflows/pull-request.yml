@@ -5,9 +5,9 @@ name: Pull request
 # their services alone; the build on the minimum Rust version, when it
 # changes a manifest, the lockfile or the toolchain; the Docker image, for
 # those, for the Dockerfile or .dockerignore, and for the scan's settings,
-# grype.yaml; and five minutes of fuzzing for changes to packages or
-# fuzzing configuration, except instruction files. A push to main runs all of them
-# (ci.yml). ADRs 0045 and 0062.
+# grype.yaml; and five minutes of fuzzing, when it changes a package or
+# .clusterfuzzlite/, and not only agents' instructions. A push to main runs
+# all of them, on everything (ci.yml). ADRs 0045 and 0062.
 on:
   pull_request:
   workflow_call:
@@ -218,8 +218,8 @@ jobs:
   # fuzz/ targets with AddressSanitizer, from .clusterfuzzlite/, and runs
   # them in code-change mode: from the corpus that the nightly run keeps
   # (fuzz.yml), to the first crash, whose input becomes an artifact. On a
-  # pull request, it runs on changes to packages or fuzzing configuration,
-  # except instruction files.
+  # pull request, it runs when a package or .clusterfuzzlite/ changes, and
+  # not only agents' instructions.
   fuzzing:
     name: Fuzzing
     needs: changes
@@ -230,7 +230,13 @@ jobs:
       contents: read # ClusterFuzzLite clones the repository with the token
       actions: read # to download the corpus that fuzz.yml keeps
     env:
-      # Runtime interface from ClusterFuzzLite v1 (884713a6c30a92e5e8544c39945cd7cb630abcd1).
+      # ClusterFuzzLite's actions run its images by their v1 tag, which can
+      # move, so the steps run them by digest (ADR 0030), with the
+      # environment that the actions give them, as of commit
+      # 884713a6c30a92e5e8544c39945cd7cb630abcd1. The variables left out
+      # default to the same values in the images. Dependabot does not move a
+      # docker:// step: move the digests and the environment together, here
+      # and in fuzz.yml.
       CFL_PLATFORM: github
       LOW_DISK_SPACE: 'True'
       LANGUAGE: rust

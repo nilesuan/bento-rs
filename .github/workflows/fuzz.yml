@@ -11,8 +11,8 @@ name: Nightly fuzzing
 #
 # A crash fails the run, and its input is an artifact of it, which anyone
 # can download from a public repository, as they can read the log. Handle it
-# as SECURITY.md says: preserve the artifact privately before deleting
-# the run with `gh run delete <run id>`.
+# as SECURITY.md says: download the input and keep it privately, then
+# delete the run: `gh run delete <run id>`.
 on:
   schedule:
     # Batch fuzzing, then pruning, each in a run of its own: an artifact's
@@ -38,6 +38,13 @@ concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
+# ClusterFuzzLite's actions run its images by their v1 tag, which can move,
+# so the steps run them by digest (ADR 0030), with the environment that the
+# actions give them, as of commit 884713a6c30a92e5e8544c39945cd7cb630abcd1.
+# The variables left out default to the same values in the images.
+# Dependabot does not move a docker:// step: move the digests and the
+# environment together, here and in pull-request.yml.
+
 jobs:
   batch:
     name: Batch fuzzing
@@ -48,7 +55,7 @@ jobs:
       contents: read # ClusterFuzzLite clones the repository with the token
       actions: read # to download the corpus that earlier runs kept
     env:
-      # Runtime interface from ClusterFuzzLite v1 (884713a6c30a92e5e8544c39945cd7cb630abcd1).
+      # What ClusterFuzzLite's actions give its images: see above `jobs`.
       CFL_PLATFORM: github
       LOW_DISK_SPACE: 'True'
       LANGUAGE: rust
@@ -76,7 +83,7 @@ jobs:
       contents: read # ClusterFuzzLite clones the repository with the token
       actions: read # to download the corpus that batch fuzzing kept
     env:
-      # Runtime interface from ClusterFuzzLite v1 (884713a6c30a92e5e8544c39945cd7cb630abcd1).
+      # What ClusterFuzzLite's actions give its images: see above `jobs`.
       CFL_PLATFORM: github
       LOW_DISK_SPACE: 'True'
       LANGUAGE: rust
