@@ -20,6 +20,6 @@ Until 2026-12-13, the setup ran CodeQL's default query suite. That suite holds o
 - The first run with it, [49092012953](https://github.com/nilesuan/bento-rs/actions/runs/49092012953) on `bd80914`, passed in 7 minutes, as the runs before it did.
 - It raised 8 alerts, all `actions/unpinned-tag`: the 8 `dtolnay/rust-toolchain@stable` lines of `commit.yml` and `pull-request.yml`. Each is of warning severity and medium security severity, so none holds a pull request.
   - They are the exception that [ADR 0030](0030-pin-scan-and-sign-the-image.md) makes, and that zizmor allows ([ADR 0059](0059-check-the-workflows-security-with-zizmor.md)): the action has branches, not versions.
-  - They stay open until the maintainer decides whether to dismiss them as `won't fix`, with that reason. #145 tracks a check that holds the action to `@stable` in read-only jobs.
+  - On 2026-12-13, with the maintainer's agreement, they were dismissed as `won't fix`, with that reason, as are the two that #163 and #164 add once they merge. #145 tracks a check that holds the action to `@stable` in read-only jobs.
 - Queries of lower precision will flag some code that is not a flaw. Each such alert costs a review, and a dismissal with its reason.
 - A project made from the template chooses the suite in its own settings. Nothing in the repository carries it.
