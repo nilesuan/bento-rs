@@ -9,6 +9,12 @@ valid:
   - |
     #[derive(Debug)]
     struct Instrumented;
+  - |
+    #[cfg(test)]
+    mod tests {
+        #[tracing::instrument]
+        fn helper(password: &str) {}
+    }
 invalid:
   - |
     #[tracing::instrument]

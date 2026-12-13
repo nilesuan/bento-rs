@@ -14,3 +14,12 @@ rule:
     - regex: ^#!?\[\s*(tracing::)?instrument\b
     - not:
         regex: \bskip_all\b
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          has:
+            field: name
+            regex: ^tests$
+ignores:
+  - "**/tests/**"
