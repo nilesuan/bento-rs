@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-09
 - Amends [0030](0030-pin-scan-and-sign-the-image.md)
+- Amended by [0066](0066-rescan-the-released-image-and-mains-crates-every-week.md): a weekly run checks `main`'s crates against RustSec's advisories, so that one published after `main`'s last push fails within a week
 
 ## Context
 

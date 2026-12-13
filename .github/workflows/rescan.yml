@@ -1,0 +1,136 @@
+name: Rescan
+
+# What no push can learn: a vulnerability published since the newest
+# release's image was built, and an advisory published since main's last
+# push (ADR 0066). It runs weekly, and from Run workflow. A push already
+# checks what it changes: the image in pull-request.yml and ci.yml, the
+# crates in the Dependencies job of commit.yml.
+#
+# GitHub notifies the user who created this workflow of a failed scheduled
+# run, or the user who last changed its schedule, or who last enabled it
+# again, as their notification settings say. So once this file is on main,
+# the maintainer disables the workflow and enables it again, whoever merged
+# it. In a public repository, GitHub disables the schedule after 60 days
+# without activity in the repository.
+on:
+  schedule:
+    # Mondays at 05:41Z: GitHub delays scheduled runs most at the start of an
+    # hour, and may drop them under heavy load.
+    - cron: "41 5 * * 1"
+  workflow_dispatch:
+
+# Nothing by default: each job asks for what it needs.
+permissions: {}
+
+# A newer run of the same ref replaces one still going.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Neither job's name is a required check's, so a run by hand on a branch
+# cannot stand in for one.
+jobs:
+  # The image of the newest version, as anyone pulls it: its tag, resolved
+  # to a digest in the registry, scanned as release.yml scanned it, and
+  # failing on a high or critical vulnerability that has a fix. It reads no
+  # settings: it checks nothing out, so Grype finds no .grype.yaml, and the
+  # ignores of .github/grype.yaml, which pull requests read, do not apply,
+  # since a release never ignores a finding (.github/AGENTS.md). The image
+  # holds the list of its crates (Dockerfile), so the scan covers them too.
+  #
+  # Code scanning lists each vulnerability that has a fix, whatever its
+  # severity, under the category released-image, until a scan no longer
+  # finds it: a new release fixes it. The main ruleset holds pull requests on
+  # CodeQL's alerts alone, so these hold none.
+  image:
+    name: Released image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      # To read the tags.
+      contents: read
+      # To pull the image when its package is private.
+      packages: read
+      # To upload the scan to code scanning. A private repository also needs
+      # actions: read for it, and a GitHub Code Security licence.
+      security-events: write
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # The newest version tag, vX.Y.Z, and the image that release.yml
+      # tagged X.Y.Z. Older versions are not scanned, nor pre-releases.
+      # Before the first release, there is nothing to scan.
+      - name: Find the newest release's image
+        id: image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags" --jq '.[].name' \
+            | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1)
+          if [ -z "$tag" ]; then
+            echo "No version tag yet, so no released image to scan"
+            exit 0
+          fi
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          version=${tag#v}
+          if ! digest=$(docker buildx imagetools inspect "$image:$version" --format '{{json .Manifest}}' | jq -re .digest); then
+            echo "::error::$image has no image tagged $version, for $tag. Did its release fail, or is it still running?"
+            exit 1
+          fi
+          echo "$tag is $image@$digest"
+          echo "ref=$image@$digest" >> "$GITHUB_OUTPUT"
+      - name: Scan
+        id: scan
+        if: steps.image.outputs.ref != ''
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: ${{ steps.image.outputs.ref }}
+          fail-build: true
+          severity-cutoff: high
+          only-fixed: true
+          output-format: sarif
+      # scan-action prints no SARIF report, so this lists what it holds.
+      - name: List what the scan found
+        if: ${{ !cancelled() && steps.scan.outputs.sarif != '' }}
+        env:
+          SARIF: ${{ steps.scan.outputs.sarif }}
+        run: |
+          set -euo pipefail
+          echo "$(jq '[.runs[].results[]] | length' "$SARIF") vulnerabilities with a fix"
+          jq -r '.runs[].results[] | "\(.level)\t\(.ruleId)\t\(.message.text)"' "$SARIF"
+      - name: Upload the scan to code scanning
+        if: ${{ !cancelled() && steps.scan.outputs.sarif != '' }}
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: ${{ steps.scan.outputs.sarif }}
+          category: released-image
+
+  # RustSec's advisories against main's Cargo.lock, as the Dependencies job
+  # checks each push (ADR 0056): an advisory published, or a crate yanked,
+  # since main's last push fails here within a week, where it would wait for
+  # the next push. Only advisories: licences, bans and sources change only
+  # with a push. deny.toml's ignores apply, each until its expiry.
+  advisories:
+    name: Advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # cargo-deny reads the crate graph with `cargo metadata`.
+      - uses: dtolnay/rust-toolchain@stable
+      # As the Dependencies job installs it: the release's binary, checked
+      # against the hash the action's manifest holds for that version, and
+      # nothing else.
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-deny@0.22.3
+          fallback: none
+      - run: cargo deny --locked check advisories

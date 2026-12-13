@@ -52,6 +52,8 @@ On the same pushes as Commit, [Secrets](../.github/workflows/secrets.yml) scans 
 
 Outside the tiers, [Scorecard](../.github/workflows/scorecard.yml) scores how the repository guards its supply chain, on each push to `main` and weekly. It holds nothing: what falls short is an alert in code scanning ([ADR 0060](adr/0060-score-the-supply-chain-with-openssf-scorecard.md)).
 
+[Rescan](../.github/workflows/rescan.yml) learns what was published since the last push, every Monday and from Run workflow. Released image scans the newest release's image with Grype, as its release did, ignoring nothing, and Advisories checks `main`'s crates against RustSec's advisories with cargo-deny. It holds nothing: GitHub notifies the maintainer of a failed run, and each vulnerability with a fix in the image is an alert in code scanning ([ADR 0066](adr/0066-rescan-the-released-image-and-mains-crates-every-week.md)).
+
 <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:15a7231fd7c68bdff93148d822e867dc4eb3ec0b30a8ef2a92eed53c16edef64 -->
