@@ -21,6 +21,8 @@ Projects copy the template rather than depend on it, so they receive no change b
 - **CI checkouts stop keeping tokens on disk** (#155): every checkout except the one in [`.github/workflows/claude.yml`](.github/workflows/claude.yml) sets `persist-credentials: false`. The Claude checkout retains its read-only token. In the other jobs, dependencies' build scripts, which the lint and test jobs run, cannot read the token, which `actions/checkout` otherwise leaves in a file under `$RUNNER_TEMP` for the whole job. Before, only the jobs that build what ships did.
 
 <!-- /coderabbit-ai-generated:v1 -->
+
+- **A release needs every check that `main` requires** (#155): `release.yml` publishes a commit only if its push run of `ci.yml` passed every check that the `main` ruleset requires when the release runs. A commit from before a check was required, such as Workflow security, is no longer released ([ADR 0059](docs/adr/0059-check-the-workflows-security-with-zizmor.md)). A project made from an earlier commit copies the step "Check that ci.yml passed on the commit" of `release.yml`. Where no ruleset requires checks, it checks the run's result alone, as before.
 - **A migration validates the check on policy names** (#135): `20261212024739_validate_policy_names_not_only_dots.sql` validates `policies_name_not_only_dots`, which 0.1.0 added `NOT VALID`, so that Postgres knows the rows written before it pass too. Postgres has checked every write since the check was added, so no write that passed before is refused, and the lock that validating takes lets reads and writes go on. A project made from an earlier commit copies that file into its `modules/access/infrastructure/migrations/`.
 
 ### Fixed

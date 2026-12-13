@@ -8,43 +8,27 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 | `workflows/pull-request.yml` | On each pull request, and from `ci.yml` | Runs the integration tests the change calls for, with only their services, started from `docker-compose.yml`. When the dependencies or the toolchain change, it also checks the minimum Rust version. When those or the image's recipe change, it builds the image, starts its binary and scans it |
 | `workflows/ci.yml` | On each push to `main`, and from Run workflow | Calls both of the others, on everything ([ADR 0045](../docs/adr/0045-test-in-tiers.md)) |
 | `actionlint.yaml` | With the Workflow lint job | actionlint's settings: each finding it ignores, with the reason |
-| `zizmor.yml` | With the Workflow security job | zizmor's settings: every action and image by a full commit or digest, but `dtolnay/rust-toolchain` ([ADR 0059](../docs/adr/0059-check-the-workflows-security-with-zizmor.md)). The findings it ignores are ignored where they are found, each with its reason |
+| `zizmor.yml` | With the Workflow security job | zizmor's settings: every action by a full commit, but `dtolnay/rust-toolchain` ([ADR 0059](../docs/adr/0059-check-the-workflows-security-with-zizmor.md)). zizmor fails a `docker://` image with no tag, but not one named by a version tag without its digest: pin that by digest anyway, as the root's AGENTS.md says. The findings it ignores are ignored where they are found, each with its reason |
 | `grype.yaml` | With the Docker image job of `pull-request.yml` | Grype's settings for the image scan of pull requests and `main`: each finding it ignores, with the reason. A release's scan reads none |
-| `workflows/release.yml` | On a `v*` tag, and from Run workflow on one | Stops on any other ref. Checks that the push run of `ci.yml` passed on the tag's commit of `main`, and that no migration of an earlier release changed, and that no signing key is a repository or organization secret, then, in the `release` environment, which only `v*` tags may use, publishes the image to the GitHub Container Registry, scanned and signed, with an SBOM and provenance ([run the image](../docs/guides/run-the-image.md), [ADR 0057](../docs/adr/0057-keep-the-signing-key-to-version-tags.md)) |
+| `workflows/release.yml` | On a `v*` tag, and from Run workflow on one | Stops on any other ref. Checks that the push run of `ci.yml` passed on the tag's commit of `main`, with every check that the `main` ruleset requires, and that no migration of an earlier release changed, and that no signing key is a repository or organization secret, then, in the `release` environment, which only `v*` tags may use, publishes the image to the GitHub Container Registry, scanned and signed, with an SBOM and provenance ([run the image](../docs/guides/run-the-image.md), [ADR 0057](../docs/adr/0057-keep-the-signing-key-to-version-tags.md)) |
 | `dependabot.yml` | Weekly | Proposes new digests for the base images, and new commits for the actions |
 
 ## Commands
 
-<!-- coderabbit-ai-generated:v1 -->
+Run them from the root.
 
-<!-- coderabbit-ai-generated-section:v1:3ef5e141af8f82ffc21a5f6cb24c096636b12cff751ec1dcd8a8cbc05457ee10 -->
-
-To check the workflows' security as CI does, sign in with `gh auth login`, then run this from the repository root:
-
-```bash
-(
-  GH_TOKEN=$(gh auth token) &&
-  export GH_TOKEN &&
-  docker run --rm --env GH_TOKEN -v "$PWD":/repo -w /repo ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516 --min-severity low .
-)
-```
-
-<!-- /coderabbit-ai-generated:v1 -->
+| What | Command |
+| --- | --- |
+| Check the workflows' security, as CI does but offline | `docker run --rm -v "$PWD":/repo:ro -w /repo ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516 --min-severity low .`. Without a token, zizmor skips the online audits that CI runs with its job's token, which can only read. Don't hand it yours, which may reach more than this repository |
 
 ## Rules
 
 - **Never push a tag, or run the release workflow, unless the maintainer asks.** What it publishes is public, and its signature stays in Sigstore's public log for good. The `release tags` ruleset lets only an admin create, move or delete a tag that matches `v*` or `v*/**/*`. A run on anything but a version tag stops before it builds.
 - **Keep a signing key in the `release` environment's secrets alone**, never as a repository or organization secret, which a run on any branch can read and sign with. The release workflow publishes nothing while one is kept there. Never add a rule that lets a branch use the environment ([ADR 0057](../docs/adr/0057-keep-the-signing-key-to-version-tags.md)).
 - **Pin every action by commit**, with its version in a comment: `uses: actions/checkout@<sha> # v7.0.1`. `dtolnay/rust-toolchain` is the one exception, as the root's AGENTS.md says: it has branches, not versions, so it is named `@stable` in jobs that ship nothing, or by commit where a job needs one toolchain ([ADR 0030](../docs/adr/0030-pin-scan-and-sign-the-image.md)).
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:84a7b598653750ba655e5e1bdf5d39ef06618cb7eb622b7aa86fd53e832565cf -->
-
 - **Give each token the least it needs.**
   - The workflow's token can only read (`permissions: contents: read`). A job that needs more asks for it in its own `permissions`.
-  - Set `persist-credentials: false` on checkouts so the token is not on disk while dependencies' build scripts run. The checkout in [`workflows/claude.yml`](workflows/claude.yml) is the documented exception: it retains its read-only token ([ADR 0059](../docs/adr/0059-check-the-workflows-security-with-zizmor.md)).
-
-<!-- /coderabbit-ai-generated:v1 -->
+  - Every job of CI checks out with `persist-credentials: false`, so that the token is not on disk while dependencies' build scripts run, and Workflow security fails on a checkout that keeps it. The checkout of [`workflows/claude.yml`](workflows/claude.yml) is the one exception, ignored where it is, with its reason: its token can only read ([ADR 0059](../docs/adr/0059-check-the-workflows-security-with-zizmor.md)).
 - **Give a new job of `commit.yml` or `pull-request.yml` a name that no other workflow's job has, and make it a required check** of the `main` ruleset, bound to GitHub Actions. The ruleset requires checks by name, and a skipped job counts as passed, so a job of the same name elsewhere could stand in for one that failed.
 - **Each `run:` script passes shellcheck**, which the Workflow lint job runs. Split a list of arguments into an array with `read -ra`, and quote each variable.
 - **Never put an event's text in `run:` with `${{ … }}`.** A title or a branch name becomes code there. Pass it through `env:`, and quote it. Never run a pull request's code from `pull_request_target`.

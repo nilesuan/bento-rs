@@ -25,23 +25,19 @@ The alternatives were:
 ## Decision
 
 - **A new job of [`commit.yml`](../../.github/workflows/commit.yml), Workflow security, runs zizmor 1.33.1 from its image, pinned by digest**, as Workflow lint runs actionlint. It reads every workflow and [`.github/dependabot.yml`](../../.github/dependabot.yml), on every push, and fails on a finding of low severity or more, so on any but an informational one. Low, not medium: with a token, zizmor sees that a checkout is `actions/checkout` v6 or later, and rates one that keeps the token low, since an artifact of the workspace no longer carries it. With the job's token, which can only read, its online audits ask GitHub whether each pinned commit belongs to its action, whether its version comment names it, and whether an advisory names that version.
-- **[`.github/zizmor.yml`](../../.github/zizmor.yml) holds its settings**: every action and image by a full commit or digest, except `dtolnay/rust-toolchain`, which may go by branch.
+- **[`.github/zizmor.yml`](../../.github/zizmor.yml) holds its settings**: every action by a full commit, except `dtolnay/rust-toolchain`, which may go by branch. That policy covers actions alone. zizmor 1.33.1 fails a `docker://` image with no tag, but reports one named by a version tag without its digest only in its pedantic persona, which CI does not use.
 - **A finding is fixed, or ignored where it is found**, with a `# zizmor: ignore[<audit>]` comment and its reason beside it, and the maintainer's agreement. The five ignored on 2026-12-13: the Claude workflow's `issue_comment` trigger, since claude-code-action refuses an actor without write access; its checkout, which the maintainer's setup keeps as it is, with a token that can only read; the base images' 3-day cooldown, chosen in ADR 0030; and the two calls of [`ci.yml`](../../.github/workflows/ci.yml) to the other workflows, for which zizmor asks for `$/`, GitHub's self-repository syntax since July 2026, which actionlint 1.7.12, its newest release, rejects.
-- **Every job checks out with `persist-credentials: false`**, not only those that build what ships. No job uses git over the network after its checkout.
+- **Every job of CI checks out with `persist-credentials: false`**, not only those that build what ships. No job of CI uses git over the network after its checkout. The Claude workflow's checkout, ignored above, is the one exception.
 - **The job is a required check of the `main` ruleset**, as each job of `commit.yml` is, once it has passed on `main`.
-
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:a0a33fdefa420bde8120be960cc513977c9ae4d8a9eff451b11e07747955280b -->
+- **A release needs every check that the `main` ruleset requires.** [`release.yml`](../../.github/workflows/release.yml) published only a commit whose push run of `ci.yml` passed. It now also reads the checks that the ruleset requires when the release runs, and refuses a commit whose run did not pass each one. A commit from before Workflow security was required has no result for it, and its release would publish workflows that the check never read.
 
 ## Consequences
 
-The digest pinning policy still applies to workflow images. In zizmor 1.33.1, the `unpinned-uses` policy applies to repository action and reusable workflow references. The separate `unpinned-images` audit reports a version-tagged `docker://` image without a digest only in pedantic mode, which CI does not enable. Those references therefore do not fail Workflow security.
-
-<!-- /coderabbit-ai-generated:v1 -->
-
 - A change that names an action by a tag or a branch, puts an event's text in a script, adds a dangerous trigger, or keeps the token on disk fails before it merges, in this repository and in each project made from the template.
 - The token is no longer on disk while CI compiles dependencies.
+- An image of a `docker://` step named by a version tag, without its digest, passes the job. The root's AGENTS.md still asks for the digest, and review holds that.
+- The job checks the workflows, its settings and the ignores as the branch writes them, so a pull request can weaken the check in the change that it checks. A required check bound to GitHub Actions says which app reported it, not which policy it ran. Like every check of CI, it holds as far as the review of that diff does.
+- A commit of `main` from before Workflow security was required can no longer be released, nor one from before any check that the ruleset requires later: release a later commit. A repository whose `main` has no ruleset that requires checks, such as one on classic branch protection, keeps only the check of the run's result.
 - `dtolnay/rust-toolchain` may go by any branch, in any job, as far as zizmor knows. #145 stays open for a check that holds it to `@stable` in read-only jobs.
-- zizmor's image is updated by hand, as actionlint's is, in `commit.yml` and in the command of [`.github/AGENTS.md`](../../.github/AGENTS.md#commands). A new release may add audits, and so new findings: fix them, or ignore them as above, in the pull request that updates it.
+- zizmor's image is updated by hand, as actionlint's is, in `commit.yml` and in the command of [`.github/AGENTS.md`](../../.github/AGENTS.md#commands), which runs offline, without the online audits: a token handed to it could reach more than this repository. A new release may add audits, and so new findings: fix them, or ignore them as above, in the pull request that updates it.
 - Only informational findings do not fail, so a new release of zizmor may bring low ones to fix. The `$/` ignores end once actionlint accepts `$/`.
