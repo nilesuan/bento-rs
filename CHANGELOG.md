@@ -18,6 +18,10 @@ Projects copy the template rather than depend on it, so they receive no change b
 
   A project made from an earlier commit copies `.github/workflows/scorecard.yml` and its entry in `.github/actionlint.yaml`, and points the badge at its own repository.
 
+- **Secrets** (#157): a new workflow, `secrets.yml`, runs Betterleaks 1.10.1 over every commit of each push's history, in runs that no later push stops, and fails on a secret it finds: a token, a private key, a password in a URL, or a credential beside a name such as `client_secret`. GitHub's push protection, as set up here, knows only the formats of the services that issue secrets. The job redacts what it reports. `.github/betterleaks.toml` allows the values that are no secret, such as the development database's password, each by its exact text. [CONTRIBUTING.md](CONTRIBUTING.md#keep-secrets-out-of-commits) installs the same scan as a pre-commit hook, which reads the settings that the commit holds, and stops a commit before it is made ([ADR 0061](docs/adr/0061-scan-every-commit-for-secrets-with-betterleaks.md)).
+
+  A project made from an earlier commit copies `.github/betterleaks.toml` and `.github/workflows/secrets.yml`, calls it from `ci.yml`, allows the values of its own that are no secret, keeps `b[e]nto` for the template's commits in its history, and makes its Secrets job a required check of its `main` ruleset once it passes there.
+
 ### Changed
 
 <!-- coderabbit-ai-generated:v1 -->

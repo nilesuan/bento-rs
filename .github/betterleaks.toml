@@ -1,0 +1,30 @@
+# Settings of Betterleaks, which secrets.yml runs over the history of each
+# push, and the pre-commit hook of CONTRIBUTING.md over what each commit adds
+# (ADR 0061). It uses Betterleaks' own rules, and allows only values that are
+# no secret, each by its exact text, for the one rule that reports it. Allow
+# a value here only once it is shown to be no secret, with the maintainer's
+# agreement; a test takes a password from the shared constants rather than
+# writing a new one.
+
+[extend]
+useDefault = true
+
+# The development services' credentials, `bento`, in docker-compose.yml,
+# .env.example and the commands that test against them, and the placeholders
+# that docs and tests write in a URL's password. `b[e]nto` matches the
+# template's own credentials: `cargo xtask rename` rewrites the plain value
+# beside it to a project's name, and leaves this one, which a project made
+# from the template still needs for the template's first commit.
+[[allowlists]]
+description = "Development credentials and placeholders in URLs"
+targetRules = ["generic-credential-uri"]
+regexes = ['''^(?:bento|b[e]nto|hunter2|password|re_s3cr3t|secret|token)$''']
+
+# The passwords that tests and the README's example send, the development
+# database's, and what the rule reads as a password in the GraphQL schema
+# (`password: String!`) and in docs/conventions.md (a type's name), with
+# `b[e]nto` for the reason above.
+[[allowlists]]
+description = "Example passwords, and words read as passwords"
+targetRules = ["generic-password"]
+regexes = ['''^(?:a brand new passphrase|a wrong guess|bento|b[e]nto|correct horse battery staple|short|EmailMessage|String!)$''']

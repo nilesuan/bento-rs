@@ -1,11 +1,11 @@
 name: CI
 
 # The whole test pyramid, on each push to main, and from Run workflow on any
-# branch: every check of commit.yml and of pull-request.yml, on every
-# package, with every service, whatever changed (ADR 0045). A push to a
-# branch runs the checks that need no service, on what it can affect, and
-# a pull request adds the integration tests its change calls for; this run
-# is the one that checks everything, so a change that slipped past those
+# branch: every check of commit.yml, of secrets.yml and of pull-request.yml,
+# on every package, with every service, whatever changed (ADR 0045). A push
+# to a branch runs the checks that need no service, on what it can affect,
+# and a pull request adds the integration tests its change calls for; this
+# run is the one that checks everything, so a change that slipped past those
 # choices fails here.
 on:
   push:
@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 jobs:
-  # zizmor asks that both calls name their workflow with `$/`, GitHub's
+  # zizmor asks that each call name its workflow with `$/`, GitHub's
   # self-repository syntax since July 2026, rather than `./`. actionlint
   # 1.7.12, its newest release, rejects `$/`: switch once it accepts it
   # (ADR 0059).
@@ -33,3 +33,7 @@ jobs:
     uses: ./.github/workflows/pull-request.yml # zizmor: ignore[self-repository] the reason is above `commit`
     with:
       all: true
+
+  secrets:
+    name: Secret checks
+    uses: ./.github/workflows/secrets.yml # zizmor: ignore[self-repository] the reason is above `commit`
