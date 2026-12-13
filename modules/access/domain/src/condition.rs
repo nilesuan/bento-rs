@@ -877,4 +877,203 @@ mod tests {
 
         assert_eq!(to_value(&conditions(written.clone())), written);
     }
+
+    mod properties {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        use proptest::prelude::*;
+        use proptest::string::string_regex;
+
+        use super::*;
+
+        /// An operator as a policy may write it: one of [`OPERATORS`], with
+        /// a quantifier and `IfExists` where it takes them.
+        fn operator() -> impl Strategy<Value = (String, Kind)> {
+            (
+                prop::sample::select(OPERATORS),
+                prop::option::of(any::<bool>()),
+                any::<bool>(),
+            )
+                .prop_map(|((name, operator), for_any_value, if_exists)| {
+                    if operator.kind == Kind::Null {
+                        return (name.to_owned(), operator.kind);
+                    }
+                    let quantifier = match for_any_value {
+                        None => "",
+                        Some(true) => "ForAnyValue:",
+                        Some(false) => "ForAllValues:",
+                    };
+                    let if_exists = if if_exists { "IfExists" } else { "" };
+                    (format!("{quantifier}{name}{if_exists}"), operator.kind)
+                })
+        }
+
+        fn key() -> impl Strategy<Value = String> {
+            string_regex("[a-z]{1,8}:[A-Za-z]{1,8}").unwrap()
+        }
+
+        /// A value that the operators of `kind` accept: one, or but for
+        /// `Null`, an array of one or two.
+        fn values(kind: Kind) -> BoxedStrategy<Value> {
+            let one = match kind {
+                Kind::String | Kind::StringIgnoreCase | Kind::StringLike => prop_oneof![
+                    string_regex("[a-zA-Z0-9 *?:/._-]{0,12}")
+                        .unwrap()
+                        .prop_map(Value::from),
+                    string_regex("[a-z]{0,4}\\$\\{(principal:Id|[*?$])\\}[a-z]{0,4}")
+                        .unwrap()
+                        .prop_map(Value::from),
+                    any::<i64>().prop_map(Value::from),
+                    any::<bool>().prop_map(Value::from),
+                ]
+                .boxed(),
+                Kind::Numeric(_) => prop_oneof![
+                    any::<i64>().prop_map(Value::from),
+                    (-1e12..1e12_f64).prop_map(Value::from),
+                    any::<i32>().prop_map(|number| Value::from(number.to_string())),
+                ]
+                .boxed(),
+                Kind::Date(_) => prop_oneof![
+                    (0..=9999_u32, 1..=12_u32, 1..=28_u32).prop_map(|(year, month, day)| {
+                        Value::from(format!("{year:04}-{month:02}-{day:02}"))
+                    }),
+                    (0..=9999_u32, 1..=12_u32, 1..=28_u32, 0..24_u32, 0..60_u32, 0..=60_u32)
+                        .prop_map(|(year, month, day, hour, minute, second)| {
+                            Value::from(format!(
+                                "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+                            ))
+                        }),
+                    (-1_000_000_000_000_i64..1_000_000_000_000).prop_map(Value::from),
+                ]
+                .boxed(),
+                Kind::Bool | Kind::Null => prop_oneof![
+                    any::<bool>().prop_map(Value::from),
+                    prop::sample::select(&["true", "False", "TRUE"][..]).prop_map(Value::from),
+                ]
+                .boxed(),
+                Kind::Ip => prop_oneof![
+                    (any::<u32>(), 0..=32_u8).prop_map(|(address, prefix)| {
+                        Value::from(format!("{}/{prefix}", Ipv4Addr::from(address)))
+                    }),
+                    (any::<u128>(), 0..=128_u8).prop_map(|(address, prefix)| {
+                        Value::from(format!("{}/{prefix}", Ipv6Addr::from(address)))
+                    }),
+                    (any::<u32>(), 96..=128_u8).prop_map(|(address, prefix)| {
+                        let mapped = Ipv4Addr::from(address).to_ipv6_mapped();
+                        Value::from(format!("{mapped}/{prefix}"))
+                    }),
+                    any::<u32>()
+                        .prop_map(|address| Value::from(Ipv4Addr::from(address).to_string())),
+                ]
+                .boxed(),
+            };
+            if kind == Kind::Null {
+                one
+            } else {
+                prop_oneof![
+                    one.clone(),
+                    prop::collection::vec(one, 1..3).prop_map(Value::Array),
+                ]
+                .boxed()
+            }
+        }
+
+        /// A `Condition` element: one to three operators, each with one or
+        /// two keys.
+        fn conditions() -> impl Strategy<Value = Value> {
+            let operator_and_keys = operator().prop_flat_map(|(name, kind)| {
+                (
+                    Just(name),
+                    prop::collection::vec((key(), values(kind)), 1..3),
+                )
+            });
+            prop::collection::vec(operator_and_keys, 1..4).prop_map(|operators| {
+                let mut element = Map::new();
+                for (name, keys) in operators {
+                    element.insert(name, Value::Object(keys.into_iter().collect()));
+                }
+                Value::Object(element)
+            })
+        }
+
+        /// What a request could say: times, addresses, numbers, flags and
+        /// any other text.
+        fn fact() -> impl Strategy<Value = String> {
+            prop_oneof![
+                Just("2026-12-31T23:59:59Z".to_owned()),
+                any::<i64>().prop_map(|number| number.to_string()),
+                any::<u32>().prop_map(|address| Ipv4Addr::from(address).to_string()),
+                any::<u128>().prop_map(|address| Ipv6Addr::from(address).to_string()),
+                prop::sample::select(
+                    &["true", "False", "", "${principal:Id}", "-1e308", "NaN"][..]
+                )
+                .prop_map(str::to_owned),
+                prop::collection::vec(any::<char>(), 0..16).prop_map(String::from_iter),
+            ]
+        }
+
+        /// Any value a `Condition` element could hold under a key.
+        fn any_value() -> impl Strategy<Value = Value> {
+            let one = prop_oneof![
+                Just(Value::Null),
+                any::<bool>().prop_map(Value::from),
+                any::<i64>().prop_map(Value::from),
+                any::<f64>().prop_map(Value::from),
+                fact().prop_map(Value::from),
+            ];
+            prop_oneof![
+                one.clone(),
+                prop::collection::vec(one, 0..3).prop_map(Value::Array),
+                Just(json!({})),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn written_conditions_read_back_the_same(element in conditions()) {
+                let written = parse(&element, "Condition").unwrap();
+
+                let read = parse(&to_value(&written), "Condition").unwrap();
+
+                prop_assert_eq!(read, written);
+            }
+
+            #[test]
+            fn reading_any_operator_and_value_never_panics(
+                operator in prop_oneof![
+                    operator().prop_map(|(name, _)| name),
+                    prop::sample::select(&["ForAnyValue:Null", "NullIfExists", "IfExists", ""][..])
+                        .prop_map(str::to_owned),
+                    prop::collection::vec(any::<char>(), 0..16).prop_map(String::from_iter),
+                ],
+                key in key(),
+                value in any_value(),
+            ) {
+                let mut keys = Map::new();
+                keys.insert(key, value);
+                let mut element = Map::new();
+                element.insert(operator, Value::Object(keys));
+
+                let _ = parse(&Value::Object(element), "Condition");
+            }
+
+            #[test]
+            fn a_condition_holds_or_not_for_any_request_without_panicking(
+                element in conditions(),
+                facts in prop::collection::vec(prop::collection::vec(fact(), 0..3), 0..6),
+                principal in fact(),
+            ) {
+                let conditions = parse(&element, "Condition").unwrap();
+                let mut context = Context::new();
+                context.set("principal:Id", vec![principal]);
+                for (condition, values) in conditions.iter().zip(facts) {
+                    context.set(condition.key(), values);
+                }
+
+                for condition in &conditions {
+                    let _ = condition.holds(&context);
+                }
+            }
+        }
+    }
 }

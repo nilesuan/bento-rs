@@ -554,4 +554,225 @@ mod tests {
             Err(AccessError::InvalidPolicy(reason)) if reason.starts_with("not valid JSON")
         ));
     }
+
+    mod properties {
+        use proptest::prelude::*;
+        use proptest::string::string_regex;
+
+        use super::*;
+
+        /// Names that documents hold, so that any JSON often holds them too.
+        const NAMES: &[&str] = &[
+            "Version",
+            "2012-10-17",
+            "Statement",
+            "Sid",
+            "Effect",
+            "Allow",
+            "Deny",
+            "Action",
+            "NotAction",
+            "Resource",
+            "NotResource",
+            "Condition",
+            "Principal",
+            "*",
+            "orders:Get*",
+            "urn:",
+            "urn:bento::orders:order/*",
+            "${principal:Id}",
+            "${",
+            "StringLike",
+            "ForAllValues:NumericLessThanIfExists",
+            "Null",
+            "IpAddress",
+            "DateEquals",
+            "true",
+            "::ffff:203.0.113.0/120",
+            "2026-12-31T23:59:60Z",
+            "-99999999999999",
+        ];
+
+        /// Any JSON, a few levels deep, often with the names of documents.
+        fn any_json() -> impl Strategy<Value = Value> {
+            let name = prop_oneof![
+                prop::sample::select(NAMES).prop_map(str::to_owned),
+                prop::collection::vec(any::<char>(), 0..12).prop_map(String::from_iter),
+            ];
+            let leaf = prop_oneof![
+                Just(Value::Null),
+                any::<bool>().prop_map(Value::from),
+                any::<i64>().prop_map(Value::from),
+                any::<f64>().prop_map(Value::from),
+                name.clone().prop_map(Value::from),
+            ];
+            leaf.prop_recursive(3, 24, 4, move |inner| {
+                prop_oneof![
+                    prop::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
+                    prop::collection::vec((name.clone(), inner), 0..4)
+                        .prop_map(|entries| Value::Object(entries.into_iter().collect())),
+                ]
+            })
+        }
+
+        fn action() -> impl Strategy<Value = String> + Clone {
+            prop_oneof![
+                Just("*".to_owned()),
+                string_regex("[a-z][a-z0-9_]{0,6}:[A-Za-z0-9*?]{1,10}").unwrap(),
+            ]
+        }
+
+        fn resource() -> impl Strategy<Value = String> + Clone {
+            prop_oneof![
+                Just("*".to_owned()),
+                string_regex("urn:[a-z0-9:/*?.-]{1,20}").unwrap(),
+                string_regex(concat!(
+                    "urn:bento::[a-z]{1,6}:[a-z]{1,6}/[a-z0-9]{0,4}",
+                    "(\\$\\{principal:Id\\}|\\$\\{[*?$]\\}|\\*)?",
+                ))
+                .unwrap(),
+            ]
+        }
+
+        /// A string, or an array of one or more.
+        fn one_or_more(
+            each: impl Strategy<Value = String> + Clone,
+        ) -> impl Strategy<Value = Value> {
+            prop_oneof![
+                each.clone().prop_map(Value::from),
+                prop::collection::vec(each, 1..4).prop_map(Value::from),
+            ]
+        }
+
+        /// Conditions with operators of each kind, quantifiers, `IfExists`
+        /// and a variable.
+        fn condition() -> impl Strategy<Value = Value> {
+            prop::sample::select(vec![
+                json!({ "StringEquals": { "orders:CustomerId": "${principal:Id}" } }),
+                json!({
+                    "ForAnyValue:StringLike": { "principal:Group": ["ops_*", "admin?"] },
+                    "Bool": { "test:Flag": true },
+                }),
+                json!({
+                    "DateLessThan": { "request:CurrentTime": "2026-12-31T23:59:59Z" },
+                    "NotIpAddressIfExists": {
+                        "request:SourceIp": ["203.0.113.0/24", "::ffff:10.0.0.0/104"],
+                    },
+                }),
+                json!({
+                    "ForAllValues:NumericGreaterThanEquals": { "orders:Total": 100 },
+                    "Null": { "orders:Coupon": "true" },
+                }),
+            ])
+        }
+
+        fn statement() -> impl Strategy<Value = Value> {
+            (
+                prop::option::of(string_regex("[A-Za-z0-9]{1,16}").unwrap()),
+                any::<bool>(),
+                (any::<bool>(), one_or_more(action())),
+                (any::<bool>(), one_or_more(resource())),
+                prop::option::of(condition()),
+            )
+                .prop_map(
+                    |(sid, allow, (not_action, actions), (not_resource, resources), condition)| {
+                        let mut statement = Map::new();
+                        if let Some(sid) = sid {
+                            statement.insert("Sid".to_owned(), Value::from(sid));
+                        }
+                        let effect = if allow { "Allow" } else { "Deny" };
+                        statement.insert("Effect".to_owned(), Value::from(effect));
+                        let action = if not_action { "NotAction" } else { "Action" };
+                        statement.insert(action.to_owned(), actions);
+                        let resource = if not_resource {
+                            "NotResource"
+                        } else {
+                            "Resource"
+                        };
+                        statement.insert(resource.to_owned(), resources);
+                        if let Some(condition) = condition {
+                            statement.insert("Condition".to_owned(), condition);
+                        }
+                        Value::Object(statement)
+                    },
+                )
+        }
+
+        /// A document as an admin could write one: with or without its
+        /// `Version`, and one statement or an array of them.
+        fn document() -> impl Strategy<Value = Value> {
+            let statements = prop_oneof![
+                statement(),
+                prop::collection::vec(statement(), 1..4).prop_map(Value::Array),
+            ];
+            (any::<bool>(), statements).prop_map(|(versioned, statements)| {
+                let mut document = Map::new();
+                if versioned {
+                    document.insert("Version".to_owned(), Value::from(VERSION));
+                }
+                document.insert("Statement".to_owned(), statements);
+                Value::Object(document)
+            })
+        }
+
+        /// A document with one of its values, or itself, replaced by any
+        /// JSON.
+        fn edited_document() -> impl Strategy<Value = Value> {
+            (document(), any::<prop::sample::Index>(), any_json()).prop_map(
+                |(mut document, index, with)| {
+                    let mut remaining = index.index(values_in(&document));
+                    replace(&mut document, &mut remaining, &with);
+                    document
+                },
+            )
+        }
+
+        /// How many values `value` holds, itself included.
+        fn values_in(value: &Value) -> usize {
+            1 + match value {
+                Value::Array(items) => items.iter().map(values_in).sum(),
+                Value::Object(entries) => entries.values().map(values_in).sum(),
+                _ => 0,
+            }
+        }
+
+        /// Replaces with `with` the value that comes `remaining` values
+        /// after `value`, depth first.
+        fn replace(value: &mut Value, remaining: &mut usize, with: &Value) -> bool {
+            if *remaining == 0 {
+                *value = with.clone();
+                return true;
+            }
+            *remaining -= 1;
+            match value {
+                Value::Array(items) => items.iter_mut().any(|item| replace(item, remaining, with)),
+                Value::Object(entries) => entries
+                    .values_mut()
+                    .any(|item| replace(item, remaining, with)),
+                _ => false,
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn a_stored_document_reads_back_the_same(written in document()) {
+                let document = PolicyDocument::from_value(&written).unwrap();
+
+                let stored = document.to_value().to_string();
+                let read = PolicyDocument::parse(&stored).unwrap();
+
+                prop_assert!(stored.len() <= PolicyDocument::MAX_BYTES);
+                prop_assert_eq!(read.to_value(), document.to_value());
+                prop_assert_eq!(read, document);
+            }
+
+            #[test]
+            fn reading_any_json_as_a_document_never_panics(
+                value in prop_oneof![any_json(), edited_document()],
+            ) {
+                let _ = PolicyDocument::from_value(&value);
+                let _ = PolicyDocument::parse(&value.to_string());
+            }
+        }
+    }
 }
