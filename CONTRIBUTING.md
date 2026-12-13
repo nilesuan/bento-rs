@@ -46,22 +46,25 @@ The Secrets job of CI reads every commit of a branch for a secret, such as a tok
 
 ```sh
 hook="$(git rev-parse --git-path hooks)/pre-commit"
-if [ -e "$hook" ]; then echo "$hook exists: add the docker command below to it"; else
+if [ -e "$hook" ]; then echo "$hook exists: add the commands below to it"; else
 cat > "$hook" <<'EOF'
 #!/bin/sh
 # Scans what this commit adds for a secret, as the Secrets job of CI does
 # (CONTRIBUTING.md). GIT_INDEX_FILE names the index the commit is made
-# from, which `git commit -a` and `git commit <path>` build apart.
+# from, which `git commit -a` and `git commit <path>` build apart. The
+# settings come from that index too, as CI reads them from the commit.
 top=$(git rev-parse --show-toplevel) &&
 common=$(git rev-parse --path-format=absolute --git-common-dir) &&
-exec docker run --rm -e GIT_INDEX_FILE -v "$top":"$top":ro -v "$common":"$common":ro -w "$top" \
+config=$(git cat-file blob :.github/betterleaks.toml) &&
+exec docker run --rm -e GIT_INDEX_FILE -e "BETTERLEAKS_CONFIG_TOML=$config" \
+  -v "$top":"$top":ro -v "$common":"$common":ro -w "$top" \
   ghcr.io/betterleaks/betterleaks:v1.10.1@sha256:f345c1ac502abc51ec334c3d815ad18a79fb1509555fc4496b2cb88e760681b3 \
-  git --pre-commit --staged --redact --no-banner --config .github/betterleaks.toml .
+  git --pre-commit --staged --redact --no-banner .
 EOF
 chmod +x "$hook"; fi
 ```
 
-The hook serves every worktree of the clone. When it stops a commit, take the secret out of the files, and keep it in `.env`, which git ignores, or in a secret store. A value that is no secret, such as a password that a test sends, may be allowed in [`.github/betterleaks.toml`](.github/betterleaks.toml), with the maintainer's agreement. `git commit --no-verify` skips the hook, for when Docker is not running, never to commit what it found: CI scans the commit anyway.
+The hook serves every worktree of the clone. When it stops a commit, take the secret out of the files, and keep it in `.env`, which git ignores, or in a secret store. A value that is no secret, such as a password that a test sends, may be allowed in [`.github/betterleaks.toml`](.github/betterleaks.toml), with the maintainer's agreement, in the commit that adds it: the hook reads the settings that the commit holds. `git commit --no-verify` skips the hook, for when Docker is not running, never to commit what it found: CI scans the commit anyway.
 
 ## Security
 

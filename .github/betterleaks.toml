@@ -1,10 +1,10 @@
-# Settings of Betterleaks, which the Secrets job of commit.yml runs over the
-# history of each push, and the pre-commit hook of CONTRIBUTING.md over what
-# each commit adds (ADR 0061). It uses Betterleaks' own rules, and allows only
-# values that are no secret, each by its exact text, for the one rule that
-# reports it. Allow a value here only once it is shown to be no secret, with
-# the maintainer's agreement; a test takes a password from the shared
-# constants rather than writing a new one.
+# Settings of Betterleaks, which secrets.yml runs over the history of each
+# push, and the pre-commit hook of CONTRIBUTING.md over what each commit adds
+# (ADR 0061). It uses Betterleaks' own rules, and allows only values that are
+# no secret, each by its exact text, for the one rule that reports it. Allow
+# a value here only once it is shown to be no secret, with the maintainer's
+# agreement; a test takes a password from the shared constants rather than
+# writing a new one.
 
 [extend]
 useDefault = true

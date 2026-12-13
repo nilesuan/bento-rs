@@ -155,8 +155,9 @@ jobs:
             printf '%s\n' "$others"
             exit 1
           fi
-          # ci.yml calls commit.yml and pull-request.yml, so each job's name
-          # starts with its caller's, as in "Commit checks / Format and lint".
+          # ci.yml calls commit.yml, pull-request.yml and secrets.yml, so each
+          # job's name starts with its caller's, as in "Commit checks / Format
+          # and lint".
           required=$(cut -f 2 <<< "$checks" | sed '/^$/d' | sort -u)
           if [ -z "$required" ]; then
             echo "No ruleset of $DEFAULT_BRANCH requires a check"

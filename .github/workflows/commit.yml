@@ -277,24 +277,6 @@ jobs:
         with:
           args: --min-severity low .
 
-  # Betterleaks reads every commit of the branch's history for a secret: a
-  # token, a key, a password in a URL (ADR 0061). It fails on any it finds,
-  # but the values that .github/betterleaks.toml allows, and redacts each in
-  # the log, which anyone can read. The image is pinned by digest (ADR 0030).
-  secrets:
-    name: Secrets
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # The whole history, so that a secret added and then deleted on the
-          # branch is still found.
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: docker://ghcr.io/betterleaks/betterleaks:v1.10.1@sha256:f345c1ac502abc51ec334c3d815ad18a79fb1509555fc4496b2cb88e760681b3
-        with:
-          args: git . --config .github/betterleaks.toml --log-opts=HEAD --redact --no-banner --verbose
-
   # Every doc comment, of private items too: a warning, such as a link to
   # an item that is not there, is an error. A link to a private item is
   # fine, since these docs hold them (Cargo.toml, `[workspace.lints]`).
