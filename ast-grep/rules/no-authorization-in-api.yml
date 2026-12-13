@@ -1,0 +1,27 @@
+id: no-authorization-in-api
+language: rust
+severity: error
+message: A handler or resolver asks the authorizer, which only use cases do.
+note: |
+  Rule 13 of AGENTS.md: use cases authorize, so that REST and GraphQL ask the
+  same question. Never decide in a handler or resolver who may do something:
+  call the use case, which asks its `Authorizer`.
+files:
+  - modules/*/api/src/**/*.rs
+  - shared/web/src/**/*.rs
+rule:
+  all:
+    - kind: call_expression
+    - has:
+        field: function
+        kind: field_expression
+        has:
+          field: field
+          regex: ^(decide|authorize|authorize_or_hide|authorize_or_hide_unless_readable)$
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          has:
+            field: name
+            regex: ^tests$

@@ -1,0 +1,21 @@
+id: instrument-skip-all
+valid:
+  - |
+    #[tracing::instrument(skip_all, fields(user_id = %actor.principal_id()))]
+    async fn execute(&self, actor: &Actor, password: &str) {}
+  - |
+    #[instrument(skip_all)]
+    fn run(&self) {}
+  - |
+    #[derive(Debug)]
+    struct Instrumented;
+invalid:
+  - |
+    #[tracing::instrument]
+    async fn sign_in(email: &str, password: &str) {}
+  - |
+    #[instrument(skip(self), fields(email = %email))]
+    async fn execute(&self, email: &str, password: &str) {}
+  - |
+    #[tracing::instrument(level = "debug")]
+    fn hash(password: &str) {}

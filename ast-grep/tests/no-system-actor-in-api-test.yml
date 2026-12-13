@@ -1,0 +1,19 @@
+id: no-system-actor-in-api
+valid:
+  - |
+    async fn get(State(state): State<AppState>, CurrentActor(actor): CurrentActor) {
+        state.use_cases.get_user.execute(&actor, id).await
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn change() -> Change {
+            Change::new(&Actor::system(), Action::new("a:B"), "r", Timestamp::now())
+        }
+    }
+invalid:
+  - |
+    async fn reset(State(state): State<AppState>) {
+        state.use_cases.reset.execute(&Actor::system()).await
+    }
+  - let actor = kernel::Actor::system();

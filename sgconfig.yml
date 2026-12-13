@@ -1,0 +1,8 @@
+# ast-grep's settings: the patterns that the project's rules forbid, each
+# with its tests (ADR 0067). The Code patterns job of commit.yml runs
+# `ast-grep test` and `ast-grep scan` from this folder, and fails on any
+# finding. Run them yourself as .github/AGENTS.md says.
+ruleDirs:
+  - ast-grep/rules
+testConfigs:
+  - testDir: ast-grep/tests

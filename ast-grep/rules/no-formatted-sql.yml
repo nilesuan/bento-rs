@@ -1,0 +1,64 @@
+id: no-formatted-sql
+language: rust
+severity: error
+message: SQL is built with `format!`, so a value in it can change the query.
+note: |
+  Write the SQL as a literal, and send each value apart: `.bind(value)`, or
+  `QueryBuilder`'s `push_bind`. A table's name that the code chooses, never a
+  request, may go in with `format!`, behind an `// ast-grep-ignore:
+  no-formatted-sql` comment on the line above it that says why, as in
+  shared/platform/src/database.rs.
+utils:
+  # A call that takes SQL text first.
+  sql-call:
+    kind: call_expression
+    has:
+      field: function
+      any:
+        # sqlx::query(…), query_as::<_, T>(…), raw_sql(…).
+        - regex: (^|::)(query|query_as|query_scalar|query_with|query_as_with|query_scalar_with|raw_sql)(::<.*>)?$
+        - regex: ^(sqlx::)?QueryBuilder(::<.*>)?::(new|with_arguments)$
+        # QueryBuilder's methods that take SQL text, on a builder named as
+        # this code names them: `query`, `builder`, `query.separated(…)`.
+        - kind: field_expression
+          all:
+            - has:
+                field: field
+                regex: ^(push|push_unseparated)$
+            - has:
+                field: value
+                regex: (?i)(query|builder|sql|separated)
+  sql-argument:
+    inside:
+      kind: arguments
+      inside:
+        matches: sql-call
+rule:
+  all:
+    - kind: macro_invocation
+    - has:
+        field: macro
+        regex: ^(std::|alloc::)?format$
+    - any:
+        # query(format!(…))
+        - matches: sql-argument
+        # query(&format!(…))
+        - inside:
+            kind: reference_expression
+            matches: sql-argument
+        # query(format!(…).as_str())
+        - inside:
+            kind: field_expression
+            inside:
+              kind: call_expression
+              matches: sql-argument
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          has:
+            field: name
+            regex: ^tests$
+ignores:
+  - "**/tests/**"
+  - xtask/**

@@ -277,6 +277,44 @@ jobs:
         with:
           args: --min-severity low .
 
+  # ast-grep looks in the code for what the rules of AGENTS.md forbid and a
+  # pattern can show: a secret in a `Debug` output or in telemetry, a span
+  # that records every argument, a handler that acts as the system or asks
+  # the authorizer, a JWT read unchecked, SQL built with `format!` (ADR
+  # 0067). sgconfig.yml names the rules, in ast-grep/rules, and their tests,
+  # in ast-grep/tests. It fails on any finding but those an
+  # `// ast-grep-ignore: <rule>` comment ignores, with its reason. ast-grep
+  # publishes no image: the job downloads its release and checks it against
+  # the SHA-256 below (ADR 0030). CodeRabbit runs the same version.
+  code-patterns:
+    name: Code patterns
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install ast-grep
+        env:
+          VERSION: 0.51.3
+          SHA256: 22803eb0c5bf83164fb7fd76d4721d355ecf0c8466ef47342c1ec7d80897ca47
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --output "$RUNNER_TEMP/ast-grep.zip" \
+            "https://github.com/ast-grep/ast-grep/releases/download/$VERSION/app-x86_64-unknown-linux-gnu.zip"
+          echo "$SHA256  $RUNNER_TEMP/ast-grep.zip" | sha256sum --check --strict
+          unzip -q "$RUNNER_TEMP/ast-grep.zip" ast-grep -d "$RUNNER_TEMP/ast-grep"
+          echo "$RUNNER_TEMP/ast-grep" >> "$GITHUB_PATH"
+      - name: Test the rules
+        run: ast-grep test --skip-snapshot-tests
+      - name: Check the code
+        run: |
+          if ! ast-grep scan --format github; then
+            # The annotations above hold each finding's message: this shows
+            # its code, and how to fix it.
+            ast-grep scan
+            exit 1
+          fi
+
   # Every doc comment, of private items too: a warning, such as a link to
   # an item that is not there, is an error. A link to a private item is
   # fine, since these docs hold them (Cargo.toml, `[workspace.lints]`).

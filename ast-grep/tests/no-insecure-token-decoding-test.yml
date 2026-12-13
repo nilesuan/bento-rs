@@ -1,0 +1,7 @@
+id: no-insecure-token-decoding
+valid:
+  - let claims = jsonwebtoken::decode::<Claims>(token, &self.decoding, &self.validation)?;
+  - let header = jsonwebtoken::decode_header(token)?;
+invalid:
+  - let claims = jsonwebtoken::dangerous::insecure_decode::<Claims>(token)?;
+  - use jsonwebtoken::dangerous::insecure_decode_claims;
