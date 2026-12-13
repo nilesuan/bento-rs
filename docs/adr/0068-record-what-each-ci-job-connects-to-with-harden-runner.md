@@ -26,7 +26,7 @@ In audit mode, the telemetry cannot be turned off: `disable-telemetry` takes eff
 
 ## Decision
 
-- **Every job that has steps starts with Harden-Runner, in audit mode**, in every workflow: 31 jobs in 11 workflows. The three jobs of `ci.yml` only call the other workflows, and have no steps of their own.
+- **Every job that has steps starts with Harden-Runner, in audit mode**, but three: 28 of the 31 jobs, in 11 workflows. The three jobs of `ci.yml` only call the other workflows, and have no steps of their own.
 
   ```yaml
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -34,20 +34,24 @@ In audit mode, the telemetry cannot be turned off: `disable-telemetry` takes eff
           egress-policy: audit
   ```
 
-  It is the first step, so that it sees every step after it. A new job starts with it too, as [`.github/AGENTS.md`](../../.github/AGENTS.md) says.
+  It is the first step, so that it sees every step after it. A new job starts with it too, unless it publishes or signs a release, or uploads to code scanning, as [`.github/AGENTS.md`](../../.github/AGENTS.md) says.
 - **It reports and fails no check for what it finds.** Each job's summary links to StepSecurity's report of its run, at `app.stepsecurity.io`: the connections of each step, and, once a few runs have built a baseline for the job, the ones outside it. The post step prints the agent's log in the job's log.
 - **No permission is added, and no other input is set**: no secure registry, which the free tier offers for JavaScript's package managers alone; no policy store, API key or OIDC token. The job whose token has no permission, `release.yml`'s check of the signing key's scope, needs none for it.
 - **It is pinned by commit, as every action is**, and Dependabot proposes its new commits, as it does for the others. The pin fixes the agent too, through the SHA-256 that the action holds.
-- **The release's jobs have it too.** The image job holds the signing key, and a token that may publish packages and ask for an OIDC token ([ADR 0057](0057-keep-the-signing-key-to-version-tags.md)). There, the record of every connection matters most, since an exfiltration would cost most. It also costs most: the action's code runs in that job, and the agent runs as root through every step, part of it from code that cannot be read. Both are fixed by the pin, as each action of that job is fixed by its own. The maintainer may take it out of that job alone, by a later decision.
+- **The three jobs whose token can publish, sign or write code scanning's alerts leave it out**: `release.yml`'s image job, which publishes the image and signs it, with the signing key or an OIDC token ([ADR 0057](0057-keep-the-signing-key-to-version-tags.md)); `rescan.yml`'s Released image; and Scorecard's upload job. The agent runs as root through every step, part of it from code that cannot be read, and a setting of StepSecurity's sends the files that a job writes to that code. In the first two, `docker/login-action` writes the job's token to disk; the last two upload to code scanning, with a token that can also dismiss a CodeQL alert that holds a merge. There, a record would cost more than it gives:
+  - `ci.yml`'s Docker image job builds the same Dockerfile, with Harden-Runner, on the commit that a release publishes, and a release needs it to have passed.
+  - The image job's first step stays the check that its attempt ran both checks, so that a stale attempt runs no other code.
+  - Scorecard's upload job stays as [ADR 0060](0060-score-the-supply-chain-with-openssf-scorecard.md) made it: only GitHub's own actions hold its token.
+  - The release's other two jobs, and the rescan's Advisories, have it.
 - **Block mode is left for later.** A job's allow list can be made from its baseline once that is stable, in a decision of its own.
 
 ## Consequences
 
-- **What a job connects to is on record**, step by step, and a connection that a job never made before is flagged in StepSecurity's report. Nothing tells the maintainer of one: reading the reports is part of the [maintenance plan](../product/maintenance-plan.md)'s review of the supply chain. Alerts by email or Slack are in the paid tier.
+- **What a job connects to is on record**, step by step, except in those three jobs, and a connection that a job never made before is flagged in StepSecurity's report. Nothing tells the maintainer of one: reading the reports is part of the [maintenance plan](../product/maintenance-plan.md)'s review of the supply chain. Alerts by email or Slack are in the paid tier.
 - **The reports are about a public repository.** The README links to other public projects' reports on `app.stepsecurity.io`: treat this one's as public too, as its logs are. StepSecurity holds the record of every run, by the repository's name.
 - **The agent's log, in the job's log, records the arguments of each process started with `sudo`.** No workflow here runs `sudo`. GitHub masks a secret it knows in the log, but keep secrets out of a `sudo` command's arguments.
 - **Every job takes a few seconds more**, to download and start the agent. The agent changes the runner's DNS, and Docker's in `/etc/docker/daemon.json`, to send lookups through itself, and restarts Docker: it does so in the first step, before any job's own use of Docker.
-- **A job fails if the agent cannot be downloaded from GitHub.** If StepSecurity's service cannot be reached, the job goes on without a report.
+- **A job goes on unrecorded if the agent cannot be installed.** When its download from GitHub fails, or the file does not match its SHA-256, the step logs an error but passes: the action catches the failure, then exits with status 0 (`setup.ts`). If StepSecurity's service cannot be reached, the job goes on without a report. A job with no report was not recorded, which is no evidence that it connected to nothing.
 - **Each job runs on a GitHub-hosted Ubuntu runner, outside a container**, as Harden-Runner needs. A job moved to `ubuntu-slim`, into a container, or onto a self-hosted runner is not recorded, and the step says so in its log.
-- **Scorecard's workflow may keep it**: it is one of the steps that api.scorecard.dev accepts ([ADR 0060](0060-score-the-supply-chain-with-openssf-scorecard.md)).
-- **A project made from the template** copies the step into each of its jobs. A public repository on GitHub-hosted runners needs nothing else. A private one needs StepSecurity's paid tier, or leaves the step out.
+- **The Scorecard job may keep it**: it is one of the steps that api.scorecard.dev accepts ([ADR 0060](0060-score-the-supply-chain-with-openssf-scorecard.md)).
+- **A project made from the template** copies the step with each job that has it. A public repository on GitHub-hosted runners needs nothing else. A private one needs StepSecurity's paid tier, or leaves the step out.

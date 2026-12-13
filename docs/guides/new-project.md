@@ -9,6 +9,8 @@ gh repo create my-api --template nilesuan/bento-rs --private --clone
 cd my-api
 ```
 
+Most CI jobs start with Harden-Runner, which is free for public repositories. A private one needs StepSecurity's paid tier, or the step taken out of each job before the first push ([ADR 0068](../adr/0068-record-what-each-ci-job-connects-to-with-harden-runner.md)).
+
 ## 2. Rename
 
 ```sh
