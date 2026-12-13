@@ -13,7 +13,14 @@ A score is not a pass or a fail, and some of its checks measure what no pull req
 
 ## Decision
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e3b454ffd124822a86aee48916ed1c2b03ad82ca341cac9b117bbc428b05205d -->
+
 - **A workflow of its own, [`scorecard.yml`](../../.github/workflows/scorecard.yml), runs ossf/scorecard-action 2.6.0 on each push to `main`, and weekly.** GitHub starts no workflow when a ruleset changes, so the weekly run brings the repository's settings up to date. It is no required check.
+- **The Scorecard job runs only in public repositories.** Private and internal copies of the template skip it before checkout, so they need no extra credentials and send no results to the public Scorecard service.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - **It publishes its results to api.scorecard.dev**, for the README's badge, **and uploads them to code scanning**, as alerts of the Scorecard tool. The `main` ruleset's code scanning rule names CodeQL alone, so these alerts hold no pull request.
 - **The workflow keeps to the rules under which api.scorecard.dev accepts results**, which [`.github/AGENTS.md`](../../.github/AGENTS.md) lists, and a run whose results it rejects fails (`fail_on_publish_error`).
 - **The job's token can upload to code scanning and ask for an OIDC token, and nothing more**, and the job restores and saves no cache (`cache-mode: none`). actionlint 1.7.12 does not know that key: [`.github/actionlint.yaml`](../../.github/actionlint.yaml) ignores that one finding, in that one file.

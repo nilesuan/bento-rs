@@ -44,6 +44,8 @@ concurrency:
 jobs:
   scorecard:
     name: Scorecard
+    # This job publishes its results publicly. Skip non-public repositories.
+    if: ${{ github.event.repository.visibility == 'public' }}
     runs-on: ubuntu-latest
     permissions:
       # To upload the results to code scanning.
