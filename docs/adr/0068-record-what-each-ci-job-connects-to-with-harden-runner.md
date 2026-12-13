@@ -1,0 +1,53 @@
+# 0068. Record what each CI job connects to, with Harden-Runner
+
+- Status: accepted
+- Date: 2026-12-13
+
+## Context
+
+Every CI job runs code that this repository did not write: actions, pinned by commit ([ADR 0030](0030-pin-scan-and-sign-the-image.md)); tools, checked against their hashes; the build scripts of every crate; images, pinned by digest. A pin fixes what runs, not what it does. The checks read code, workflows and history ([ADR 0059](0059-check-the-workflows-security-with-zizmor.md), [ADR 0061](0061-scan-every-commit-for-secrets-with-betterleaks.md)), and none sees a job at run time: a compromised build script or action that sends the job's token, a secret or the code to another host passes them all, as long as no advisory names it. In March 2025, a compromised tj-actions/changed-files fetched a script from another host and printed the secrets of thousands of repositories' runs in their logs ([CVE-2025-30066](https://github.com/advisories/GHSA-mrrh-fwg8-r2c3)); Harden-Runner flagged that connection, as its README records.
+
+[Harden-Runner](https://github.com/step-security/harden-runner), by StepSecurity, under the Apache 2.0 licence, is an action that installs StepSecurity's agent on the runner. The agent records each domain that the job resolves and each outbound connection it makes, with the process that made it. On 2026-12-13, its README at v2.24.0 said:
+
+- Its Community tier is free for public repositories on GitHub-hosted runners, with no account or key. A private repository, or a self-hosted runner, needs the paid tier; on a self-hosted runner without it, the step does nothing.
+- In `egress-policy: audit`, it reports and blocks nothing, except StepSecurity's global block list of domains and addresses tied to active supply chain attacks, which is "enforced even in `egress-policy: audit` mode".
+- It does not run in a job that runs in a container, or on `ubuntu-slim` ([its limitations](https://github.com/step-security/harden-runner/blob/a0aec960f8e7f7f2a0335a089fb53d28a4bedeab/docs/limitations.md)).
+
+v2.24.0, published on 2026-12-02, is commit `a0aec960f8e7f7f2a0335a089fb53d28a4bedeab`, signed. It installs [agent](https://github.com/step-security/agent) v0.18.2, under the Apache 2.0 licence, from that agent's GitHub release, and checks it against the SHA-256 that the action holds. On 2026-12-13, the release's file for amd64 had that SHA-256, `804116410d1a061f68de628c1554aeb5033aa1fb39d8458bc8c14bc4db9d75de`.
+
+What it sends to StepSecurity, read in [the action's source](https://github.com/step-security/harden-runner/tree/a0aec960f8e7f7f2a0335a089fb53d28a4bedeab/src) and [the agent's](https://github.com/step-security/agent/tree/c6d4cb03d27d3c550d1a653632b6be0492c40f93), the commit of its tag v0.18.2:
+
+- When the job starts, the repository, the run's id, the job's name and an id of its own, to `agent.api.stepsecurity.io`, which so learns the runner's address (`setup.ts`).
+- Each domain that the job resolves, with its address and time, and each outbound connection, with its address, port, domain and time, and the name, SHA-256 and parent of the process that made it, to `prod.app-api.stepsecurity.io` (`apiclient.go`).
+- Not the job's token. The action passes the token only to download the agent from GitHub (`install-agent.ts`), which serves that file without one as well: on 2026-12-13, `github.com` redirected to the file with no token and with an invalid one.
+- Process arguments and the files that the job writes go to the agent's detection code when a setting from StepSecurity turns its custom rules on (`eventhandler.go`). That code is in `step-security/armour`, which is private, so whether it sends them anywhere cannot be read.
+
+In audit mode, the telemetry cannot be turned off: `disable-telemetry` takes effect only in block mode (`action.yml`).
+
+## Decision
+
+- **Every job that has steps starts with Harden-Runner, in audit mode**, in every workflow: 30 jobs in 10 workflows. The two jobs of `ci.yml` only call the other workflows, and have no steps of their own.
+
+  ```yaml
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+  ```
+
+  It is the first step, so that it sees every step after it. A new job starts with it too, as [`.github/AGENTS.md`](../../.github/AGENTS.md) says.
+- **It reports and fails no check for what it finds.** Each job's summary links to StepSecurity's report of its run, at `app.stepsecurity.io`: the connections of each step, and, once a few runs have built a baseline for the job, the ones outside it. The post step prints the agent's log in the job's log.
+- **No permission is added, and no other input is set**: no secure registry, which the free tier offers for JavaScript's package managers alone; no policy store, API key or OIDC token. The job whose token has no permission, `release.yml`'s check of the signing key's scope, needs none for it.
+- **It is pinned by commit, as every action is**, and Dependabot proposes its new commits, as it does for the others. The pin fixes the agent too, through the SHA-256 that the action holds.
+- **The release's jobs have it too.** The image job holds the signing key, and a token that may publish packages and ask for an OIDC token ([ADR 0057](0057-keep-the-signing-key-to-version-tags.md)). There, the record of every connection matters most, since an exfiltration would cost most. It also costs most: the action's code runs in that job, and the agent runs as root through every step, part of it from code that cannot be read. Both are fixed by the pin, as each action of that job is fixed by its own. The maintainer may take it out of that job alone, by a later decision.
+- **Block mode is left for later.** A job's allow list can be made from its baseline once that is stable, in a decision of its own.
+
+## Consequences
+
+- **What a job connects to is on record**, step by step, and a connection that a job never made before is flagged in StepSecurity's report. Nothing tells the maintainer of one: reading the reports is part of the [maintenance plan](../product/maintenance-plan.md)'s review of the supply chain. Alerts by email or Slack are in the paid tier.
+- **The reports are about a public repository.** The README links to other public projects' reports on `app.stepsecurity.io`: treat this one's as public too, as its logs are. StepSecurity holds the record of every run, by the repository's name.
+- **The agent's log, in the job's log, records the arguments of each process started with `sudo`.** No workflow here runs `sudo`. GitHub masks a secret it knows in the log, but keep secrets out of a `sudo` command's arguments.
+- **Every job takes a few seconds more**, to download and start the agent. The agent changes the runner's DNS, and Docker's in `/etc/docker/daemon.json`, to send lookups through itself, and restarts Docker: it does so in the first step, before any job's own use of Docker.
+- **A job fails if the agent cannot be downloaded from GitHub.** If StepSecurity's service cannot be reached, the job goes on without a report.
+- **Each job runs on a GitHub-hosted Ubuntu runner, outside a container**, as Harden-Runner needs. A job moved to `ubuntu-slim`, into a container, or onto a self-hosted runner is not recorded, and the step says so in its log.
+- **Scorecard's workflow may keep it**: it is one of the steps that api.scorecard.dev accepts ([ADR 0060](0060-score-the-supply-chain-with-openssf-scorecard.md)).
+- **A project made from the template** copies the step into each of its jobs. A public repository on GitHub-hosted runners needs nothing else. A private one needs StepSecurity's paid tier, or leaves the step out.
