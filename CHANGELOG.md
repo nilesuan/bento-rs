@@ -38,6 +38,10 @@ Projects copy the template rather than depend on it, so they receive no change b
 
   A project made from an earlier commit copies `.github/workflows/mutants.yml`, and the lines of `.gitignore` for `mutants.diff` and `mutants.out`. It makes no required check of the job. A private repository pays for the job's runner minutes, up to 70 a run: such a project may leave the workflow out.
 
+- **DAST** (#165): a new workflow, `dast.yml`, tests the running server from outside. It starts the server with Postgres and Mailpit, and signs a user up. On a pull request that can change the server, Schemathesis sends the GraphQL API queries and mutations made from `server/schema.graphql`, and fails on a server error: a 5xx, or a GraphQL error marked `INTERNAL_SERVER_ERROR`. graphql-cop reports GraphQL's own risks. On each push to `main`, weekly, and from Run workflow, ZAP scans the GraphQL API and Nuclei runs its templates, and both report. Findings go to the job's summary and an artifact, not to code scanning, and those that KI-17 and THR-03 accept are marked so. Neither job is a required check yet ([ADR 0065](docs/adr/0065-test-the-running-server-from-outside.md)).
+
+  A project made from an earlier commit copies `.github/workflows/dast.yml` and `.github/dast/schemathesis_hooks.py`, and keeps in the workflow's accepted findings only those that its own known issues accept. Once DAST has passed for four weeks, it calls `dast.yml` from `ci.yml`, and makes DAST scope and DAST required checks of its `main` ruleset.
+
 ### Changed
 
 - **CodeQL runs its extended query suite** (#158): code scanning's default setup adds CodeQL's queries of lower precision or severity to those of high precision, for the Rust code and the workflows. Its first run raised 8 alerts of medium security severity, on the `dtolnay/rust-toolchain@stable` lines, which hold no pull request ([ADR 0064](docs/adr/0064-run-codeqls-extended-query-suite.md)). A project made from an earlier commit chooses the Extended suite in its code scanning settings.
