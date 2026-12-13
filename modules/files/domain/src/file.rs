@@ -48,8 +48,9 @@ impl OwnerId {
 ///
 /// 1 to [`FileName::MAX_CHARS`] characters once trimmed, with no `/` or
 /// `\`, so that it is never a path, no control characters, which could
-/// break the headers it is sent in, and no text-direction overrides, which
-/// can make `invoice\u{202e}fdp.exe` display as `invoiceexe.pdf`.
+/// break the headers it is sent in, and none of Unicode's invisible
+/// text-direction controls (its marks, embeddings, overrides and isolates),
+/// which can make `invoice\u{202e}fdp.exe` display as `invoiceexe.pdf`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileName(String);
 
@@ -63,7 +64,10 @@ impl FileName {
             c == '/'
                 || c == '\\'
                 || c.is_control()
-                || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                || matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
         };
         if length == 0
             || length > Self::MAX_CHARS
@@ -300,6 +304,7 @@ mod tests {
             "line\nbreak",
             "tab\there",
             "invoice\u{202e}fdp.exe",
+            "invoice\u{61c}.pdf",
             &"a".repeat(FileName::MAX_CHARS + 1),
         ] {
             assert_eq!(
@@ -406,9 +411,9 @@ mod tests {
 
         /// The text-direction marks, embeddings, overrides and isolates
         /// that a file name may not hold.
-        const DIRECTION: [char; 11] = [
-            '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}',
-            '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        const DIRECTION: [char; 12] = [
+            '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+            '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
         ];
 
         /// Text made mostly of `special` characters, with any others among
@@ -429,7 +434,8 @@ mod tests {
                 text_of(
                     &[
                         'a', '.', ' ', '/', '\\', '\t', '\n', '\u{0}', '\u{85}', '\u{a0}',
-                        '\u{3000}', '報', '\u{200e}', '\u{202e}', '\u{2066}', '\u{2069}',
+                        '\u{3000}', '報', '\u{61c}', '\u{200e}', '\u{202e}', '\u{2066}',
+                        '\u{2069}',
                     ],
                     24,
                 ),

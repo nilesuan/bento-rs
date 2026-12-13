@@ -1,7 +1,7 @@
 use crate::UserError;
 
 /// A display name: trimmed, 1 to [`UserName::MAX_CHARS`] characters, with no
-/// control character, line breaks included.
+/// control character and no line break, U+2028 and U+2029 included.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserName(String);
 
@@ -11,7 +11,7 @@ impl UserName {
     pub fn parse(raw: &str) -> Result<Self, UserError> {
         let name = raw.trim();
         if (1..=Self::MAX_CHARS).contains(&name.chars().count())
-            && !name.chars().any(char::is_control)
+            && !name.chars().any(is_control_or_line_break)
         {
             Ok(Self(name.to_owned()))
         } else {
@@ -22,6 +22,12 @@ impl UserName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// A control character, or one of the two line breaks that are not:
+/// U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR.
+fn is_control_or_line_break(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
 #[cfg(test)]
@@ -45,6 +51,8 @@ mod tests {
         for raw in [
             "Ada\u{0}",
             "Ada\nYour account is suspended",
+            "Ada\u{2028}Your account is suspended",
+            "Ada\u{2029}Your account is suspended",
             "Ada\tLovelace",
             "Ada\u{1b}[31m",
         ] {
@@ -68,7 +76,7 @@ mod tests {
             let special = prop::sample::select(
                 &[
                     'a', ' ', '\r', '\n', '\t', '\u{0}', '\u{1b}', '\u{85}', '\u{a0}', '\u{3000}',
-                    'é',
+                    '\u{2028}', '\u{2029}', 'é',
                 ][..],
             );
             prop_oneof![
@@ -88,6 +96,7 @@ mod tests {
                     prop_assert_eq!(text, raw.trim());
                     prop_assert!((1..=UserName::MAX_CHARS).contains(&text.chars().count()));
                     prop_assert!(!text.chars().any(char::is_control));
+                    prop_assert!(!text.contains(['\u{2028}', '\u{2029}']), "a line break: {text:?}");
                     prop_assert_eq!(UserName::parse(text), Ok(name.clone()));
                 }
             }

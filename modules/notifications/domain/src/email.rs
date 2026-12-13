@@ -46,7 +46,8 @@ impl fmt::Display for EmailAddress {
 }
 
 /// A subject line: trimmed, 1 to [`Subject::MAX_CHARS`] characters, and a
-/// single line, so it cannot smuggle extra mail headers.
+/// single line, with no control character and no line break, U+2028 and
+/// U+2029 included, so it cannot smuggle extra mail headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subject(String);
 
@@ -56,7 +57,9 @@ impl Subject {
     pub fn parse(raw: &str) -> Result<Self, NotificationError> {
         let subject = raw.trim();
         let valid = (1..=Self::MAX_CHARS).contains(&subject.chars().count())
-            && !subject.chars().any(char::is_control);
+            && !subject
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'));
         if valid {
             Ok(Self(subject.to_owned()))
         } else {
@@ -172,7 +175,14 @@ mod tests {
     #[test]
     fn a_subject_is_one_non_empty_line() {
         assert_eq!(Subject::parse(" Welcome ").unwrap().as_str(), "Welcome");
-        for raw in ["", "   ", "Hi\r\nBcc: someone@example.com", "Hi\u{0}"] {
+        for raw in [
+            "",
+            "   ",
+            "Hi\r\nBcc: someone@example.com",
+            "Hi\u{2028}Bcc: someone@example.com",
+            "Hi\u{2029}Bcc: someone@example.com",
+            "Hi\u{0}",
+        ] {
             assert_eq!(
                 Subject::parse(raw),
                 Err(NotificationError::InvalidSubject),
@@ -228,7 +238,8 @@ mod tests {
                 string_regex(" {0,2}[a-zA-Z0-9 ,.!?é報-]{0,210} {0,2}").unwrap(),
                 text_of(
                     &[
-                        'a', ' ', '\r', '\n', '\t', '\u{0}', '\u{85}', '\u{a0}', '\u{3000}', 'é'
+                        'a', ' ', '\r', '\n', '\t', '\u{0}', '\u{85}', '\u{a0}', '\u{3000}',
+                        '\u{2028}', '\u{2029}', 'é'
                     ],
                     30,
                 ),
@@ -266,7 +277,10 @@ mod tests {
                     let text = subject.as_str();
                     prop_assert_eq!(text, raw.trim());
                     prop_assert!((1..=Subject::MAX_CHARS).contains(&text.chars().count()));
-                    prop_assert!(!text.contains(['\r', '\n']));
+                    prop_assert!(
+                        !text.contains(['\r', '\n', '\u{2028}', '\u{2029}']),
+                        "a line break: {text:?}"
+                    );
                     prop_assert_eq!(Subject::parse(text), Ok(subject.clone()));
                 }
             }
