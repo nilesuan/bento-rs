@@ -18,14 +18,18 @@ permissions:
   contents: read
 
 jobs:
+  # zizmor asks that both calls name their workflow with `$/`, GitHub's
+  # self-repository syntax since July 2026, rather than `./`. actionlint
+  # 1.7.12, its newest release, rejects `$/`: switch once it accepts it
+  # (ADR 0059).
   commit:
     name: Commit checks
-    uses: ./.github/workflows/commit.yml
+    uses: ./.github/workflows/commit.yml # zizmor: ignore[self-repository] the reason is above
     with:
       all: true
 
   pull-request:
     name: Pull request checks
-    uses: ./.github/workflows/pull-request.yml
+    uses: ./.github/workflows/pull-request.yml # zizmor: ignore[self-repository] the reason is above `commit`
     with:
       all: true

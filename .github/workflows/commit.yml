@@ -59,6 +59,7 @@ jobs:
         with:
           # Every branch and its history, to find where this one left main.
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Prints `packages` (`--workspace`, or `-p <package>` for each
@@ -84,6 +85,8 @@ jobs:
       PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -113,6 +116,8 @@ jobs:
       PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -146,6 +151,7 @@ jobs:
           # compared with where it left the default branch, even when it
           # is stacked on another (ADR 0027).
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -195,6 +201,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # The release's binary, checked against the hash the action's
       # manifest holds for that version.
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
@@ -236,9 +244,38 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: docker://rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
         with:
           args: -color
+
+  # zizmor reads every workflow, and Dependabot's settings, for what lets
+  # someone run code in a job or take its token: an action named by a tag or
+  # a branch, an event's text in a script, a dangerous trigger, a token left
+  # on disk, permissions broader than a job uses (ADR 0059). It fails on a
+  # finding of low severity or more: with a token, zizmor sees that
+  # actions/checkout is v6 or later, which keeps the token in a file under
+  # $RUNNER_TEMP rather than in .git/config, and rates a checkout that keeps
+  # it low, though build scripts read it there all the same. Its settings,
+  # and the policy that lets dtolnay/rust-toolchain go by branch, are in
+  # .github/zizmor.yml; a finding it ignores has its reason beside it, in a
+  # `# zizmor: ignore[<audit>]` comment. The image is pinned by digest (ADR
+  # 0030). With this job's token, which can only read, its online audits ask
+  # GitHub whether each pinned commit belongs to its action, whether its
+  # version comment names it, and whether an advisory names that version.
+  workflow-security:
+    name: Workflow security
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker://ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          args: --min-severity low .
 
   # Every doc comment, of private items too: a warning, such as a link to
   # an item that is not there, is an error. A link to a private item is
@@ -253,6 +290,8 @@ jobs:
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
