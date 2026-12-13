@@ -123,7 +123,7 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
   For 0.1.0, the maintainer decided on 2026-12-11 to release without the security review and the reviews that FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on, each accepted as NOT RUN, with an issue to follow it up ([status](status.md#boundary-decision-and-updates)).
 
 **Release gates.** The CI checks on the release commit, from a run that checks everything, as each push to `main` does ([ADR 0045](../adr/0045-test-in-tiers.md)):
-- the checks of each push: What changed, Format and lint, Tests without services, Migrations, Unused dependencies, Dependencies (since #115), Workflow lint, Workflow security (since #155) and Doc warnings;
+- the checks of each push: What changed, Format and lint, Tests without services, Migrations, Unused dependencies, Dependencies (since #115), Workflow lint, Workflow security (since #155), Secrets (since #157) and Doc warnings;
 - the checks of each pull request: What the pull request changes, Integration tests, Minimum Rust version and Docker image.
 
 Since #155, `release.yml` holds those of them that the `main` ruleset requires when the release runs: it refuses a commit whose push run of `ci.yml` did not pass each one ([ADR 0059](../adr/0059-check-the-workflows-security-with-zizmor.md)). Workflow security joins them once the ruleset requires it. A tag runs the `release.yml` of the commit it names, so a commit from before #155 is held to its run's result alone: release a later one.

@@ -17,7 +17,7 @@
 - **In scope:**
   - the workspace's crates and `Cargo.lock`;
   - the Rust toolchain: the minimum, 1.94.1, and CI's stable;
-  - the CI workflows, [`commit.yml`](../../.github/workflows/commit.yml), [`pull-request.yml`](../../.github/workflows/pull-request.yml) and [`ci.yml`](../../.github/workflows/ci.yml), and the actions and tools they use: cargo-machete, actionlint and zizmor, whose versions are written in `commit.yml`;
+  - the CI workflows, [`commit.yml`](../../.github/workflows/commit.yml), [`pull-request.yml`](../../.github/workflows/pull-request.yml) and [`ci.yml`](../../.github/workflows/ci.yml), and the actions and tools they use: cargo-machete, actionlint, zizmor and Betterleaks, whose versions are written in `commit.yml`, and Betterleaks' also in the hook of [CONTRIBUTING.md](../../CONTRIBUTING.md#keep-secrets-out-of-commits);
   - the [Scorecard workflow](../../.github/workflows/scorecard.yml), and the actions it uses;
   - the [Dockerfile](../../Dockerfile)'s base images;
   - the service images in [docker-compose.yml](../../docker-compose.yml) and CI;
@@ -124,7 +124,7 @@ This section is also the internal record behind [SECURITY.md](../../SECURITY.md)
 - **Dependencies:** Dependabot's alerts and security updates are on for `main`, and there were no alerts on 2026-12-04. Since #115, CI's Dependencies job checks crates against RustSec's advisories on each push to a branch whose changes since it left `main` can affect a package, and on each push to `main` ([risks](risks.md), RISK-05).
 
 <!-- /coderabbit-ai-generated:v1 -->
-- **Secrets:** GitHub's secret scanning and push protection are on, for the patterns that GitHub knows.
+- **Secrets:** GitHub's secret scanning and push protection are on, for the patterns that GitHub knows. Since #157, CI's Secrets job scans every commit of each push with Betterleaks, whose rules also find private keys, passwords in URLs and credentials beside a name, and [CONTRIBUTING.md](../../CONTRIBUTING.md#keep-secrets-out-of-commits) installs the same scan as a pre-commit hook ([ADR 0061](../adr/0061-scan-every-commit-for-secrets-with-betterleaks.md)).
 - **Publication record:**
   - SECURITY.md was prepared in #16.
   - It is published once #16 is merged onto `main`, where GitHub shows it in the repository's Security tab.
