@@ -24,6 +24,8 @@ Projects copy the template rather than depend on it, so they receive no change b
 
 ### Changed
 
+- **CodeQL runs its extended query suite** (#158): code scanning's default setup adds CodeQL's queries of lower precision or severity to those of high precision, for the Rust code and the workflows. Its first run raised 8 alerts of medium security severity, on the `dtolnay/rust-toolchain@stable` lines, which hold no pull request ([ADR 0064](docs/adr/0064-run-codeqls-extended-query-suite.md)). A project made from an earlier commit chooses the Extended suite in its code scanning settings.
+
 <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:19affeee1da4d142e1af835a73b79ce7baf1981191ae3391a83c3dda5c300cfb -->
