@@ -1,0 +1,14 @@
+id: no-authorization-in-api
+valid:
+  - state.use_cases.get_order.execute(&actor, id).await
+  - |
+    #[cfg(test)]
+    mod tests {
+        async fn allowed() {
+            authorizer.authorize(&actor, &request).await.unwrap();
+        }
+    }
+invalid:
+  - state.authorizer.authorize(&actor, &READ_ORDER.on(order(id))).await?;
+  - self.authorizer.authorize_or_hide(&actor, &request, NotFound).await?;
+  - let decision = authorizer.decide(&actor, &request).await?;

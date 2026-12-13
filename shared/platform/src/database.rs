@@ -254,6 +254,7 @@ pub async fn record_change(
     change: &Change,
 ) -> Result<(), AppError> {
     let mut query =
+        // ast-grep-ignore: no-formatted-sql (`table` is a name from code)
         QueryBuilder::<Postgres>::new(format!("INSERT INTO {table} ({CHANGE_COLUMNS}) VALUES ("));
     query
         .separated(", ")
@@ -316,6 +317,7 @@ pub async fn list_changes(
     filter: &ChangeFilter,
     page: &PageRequest,
 ) -> Result<Page<Change>, AppError> {
+    // ast-grep-ignore: no-formatted-sql (`table` is a name from code)
     let mut query = QueryBuilder::<Postgres>::new(format!("SELECT {CHANGE_COLUMNS} FROM {table}"));
     let mut filtered = false;
     let mut and = |query: &mut QueryBuilder<Postgres>| {

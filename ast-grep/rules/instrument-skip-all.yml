@@ -1,0 +1,25 @@
+id: instrument-skip-all
+language: rust
+severity: error
+message: "`#[instrument]` without `skip_all` records every argument of the function in its span, secrets and personal data included."
+note: |
+  modules/AGENTS.md: record spans with `#[tracing::instrument(skip_all,
+  fields(…))]`, and name in `fields` only what is no secret and no personal
+  data.
+rule:
+  all:
+    - any:
+        - kind: attribute_item
+        - kind: inner_attribute_item
+    - regex: ^#!?\[\s*(tracing::)?instrument\b
+    - not:
+        regex: \bskip_all\b
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          has:
+            field: name
+            regex: ^tests$
+ignores:
+  - "**/tests/**"

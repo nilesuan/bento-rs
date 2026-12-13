@@ -1,0 +1,15 @@
+id: no-formatted-sql
+valid:
+  - sqlx::query("SELECT id FROM users.users WHERE email = $1").bind(email)
+  - |
+    let mut query = QueryBuilder::new("SELECT id FROM files.files WHERE owner_id = ");
+    query.push_bind(owner_id);
+  - problems.push(format!("{name} is missing"));
+  - Err(format!("{source:?} has an empty variable"))
+invalid:
+  - sqlx::query(&format!("SELECT id FROM users.users WHERE email = '{email}'"))
+  - sqlx::query_as::<_, Row>(&format!("SELECT * FROM t WHERE name = '{name}'"))
+  - raw_sql(format!("DELETE FROM {table}").as_str())
+  - let mut query = QueryBuilder::<Postgres>::new(format!("SELECT * FROM t WHERE a = '{a}'"));
+  - query.push(format!(" AND name = '{name}'"));
+  - query.separated(", ").push_unseparated(format!("'{name}'"));

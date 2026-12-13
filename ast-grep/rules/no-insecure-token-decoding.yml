@@ -1,0 +1,21 @@
+id: no-insecure-token-decoding
+language: rust
+severity: error
+message: A JWT is read without checking its signature, so anyone can write what it says.
+note: |
+  Decode with `jsonwebtoken::decode` and a `Validation` that checks the
+  signature and the issuer, as modules/identity/infrastructure/src/jwt.rs
+  and oidc.rs do. `jsonwebtoken::dangerous` reads a token that nobody signed.
+rule:
+  all:
+    - kind: identifier
+    - regex: ^(insecure_decode|insecure_decode_claims|dangerous_insecure_decode|dangerous_insecure_decode_with_validation)$
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          has:
+            field: name
+            regex: ^tests$
+ignores:
+  - "**/tests/**"
