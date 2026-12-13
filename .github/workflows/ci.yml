@@ -30,6 +30,9 @@ jobs:
 
   pull-request:
     name: Pull request checks
+    permissions:
+      contents: read
+      actions: read # Fuzzing downloads the nightly corpus
     uses: ./.github/workflows/pull-request.yml # zizmor: ignore[self-repository] the reason is above `commit`
     with:
       all: true

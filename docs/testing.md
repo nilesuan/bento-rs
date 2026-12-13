@@ -124,7 +124,11 @@ docker run --rm --platform linux/amd64 -v "$out":/out bento-fuzz \
   /out/users_email -max_total_time=60 /out/corpus  # one target, for a minute
 ```
 
-Or, with rustup's nightly and `cargo install cargo-fuzz`, from the crate, with the root's `Cargo.lock`, as CI builds it:
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7deea5f167ebc58763fb268c71b70fe70f2577adf253ba4e6f6f90dbc6ca98ba -->
+
+Or, with rustup's nightly and `cargo install cargo-fuzz`, start at the repository root. Copy its `Cargo.lock` as CI does, then run the target from its crate:
 
 ```sh
 cp Cargo.lock modules/users/domain/fuzz/
@@ -135,7 +139,9 @@ libFuzzer keeps the inputs that reach new code in the first directory it is give
 
 A new target is a file in the project's `fuzz_targets/`, named after its crate and what it parses, such as `users_email.rs`, with its `[[bin]]` in the project's `Cargo.toml`. `build.sh` builds every one it finds, in a `fuzz/` beside a crate of `shared/` or of a module.
 
-A crash leaves its input in `fuzz/artifacts/`, which git ignores, or in the run's artifacts on CI. Treat it as a vulnerability: never put the input or the stack trace in an issue, a pull request or a commit, delete the CI run, and follow [SECURITY.md](../SECURITY.md).
+A crash leaves its input in `fuzz/artifacts/`, which git ignores, or in the run's artifacts on CI. Treat it as a vulnerability: never put the input or the stack trace in a public report, an issue, a pull request or a commit. For a CI crash, download the artifact privately and preserve the input in a secure location before deleting the run. Follow [SECURITY.md](../SECURITY.md).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Writing tests
 

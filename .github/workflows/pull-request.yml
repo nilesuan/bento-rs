@@ -5,8 +5,8 @@ name: Pull request
 # their services alone; the build on the minimum Rust version, when it
 # changes a manifest, the lockfile or the toolchain; the Docker image, for
 # those, for the Dockerfile or .dockerignore, and for the scan's settings,
-# grype.yaml; and five minutes of fuzzing, when it changes a package or
-# .clusterfuzzlite/. A push to main runs all of them, on everything
+# grype.yaml; and five minutes of fuzzing for changes to packages or
+# fuzzing configuration, except instruction files. A push to main runs all of them
 # (ci.yml). ADRs 0045 and 0062.
 on:
   pull_request:
@@ -218,7 +218,8 @@ jobs:
   # fuzz/ targets with AddressSanitizer, from .clusterfuzzlite/, and runs
   # them in code-change mode: from the corpus that the nightly run keeps
   # (fuzz.yml), to the first crash, whose input becomes an artifact. On a
-  # pull request, it runs when a package or .clusterfuzzlite/ changes.
+  # pull request, it runs on changes to packages or fuzzing configuration,
+  # except instruction files.
   fuzzing:
     name: Fuzzing
     needs: changes
@@ -228,19 +229,22 @@ jobs:
     permissions:
       contents: read # ClusterFuzzLite clones the repository with the token
       actions: read # to download the corpus that fuzz.yml keeps
+    env:
+      # Runtime interface from ClusterFuzzLite v1 (884713a6c30a92e5e8544c39945cd7cb630abcd1).
+      CFL_PLATFORM: github
+      LOW_DISK_SPACE: 'True'
+      LANGUAGE: rust
+      SANITIZER: address
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      # Pinned by commit; the actions run images that their v1 tag names.
       - name: Build the fuzz targets
-        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
-        with:
-          language: rust
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          sanitizer: address
+        uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-build-fuzzers:v1@sha256:c71f997e0399ad3cb205bcfbb112751cb3fba588567c3dceccc68fd697d6c2da
+        env:
+          BAD_BUILD_CHECK: 'true'
       - name: Run the fuzz targets
-        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
-        with:
-          language: rust
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          fuzz-seconds: 300
-          mode: code-change
-          sanitizer: address
+        uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-run-fuzzers:v1@sha256:431e9064aaa4681bdb85d8cb940646fddde0aa562d8a174f060c3b3cede5885b
+        env:
+          FUZZ_SECONDS: '300'
+          MODE: code-change
+          GIT_STORE_BRANCH: main
+          GIT_STORE_BRANCH_COVERAGE: gh-pages

@@ -22,7 +22,15 @@ Projects copy the template rather than depend on it, so they receive no change b
 
   A project made from an earlier commit copies `.github/betterleaks.toml` and `.github/workflows/secrets.yml`, calls it from `ci.yml`, allows the values of its own that are no secret, keeps `b[e]nto` for the template's commits in its history, and makes its Secrets job a required check of its `main` ruleset once it passes there.
 
-- **Fuzzing of the parsers of untrusted text** (#159): cargo-fuzz targets beside the kernel and the access, files, notifications and users domains check that what parses keeps its type's promises and reads back as itself. ClusterFuzzLite runs them for five minutes on each pull request that can affect a package, the Fuzzing job, and for an hour each night, `fuzz.yml` ([ADR 0062](docs/adr/0062-fuzz-the-parsers-of-untrusted-text.md)). `cargo xtask affected --github` prints `fuzz`. To get it, a project made from an earlier commit copies `.clusterfuzzlite/`, the `fuzz/` directories of the crates it keeps, `fuzz.yml`, the Fuzzing job of `pull-request.yml` and `xtask/src/affected.rs`, and makes Fuzzing a required check once it has passed on `main`.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b18a649dab89ac2642c89b1b2799dd2f0b253cb3e3ba04e096cbda7c9b460c30 -->
+
+- **Fuzzing of the parsers of untrusted text** (#159): cargo-fuzz targets beside the kernel and the access, files, notifications and users domains check that what parses keeps its type's promises and reads back as itself. ClusterFuzzLite runs them for five minutes in the Fuzzing job when a pull request changes packages or fuzzing configuration (changes to instruction files alone are excluded), and for an hour each night, `fuzz.yml` ([ADR 0062](docs/adr/0062-fuzz-the-parsers-of-untrusted-text.md)). `cargo xtask affected --github` prints `fuzz`.
+
+  A project made from an earlier commit copies `.clusterfuzzlite/`, the `fuzz/` directories of the crates it keeps and `.github/workflows/fuzz.yml`. It copies the Fuzzing job and the `changes.outputs.fuzz` mapping from `.github/workflows/pull-request.yml`, and grants the calling job in `.github/workflows/ci.yml` `contents: read` and `actions: read`. It copies `xtask/src/affected.rs` and ports the exhaustive match arms for `Owner::Fuzzing` and `Owner::Instructions` in `xtask/src/main.rs` and `xtask/src/integrations.rs`. Once Fuzzing has passed on `main`, it makes Fuzzing a required check.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Changed
 

@@ -26,8 +26,8 @@
 //! them to the run on `main`, which checks everything
 //! ([ADR 0045](../../docs/adr/0045-test-in-tiers.md)).
 //!
-//! The fuzz targets are built and run whenever a package is affected, and
-//! when ClusterFuzzLite's settings, `.clusterfuzzlite/`, change
+//! The fuzz targets are built and run for package changes other than agent
+//! instructions, and when ClusterFuzzLite's configuration changes
 //! ([ADR 0062](../../docs/adr/0062-fuzz-the-parsers-of-untrusted-text.md)).
 
 use std::{
@@ -108,6 +108,8 @@ pub enum Owner<'a> {
     Image,
     /// A file that only the fuzz targets' build reads.
     Fuzzing,
+    /// Instructions that only the tooling package checks.
+    Instructions(&'a str),
     /// A package's code.
     Code(&'a str),
     /// A package's tests, benchmarks, examples or fuzz targets.
@@ -128,8 +130,8 @@ pub struct Affected {
     pub image: bool,
     /// Whether the build on the minimum Rust version must be checked again.
     pub msrv: bool,
-    /// Whether the fuzz targets must be built and run again: a package is
-    /// affected, or a file that only their build reads changed.
+    /// Whether the fuzz targets must be built and run again: a package
+    /// changed beyond agent instructions, or a fuzzing input changed.
     pub fuzz: bool,
 }
 
@@ -203,7 +205,7 @@ pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
         .is_some_and(|name| AGENT_FILES.iter().any(|agent| name == *agent))
     {
         return match packages.iter().find(|package| package.name == TOOLING) {
-            Some(tooling) => Owner::Tests(&tooling.name),
+            Some(tooling) => Owner::Instructions(&tooling.name),
             None => Owner::Nothing,
         };
     }
@@ -252,12 +254,17 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
             Owner::Everything => return Affected::all(packages),
             Owner::Image => image = true,
             Owner::Fuzzing => fuzz = true,
+            Owner::Instructions(name) => {
+                tests.insert(name);
+            }
             Owner::Code(name) => {
                 code.insert(name);
+                fuzz = true;
                 dependencies |= path.file_name().is_some_and(|file| file == MANIFEST);
             }
             Owner::Tests(name) => {
                 tests.insert(name);
+                fuzz = true;
             }
             Owner::Nothing => {}
         }
@@ -271,7 +278,7 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
 
     Affected {
         everything: false,
-        fuzz: fuzz || !names.is_empty(),
+        fuzz,
         packages: names.into_iter().map(str::to_owned).collect(),
         image: image || dependencies,
         msrv: dependencies,
@@ -673,10 +680,15 @@ mod tests {
             ".github/AGENTS.md",
         ]);
         assert_eq!(names(&affected), ["xtask"]);
-        assert!(!affected.image);
+        assert!(!affected.image && !affected.msrv && !affected.fuzz);
 
-        let code = changing(&["server/src/AGENTS.rs"]);
+        let code = changing(&["server/AGENTS.md", "server/src/AGENTS.rs"]);
         assert_eq!(names(&code), ["server", "xtask"], "only those two names");
+        assert!(code.fuzz);
+
+        for path in ["server/tests/api/users.rs", ".clusterfuzzlite/build.sh"] {
+            assert!(changing(&["AGENTS.md", path]).fuzz, "{path}");
+        }
     }
 
     #[test]

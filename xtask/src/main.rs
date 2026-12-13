@@ -392,6 +392,7 @@ fn explain(packages: &[xtask::affected::Package], changed: &[std::path::PathBuf]
             Owner::Image => "the Docker image".to_owned(),
             Owner::Fuzzing => "the fuzz targets".to_owned(),
             Owner::Code(name) => name.to_owned(),
+            Owner::Instructions(name) => format!("{name}, instruction checks only"),
             Owner::Tests(name) => format!("{name}, its tests only"),
             Owner::Nothing => "no package".to_owned(),
         };

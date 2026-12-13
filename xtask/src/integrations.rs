@@ -1540,7 +1540,7 @@ pub fn select(
         // package, such as a service's settings, all of them.
         let reached: BTreeSet<&str> = match owner {
             Owner::Code(name) => affected::reached_from(packages, BTreeSet::from([name])),
-            Owner::Tests(name) => BTreeSet::from([name]),
+            Owner::Instructions(name) | Owner::Tests(name) => BTreeSet::from([name]),
             Owner::Everything | Owner::Image | Owner::Fuzzing | Owner::Nothing => packages
                 .iter()
                 .map(|package| package.name.as_str())
@@ -1559,7 +1559,8 @@ pub fn select(
             // test, and a file of tests that holds none, such as one of
             // helpers: every integration whose tests are built from it, of
             // those that follow code.
-            let helper = called.is_empty() && matches!(owner, Owner::Tests(_));
+            let helper =
+                called.is_empty() && matches!(owner, Owner::Instructions(_) | Owner::Tests(_));
             if matches!(owner, Owner::Code(_)) || helper {
                 called.extend(
                     reached
@@ -1605,7 +1606,9 @@ pub fn held_by(
 ) -> Result<BTreeMap<String, BTreeSet<&'static str>>, String> {
     let mut held: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
     for path in rust_files(root)? {
-        let (Owner::Code(name) | Owner::Tests(name)) = affected::owner(packages, &path) else {
+        let (Owner::Code(name) | Owner::Tests(name) | Owner::Instructions(name)) =
+            affected::owner(packages, &path)
+        else {
             continue;
         };
         // A file that git still tracks, but that is gone from the checkout.

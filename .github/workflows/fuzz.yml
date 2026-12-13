@@ -11,7 +11,8 @@ name: Nightly fuzzing
 #
 # A crash fails the run, and its input is an artifact of it, which anyone
 # can download from a public repository, as they can read the log. Handle it
-# as SECURITY.md says, and delete the run: `gh run delete <run id>`.
+# as SECURITY.md says: preserve the artifact privately before deleting
+# the run with `gh run delete <run id>`.
 on:
   schedule:
     # Batch fuzzing, then pruning, each in a run of its own: an artifact's
@@ -37,9 +38,6 @@ concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
-# Actions are pinned by commit (ADR 0030); they run images that their v1
-# tag names.
-
 jobs:
   batch:
     name: Batch fuzzing
@@ -49,21 +47,25 @@ jobs:
     permissions:
       contents: read # ClusterFuzzLite clones the repository with the token
       actions: read # to download the corpus that earlier runs kept
+    env:
+      # Runtime interface from ClusterFuzzLite v1 (884713a6c30a92e5e8544c39945cd7cb630abcd1).
+      CFL_PLATFORM: github
+      LOW_DISK_SPACE: 'True'
+      LANGUAGE: rust
+      SANITIZER: address
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Build the fuzz targets
-        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
-        with:
-          language: rust
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          sanitizer: address
+        uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-build-fuzzers:v1@sha256:c71f997e0399ad3cb205bcfbb112751cb3fba588567c3dceccc68fd697d6c2da
+        env:
+          BAD_BUILD_CHECK: 'true'
       - name: Run the fuzz targets
-        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
-        with:
-          language: rust
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          fuzz-seconds: 3600
-          mode: batch
-          sanitizer: address
+        uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-run-fuzzers:v1@sha256:431e9064aaa4681bdb85d8cb940646fddde0aa562d8a174f060c3b3cede5885b
+        env:
+          FUZZ_SECONDS: '3600'
+          MODE: batch
+          GIT_STORE_BRANCH: main
+          GIT_STORE_BRANCH_COVERAGE: gh-pages
 
   prune:
     name: Corpus pruning
@@ -73,18 +75,22 @@ jobs:
     permissions:
       contents: read # ClusterFuzzLite clones the repository with the token
       actions: read # to download the corpus that batch fuzzing kept
+    env:
+      # Runtime interface from ClusterFuzzLite v1 (884713a6c30a92e5e8544c39945cd7cb630abcd1).
+      CFL_PLATFORM: github
+      LOW_DISK_SPACE: 'True'
+      LANGUAGE: rust
+      SANITIZER: address
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Build the fuzz targets
-        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
-        with:
-          language: rust
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          sanitizer: address
+        uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-build-fuzzers:v1@sha256:c71f997e0399ad3cb205bcfbb112751cb3fba588567c3dceccc68fd697d6c2da
+        env:
+          BAD_BUILD_CHECK: 'true'
       - name: Prune the corpus
-        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
-        with:
-          language: rust
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          fuzz-seconds: 600
-          mode: prune
-          sanitizer: address
+        uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-run-fuzzers:v1@sha256:431e9064aaa4681bdb85d8cb940646fddde0aa562d8a174f060c3b3cede5885b
+        env:
+          FUZZ_SECONDS: '600'
+          MODE: prune
+          GIT_STORE_BRANCH: main
+          GIT_STORE_BRANCH_COVERAGE: gh-pages
