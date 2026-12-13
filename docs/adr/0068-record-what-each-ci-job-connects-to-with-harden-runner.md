@@ -26,7 +26,7 @@ In audit mode, the telemetry cannot be turned off: `disable-telemetry` takes eff
 
 ## Decision
 
-- **Every job that has steps starts with Harden-Runner, in audit mode**, in every workflow: 30 jobs in 10 workflows. The two jobs of `ci.yml` only call the other workflows, and have no steps of their own.
+- **Every job that has steps starts with Harden-Runner, in audit mode**, in every workflow: 31 jobs in 11 workflows. The three jobs of `ci.yml` only call the other workflows, and have no steps of their own.
 
   ```yaml
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
