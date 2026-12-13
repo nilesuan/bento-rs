@@ -15,20 +15,36 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 
 ## Commands
 
-Run them from the root.
+<!-- coderabbit-ai-generated:v1 -->
 
-| What | Command |
-| --- | --- |
-| Check the workflows' security, as CI does | `docker run --rm -v "$PWD":/repo -w /repo ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516 --min-severity low .` |
+<!-- coderabbit-ai-generated-section:v1:3ef5e141af8f82ffc21a5f6cb24c096636b12cff751ec1dcd8a8cbc05457ee10 -->
+
+To check the workflows' security as CI does, sign in with `gh auth login`, then run this from the repository root:
+
+```bash
+(
+  GH_TOKEN=$(gh auth token) &&
+  export GH_TOKEN &&
+  docker run --rm --env GH_TOKEN -v "$PWD":/repo -w /repo ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516 --min-severity low .
+)
+```
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Rules
 
 - **Never push a tag, or run the release workflow, unless the maintainer asks.** What it publishes is public, and its signature stays in Sigstore's public log for good. The `release tags` ruleset lets only an admin create, move or delete a tag that matches `v*` or `v*/**/*`. A run on anything but a version tag stops before it builds.
 - **Keep a signing key in the `release` environment's secrets alone**, never as a repository or organization secret, which a run on any branch can read and sign with. The release workflow publishes nothing while one is kept there. Never add a rule that lets a branch use the environment ([ADR 0057](../docs/adr/0057-keep-the-signing-key-to-version-tags.md)).
 - **Pin every action by commit**, with its version in a comment: `uses: actions/checkout@<sha> # v7.0.1`. `dtolnay/rust-toolchain` is the one exception, as the root's AGENTS.md says: it has branches, not versions, so it is named `@stable` in jobs that ship nothing, or by commit where a job needs one toolchain ([ADR 0030](../docs/adr/0030-pin-scan-and-sign-the-image.md)).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:84a7b598653750ba655e5e1bdf5d39ef06618cb7eb622b7aa86fd53e832565cf -->
+
 - **Give each token the least it needs.**
   - The workflow's token can only read (`permissions: contents: read`). A job that needs more asks for it in its own `permissions`.
-  - Every job checks out with `persist-credentials: false`, so that the token is not on disk while dependencies' build scripts run. Workflow security fails on a checkout that keeps it ([ADR 0059](../docs/adr/0059-check-the-workflows-security-with-zizmor.md)).
+  - Set `persist-credentials: false` on checkouts so the token is not on disk while dependencies' build scripts run. The checkout in [`workflows/claude.yml`](workflows/claude.yml) is the documented exception: it retains its read-only token ([ADR 0059](../docs/adr/0059-check-the-workflows-security-with-zizmor.md)).
+
+<!-- /coderabbit-ai-generated:v1 -->
 - **Give a new job of `commit.yml` or `pull-request.yml` a name that no other workflow's job has, and make it a required check** of the `main` ruleset, bound to GitHub Actions. The ruleset requires checks by name, and a skipped job counts as passed, so a job of the same name elsewhere could stand in for one that failed.
 - **Each `run:` script passes shellcheck**, which the Workflow lint job runs. Split a list of arguments into an array with `read -ra`, and quote each variable.
 - **Never put an event's text in `run:` with `${{ … }}`.** A title or a branch name becomes code there. Pass it through `env:`, and quote it. Never run a pull request's code from `pull_request_target`.

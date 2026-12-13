@@ -14,7 +14,13 @@ Projects copy the template rather than depend on it, so they receive no change b
 
 ### Changed
 
-- **No CI job keeps its token on disk** (#155): every checkout sets `persist-credentials: false`, so that dependencies' build scripts, which the lint and test jobs run, cannot read the token, which `actions/checkout` otherwise leaves in a file under `$RUNNER_TEMP` for the whole job. Before, only the jobs that build what ships did.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:19affeee1da4d142e1af835a73b79ce7baf1981191ae3391a83c3dda5c300cfb -->
+
+- **CI checkouts stop keeping tokens on disk** (#155): every checkout except the one in [`.github/workflows/claude.yml`](.github/workflows/claude.yml) sets `persist-credentials: false`. The Claude checkout retains its read-only token. In the other jobs, dependencies' build scripts, which the lint and test jobs run, cannot read the token, which `actions/checkout` otherwise leaves in a file under `$RUNNER_TEMP` for the whole job. Before, only the jobs that build what ships did.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - **A migration validates the check on policy names** (#135): `20261212024739_validate_policy_names_not_only_dots.sql` validates `policies_name_not_only_dots`, which 0.1.0 added `NOT VALID`, so that Postgres knows the rows written before it pass too. Postgres has checked every write since the check was added, so no write that passed before is refused, and the lock that validating takes lets reads and writes go on. A project made from an earlier commit copies that file into its `modules/access/infrastructure/migrations/`.
 
 ### Fixed
