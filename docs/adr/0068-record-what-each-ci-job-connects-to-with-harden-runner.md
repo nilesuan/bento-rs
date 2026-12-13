@@ -34,7 +34,7 @@ In audit mode, the telemetry cannot be turned off: `disable-telemetry` takes eff
           egress-policy: audit
   ```
 
-  It is the first step, so that it sees every step after it. A new job starts with it too, as [`.github/AGENTS.md`](../../.github/AGENTS.md) says, unless it is of a kind left out below: it releases, uploads to code scanning, is given a secret, picks the checks that run, or scans the workflows or the history for secrets.
+  It is the first step, so that it sees every step after it. A new job starts with it too, as [`.github/AGENTS.md`](../../.github/AGENTS.md) says, unless it is of a kind left out below: it releases, uploads to code scanning, is given a secret, picks the required checks that run, or scans the workflows or the history for secrets.
 - **It reports and fails no check for what it finds.** Each job's summary links to StepSecurity's report of its run, at `app.stepsecurity.io`: the connections of each step, and, once a few runs have built a baseline for the job, the ones outside it. The post step prints the agent's log in the job's log.
 - **No permission is added, and no other input is set**: no secure registry, which the free tier offers for JavaScript's package managers alone; no policy store, API key or OIDC token.
 - **It is pinned by commit, as every action is**, and Dependabot proposes its new commits, as it does for the others. The pin fixes the agent too, through the SHA-256 that the action holds.
@@ -42,7 +42,7 @@ In audit mode, the telemetry cannot be turned off: `disable-telemetry` takes eff
   - The release's three jobs. The image job publishes the image and signs it, with the signing key or an OIDC token ([ADR 0057](0057-keep-the-signing-key-to-version-tags.md)), and `docker/login-action` writes its token to disk. It publishes on the word of the other two, which check the commit and where the signing key is kept; a private repository on GitHub Free keeps its key as a repository secret, which reaches the second.
   - The two that upload to code scanning, with a token that can also dismiss a CodeQL alert that holds a merge: `rescan.yml`'s Released image, which logs in with `docker/login-action` too, and Scorecard's upload job.
   - Workflow security and Secrets, so that what zizmor and Betterleaks scan, and what they report, depends on no code but theirs and the checkout's.
-  - What changed and What the pull request changes, which pick the checks that run. A required check that they skip counts as passed, so a compromised agent in them could have ten required checks skipped at once.
+  - What changed and What the pull request changes, which pick the required checks that run. A required check that they skip counts as passed, so a compromised agent in them could have ten required checks skipped at once. DAST scope and the Claude review's check of whether a head needs a review keep it: no ruleset requires what they pick.
   - The two Claude jobs, `claude.yml`'s and `claude-code-review.yml`'s review, which are given the Claude OAuth token, a credential for an account outside GitHub. `claude.yml` is the maintainer's own again; the review workflow's check of whether a head needs a review keeps it.
 
   There, a record would cost more than it gives:
@@ -50,7 +50,7 @@ In audit mode, the telemetry cannot be turned off: `disable-telemetry` takes eff
   - The image job's first step stays the check that its attempt ran both checks, so that a stale attempt runs no other code.
   - Scorecard's upload job stays as [ADR 0060](0060-score-the-supply-chain-with-openssf-scorecard.md) made it: only GitHub's own actions hold its token.
   - The rescan's Advisories has it.
-  - The two that pick the checks build xtask, which the Migrations job builds again, with Harden-Runner, on `main` and whenever a package changes.
+  - The two that pick the required checks build xtask, which the Migrations job builds again, with Harden-Runner, on `main` and whenever a package changes.
 
   Every other job trusts the agent with its own result, as it trusts its pinned actions: a compromised agent could change that result. The maintainer accepted this on 2026-12-13, for the record that the agent gives.
 - **Block mode is left for later.** A job's allow list can be made from its baseline once that is stable, in a decision of its own.
