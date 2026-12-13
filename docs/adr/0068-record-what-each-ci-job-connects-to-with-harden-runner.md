@@ -44,7 +44,7 @@ In audit mode, the telemetry cannot be turned off: `disable-telemetry` takes eff
   - Workflow security and Secrets, so that what zizmor and Betterleaks scan, and what they report, depends on no code but theirs and the checkout's.
 
   There, a record would cost more than it gives:
-  - `ci.yml`'s Docker image job builds the same Dockerfile, with Harden-Runner, on the commit that a release publishes, and a release needs it to have passed.
+  - `ci.yml`'s Docker image job builds the same Dockerfile, with Harden-Runner, on the commit that a release publishes, and a release needs it to have passed. It reads no layer cache there, as a release reads none, so that it runs every step of the build, `cargo install cargo-auditable` included; a pull request's build still reads it.
   - The image job's first step stays the check that its attempt ran both checks, so that a stale attempt runs no other code.
   - Scorecard's upload job stays as [ADR 0060](0060-score-the-supply-chain-with-openssf-scorecard.md) made it: only GitHub's own actions hold its token.
   - The rescan's Advisories has it.
