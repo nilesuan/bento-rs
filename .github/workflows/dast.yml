@@ -158,6 +158,7 @@ jobs:
       # INTERNAL_SERVER_ERROR. Its own check, server_failure, and values for
       # the JSON scalar are in .github/dast/schemathesis_hooks.py.
       - name: Schemathesis
+        id: schemathesis
         if: github.event_name == 'pull_request'
         run: |
           docker run --rm --network host \
@@ -170,6 +171,34 @@ jobs:
             --checks server_failure \
             --max-examples 25 \
             --report junit,html --report-dir /out
+      - name: Summarize Schemathesis
+        if: ${{ !cancelled() && (steps.schemathesis.outcome == 'success' || steps.schemathesis.outcome == 'failure') }}
+        env:
+          SCAN_OUTCOME: ${{ steps.schemathesis.outcome }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          print("## Schemathesis\n")
+          print(f"Scan outcome: **{os.environ['SCAN_OUTCOME']}**.\n")
+          report = next(Path("dast/schemathesis").glob("junit-*.xml"), None)
+          if report is None:
+              print("No JUnit report was produced. See the scan log.")
+          else:
+              try:
+                  root = ElementTree.parse(report).getroot()
+                  tests, failures, errors, skipped = (
+                      int(root.attrib[key]) for key in ("tests", "failures", "errors", "skipped")
+                  )
+              except (OSError, ElementTree.ParseError, KeyError, ValueError):
+                  print("Could not read the JUnit totals. See the scan log and `dast` artifact.")
+              else:
+                  print(f"Tests: {tests} · Failures: {failures} · Errors: {errors} · Skipped: {skipped}.\n")
+                  print("See the `dast` artifact for the full reports.")
+          PY
+
       # Reports what it finds. What the threat model accepts is marked so, by
       # its title, beside the record that accepts it:
       # - KI-17, decided on 2026-12-11: introspection, field suggestions and
