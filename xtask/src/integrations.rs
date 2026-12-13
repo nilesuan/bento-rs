@@ -1541,7 +1541,7 @@ pub fn select(
         let reached: BTreeSet<&str> = match owner {
             Owner::Code(name) => affected::reached_from(packages, BTreeSet::from([name])),
             Owner::Tests(name) => BTreeSet::from([name]),
-            Owner::Everything | Owner::Image | Owner::Nothing => packages
+            Owner::Everything | Owner::Image | Owner::Fuzzing | Owner::Nothing => packages
                 .iter()
                 .map(|package| package.name.as_str())
                 .collect(),

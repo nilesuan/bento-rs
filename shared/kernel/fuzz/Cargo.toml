@@ -1,0 +1,37 @@
+# Fuzz targets for the kernel's parsers of what clients send (ADR 0062).
+#
+# A workspace of its own, outside the root one: cargo-fuzz builds it on
+# nightly, with a sanitizer, and .clusterfuzzlite/build.sh builds it with
+# the root's Cargo.lock. How to run a target: docs/testing.md#fuzzing.
+[package]
+name = "kernel-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+kernel = { path = ".." }
+# Not in the root's Cargo.lock, so pinned here, and bumped by hand.
+libfuzzer-sys = "=0.4.13"
+arbitrary = "=1.5.0"
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "kernel_cursor"
+path = "fuzz_targets/kernel_cursor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kernel_timestamp"
+path = "fuzz_targets/kernel_timestamp.rs"
+test = false
+doc = false
+bench = false

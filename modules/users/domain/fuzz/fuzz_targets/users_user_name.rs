@@ -1,0 +1,22 @@
+//! A user's display name, as a client sends it.
+#![no_main]
+
+use libfuzzer_sys::fuzz_target;
+use users_domain::UserName;
+
+fuzz_target!(|data: &[u8]| {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return;
+    };
+    let Ok(name) = UserName::parse(text) else {
+        return;
+    };
+    // What `UserName` promises: trimmed, 1 to 100 characters, with no
+    // control character, line breaks included.
+    let value = name.as_str();
+    assert_eq!(value, text.trim());
+    assert!((1..=UserName::MAX_CHARS).contains(&value.chars().count()));
+    assert!(!value.chars().any(char::is_control), "{value:?}");
+    // The Postgres adapter reads a stored name back with `parse`.
+    assert_eq!(UserName::parse(value).ok(), Some(name.clone()));
+});

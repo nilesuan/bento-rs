@@ -1,0 +1,15 @@
+# What the fuzz targets' build leaves out of the repository (ADR 0062).
+# Docker reads this file in place of the root's .dockerignore, which is the
+# image's, because it is named after the Dockerfile beside it: the fuzz
+# build reads nothing outside .clusterfuzzlite/ but the packages and the
+# workspace's files.
+.git
+.env
+target
+# The Dockerfile names the toolchain.
+rust-toolchain.toml
+# What running a target locally leaves in its crate's fuzz/ directory.
+**/fuzz/target
+**/fuzz/corpus
+**/fuzz/artifacts
+**/fuzz/coverage

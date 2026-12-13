@@ -1,0 +1,90 @@
+name: Nightly fuzzing
+
+# The fuzz targets of the parsers of untrusted text, for longer than a pull
+# request gives them (ADR 0062). Each night, ClusterFuzzLite builds them from
+# .clusterfuzzlite/ and runs them in batch mode, for an hour shared by the
+# targets: each starts from the corpus that the runs before kept, and keeps
+# the inputs that reach new code. Later the same night, it prunes the corpus
+# of the inputs that reach nothing the others do not. The corpus is kept as
+# the artifacts of these runs, and a pull request's Fuzzing job starts from
+# it (pull-request.yml).
+#
+# A crash fails the run, and its input is an artifact of it, which anyone
+# can download from a public repository, as they can read the log. Handle it
+# as SECURITY.md says, and delete the run: `gh run delete <run id>`.
+on:
+  schedule:
+    # Batch fuzzing, then pruning, each in a run of its own: an artifact's
+    # name must be unique in its run, and both keep the corpus under the
+    # same names.
+    - cron: "17 3 * * *"
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Fuzz to grow the corpus (batch), or prune it (prune).
+        type: choice
+        options: [batch, prune]
+        default: batch
+
+# Every job reads the code and nothing more; those below also read the
+# corpus.
+permissions:
+  contents: read
+
+# One run at a time, so that pruning starts from what fuzzing kept.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+# Actions are pinned by commit (ADR 0030); they run images that their v1
+# tag names.
+
+jobs:
+  batch:
+    name: Batch fuzzing
+    if: github.event.schedule == '17 3 * * *' || inputs.mode == 'batch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read # ClusterFuzzLite clones the repository with the token
+      actions: read # to download the corpus that earlier runs kept
+    steps:
+      - name: Build the fuzz targets
+        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: rust
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          sanitizer: address
+      - name: Run the fuzz targets
+        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: rust
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          fuzz-seconds: 3600
+          mode: batch
+          sanitizer: address
+
+  prune:
+    name: Corpus pruning
+    if: github.event.schedule == '17 6 * * *' || inputs.mode == 'prune'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read # ClusterFuzzLite clones the repository with the token
+      actions: read # to download the corpus that batch fuzzing kept
+    steps:
+      - name: Build the fuzz targets
+        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: rust
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          sanitizer: address
+      - name: Prune the corpus
+        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: rust
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          fuzz-seconds: 600
+          mode: prune
+          sanitizer: address

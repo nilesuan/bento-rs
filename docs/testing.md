@@ -44,8 +44,9 @@ CI checks in three tiers, one workflow each, and each checks only what a change 
 | Workflow | Runs on | Checks |
 | --- | --- | --- |
 | [Commit](../.github/workflows/commit.yml) | Each push to a branch other than `main` | What changed; Format and lint; Tests without services; Migrations; Unused dependencies; Dependencies; Workflow lint; Workflow security; Doc warnings |
-| [Pull request](../.github/workflows/pull-request.yml) | Each pull request | What the pull request changes; Integration tests; Minimum Rust version; Docker image |
-| [CI](../.github/workflows/ci.yml) | Each push to `main`, and Run workflow (Actions, then CI) on any branch | Commit, Secrets and Pull request, on everything: every package, every service and every test, the minimum Rust version and the image |
+| [Pull request](../.github/workflows/pull-request.yml) | Each pull request | What the pull request changes; Integration tests; Minimum Rust version; Docker image; Fuzzing |
+| [CI](../.github/workflows/ci.yml) | Each push to `main`, and Run workflow (Actions, then CI) on any branch | Commit, Secrets and Pull request, on everything: every package, every service and every test, the minimum Rust version, the image and the fuzz targets |
+| [Nightly fuzzing](../.github/workflows/fuzz.yml) | Each night, and Run workflow | Batch fuzzing, for an hour, at 03:17Z; Corpus pruning, at 06:17Z ([fuzzing](#fuzzing)) |
 
 On the same pushes as Commit, [Secrets](../.github/workflows/secrets.yml) scans every commit of the history for secrets, with Betterleaks, in a workflow of its own: a push stops the Commit run of the push before it, but never a scan ([ADR 0061](adr/0061-scan-every-commit-for-secrets-with-betterleaks.md)).
 
@@ -73,6 +74,8 @@ Each push checks what its branch has changed since it left `main`, so the checks
 | A use case, such as `modules/users/application/src/` | The same | None: no test that needs a service is built from it | Skipped |
 | An adapter named after its integration, such as `modules/jobs/infrastructure/src/rabbitmq.rs`, or a module's migrations | The same | That integration alone, in the crates the change reaches: RabbitMQ's tests in `jobs-infrastructure` | Skipped |
 | A crate's tests, such as `modules/users/infrastructure/tests/` | That crate and `xtask` | The integrations whose ignore reasons those files hold. A file that holds none, such as a helper, calls for its crate's, and for those of each test binary that declares it: the binary's, for a helper of its tests | Skipped |
+| A crate's fuzz targets, such as `modules/users/domain/fuzz/` | That crate and `xtask` | As for its tests | Skipped |
+| ClusterFuzzLite's settings, `.clusterfuzzlite/` | Nothing | None | Skipped |
 | A crate's `Cargo.toml` | As for its code | As for its code | Checked |
 | A shared crate, such as `shared/kernel/` | Every crate built from it, `server` and `xtask` | The integrations whose tests are built from it, which for `kernel` is every adapter's. A file that an integration lists calls for it alone: `shared/platform/src/cache.rs` for Redis's | Skipped |
 | `server`'s code, but its bridges | `server` and `xtask` | The binary | Skipped |
@@ -100,6 +103,39 @@ To run them as a pull request does:
 As a pull request does, they stop if a service does not start, make every run when there are several, and fail if any run fails.
 
 Each package runs the tests of the integrations that the change calls for there. When a change calls for RabbitMQ's tests in `jobs-infrastructure` and Postgres's in `users-infrastructure`, a run with both filters would also run the Postgres tests of `jobs-infrastructure`, which the change does not call for, so each package gets a run of its own.
+
+**Fuzzing.** A pull request fuzzes for five minutes whenever a package is affected or `.clusterfuzzlite/` changes, which `cargo xtask affected --github` prints as `fuzz=true` ([below](#fuzzing)).
+
+## Fuzzing
+
+The parsers of untrusted text have fuzz targets ([ADR 0062](adr/0062-fuzz-the-parsers-of-untrusted-text.md)): cursors and times in the kernel, and the domains' file names, content types, blob keys, email addresses, subjects, user names and policy documents. Each crate's are in a cargo-fuzz project beside it, `shared/kernel/fuzz/` or `modules/<module>/domain/fuzz/`, a workspace of its own. Each target checks what its type promises, and that a value parses back as itself.
+
+ClusterFuzzLite builds them from [`.clusterfuzzlite/`](../.clusterfuzzlite/), with AddressSanitizer, and runs them for five minutes, shared by the targets, on each pull request that can affect a package, and for an hour each night, then prunes the corpus that it keeps as the nightly runs' artifacts ([`fuzz.yml`](../.github/workflows/fuzz.yml)).
+
+To build and run them as CI does, in Docker, which emulates amd64 on Apple silicon:
+
+```sh
+out=$(mktemp -d)
+docker build --platform linux/amd64 -t bento-fuzz -f .clusterfuzzlite/Dockerfile .
+docker run --rm --platform linux/amd64 --privileged -e FUZZING_LANGUAGE=rust \
+  -v "$out":/out bento-fuzz compile                 # every target, into $out
+mkdir -p "$out/corpus"
+docker run --rm --platform linux/amd64 -v "$out":/out bento-fuzz \
+  /out/users_email -max_total_time=60 /out/corpus  # one target, for a minute
+```
+
+Or, with rustup's nightly and `cargo install cargo-fuzz`, from the crate, with the root's `Cargo.lock`, as CI builds it:
+
+```sh
+cp Cargo.lock modules/users/domain/fuzz/
+cd modules/users/domain && cargo +nightly fuzz run users_email -- -max_total_time=60
+```
+
+libFuzzer keeps the inputs that reach new code in the first directory it is given: give the corpus first, and seeds after it. A target's dictionary is the `.dict` named after it, in its project, and `build.sh` gives the policy document's target the built-in policies as seeds.
+
+A new target is a file in the project's `fuzz_targets/`, named after its crate and what it parses, such as `users_email.rs`, with its `[[bin]]` in the project's `Cargo.toml`. `build.sh` builds every one it finds, in a `fuzz/` beside a crate of `shared/` or of a module.
+
+A crash leaves its input in `fuzz/artifacts/`, which git ignores, or in the run's artifacts on CI. Treat it as a vulnerability: never put the input or the stack trace in an issue, a pull request or a commit, delete the CI run, and follow [SECURITY.md](../SECURITY.md).
 
 ## Writing tests
 
