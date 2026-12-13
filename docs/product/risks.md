@@ -22,10 +22,6 @@ The template's risk appetite is the maintainer's. They may accept a residual ris
 
 ## Risks
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:6445b4869ed1b0e3684b5702256a111a973f2e59593a3b378cb986ba5110de68 -->
-
 | ID | Cause and possible event | Consequence | Likelihood and impact | Evidence | Mitigation or contingency | Owner | Review date | State |
 |---|---|---|---|---|---|---|---|---|
 | RISK-01 | A defect, or a security defect, ships in a release and is copied into projects | Projects made earlier keep it, since no update path reaches them | Medium, High | [ASM-08](assumptions.md) | Fixes are listed in the [changelog](../../CHANGELOG.md) with what to port. [SECURITY.md](../../SECURITY.md) takes private reports. An update path is on the [roadmap](roadmap.md) | Maintainer | 0.1.0 release | Open |
@@ -42,8 +38,6 @@ The template's risk appetite is the maintainer's. They may accept a residual ris
 | RISK-13 | A deployment rolls back, or runs two versions at once ([KI-14](known-issues.md)) | Built-in roles and policies change under the newer version, which then refuses to start; jobs die | Medium, Medium | The startup and claim code | Roll forward; document it in the [runbook](runbook.md); make startup leave unknown built-ins alone (#32). Decided on 2026-12-05: fix the rest before 0.1.0, in a pull request of its own ([KI-14](known-issues.md)); done in #36 ([ADR 0040](../adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)) | Maintainer | Before 0.1.0 | Closed by #36, on 2026-12-06, for releases that both have it: a release from before #36 still behaves as before, and a rollback no longer withdraws what a newer release's built-ins allow ([KI-14](known-issues.md)) |
 | RISK-11 | The image's base gets no more updates: distroless no longer updates `cc-debian12`, and Debian 12 has left regular support | Images built from the template, and the projects that copy it, carry system libraries without security fixes | High, High | [Known issues](known-issues.md), KI-01 | Build on Debian 13 before 0.1.0, and check the base images' support at each release ([maintenance plan](maintenance-plan.md#supportability-and-end-of-life)) | Maintainer | Before 0.1.0 | Closed by #18 |
 | RISK-14 | A project that signs its images with a key keeps it as a repository or organization secret, which a run on any branch can read, or a run on a branch publishes a signed image | Whoever can push a branch signs any image as a release would, annotated `ref=refs/tags/v0.1.0`, which the documented check accepts, or copies the key: a key signature proves only that someone with write access signed | Low, High, for a project that signs with a key | Inferred from GitHub's documentation of secrets and environments, not tried as an attack (issue #111). On 2026-12-11, a probe on a throwaway branch had GitHub refuse its two jobs that named the `release` environment, one with `deployment: false`, while a job that named none ran, and failed `key-scope`'s check once a dummy repository secret `COSIGN_PRIVATE_KEY` was set (#126) | Since #126 ([ADR 0057](../adr/0057-keep-the-signing-key-to-version-tags.md)): the `image` job runs in the `release` environment, which only `v*` tags may use, and a key lives in its secrets alone; `key-scope` stops the release while one is a repository or organization secret; `checked` stops a run on any ref but a version tag; the documented keyless check ends at the tag's name. A private repository on GitHub Free has no environment secrets, and accepts the risk with `COSIGN_KEY_IN_REPOSITORY` | Maintainer; the project | Each release | Closed by #126, for a repository whose key lives in the environment alone. Open for one that sets `COSIGN_KEY_IN_REPOSITORY` |
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ## Dependencies
 
@@ -81,10 +75,6 @@ No risk has been accepted. RISK-03 was treated rather than accepted, as decided 
 
 ## Actions
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:c76a91f063b7b99175de671a98773584a700cb28fa7127ebc174bd629f0b4d0d -->
-
 | Action | Risk or dependency | Owner | Due | Closure evidence |
 |---|---|---|---|---|
 | Build the image on Debian 13, in a pull request of its own | RISK-11 | Maintainer | Before 0.1.0 | Done on 2026-12-05 in #18, with CI's image job passing |
@@ -99,8 +89,6 @@ No risk has been accepted. RISK-03 was treated rather than accepted, as decided 
 | Require Dependencies on `main` | RISK-05, RISK-09 | Maintainer | Once the job has passed on `main` | Done on 2026-12-09: the job passed on `main` in run [48316321753](https://github.com/nilesuan/bento-rs/actions/runs/48316321753), on `805e734`, and the `main` ruleset requires it from then on |
 | Keep the signing key to version tags (issue #111) | RISK-14 | Maintainer | Before 0.1.0 | Done on 2026-12-11 in #126: `release.yml` stops on any ref but a version tag, and its `image` job runs in the `release` environment, created on 2026-12-09, whose one rule lets only `v*` tags use it ([ADR 0057](../adr/0057-keep-the-signing-key-to-version-tags.md)) |
 | Decide whether the template ships rate limiting and CORS | RISK-03 | Maintainer | Before the first project faces the internet | Decided on 2026-12-05: it ships both. Done on 2026-12-06 in #42 ([ADR 0038](../adr/0038-limit-attempts.md)) and #41, with tests |
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ## Cybersecurity risk and response dependencies
 
