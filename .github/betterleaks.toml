@@ -11,16 +11,20 @@ useDefault = true
 
 # The development services' credentials, `bento`, in docker-compose.yml,
 # .env.example and the commands that test against them, and the placeholders
-# that docs and tests write in a URL's password.
+# that docs and tests write in a URL's password. `b[e]nto` matches the
+# template's own credentials: `cargo xtask rename` rewrites the plain value
+# beside it to a project's name, and leaves this one, which a project made
+# from the template still needs for the template's first commit.
 [[allowlists]]
 description = "Development credentials and placeholders in URLs"
 targetRules = ["generic-credential-uri"]
-regexes = ['''^(?:bento|hunter2|password|re_s3cr3t|secret|token)$''']
+regexes = ['''^(?:bento|b[e]nto|hunter2|password|re_s3cr3t|secret|token)$''']
 
 # The passwords that tests and the README's example send, the development
 # database's, and what the rule reads as a password in the GraphQL schema
-# (`password: String!`) and in docs/conventions.md (a type's name).
+# (`password: String!`) and in docs/conventions.md (a type's name), with
+# `b[e]nto` for the reason above.
 [[allowlists]]
 description = "Example passwords, and words read as passwords"
 targetRules = ["generic-password"]
-regexes = ['''^(?:a brand new passphrase|a wrong guess|bento|correct horse battery staple|short|EmailMessage|String!)$''']
+regexes = ['''^(?:a brand new passphrase|a wrong guess|bento|b[e]nto|correct horse battery staple|short|EmailMessage|String!)$''']

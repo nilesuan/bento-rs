@@ -49,4 +49,4 @@ On 2026-12-13, it read this repository's 256 commits with those rules, in under 
 - **The command of `.github/AGENTS.md` and the hook mount the clone read-only**, and hand the container no token: Betterleaks only reads the history.
 - **The scan reads only commits.** A secret kept out of the repository, in `.env`, which git ignores, or in a CI variable, is the project's to guard ([threat model](../product/threat-model.md)).
 - **A pull request from a fork gets the scan only once its commits are pushed to a branch here**, as for every Commit check ([ADR 0045](0045-test-in-tiers.md)).
-- **A project made from the template gets the job and its settings.** It adds Secrets to its required checks, and replaces the allowed values when its development credentials or examples change.
+- **A project made from the template gets the job and its settings.** It adds Secrets to its required checks, and replaces the allowed values when its development credentials or examples change, but keeps `b[e]nto`: its first commit is the template's, which holds the template's credentials, and `cargo xtask rename` leaves that value.
