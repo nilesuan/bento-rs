@@ -128,9 +128,14 @@ jobs:
           # gh prints, says to upgrade: that answer alone means that no
           # ruleset requires a check. Any other failure fails the step, and
           # gh has printed why.
-          if ! rules=$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/$DEFAULT_BRANCH"); then
-            message=$(jq -r '.message? // empty' <<< "$rules" 2> /dev/null || true)
-            if [ "$PRIVATE" != true ] || [[ $message != 'Upgrade to GitHub '*' to enable this feature.' ]]; then
+          if response=$(gh api --include "repos/$GITHUB_REPOSITORY/rules/branches/$DEFAULT_BRANCH"); then
+            rules=${response#*$'\r\n\r\n'}
+          else
+            status=${response%%$'\n'*}
+            body=${response#*$'\r\n\r\n'}
+            if [ "$PRIVATE" != true ] || ! [[ $status =~ ^HTTP/[0-9.]+\ 403(\ |$) ]] ||
+              ! jq -e '.message == "Upgrade to GitHub Pro or make this repository public to enable this feature."' \
+                <<< "$body" > /dev/null 2>&1; then
               exit 1
             fi
             echo "This private repository's plan gives it no rulesets"
