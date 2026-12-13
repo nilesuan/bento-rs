@@ -5,3 +5,6 @@
 .DS_Store
 # Personal notes, never committed.
 /SCRATCH.md
+# What cargo-mutants reads and writes in a run of docs/testing.md's command.
+/mutants.diff
+/mutants.out*

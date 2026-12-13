@@ -19,6 +19,7 @@
   - the Rust toolchain: the minimum, 1.94.1, and CI's stable;
   - the CI workflows, [`commit.yml`](../../.github/workflows/commit.yml), [`secrets.yml`](../../.github/workflows/secrets.yml), [`pull-request.yml`](../../.github/workflows/pull-request.yml) and [`ci.yml`](../../.github/workflows/ci.yml), and the actions and tools they use: cargo-machete, actionlint, zizmor and ast-grep, whose versions are written in `commit.yml`, ast-grep's, with its SHA-256, also in the command of [`.github/AGENTS.md`](../../.github/AGENTS.md#commands), and Betterleaks, whose version is written in `secrets.yml` and in the hook of [CONTRIBUTING.md](../../CONTRIBUTING.md#keep-secrets-out-of-commits);
   - the [Scorecard workflow](../../.github/workflows/scorecard.yml), and the actions it uses;
+  - the [Mutants workflow](../../.github/workflows/mutants.yml), and the actions and the tool it uses: cargo-mutants, whose version is written there and in the commands of [testing](../testing.md#commands);
   - the [Dockerfile](../../Dockerfile)'s base images;
   - the service images in [docker-compose.yml](../../docker-compose.yml) and CI;
   - the documentation;
