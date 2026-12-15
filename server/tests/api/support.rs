@@ -33,8 +33,9 @@ pub const PASSWORD: &str = "correct horse battery staple";
 pub const CLIENT_IP_HEADER: &str = "x-forwarded-for";
 
 /// The largest upload the test app accepts, kept small so that a test can
-/// go over it cheaply.
-pub const MAX_UPLOAD_BYTES: usize = 64 * 1024;
+/// go over it cheaply, but over the limit for other bodies, 64 KiB, which
+/// must not apply to uploads.
+pub const MAX_UPLOAD_BYTES: usize = 128 * 1024;
 
 /// The app, driven in-process through `tower::ServiceExt::oneshot`.
 pub struct TestApp {

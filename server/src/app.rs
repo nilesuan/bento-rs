@@ -4,7 +4,7 @@ use async_graphql::http::GraphiQLSource;
 use async_graphql_axum::GraphQLResponse;
 use axum::{
     Router,
-    extract::{Request, State},
+    extract::{DefaultBodyLimit, Request, State},
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -27,6 +27,15 @@ use crate::{
     graphql::read_operations,
     observability::{self, HttpMetrics},
 };
+
+/// The largest body a route reads, in bytes, but uploads, which take up to
+/// `FILES_MAX_BYTES`. A route reads and parses its body before the use case
+/// checks who is calling, and parsing JSON or GraphQL can take up to 110
+/// times a body's size in memory: with axum's own limit, 2 MB, three
+/// requests at once could exhaust 512 MiB. The largest of the template's own
+/// inputs, a feature's rollout to 1,000 users, is about 40 KB. Raise it when
+/// one of yours needs more.
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
 
 /// Everything the HTTP layer needs.
 pub struct App {
@@ -57,7 +66,9 @@ impl App {
     /// through [`auth::resolve_actor`], which turns its access token and
     /// address into the caller that use cases check. With origins to allow,
     /// [`cors`] answers browsers' preflight requests before that, so they
-    /// need no token.
+    /// need no token. A route reads a body of up to [`MAX_BODY_BYTES`], and
+    /// the upload route up to `max_upload_bytes`; a larger one gets 413
+    /// `request.too_large` unread.
     ///
     /// Problem details (`application/problem+json`) cover
     /// errors from use cases and extractors, and HTTP errors such as an
@@ -88,6 +99,9 @@ impl App {
             .fallback(unknown_route)
             // After every route: it applies to the routes there are.
             .method_not_allowed_fallback(method_not_allowed)
+            // Every route, but the upload route, which sets its own limit
+            // closer to its handler, where it applies instead.
+            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .layer(middleware::from_fn_with_state(
                 Auth {
                     authenticate: self.modules.identity.authenticate.clone(),
@@ -209,7 +223,7 @@ fn cors(origins: Vec<HeaderValue>) -> Option<CorsLayer> {
 /// Runs GraphQL operations as the caller, which resolvers read with
 /// `web::graphql_actor`.
 ///
-/// The body is read up to axum's default limit, 2 MB, and holds at most
+/// The body is read up to [`MAX_BODY_BYTES`], and holds at most
 /// `graphql::MAX_BATCH` operations, which `graphql::read_operations`
 /// measures before async-graphql checks them. Past a limit, and when it is
 /// not a GraphQL request, the caller gets a problem response, as over REST.
