@@ -43,7 +43,10 @@ impl OrdersQuery {
 
     /// A customer's orders, newest first, a page at a time: yours when
     /// `customerId` is left out. Another customer's orders need a policy
-    /// that allows `orders:ListOrders` for them. Pages hold the `first`
+    /// that allows `orders:ListOrders` for them. A page also needs
+    /// `orders:ListOrders` and `orders:GetOrder` for each order on it, with
+    /// the order's facts: a page that holds an order the caller may not
+    /// read is refused whole, with `FORBIDDEN`. Pages hold the `first`
     /// orders (20, at most 100), older than the order `after` names, or the
     /// `last` ones, newer than the order `before` names.
     async fn orders(

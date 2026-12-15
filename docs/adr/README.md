@@ -39,7 +39,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0016](0016-email-providers.md) | Send email through a provider's HTTP API, or over SMTP | accepted; amended by 0048 |
 | [0017](0017-observability.md) | Record with `tracing`, export over OpenTelemetry, and report errors to Sentry | accepted |
 | [0018](0018-keyset-pagination.md) | Page lists by keyset, with opaque cursors | accepted |
-| [0019](0019-background-jobs.md) | Run background jobs from a queue behind a port, with retries and dead jobs | accepted; narrowed by 0020, amended by 0039 and 0040 |
+| [0019](0019-background-jobs.md) | Run background jobs from a queue behind a port, with retries and dead jobs | accepted; narrowed by 0020, amended by 0039, 0040 and 0071 |
 | [0020](0020-jobs-on-sqs.md) | Let jobs wait in SQS, and have every queue promise only what all of them keep | accepted; amended by 0040 |
 | [0021](0021-jobs-on-rabbitmq.md) | Let jobs wait in RabbitMQ 4.4 or later, in a quorum queue | accepted |
 | [0022](0022-check-what-a-change-affects.md) | Check only what a change can affect | accepted; amended by 0045 |
@@ -91,3 +91,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0068](0068-record-what-each-ci-job-connects-to-with-harden-runner.md) | Record what each CI job connects to, with Harden-Runner | accepted; amended by 0070 |
 | [0069](0069-report-the-mutants-no-test-catches.md) | Report the mutants that no test catches, on each pull request, with cargo-mutants | accepted |
 | [0070](0070-leave-harden-runner-out-of-the-jobs-that-can-ask-for-an-oidc-token.md) | Leave Harden-Runner out of the jobs that can ask for an OIDC token | accepted |
+| [0071](0071-ask-about-each-item-a-list-returns.md) | Ask about each item a list returns, and refuse the page when one is refused | accepted |

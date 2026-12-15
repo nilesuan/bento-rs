@@ -36,8 +36,18 @@ pub fn file(id: FileId) -> String {
 /// A request to perform `action` on `file`, with its facts: owner, media
 /// type and size.
 pub fn on_file(action: Action, file: &File) -> AccessRequest {
-    action
-        .on(self::file(file.id()))
+    with_facts(action.on(self::file(file.id())), file)
+}
+
+/// A request to perform `action` on every file, [`ALL_FILES`], with the
+/// facts of `file`: what a list asks about each file on its page
+/// (ADR 0071). It names no file, so that a refusal names none either.
+pub fn on_listed_file(action: Action, file: &File) -> AccessRequest {
+    with_facts(action.on(ALL_FILES), file)
+}
+
+fn with_facts(request: AccessRequest, file: &File) -> AccessRequest {
+    request
         .with(OWNER_ID, file.owner_id().as_uuid())
         .with(CONTENT_TYPE, file.content_type().essence())
         .with(SIZE, file.size_bytes())
@@ -95,5 +105,9 @@ mod tests {
             Some(&["text/plain".to_owned()][..])
         );
         assert_eq!(request.values(SIZE), Some(&["42".to_owned()][..]));
+
+        let listed = on_listed_file(DELETE_FILE, &file);
+        assert_eq!(listed.resource(), ALL_FILES, "it names no file");
+        assert_eq!(listed.context(), request.context(), "the same facts");
     }
 }

@@ -187,6 +187,26 @@ pub trait Authorizer: Send + Sync {
         }
     }
 
+    /// Succeeds if `actor` may make every one of `requests`. Otherwise it
+    /// fails as [`authorize`](Self::authorize) does, for the first that is
+    /// refused, and asks nothing after it. Asking about none succeeds.
+    ///
+    /// A list asks it about each item on the page it read, before returning
+    /// the page (ADR 0071). This default asks about each in turn; an
+    /// implementation that reads what it decides from, such as the caller's
+    /// policies, may read it once for them all, and must decide each request
+    /// as [`authorize`](Self::authorize) would.
+    async fn authorize_each(
+        &self,
+        actor: &Actor,
+        requests: &[AccessRequest],
+    ) -> Result<(), AppError> {
+        for request in requests {
+            self.authorize(actor, request).await?;
+        }
+        Ok(())
+    }
+
     /// Like [`authorize`](Self::authorize), but a signed-in caller who is
     /// denied gets `hidden` instead of a 403. Pass the resource's not-found
     /// error, so that nobody can tell other people's data from missing data.
@@ -425,6 +445,79 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    /// Allows reading orders and nothing else, and records what it is asked.
+    #[derive(Default)]
+    struct Recording(std::sync::Mutex<Vec<AccessRequest>>);
+
+    impl Recording {
+        fn asked(&self) -> Vec<AccessRequest> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    #[async_trait]
+    impl Authorizer for Recording {
+        async fn decide(
+            &self,
+            actor: &Actor,
+            request: &AccessRequest,
+        ) -> Result<Decision, AppError> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(request.clone());
+            ReadOnly.decide(actor, request).await
+        }
+    }
+
+    #[tokio::test]
+    async fn each_request_is_asked_in_turn_until_one_is_refused() {
+        let read = |customer: &str| {
+            GET_ORDER
+                .on("urn:bento::orders:order/*")
+                .with(CUSTOMER_ID, customer)
+        };
+        let cancel = CANCEL_ORDER.on("urn:bento::orders:order/*");
+        let user = Actor::user(Uuid::now_v7());
+
+        let reads = Recording::default();
+        reads
+            .authorize_each(&user, &[read("a"), read("b")])
+            .await
+            .unwrap();
+        assert_eq!(reads.asked(), [read("a"), read("b")]);
+
+        let refused = Recording::default();
+        let err = refused
+            .authorize_each(&user, &[read("a"), cancel.clone(), read("b")])
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "authorization.denied");
+        assert!(
+            err.message()
+                .contains("orders:CancelOrder on urn:bento::orders:order/*"),
+            "it names the refused request: {}",
+            err.message()
+        );
+        assert_eq!(
+            refused.asked(),
+            [read("a"), cancel.clone()],
+            "nothing after it"
+        );
+
+        let anonymous = ReadOnly
+            .authorize_each(&Actor::anonymous(), &[cancel])
+            .await
+            .unwrap_err();
+        assert_eq!(anonymous.code(), "authentication.required");
+        let none = Recording::default();
+        none.authorize_each(&user, &[]).await.unwrap();
+        assert!(none.asked().is_empty());
     }
 
     #[tokio::test]

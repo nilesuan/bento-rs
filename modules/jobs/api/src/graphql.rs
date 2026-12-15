@@ -21,6 +21,10 @@ impl JobsQuery {
 impl JobsQuery {
     /// Jobs that died, newest first, a page at a time: all of them, or those
     /// of one `kind`, such as `files:DeleteContent` (`jobs:ListDeadJobs`).
+    /// A page also needs `jobs:ListDeadJobs` and `jobs:GetDeadJob` for each
+    /// kind on it, since it shows each job's payload and error: a page that
+    /// holds a kind the caller may not read is refused whole, with
+    /// `FORBIDDEN`, and the kinds it may read are listed one at a time.
     /// Pages hold the `first` dead jobs (20, at most 100), older than the
     /// one `after` names, or the `last` ones, newer than the one `before`
     /// names.

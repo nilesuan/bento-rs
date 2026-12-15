@@ -34,8 +34,18 @@ pub fn order(id: OrderId) -> String {
 /// A request to perform `action` on `order`, with its facts: customer,
 /// status and total.
 pub fn on_order(action: Action, order: &Order) -> AccessRequest {
-    action
-        .on(self::order(order.id()))
+    with_facts(action.on(self::order(order.id())), order)
+}
+
+/// A request to perform `action` on every order, [`ALL_ORDERS`], with the
+/// facts of `order`: what a list asks about each order on its page
+/// (ADR 0071). It names no order, so that a refusal names none either.
+pub fn on_listed_order(action: Action, order: &Order) -> AccessRequest {
+    with_facts(action.on(ALL_ORDERS), order)
+}
+
+fn with_facts(request: AccessRequest, order: &Order) -> AccessRequest {
+    request
         .with(CUSTOMER_ID, order.customer_id().as_uuid())
         .with(STATUS, status(order.status()))
         .with(TOTAL_CENTS, order.total_cents())
@@ -105,5 +115,9 @@ mod tests {
         );
         assert_eq!(request.values(STATUS), Some(&["PLACED".to_owned()][..]));
         assert_eq!(request.values(TOTAL_CENTS), Some(&["4200".to_owned()][..]));
+
+        let listed = on_listed_order(CANCEL_ORDER, &order);
+        assert_eq!(listed.resource(), ALL_ORDERS, "it names no order");
+        assert_eq!(listed.context(), request.context(), "the same facts");
     }
 }

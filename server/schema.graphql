@@ -752,7 +752,10 @@ type Query {
 	"""
 	A customer's orders, newest first, a page at a time: yours when
 	`customerId` is left out. Another customer's orders need a policy
-	that allows `orders:ListOrders` for them. Pages hold the `first`
+	that allows `orders:ListOrders` for them. A page also needs
+	`orders:ListOrders` and `orders:GetOrder` for each order on it, with
+	the order's facts: a page that holds an order the caller may not
+	read is refused whole, with `FORBIDDEN`. Pages hold the `first`
 	orders (20, at most 100), older than the order `after` names, or the
 	`last` ones, newer than the order `before` names.
 	"""
@@ -766,7 +769,10 @@ type Query {
 	"""
 	An owner's files, newest first, a page at a time: yours when
 	`ownerId` is left out. Someone else's files need a policy that
-	allows `files:ListFiles` for them. Pages hold the `first` files (20,
+	allows `files:ListFiles` for them. A page also needs
+	`files:ListFiles` and `files:GetFile` for each file on it, with the
+	file's facts: a page that holds a file the caller may not read is
+	refused whole, with `FORBIDDEN`. Pages hold the `first` files (20,
 	at most 100), older than the file `after` names, or the `last` ones,
 	newer than the file `before` names.
 	"""
@@ -873,6 +879,10 @@ type Query {
 	"""
 	Jobs that died, newest first, a page at a time: all of them, or those
 	of one `kind`, such as `files:DeleteContent` (`jobs:ListDeadJobs`).
+	A page also needs `jobs:ListDeadJobs` and `jobs:GetDeadJob` for each
+	kind on it, since it shows each job's payload and error: a page that
+	holds a kind the caller may not read is refused whole, with
+	`FORBIDDEN`, and the kinds it may read are listed one at a time.
 	Pages hold the `first` dead jobs (20, at most 100), older than the
 	one `after` names, or the `last` ones, newer than the one `before`
 	names.

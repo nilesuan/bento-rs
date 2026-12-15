@@ -45,7 +45,10 @@ impl FilesQuery {
 
     /// An owner's files, newest first, a page at a time: yours when
     /// `ownerId` is left out. Someone else's files need a policy that
-    /// allows `files:ListFiles` for them. Pages hold the `first` files (20,
+    /// allows `files:ListFiles` for them. A page also needs
+    /// `files:ListFiles` and `files:GetFile` for each file on it, with the
+    /// file's facts: a page that holds a file the caller may not read is
+    /// refused whole, with `FORBIDDEN`. Pages hold the `first` files (20,
     /// at most 100), older than the file `after` names, or the `last` ones,
     /// newer than the file `before` names.
     async fn files(

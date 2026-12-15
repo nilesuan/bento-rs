@@ -244,6 +244,78 @@ async fn readers_of_other_peoples_files_are_told_they_may_not_delete_them() {
     assert_eq!(deleted.body["code"], "authorization.denied");
 }
 
+/// A policy that hides a file from a read hides it from the list too: the
+/// list refuses any page that holds the file, and names no file. It does
+/// so for a deny of reading alone, since the list returns the record that a
+/// read returns, and for a deny of listing alone, which it asks about each
+/// file too (ADR 0071).
+#[tokio::test]
+async fn a_file_hidden_from_its_readers_refuses_every_list_that_holds_it() {
+    let files = "query($id: UUID!) { files(ownerId: $id) { nodes { name } } }";
+    for (actions, read) in [
+        (
+            json!(["files:GetFile", "files:ListFiles"]),
+            StatusCode::NOT_FOUND,
+        ),
+        (json!("files:ListFiles"), StatusCode::OK),
+        (json!("files:GetFile"), StatusCode::NOT_FOUND),
+    ] {
+        let app = TestApp::in_memory().await;
+        let ada = app.sign_up("ada@example.com").await;
+        let admin = app.admin("admin@example.com").await;
+        let support = app.user_with_role("support@example.com", "support").await;
+        let attached = app
+            .put_as(&admin, "/api/v1/roles/support/policies/FilesReadOnlyAccess")
+            .await;
+        assert_eq!(attached.status, StatusCode::NO_CONTENT, "{attached:?}");
+        app.grant(
+            &admin,
+            "support",
+            "NoWebPages",
+            json!({ "Statement": {
+                "Effect": "Deny",
+                "Action": actions,
+                "Resource": "urn:bento::files:file/*",
+                "Condition": { "StringEquals": { "files:ContentType": "text/html" } }
+            } }),
+        )
+        .await;
+        let list = format!("/api/v1/files?ownerId={}", ada.id);
+        upload(&app, &ada, "notes.txt", "text/plain", b"hi").await;
+        let notes = app.get_as(&support, &list).await;
+        assert_eq!(notes.status, StatusCode::OK, "{actions}: {notes:?}");
+        assert_eq!(notes.body["items"].as_array().map(Vec::len), Some(1));
+
+        let id = upload(&app, &ada, "page.html", "text/html", b"<p>hi</p>").await;
+
+        let got = app.get_as(&support, &format!("/api/v1/files/{id}")).await;
+        assert_eq!(got.status, read, "{actions}: {got:?}");
+        let refused = app.get_as(&support, &list).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "{actions}: {refused:?}"
+        );
+        assert_eq!(refused.body["code"], "authorization.denied");
+        let detail = refused.body["detail"].as_str().expect("a detail");
+        assert!(!detail.contains(&id), "it names no file: {detail}");
+        let refused = app
+            .graphql_as(&support, files, json!({ "id": ada.id }))
+            .await;
+        let error = &refused["errors"][0];
+        assert_eq!(error["extensions"]["code"], "FORBIDDEN", "{refused}");
+        assert_eq!(error["extensions"]["reason"], "authorization.denied");
+        let message = error["message"].as_str().expect("a message");
+        assert!(!message.contains(&id), "it names no file: {message}");
+        let own = app.get_as(&ada, "/api/v1/files").await;
+        assert_eq!(
+            own.body["items"].as_array().map(Vec::len),
+            Some(2),
+            "the owner still lists both: {own:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn policies_can_limit_what_may_be_uploaded() {
     let app = TestApp::in_memory().await;

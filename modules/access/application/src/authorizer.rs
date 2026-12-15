@@ -5,7 +5,7 @@ use access_domain::{
     PRINCIPAL_ROLE, PolicySource, Principal, RoleName, SOURCE_IP, Verdict, evaluate,
 };
 use async_trait::async_trait;
-use kernel::{AccessRequest, Actor, AppError, Authorizer, Clock, Decision, SecondsFormat};
+use kernel::{AccessRequest, Actor, AppError, Authorizer, Clock, Decision, SecondsFormat, denied};
 
 /// The access module's [`Authorizer`], which `server` gives to every module.
 ///
@@ -75,6 +75,37 @@ impl PolicyAuthorizer {
         }
         context
     }
+
+    /// The groups, roles and policies that apply to `actor`, who is not the
+    /// system.
+    async fn caller(&self, actor: &Actor) -> Result<CallerPolicies, AppError> {
+        let principal = Principal::of(actor);
+        let implicit = principal.map_or_else(RoleName::anonymous, Principal::implicit_role);
+        self.source
+            .policies_for(principal.map(Principal::id), &implicit)
+            .await
+    }
+
+    /// What the policies that apply to `actor` decide about `request`.
+    fn decision(
+        &self,
+        actor: &Actor,
+        request: &AccessRequest,
+        caller: &CallerPolicies,
+    ) -> Decision {
+        let context = self.context(actor, request, caller);
+        let verdict = evaluate(
+            &caller.policies,
+            request.action().name(),
+            request.resource(),
+            &context,
+        );
+        match verdict {
+            Verdict::Allowed { .. } => Decision::Allow,
+            Verdict::Denied { .. } => Decision::ExplicitDeny,
+            Verdict::NotAllowed => Decision::ImplicitDeny,
+        }
+    }
 }
 
 #[async_trait]
@@ -83,30 +114,38 @@ impl Authorizer for PolicyAuthorizer {
         if actor.is_system() {
             return Ok(Decision::Allow);
         }
-        let principal = Principal::of(actor);
-        let implicit = principal.map_or_else(RoleName::anonymous, Principal::implicit_role);
-        let caller = self
-            .source
-            .policies_for(principal.map(Principal::id), &implicit)
-            .await?;
-        let context = self.context(actor, request, &caller);
-        let verdict = evaluate(
-            &caller.policies,
-            request.action().name(),
-            request.resource(),
-            &context,
-        );
-        Ok(match verdict {
-            Verdict::Allowed { .. } => Decision::Allow,
-            Verdict::Denied { .. } => Decision::ExplicitDeny,
-            Verdict::NotAllowed => Decision::ImplicitDeny,
-        })
+        let caller = self.caller(actor).await?;
+        Ok(self.decision(actor, request, &caller))
+    }
+
+    /// Reads the caller's policies once, however many requests there are,
+    /// and decides each as [`decide`](Self::decide) does: a list's asks
+    /// about the items on its page cost one read, not one each.
+    async fn authorize_each(
+        &self,
+        actor: &Actor,
+        requests: &[AccessRequest],
+    ) -> Result<(), AppError> {
+        if actor.is_system() || requests.is_empty() {
+            return Ok(());
+        }
+        let caller = self.caller(actor).await?;
+        for request in requests {
+            match self.decision(actor, request, &caller) {
+                Decision::Allow => {}
+                decision => return Err(denied(actor, request, decision)),
+            }
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use access_infrastructure::InMemoryAccessStore;
     use kernel::{Action, ConditionKey, FixedClock, Timestamp};
@@ -357,6 +396,91 @@ mod tests {
             Decision::ImplicitDeny,
             "nor does a user hold service"
         );
+    }
+
+    /// The store's policies, counting how often they are read.
+    struct Counting {
+        store: InMemoryAccessStore,
+        reads: AtomicUsize,
+    }
+
+    impl Counting {
+        fn reads(&self) -> usize {
+            self.reads.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl PolicySource for Counting {
+        async fn policies_for(
+            &self,
+            principal_id: Option<Uuid>,
+            implicit: &RoleName,
+        ) -> Result<CallerPolicies, AppError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.store.policies_for(principal_id, implicit).await
+        }
+    }
+
+    #[tokio::test]
+    async fn asking_about_each_of_many_requests_reads_the_policies_once_and_decides_alike() {
+        let harness = Harness::new().await;
+        let own_orders = json!({ "Statement": {
+            "Effect": "Allow",
+            "Action": "orders:GetOrder",
+            "Resource": "urn:bento::orders:order/*",
+            "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
+        } });
+        grant(&harness, "authenticated", "OwnOrders", own_orders).await;
+        let source = Arc::new(Counting {
+            store: harness.store.clone(),
+            reads: AtomicUsize::new(0),
+        });
+        let authorizer = PolicyAuthorizer::new(source.clone(), Arc::new(FixedClock(harness.now())));
+        let ada = harness.user_with(&[]).await;
+        let read = |customer: Uuid| {
+            GET_ORDER
+                .on("urn:bento::orders:order/*")
+                .with(CUSTOMER_ID, customer)
+        };
+        let hers = vec![read(ada.user_id().unwrap()); 100];
+        let mut with_another = hers.clone();
+        with_another.insert(40, read(Uuid::now_v7()));
+        with_another.insert(60, CANCEL_ORDER.on("urn:bento::orders:order/*"));
+
+        for (actor, requests) in [
+            (&ada, &hers),
+            (&ada, &with_another),
+            (&Actor::anonymous(), &hers),
+        ] {
+            let before = source.reads();
+            let each = authorizer.authorize_each(actor, requests).await;
+            assert_eq!(source.reads(), before + 1, "one read for them all");
+
+            let mut one_at_a_time = Ok(());
+            for request in requests {
+                if let Err(err) = authorizer.authorize(actor, request).await {
+                    one_at_a_time = Err(err);
+                    break;
+                }
+            }
+            match (each, one_at_a_time) {
+                (Ok(()), Ok(())) => {}
+                (Err(each), Err(one)) => {
+                    assert_eq!(each.code(), one.code());
+                    assert_eq!(each.message(), one.message());
+                }
+                (each, one) => panic!("{each:?} where one at a time gives {one:?}"),
+            }
+        }
+
+        let before = source.reads();
+        authorizer.authorize_each(&ada, &[]).await.unwrap();
+        authorizer
+            .authorize_each(&Actor::system(), &with_another)
+            .await
+            .unwrap();
+        assert_eq!(source.reads(), before, "nothing to read for either");
     }
 
     #[test]

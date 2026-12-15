@@ -327,6 +327,73 @@ async fn support_staff_read_any_order_but_cannot_cancel_it() {
     assert_eq!(cancel.body["code"], "authorization.denied");
 }
 
+/// A policy that hides an order from a read hides it from the list too:
+/// the list refuses any page that holds the order, and names no order. It
+/// does so for a deny of reading alone, since the list returns what a read
+/// returns (ADR 0071).
+#[tokio::test]
+async fn an_order_hidden_from_support_refuses_every_list_that_holds_it() {
+    let orders = "query($id: UUID!) { orders(customerId: $id) { nodes { totalCents } } }";
+    for actions in [
+        json!(["orders:GetOrder", "orders:ListOrders"]),
+        json!("orders:GetOrder"),
+    ] {
+        let app = TestApp::in_memory().await;
+        let ada = app.sign_up("ada@example.com").await;
+        let admin = app.admin("admin@example.com").await;
+        let support = app.user_with_role("support@example.com", "support").await;
+        app.grant(
+            &admin,
+            "support",
+            "NoLargeOrders",
+            json!({ "Statement": {
+                "Effect": "Deny",
+                "Action": actions,
+                "Resource": "urn:bento::orders:order/*",
+                "Condition": { "NumericGreaterThan": { "orders:TotalCents": 100_000 } }
+            } }),
+        )
+        .await;
+        let list = format!("/api/v1/orders?customerId={}", ada.id);
+        app.post_as(&ada, "/api/v1/orders", json!({ "totalCents": 4200 }))
+            .await;
+        let small = app.get_as(&support, &list).await;
+        assert_eq!(small.status, StatusCode::OK, "{actions}: {small:?}");
+        assert_eq!(small.body["items"].as_array().map(Vec::len), Some(1));
+
+        let placed = app
+            .post_as(&ada, "/api/v1/orders", json!({ "totalCents": 250_000 }))
+            .await;
+        let id = placed.body["id"].as_str().expect("an id");
+
+        let read = app.get_as(&support, &format!("/api/v1/orders/{id}")).await;
+        assert_eq!(read.status, StatusCode::NOT_FOUND, "{actions}: {read:?}");
+        let refused = app.get_as(&support, &list).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "{actions}: {refused:?}"
+        );
+        assert_eq!(refused.body["code"], "authorization.denied");
+        let detail = refused.body["detail"].as_str().expect("a detail");
+        assert!(!detail.contains(id), "it names no order: {detail}");
+        let refused = app
+            .graphql_as(&support, orders, json!({ "id": ada.id }))
+            .await;
+        let error = &refused["errors"][0];
+        assert_eq!(error["extensions"]["code"], "FORBIDDEN", "{refused}");
+        assert_eq!(error["extensions"]["reason"], "authorization.denied");
+        let message = error["message"].as_str().expect("a message");
+        assert!(!message.contains(id), "it names no order: {message}");
+        let own = app.get_as(&ada, "/api/v1/orders").await;
+        assert_eq!(
+            own.body["items"].as_array().map(Vec::len),
+            Some(2),
+            "the customer still lists both: {own:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn health_probes_answer() {
     let app = TestApp::in_memory().await;

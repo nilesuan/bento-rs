@@ -2,16 +2,21 @@ use std::sync::Arc;
 
 use files_domain::{
     FileRepository, OwnerId,
-    authorization::{ALL_FILES, LIST_FILES, OWNER_ID},
+    authorization::{ALL_FILES, GET_FILE, LIST_FILES, OWNER_ID, on_listed_file},
 };
-use kernel::{Actor, AppError, Authorizer, Page, PageRequest};
+use kernel::{AccessRequest, Actor, AppError, Authorizer, Page, PageRequest};
 use uuid::Uuid;
 
 use crate::FileView;
 
-/// Lists an owner's files, a page at a time, newest first: the signed-in user's own when no
-/// owner is given. Needs `files:ListFiles` on `urn:bento::files:file/*`, with the
-/// owner as `files:OwnerId`.
+/// Lists an owner's files, a page at a time, newest first: the signed-in
+/// user's own when no owner is given. Needs `files:ListFiles` on
+/// `urn:bento::files:file/*`, with the owner as `files:OwnerId`. Then,
+/// since the page shows each file's record, as reading it does, it asks
+/// `files:ListFiles` and `files:GetFile` on the same for each file on the
+/// page, with the file's facts, and refuses the whole page if one is
+/// refused: a policy that hides a file from a read hides it here too
+/// (ADR 0071).
 #[derive(Clone)]
 pub struct ListFiles {
     authorizer: Arc<dyn Authorizer>,
@@ -43,24 +48,31 @@ impl ListFiles {
             .files
             .list_by_owner(OwnerId::from_uuid(owner_id), page)
             .await?;
+        let each: Vec<AccessRequest> = files
+            .items()
+            .iter()
+            .flat_map(|file| [LIST_FILES, GET_FILE].map(|action| on_listed_file(action, file)))
+            .collect();
+        self.authorizer.authorize_each(actor, &each).await?;
         Ok(files.map(|file| FileView::from(&file)))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use files_domain::{ContentType, File, FileName, authorization::CONTENT_TYPE};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
-    use kernel::testing::FakeAuthorizer;
+    use kernel::{TimeDelta, testing::FakeAuthorizer};
 
     use super::*;
-    use crate::testing::{stored_file, user};
+    use crate::testing::{clock, stored_file, user};
 
     #[tokio::test]
     async fn lists_the_callers_own_files_by_default() {
         let files = Arc::new(InMemoryFileRepository::default());
         let blobs = InMemoryBlobStore::default();
         let ada = Uuid::now_v7();
-        stored_file(&files, &blobs, ada).await;
+        let hers = stored_file(&files, &blobs, ada).await;
         stored_file(&files, &blobs, Uuid::now_v7()).await;
         let authorizer = Arc::new(FakeAuthorizer::allow_all());
 
@@ -73,7 +85,56 @@ mod tests {
         assert_eq!(listed.items()[0].owner_id, ada);
         assert_eq!(
             authorizer.asked(),
-            [LIST_FILES.on(ALL_FILES).with(OWNER_ID, ada)]
+            [
+                LIST_FILES.on(ALL_FILES).with(OWNER_ID, ada),
+                on_listed_file(LIST_FILES, &hers),
+                on_listed_file(GET_FILE, &hers),
+            ],
+            "the list, then each file on the page with its facts"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_the_caller_may_not_read_refuses_every_page_that_holds_it() {
+        let files = Arc::new(InMemoryFileRepository::default());
+        let ada = Uuid::now_v7();
+        stored_file(&files, &InMemoryBlobStore::default(), ada).await;
+        let page = File::upload(
+            OwnerId::from_uuid(ada),
+            FileName::parse("page.html").unwrap(),
+            ContentType::parse("text/html").unwrap(),
+            9,
+            clock().0 - TimeDelta::minutes(1),
+        );
+        files.insert(&page).await.unwrap();
+        let list = ListFiles::new(
+            Arc::new(FakeAuthorizer::allowing(|_, request| {
+                request.action() != GET_FILE
+                    || request.values(CONTENT_TYPE) != Some(&["text/html".to_owned()][..])
+            })),
+            files,
+        );
+        let support = user(Uuid::now_v7());
+
+        let newest = list
+            .execute(
+                &support,
+                Some(ada),
+                PageRequest::new(Some("1"), None, None).unwrap(),
+            )
+            .await
+            .unwrap();
+        let err = list
+            .execute(&support, Some(ada), PageRequest::default())
+            .await
+            .unwrap_err();
+
+        assert_eq!(newest.items().len(), 1, "a page without it is listed");
+        assert_eq!(err.code(), "authorization.denied");
+        assert!(
+            !err.message().contains(&page.id().to_string()),
+            "it names no file: {}",
+            err.message()
         );
     }
 

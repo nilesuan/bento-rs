@@ -169,7 +169,7 @@ The query takes `actor` (a UUID), `principal` (a UUID) and `resource` (a URN, ma
 | Route | GraphQL | Who may call | Success | Notable errors |
 |---|---|---|---|---|
 | `POST /orders` | `placeOrder` | Signed in; `orders:PlaceOrder` (own) | 201 | 422 `orders.invalid_total`, `orders.total_too_large`, `orders.unknown_customer` |
-| `GET /orders?customerId` | `orders` | `orders:ListOrders` (own, support) | 200 page | — |
+| `GET /orders?customerId` | `orders` | `orders:ListOrders`, then `orders:ListOrders` and `orders:GetOrder` on each order of the page (own, support) | 200 page | 403 `authorization.denied` for a page that holds an order the caller may not read ([ADR 0071](../adr/0071-ask-about-each-item-a-list-returns.md)) |
 | `GET /orders/{id}` | `order` | `orders:GetOrder` (own, support); hidden | 200 | 404 `orders.not_found` |
 | `POST /orders/{id}/cancel` | `cancelOrder` | `orders:CancelOrder` (own); readers 403 | 200 | 404 `orders.not_found`; 409 `orders.already_cancelled`, `orders.changed_concurrently` |
 | `POST /orders/{id}/reorder` | `reorder` | Feature `orders:Reorder`; `orders:GetOrder`, `orders:PlaceOrder` (own) | 201 | 404 `feature.unavailable` while it is off |
@@ -181,7 +181,7 @@ The query takes `actor` (a UUID), `principal` (a UUID) and `resource` (a URN, ma
 | Route | GraphQL | Who may call | Success | Notable errors |
 |---|---|---|---|---|
 | `POST /files?name` | None | Signed in; `files:UploadFile` (own) | 201 | 413 `request.too_large`; 422 `files.invalid_name`, `files.invalid_content_type` |
-| `GET /files?ownerId` | `files` | `files:ListFiles` (own) | 200 page | — |
+| `GET /files?ownerId` | `files` | `files:ListFiles`, then `files:ListFiles` and `files:GetFile` on each file of the page (own) | 200 page | 403 `authorization.denied` for a page that holds a file the caller may not read ([ADR 0071](../adr/0071-ask-about-each-item-a-list-returns.md)) |
 | `GET /files/{id}` | `file` | `files:GetFile` (own); hidden | 200 | 404 `files.not_found` |
 | `GET /files/{id}/content` | None | `files:GetFile` (own); hidden | 200 attachment | 404 `files.not_found` |
 | `DELETE /files/{id}` | `deleteFile` | `files:DeleteFile` (own); readers 403 | 204 | 404 `files.not_found` |
@@ -204,7 +204,7 @@ Each rollout set saves a record of who set it and when, in the same transaction 
 
 | Route | GraphQL | Who may call | Success | Notable errors |
 |---|---|---|---|---|
-| `GET /jobs/dead?kind` | `deadJobs` | `jobs:ListDeadJobs` | 200 page | — |
+| `GET /jobs/dead?kind` | `deadJobs` | `jobs:ListDeadJobs`, then `jobs:ListDeadJobs` and `jobs:GetDeadJob` with each kind on the page | 200 page | 403 `authorization.denied` for a page that holds a kind the caller may not read ([ADR 0071](../adr/0071-ask-about-each-item-a-list-returns.md)) |
 | `GET /jobs/dead/{id}` | `deadJob` | `jobs:GetDeadJob`; hidden | 200 | 404 `jobs.not_found` |
 | `POST /jobs/dead/{id}/retry` | `retryDeadJob` | `jobs:RetryDeadJob`; readers 403 | 202 | 404 `jobs.not_found`; 409 `jobs.kind_not_declared`, `jobs.still_queued` |
 | `DELETE /jobs/dead/{id}` | `deleteDeadJob` | `jobs:DeleteDeadJob`; readers 403 | 204 | 404 `jobs.not_found` |
