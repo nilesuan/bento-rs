@@ -12,6 +12,10 @@ rules:
         # branch or tag; #145 asks for a check that holds it to `@stable`, in
         # jobs whose token can only read.
         dtolnay/rust-toolchain: ref-pin
-        # Every other action and reusable workflow by a full commit, and every
-        # image by digest.
+        # Every other action and reusable workflow by a full commit. This
+        # policy leaves images out: zizmor fails a `docker://` step whose
+        # image has neither a tag nor a digest, or `latest` and no digest, but
+        # passes one named by any other tag, such as a version, without its
+        # digest (ADR 0059). Pin that by digest all the same, as the root's
+        # AGENTS.md says.
         "*": hash-pin
