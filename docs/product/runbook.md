@@ -237,10 +237,10 @@ N/A: the service uses no AI quality scores or prompt delivery.
 Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat model](threat-model.md) holds the scenarios.
 
 - **A leaked secret:** RB-08. Refresh tokens survive a new `AUTH_JWT_SECRET`.
-- **A leaked client secret:** an access token bought with it works until it expires, after the configured `AUTH_ACCESS_TOKEN_TTL_SECS` (900 seconds by default), and may create another secret. So contain before you clean up:
+- **A leaked client secret:** revoking it stops it, and each access token bought with it, at the token's next request ([ADR 0026](../adr/0026-revoke-access-tokens.md)). But such a token may already have created another secret. So contain before you clean up:
   1. Deny `identity:CreateClientSecret` on `urn:bento::identity:service-account/<id>` to the service account: put a policy with that `Deny` (`PUT /api/v1/policies/{name}`) and attach it (`PUT /api/v1/service-accounts/{id}/policies/{name}`). Or delete the service account, which ends its secrets for good, and make a new one.
   2. Revoke the leaked secret with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`.
-  3. Once `AUTH_ACCESS_TOKEN_TTL_SECS` has passed since step 1, list the secrets again. Check the `lastUsedAt` of the others, and revoke any that nobody created ([guide](../guides/call-the-api-from-another-service.md#7-revoke-or-delete)). One list before then proves nothing, since a token issued earlier may still create a secret.
+  3. Once `APP_REQUEST_TIMEOUT_SECS` has passed since step 1 (30 seconds by default), list the secrets again: the deny holds from each token's next request, and a request that had passed its check by then has ended. Check the `lastUsedAt` of the others, and revoke any that nobody created ([guide](../guides/call-the-api-from-another-service.md#7-revoke-or-delete)). One list before then proves nothing, since a request still running may create a secret.
   4. Create the owner's next secret, then detach the deny.
 - **An unknown admin:** save `GET /api/v1/roles` and `GET /api/v1/policies`. List who holds `AdministratorAccess`, through a role, through a group, or attached to them:
 
