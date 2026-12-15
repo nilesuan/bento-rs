@@ -16,7 +16,13 @@ fuzz_target!(|data: &[u8]| {
     let value = subject.as_str();
     assert_eq!(value, text.trim());
     assert!((1..=Subject::MAX_CHARS).contains(&value.chars().count()));
-    assert!(!value.contains(['\r', '\n']), "{value:?}");
-    // The Postgres adapter reads a stored subject back with `parse`.
+    assert!(
+        !value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+        "{value:?}"
+    );
     assert_eq!(Subject::parse(value).ok(), Some(subject.clone()));
+    // The Postgres adapter reads a stored subject back with `from_stored`.
+    assert_eq!(Subject::from_stored(value).ok(), Some(subject.clone()));
 });
