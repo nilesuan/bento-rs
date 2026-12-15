@@ -13,6 +13,10 @@ on:
   pull_request_review:
     types: [submitted]
 
+# Read-only by default: the job asks for what it needs.
+permissions:
+  contents: read
+
 jobs:
   claude:
     if: |

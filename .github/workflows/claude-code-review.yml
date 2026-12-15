@@ -6,6 +6,10 @@ on:
     # picks out from a new title or description.
     types: [opened, synchronize, ready_for_review, reopened, edited]
 
+# Read-only by default: each job asks for what it needs.
+permissions:
+  contents: read
+
 jobs:
   # Whether this run's head and base are still the pull request's, and not
   # yet reviewed. Skip old events before they take a place in the review queue.
