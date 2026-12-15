@@ -257,7 +257,7 @@ N/A: no events, webhooks or GraphQL subscriptions (`EmptySubscription` in [graph
 
 | Limit | Value | Over it |
 |---|---|---|
-| REST body | JSON: 65,536 bytes (`MAX_BODY_BYTES` in [app.rs](../../server/src/app.rs)), refused unread. Uploads: `FILES_MAX_BYTES`, 10 MiB by default and at most 2,147,483,647, held in memory ([KI-06](known-issues.md)) | 413 `request.too_large` |
+| REST body | JSON: 65,536 bytes (`MAX_BODY_BYTES` in [app.rs](../../server/src/app.rs)), refused once that much is read. Uploads: `FILES_MAX_BYTES`, 10 MiB by default and at most 2,147,483,647, held in memory ([KI-06](known-issues.md)) | 413 `request.too_large` |
 | Order total | 1 to 2,147,483,647 cents, so that GraphQL's 32-bit `Int` holds it ([order.rs](../../modules/orders/domain/src/order.rs)) | 422 `orders.invalid_total` or `orders.total_too_large` |
 | GraphQL body and batch | JSON, up to 65,536 bytes (`MAX_BODY_BYTES`); a batch of up to 10 operations ([graphql.rs](../../server/src/graphql.rs)) | 413 `request.too_large` or `graphql.batch_too_long` |
 | GraphQL query size | Across a request's operations, up to 10,000 fields, fragment spreads, inline fragments, arguments, directives and values: a fragment counts where it is defined and at each place it is spread, a variable at each place it is used, and a string one more for each KiB in it. Braces, brackets and parentheses nest up to 64 deep, and selections too once fragments are expanded; no fragment is spread inside itself. Names and numbers are up to 1,024 bytes long. Fields that share a name in a selection set differ in name or arguments up to 100 times, counted as async-graphql's check counts them ([graphql.rs](../../server/src/graphql.rs)) | 413 `graphql.query_too_large` |
@@ -304,7 +304,7 @@ No route reads an `Idempotency-Key` header.
 |---|---|---|---|
 | 422 `request.invalid_*`; `identity.weak_password`; the other modules' `invalid_*`; `access.implicit_role`, `orders.unknown_customer`, `features.too_many_users` | Unreadable, or a module's validation failed; `detail` says why. `notifications` codes come only from operations that send email | Fix the request | Never unchanged |
 | 422 `page.invalid_cursor`, `page.invalid_limit` | A bad cursor, both directions, or a size out of range | Start from the first page, or fix the size | Never unchanged |
-| 422 `identity.invalid_link` | The emailed token is unknown, expired or used, or, since #184, another request is using it at that moment | Ask for a new link | Retry with the same token only if the competing request ends without using the link and the token has not expired and is still valid |
+| 422 `identity.invalid_link` | The emailed token is unknown, expired or used, or, since #184, another request is using it at that moment | Ask for a new link | Never with that token, unless another request that sent it was still running: once that ends without using the link, the link works again until it expires |
 | 413 `request.too_large` | The body is over the limit | Send less | Never unchanged |
 | 429 `identity.too_many_attempts` over REST; 429 `temporarily_unavailable` from `/auth/token`; over GraphQL, a 200 with an error whose `extensions.code` is `TOO_MANY_REQUESTS` | The caller's address, or the email or user it aimed at, was tried too often ([limits](#limits)) | Tell the user to wait; do not repeat at once | After `Retry-After`, or `extensions.retryAfter`, seconds |
 | 401 `authentication.required` | No token, or a refused one | Refresh, or get a new token from the provider, and repeat once; then sign in | With a new token |
