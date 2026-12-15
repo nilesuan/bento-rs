@@ -46,7 +46,7 @@ A migration runs while the previous release is still serving, and that release m
 
 ## Page a list
 
-A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::Page<T>`, read by keyset: never an offset or page numbers ([ADR 0018](../docs/adr/0018-keyset-pagination.md)). The Postgres adapter ends its `QueryBuilder` with `platform::database::push_page`; the in-memory one uses `page.read(items, sort_key)`, with the same `sort_key` function. REST takes `?limit&after&before` and returns `Json(PageDto::new(page))`; GraphQL takes `first`, `after`, `last` and `before` and returns `web::connection(page)`. Copy the list's contract checks from the users module, and index the filter, then the time, then the id. The details are in [docs/conventions.md](../docs/conventions.md#lists).
+A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::Page<T>`, read by keyset, never by offset or page number ([ADR 0018](../docs/adr/0018-keyset-pagination.md)). The Postgres adapter ends its `QueryBuilder` with `platform::database::push_page`; the in-memory one uses `page.read(items, sort_key)`, with the same `sort_key`. REST returns `Json(PageDto::new(page))`, GraphQL `web::connection(page)`. The use case asks about each item on the page with `authorize_each`, so that a list hides what a read hides. Copy the contract checks from the users module, and index the filter, then the time, then the id. The details are in [docs/conventions.md](../docs/conventions.md#lists).
 
 ## Add an action or a policy
 

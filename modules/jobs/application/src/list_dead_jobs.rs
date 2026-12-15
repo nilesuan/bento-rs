@@ -2,18 +2,20 @@ use std::sync::Arc;
 
 use jobs_domain::{
     DeadJob, DeadJobRepository,
-    authorization::{ALL_DEAD_JOBS, KIND, LIST_DEAD_JOBS},
+    authorization::{ALL_DEAD_JOBS, GET_DEAD_JOB, KIND, LIST_DEAD_JOBS},
 };
-use kernel::{Actor, AppError, Authorizer, Page, PageRequest};
+use kernel::{AccessRequest, Actor, AppError, Authorizer, Page, PageRequest};
 
 use crate::DeadJobView;
 
 /// Lists dead jobs, newest first: all of them, or those of one kind. Needs
 /// `jobs:ListDeadJobs` on `urn:bento::jobs:dead-job/*`, with `jobs:Kind` when only
 /// one kind is asked for, so that a policy can cover one module's jobs.
-/// A page of every kind is asked about again with each kind it holds: a
-/// policy that denies one kind denies the page, and the caller asks for
-/// the kinds it may see one at a time.
+/// Then, since the page shows each job's payload and error, as reading it
+/// does, it asks `jobs:ListDeadJobs` and `jobs:GetDeadJob` on the same with
+/// each kind on the page, and refuses the whole page if one is refused: a
+/// policy that denies one kind denies every page that holds it, and the
+/// caller asks for the kinds it may see one at a time (ADR 0071).
 #[derive(Clone)]
 pub struct ListDeadJobs {
     authorizer: Arc<dyn Authorizer>,
@@ -37,16 +39,17 @@ impl ListDeadJobs {
         }
         self.authorizer.authorize(actor, &request).await?;
         let page = self.dead.list(kind, page).await?;
-        if kind.is_none() {
-            let mut kinds: Vec<&str> = page.items().iter().map(DeadJob::kind).collect();
-            kinds.sort_unstable();
-            kinds.dedup();
-            for kind in kinds {
-                self.authorizer
-                    .authorize(actor, &LIST_DEAD_JOBS.on(ALL_DEAD_JOBS).with(KIND, kind))
-                    .await?;
-            }
-        }
+        let mut kinds: Vec<&str> = page.items().iter().map(DeadJob::kind).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        let each: Vec<AccessRequest> = kinds
+            .into_iter()
+            .flat_map(|kind| {
+                [LIST_DEAD_JOBS, GET_DEAD_JOB]
+                    .map(|action| action.on(ALL_DEAD_JOBS).with(KIND, kind))
+            })
+            .collect();
+        self.authorizer.authorize_each(actor, &each).await?;
         Ok(page.map(|job| DeadJobView::from(&job)))
     }
 }
@@ -77,19 +80,41 @@ mod tests {
 
         assert_eq!(all.items().len(), 1);
         assert!(some.items().is_empty());
-        let asked = jobs.authorizer.asked();
-        assert_eq!(asked[0].resource(), "urn:bento::jobs:dead-job/*");
-        assert_eq!(asked[0].values(KIND), None);
+        let on_kind =
+            |action: kernel::Action, kind: &str| action.on(ALL_DEAD_JOBS).with(KIND, kind);
         assert_eq!(
-            asked[1].values(KIND),
-            Some(&["files:DeleteContent".to_owned()][..]),
-            "the kind on the page"
+            jobs.authorizer.asked(),
+            [
+                LIST_DEAD_JOBS.on(ALL_DEAD_JOBS),
+                on_kind(LIST_DEAD_JOBS, "files:DeleteContent"),
+                on_kind(GET_DEAD_JOB, "files:DeleteContent"),
+                on_kind(LIST_DEAD_JOBS, "orders:SendReceipt"),
+            ],
+            "the list, then the kind on its page; an empty page asks no more"
         );
-        assert_eq!(
-            asked[2].values(KIND),
-            Some(&["orders:SendReceipt".to_owned()][..])
-        );
-        assert_eq!(asked.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn listing_dead_jobs_needs_the_right_to_read_them() {
+        let jobs = Jobs::with(FakeAuthorizer::allowing(|_, request| {
+            request.action() == LIST_DEAD_JOBS
+        }));
+        kill(&jobs, at(0)).await;
+        let triage = Actor::user(Uuid::now_v7());
+        let list = jobs.at(at(1)).list_dead_jobs;
+
+        for kind in [None, Some("files:DeleteContent")] {
+            let err = list
+                .execute(&triage, kind, PageRequest::default())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "authorization.denied", "{kind:?}");
+        }
+        let none = list
+            .execute(&triage, Some("orders:SendReceipt"), PageRequest::default())
+            .await
+            .unwrap();
+        assert!(none.items().is_empty(), "an empty page shows nothing");
     }
 
     #[tokio::test]

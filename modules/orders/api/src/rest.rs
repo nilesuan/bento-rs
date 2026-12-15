@@ -18,7 +18,7 @@ use crate::dto::{OrderDto, PlaceOrderRequest};
 /// `OrdersReadOnlyAccess`.
 ///
 /// - `POST /api/v1/orders` places an order for the signed-in user (`orders:PlaceOrder`, 201)
-/// - `GET  /api/v1/orders?customerId&limit&after&before` a page of a customer's orders, yours by default (`orders:ListOrders`)
+/// - `GET  /api/v1/orders?customerId&limit&after&before` a page of a customer's orders, yours by default (`orders:ListOrders`, then `orders:ListOrders` and `orders:GetOrder` for each order on the page: one refused refuses the page)
 /// - `GET  /api/v1/orders/{id}` fetches one order (`orders:GetOrder`)
 /// - `POST /api/v1/orders/{id}/cancel` cancels an order (`orders:CancelOrder`)
 /// - `POST /api/v1/orders/{id}/reorder` places the same order again for you

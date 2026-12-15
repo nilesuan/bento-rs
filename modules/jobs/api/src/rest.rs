@@ -17,7 +17,7 @@ use crate::dto::DeadJobDto;
 /// `AdministratorAccess`: payloads can name people. Attach
 /// `JobsReadOnlyAccess` or `JobsFullAccess` to a role to share them.
 ///
-/// - `GET    /api/v1/jobs/dead?kind&limit&after&before` a page of dead jobs, newest first: all of them, or those of one kind (`jobs:ListDeadJobs`)
+/// - `GET    /api/v1/jobs/dead?kind&limit&after&before` a page of dead jobs, newest first: all of them, or those of one kind (`jobs:ListDeadJobs`, then `jobs:ListDeadJobs` and `jobs:GetDeadJob` for each kind on the page: one refused refuses the page)
 /// - `GET    /api/v1/jobs/dead/{id}` one dead job (`jobs:GetDeadJob`)
 /// - `POST   /api/v1/jobs/dead/{id}/retry` queues it again, with all its tries ahead of it (`jobs:RetryDeadJob`, 202)
 /// - `DELETE /api/v1/jobs/dead/{id}` forgets it without running it (`jobs:DeleteDeadJob`, 204)

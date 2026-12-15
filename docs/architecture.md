@@ -214,7 +214,8 @@ sequenceDiagram
   - `authorizer.authorize(actor, &LIST_USERS.on(ALL_USERS))` gives a 401 (`authentication.required`) to anonymous callers and a 403 (`authorization.denied`) to users who may not;
   - `authorizer.authorize_or_hide(actor, &request, UserError::NotFound.into())` for data that belongs to someone: a caller who may not see it gets the resource's own 404, so that nobody can tell another person's data from missing data;
   - `authorizer.authorize_or_hide_unless_readable(actor, &request, read, hidden)` for changing someone's data: a caller who may read it but not change it gets a 403, and anyone else its 404;
-  - a request carries the facts that policies test: `on_order(GET_ORDER, &order)` adds the order's customer, status and total.
+  - a request carries the facts that policies test: `on_order(GET_ORDER, &order)` adds the order's customer, status and total;
+  - `authorizer.authorize_each(actor, &requests)` for a list, once it has read its page: the orders, files and dead-jobs lists ask first with the facts they filter by, the customer, owner or kind, then about each item on the page, for the list's action and the item's read action, with the item's facts, and one refusal refuses the page ([ADR 0071](adr/0071-ask-about-each-item-a-list-returns.md)). So a policy that hides an item from a read hides it from the lists, and a list needs the read action too. These asks name the list's resource, `urn:bento::orders:order/*` with `on_listed_order(GET_ORDER, &order)`, so the 403 names no item, and a policy that names one item's URN does not reach the lists. The first ask lacks the item's other facts: an `Allow` of a list action that tests one, such as `orders:Status`, needs `…IfExists`. `PolicyAuthorizer` reads the caller's policies once for all the requests.
 - **Policies** are JSON documents in the grammar of AWS IAM: who may do what to which resources, under which conditions. A policy applies to the roles, groups, users and service accounts it is attached to. Everything is denied unless a statement allows it, and a statement that denies it wins over any that allows it. Every signed-in user holds this one, through `authenticated`:
 
 ```json
@@ -569,19 +570,19 @@ Every export names the service, `service.name` and `service.version`, and, when 
 | `GET` | `/api/v1/identity/changes?actor&principal&resource&limit&after&before` | `identity:ListChanges` | A page of the records of who created and deleted service accounts, and created and revoked their secrets, and when, the newest first |
 | `GET` | `/api/v1/audit/changes?actor&principal&resource&limit&after&before` | `audit:ListChanges`, `access:ListChanges`, and `identity:ListChanges` while this server keeps the accounts | A page of every module's records of changes, merged into one list, the newest first ([ADR 0047](adr/0047-one-list-of-every-modules-changes.md)) |
 | `POST` | `/api/v1/orders` | `orders:PlaceOrder`: for yourself | Place an order for the caller |
-| `GET` | `/api/v1/orders?customerId&limit&after&before` | `orders:ListOrders`: yours | A page of a customer's orders (the caller's by default) |
+| `GET` | `/api/v1/orders?customerId&limit&after&before` | `orders:ListOrders`, then `orders:ListOrders` and `orders:GetOrder` on each order of the page: yours | A page of a customer's orders (the caller's by default); 403 if it holds an order the caller may not read |
 | `GET` | `/api/v1/orders/{id}` | `orders:GetOrder`: yours | Get an order |
 | `POST` | `/api/v1/orders/{id}/cancel` | `orders:CancelOrder`: yours | Cancel an order |
 | `POST` | `/api/v1/orders/{id}/reorder` | `orders:GetOrder`, then `orders:PlaceOrder`: yours; behind `orders:Reorder` | Place the same order again (201) |
 | `POST` | `/api/v1/files?name` | `files:UploadFile`: for yourself | Upload the body as a file of the caller's (201); its `Content-Type` is the file's |
-| `GET` | `/api/v1/files?ownerId&limit&after&before` | `files:ListFiles`: yours | A page of an owner's files (the caller's by default) |
+| `GET` | `/api/v1/files?ownerId&limit&after&before` | `files:ListFiles`, then `files:ListFiles` and `files:GetFile` on each file of the page: yours | A page of an owner's files (the caller's by default); 403 if it holds a file the caller may not read |
 | `GET` | `/api/v1/files/{id}` | `files:GetFile`: yours | Get a file's record |
 | `GET` | `/api/v1/files/{id}/content` | `files:GetFile`: yours | Download its content, as an attachment |
 | `DELETE` | `/api/v1/files/{id}` | `files:DeleteFile`: yours | Delete it: the record at once, the content by a job (204) |
 | `GET` | `/api/v1/features` | `features:ListFeatures` | Every feature, and who it is on for |
 | `PUT` | `/api/v1/features/{name}` | `features:UpdateFeature` | Set who a feature is on for; `{}` turns it off |
 | `GET` | `/api/v1/features/enabled` | `features:ListEnabledFeatures`: anyone | The names of the features that are on for the caller |
-| `GET` | `/api/v1/jobs/dead?kind&limit&after&before` | `jobs:ListDeadJobs` | A page of the jobs that died, newest first: all, or those of one kind |
+| `GET` | `/api/v1/jobs/dead?kind&limit&after&before` | `jobs:ListDeadJobs`, then `jobs:ListDeadJobs` and `jobs:GetDeadJob` with each kind on the page | A page of the jobs that died, newest first: all, or those of one kind; 403 if it holds a kind the caller may not read |
 | `GET` | `/api/v1/jobs/dead/{id}` | `jobs:GetDeadJob` | Get one: its payload, tries and last error |
 | `POST` | `/api/v1/jobs/dead/{id}/retry` | `jobs:RetryDeadJob` | Queue it again, with all its tries ahead of it (202) |
 | `DELETE` | `/api/v1/jobs/dead/{id}` | `jobs:DeleteDeadJob` | Forget it without running it (204) |

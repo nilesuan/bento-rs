@@ -24,7 +24,8 @@ use crate::dto::FileDto;
 ///   is the file's media type, `application/octet-stream` if absent. A body
 ///   over `max_bytes` gets a 413.
 /// - `GET    /api/v1/files?ownerId&limit&after&before` a page of an owner's
-///   files, yours by default (`files:ListFiles`)
+///   files, yours by default (`files:ListFiles`, then `files:ListFiles` and
+///   `files:GetFile` for each file on the page: one refused refuses the page)
 /// - `GET    /api/v1/files/{id}` fetches a file's record (`files:GetFile`)
 /// - `GET    /api/v1/files/{id}/content` downloads its content (`files:GetFile`)
 /// - `DELETE /api/v1/files/{id}` deletes it (`files:DeleteFile`, 204)

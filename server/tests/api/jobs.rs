@@ -5,6 +5,7 @@ use axum::http::StatusCode;
 use files_domain::jobs::DELETE_CONTENT;
 use kernel::NewJob;
 use serde_json::{Value, json};
+use users_domain::jobs::ERASE_USER_DATA;
 
 use crate::support::{TestApp, TestUser};
 
@@ -121,6 +122,95 @@ async fn only_admins_see_dead_jobs_until_a_policy_shares_them() {
     let refused = app.post_empty_as(&ada, &retry).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "she may only look");
     assert_eq!(dead_jobs(&app, &admin).await[0]["id"], id, "still dead");
+}
+
+/// The list shows each dead job's payload and error, as reading it does,
+/// so it needs `jobs:GetDeadJob` too, for each kind on the page: a policy
+/// that keeps a kind's payloads from a reader keeps every page that holds
+/// one (ADR 0071).
+#[tokio::test]
+async fn listing_dead_jobs_needs_the_right_to_read_each_kind_on_the_page() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let id = doomed(&app).await;
+    let erasure = NewJob::new(ERASE_USER_DATA, &json!({ "nobody": true })).expect("a payload");
+    let erasure = app.enqueue(erasure).await.to_string();
+    assert_eq!(app.run_jobs().await, 2, "each dies at its first try");
+    app.grant(
+        &admin,
+        "triage",
+        "ListDeadJobsOnly",
+        json!({ "Statement": {
+            "Effect": "Allow",
+            "Action": "jobs:ListDeadJobs",
+            "Resource": "urn:bento::jobs:dead-job/*"
+        } }),
+    )
+    .await;
+    let triage = app.user_with_role("triage@example.com", "triage").await;
+    let listed = "{ deadJobs { nodes { id payload error } } }";
+
+    let names_a_job = |text: &str| text.contains(&id) || text.contains(&erasure);
+    let refused = app.get_as(&triage, "/api/v1/jobs/dead").await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{refused:?}");
+    assert_eq!(refused.body["code"], "authorization.denied");
+    let detail = refused.body["detail"].as_str().expect("a detail");
+    assert!(!names_a_job(detail), "it names no job: {detail}");
+    let refused = app.graphql_as(&triage, listed, json!({})).await;
+    let error = &refused["errors"][0];
+    assert_eq!(error["extensions"]["code"], "FORBIDDEN", "{refused}");
+    assert_eq!(error["extensions"]["reason"], "authorization.denied");
+    let message = error["message"].as_str().expect("a message");
+    assert!(!names_a_job(message), "it names no job: {message}");
+    let none = app
+        .get_as(&triage, "/api/v1/jobs/dead?kind=orders:SendReceipt")
+        .await;
+    assert_eq!(none.status, StatusCode::OK, "an empty page shows nothing");
+    assert_eq!(none.body["items"], json!([]));
+
+    let attached = app
+        .put_as(&admin, "/api/v1/roles/triage/policies/JobsReadOnlyAccess")
+        .await;
+    assert_eq!(attached.status, StatusCode::NO_CONTENT, "{attached:?}");
+    let both = dead_jobs(&app, &triage).await;
+    assert_eq!(both.as_array().map(Vec::len), Some(2), "{both}");
+    let doomed = both
+        .as_array()
+        .and_then(|jobs| jobs.iter().find(|job| job["id"] == id))
+        .expect("the doomed job");
+    assert_eq!(doomed["payload"], json!({ "key": "../etc" }));
+    let shown = app.graphql_as(&triage, listed, json!({})).await;
+    assert!(shown.get("errors").is_none(), "{shown}");
+
+    app.grant(
+        &admin,
+        "triage",
+        "NoFilesPayloads",
+        json!({ "Statement": {
+            "Effect": "Deny",
+            "Action": "jobs:GetDeadJob",
+            "Resource": "urn:bento::jobs:dead-job/*",
+            "Condition": { "StringLike": { "jobs:Kind": "files:*" } }
+        } }),
+    )
+    .await;
+    for kind in ["", "?kind=files:DeleteContent"] {
+        let refused = app
+            .get_as(&triage, &format!("/api/v1/jobs/dead{kind}"))
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{kind}: {refused:?}");
+        let detail = refused.body["detail"].as_str().expect("a detail");
+        assert!(!names_a_job(detail), "it names no job: {detail}");
+    }
+    let erasures = app
+        .get_as(&triage, "/api/v1/jobs/dead?kind=users:EraseUserData")
+        .await;
+    assert_eq!(erasures.status, StatusCode::OK, "{erasures:?}");
+    assert_eq!(erasures.body["items"][0]["id"], erasure);
+    assert_eq!(
+        erasures.body["items"][0]["payload"],
+        json!({ "nobody": true })
+    );
 }
 
 #[tokio::test]
