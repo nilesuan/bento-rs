@@ -370,7 +370,7 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 - **Uploads are REST only:** `POST /api/v1/files?name=<name>`, with the content as the body and its media type as `Content-Type`. The body is held in memory, up to `FILES_MAX_BYTES` (10 MiB by default); a larger one gets a 413 (`request.too_large`).
 - **Policies can test what is uploaded.** `files:ContentType` is the media type without parameters, lowercased, so a `Deny` on `text/html` also stops `Text/HTML; charset=utf-8`. `files:Size` is the size in bytes, for limits per role.
 - **Downloads cannot act as pages.** `GET /api/v1/files/{id}/content` answers with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, so an uploaded HTML or SVG file is saved, not run. It also carries `Cache-Control: private, no-store`, so no shared cache keeps a copy.
-- **Names** are what downloads are saved as: 1 to 255 characters, with no slashes, control characters or text-direction overrides (which can make `invoice‮fdp.exe` display as `invoiceexe.pdf`). Non-ASCII names reach the browser through `filename*` (RFC 8187).
+- **Names** are what downloads are saved as: 1 to 255 characters, with no slashes, control characters or invisible text-direction controls, U+061C ARABIC LETTER MARK among them since #187 (an override, U+202E, between `invoice` and `fdp.exe` makes the name display as `invoiceexe.pdf`). Non-ASCII names reach the browser through `filename*` (RFC 8187).
 
 ## Erasing a user
 

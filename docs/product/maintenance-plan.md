@@ -120,7 +120,22 @@ This section is also the internal record behind [SECURITY.md](../../SECURITY.md)
   - It is published once #16 is merged onto `main`, where GitHub shows it in the repository's Security tab.
   - The intake route has not been exercised with a test report: NOT RUN.
 - **security.txt:** N/A, since the template has no website.
-- **Vulnerability register:** none yet, since no vulnerability has been reported. The first report starts one.
+- **Vulnerability register:** the table below, started with five advisories against 0.1.0 ([KI-27](known-issues.md)).
+
+| Advisory | What it allowed | Severity | Found | Fixed on `main` | Published | Release |
+|---|---|---|---|---|---|---|
+| [GHSA-r57r-8c2p-xv38](https://github.com/nilesuan/bento-rs/security/advisories/GHSA-r57r-8c2p-xv38) | One small GraphQL request, from anyone, could abort the server, or hold a core or the memory for minutes, before async-graphql's depth and complexity limits applied | High | By the security review (#132); filed on 2026-12-12 | #183, `facf2f3`, 2026-12-15 | 2026-12-15 | None yet |
+| [GHSA-r598-5v6v-7f8r](https://github.com/nilesuan/bento-rs/security/advisories/GHSA-r598-5v6v-7f8r) | One GraphQL request, with aliases across a batch, could run about 20,000 database queries and take every connection in the pool | High | By the security review (#132); filed on 2026-12-12 | #183, `facf2f3`, 2026-12-15 | 2026-12-15 | None yet |
+| [GHSA-q2hr-6j4q-g892](https://github.com/nilesuan/bento-rs/security/advisories/GHSA-q2hr-6j4q-g892) | Password hashes, 19 MiB each, ran with no bound on how many at once: a burst of sign-ins, or one reset link sent in many requests at once, could get a server limited to 1 GiB killed | High | By the security review (#132); filed on 2026-12-12 | #184, `e28cce6`, 2026-12-15 | 2026-12-15 | None yet |
+| [GHSA-x5pw-28xf-8h9f](https://github.com/nilesuan/bento-rs/security/advisories/GHSA-x5pw-28xf-8h9f) | A JSON or GraphQL body of up to 2 MB took up to 110 times its size in memory to parse: three requests at once could get a server limited to 512 MiB killed | High | By the security review (#132); filed on 2026-12-12 | #185, `1e9cc7e`, 2026-12-15 | 2026-12-15 | None yet |
+| [GHSA-xvcc-xjrq-j87w](https://github.com/nilesuan/bento-rs/security/advisories/GHSA-xvcc-xjrq-j87w) | File names accepted U+061C ARABIC LETTER MARK, a direction control, and user names and email subjects U+2028 and U+2029, line and paragraph separators | Low | On 2026-12-13, and filed that day | #187, `b34ebf9`, 2026-12-15 | 2026-12-15 | None yet |
+
+Each advisory names 0.1.0 as affected (`<= 0.1.0`) and no patched version, and says that its fix is on `main`, at its commit, and in no release yet. No CVE was requested. Each fix's entry in the [changelog](../../CHANGELOG.md#security) says what a project made from 0.1.0 must change.
+
+These five did not follow [Change handling](#change-handling)'s order, which is [SECURITY.md](../../SECURITY.md)'s too: fixed in private, released, then published.
+- **Fixing:** GitHub runs no checks in an advisory's temporary private fork, so each fix written there was landed on `main` through a public pull request instead, where the required checks ran before it merged. All four fixes reached `main` that way, so each, with its changelog entry, was public before the advisories.
+- **Publishing:** on 2026-12-15, the maintainer asked for every advisory to be fixed on `main` and its temporary private fork deleted. Publishing an advisory deletes its fork, so the five were published once the four fixes were on `main`, before any release holds them.
+- **Pending, the Maintainer's decisions:** which release holds the fixes, and when: [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md) ships a vulnerability's fix as a patch of the latest release, but releases are tagged on `main`, which also holds additions since 0.1.0; and whether this plan and SECURITY.md change their order or keep to it next time. Until then, both stay as they are.
 
 ## Operational review cycles
 

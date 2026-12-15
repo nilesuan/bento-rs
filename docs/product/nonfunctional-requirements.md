@@ -15,8 +15,9 @@
 ## Scope and workload
 
 - **Product and critical journeys:** the template itself, as code that projects copy, and the service that it runs before a project changes it. The journeys are in the [PRD](prd.md#users-and-critical-journeys).
-- **Expected traffic, concurrency, payloads and data growth:** unknown. The template has no production traffic, and each project defines its own workload. Two limits are built in:
+- **Expected traffic, concurrency, payloads and data growth:** unknown. The template has no production traffic, and each project defines its own workload. Three limits are built in:
   - job payloads of at most 64 KiB;
+  - request bodies of at most 64 KiB, but uploads, since #185 ([KI-27](known-issues.md));
   - uploads up to `FILES_MAX_BYTES`, held in memory ([architecture](../architecture.md#configuration)).
 - **Supported clients, environments and regions:**
   - clients: any HTTP client, over REST or GraphQL;

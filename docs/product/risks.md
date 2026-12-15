@@ -92,7 +92,7 @@ No risk has been accepted. RISK-03 was treated rather than accepted, as decided 
 
 ## Cybersecurity risk and response dependencies
 
-The [threat model](threat-model.md) holds the security risks of the code, and their treatments. Vulnerability handling for the template is in the [maintenance plan](maintenance-plan.md) and [SECURITY.md](../../SECURITY.md). No vulnerability has been reported, so no vulnerability register exists yet. A project made from the template runs its own security operations.
+The [threat model](threat-model.md) holds the security risks of the code, and their treatments. Vulnerability handling for the template is in the [maintenance plan](maintenance-plan.md) and [SECURITY.md](../../SECURITY.md). Five vulnerabilities of 0.1.0, fixed on `main` and published as advisories on 2026-12-15, start its [vulnerability register](maintenance-plan.md#vulnerability-and-security-operations-loop) ([KI-27](known-issues.md)). A project made from the template runs its own security operations.
 
 ## Completion check
 
