@@ -8,7 +8,11 @@ fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {
         return;
     };
-    let Ok(name) = UserName::parse(text) else {
+    let parsed = UserName::parse(text);
+    if text.contains(['\u{2028}', '\u{2029}']) {
+        assert!(parsed.is_err(), "{text:?}");
+    }
+    let Ok(name) = parsed else {
         return;
     };
     // What `UserName` promises: trimmed, 1 to 100 characters, with no

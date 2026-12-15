@@ -9,9 +9,13 @@ impl UserName {
     pub const MAX_CHARS: usize = 100;
 
     pub fn parse(raw: &str) -> Result<Self, UserError> {
+        // Trimming would otherwise hide line and paragraph separators at the ends.
+        if raw.contains(['\u{2028}', '\u{2029}']) {
+            return Err(UserError::InvalidName);
+        }
         let name = raw.trim();
         if (1..=Self::MAX_CHARS).contains(&name.chars().count())
-            && !name.chars().any(is_control_or_line_break)
+            && !name.chars().any(char::is_control)
         {
             Ok(Self(name.to_owned()))
         } else {
@@ -24,19 +28,13 @@ impl UserName {
     }
 }
 
-/// A control character, or one of the two line breaks that are not:
-/// U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR.
-fn is_control_or_line_break(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn trims_the_name() {
-        assert_eq!(UserName::parse("  Ada  ").unwrap().as_str(), "Ada");
+        assert_eq!(UserName::parse(" \tAda\u{a0} ").unwrap().as_str(), "Ada");
     }
 
     #[test]
@@ -51,8 +49,6 @@ mod tests {
         for raw in [
             "Ada\u{0}",
             "Ada\nYour account is suspended",
-            "Ada\u{2028}Your account is suspended",
-            "Ada\u{2029}Your account is suspended",
             "Ada\tLovelace",
             "Ada\u{1b}[31m",
         ] {
@@ -62,6 +58,23 @@ mod tests {
             UserName::parse("Adá Lovelace").unwrap().as_str(),
             "Adá Lovelace"
         );
+    }
+
+    #[test]
+    fn rejects_line_and_paragraph_separators_even_at_the_ends() {
+        for separator in ['\u{2028}', '\u{2029}'] {
+            for raw in [
+                format!("{separator}Ada"),
+                format!("Ada{separator}"),
+                format!("Ada{separator}Lovelace"),
+            ] {
+                assert_eq!(
+                    UserName::parse(&raw),
+                    Err(UserError::InvalidName),
+                    "{raw:?}"
+                );
+            }
+        }
     }
 
     mod properties {
