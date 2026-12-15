@@ -66,9 +66,10 @@ impl App {
     /// through [`auth::resolve_actor`], which turns its access token and
     /// address into the caller that use cases check. With origins to allow,
     /// [`cors`] answers browsers' preflight requests before that, so they
-    /// need no token. A route reads a body of up to [`MAX_BODY_BYTES`], and
-    /// the upload route up to `max_upload_bytes`; a larger one gets 413
-    /// `request.too_large` unread.
+    /// need no token. The body limit is [`MAX_BODY_BYTES`], or
+    /// `max_upload_bytes` on the upload route. The extractor rejects a
+    /// body frame that would push the total over the limit with 413
+    /// `request.too_large`.
     ///
     /// Problem details (`application/problem+json`) cover
     /// errors from use cases and extractors, and HTTP errors such as an

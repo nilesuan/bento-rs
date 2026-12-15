@@ -166,7 +166,7 @@ Telemetry was exercised by hand (T-10). No alert or runbook has been exercised, 
 
 ## Security assessment evidence
 
-None: no security assessment has been run against the candidate. Each project assesses what it deploys.
+None recorded. A security review of the code, under way in #132, found the four high vulnerabilities of [KI-27](known-issues.md), which 0.1.0 has, and `main` has fixed since 2026-12-15; its record is pending. Each project assesses what it deploys.
 
 ## Input qualification and exclusions
 

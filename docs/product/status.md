@@ -21,8 +21,8 @@
 | Current delivery stage | S8 Operations, since 0.1.0 was released on 2026-12-11, with conditions ([below](#boundary-decision-and-updates)). S7 Launch closed with the release: the tag, its image and its GitHub release |
 | Active parallel work | The reviews that 0.1.0 was released without, each in its issue: #132, #133 and #136. NFR-08's, #134, and NFR-11's, #135, passed on 2026-12-12. The [maintenance plan](maintenance-plan.md), whose schedule is not agreed. #15 and #31, the Claude Code workflows, are merged |
 | Last completed boundary | S7 Launch for 0.1.0, on 2026-12-11: the tag `v0.1.0`, its image and its GitHub release ([below](#boundary-decision-and-updates)) |
-| Next boundary and target scope | The next release, whose scope is not set. The [roadmap](roadmap.md)'s Next holds the candidates, and KI-08, KI-17 and KI-19 are due in it ([known issues](known-issues.md#ki-06-to-ki-09-and-ki-17-to-ki-20)) |
-| Assessment | Released with conditions on 2026-12-11: the security review and the reviews of T-08, NFR-08, NFR-11 and NFR-17 did not run, and follow in #132 to #136 ([below](#boundary-decision-and-updates)). NFR-08's and NFR-11's ran on 2026-12-12 and passed, NFR-11's with findings ([nonfunctional requirements](nonfunctional-requirements.md#evidence)) |
+| Next boundary and target scope | The next release, whose scope is not set. The [roadmap](roadmap.md)'s Next holds the candidates, and KI-08, KI-17 and KI-19 are due in it ([known issues](known-issues.md#ki-06-to-ki-09-and-ki-17-to-ki-20)). KI-27's fixes, on `main` since 2026-12-15, wait for a release: which release holds them, and when, is the Maintainer's decision, pending: [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md) ships a vulnerability's fix as a patch, but `main` also holds additions since 0.1.0 ([known issues](known-issues.md#ki-27-five-vulnerabilities-of-010)) |
+| Assessment | Released with conditions on 2026-12-11: the security review and the reviews of T-08, NFR-08, NFR-11 and NFR-17 did not run, and follow in #132 to #136 ([below](#boundary-decision-and-updates)). NFR-08's and NFR-11's ran on 2026-12-12 and passed, NFR-11's with findings ([nonfunctional requirements](nonfunctional-requirements.md#evidence)). The security review, under way in #132, found four high vulnerabilities in 0.1.0; with a fifth, low, they were fixed on `main` on 2026-12-15, and published as advisories on 2026-12-15, in no release yet ([KI-27](known-issues.md)) |
 | Next review and coordinator | At the next release decision, when a project is made from the template, or when one of #132 to #136 ends; Maintainer |
 
 ## Stage position
@@ -81,9 +81,12 @@ Done on 2026-12-12: the review that NFR-08 rests on, which passed: with no telem
 
 Done on 2026-12-12: the review that NFR-11 rests on, which passed with findings: every migration keeps the running release working, and a new one validates the check that 0.1.0 left `NOT VALID`. Two processes that migrate at once can deadlock ([KI-26](known-issues.md), #152), and the check lacks three rules (#151) ([nonfunctional requirements](nonfunctional-requirements.md#evidence), #135).
 
+Done on 2026-12-15: the fixes for five vulnerabilities of 0.1.0, four of which the security review found (#132), merged on `main`; their advisories were published on 2026-12-15, before a release holds the fixes ([below](#boundary-decision-and-updates), [KI-27](known-issues.md)). The review's record is still to be written.
+
 The next actions:
 1. Run the reviews accepted as NOT RUN for 0.1.0, each in its issue: #132, #133 and #136.
 2. Set the security review's date (#132), which the [register](register.md)'s gaps lack.
+3. Decide, as the Maintainer, which release holds KI-27's fixes, and when, and whether SECURITY.md and the [maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop) change their order, fixed in private, released, then published, which KI-27's advisories did not follow ([known issues](known-issues.md#ki-27-five-vulnerabilities-of-010)).
 
 DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are at their newest releases ([ADR 0023](../adr/0023-minimum-rust-1-94-1.md)).
 
@@ -115,6 +118,13 @@ DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are a
 - **Checked again from outside, the same day:** each of the three tags names that digest. `cosign verify` 3.1.6 passes with the identity that [run the image](../guides/run-the-image.md#1-check-the-image) gives. Grype 0.122.1, the scan's version, matches 24 vulnerabilities in its 454 packages, none with a fix: 6 High, 6 Medium and 3 Low that Debian will not fix, and 9 Negligible. The release's scan, which fails only on a High or Critical one with a fix, logged the 24 as ignored by its rules: those of `only-fixed` alone, since it reads no `grype.yaml`.
 - **The [GitHub release](https://github.com/nilesuan/bento-rs/releases/tag/v0.1.0):** published at 22:24:12Z, with the changelog's section as its notes.
 
+**Five advisories against 0.1.0: fixed on `main` on 2026-12-15, and published on 2026-12-15** ([KI-27](known-issues.md), [vulnerability register](maintenance-plan.md#vulnerability-and-security-operations-loop)):
+- **Found:** GHSA-r57r-8c2p-xv38, GHSA-r598-5v6v-7f8r, GHSA-q2hr-6j4q-g892 and GHSA-x5pw-28xf-8h9f, high, by the security review of the code against the [threat model](threat-model.md), which goes on in #132; GHSA-xvcc-xjrq-j87w, low, on 2026-12-13.
+- **Fixed on `main`,** each by a public pull request, squash-merged on 2026-12-15: #183 at 14:24Z, as `facf2f3`, for GHSA-r57r-8c2p-xv38 and GHSA-r598-5v6v-7f8r; #184, as `e28cce6`, for GHSA-q2hr-6j4q-g892; #185, as `1e9cc7e`, for GHSA-x5pw-28xf-8h9f; and #187, as `b34ebf9`, for GHSA-xvcc-xjrq-j87w. Each fix's changelog entry says what a project made from 0.1.0 must change.
+- **Published on 2026-12-15:** each advisory names 0.1.0 as affected and no patched version, and says that its fix is on `main`, at its commit, and in no release yet. No CVE was requested.
+- **Not in the order of SECURITY.md,** fixed in private, released, then published, which the maintenance plan follows. GitHub runs no checks in an advisory's temporary private fork, so each fix written there was landed on `main` through a public pull request; and the maintainer asked, on 2026-12-15, for every advisory to be fixed on `main` and its fork deleted, which publishing it does.
+- **Pending, the Maintainer's decisions:** which release holds the fixes, and when, and whether SECURITY.md and the maintenance plan change their order.
+
 This record is maintained by hand. Update it when evidence, ownership, requirements, dependencies or the release state change.
 
 ## Agent assistance for this scope
@@ -139,9 +149,9 @@ The telemetry is defined and was exercised by hand in #10 ([observability plan](
 ## Cybersecurity and incident readiness
 
 - **Assets and controls:** the [threat model](threat-model.md).
-- **Vulnerabilities:** no report has come in. Dependabot shows no alert on `main` ([maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop)).
-- **Exposure:** KI-02 is fixed by #42, KI-13 by #38, KI-15 by #43 and KI-16 by #47 ([closure evidence](known-issues.md#closure-evidence)); the [threat model](threat-model.md#threat-and-treatment-ledger) records the remaining OIDC risks. KI-04 and KI-12 are fixed by #32.
-- **Assessment:** no security assessment has been run.
+- **Vulnerabilities:** five, in 0.1.0, each published as a GitHub security advisory on 2026-12-15: four high, found by the security review (#132), and one low, found on 2026-12-13. All five are fixed on `main` since 2026-12-15, in no release yet ([KI-27](known-issues.md), [vulnerability register](maintenance-plan.md#vulnerability-and-security-operations-loop)). Dependabot showed no open alert on 2026-12-15.
+- **Exposure:** KI-02 is fixed by #42, KI-13 by #38, KI-15 by #43 and KI-16 by #47 ([closure evidence](known-issues.md#closure-evidence)); the [threat model](threat-model.md#threat-and-treatment-ledger) records the remaining OIDC risks. KI-04 and KI-12 are fixed by #32. A deployment of 0.1.0, and a project made from it, keeps KI-27's vulnerabilities until it takes their fixes.
+- **Assessment:** the security review of the code against the threat model is under way in #132. It found KI-27's four high vulnerabilities, and its record is still to be written. No other security assessment has been run.
 - **Intake:** private vulnerability reporting is on. [SECURITY.md](../../SECURITY.md) is published on `main` since #16 merged, on 2026-12-05; it promises no response time, as the maintainer decided on 2026-12-11.
 - **Incidents:** none, and no incident is active.
 
