@@ -50,7 +50,7 @@ impl FileRow {
         Ok(File::restore(
             FileId::from_uuid(self.id),
             OwnerId::from_uuid(self.owner_id),
-            FileName::parse(&self.name).map_err(|_| corrupt("name"))?,
+            FileName::from_stored(&self.name).map_err(|_| corrupt("name"))?,
             ContentType::parse(&self.content_type).map_err(|_| corrupt("content_type"))?,
             u64::try_from(self.size_bytes).map_err(|_| corrupt("size_bytes"))?,
             BlobKey::parse(&self.blob_key).ok_or_else(|| corrupt("blob_key"))?,

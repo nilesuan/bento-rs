@@ -120,4 +120,34 @@ mod postgres {
         assert_eq!(status, "failed");
         assert_eq!(last_error.as_deref(), Some("unreadable: invalid recipient"));
     }
+
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_subject_that_an_earlier_release_stored_is_still_sent(pool: PgPool) {
+        let outbox = PgNotificationRepository::new(pool.clone());
+        let now = Timestamp::now();
+        // Earlier releases accepted U+2028 and U+2029 inside a subject.
+        let queued = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO notifications.notifications \
+         (id, channel, recipient, subject, body, status, attempts, created_at, next_attempt_at) \
+         VALUES ($1, 'email', 'ada@example.com', $2, 'Hi Ada', 'pending', 0, $3, $3)",
+        )
+        .bind(queued)
+        .bind("Welcome\u{2028}to Bento")
+        .bind(PgTimestamp::from(now))
+        .execute(&pool)
+        .await
+        .expect("insert a row as an earlier release could");
+
+        let claimed = outbox
+            .claim_due(now, now + TimeDelta::minutes(5), 10)
+            .await
+            .expect("claim");
+
+        assert_eq!(claimed.len(), 1, "claimed, not set aside");
+        assert_eq!(claimed[0].id().as_uuid(), queued);
+        let Message::Email(email) = claimed[0].message();
+        assert_eq!(email.subject().as_str(), "Welcome to Bento");
+    }
 }

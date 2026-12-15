@@ -80,6 +80,15 @@ impl FileName {
         Ok(Self(name.to_owned()))
     }
 
+    /// A name as it was stored, by this release or an earlier one. Earlier
+    /// releases accepted U+061C ARABIC LETTER MARK: it is read as U+FFFD
+    /// REPLACEMENT CHARACTER, so that every name those releases stored
+    /// still loads, and none displays out of order. Otherwise as
+    /// [`FileName::parse`].
+    pub fn from_stored(stored: &str) -> Result<Self, FileError> {
+        Self::parse(&stored.replace('\u{061c}', "\u{fffd}"))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -316,6 +325,25 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_arabic_letter_mark_is_read_as_a_replacement_character() {
+        assert_eq!(
+            FileName::from_stored("invoice\u{61c}.pdf")
+                .unwrap()
+                .as_str(),
+            "invoice\u{fffd}.pdf"
+        );
+        assert_eq!(
+            FileName::from_stored("\u{61c}").unwrap().as_str(),
+            "\u{fffd}"
+        );
+        assert_eq!(
+            FileName::from_stored("invoice\u{202e}fdp.exe"),
+            Err(FileError::InvalidName),
+            "any other character a name may not hold is still refused"
+        );
+    }
+
+    #[test]
     fn content_types_are_normalized_and_keep_their_parameters() {
         let content_type = ContentType::parse(" Text/Plain ;charset=UTF-8 ").unwrap();
 
@@ -442,6 +470,12 @@ mod tests {
             ]
         }
 
+        /// Names as earlier releases may have stored them, with U+061C
+        /// among their characters.
+        fn stored_file_name_text() -> impl Strategy<Value = String> {
+            string_regex("[ .a-zA-Z0-9é報_\u{61c}-]{1,255}").unwrap()
+        }
+
         /// Mostly media types, in any case and with parameters, some past
         /// the longest, and mostly what media types may not hold.
         fn content_type_text() -> impl Strategy<Value = String> {
@@ -486,6 +520,31 @@ mod tests {
                         |c: char| c == '/' || c == '\\' || c.is_control() || DIRECTION.contains(&c);
                     prop_assert!(!text.chars().any(forbidden));
                     prop_assert_eq!(FileName::parse(text), Ok(name.clone()));
+                    prop_assert_eq!(FileName::from_stored(text), Ok(name.clone()));
+                }
+            }
+
+            #[test]
+            fn every_name_that_earlier_releases_stored_still_loads(
+                raw in prop_oneof![file_name_text(), stored_file_name_text()],
+            ) {
+                // What they stored: the name trimmed, 1 to 255 characters,
+                // not `.` or `..`, with no `/`, `\`, control character or
+                // text-direction control but U+061C.
+                let stored = raw.trim();
+                let forbidden = |c: char| {
+                    c == '/'
+                        || c == '\\'
+                        || c.is_control()
+                        || (DIRECTION.contains(&c) && c != '\u{61c}')
+                };
+                if (1..=FileName::MAX_CHARS).contains(&stored.chars().count())
+                    && stored != "."
+                    && stored != ".."
+                    && !stored.chars().any(forbidden)
+                {
+                    let name = FileName::from_stored(stored);
+                    prop_assert!(name.is_ok(), "{stored:?}");
                 }
             }
 

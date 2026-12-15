@@ -18,6 +18,7 @@ fuzz_target!(|data: &[u8]| {
     assert!((1..=UserName::MAX_CHARS).contains(&value.chars().count()));
     assert!(!value.chars().any(char::is_control), "{value:?}");
     assert!(!value.contains(['\u{2028}', '\u{2029}']), "{value:?}");
-    // The Postgres adapter reads a stored name back with `parse`.
     assert_eq!(UserName::parse(value).ok(), Some(name.clone()));
+    // The Postgres adapter reads a stored name back with `from_stored`.
+    assert_eq!(UserName::from_stored(value).ok(), Some(name.clone()));
 });

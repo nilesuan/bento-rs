@@ -19,6 +19,14 @@ impl UserName {
         }
     }
 
+    /// A name as it was stored, by this release or an earlier one. Earlier
+    /// releases accepted U+2028 and U+2029 inside a name: they are read as
+    /// spaces, so that every name those releases stored still loads, and
+    /// none holds a line break. Otherwise as [`UserName::parse`].
+    pub fn from_stored(stored: &str) -> Result<Self, UserError> {
+        Self::parse(&stored.replace(['\u{2028}', '\u{2029}'], " "))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -64,6 +72,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_stored_line_break_is_read_as_a_space() {
+        for stored in ["Ada\u{2028}Lovelace", "Ada\u{2029}Lovelace"] {
+            assert_eq!(
+                UserName::from_stored(stored).unwrap().as_str(),
+                "Ada Lovelace"
+            );
+        }
+        assert_eq!(
+            UserName::from_stored("Ada\nLovelace"),
+            Err(UserError::InvalidName),
+            "any other character a name may not hold is still refused"
+        );
+    }
+
     mod properties {
         use proptest::prelude::*;
         use proptest::string::string_regex;
@@ -86,6 +109,12 @@ mod tests {
             ]
         }
 
+        /// Names as earlier releases may have stored them, with U+2028 and
+        /// U+2029 among their characters.
+        fn stored_name_text() -> impl Strategy<Value = String> {
+            string_regex("[a-zA-Z0-9 .'é報\u{2028}\u{2029}-]{1,100}").unwrap()
+        }
+
         proptest! {
             #[test]
             fn a_name_is_trimmed_without_control_characters_and_reads_back_the_same(
@@ -98,6 +127,22 @@ mod tests {
                     prop_assert!(!text.chars().any(char::is_control));
                     prop_assert!(!text.contains(['\u{2028}', '\u{2029}']), "a line break: {text:?}");
                     prop_assert_eq!(UserName::parse(text), Ok(name.clone()));
+                    prop_assert_eq!(UserName::from_stored(text), Ok(name.clone()));
+                }
+            }
+
+            #[test]
+            fn every_name_that_earlier_releases_stored_still_loads(
+                raw in prop_oneof![name_text(), stored_name_text()],
+            ) {
+                // What they stored: the name trimmed, 1 to 100 characters,
+                // with no control character.
+                let stored = raw.trim();
+                if (1..=UserName::MAX_CHARS).contains(&stored.chars().count())
+                    && !stored.chars().any(char::is_control)
+                {
+                    let name = UserName::from_stored(stored);
+                    prop_assert!(name.is_ok(), "{stored:?}");
                 }
             }
         }

@@ -48,15 +48,16 @@ struct NotificationRow {
 }
 
 impl NotificationRow {
-    /// Rows are validated on the way in, so a row that no longer parses is
-    /// corrupt, or was written by a later build. The error names the field,
+    /// Rows are validated on the way in, and a subject is read as any
+    /// release may have stored it, so a row that does not parse is corrupt,
+    /// or was written by a later build. The error names the field,
     /// and holds nothing from the row.
     fn into_notification(self) -> Result<Notification, String> {
         let corrupt = |field: &str| format!("invalid {field}");
         let message = match self.channel.as_str() {
             "email" => Message::Email(Email::new(
                 EmailAddress::parse(&self.recipient).map_err(|_| corrupt("recipient"))?,
-                Subject::parse(self.subject.as_deref().unwrap_or_default())
+                Subject::from_stored(self.subject.as_deref().unwrap_or_default())
                     .map_err(|_| corrupt("subject"))?,
                 self.body,
             )),

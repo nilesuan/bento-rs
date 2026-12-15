@@ -22,6 +22,7 @@ fuzz_target!(|data: &[u8]| {
             .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
         "{value:?}"
     );
-    // The Postgres adapter reads a stored subject back with `parse`.
     assert_eq!(Subject::parse(value).ok(), Some(subject.clone()));
+    // The Postgres adapter reads a stored subject back with `from_stored`.
+    assert_eq!(Subject::from_stored(value).ok(), Some(subject.clone()));
 });

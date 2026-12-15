@@ -67,6 +67,14 @@ impl Subject {
         }
     }
 
+    /// A subject as it was stored, by this release or an earlier one.
+    /// Earlier releases accepted U+2028 and U+2029 inside a subject: they
+    /// are read as spaces, so that every email those releases queued can
+    /// still be sent, on one line. Otherwise as [`Subject::parse`].
+    pub fn from_stored(stored: &str) -> Result<Self, NotificationError> {
+        Self::parse(&stored.replace(['\u{2028}', '\u{2029}'], " "))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -196,6 +204,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_stored_line_break_is_read_as_a_space() {
+        assert_eq!(
+            Subject::from_stored("Hi\u{2028}there\u{2029}again")
+                .unwrap()
+                .as_str(),
+            "Hi there again"
+        );
+        assert_eq!(
+            Subject::from_stored("Hi\r\nBcc: someone@example.com"),
+            Err(NotificationError::InvalidSubject),
+            "any other character a subject may not hold is still refused"
+        );
+    }
+
     mod properties {
         use proptest::prelude::*;
         use proptest::string::string_regex;
@@ -246,6 +269,12 @@ mod tests {
             ]
         }
 
+        /// Subjects as earlier releases may have stored them, with U+2028
+        /// and U+2029 among their characters.
+        fn stored_subject_text() -> impl Strategy<Value = String> {
+            string_regex("[a-zA-Z0-9 ,.!?é報\u{2028}\u{2029}-]{1,200}").unwrap()
+        }
+
         /// `local@domain.tld`: one `@`, something before it, and a domain of
         /// two labels or more, none of them empty.
         fn is_local_at_domain_tld(address: &str) -> bool {
@@ -282,6 +311,22 @@ mod tests {
                         "a line break: {text:?}"
                     );
                     prop_assert_eq!(Subject::parse(text), Ok(subject.clone()));
+                    prop_assert_eq!(Subject::from_stored(text), Ok(subject.clone()));
+                }
+            }
+
+            #[test]
+            fn every_subject_that_earlier_releases_stored_still_loads(
+                raw in prop_oneof![subject_text(), stored_subject_text()],
+            ) {
+                // What they stored: the subject trimmed, 1 to 200
+                // characters, with no control character.
+                let stored = raw.trim();
+                if (1..=Subject::MAX_CHARS).contains(&stored.chars().count())
+                    && !stored.chars().any(char::is_control)
+                {
+                    let subject = Subject::from_stored(stored);
+                    prop_assert!(subject.is_ok(), "{stored:?}");
                 }
             }
         }

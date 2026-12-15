@@ -21,8 +21,9 @@ fuzz_target!(|data: &[u8]| {
     );
     assert!(!value.chars().any(char::is_control), "{value:?}");
     assert!(!value.chars().any(overrides_direction), "{value:?}");
-    // The Postgres adapter reads a stored name back with `parse`.
     assert_eq!(FileName::parse(value).ok(), Some(name.clone()));
+    // The Postgres adapter reads a stored name back with `from_stored`.
+    assert_eq!(FileName::from_stored(value).ok(), Some(name.clone()));
 });
 
 fn overrides_direction(c: char) -> bool {
