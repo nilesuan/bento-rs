@@ -91,7 +91,7 @@ The handbook's areas, and what this repository does with each. Every decision is
 | Team delivery and engineering leadership | N/A | One maintainer | A second maintainer |
 | Branching strategy, commit messages, pull requests, code review | Combined | The [delivery plan](delivery-plan.md#ordered-work), [AGENTS.md](../../AGENTS.md), [CONTRIBUTING.md](../../CONTRIBUTING.md) and the [pull request template](../../.github/pull_request_template.md) | None |
 | Versioning and release policy | Combined | [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md) for what a number promises, [ADR 0037](../adr/0037-what-the-api-promises-its-clients.md) for the API's clients, and the release steps in the [delivery plan](delivery-plan.md#ready-and-done) | When a release breaks either promise |
-| Security review of the stack | Missing | The threat model reviews the design. A review of the changes as a whole is under way in #132: it found the four high vulnerabilities of [KI-27](known-issues.md), but has no record yet. The maintainer decided on 2026-12-11 to release 0.1.0 without it ([status](status.md#boundary-decision-and-updates)) | Not set: #132 |
+| Security review of the stack | Combined | In the [threat model](threat-model.md#verification-and-security-review): on 2026-12-11 and 2026-12-12, a coding agent reviewed the code at `35c8573`, 0.1.0's, against it, under the Maintainer's supervision (#132). It found the four high vulnerabilities of [KI-27](known-issues.md), and the weaknesses of KI-28. No independent review has been run. The maintainer had decided on 2026-12-11 to release 0.1.0 without it ([status](status.md#boundary-decision-and-updates)) | The threat model's review triggers; an independent review, when a project needs one |
 | Governance and commercial: strategy, budget, terms, agreements | N/A | MIT-licensed, unfunded, with no service agreement. The product brief holds the strategy | Funding or a commercial use |
 | Specialist packs: billing, mobile, data pipelines, AI evaluation | N/A | The template has none of them | A project adds one |
 | Localization | Conditional | Errors and emails are in English; stored names keep any language | A project serves other languages |
@@ -118,7 +118,6 @@ The handbook's areas, and what this repository does with each. Every decision is
 
 | Missing or outdated information | Impact | Required evidence | Owner | Due |
 |---|---|---|---|---|
-| Security review of the stack | Defects that no test shows may ship | A review of the stack and of the fixes decided on 2026-12-05 against the [threat model](threat-model.md). The maintainer decided on 2026-12-11 to release 0.1.0 without it | Maintainer | Not set: #132 |
 | Third-party notices | The licence terms of the shipped crates are not shown | A generated list, such as from `cargo about` | Maintainer | Before a project distributes the image |
 | User research | The template fits one maintainer's needs, unconfirmed by anyone else | Interviews or the use of a second adopter | Maintainer | A second adopter |
 
@@ -140,4 +139,4 @@ N/A: no acquisition is in scope.
 
 - [x] Every applicable lifecycle area has an owner and an authoritative location.
 - [x] Combined or inapplicable documents have a recorded rationale.
-- [ ] Documentation gaps have owners and follow-up dates: each has an owner, but the security review's date is not set (#132).
+- [x] Documentation gaps have owners and follow-up dates: each has an owner, and the event that brings it up again.
