@@ -108,6 +108,10 @@ anyhow = "1.0.105"
 argon2 = "0.6.0"
 async-graphql = { version = "7.2.1", default-features = false, features = ["graphiql", "uuid"] }
 async-graphql-axum = "7.2.1"
+# The values a GraphQL query is written with, which may name variables: the
+# server measures a query before async-graphql checks it, and async-graphql
+# does not export this type. Keep its version with async-graphql's.
+async-graphql-value = "7.2.1"
 async-trait = "0.1.92"
 # SQS, for the job queue, and SES's API v2, for email. The AWS SDK reads
 # credentials and the region as every AWS SDK does: environment variables,

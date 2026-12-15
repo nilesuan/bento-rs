@@ -459,6 +459,193 @@ async fn a_batch_holds_up_to_ten_operations() {
     assert_eq!(eleven.body["code"], "graphql.batch_too_long");
 }
 
+/// Sends `query`, with `variables`, and says whether it was refused as too
+/// large before async-graphql read it.
+async fn refused_as_too_large(app: &TestApp, query: &str, variables: Value) -> bool {
+    let body = json!({ "query": query, "variables": variables }).to_string();
+    let response = app.post_raw("/graphql", &body).await;
+    match response.status {
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            assert_eq!(
+                response.body["code"], "graphql.query_too_large",
+                "{response:?}"
+            );
+            true
+        }
+        StatusCode::OK => false,
+        _ => panic!("neither refused nor answered: {response:?}"),
+    }
+}
+
+#[tokio::test]
+async fn fragments_are_measured_before_async_graphql_expands_them() {
+    let app = TestApp::in_memory().await;
+    // Each fragment spreads the next three times: 3^30 selections in 1 KB.
+    let mut spread = String::from("{ ...f0 }\n");
+    for i in 0..30 {
+        let next = i + 1;
+        spread += &format!("fragment f{i} on Query {{ ...f{next} ...f{next} ...f{next} }}\n");
+    }
+    spread += "fragment f30 on Query { __typename }";
+    // No operation spreads these, and each goes a call deeper.
+    let mut chained = String::from("{ __typename }\n");
+    for i in 0..10_000 {
+        chained += &format!("fragment f{i} on Query {{ a ...f{} }}\n", i + 1);
+    }
+    chained += "fragment f10000 on Query { a }";
+
+    assert!(refused_as_too_large(&app, &spread, json!({})).await);
+    assert!(refused_as_too_large(&app, &chained, json!({})).await);
+    assert!(
+        !refused_as_too_large(
+            &app,
+            "{ ...F ...F } fragment F on Query { enabledFeatures }",
+            json!({})
+        )
+        .await
+    );
+}
+
+#[tokio::test]
+async fn a_value_nested_too_deep_is_refused_before_it_is_parsed() {
+    let app = TestApp::in_memory().await;
+    // Braces and parentheses are two levels: 62 brackets reach 64.
+    let nested = |depth: usize| {
+        format!(
+            "{{ enabledFeatures @include(if: {}true{}) }}",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    };
+
+    assert!(!refused_as_too_large(&app, &nested(62), json!({})).await);
+    assert!(refused_as_too_large(&app, &nested(63), json!({})).await);
+    assert!(refused_as_too_large(&app, &nested(3_000), json!({})).await);
+}
+
+#[tokio::test]
+async fn a_block_string_left_open_is_refused_before_it_is_parsed() {
+    let app = TestApp::in_memory().await;
+    // async-graphql's parser reads `"""a"` as two strings, and nests the
+    // list after them, which a scan for nesting would read as a string.
+    let hidden = format!(
+        r#"{{ enabledFeatures @include(if: ["""a" {}true{} ]) }}"#,
+        "[".repeat(3_000),
+        "]".repeat(3_000)
+    );
+    // It looks for the end of each `"""` as far as the end of the query.
+    let slow = format!(
+        "{{ enabledFeatures @include(if: [{}]) }}",
+        r#""""x\\""#.repeat(8_000)
+    );
+
+    for query in [hidden, slow] {
+        let body = json!({ "query": query }).to_string();
+        let response = app.post_raw("/graphql", &body).await;
+
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{response:?}"
+        );
+        assert_eq!(response.body["code"], "request.invalid_body");
+    }
+}
+
+#[tokio::test]
+async fn a_request_holds_up_to_a_hundred_conflicts_between_fields() {
+    let app = TestApp::in_memory().await;
+    // Each later `x` names another field than the first.
+    let conflicts = |n: usize| {
+        format!(
+            "{{ __typename }} fragment F on Query {{ x: __typename{} }}",
+            " x: enabledFeatures".repeat(n)
+        )
+    };
+
+    assert!(!refused_as_too_large(&app, &conflicts(100), json!({})).await);
+    assert!(refused_as_too_large(&app, &conflicts(101), json!({})).await);
+}
+
+#[tokio::test]
+async fn a_query_that_async_graphql_would_answer_with_millions_of_errors_is_refused() {
+    let app = TestApp::in_memory().await;
+    // Each later `a` lacks the first's 1,000 arguments: 2 million conflicts,
+    // each an error, in 13 KB.
+    let arguments: Vec<String> = (0..1_000).map(|i| format!("x{i}: 1")).collect();
+    let arguments = format!(
+        "{{ __typename }} fragment F on Query {{ a({}){} }}",
+        arguments.join(", "),
+        " a".repeat(2_000)
+    );
+    // A name of 100 KB, which each conflict's error would repeat.
+    let name = format!(
+        "{{ __typename }} fragment F on Query {{ a: {}{} }}",
+        "z".repeat(100_000),
+        " a: b".repeat(1_000)
+    );
+
+    assert!(refused_as_too_large(&app, &arguments, json!({})).await);
+    assert!(refused_as_too_large(&app, &name, json!({})).await);
+}
+
+#[tokio::test]
+async fn a_variable_counts_its_value_at_each_place_it_is_used() {
+    let app = TestApp::in_memory().await;
+    let fields: Vec<String> = (0..100)
+        .map(|i| format!("t{i}: __typename @include(if: $v)"))
+        .collect();
+    let query = format!("query($v: Boolean!) {{ {} }}", fields.join(" "));
+
+    assert!(!refused_as_too_large(&app, &query, json!({ "v": true })).await);
+    assert!(refused_as_too_large(&app, &query, json!({ "v": vec![0; 100] })).await);
+}
+
+#[tokio::test]
+async fn a_request_asks_for_up_to_fifty_fields_of_query_and_mutation() {
+    let app = TestApp::in_memory().await;
+    let aliases = |len: usize| {
+        let fields: Vec<String> = (0..len).map(|i| format!("f{i}: enabledFeatures")).collect();
+        json!({ "query": format!("{{ {} }}", fields.join(" ")) })
+    };
+    let typenames: Vec<String> = (0..100).map(|i| format!("t{i}: __typename")).collect();
+
+    let fifty = app.post_raw("/graphql", &aliases(50).to_string()).await;
+    let fifty_one = app.post_raw("/graphql", &aliases(51).to_string()).await;
+    let batch = app
+        .post_raw("/graphql", &json!(vec![aliases(5); 10]).to_string())
+        .await;
+    let batch_and_one = app
+        .post_raw(
+            "/graphql",
+            &json!([vec![aliases(5); 9], vec![aliases(6)]].concat()).to_string(),
+        )
+        .await;
+    let typename = app
+        .post_raw(
+            "/graphql",
+            &json!({ "query": format!("{{ {} }}", typenames.join(" ")) }).to_string(),
+        )
+        .await;
+
+    assert_eq!(fifty.status, StatusCode::OK, "{fifty:?}");
+    assert_eq!(fifty.body["data"]["f49"], json!([]), "{fifty:?}");
+    assert_eq!(
+        fifty_one.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{fifty_one:?}"
+    );
+    assert_eq!(fifty_one.body["code"], "graphql.too_many_fields");
+    assert_eq!(batch.status, StatusCode::OK, "{batch:?}");
+    assert_eq!(batch_and_one.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(batch_and_one.body["code"], "graphql.too_many_fields");
+    assert_eq!(
+        typename.status,
+        StatusCode::OK,
+        "__typename reads nothing: {typename:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_body_over_two_megabytes_is_refused_unread() {
     let app = TestApp::in_memory().await;
