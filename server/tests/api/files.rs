@@ -70,6 +70,7 @@ async fn users_upload_download_list_and_delete_their_own_files() {
     );
     assert_eq!(content.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     assert_eq!(content.headers[header::CONTENT_SECURITY_POLICY], "sandbox");
+    assert_eq!(content.headers[header::CACHE_CONTROL], "private, no-store");
 
     let listed = app.get_as(&ada, "/api/v1/files").await;
     assert_eq!(listed.status, StatusCode::OK);
