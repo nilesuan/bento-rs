@@ -7,7 +7,7 @@ use identity_domain::{
 };
 use kernel::{AppError, ErasedUser, TimeDelta, UserEraser};
 
-use crate::sessions::REVOCATION_TTL;
+use crate::sessions::deleted_user_revocation;
 
 /// Every store in which the identity module keeps something about a user,
 /// whoever keeps the accounts: a project that moved from passwords to an
@@ -25,8 +25,9 @@ pub struct IdentityStores {
 /// The identity module's [`UserEraser`]: stops a deleted user's access
 /// tokens, then deletes their sessions, the tokens of their email links,
 /// their password and the links to their identity at a provider. It runs
-/// first, so that nothing the user does with a token they still hold
-/// outlasts the erasure of the rest (ADR 0042).
+/// first, so that their tokens are refused before the rest is erased, even
+/// where the request that deleted them could not stop them (ADR 0042,
+/// ADR 0074).
 ///
 /// A request that was past its check of the account when the user was
 /// deleted may still save a session or an email link afterwards, and a
@@ -35,12 +36,14 @@ pub struct IdentityStores {
 /// passwords, so that a reset that runs while this does either finds its
 /// link gone or sets a password that is then deleted.
 ///
-/// The access tokens stop at once, as a deleted service account's do
-/// (ADR 0026): they name the user, and are refused until they expire,
-/// including the one that a refresh past its check of the account may
-/// still issue. Behind an identity provider, the provider keeps the
-/// account: a token it issues makes the account here again, so delete the
-/// user there first.
+/// The access tokens stopped already, as the user was deleted
+/// ([`TokenRevocationService`](crate::TokenRevocationService)), unless the
+/// list of revoked tokens could not answer then. Each pass lists the user
+/// again, for as long (ADR 0074): their tokens name them, and are refused
+/// until they expire, including the one that a refresh past its check of
+/// the account may still issue. Behind an identity provider, the provider
+/// keeps the account: a token it issues makes the account here again, so
+/// delete the user there first.
 #[derive(Clone)]
 pub struct EraseUserIdentity {
     stores: IdentityStores,
@@ -57,11 +60,10 @@ impl EraseUserIdentity {
     /// may live: each pass's entry alone refuses that token until it has
     /// expired, however late the next pass runs (ADR 0042).
     pub fn new(stores: IdentityStores, request_timeout: Duration) -> Self {
-        let revocation = TimeDelta::from_std(request_timeout)
-            .ok()
-            .and_then(|timeout| REVOCATION_TTL.checked_add(timeout))
-            .unwrap_or(TimeDelta::MAX);
-        Self { stores, revocation }
+        Self {
+            stores,
+            revocation: deleted_user_revocation(request_timeout),
+        }
     }
 }
 
@@ -87,8 +89,8 @@ mod tests {
     use std::sync::Mutex;
 
     use identity_domain::{
-        Account, Credential, ExternalIdentityRepository, OneTimeToken, PasswordHash, SessionId,
-        TokenHash, TokenPurpose, UserAccounts,
+        Account, Credential, ExternalIdentityRepository, OneTimeToken, PasswordHash, TokenHash,
+        TokenPurpose, UserAccounts,
     };
     use identity_infrastructure::InMemoryExternalIdentityRepository;
     use kernel::{Actor, ErrorKind, Timestamp};
@@ -98,7 +100,10 @@ mod tests {
     use crate::{
         AccountUseCases, IdentityPorts, MAX_ACCESS_TOKEN_TTL, ResetPassword, ResetPasswordInput,
         SessionSettings,
-        testing::{Accounts, Harness, PASSWORD, UnreachableRevokedTokens, provider_claims},
+        testing::{
+            Accounts, Harness, NotedRevocations, PASSWORD, UnreachableRevokedTokens,
+            provider_claims,
+        },
     };
 
     /// The longest a request may run, by default.
@@ -325,38 +330,6 @@ mod tests {
         assert_eq!(ports.refresh_tokens.find(&saved).await.unwrap(), None);
     }
 
-    /// The list of revoked tokens, noting how long it is asked to keep each
-    /// principal on it.
-    struct NotedRevocations {
-        inner: Arc<dyn RevokedTokens>,
-        principals: Mutex<Vec<(Uuid, TimeDelta)>>,
-    }
-
-    #[async_trait]
-    impl RevokedTokens for NotedRevocations {
-        async fn revoke_sessions(
-            &self,
-            sessions: &[SessionId],
-            ttl: TimeDelta,
-        ) -> Result<(), AppError> {
-            self.inner.revoke_sessions(sessions, ttl).await
-        }
-
-        async fn revoke_principal(&self, principal: Uuid, ttl: TimeDelta) -> Result<(), AppError> {
-            self.principals.lock().unwrap().push((principal, ttl));
-            self.inner.revoke_principal(principal, ttl).await
-        }
-
-        async fn is_revoked(
-            &self,
-            principal: Uuid,
-            session: Option<SessionId>,
-            issued_at: Timestamp,
-        ) -> Result<bool, AppError> {
-            self.inner.is_revoked(principal, session, issued_at).await
-        }
-    }
-
     #[tokio::test]
     async fn a_token_that_a_refresh_under_way_issues_is_refused_until_it_expires() {
         // Two minutes: longer than the minute the list keeps past a token's
@@ -365,10 +338,7 @@ mod tests {
         let harness = Harness::new();
         let ada = harness.sign_up("ada@example.com").await;
         let ports = harness.ports();
-        let revocations = Arc::new(NotedRevocations {
-            inner: ports.revoked_tokens.clone(),
-            principals: Mutex::default(),
-        });
+        let revocations = Arc::new(NotedRevocations::new(ports.revoked_tokens.clone()));
         let identities = Arc::new(InMemoryExternalIdentityRepository::default());
         let meanwhile = DeletedMeanwhile {
             users: harness.users.clone(),
@@ -409,7 +379,7 @@ mod tests {
             .read(&late.access_token)
             .expect("a token the server signed")
             .expires_at;
-        let noted = revocations.principals.lock().unwrap().clone();
+        let noted = revocations.principals();
         let [(principal, kept_for)] = noted[..] else {
             panic!("one revocation, the first pass's: {noted:?}");
         };

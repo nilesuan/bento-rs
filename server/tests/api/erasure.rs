@@ -1,7 +1,8 @@
-//! Deleting a user, over REST and GraphQL: who may, and that every module
-//! then erases what it held about them (ADR 0042).
+//! Deleting a user, over REST and GraphQL: who may, that their tokens stop
+//! at once (ADR 0074), and that every module then erases what it held about
+//! them (ADR 0042).
 
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use files_application::UploadFileInput;
 use identity_infrastructure::testing::FakeProvider;
 use kernel::{Actor, TimeDelta};
@@ -15,6 +16,9 @@ use crate::support::{PASSWORD, TestApp, TestUser};
 fn user_uri(user: &TestUser) -> String {
     format!("/api/v1/users/{}", user.id)
 }
+
+/// What only an admin may read, as RB-02 checks an admin.
+const ADMIN_CHECK: &str = "/api/v1/jobs/dead?limit=1";
 
 /// How long after the erasure's first pass the last is due: a minute after
 /// the longest a request or a try of a job may run.
@@ -63,6 +67,11 @@ async fn only_admins_delete_users_and_others_learn_nothing_new() {
         .send(axum::http::Method::DELETE, &user_uri(&ada), None, None)
         .await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        app.get_as(&ada, "/api/v1/users/me").await.status,
+        StatusCode::OK,
+        "a refused deletion stops no token"
+    );
 
     let deleted = app.delete_as(&admin, &user_uri(&ada)).await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
@@ -100,6 +109,103 @@ async fn the_graphql_mutation_deletes_users_for_admins_only() {
         app.sign_in("ada@example.com", PASSWORD).await.status,
         StatusCode::UNAUTHORIZED
     );
+}
+
+/// A deleted admin's token is refused as the deletion answers, before any
+/// job runs: they can do nothing more with it, such as give someone a role
+/// (ADR 0074). Other tokens, the deleting admin's included, keep working.
+#[tokio::test]
+async fn a_deleted_admins_token_is_refused_before_any_job_runs() {
+    let app = TestApp::in_memory().await;
+    let root = app.admin("root@example.com").await;
+    let eve = app.admin("eve@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    assert_eq!(app.get_as(&eve, ADMIN_CHECK).await.status, StatusCode::OK);
+
+    let deleted = app.delete_as(&root, &user_uri(&eve)).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+
+    let refused = app.get_as(&eve, ADMIN_CHECK).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{refused:?}");
+    assert_eq!(
+        refused.headers[header::WWW_AUTHENTICATE],
+        r#"Bearer error="invalid_token""#
+    );
+    let promoted = app
+        .put_as(&eve, &format!("/api/v1/users/{}/roles/admin", bob.id))
+        .await;
+    assert_eq!(promoted.status, StatusCode::UNAUTHORIZED, "{promoted:?}");
+    assert_eq!(
+        app.get_as(&bob, ADMIN_CHECK).await.status,
+        StatusCode::FORBIDDEN,
+        "bob was not made an admin"
+    );
+    assert_eq!(app.get_as(&root, ADMIN_CHECK).await.status, StatusCode::OK);
+    assert_eq!(
+        app.get_as(&bob, "/api/v1/users/me").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(app.run_jobs().await, 1, "the erasure's first pass, after");
+}
+
+#[tokio::test]
+async fn the_graphql_mutation_stops_the_deleted_users_tokens_at_once() {
+    let app = TestApp::in_memory().await;
+    let root = app.admin("root@example.com").await;
+    let eve = app.admin("eve@example.com").await;
+    let mutation = "mutation($id: UUID!) { deleteUser(id: $id) }";
+
+    let deleted = app
+        .graphql_as(&root, mutation, json!({ "id": eve.id }))
+        .await;
+    assert!(deleted.get("errors").is_none(), "{deleted}");
+
+    let refused = app.get_as(&eve, ADMIN_CHECK).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{refused:?}");
+    assert_eq!(
+        refused.headers[header::WWW_AUTHENTICATE],
+        r#"Bearer error="invalid_token""#
+    );
+    assert_eq!(app.get_as(&root, ADMIN_CHECK).await.status, StatusCode::OK);
+    assert_eq!(app.run_jobs().await, 1, "the erasure's first pass, after");
+}
+
+/// Users may not delete themselves unless a project attaches a policy that
+/// lets them (ADR 0042). Then the token that deleted the account is refused
+/// from its next request, before any job runs.
+#[tokio::test]
+async fn users_who_delete_themselves_are_signed_out_at_once() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    app.grant(
+        &admin,
+        "authenticated",
+        "DeleteYourself",
+        json!({ "Statement": [{
+            "Sid": "DeleteYourself",
+            "Effect": "Allow",
+            "Action": "users:DeleteUser",
+            "Resource": "urn:bento::users:user/${principal:Id}"
+        }] }),
+    )
+    .await;
+
+    let deleted = app.delete_as(&ada, &user_uri(&ada)).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+
+    let me = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED, "{me:?}");
+    assert_eq!(
+        me.headers[header::WWW_AUTHENTICATE],
+        r#"Bearer error="invalid_token""#
+    );
+    assert_eq!(
+        app.get_as(&bob, "/api/v1/users/me").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(app.run_jobs().await, 1, "the erasure's first pass, after");
 }
 
 #[tokio::test]

@@ -4,6 +4,7 @@
 - Date: 2026-12-06
 - Amends [0012](0012-module-resources.md), [0026](0026-revoke-access-tokens.md) and [0039](0039-delete-rows-past-their-retention-period.md)
 - Amended by [0052](0052-record-an-account-the-erasure-job-deletes-as-the-admins-deletion.md): the job carries who deleted the user, and `ErasedUser` names them, so that an account the job deletes is recorded as their deletion
+- Amended by [0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md): the request that deletes the user stops their access tokens, before the account goes, so that they stop before any job runs; what a request let in earlier does to others stays
 
 ## Context
 

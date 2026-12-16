@@ -1,4 +1,4 @@
-use std::{fmt, sync::Arc};
+use std::{fmt, sync::Arc, time::Duration};
 
 use identity_domain::{
     AccessClaims, AccessTokens, RefreshToken, RefreshTokenRepository, SecretToken, SessionId,
@@ -28,15 +28,30 @@ pub const MAX_REFRESH_TOKEN_TTL: TimeDelta = TimeDelta::days(3650);
 /// request that raced the revocation, and clocks that differ a little.
 pub(crate) const REVOCATION_TTL: TimeDelta = TimeDelta::seconds(60 * 60 + 60);
 
+/// How long a deleted user stays on the list of revoked tokens: as long as
+/// a revocation, and `request_timeout` more, the longest a request may run
+/// (`APP_REQUEST_TIMEOUT_SECS`). A refresh that was past its check of the
+/// account when the account went issues its access token within that time,
+/// and the token lives as long as any may, so the entry alone refuses it
+/// until it has expired (ADR 0042). The revocation's spare minute covers
+/// an account that goes within a minute of the entry, as when the request
+/// that deletes the user writes the entry first (ADR 0074).
+pub(crate) fn deleted_user_revocation(request_timeout: Duration) -> TimeDelta {
+    TimeDelta::from_std(request_timeout)
+        .ok()
+        .and_then(|timeout| REVOCATION_TTL.checked_add(timeout))
+        .unwrap_or(TimeDelta::MAX)
+}
+
 /// How long tokens live, and are kept once they stop working. `server`
 /// reads them from the configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionSettings {
     /// How long an access token works, unless its session ends, its client
-    /// secret is revoked or its service account is deleted first: each
-    /// stops it at once (ADR 0026). Role and policy changes apply at once
-    /// too, since the authorizer reads them on every request. At most
-    /// [`MAX_ACCESS_TOKEN_TTL`].
+    /// secret is revoked, or its service account or its user is deleted
+    /// first: each stops it at once (ADR 0026, ADR 0074). Role and policy
+    /// changes apply at once too, since the authorizer reads them on every
+    /// request. At most [`MAX_ACCESS_TOKEN_TTL`].
     pub access_token_ttl: TimeDelta,
     /// How long a session lasts without being used. At most
     /// [`MAX_REFRESH_TOKEN_TTL`].
