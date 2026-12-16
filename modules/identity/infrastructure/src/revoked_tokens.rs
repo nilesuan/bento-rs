@@ -95,7 +95,13 @@ impl InMemoryRevokedTokens {
         let until = now + Duration::from_millis(millis(ttl));
         let mut kept = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         kept.retain(|_, until| *until > now);
-        kept.extend(entries.into_iter().map(|entry| (entry, until)));
+        for entry in entries {
+            let expiry = kept.entry(entry).or_insert(until);
+            *expiry = match entry {
+                Entry::Principal(_) => (*expiry).max(until),
+                Entry::Session(_) => until,
+            };
+        }
     }
 }
 
@@ -180,12 +186,32 @@ impl RedisRevokedTokens {
     }
 
     async fn add(&self, entry: Entry, ttl: TimeDelta) -> Result<(), AppError> {
-        let mut command = redis::cmd("SET");
-        command
-            .arg(entry.key(&self.prefix))
-            .arg(1)
-            .arg("PX")
-            .arg(millis(ttl));
+        let key = entry.key(&self.prefix);
+        let ttl = millis(ttl);
+        let command = match entry {
+            Entry::Principal(_) => {
+                // Compare and write atomically, even when several instances
+                // revoke the same principal. PTTL returns -1 for a key with
+                // no expiry, and -2 for a key that is absent.
+                let mut command = redis::cmd("EVAL");
+                command
+                    .arg(
+                        "local remaining = redis.call('PTTL', KEYS[1])\n\
+                         if remaining ~= -1 and remaining < tonumber(ARGV[1]) then\n\
+                           return redis.call('SET', KEYS[1], 1, 'PX', ARGV[1])\n\
+                         end",
+                    )
+                    .arg(1)
+                    .arg(key)
+                    .arg(ttl);
+                command
+            }
+            Entry::Session(_) => {
+                let mut command = redis::cmd("SET");
+                command.arg(key).arg(1).arg("PX").arg(ttl);
+                command
+            }
+        };
         self.server.command::<()>(command).await
     }
 

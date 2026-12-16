@@ -925,6 +925,7 @@ mod revoked_tokens {
             a_revoked_session_is_refused_and_no_other,
             a_revoked_principal_is_refused_in_every_session_and_in_none,
             entries_last_their_time_to_live_and_no_longer,
+            principal_revocations_keep_the_later_expiry,
             several_sessions_or_none_can_be_revoked_at_once,
             a_token_issued_before_the_list_began_is_refused,
         ];
@@ -1023,6 +1024,24 @@ mod revoked_tokens {
 
         assert!(!revoked(list, Uuid::now_v7(), Some(session)).await);
         assert!(!revoked(list, principal, None).await);
+    }
+
+    async fn principal_revocations_keep_the_later_expiry(list: &dyn RevokedTokens) {
+        let principal = Uuid::now_v7();
+        let short = TimeDelta::milliseconds(100);
+        list.revoke_principal(principal, short)
+            .await
+            .expect("revoke");
+        list.revoke_principal(principal, MINUTE)
+            .await
+            .expect("extend");
+        list.revoke_principal(principal, short)
+            .await
+            .expect("revoke again");
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert!(revoked(list, principal, None).await);
     }
 
     async fn several_sessions_or_none_can_be_revoked_at_once(list: &dyn RevokedTokens) {
