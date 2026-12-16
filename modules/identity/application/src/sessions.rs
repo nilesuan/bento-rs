@@ -28,12 +28,15 @@ pub const MAX_REFRESH_TOKEN_TTL: TimeDelta = TimeDelta::days(3650);
 /// request that raced the revocation, and clocks that differ a little.
 pub(crate) const REVOCATION_TTL: TimeDelta = TimeDelta::seconds(60 * 60 + 60);
 
-/// How long a deleted user stays on the list of revoked tokens. Allow one
-/// `APP_REQUEST_TIMEOUT_SECS` window for deletion after the entry is written
-/// and another for a refresh that saw the account just before deletion.
-/// Then allow the full access token lifetime and the revocation's spare minute.
-/// The eraser uses the same duration so it cannot replace the entry with one
-/// that expires sooner (ADRs 0042 and 0074).
+/// How long a deleted user stays on the list of revoked tokens: as long as
+/// a revocation, and twice `request_timeout` more, the longest a request
+/// may run (`APP_REQUEST_TIMEOUT_SECS`). The request that deletes the user
+/// lists them before the account goes, which may take it that long; a
+/// refresh that was past its check of the account by then issues its token
+/// within as long again, and the token lives as long as any may. So the
+/// entry alone refuses it until it has expired, with the revocation's spare
+/// minute for clocks that differ a little. The identity eraser lists the
+/// user for as long, on each pass (ADR 0074).
 pub(crate) fn deleted_user_revocation(request_timeout: Duration) -> TimeDelta {
     request_timeout
         .checked_mul(2)

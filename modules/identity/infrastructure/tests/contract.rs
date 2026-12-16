@@ -925,6 +925,7 @@ mod revoked_tokens {
             a_revoked_session_is_refused_and_no_other,
             a_revoked_principal_is_refused_in_every_session_and_in_none,
             entries_last_their_time_to_live_and_no_longer,
+            an_entry_listed_again_keeps_the_later_end,
             several_sessions_or_none_can_be_revoked_at_once,
             a_token_issued_before_the_list_began_is_refused,
         ];
@@ -1023,6 +1024,52 @@ mod revoked_tokens {
 
         assert!(!revoked(list, Uuid::now_v7(), Some(session)).await);
         assert!(!revoked(list, principal, None).await);
+    }
+
+    /// Instances whose request timeouts differ list a deleted user for
+    /// different times: the last to write must not cut the other short.
+    async fn an_entry_listed_again_keeps_the_later_end(list: &dyn RevokedTokens) {
+        let (shortened, lengthened) = (Uuid::now_v7(), Uuid::now_v7());
+        let (session, other) = (SessionId::new(), SessionId::new());
+        let short = TimeDelta::milliseconds(300);
+
+        // Long, then short: the long one stays.
+        list.revoke_principal(shortened, MINUTE)
+            .await
+            .expect("revoke");
+        list.revoke_principal(shortened, short)
+            .await
+            .expect("revoke again");
+        list.revoke_sessions(&[session], MINUTE)
+            .await
+            .expect("revoke");
+        list.revoke_sessions(&[session], short)
+            .await
+            .expect("revoke again");
+        // Short, then long: the long one wins.
+        list.revoke_principal(lengthened, short)
+            .await
+            .expect("revoke");
+        list.revoke_principal(lengthened, MINUTE)
+            .await
+            .expect("revoke again");
+        list.revoke_sessions(&[other], short).await.expect("revoke");
+        list.revoke_sessions(&[other], MINUTE)
+            .await
+            .expect("revoke again");
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        assert!(
+            revoked(list, shortened, None).await,
+            "a shorter revocation cut a longer one short"
+        );
+        assert!(
+            revoked(list, Uuid::now_v7(), Some(session)).await,
+            "a shorter revocation cut a session's longer one short"
+        );
+        assert!(revoked(list, lengthened, None).await);
+        assert!(revoked(list, Uuid::now_v7(), Some(other)).await);
     }
 
     async fn several_sessions_or_none_can_be_revoked_at_once(list: &dyn RevokedTokens) {

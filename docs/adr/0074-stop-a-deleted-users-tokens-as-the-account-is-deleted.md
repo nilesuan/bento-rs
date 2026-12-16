@@ -1,6 +1,6 @@
 # 0074. Stop a deleted user's access tokens in the request that deletes the account
 
-- Status: accepted; amended by [0075](0075-cover-the-deletion-and-refresh-windows.md)
+- Status: accepted
 - Date: 2026-12-16
 - Amends [0026](0026-revoke-access-tokens.md) and [0042](0042-erase-a-user-in-every-module.md)
 
@@ -24,13 +24,14 @@ The third was taken, as #147 proposed, since the maintainer had asked for each s
 ## Decision
 
 - **`DeleteUser` ends the user's sessions** after it has queued the erasure job and before it deletes the account, through a port of the users module, `users_domain::UserSessions`. `server` answers it with a bridge, `bridges::users::IdentityUserSessions`, over a contract of the identity module, `identity_contracts::TokenRevocation`, which `identity_application::TokenRevocationService` implements over the same list of revoked tokens as the use cases. The contract takes no actor: `DeleteUser` has authorized its caller ([ADR 0033](0033-who-authorizes.md)).
-- **The entry lasts as long as the identity eraser's**, an hour and a minute plus `APP_REQUEST_TIMEOUT_SECS`, computed by one function that both use. A refresh that passes its check of the account before the account goes issues a token, within the request timeout, that names the user, so the entry refuses it too. The entry is written before the account goes, and its spare minute covers an account that goes within a minute of it: within the request that writes it, which is cut off after `APP_REQUEST_TIMEOUT_SECS`, 30 seconds by default.
+- **The entry lasts as long as the identity eraser's**, an hour and a minute plus twice `APP_REQUEST_TIMEOUT_SECS`, computed by one function that both use. The entry is written before the account goes, and the request that writes it may take up to `APP_REQUEST_TIMEOUT_SECS`, 30 seconds by default, to delete the account. A refresh that passes its check of the account before then issues a token that names the user within as long again, and the token may live an hour. So the entry alone refuses that token until it has expired, with a minute to spare for clocks that differ a little. ADR 0042's eraser listed the user for one request timeout more than a revocation, which covers only an account that goes within a minute of the entry.
+- **A user listed again keeps the later of the two ends**, in memory and in Redis, where a short Lua script compares them in the same command that writes. ADR 0042 lets serving instances have a shorter `APP_REQUEST_TIMEOUT_SECS` than the worker that erases, so the request may list the user for less time than a pass of the eraser; when it writes after that pass, as when a worker takes the job at once, it must not cut the pass's entry short. Sessions' entries keep the later end too. This amends ADR 0026, whose entries were written over.
 - **In this order: the job, the sessions, the account.**
   - If the job cannot be queued, nothing has changed, as before, and the admin tries again.
   - If the list cannot answer, the request fails with 500, before the account goes. The queued job deletes the account, then lists the user once the list answers.
   - If the account cannot be deleted, the request fails, and the job deletes it, as before. The tokens are stopped already.
   - The tokens first, as for a service account, would change nothing when the list fails; but if the job then could not be queued, the user, still there, would be refused for over an hour. The tokens after the account, as in the job, would answer 500 for a deletion that happened.
-- **Identity's eraser stays first**, and each pass lists the user again: it stops the tokens where the request could not, and covers a refresh that the request's entry does not, where `APP_REQUEST_TIMEOUT_SECS` is longer than a minute.
+- **Identity's eraser stays first**, and each pass lists the user again: it stops the tokens where the request could not, and covers a refresh on an instance whose `APP_REQUEST_TIMEOUT_SECS` is over a minute longer than that of the instance that served the deletion.
 - **An identity provider's tokens are untouched**: the list plays no part behind one (ADR 0026). Its users are deleted at the provider first, as before.
 
 ## Consequences
@@ -39,4 +40,5 @@ The third was taken, as #147 proposed, since the maintainer had asked for each s
 - A request that a token let in before the deletion may still run, within `APP_REQUEST_TIMEOUT_SECS`, and what it does to others stays: this amends ADR 0042's "Identity goes first", whose claim held only for what the user writes about themselves, and its consequence that the tokens work until identity's step has succeeded.
 - Behind an identity provider, where no request otherwise needs the list, a cache server that is set and does not answer now makes a deletion answer 500. The queued job finishes it once the list answers, as it would have anyway, since the eraser's step needs the list too. Without a provider, a request with a token fails already while the list does not answer.
 - `UsersUseCases::new` and `DeleteUser::new` take the port: a project's own calls of them change, and so do the tests that build them.
+- The list's Redis server must allow `EVAL`, which every revocation now runs: where it is refused, as by an ACL that allows only some commands, every sign-out and deletion fails. An adapter of `RevokedTokens` that a project wrote keeps the later end too; the port's contract checks it (`an_entry_listed_again_keeps_the_later_end`).
 - During a rollout, an instance of the earlier release stops the tokens at the job, as before; reverting this change does the same.
