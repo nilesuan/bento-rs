@@ -204,7 +204,7 @@ docs/                    architecture, conventions, testing, guides, decision re
 | `cargo xtask affected` | The packages your change can affect, which CI checks on each push: `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi`, which tests nothing when nothing is affected. On stderr, the integration tests a pull request runs for it, and the commands that run them |
 | `cargo test --workspace -- --include-ignored` | Every test, as CI runs them on `main`, with `DATABASE_URL` set to a running Postgres, and S3Mock, ElasticMQ, RabbitMQ and Valkey running |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lint, as CI does |
-| `cargo xtask architecture` | Check the dependency rule and migration layout |
+| `cargo xtask architecture` | Check the dependency rule, the migration layout, the AGENTS.md files, and that each workflow names what it runs by commit or digest |
 | `cargo xtask migrations` | Check that your new migrations keep the running release working, and that merged ones are unchanged |
 | `cargo xtask rename <name>` | Turn the template into your project |
 | `docker build -t bento .` | Build the production image |
@@ -225,7 +225,7 @@ The full steps are in [docs/guides/new-project.md](docs/guides/new-project.md).
 This repository is built to be changed by coding agents and reviewed by people:
 
 - **[AGENTS.md](AGENTS.md)** holds the commands, rules and definition of done. Each folder with rules of its own has an AGENTS.md too, such as [modules/AGENTS.md](modules/AGENTS.md), with the recipes for work in a module. Codex, Cursor, Copilot, Gemini and others read them directly; Claude Code reads each through the CLAUDE.md beside it.
-- **Rules are executable.** Layer dependencies, framework-free inner layers, migration names, migrations that would break or block the running release, `unwrap`, indexing, slicing and `panic!` outside tests and changes to the GraphQL schema are all checked by `cargo test`, `cargo xtask`, clippy and CI, with messages that explain the fix.
+- **Rules are executable.** Layer dependencies, framework-free inner layers, migration names, migrations that would break or block the running release, actions and images that a workflow does not pin, `unwrap`, indexing, slicing and `panic!` outside tests and changes to the GraphQL schema are all checked by `cargo test`, `cargo xtask`, clippy and CI, with messages that explain the fix.
 - **Feedback is fast.** The test suite runs in seconds without a database, so agents can run it after every change.
 - **There are patterns to copy.** Eight complete modules, and guides for [adding a use case](docs/guides/add-a-use-case.md), [adding a module](docs/guides/add-a-module.md) and [running work in the background](docs/guides/run-work-in-the-background.md) whose code has been compiled and tested.
 - **Decisions are written down** in [docs/adr/](docs/adr/), so they are not undone by accident.
