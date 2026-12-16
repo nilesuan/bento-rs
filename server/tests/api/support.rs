@@ -37,6 +37,16 @@ pub const CLIENT_IP_HEADER: &str = "x-forwarded-for";
 /// must not apply to uploads.
 pub const MAX_UPLOAD_BYTES: usize = 128 * 1024;
 
+/// The settings of the router that `Settings` does not hold. By default,
+/// those of a deployment that sets none of them: no CORS, no GraphiQL and
+/// no introspection.
+#[derive(Debug, Default)]
+struct Http {
+    cors_allowed_origins: Vec<HeaderValue>,
+    graphiql: bool,
+    introspection: bool,
+}
+
 /// The app, driven in-process through `tower::ServiceExt::oneshot`.
 pub struct TestApp {
     router: Router,
@@ -171,6 +181,18 @@ impl TestApp {
         Self::with_request_timeout_and_cors(Duration::from_secs(30), origins).await
     }
 
+    /// The app, serving GraphiQL (`APP_GRAPHIQL`) and answering
+    /// introspection (`APP_GRAPHQL_INTROSPECTION`) as told. Every other
+    /// test app has both off, as a deployment that sets neither.
+    pub async fn with_graphql(graphiql: bool, introspection: bool) -> Self {
+        let http = Http {
+            graphiql,
+            introspection,
+            ..Http::default()
+        };
+        Self::build(&Settings::for_tests(), http).await
+    }
+
     /// The app, with explicit timeout and CORS settings.
     pub async fn with_request_timeout_and_cors(
         request_timeout: Duration,
@@ -184,16 +206,20 @@ impl TestApp {
             request_timeout,
             ..Settings::for_tests()
         };
-        Self::build(&settings, origins).await
+        let http = Http {
+            cors_allowed_origins: origins,
+            ..Http::default()
+        };
+        Self::build(&settings, http).await
     }
 
     async fn with_settings(settings: &Settings) -> Self {
-        Self::build(settings, Vec::new()).await
+        Self::build(settings, Http::default()).await
     }
 
     /// The app, whose requests time out after `settings.request_timeout`,
     /// as the erasure of a deleted user's data expects.
-    async fn build(settings: &Settings, cors_allowed_origins: Vec<HeaderValue>) -> Self {
+    async fn build(settings: &Settings, http: Http) -> Self {
         let mailbox = InMemoryMailbox::default();
         let clock = Arc::new(TestClock::default());
         let blobs = InMemoryBlobStore::default();
@@ -214,7 +240,9 @@ impl TestApp {
             request_timeout: settings.request_timeout,
             client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
             max_upload_bytes: MAX_UPLOAD_BYTES,
-            cors_allowed_origins,
+            cors_allowed_origins: http.cors_allowed_origins,
+            graphiql: http.graphiql,
+            introspection: http.introspection,
         }
         .router();
         Self {

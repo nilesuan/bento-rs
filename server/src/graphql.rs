@@ -630,10 +630,16 @@ fn text_size(len: usize) -> u64 {
 /// Resolvers find the caller with `web::graphql_actor`: the `/graphql`
 /// handler in `app.rs` adds it to every request's data.
 ///
+/// With `introspection` off (`APP_GRAPHQL_INTROSPECTION`, off by default),
+/// `__schema` and `__type` answer `null`, and the error of a field or an
+/// argument that a type lacks suggests no name, so that a caller cannot read
+/// the schema from the API. The types are the same either way, and so is
+/// [`Schema::sdl`].
+///
 /// `server/schema.graphql` is a snapshot of the result. A test fails when
 /// they differ; see `server/tests/api/schema.rs`.
-pub fn build_schema(modules: &Modules) -> AppSchema {
-    Schema::build(
+pub fn build_schema(modules: &Modules, introspection: bool) -> AppSchema {
+    let schema = Schema::build(
         Query(
             UsersQuery::new(modules.users.clone()),
             OrdersQuery::new(modules.orders.clone()),
@@ -659,8 +665,15 @@ pub fn build_schema(modules: &Modules) -> AppSchema {
     // when a real client needs more.
     .limit_depth(10)
     .limit_complexity(1_000)
-    .extension(web::NullableIntPropagation)
-    .finish()
+    .extension(web::NullableIntPropagation);
+    if introspection {
+        schema.finish()
+    } else {
+        schema
+            .disable_introspection()
+            .disable_suggestions()
+            .finish()
+    }
 }
 
 #[cfg(test)]

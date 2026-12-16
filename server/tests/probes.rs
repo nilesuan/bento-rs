@@ -125,9 +125,9 @@ mod binary {
         wait_for(port, "/health/ready", 503, deadline);
 
         // Within the delay, every other request is still served, on new
-        // connections too.
+        // connections too. GraphiQL is off, as APP_GRAPHIQL is not set.
         assert_eq!(get(port, "/health/live", deadline), Some(200));
-        assert_eq!(get(port, "/graphql", deadline), Some(200));
+        assert_eq!(get(port, "/graphql", deadline), Some(405));
         assert_eq!(get(port, "/api/v1/users/me", deadline), Some(401));
         assert!(told.elapsed() < delay, "the checks took the whole delay");
 

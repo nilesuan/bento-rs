@@ -14,6 +14,7 @@ mod cors;
 mod erasure;
 mod features;
 mod files;
+mod graphiql;
 mod graphql;
 mod http;
 mod identity;
