@@ -11,6 +11,8 @@ src/modules.rs         which adapter implements each port (Modules::postgres, Mo
                        and the ChangeSources of the audit module's one list of changes (changes in wire)
 src/bridges/           one module's port, answered with another module's contract
 src/app.rs             HTTP router, middleware
+src/graphiql.rs        GraphiQL's page, at GET /graphql only with APP_GRAPHIQL=true, and its Content Security Policy
+src/graphiql.html      the page: React, React DOM and GraphiQL by exact version and integrity hash (ADR 0076)
 src/health.rs          the health probes, for serve and for work (APP_HEALTH_PORT), and the Heartbeat of the job and notification workers
 src/auth.rs            middleware: access token and address -> kernel::Actor for each request
 src/attempts.rs        the identity module's limits on attempts: settings -> AttemptLimits, where they are counted,
@@ -25,7 +27,8 @@ built-ins.json         the built-in roles and policies, and their revision, BUIL
 tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
 tests/commands.rs      serve and work stop at start where they cannot store files, reach a service they use, or find the SES region they send with; the other commands still run;
-                       serve and work warn once at start when the identity module's cache server may evict keys or does not say, and the others do not ask it
+                       serve and work warn once at start when the identity module's cache server may evict keys or does not say, and the others do not ask it;
+                       serve stops at once with APP_GRAPHIQL=true but not APP_GRAPHQL_INTROSPECTION
 tests/mail_transport.rs  each start that uses MAIL_TRANSPORT=log warns, once, that no email is sent, and each but migrate
                        of an http APP_WEB_URL off this machine
 tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue
@@ -57,8 +60,10 @@ tests/support/         what the tests that run the binary share: a database of t
 - **End-to-end tests** run the whole application with in-memory adapters:
   - start with `TestApp::in_memory()`;
   - then use `sign_up`, `admin`, `grant`, `get_as`, `post_as`, `graphql_as`, `run_jobs` and `emails`;
-  - `advance(by)` moves the app's clock on, and `sweep()` deletes what is past its retention period, as the `Sweeper` does.
+  - `advance(by)` moves the app's clock on, and `sweep()` deletes what is past its retention period, as the `Sweeper` does;
+  - GraphiQL and introspection are off, as in a deployment that sets neither: `TestApp::with_graphql(graphiql, introspection)` turns them on.
 
   A new route or GraphQL field gets a test there, for REST and for GraphQL.
+- **GraphiQL's page loads only the files it names by exact version and `integrity` hash**, which `POLICY`, in `src/graphiql.rs`, names too, with the hash of the page's own script. A change to the page, a version or a hash changes both, as [ADR 0076](../docs/adr/0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md) says; `tests/api/graphiql.rs` checks that they agree.
 - **`schema.graphql`** is rewritten by `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` when the GraphQL schema changes. Never edit it by hand.
 - **`BUILT_INS_REVISION`** (`src/modules.rs`) goes up by one in any pull request that changes a built-in role or policy, in any module: an older build leaves what a later revision wrote ([ADR 0040](../docs/adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)). The test `built_ins` refuses built-ins that changed under the same revision, and then writes `built-ins.json` with `UPDATE_SNAPSHOTS=1`. Never edit that file by hand.

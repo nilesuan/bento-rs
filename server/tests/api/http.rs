@@ -65,7 +65,9 @@ async fn a_method_that_a_route_does_not_take_is_a_problem_that_lists_those_it_ta
         (Method::PUT, "/api/v1/orders", "GET,HEAD,POST"),
         // A route whose methods share a layer, the body limit.
         (Method::PATCH, "/api/v1/files", "GET,HEAD,POST"),
-        (Method::DELETE, "/graphql", "GET,HEAD,POST"),
+        (Method::DELETE, "/graphql", "POST"),
+        // GraphiQL, unless APP_GRAPHIQL is set.
+        (Method::GET, "/graphql", "POST"),
         (Method::POST, "/health/live", "GET,HEAD"),
         // Not a token request, so not an OAuth error either.
         (Method::GET, "/api/v1/auth/token", "POST"),

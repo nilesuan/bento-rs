@@ -13,6 +13,7 @@ mod app;
 mod attempts;
 mod auth;
 mod bridges;
+mod graphiql;
 mod graphql;
 mod health;
 mod jobs;

@@ -14,9 +14,11 @@ name: DAST
 # The server has no OpenAPI document: GraphQL reaches the same use cases as
 # REST (AGENTS.md, rule 9). Schemathesis and ZAP read its schema from
 # server/schema.graphql, which the schema test keeps equal to the server's:
-# the usual introspection query is deeper than the server allows. Each tool
-# runs from its image, pinned by digest, and Nuclei's templates are pinned
-# by commit. Neither job is a required check yet.
+# the server runs with introspection off, as a deployment that does not turn
+# it on (ADR 0076), and the usual introspection query is deeper than the
+# server allows anyway. Each tool runs from its image, pinned by digest, and
+# Nuclei's templates are pinned by commit. Neither job is a required check
+# yet.
 on:
   pull_request:
   push:
@@ -98,7 +100,9 @@ jobs:
       ZAP: ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
       NUCLEI: projectdiscovery/nuclei:v3.11.1@sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb
       # The server's settings: those of .env.example, but for a signing key
-      # made for the run, and access tokens that outlast the scans.
+      # made for the run, access tokens that outlast the scans, and GraphiQL
+      # and introspection, left off, as in a deployment that sets neither
+      # APP_GRAPHIQL nor APP_GRAPHQL_INTROSPECTION (ADR 0076).
       APP_HOST: 127.0.0.1
       APP_PORT: "8080"
       DATABASE_URL: postgres://bento:bento@localhost:5432/bento
@@ -208,8 +212,6 @@ jobs:
 
       # Reports what it finds. What the threat model accepts is marked so, by
       # its title, beside the record that accepts it:
-      # - KI-17, decided on 2026-12-11: introspection, field suggestions and
-      #   GraphiQL are on in every environment;
       # - THR-03, done in #20: a batch of up to 10 operations, depth 10 and
       #   complexity 1,000 per operation, and one field that checks a
       #   password or sends an email per request bound what many aliases,
@@ -219,9 +221,6 @@ jobs:
         run: |
           docker run --rm --network host "$GRAPHQL_COP" -t "$SERVER/graphql" -o json > dast/graphql-cop.json
           accepted='{
-            "Introspection": "KI-17",
-            "Field Suggestions": "KI-17",
-            "GraphQL IDE": "KI-17",
             "Alias Overloading": "THR-03",
             "Array-based Query Batching": "THR-03",
             "Field Duplication": "THR-03"

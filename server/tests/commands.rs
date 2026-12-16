@@ -13,7 +13,9 @@
 //! `work`, which use its list of revoked tokens, warn once as they start
 //! when the server may evict keys, or does not say whether it does, as
 //! ElastiCache and MemoryDB, which refuse `CONFIG`, do not; the other
-//! commands do not ask it.
+//! commands do not ask it. GraphiQL without introspection stops `serve`,
+//! the one command that serves GraphQL, before it reaches anything, while
+//! `migrate` still runs.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -232,6 +234,65 @@ mod binary {
         let stderr = String::from_utf8_lossy(&grant.stderr);
         assert!(!grant.status.success(), "{stderr}");
         assert!(stderr.contains("AUTH_JWT_SECRET"), "{stderr}");
+    }
+
+    /// Whether `stderr` names both of GraphiQL's settings.
+    fn names_graphiqls_settings(stderr: &str) -> bool {
+        stderr.contains("APP_GRAPHIQL") && stderr.contains("APP_GRAPHQL_INTROSPECTION")
+    }
+
+    #[test]
+    fn serve_stops_at_once_with_graphiql_but_not_introspection() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // Nothing answers there: the check comes before the database.
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+        let port = free_port();
+
+        for introspection in ["", "false"] {
+            let mut env = vec![
+                JWT_SECRET,
+                ("APP_GRAPHIQL", "true"),
+                ("APP_PORT", port.as_str()),
+            ];
+            if !introspection.is_empty() {
+                env.push(("APP_GRAPHQL_INTROSPECTION", introspection));
+            }
+            let (started, stderr) =
+                run_to_the_end(command(&["serve"], nowhere, dir.path(), dir.path(), &env));
+
+            assert!(!started, "serve started");
+            assert!(names_graphiqls_settings(&stderr), "{stderr}");
+            assert!(!stderr.contains("connecting to the databases"), "{stderr}");
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn migrate_runs_with_graphiql_alone_and_serve_does_not_start() {
+        let database = Database::create(
+            "graphiql",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let port = free_port();
+        let env = [
+            JWT_SECRET,
+            ("APP_GRAPHIQL", "true"),
+            ("APP_PORT", port.as_str()),
+        ];
+
+        // It serves no GraphQL, so GraphiQL's settings do not stop it.
+        let migrate = bento_with(&["migrate"], &database.url, dir.path(), &files, &env);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        assert!(!names_graphiqls_settings(&stderr), "{stderr}");
+
+        // GraphiQL reads the schema by introspection, which is off.
+        let (started, stderr) =
+            run_to_the_end(command(&["serve"], &database.url, dir.path(), &files, &env));
+        assert!(!started, "serve started");
+        assert!(names_graphiqls_settings(&stderr), "{stderr}");
     }
 
     /// `host:port` on this machine, where nothing listens: a connection to it
