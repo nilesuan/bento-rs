@@ -42,7 +42,8 @@ use platform::{
 };
 use server::{
     App, ClientIp, Health, Heartbeat, Modules, Settings, Sweeper, Worker, check_eviction_policy,
-    deliver_notifications, migrations, module_names, notification_heartbeat,
+    check_revocation_script, deliver_notifications, migrations, module_names,
+    notification_heartbeat,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
@@ -103,7 +104,8 @@ impl Command {
     /// asks it about each access token it signed, and `work`, whose erasure
     /// of a deleted user puts the user on it. They ask the identity
     /// module's cache server, as they start, whether it may evict the
-    /// list's entries; the others send it no `CONFIG`.
+    /// list's entries, and run the list's script once, to stop where the
+    /// server refuses it; the others send it no `CONFIG` and no `EVAL`.
     fn uses_revoked_tokens(&self) -> bool {
         matches!(self, Self::Serve | Self::Work)
     }
@@ -199,6 +201,13 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
     if command.uses_revoked_tokens() {
         let identity = resources.module("identity")?;
         check_eviction_policy(identity.cache_server.as_ref()).await;
+        check_revocation_script(identity.cache_server.as_ref())
+            .await
+            .context(
+                "the identity module's cache server must run the script that lists revoked \
+                 access tokens: allow EVAL, and PTTL and SET on identity:revoked:*, to the user \
+                 that its URL signs in as (docs/guides/run-the-image.md)",
+            )?;
     }
 
     match &command {

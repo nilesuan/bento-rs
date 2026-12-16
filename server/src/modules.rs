@@ -44,7 +44,7 @@ use orders_application::OrdersUseCases;
 use orders_domain::{CustomerDirectory, OrderRepository};
 use orders_infrastructure::{CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository};
 use platform::{
-    cache::{Cache, MemoryCache, RedisCache},
+    cache::{Cache, MemoryCache, RedisCache, Unchecked},
     config::{AttemptLimitsConfig, AuthConfig, Config},
     database::Database,
     resources::Resources,
@@ -856,7 +856,8 @@ impl Modules {
 /// The list of revoked access tokens (ADR 0026): on the identity module's
 /// cache server, which every instance shares, or in this process's memory
 /// when there is none, which begins as the process starts. Whether that
-/// server may evict the list's entries, [`check_eviction_policy`] asks.
+/// server may evict the list's entries, [`check_eviction_policy`] asks, and
+/// whether it runs the list's script, [`check_revocation_script`].
 fn revoked_tokens(cache_server: Option<RedisCache>, clock: &dyn Clock) -> Arc<dyn RevokedTokens> {
     let Some(server) = cache_server else {
         tracing::info!(
@@ -898,6 +899,36 @@ pub async fn check_eviction_policy(cache_server: Option<&RedisCache>) {
              it where the server is configured, such as its parameter group, or give the \
              module a server of its own (IDENTITY_CACHE_URL)"
         ),
+    }
+}
+
+/// Runs the script of the list of revoked access tokens once on the
+/// identity module's cache server, on a key of its own that expires within
+/// a second (ADR 0074). A server that refuses it, as one whose ACL does not
+/// allow `EVAL`, or `PTTL` and `SET` on the list's keys, does, would fail
+/// each sign-out, each deletion of a user and each erasure until it is
+/// changed, and the tokens they revoke would keep working: `serve` and
+/// `work`, which use the list, call it once as they start, and stop on the
+/// error it returns, which names the variable that set the server's URL,
+/// never the URL, and what the server answered. A server that does not
+/// answer is no refusal: it warns, and the command starts. Without a cache
+/// server, the list is in this process's memory, and nothing is run.
+pub async fn check_revocation_script(cache_server: Option<&RedisCache>) -> Result<(), Unchecked> {
+    let Some(server) = cache_server else {
+        return Ok(());
+    };
+    match RedisRevokedTokens::new(server.clone()).check().await {
+        Err(Unchecked::NoAnswer { cache, error }) => {
+            tracing::warn!(
+                cache = %cache,
+                error,
+                "the identity module's cache server did not answer as this process started, so \
+                 whether it runs the script that lists revoked access tokens was not checked: \
+                 each sign-out and deletion of a user fails while it does not answer"
+            );
+            Ok(())
+        }
+        outcome => outcome,
     }
 }
 
