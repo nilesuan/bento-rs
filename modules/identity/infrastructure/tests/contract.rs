@@ -953,40 +953,6 @@ mod revoked_tokens {
         )
     }
 
-    /// A key that has no end, which only someone writing to the server by
-    /// hand can make, keeps it: listing it for a while would let it lapse.
-    #[tokio::test]
-    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
-    async fn redis_never_gives_an_end_to_an_entry_that_has_none() {
-        let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
-        let server = RedisCache::new(
-            "the Valkey of docker-compose.yml",
-            connection.clone(),
-            connection,
-        );
-        let prefix = format!("test:revoked:{}", Uuid::now_v7());
-        let list = RedisRevokedTokens::with_prefix(server.clone(), prefix.clone());
-        let user = Uuid::now_v7();
-        let key = format!("{prefix}:principal:{user}");
-        let mut set = ::redis::cmd("SET");
-        set.arg(&key).arg(1);
-        let () = server.command(set).await.expect("list the user for good");
-
-        let listed = list.revoke_principal(user, MINUTE).await;
-        let mut pttl = ::redis::cmd("PTTL");
-        pttl.arg(&key);
-        let left: i64 = server.command(pttl).await.expect("ask");
-        let mut del = ::redis::cmd("DEL");
-        del.arg(&key);
-        let _: i64 = server.command(del).await.expect("clean up");
-
-        listed.expect("list the user for a minute");
-        assert_eq!(
-            left, -1,
-            "listing the user for a minute gave the entry an end"
-        );
-    }
-
     /// Entries are kept a minute at most, so a shared server forgets them.
     const MINUTE: TimeDelta = TimeDelta::minutes(1);
 
@@ -1347,6 +1313,52 @@ mod postgres {
                 .expect("read consumed link")
                 .expect("link exists")
                 .is_usable_for(TokenPurpose::ResetPassword, now)
+        );
+    }
+}
+
+// The tests are in a module named after the integration whose service
+// they need, which CI selects them by (xtask/src/integrations.rs).
+mod redis {
+    use identity_domain::RevokedTokens;
+    use identity_infrastructure::RedisRevokedTokens;
+    use kernel::TimeDelta;
+    use platform::cache::{RedisCache, redis_connection};
+    use uuid::Uuid;
+
+    /// A key on the list of revoked tokens that has no end, which only
+    /// someone writing to the server by hand can make, keeps it: listing it
+    /// for a while would let it lapse.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revoked_tokens_script_never_gives_an_end_to_an_entry_that_has_none() {
+        let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
+        let server = RedisCache::new(
+            "the Valkey of docker-compose.yml",
+            connection.clone(),
+            connection,
+        );
+        let prefix = format!("test:revoked:{}", Uuid::now_v7());
+        let list = RedisRevokedTokens::with_prefix(server.clone(), prefix.clone());
+        let user = Uuid::now_v7();
+        let key = format!("{prefix}:principal:{user}");
+        // `::redis`, the crate: inside this module, `redis` is the module.
+        let mut set = ::redis::cmd("SET");
+        set.arg(&key).arg(1);
+        let () = server.command(set).await.expect("list the user for good");
+
+        let listed = list.revoke_principal(user, TimeDelta::minutes(1)).await;
+        let mut pttl = ::redis::cmd("PTTL");
+        pttl.arg(&key);
+        let left: i64 = server.command(pttl).await.expect("ask");
+        let mut del = ::redis::cmd("DEL");
+        del.arg(&key);
+        let _: i64 = server.command(del).await.expect("clean up");
+
+        listed.expect("list the user for a minute");
+        assert_eq!(
+            left, -1,
+            "listing the user for a minute gave the entry an end"
         );
     }
 }
