@@ -79,6 +79,8 @@ base64.workspace = true
 http-body-util = { workspace = true, features = ["channel"] }
 identity-infrastructure = { workspace = true, features = ["testing"] }
 kernel = { workspace = true, features = ["testing"] }
+# The hash of GraphiQL's own script, which its page's policy must name.
+sha2.workspace = true
 tempfile.workspace = true
 # `test-util`: tests that stop the clock, so that what they time does not
 # hang on the machine's load.
