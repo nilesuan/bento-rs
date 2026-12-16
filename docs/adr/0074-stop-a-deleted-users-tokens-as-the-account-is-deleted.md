@@ -1,6 +1,6 @@
 # 0074. Stop a deleted user's access tokens in the request that deletes the account
 
-- Status: accepted
+- Status: accepted; amended by [0075](0075-cover-the-deletion-and-refresh-windows.md)
 - Date: 2026-12-16
 - Amends [0026](0026-revoke-access-tokens.md) and [0042](0042-erase-a-user-in-every-module.md)
 

@@ -19,11 +19,9 @@ pub struct TokenRevocationService {
 
 impl TokenRevocationService {
     /// `request_timeout` is the longest a request may run
-    /// (`APP_REQUEST_TIMEOUT_SECS`). A refresh that was past its check of
-    /// the account when the account went issues its access token within
-    /// that time: a user stays on the list long enough to refuse that token
-    /// until it has expired, if their account goes within a minute of the
-    /// entry.
+    /// (`APP_REQUEST_TIMEOUT_SECS`). The entry covers the deletion, a
+    /// refresh that saw the account before deletion, and the life of the
+    /// token that refresh issues.
     pub fn new(revoked: Arc<dyn RevokedTokens>, request_timeout: Duration) -> Self {
         Self {
             revoked,
@@ -95,12 +93,10 @@ mod tests {
         let revocations = Arc::new(NotedRevocations::new(harness.ports().revoked_tokens));
         let revocation = TokenRevocationService::new(revocations.clone(), request_timeout);
 
-        // Listed at the harness's time. Her account goes a minute later, and
-        // a refresh that was past its check of it issues its token as late
-        // as a request may, to live as long as a token may.
+        // Deletion uses its full timeout after listing her. A refresh that
+        // saw her account just before deletion uses its full timeout too.
         revocation.revoke_user(ada.user_id).await.unwrap();
-        let issued_at =
-            harness.now() + TimeDelta::minutes(1) + TimeDelta::from_std(request_timeout).unwrap();
+        let issued_at = harness.now() + TimeDelta::from_std(request_timeout * 2).unwrap();
         let expires = issued_at + MAX_ACCESS_TOKEN_TTL;
         let late = |user| AccessClaims {
             subject: Subject::User(user),
@@ -118,7 +114,7 @@ mod tests {
         assert_eq!(principal, ada.user_id);
         let kept_until = harness.now() + kept_for;
         assert!(
-            kept_until >= expires,
+            kept_until >= expires + TimeDelta::minutes(1),
             "the entry alone refuses the token until it has expired: kept until \
              {kept_until}, expires at {expires}"
         );
