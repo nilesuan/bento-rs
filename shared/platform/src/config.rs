@@ -130,6 +130,19 @@ pub struct HttpConfig {
     /// `https://app.example.com`, `http://localhost:3000`. Empty, the
     /// default, CORS is off, and browsers refuse such calls.
     pub cors_allowed_origins: Vec<String>,
+    /// Whether `GET /graphql` serves GraphiQL, the GraphQL IDE that runs in
+    /// a browser (`APP_GRAPHIQL`, `false` by default; `.env.example` sets
+    /// `true`). It reads the schema by introspection, so `serve` refuses it
+    /// without [`graphql_introspection`](Self::graphql_introspection):
+    /// see [`Config::check_graphiql`]. Off, `GET /graphql` answers 405.
+    pub graphiql: bool,
+    /// Whether GraphQL answers introspection, `__schema` and `__type`, and
+    /// suggests names in the errors of a field or an argument it does not
+    /// know (`APP_GRAPHQL_INTROSPECTION`, `false` by default;
+    /// `.env.example` sets `true`). Off, `__schema` and `__type` answer
+    /// `null`, and the errors suggest nothing: clients read the schema from
+    /// `server/schema.graphql`.
+    pub graphql_introspection: bool,
 }
 
 impl HttpConfig {
@@ -735,6 +748,12 @@ pub enum ConfigError {
     /// An invalid value that may hold a secret, so it is not repeated.
     #[error("invalid value for {name} (not shown, as it may hold a secret): {reason}")]
     InvalidSecret { name: &'static str, reason: String },
+    /// GraphiQL on, and introspection off: see [`Config::check_graphiql`].
+    #[error(
+        "APP_GRAPHIQL is true, but APP_GRAPHQL_INTROSPECTION is not: GraphiQL reads the schema \
+         by introspection. Set APP_GRAPHQL_INTROSPECTION=true too, or APP_GRAPHIQL=false"
+    )]
+    GraphiqlWithoutIntrospection,
 }
 
 /// A setting that the server accepts, though it would put a secret on the
@@ -800,6 +819,8 @@ impl Config {
                 web_url: env.parse_or("APP_WEB_URL", "http://localhost:3000")?,
                 client_ip_header: env.optional("APP_CLIENT_IP_HEADER"),
                 cors_allowed_origins: env.origins("APP_CORS_ALLOWED_ORIGINS")?,
+                graphiql: env.parse_or("APP_GRAPHIQL", "false")?,
+                graphql_introspection: env.parse_or("APP_GRAPHQL_INTROSPECTION", "false")?,
             },
             database: DatabaseConfig {
                 central: database,
@@ -956,6 +977,18 @@ impl Config {
             .into_iter()
             .map(|(variable, why)| SentInClear { variable, why })
             .collect()
+    }
+
+    /// Refuses GraphiQL without introspection, with an error that names
+    /// both settings: GraphiQL reads the schema by introspection, so its
+    /// page would load and then find no schema. Only `serve` calls this, as
+    /// only it serves GraphQL: `migrate`, `work` and the commands that
+    /// repair access run whatever these settings say.
+    pub fn check_graphiql(&self) -> Result<(), ConfigError> {
+        if self.http.graphiql && !self.http.graphql_introspection {
+            return Err(ConfigError::GraphiqlWithoutIntrospection);
+        }
+        Ok(())
     }
 }
 
@@ -1667,6 +1700,8 @@ mod tests {
         assert_eq!(config.http.web_url, "http://localhost:3000");
         assert_eq!(config.http.client_ip_header, None);
         assert!(config.http.cors_allowed_origins.is_empty(), "CORS is off");
+        assert!(!config.http.graphiql, "GraphiQL is off");
+        assert!(!config.http.graphql_introspection, "introspection is off");
         assert_eq!(config.database.max_connections.get(), 10);
         assert!(config.database.run_migrations);
         assert_eq!(config.cache, None);
@@ -2904,6 +2939,52 @@ mod tests {
                 matches!(&err, ConfigError::Invalid { name: "APP_CORS_ALLOWED_ORIGINS", reason, .. } if reason.contains(says)),
                 "{value}: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn graphiql_and_introspection_are_off_unless_set_to_true() {
+        let read = |graphiql: Option<&str>, introspection: Option<&str>| {
+            let mut vars = vec![DATABASE, SECRET];
+            vars.extend(graphiql.map(|value| ("APP_GRAPHIQL", value)));
+            vars.extend(introspection.map(|value| ("APP_GRAPHQL_INTROSPECTION", value)));
+            let config = config(&vars).expect("both are read");
+            let checked = config.check_graphiql().map_err(|err| err.to_string());
+            (
+                config.http.graphiql,
+                config.http.graphql_introspection,
+                checked,
+            )
+        };
+
+        assert_eq!(read(None, None), (false, false, Ok(())));
+        assert_eq!(read(Some("false"), Some("false")), (false, false, Ok(())));
+        assert_eq!(read(Some("true"), Some("true")), (true, true, Ok(())));
+        // For clients that generate code from the schema.
+        assert_eq!(read(None, Some("true")), (false, true, Ok(())));
+        // Read, so that the commands that serve no GraphQL still run; only
+        // `serve` checks.
+        for introspection in [None, Some("false")] {
+            let (graphiql, introspected, checked) = read(Some("true"), introspection);
+            assert!(graphiql && !introspected);
+            let refused = checked.expect_err("serve refuses GraphiQL without introspection");
+            assert!(
+                refused.contains("APP_GRAPHIQL") && refused.contains("APP_GRAPHQL_INTROSPECTION"),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn graphiql_and_introspection_are_true_or_false_and_nothing_else() {
+        for name in ["APP_GRAPHIQL", "APP_GRAPHQL_INTROSPECTION"] {
+            for value in ["yes", "1", "on", "TRUE", " true", ""] {
+                let err = config_err(&[DATABASE, SECRET, (name, value)]);
+                assert!(
+                    matches!(&err, ConfigError::Invalid { name: invalid, value: shown, .. } if *invalid == name && shown == value),
+                    "{name}={value:?}: {err}"
+                );
+            }
         }
     }
 
