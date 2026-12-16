@@ -11,6 +11,6 @@ rules:
         # its master branch (ADR 0073). This policy leaves images out: zizmor
         # fails a `docker://` step whose image has neither a tag nor a digest,
         # or `latest` and no digest, but passes one named by any other tag,
-        # such as a version, without its digest (ADR 0059). Pin that by digest
-        # all the same, as the root's AGENTS.md says.
+        # such as a version, without its digest (ADR 0059). `cargo test`
+        # refuses that one, and any `uses:` that is not pinned (ADR 0075).
         "*": hash-pin

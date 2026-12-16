@@ -12,6 +12,7 @@ pub mod integrations;
 mod metadata;
 pub mod migrations;
 pub mod rename;
+pub mod workflows;
 
 use std::path::{Path, PathBuf};
 
