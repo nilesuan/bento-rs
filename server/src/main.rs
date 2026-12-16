@@ -213,6 +213,11 @@ async fn modules(
     resources: &Resources,
     command: &Command,
 ) -> anyhow::Result<Modules> {
+    // Once, as the process starts: each names its variable, never its
+    // value, which may hold a password.
+    for setting in config.sent_in_clear() {
+        tracing::warn!(variable = %setting.variable, "{setting}");
+    }
     let mut settings = Settings::from_config(config)?;
     if !command.checks_tokens() {
         settings = settings.checking_no_tokens();

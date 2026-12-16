@@ -737,6 +737,23 @@ pub enum ConfigError {
     InvalidSecret { name: &'static str, reason: String },
 }
 
+/// A setting that the server accepts, though it would put a secret on the
+/// network in clear, to a host off this machine: see
+/// [`Config::sent_in_clear`]. It shows its variable, never its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentInClear {
+    /// The variable, such as `FILES_CACHE_URL`.
+    pub variable: String,
+    /// What would cross the network in clear, and what to use instead.
+    pub why: &'static str,
+}
+
+impl fmt::Display for SentInClear {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.variable, self.why)
+    }
+}
+
 impl Config {
     /// Reads the configuration from the process environment, with the
     /// database and cache of each of `modules`, which are module names
@@ -835,7 +852,7 @@ impl Config {
             mail: MailConfig {
                 transport: match env.parse_or("MAIL_TRANSPORT", "smtp")? {
                     TransportKind::Smtp => MailTransport::Smtp {
-                        url: env.parse_or("MAIL_SMTP_URL", "smtp://localhost:1025")?,
+                        url: env.smtp_url()?,
                     },
                     TransportKind::Ses => MailTransport::Ses(MailSesConfig {
                         region: env.optional("MAIL_SES_REGION"),
@@ -890,6 +907,55 @@ impl Config {
             },
         };
         Ok(config)
+    }
+
+    /// The settings that would put a secret on the network in clear, to a
+    /// host off this machine, each named once, in the order of their names:
+    /// the URL of each cache server that a module uses, when it is
+    /// `redis://` or `valkey://` and holds a password, which then goes with
+    /// every entry; and `APP_WEB_URL` when it is `http`, since each link in
+    /// an email carries a token there. `unix://`, `redis+unix://` and
+    /// `valkey+unix://` name sockets, on this machine. The server warns of
+    /// these, and starts: the cache's client trusts only public certificate
+    /// authorities, so a cache under a private name could take TLS only with
+    /// a public certificate, and the server sends nothing to `APP_WEB_URL`,
+    /// whose web app is the project's. A password over plain SMTP or AMQP is
+    /// refused instead, as the configuration is read, and so are
+    /// credentials over `http` to the OTLP endpoints and `SENTRY_DSN`.
+    pub fn sent_in_clear(&self) -> Vec<SentInClear> {
+        let mut found = BTreeMap::new();
+        let caches = self
+            .modules
+            .values()
+            .filter_map(|module| module.cache.as_ref());
+        // A module reuses the central cache's endpoints, and a cache
+        // without a replica reads from its writer: each is named once.
+        for endpoint in caches.flat_map(|cache| [&cache.writer, &cache.reader]) {
+            let in_clear = reqwest::Url::parse(&endpoint.url).is_ok_and(|url| {
+                matches!(url.scheme(), "redis" | "valkey") && password_off_machine(&url)
+            });
+            if in_clear {
+                found.insert(
+                    endpoint.variable.clone(),
+                    "is redis:// or valkey:// with a password, to a server off this machine: \
+                     the password, and every entry, cross the network in clear. Use rediss:// \
+                     or valkeys://",
+                );
+            }
+        }
+        let web_url_in_clear = reqwest::Url::parse(&self.http.web_url)
+            .is_ok_and(|url| url.scheme() == "http" && !url.host_str().is_some_and(is_loopback));
+        if web_url_in_clear {
+            found.insert(
+                "APP_WEB_URL".to_owned(),
+                "is http, to a web app off this machine: each verification and password-reset \
+                 link puts its token on the network in clear when it is opened. Use https",
+            );
+        }
+        found
+            .into_iter()
+            .map(|(variable, why)| SentInClear { variable, why })
+            .collect()
     }
 }
 
@@ -1193,7 +1259,9 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
     }
 
     /// `JOBS_RABBITMQ_URL`, the broker's `amqp://` or `amqps://` URL. It
-    /// usually holds a password, so no error repeats it.
+    /// usually holds a password, so no error repeats it. Its password goes
+    /// to a broker off this machine only over TLS, `amqps://`: lapin signs
+    /// in with PLAIN, which sends it as written.
     fn rabbitmq_url(&self) -> Result<Endpoint, ConfigError> {
         let name = "JOBS_RABBITMQ_URL";
         let url = self.non_blank(name)?;
@@ -1203,7 +1271,38 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
                 reason: "expected an `amqp://` or `amqps://` URL".to_owned(),
             });
         }
+        refuse_password_in_clear(
+            name,
+            &url,
+            |url| url.scheme() == "amqp",
+            "it would send its password in clear to a broker off this machine: use amqps://",
+        )?;
         Ok(Endpoint::new(name, url))
+    }
+
+    /// `MAIL_SMTP_URL`, Mailpit's `smtp://localhost:1025` by default. Its
+    /// password goes to a server off this machine only over TLS: `smtps://`,
+    /// or `smtp://` with `?tls=required`, which stops unless the server
+    /// takes STARTTLS. Plain `smtp://` would send it, and every email, in
+    /// clear, and so would `?tls=opportunistic` whenever STARTTLS is not
+    /// offered, which whoever is on the way can arrange.
+    fn smtp_url(&self) -> Result<String, ConfigError> {
+        let name = "MAIL_SMTP_URL";
+        let url: String = self.parse_or(name, "smtp://localhost:1025")?;
+        refuse_password_in_clear(
+            name,
+            &url,
+            |url| {
+                url.scheme() == "smtp"
+                    && !url
+                        .query_pairs()
+                        .any(|(key, value)| key == "tls" && value == "required")
+            },
+            "it would send its password, and every email, in clear to a server off this \
+             machine: use smtps://, or smtp:// with ?tls=required, never \
+             ?tls=opportunistic, which goes on in clear when STARTTLS is not offered",
+        )?;
+        Ok(url)
     }
 
     /// Email through `provider`'s HTTP API, with `MAIL_API_KEY`.
@@ -1429,6 +1528,36 @@ fn is_loopback(host: &str) -> bool {
             .trim_end_matches(']')
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether `url` holds a password, which `Url` reads only when it is not
+/// empty, for a host off this machine.
+fn password_off_machine(url: &reqwest::Url) -> bool {
+    url.password().is_some() && !url.host_str().is_some_and(is_loopback)
+}
+
+/// Refuses `url`, the value of `name`, when it would send its password in
+/// clear: when it holds one, for a host off this machine, and `in_clear`
+/// says that its scheme and parameters ask for no TLS. It is read as its
+/// client reads it, with `Url`, which writes the scheme in lower case. A URL
+/// that `Url` cannot read is left to its client, which refuses it, or, as
+/// lapin does with an `amqp://` URL that names no host, reads it as on this
+/// machine. `reason` says what to use instead: no error repeats the URL.
+fn refuse_password_in_clear(
+    name: &'static str,
+    url: &str,
+    in_clear: impl Fn(&reqwest::Url) -> bool,
+    reason: &str,
+) -> Result<(), ConfigError> {
+    match reqwest::Url::parse(url) {
+        Ok(url) if password_off_machine(&url) && in_clear(&url) => {
+            Err(ConfigError::InvalidSecret {
+                name,
+                reason: reason.to_owned(),
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 /// `SENTRY_DSN`, if Sentry can use it. The reason given never repeats it.
@@ -2483,6 +2612,183 @@ mod tests {
         ] {
             assert!(otlp(&vars).is_ok(), "{vars:?}");
         }
+    }
+
+    #[test]
+    fn passwords_go_over_plain_smtp_and_amqp_only_on_this_machine() {
+        let smtp = |url| config(&[DATABASE, SECRET, ("MAIL_SMTP_URL", url)]);
+        let amqp = |url| {
+            config(&[
+                DATABASE,
+                SECRET,
+                ("JOBS_QUEUE", "rabbitmq"),
+                ("JOBS_RABBITMQ_URL", url),
+            ])
+        };
+
+        for (name, refused, advice) in [
+            (
+                "MAIL_SMTP_URL",
+                smtp("smtp://user:s3cret@smtp.example.com:587"),
+                "?tls=required",
+            ),
+            // It falls back to plain text when STARTTLS is not offered,
+            // which whoever is on the way can make sure of.
+            (
+                "MAIL_SMTP_URL",
+                smtp("smtp://user:s3cret@smtp.example.com:587?tls=opportunistic"),
+                "?tls=required",
+            ),
+            // The clients read the scheme in any case.
+            (
+                "MAIL_SMTP_URL",
+                smtp("SMTP://user:s3cret@smtp.example.com:587"),
+                "smtps://",
+            ),
+            // A password alone, which lettre sends with an empty user name,
+            // to a private address: another machine, on a network that can
+            // be read.
+            (
+                "MAIL_SMTP_URL",
+                smtp("smtp://:s3cret@10.0.0.25"),
+                "smtps://",
+            ),
+            (
+                "JOBS_RABBITMQ_URL",
+                amqp("amqp://user:s3cret@rabbitmq.example.com"),
+                "amqps://",
+            ),
+            // A compose service's name is another machine too.
+            (
+                "JOBS_RABBITMQ_URL",
+                amqp("amqp://:s3cret@rabbitmq"),
+                "amqps://",
+            ),
+        ] {
+            let err = refused.expect_err("a password in clear to another machine");
+            assert!(
+                matches!(&err, ConfigError::InvalidSecret { name: n, reason } if *n == name && reason.contains(advice)),
+                "{name}: {err}"
+            );
+            assert!(!err.to_string().contains("s3cret"), "{err}");
+        }
+
+        for url in [
+            "smtps://user:s3cret@smtp.example.com:465",
+            "smtp://user:s3cret@smtp.example.com:587?tls=required",
+            "smtp://user:s3cret@localhost:1025",
+            "smtp://user:s3cret@LOCALHOST:1025",
+            "smtp://user:s3cret@127.0.0.1:1025",
+            "smtp://user:s3cret@[::1]:1025",
+            // No password, nothing secret: a relay that trusts the network.
+            "smtp://user@smtp.example.com:25",
+            "smtp://smtp.example.com:25",
+        ] {
+            assert!(smtp(url).is_ok(), "{url}");
+        }
+        for url in [
+            "amqps://user:s3cret@rabbitmq.example.com/jobs",
+            "amqp://user:s3cret@localhost:5672",
+            "amqp://user:s3cret@LOCALHOST:5672",
+            "amqp://user:s3cret@127.0.0.1:5672",
+            "amqp://user:s3cret@[::1]:5672",
+            // A user name alone: lapin sends the password `guest`.
+            "amqp://user@rabbitmq.example.com",
+            // No host: lapin connects to localhost.
+            "amqp://user:s3cret@",
+            "amqp://user:s3cret@:5672",
+        ] {
+            assert!(amqp(url).is_ok(), "{url}");
+        }
+        // Not read unless SMTP sends the email.
+        assert!(
+            config(&[
+                DATABASE,
+                SECRET,
+                ("MAIL_TRANSPORT", "log"),
+                ("MAIL_SMTP_URL", "smtp://user:s3cret@smtp.example.com:587"),
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn settings_that_would_put_a_secret_on_the_network_in_clear_are_named_once_each() {
+        let named = |vars: &[(&str, &str)]| {
+            let mut all = vec![DATABASE, SECRET];
+            all.extend_from_slice(vars);
+            config(&all)
+                .expect("accepted, to be warned of")
+                .sent_in_clear()
+                .into_iter()
+                .map(|setting| setting.variable)
+                .collect::<Vec<_>>()
+        };
+
+        // Both modules, orders and files, write and read there.
+        assert_eq!(
+            named(&[("CACHE_URL", "redis://:s3cret@cache.example.com:6379")]),
+            ["CACHE_URL"]
+        );
+        assert_eq!(
+            named(&[
+                ("CACHE_URL", "rediss://cache.example.com"),
+                ("CACHE_READ_URL", "valkey://user:s3cret@replica.example.com"),
+            ]),
+            ["CACHE_READ_URL"]
+        );
+        assert_eq!(
+            named(&[("FILES_CACHE_URL", "redis://:s3cret@files-cache:6379")]),
+            ["FILES_CACHE_URL"]
+        );
+        assert_eq!(
+            named(&[("APP_WEB_URL", "http://app.example.com")]),
+            ["APP_WEB_URL"]
+        );
+        // The client reads the scheme in any case.
+        assert_eq!(
+            named(&[
+                ("APP_WEB_URL", "HTTP://app.example.com"),
+                ("CACHE_URL", "REDIS://:s3cret@10.0.0.7"),
+                ("ORDERS_CACHE_READ_URL", "valkey://:s3cret@orders-replica"),
+            ]),
+            ["APP_WEB_URL", "CACHE_URL", "ORDERS_CACHE_READ_URL"]
+        );
+
+        for vars in [
+            &[("CACHE_URL", "rediss://:s3cret@cache.example.com:6380")][..],
+            &[("CACHE_URL", "valkeys://user:s3cret@cache.example.com")],
+            &[("CACHE_URL", "redis://cache:6379")],
+            // A user name alone: no password is sent.
+            &[("CACHE_URL", "redis://user@cache:6379")],
+            &[("CACHE_URL", "redis://:s3cret@localhost:6379")],
+            &[("CACHE_URL", "valkey://:s3cret@[::1]:6379")],
+            &[("CACHE_URL", "unix:///run/redis.sock?pass=s3cret")],
+            &[("CACHE_URL", "redis+unix:///run/redis.sock?pass=s3cret")],
+            &[("CACHE_URL", "valkey+unix:///run/valkey.sock?pass=s3cret")],
+            &[("APP_WEB_URL", "https://app.example.com")],
+            &[("APP_WEB_URL", "http://127.0.0.1:3000")],
+            &[("APP_WEB_URL", "http://localhost:3000")],
+        ] {
+            assert_eq!(named(vars), Vec::<String>::new(), "{vars:?}");
+        }
+
+        // What the server logs names the variable, never its value.
+        let listed = config(&[
+            DATABASE,
+            SECRET,
+            ("FILES_CACHE_URL", "redis://:s3cret@files-cache:6379"),
+        ])
+        .unwrap()
+        .sent_in_clear();
+        let [setting] = listed.as_slice() else {
+            panic!("one setting, not {listed:?}");
+        };
+        let warning = setting.to_string();
+        assert!(warning.starts_with("FILES_CACHE_URL is "), "{warning}");
+        assert!(warning.contains("rediss://"), "{warning}");
+        assert!(!warning.contains("s3cret"), "{warning}");
+        assert!(!warning.contains("files-cache"), "{warning}");
     }
 
     #[test]
