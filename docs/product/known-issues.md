@@ -195,7 +195,7 @@ KI-04 is fixed by #32: sent and failed emails keep no body. What follows is abou
 - **Proposed decision:** fix each later, in its issue: #150 first, at medium, and the others at low.
 - **Actual authorized decision and date:** as proposed, on 2026-12-12. The maintainer had asked for each such choice to take the recommended option.
 - **Review or expiry:** at the next release decision.
-- **Resolution owner and due date:** Maintainer, later: #142, #145 and #147. #146 and #150 are done on `main`, and #143 is fixed in this pull request.
+- **Resolution owner and due date:** Maintainer, later: #142, #145 and #147. #143, #146 and #150 are done, on `main`.
 
 ### KI-06 to KI-09 and KI-17 to KI-20
 
@@ -274,4 +274,4 @@ No security exception is in force. The one granted, CI's image scan ignoring two
 
 - [x] Known issues have reproducible evidence, impact, owners, and workarounds where available.
 - [x] Risk acceptance is explicit, scoped, authorized, and time-bounded. KI-06 to KI-09 and KI-17 to KI-20 were decided on 2026-12-11, and KI-26 and KI-28 on 2026-12-12, each reviewed at the next release decision. KI-25's ended with its fix.
-- [x] Fixes and closure have verification evidence: KI-01, KI-02, KI-03, KI-04, KI-05, KI-10, KI-11, KI-12, KI-13, KI-14, KI-15, KI-16, KI-19, KI-21, KI-22, KI-23, KI-24, KI-25 and KI-27, the issues fixed so far, have theirs in [Closure evidence](#closure-evidence). KI-27's fixes are on `main`, in no release yet. The fixes of #146 and #150, two of KI-28's six, have local evidence there, and none from CI recorded here. #143 has the pull request’s CI evidence there; NOT RUN locally or against a managed service.
+- [x] Fixes and closure have verification evidence: KI-01, KI-02, KI-03, KI-04, KI-05, KI-10, KI-11, KI-12, KI-13, KI-14, KI-15, KI-16, KI-19, KI-21, KI-22, KI-23, KI-24, KI-25 and KI-27, the issues fixed so far, have theirs in [Closure evidence](#closure-evidence). KI-27's fixes are on `main`, in no release yet. The fixes of #146 and #150, two of KI-28's six, have local evidence there, and none from CI recorded here. #143 has the pull request's CI evidence there; NOT RUN locally or against a managed service.
