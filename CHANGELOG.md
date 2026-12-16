@@ -6,6 +6,12 @@ Projects copy the template rather than depend on it, so they receive no change b
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
+The fixes for the five vulnerabilities of 0.1.0 whose advisories were published on 2026-12-15, GHSA-r57r-8c2p-xv38, GHSA-r598-5v6v-7f8r, GHSA-q2hr-6j4q-g892, GHSA-x5pw-28xf-8h9f and GHSA-xvcc-xjrq-j87w, each under Security, with every change merged since 0.1.0. The maintainer decided on 2026-12-15 to release the fixes as 0.2.0, once #150, #175 and #182 had merged ([known issues](docs/product/known-issues.md#ki-27-five-vulnerabilities-of-010), KI-27).
+
+It is a minor release, not a patch of 0.1.0: two changes under Changed make a project rework its code, as a minor may before 1.0.0 ([ADR 0036](docs/adr/0036-version-numbers-say-what-porting-costs.md)): the orders, files and dead-jobs lists ask about each item they return (#148), and Clippy refuses indexing, slicing and `panic!` outside tests (#161). No patch of 0.1.0 holds the fixes, so a project that watches only patches for security fixes takes them from this release: each Security entry says what a project made from 0.1.0 changes to get its fix. The reviews that FR-19 and FR-20 (T-08) and NFR-17 rest on, which 0.1.0 was released without, have not run yet: #133 and #136. The issues still open are in [known issues](docs/product/known-issues.md).
+
 ### Added
 
 - **Property tests of the parsers of untrusted text** (#160): `proptest`, a dev-dependency, generates 256 cases for each property, and checks that reading any text never panics, that what a parser accepts keeps the promises its docs make, and that what the code writes or stores reads back the same. They cover page cursors and limits; times, in log text, JSON, GraphQL's scalar and policies' dates; file names, content types and blob keys; email addresses and subjects; users' emails and names; passwords; policy documents, their conditions and patterns, and how long matching many wildcards takes; and the names of policies, roles and groups. [Testing](docs/testing.md#writing-tests) says how to write them. A project made from an earlier commit copies the `properties` modules, and adds `proptest` to its `[workspace.dependencies]` and to the crates' `[dev-dependencies]`.

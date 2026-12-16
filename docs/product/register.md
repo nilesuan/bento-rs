@@ -8,13 +8,13 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-11 |
+| Last reviewed | 2026-12-16 |
 | Review trigger | When a document, owner, scope or authoritative location changes |
 | Related work | [Status](status.md), [docs index](../README.md), [AGENTS.md](../../AGENTS.md) |
 
 ## Product and scope
 
-- **Product and lifecycle stage:** bento-rs, a template for Rust APIs. 0.1.0 was released on 2026-12-11, with conditions, and no project has been made from it yet ([status](status.md)).
+- **Product and lifecycle stage:** bento-rs, a template for Rust APIs. 0.1.0 was released on 2026-12-11, with conditions, and no project has been made from it yet. On 2026-12-15 the maintainer decided to release 0.2.0, with the fixes for five vulnerabilities of 0.1.0; its tag is pending ([status](status.md)).
 - **Documentation coordinator:** Maintainer.
 - **Shared terms and naming:**
   - Terms are defined in [architecture.md](../architecture.md) and [conventions.md](../conventions.md).
@@ -103,7 +103,7 @@ The handbook's areas, and what this repository does with each. Every decision is
 | Feature flag register and change records | N/A for the template | The template's features are declared in code (`FEATURES`); their rollouts are data in each deployment, and who set each one, and when, is recorded ([ADR 0049](../adr/0049-record-every-admin-action.md)). An instance of an earlier release can still save a rollout without a record during deployment or after a rollback, so the audit list may be incomplete during those periods | A project deploys |
 | RFCs and deprecations | Combined | Decisions go in [ADRs](../adr/README.md) | None |
 | AI evaluation, AI security and model lifecycle | N/A | The template has no AI features | A project adds an AI feature |
-| Vulnerability register and security test report | Combined and Missing | The vulnerability register is in the [maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop), since the five advisories of [KI-27](known-issues.md) were published on 2026-12-15. A penetration test or equivalent security assessment is still due; none ran for 0.1.0 ([status](status.md#boundary-decision-and-updates)). The DAST workflow first ran in CI on 2026-12-13: Schemathesis found no server errors on #165's `b67035d` ([run 49103035138](https://github.com/nilesuan/bento-rs/actions/runs/49103035138)); ZAP and Nuclei reported nothing above medium risk on `main` at `a6e4fbb` ([run 49140768645](https://github.com/nilesuan/bento-rs/actions/runs/49140768645)), where Schemathesis was skipped ([test report](test-report.md), [ADR 0065](../adr/0065-test-the-running-server-from-outside.md)) | Each vulnerability report, which the register adds; a penetration test or equivalent security assessment when the maintainer schedules one |
+| Vulnerability register and security test report | Combined and Missing | The vulnerability register is in the [maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop), since the five advisories of [KI-27](known-issues.md) were published on 2026-12-15. A penetration test or equivalent security assessment is still due; none ran for 0.1.0, nor before the decision to release 0.2.0 ([status](status.md#boundary-decision-and-updates)). The DAST workflow first ran in CI on 2026-12-13: Schemathesis found no server errors on #165's `b67035d` ([run 49103035138](https://github.com/nilesuan/bento-rs/actions/runs/49103035138)); ZAP and Nuclei reported nothing above medium risk on `main` at `a6e4fbb` ([run 49140768645](https://github.com/nilesuan/bento-rs/actions/runs/49140768645)), where Schemathesis was skipped ([test report](test-report.md), [ADR 0065](../adr/0065-test-the-running-server-from-outside.md)) | Each vulnerability report, which the register adds; a penetration test or equivalent security assessment when the maintainer schedules one |
 | Inherited software assessment | N/A | New code, not inherited | None |
 | Identity and access operations, access reviews | Combined | The design in [architecture.md](../architecture.md#security); who changed access, and when, in the records of changes ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)), which admins read in one list ([ADR 0047](../adr/0047-one-list-of-every-modules-changes.md)); repository access in the [maintenance plan](maintenance-plan.md#maintenance-schedule) | A project deploys |
 | Test data and suite maintenance | Combined | [testing.md](../testing.md) and the [test report](test-report.md#input-qualification-and-exclusions) | None |
@@ -127,7 +127,7 @@ The current stage, the next boundary and its readiness are in the [lifecycle sta
 
 - **Discovery decision:** proceed, from the maintainer's requests of 2026-12-04 ([product brief](product-brief.md#decision)).
 - **Build scope agreed:** each capability was asked for by the maintainer, with no separate sign-off ([PRD](prd.md#open-questions-and-decision)).
-- **Launch readiness:** ready with conditions, as the maintainer decided on 2026-12-11, and released that day ([status](status.md#boundary-decision-and-updates), [test report](test-report.md#recommendation)).
+- **Launch readiness:** for 0.1.0, ready with conditions, as the maintainer decided on 2026-12-11, and released that day ([status](status.md#boundary-decision-and-updates), [test report](test-report.md#recommendation)). For 0.2.0, ready, as the maintainer decided on 2026-12-15, once #150, #175 and #182 had merged; its tag is pending ([status](status.md#boundary-decision-and-updates)).
 - **Operational review:** N/A until a project deploys.
 - **Retirement decision:** N/A.
 
