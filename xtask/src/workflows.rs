@@ -1,0 +1,1492 @@
+//! The workflows name each action, reusable workflow and image that they
+//! run by its content, so that nobody who can push to another repository
+//! can change what a job runs with its token
+//! ([ADR 0030](../../docs/adr/0030-pin-scan-and-sign-the-image.md),
+//! [ADR 0075](../../docs/adr/0075-check-that-workflows-pin-what-they-run.md)).
+//!
+//! The check reads each `.yml` and `.yaml` file of `.github/workflows/`, and
+//! passes a job's or a step's `uses:` only when it names:
+//!
+//! - a path in this repository, `./…` or `$/…`, which runs as the commit
+//!   under test holds it;
+//! - an action or a reusable workflow of another repository by a full
+//!   commit, `owner/repo@<commit>` or `owner/repo/path@<commit>`, in 40
+//!   lowercase hexadecimal characters;
+//! - an image by its digest, `docker://<image>@sha256:<digest>`, in 64.
+//!
+//! xtask has no YAML library, so the check reads the workflows line by
+//! line, as far as it must to find each job and each step: the `jobs:`
+//! mapping, each job, its `steps:` and each step, in block style, one key a
+//! line. It skips the value of every other key, so the text of a block
+//! scalar, such as a `run: |` script, and a key called `uses` in a step's
+//! `with:`, are never taken for a reference. Where a job or a step may be,
+//! it refuses what it does not read, such as flow style, `- {uses: …}`,
+//! rather than guess. A job or a step written as an alias, `*name`, passes
+//! when the node that the last `&name` before it marks is one that the check
+//! read, and holds no `uses:`.
+
+use std::{fs, io, path::Path};
+
+/// Where GitHub reads the workflows from, relative to the root: the files
+/// in it, and none in the folders below it.
+pub const WORKFLOWS: &str = ".github/workflows";
+
+/// Checks each workflow under `root`. Returns one message per problem; each
+/// names the file and the line, and says how to fix it.
+///
+/// It reads the working tree, as `cargo test` does. A repository without
+/// the folder has no workflow to check.
+pub fn check(root: &Path) -> Vec<String> {
+    let dir = root.join(WORKFLOWS);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => return vec![could_not_read(&dir, &err)],
+    };
+    let mut found = Vec::new();
+    let mut names = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => names.push(entry.file_name()),
+            Err(err) => found.push(could_not_read(&dir, &err)),
+        }
+    }
+    names.sort();
+    for name in names {
+        let shown = name.to_string_lossy();
+        if !is_workflow(&shown) {
+            continue;
+        }
+        let path = dir.join(&name);
+        match fs::read_to_string(&path) {
+            Ok(text) => found.extend(problems(&format!("{WORKFLOWS}/{shown}"), &text)),
+            // A folder is no workflow, whatever its name.
+            Err(_) if path.is_dir() => {}
+            Err(err) => found.push(could_not_read(&path, &err)),
+        }
+    }
+    found
+}
+
+/// Whether GitHub reads the file called `name` as a workflow.
+fn is_workflow(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.ends_with(".yml") || name.ends_with(".yaml")
+}
+
+fn could_not_read(path: &Path, err: &io::Error) -> String {
+    format!(
+        "Could not read {}: {err}. Make it readable, or remove it.",
+        path.display()
+    )
+}
+
+/// What is wrong with the workflow at `path`, relative to the root, whose
+/// text is `text`: each `uses:` that is not pinned, and each place where a
+/// job or a step may be that the check does not read.
+pub fn problems(path: &str, text: &str) -> Vec<String> {
+    // A byte order mark may start the file.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let raw: Vec<&str> = text.lines().collect();
+    let mut reader = Reader {
+        lines: significant(&raw),
+        at: 0,
+        problems: Vec::new(),
+        anchors: Vec::new(),
+        aliases: Vec::new(),
+    };
+    reader.workflow();
+    reader.check_aliases(&raw);
+    // In the order of their lines, whichever part of the check found them.
+    let mut found = reader.problems;
+    found.sort_by_key(|&(number, _)| number);
+    found
+        .into_iter()
+        .map(|(number, problem)| format!("{path}:{number}: {problem}"))
+        .collect()
+}
+
+/// A line that holds more than a comment.
+#[derive(Debug, Clone, Copy)]
+struct Line<'a> {
+    /// Its number in the file, from 1.
+    number: usize,
+    /// How many spaces it starts with.
+    indent: usize,
+    /// What follows them, without its comment or the white space at its end.
+    text: &'a str,
+}
+
+/// The lines of `raw` that hold more than white space and a comment. YAML
+/// gives the others no meaning, but in a block scalar, whose lines the
+/// check skips anyway, with the key that they belong to.
+fn significant<'a>(raw: &[&'a str]) -> Vec<Line<'a>> {
+    raw.iter()
+        .enumerate()
+        .filter_map(|(at, line)| {
+            let unindented = line.trim_start_matches(' ');
+            let text = uncommented(unindented).trim_end();
+            (!text.is_empty()).then_some(Line {
+                number: at + 1,
+                indent: line.len() - unindented.len(),
+                text,
+            })
+        })
+        .collect()
+}
+
+/// Where a node is, as far as the check reads a workflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// The workflow itself: a mapping of keys such as `on:` and `jobs:`.
+    Workflow,
+    /// The value of `jobs:`: the jobs, by their IDs.
+    Jobs,
+    /// A job.
+    Job,
+    /// The value of a job's `steps:`: a list of steps.
+    Steps,
+    /// A step.
+    Step,
+}
+
+impl Place {
+    /// What the node is, in the messages.
+    fn what(self) -> &'static str {
+        match self {
+            Self::Workflow => "workflow",
+            Self::Jobs => "mapping of jobs",
+            Self::Job => "job",
+            Self::Steps => "list of steps",
+            Self::Step => "step",
+        }
+    }
+}
+
+/// What follows a key's colon, or an item's `- `, on its line.
+#[derive(Debug, PartialEq, Eq)]
+enum Value<'a> {
+    /// Nothing, or only an anchor, `&name`, that marks the node on the
+    /// lines below.
+    Below(Option<&'a str>),
+    /// An alias, `*name`: the node that `&name` marks, again.
+    Alias(&'a str),
+    /// One value, plain or in quotes, as YAML reads it.
+    Scalar(String),
+    /// What the check does not read there, and why.
+    Unread(&'static str),
+}
+
+/// Reads one workflow.
+struct Reader<'a> {
+    lines: Vec<Line<'a>>,
+    /// The next line to read.
+    at: usize,
+    /// What is wrong, and on which line.
+    problems: Vec<(usize, String)>,
+    /// Each node marked `&name` that the check read where a job or a step
+    /// may be: the name, the line, and whether the node holds a `uses:`.
+    anchors: Vec<(&'a str, usize, bool)>,
+    /// Each alias, `*name`, where a job or a step may be: the name, the
+    /// line, and what may be there.
+    aliases: Vec<(&'a str, usize, Place)>,
+}
+
+impl<'a> Reader<'a> {
+    fn peek(&self) -> Option<Line<'a>> {
+        self.lines.get(self.at).copied()
+    }
+
+    /// Reads the workflow, a mapping, after the `---` that may start it.
+    fn workflow(&mut self) {
+        if self
+            .peek()
+            .is_some_and(|line| line.indent == 0 && line.text == "---")
+        {
+            self.at += 1;
+        }
+        let Some(first) = self.peek() else {
+            return;
+        };
+        self.mapping(first.indent, Place::Workflow);
+        if let Some(line) = self.peek() {
+            self.unreadable(
+                line.number,
+                Place::Workflow,
+                "the line is less indented than the first key",
+            );
+        }
+    }
+
+    /// Reads the block mapping whose keys start at `column`, from the next
+    /// line, which is `place`, and returns whether it holds a `uses:`.
+    fn mapping(&mut self, column: usize, place: Place) -> bool {
+        let mut holds = false;
+        while let Some(line) = self.peek() {
+            if line.indent < column {
+                break;
+            }
+            self.at += 1;
+            if line.indent > column {
+                self.unreadable(
+                    line.number,
+                    place,
+                    "the line is indented further than the keys before it",
+                );
+                self.skip_below(column);
+                continue;
+            }
+            match split_entry(line.text) {
+                Some((key, inline)) => holds |= self.entry(key, inline, line.number, column, place),
+                None => {
+                    self.unreadable(line.number, place, "the line is not a key and its value");
+                    self.skip_value(column);
+                }
+            }
+        }
+        holds
+    }
+
+    /// Reads the value of the key at `column` on line `number`, from what
+    /// follows the key on its line, `inline`, and the lines below, in a
+    /// mapping that is `place`. Returns whether it holds a `uses:`.
+    fn entry(
+        &mut self,
+        key: Result<String, &'static str>,
+        inline: &'a str,
+        number: usize,
+        column: usize,
+        place: Place,
+    ) -> bool {
+        let key = match key {
+            Ok(key) if key == "<<" => {
+                Err("a merge key, `<<`, brings in keys that the check does not read")
+            }
+            key => key,
+        };
+        let key = match key {
+            // In any case: the check then reads more keys, never fewer.
+            Ok(key) => key.to_ascii_lowercase(),
+            Err(why) => {
+                self.unreadable(number, place, why);
+                self.skip_value(column);
+                return false;
+            }
+        };
+        match (place, key.as_str()) {
+            (Place::Workflow, "jobs") => self.collection(inline, number, column, Place::Jobs),
+            (Place::Jobs, _) => self.collection(inline, number, column, Place::Job),
+            (Place::Job, "steps") => self.collection(inline, number, column, Place::Steps),
+            (Place::Job | Place::Step, "uses") => {
+                self.reference(inline, number, column);
+                true
+            }
+            _ => {
+                self.skip_value(column);
+                false
+            }
+        }
+    }
+
+    /// Reads the value of the key at `column` on line `number`, which is
+    /// `place`, the jobs, a job or a list of steps: from what follows the
+    /// key on its line, `inline`, and the lines below. Returns whether it
+    /// holds a `uses:`.
+    fn collection(&mut self, inline: &'a str, number: usize, column: usize, place: Place) -> bool {
+        match value_of(inline) {
+            Value::Below(anchor) => {
+                let holds = self.below(column, place);
+                if let Some(name) = anchor {
+                    self.anchors.push((name, number, holds));
+                }
+                holds
+            }
+            Value::Alias(name) => {
+                self.aliases.push((name, number, place));
+                self.skip_value(column);
+                false
+            }
+            Value::Scalar(_) => {
+                self.unreadable(number, place, "it is a single value");
+                self.skip_value(column);
+                false
+            }
+            Value::Unread(why) => {
+                self.unreadable(number, place, why);
+                self.skip_value(column);
+                false
+            }
+        }
+    }
+
+    /// Reads the node on the lines below the key at `column`, or the item
+    /// there for a step, which is `place`: a list of steps, or else a
+    /// mapping. Returns whether it holds a `uses:`.
+    fn below(&mut self, column: usize, place: Place) -> bool {
+        // A step is a list's item, and its node is indented further. The
+        // items of a key's list may start at the key's own column.
+        let under_key = place != Place::Step;
+        let Some(line) = self.peek() else {
+            return false;
+        };
+        let item = is_item(line.text);
+        if line.indent < column || (line.indent == column && !(under_key && item)) {
+            // Nothing is below: the value is empty.
+            return false;
+        }
+        let why = match (place, item) {
+            (Place::Steps, true) => return self.steps(line.indent),
+            (Place::Steps, false) => "it is not a list",
+            (_, false) => return self.mapping(line.indent, place),
+            (_, true) => "it is not a mapping of keys",
+        };
+        self.unreadable(line.number, place, why);
+        if under_key {
+            self.skip_value(column);
+        } else {
+            self.skip_below(column);
+        }
+        false
+    }
+
+    /// Reads the list of steps whose items start at `column`, and returns
+    /// whether it holds a `uses:`.
+    fn steps(&mut self, column: usize) -> bool {
+        let mut holds = false;
+        while let Some(line) = self.peek() {
+            if line.indent != column || !is_item(line.text) {
+                break;
+            }
+            holds |= self.step(line, column);
+        }
+        holds
+    }
+
+    /// Reads the step that the item on `line`, at `column`, starts, and
+    /// returns whether it holds a `uses:`.
+    fn step(&mut self, line: Line<'a>, column: usize) -> bool {
+        let content = line.text[1..].trim_start_matches([' ', '\t']);
+        let content_column = column + line.text.len() - content.len();
+        if split_entry(content).is_some() {
+            // The step's first key is on the item's line: read that line
+            // again from the key on, as the first of the step's mapping.
+            self.lines[self.at] = Line {
+                number: line.number,
+                indent: content_column,
+                text: content,
+            };
+            return self.mapping(content_column, Place::Step);
+        }
+        self.at += 1;
+        match value_of(content) {
+            Value::Below(anchor) => {
+                let holds = self.below(column, Place::Step);
+                if let Some(name) = anchor {
+                    self.anchors.push((name, line.number, holds));
+                }
+                holds
+            }
+            Value::Alias(name) => {
+                self.aliases.push((name, line.number, Place::Step));
+                self.skip_below(column);
+                false
+            }
+            Value::Scalar(_) => {
+                self.unreadable(line.number, Place::Step, "it is a single value");
+                self.skip_below(column);
+                false
+            }
+            Value::Unread(why) => {
+                self.unreadable(line.number, Place::Step, why);
+                self.skip_below(column);
+                false
+            }
+        }
+    }
+
+    /// Checks what the `uses:` at `column` on line `number` names, from what
+    /// follows it on its line, `inline`.
+    fn reference(&mut self, inline: &str, number: usize, column: usize) {
+        let goes_on = self.peek().is_some_and(|line| line.indent > column);
+        self.skip_value(column);
+        let why = match value_of(inline) {
+            Value::Scalar(reference) if !goes_on => {
+                if let Err(problem) = pinned(&reference) {
+                    self.problems.push((number, problem));
+                }
+                return;
+            }
+            Value::Scalar(_) => "it goes on over the lines below",
+            Value::Below(_) => "nothing follows `uses:` on its line",
+            Value::Alias(_) => "it is an alias",
+            Value::Unread(why) => why,
+        };
+        self.problems.push((
+            number,
+            format!(
+                "the check cannot read what this `uses:` names: {why}. Write the reference on the \
+                 line of `uses:`, plain or in quotes, without an anchor, an alias or a tag (ADR \
+                 0075)."
+            ),
+        ));
+    }
+
+    /// Checks each alias where a job or a step may be, once the file is
+    /// read. YAML takes the node that the last anchor of the alias's name
+    /// before it marks: the alias passes when that node is one the check
+    /// read, and holds no `uses:`. Otherwise the job or the step is written
+    /// out in full, so that the check reads each `uses:` where it runs.
+    fn check_aliases(&mut self, raw: &[&str]) {
+        for (name, number, place) in std::mem::take(&mut self.aliases) {
+            let what = place.what();
+            let marked = raw[..number - 1]
+                .iter()
+                .rposition(|line| anchors_in(uncommented(line)).any(|anchor| anchor == name))
+                .map(|at| at + 1);
+            let read = marked.and_then(|line| {
+                self.anchors
+                    .iter()
+                    .find(|&&(anchor, at, _)| anchor == name && at == line)
+            });
+            let problem = match (marked, read) {
+                (Some(_), Some(&(_, _, false))) => continue,
+                (Some(line), Some(&(_, _, true))) => format!(
+                    "this {what}, `*{name}`, reuses `&{name}`, from line {line}, which holds a \
+                     `uses:`. The check reads each `uses:` where it is written, not through an \
+                     alias: write the {what} out in full, with its `uses:` (ADR 0075)."
+                ),
+                (Some(line), None) => format!(
+                    "the check cannot tell what this {what}, `*{name}`, reuses: `&{name}`, on line \
+                     {line}, marks what the check does not read. Write the {what} out in full \
+                     (ADR 0075)."
+                ),
+                (None, _) => format!(
+                    "the check cannot tell what this {what}, `*{name}`, reuses: no `&{name}` comes \
+                     before it. Write the {what} out in full (ADR 0075)."
+                ),
+            };
+            self.problems.push((number, problem));
+        }
+    }
+
+    fn unreadable(&mut self, number: usize, place: Place, why: &str) {
+        let what = place.what();
+        self.problems.push((
+            number,
+            format!(
+                "the check cannot read this {what}: {why}. Write the {what} out in full, in block \
+                 style, one key a line, so that the check sees each `uses:` in it (ADR 0075)."
+            ),
+        ));
+    }
+
+    /// Moves past the lines indented further than `column`.
+    fn skip_below(&mut self, column: usize) {
+        while self.peek().is_some_and(|line| line.indent > column) {
+            self.at += 1;
+        }
+    }
+
+    /// Moves past the value of a key at `column`: the lines indented
+    /// further, and the items of a list that YAML lets start at the key's
+    /// own column.
+    fn skip_value(&mut self, column: usize) {
+        self.skip_below(column);
+        while self
+            .peek()
+            .is_some_and(|line| line.indent == column && is_item(line.text))
+        {
+            self.at += 1;
+            self.skip_below(column);
+        }
+    }
+}
+
+/// Whether `text` is an item of a block list: `-`, then white space or
+/// nothing.
+fn is_item(text: &str) -> bool {
+    text.starts_with('-') && is_indicator(text)
+}
+
+/// Whether the character that `text` starts with, an ASCII one, stands
+/// alone: white space or nothing follows it.
+fn is_indicator(text: &str) -> bool {
+    text.len() == 1 || text[1..].starts_with([' ', '\t'])
+}
+
+/// The key of a mapping's entry, if `text` holds one, and what follows the
+/// key's colon on its line. The key is as YAML reads it, or the reason the
+/// check does not read it.
+fn split_entry(text: &str) -> Option<(Result<String, &'static str>, &str)> {
+    // An anchor before a key marks the key, not the mapping, and a tag
+    // there may change what the key says.
+    let mut text = text;
+    let mut tagged = false;
+    while let Some(rest) = text.strip_prefix(['&', '!']) {
+        tagged |= text.starts_with('!');
+        text = token(rest).1;
+    }
+    let (key, rest) = match text.chars().next()? {
+        '"' | '\'' => match quoted(text) {
+            Some((key, rest)) => (key, rest.trim_start_matches([' ', '\t'])),
+            None => {
+                return Some((
+                    Err(
+                        "its key is in quotes that the check does not read: with an escape, or \
+                         left open",
+                    ),
+                    "",
+                ));
+            }
+        },
+        '?' if is_indicator(text) => return Some((Err("its key is explicit, after `?`"), "")),
+        '*' => return separator(text).map(|_| (Err("its key is an alias"), "")),
+        '{' | '[' | '|' | '>' => return None,
+        '-' if is_indicator(text) => return None,
+        _ => {
+            let at = separator(text)?;
+            (text[..at].trim().to_owned(), &text[at..])
+        }
+    };
+    let inline = rest
+        .strip_prefix(':')
+        .filter(|after| after.is_empty() || after.starts_with([' ', '\t']))?
+        .trim_start_matches([' ', '\t']);
+    if key.is_empty() {
+        return None;
+    }
+    if tagged {
+        return Some((Err("its key has a tag, `!`"), inline));
+    }
+    Some((Ok(key), inline))
+}
+
+/// Where the colon that ends a plain key is in `text`: the first one that
+/// white space or the end of the line follows.
+fn separator(text: &str) -> Option<usize> {
+    text.match_indices(':')
+        .map(|(at, _)| at)
+        .find(|&at| text[at + 1..].is_empty() || text[at + 1..].starts_with([' ', '\t']))
+}
+
+/// What `text`, which follows a key's colon or an item's `- `, holds.
+fn value_of(text: &str) -> Value<'_> {
+    let Some(first) = text.chars().next() else {
+        return Value::Below(None);
+    };
+    match first {
+        '&' => match token(&text[1..]) {
+            (name, "") if !name.is_empty() => Value::Below(Some(name)),
+            _ => Value::Unread("it has an anchor, `&`, before a value on its line"),
+        },
+        '*' => match token(&text[1..]) {
+            (name, "") if !name.is_empty() => Value::Alias(name),
+            _ => Value::Unread("it is an alias, `*`, followed by more"),
+        },
+        '!' => Value::Unread("it has a tag, `!`"),
+        '{' | '[' => Value::Unread("it is in flow style, in braces or brackets"),
+        '|' | '>' => Value::Unread("it is a block scalar, after `|` or `>`"),
+        '"' | '\'' => match quoted(text) {
+            Some((value, rest)) if rest.trim().is_empty() => Value::Scalar(value),
+            _ => Value::Unread(
+                "it is in quotes that the check does not read: with an escape, left open, or \
+                 followed by more",
+            ),
+        },
+        '-' | '?' | ':' if is_indicator(text) => {
+            Value::Unread("it starts with `-`, `?` or `:` and a space, which YAML reads as more")
+        }
+        '@' | '`' | '%' | ',' | ']' | '}' => {
+            Value::Unread("it starts with a character that YAML reserves")
+        }
+        _ => Value::Scalar(text.to_owned()),
+    }
+}
+
+/// The word that `text` starts with, up to white space, and what follows
+/// that white space.
+fn token(text: &str) -> (&str, &str) {
+    let end = text.find([' ', '\t']).unwrap_or(text.len());
+    (&text[..end], text[end..].trim_start_matches([' ', '\t']))
+}
+
+/// The value of the quoted scalar that `text` starts with, and what follows
+/// its closing quote: `None` if it holds an escape, `\` in double quotes,
+/// which the check does not decode, or does not close on its line.
+fn quoted(text: &str) -> Option<(String, &str)> {
+    let mut characters = text.char_indices();
+    let (_, quote) = characters.next()?;
+    let mut value = String::new();
+    while let Some((at, character)) = characters.next() {
+        if character == '\\' && quote == '"' {
+            return None;
+        }
+        if character != quote {
+            value.push(character);
+        } else if quote == '\'' && text[at + 1..].starts_with('\'') {
+            // `''` is a quote, in single quotes.
+            characters.next();
+            value.push('\'');
+        } else {
+            return Some((value, &text[at + 1..]));
+        }
+    }
+    None
+}
+
+/// `line` without its comment: from a `#` at its start, or after white
+/// space, that no quotes hold.
+fn uncommented(line: &str) -> &str {
+    let mut quote = None;
+    let mut previous = ' ';
+    let mut characters = line.char_indices();
+    while let Some((at, character)) = characters.next() {
+        match quote {
+            // `\"` holds a quote in double quotes, and `''` in single ones.
+            Some('"') if character == '\\' => {
+                characters.next();
+            }
+            Some('\'') if character == '\'' && line[at + 1..].starts_with('\'') => {
+                characters.next();
+            }
+            Some(open) if character == open => quote = None,
+            Some(_) => {}
+            None if character == '#' && previous.is_whitespace() => return &line[..at],
+            // A quote opens a string only where a value starts.
+            None if matches!(character, '"' | '\'')
+                && (previous.is_whitespace() || matches!(previous, '[' | '{' | ',')) =>
+            {
+                quote = Some(character);
+            }
+            None => {}
+        }
+        previous = character;
+    }
+    line
+}
+
+/// The names of the anchors, `&name`, that `line` may hold: each word that
+/// starts with `&`, without it.
+fn anchors_in(line: &str) -> impl Iterator<Item = &str> {
+    line.match_indices('&').filter_map(move |(at, _)| {
+        let starts_a_word = line[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|before| before.is_whitespace() || matches!(before, '[' | '{' | ','));
+        let name = &line[at + 1..];
+        let end = name
+            .find(|after: char| {
+                after.is_whitespace() || matches!(after, ',' | '[' | ']' | '{' | '}')
+            })
+            .unwrap_or(name.len());
+        (starts_a_word && end > 0).then(|| &name[..end])
+    })
+}
+
+/// Whether `reference`, what a `uses:` names, is pinned; if not, what to
+/// say, after the file and the line.
+fn pinned(reference: &str) -> Result<(), String> {
+    if reference.starts_with("./") || reference.starts_with("$/") {
+        return Ok(());
+    }
+    if let Some(image) = reference.strip_prefix("docker://") {
+        return match image.split_once('@') {
+            Some((name, digest)) if !name.is_empty() => {
+                if is_digest(digest) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "`uses: {reference}` names an image by `{digest}`, which is not its full \
+                         digest, `sha256:` and 64 lowercase hexadecimal characters. Name it by \
+                         its digest, as `uses: docker://{name}@sha256:<digest>`: `docker buildx \
+                         imagetools inspect {name}` prints it (ADR 0030)."
+                    ))
+                }
+            }
+            _ => Err(format!(
+                "`uses: {reference}` names an image by its tag, or its name alone, which whoever \
+                 can push to its repository can point at another image, and the job runs that \
+                 image. Name it by its digest too, as `uses: {reference}@sha256:<digest>`: \
+                 `docker buildx imagetools inspect {image}` prints the digest (ADR 0030)."
+            )),
+        };
+    }
+    let Some((name, version)) = reference
+        .split_once('@')
+        .filter(|(name, version)| is_repository(name) && !version.contains('@'))
+    else {
+        return Err(format!(
+            "`uses: {reference}` names nothing that the check reads. It passes a path in this \
+             repository, `./path` or `$/path`; an action or a reusable workflow by a full \
+             commit, `owner/repo@<commit>` or `owner/repo/path@<commit>`, with its version in a \
+             comment; and an image by its digest, `docker://<image>@sha256:<digest>` (ADR 0030)."
+        ));
+    };
+    if is_hex(version, 40) {
+        return Ok(());
+    }
+    let kind = if name.contains("/.github/workflows/") {
+        "a reusable workflow"
+    } else {
+        "an action"
+    };
+    let repository = name.split('/').take(2).collect::<Vec<_>>().join("/");
+    Err(format!(
+        "`uses: {reference}` names {kind} by `{version}`, a tag, a branch or a short commit, \
+         which whoever can push to {repository} can point at other code, and the job runs that \
+         code with its token. Name it by its full commit, 40 lowercase hexadecimal characters, \
+         with the version in a comment, as `uses: {name}@<commit> # {version}`: `gh api \
+         repos/{repository}/commits/{version} --jq .sha` prints the commit (ADR 0030)."
+    ))
+}
+
+/// Whether `name` is `owner/repo`, or `owner/repo/path`.
+fn is_repository(name: &str) -> bool {
+    let mut parts = name.split('/');
+    let owner = parts.next().unwrap_or_default();
+    let repo = parts.next().unwrap_or_default();
+    !owner.is_empty() && !repo.is_empty() && !name.contains(char::is_whitespace)
+}
+
+/// Whether `digest` is an image's full digest: `sha256:` and 64 lowercase
+/// hexadecimal characters.
+fn is_digest(digest: &str) -> bool {
+    digest
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| is_hex(hex, 64))
+}
+
+/// Whether `text` is `length` lowercase hexadecimal characters.
+fn is_hex(text: &str, length: usize) -> bool {
+    text.len() == length
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PATH: &str = ".github/workflows/ci.yml";
+
+    /// A workflow that names what it runs in each form that the check
+    /// passes.
+    const SOUND: &str = "\
+name: CI
+on:
+  push:
+    branches: [main]
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint
+        uses: docker://rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      - uses: ./.github/actions/build
+      - uses: $/.github/actions/build
+      - uses: 'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31' # master
+        with:
+          toolchain: stable
+  local:
+    uses: ./.github/workflows/commit.yml
+  remote:
+    uses: \"octo-org/repo/.github/workflows/build.yml@3d3c42e5aac5ba805825da76410c181273ba90b1\" # v1
+";
+
+    /// A workflow whose one step, on line 6, names `reference`.
+    fn step(reference: &str) -> String {
+        format!(
+            "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: \
+             {reference}\n"
+        )
+    }
+
+    /// A workflow whose one step, from line 4, ends with `written`, on line 5.
+    fn second_key(written: &str) -> String {
+        format!("jobs:\n  build:\n    steps:\n      - name: Check out\n        {written}\n")
+    }
+
+    fn one(problems: Vec<String>) -> String {
+        assert_eq!(problems.len(), 1, "{problems:#?}");
+        problems.into_iter().next().expect("one problem")
+    }
+
+    #[test]
+    fn a_path_here_a_full_commit_or_a_digest_passes() {
+        assert_eq!(problems(PATH, SOUND), Vec::<String>::new());
+        assert_eq!(problems(PATH, ""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_action_named_by_a_tag_a_branch_or_a_short_commit_fails() {
+        let tag = one(problems(PATH, &step("actions/checkout@v7.0.1")));
+        assert_eq!(
+            tag,
+            ".github/workflows/ci.yml:6: `uses: actions/checkout@v7.0.1` names an action by \
+             `v7.0.1`, a tag, a branch or a short commit, which whoever can push to \
+             actions/checkout can point at other code, and the job runs that code with its \
+             token. Name it by its full commit, 40 lowercase hexadecimal characters, with the \
+             version in a comment, as `uses: actions/checkout@<commit> # v7.0.1`: `gh api \
+             repos/actions/checkout/commits/v7.0.1 --jq .sha` prints the commit (ADR 0030)."
+        );
+        for (reference, version) in [
+            ("actions/checkout@3d3c42e", "3d3c42e"),
+            (
+                "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b",
+                "3d3c42e5aac5ba805825da76410c181273ba90b",
+            ),
+            (
+                "actions/checkout@3D3C42E5AAC5BA805825DA76410C181273BA90B1",
+                "3D3C42E5AAC5BA805825DA76410C181273BA90B1",
+            ),
+            ("actions/checkout@main", "main"),
+            ("dtolnay/rust-toolchain@master", "master"),
+            ("dtolnay/rust-toolchain@stable", "stable"),
+            ("taiki-e/install-action@stable", "stable"),
+        ] {
+            let problem = one(problems(PATH, &step(reference)));
+            assert!(
+                problem.starts_with(&format!(
+                    ".github/workflows/ci.yml:6: `uses: {reference}` names an action by \
+                     `{version}`, a tag, a branch or a short commit"
+                )),
+                "{problem}"
+            );
+        }
+
+        // An action in a folder of its repository: the repository can move it.
+        let folder = one(problems(
+            PATH,
+            &step("github/codeql-action/upload-sarif@v4"),
+        ));
+        assert!(
+            folder.contains("whoever can push to github/codeql-action can point")
+                && folder.contains("`uses: github/codeql-action/upload-sarif@<commit> # v4`")
+                && folder.contains("`gh api repos/github/codeql-action/commits/v4 --jq .sha`"),
+            "{folder}"
+        );
+
+        // A version comment pins nothing.
+        let commented = one(problems(
+            PATH,
+            &step("actions/checkout@v7.0.1 # 3d3c42e5aac5ba805825da76410c181273ba90b1"),
+        ));
+        assert!(
+            commented.starts_with(
+                ".github/workflows/ci.yml:6: `uses: actions/checkout@v7.0.1` names an action"
+            ),
+            "{commented}"
+        );
+    }
+
+    /// Since ADR 0073, every job names `dtolnay/rust-toolchain` by commit.
+    /// Its `stable` branch fails as any branch does, whatever its job's
+    /// token may do.
+    #[test]
+    fn the_toolchain_by_its_stable_branch_fails_in_every_job() {
+        for (workflow, job) in [
+            (
+                "permissions:\n  contents: write\n",
+                "    permissions:\n      contents: read\n",
+            ),
+            ("", "    permissions:\n      packages: write\n"),
+            ("", "    permissions:\n      id-token: write\n"),
+            ("permissions:\n  id-token: write\n", ""),
+            ("", ""),
+        ] {
+            let text = format!(
+                "{workflow}jobs:\n  build:\n{job}    steps:\n      - uses: \
+                 dtolnay/rust-toolchain@stable\n        with:\n          toolchain: stable\n"
+            );
+            let line = text.lines().count() - 2;
+            let problem = one(problems(PATH, &text));
+            assert!(
+                problem.starts_with(&format!(
+                    ".github/workflows/ci.yml:{line}: `uses: dtolnay/rust-toolchain@stable` \
+                     names an action by `stable`"
+                )),
+                "{text}{problem}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_image_without_its_full_digest_fails() {
+        let tag = one(problems(PATH, &step("docker://rhysd/actionlint:1.7.12")));
+        assert_eq!(
+            tag,
+            ".github/workflows/ci.yml:6: `uses: docker://rhysd/actionlint:1.7.12` names an image \
+             by its tag, or its name alone, which whoever can push to its repository can point \
+             at another image, and the job runs that image. Name it by its digest too, as `uses: \
+             docker://rhysd/actionlint:1.7.12@sha256:<digest>`: `docker buildx imagetools \
+             inspect rhysd/actionlint:1.7.12` prints the digest (ADR 0030)."
+        );
+        let bare = one(problems(PATH, &step("docker://rhysd/actionlint")));
+        assert!(
+            bare.contains(
+                "`uses: docker://rhysd/actionlint` names an image by its tag, or its name alone"
+            ),
+            "{bare}"
+        );
+        for digest in [
+            "sha256:b1934ee5".to_owned(),
+            format!("sha256:{}", "B".repeat(64)),
+            format!("sha512:{}", "b".repeat(128)),
+        ] {
+            let problem = one(problems(
+                PATH,
+                &step(&format!("docker://rhysd/actionlint:1.7.12@{digest}")),
+            ));
+            assert!(
+                problem.contains(&format!(
+                    "names an image by `{digest}`, which is not its full digest, `sha256:` and 64 \
+                     lowercase hexadecimal characters. Name it by its digest, as `uses: \
+                     docker://rhysd/actionlint:1.7.12@sha256:<digest>`"
+                )),
+                "{problem}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reusable_workflow_named_by_a_tag_fails() {
+        let workflow = "\
+jobs:
+  call:
+    uses: octo-org/repo/.github/workflows/build.yml@v1
+    secrets: inherit
+";
+        let problem = one(problems(PATH, workflow));
+        assert!(
+            problem.starts_with(
+                ".github/workflows/ci.yml:3: `uses: octo-org/repo/.github/workflows/build.yml@v1` \
+                 names a reusable workflow by `v1`"
+            ) && problem.contains("`gh api repos/octo-org/repo/commits/v1 --jq .sha`"),
+            "{problem}"
+        );
+    }
+
+    #[test]
+    fn a_reference_in_no_form_that_the_check_knows_fails() {
+        for reference in [
+            "actions/checkout",
+            "checkout@v1",
+            "/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            "actions/checkout@v1@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            "${{ matrix.action }}",
+            "''",
+        ] {
+            let problem = one(problems(PATH, &step(reference)));
+            assert!(
+                problem.contains(
+                    "names nothing that the check reads. It passes a path in this repository, \
+                     `./path` or `$/path`; an action or a reusable workflow by a full commit"
+                ),
+                "{reference}: {problem}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_job_or_a_step_in_flow_style_is_refused() {
+        let flow_step = "\
+jobs:
+  build:
+    steps:
+      - {uses: actions/checkout@v7.0.1}
+";
+        assert_eq!(
+            one(problems(PATH, flow_step)),
+            ".github/workflows/ci.yml:4: the check cannot read this step: it is in flow style, in \
+             braces or brackets. Write the step out in full, in block style, one key a line, so \
+             that the check sees each `uses:` in it (ADR 0075)."
+        );
+        for (workflow, line, what) in [
+            (
+                "jobs:\n  build:\n    steps:\n      - [uses, actions/checkout@v7.0.1]\n",
+                4,
+                "step",
+            ),
+            (
+                "jobs:\n  build:\n    steps: [{uses: actions/checkout@v7.0.1}]\n",
+                3,
+                "list of steps",
+            ),
+            (
+                "jobs:\n  build: {steps: [{uses: actions/checkout@v7.0.1}]}\n",
+                2,
+                "job",
+            ),
+            (
+                "jobs: {build: {steps: [{uses: actions/checkout@v7.0.1}]}}\n",
+                1,
+                "mapping of jobs",
+            ),
+        ] {
+            let problem = one(problems(PATH, workflow));
+            assert!(
+                problem.starts_with(&format!(
+                    ".github/workflows/ci.yml:{line}: the check cannot read this {what}: it is in \
+                     flow style"
+                )),
+                "{problem}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_step_reused_by_an_alias_passes_only_when_what_it_reuses_names_nothing() {
+        // As claude-code-review.yml reuses a step that runs a script.
+        let script = "\
+jobs:
+  check:
+    steps:
+      - &review-needed
+        name: Check if this head needs a review
+        run: |
+          echo needed=true >> \"$GITHUB_OUTPUT\"
+  review:
+    steps:
+      # The step above, &review-needed, again.
+      - *review-needed
+";
+        assert_eq!(problems(PATH, script), Vec::<String>::new());
+
+        let action = "\
+jobs:
+  check:
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  review:
+    steps:
+      - *checkout
+";
+        assert_eq!(
+            one(problems(PATH, action)),
+            ".github/workflows/ci.yml:8: this step, `*checkout`, reuses `&checkout`, from line 4, \
+             which holds a `uses:`. The check reads each `uses:` where it is written, not \
+             through an alias: write the step out in full, with its `uses:` (ADR 0075)."
+        );
+
+        // An anchor before a key marks the key, not the step.
+        let on_a_key = "\
+jobs:
+  check:
+    steps:
+      - &checkout name: Check out
+        run: echo
+      - *checkout
+";
+        assert_eq!(
+            one(problems(PATH, on_a_key)),
+            ".github/workflows/ci.yml:6: the check cannot tell what this step, `*checkout`, \
+             reuses: `&checkout`, on line 4, marks what the check does not read. Write the step \
+             out in full (ADR 0075)."
+        );
+
+        let unknown = "jobs:\n  check:\n    steps:\n      - *checkout\n";
+        assert_eq!(
+            one(problems(PATH, unknown)),
+            ".github/workflows/ci.yml:4: the check cannot tell what this step, `*checkout`, \
+             reuses: no `&checkout` comes before it. Write the step out in full (ADR 0075)."
+        );
+
+        // YAML takes the last node of that name: here a `with:` that holds a
+        // `uses:`, which the check skips.
+        let marked_again = "\
+jobs:
+  check:
+    steps:
+      - &review-needed
+        run: echo
+      - run: echo
+        with: &review-needed
+          uses: actions/checkout@v7.0.1
+      - *review-needed
+";
+        assert!(one(problems(PATH, marked_again)).starts_with(
+            ".github/workflows/ci.yml:9: the check cannot tell what this step, \
+                 `*review-needed`, reuses: `&review-needed`, on line 7, marks what the check does \
+                 not read."
+        ));
+    }
+
+    #[test]
+    fn a_job_or_a_list_of_steps_reused_by_an_alias_passes_only_when_it_names_nothing() {
+        let workflow = "\
+jobs:
+  lint: &lint
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  lint-again: *lint
+  test: &test
+    steps: &steps
+      - run: cargo test
+  test-again: *test
+  steps-again:
+    steps: *steps
+";
+        assert_eq!(
+            one(problems(PATH, workflow)),
+            ".github/workflows/ci.yml:5: this job, `*lint`, reuses `&lint`, from line 2, which \
+             holds a `uses:`. The check reads each `uses:` where it is written, not through an \
+             alias: write the job out in full, with its `uses:` (ADR 0075)."
+        );
+
+        let steps = "\
+jobs:
+  lint:
+    steps: &steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  again:
+    steps: *steps
+";
+        assert!(one(problems(PATH, steps)).starts_with(
+            ".github/workflows/ci.yml:6: this list of steps, `*steps`, reuses `&steps`, from \
+                 line 3, which holds a `uses:`."
+        ));
+
+        assert!(one(problems(PATH, "jobs: *jobs\n")).starts_with(
+            ".github/workflows/ci.yml:1: the check cannot tell what this mapping of jobs, \
+                 `*jobs`, reuses: no `&jobs` comes before it."
+        ));
+    }
+
+    #[test]
+    fn block_scalars_and_the_values_of_other_keys_hold_no_reference() {
+        let workflow = "\
+on:
+  workflow_call:
+    inputs:
+      uses:
+        type: string
+env:
+  uses: actions/checkout@v7.0.1
+jobs:
+  build:
+    if: |
+      uses: actions/checkout@v7.0.1
+    steps:
+      - run: |
+          uses: actions/checkout@v7.0.1
+          - uses: actions/checkout@v7.0.1
+
+          # uses: actions/checkout@v7.0.1
+      - name: >-
+          uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          uses: actions/checkout@v7.0.1
+          prompt: |
+            jobs:
+              build:
+                steps:
+                  - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {uses: actions/checkout@v7.0.1}
+";
+        assert_eq!(problems(PATH, workflow), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_reference_that_the_check_cannot_read_is_refused() {
+        for (written, why) in [
+            (
+                "uses: |\n          actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                "it is a block scalar, after `|` or `>`",
+            ),
+            (
+                "uses:\n          actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                "nothing follows `uses:` on its line",
+            ),
+            (
+                "uses: actions/checkout@v7.0.1\n          3d3c42e5aac5ba805825da76410c181273ba90b1",
+                "it goes on over the lines below",
+            ),
+            (
+                "uses: &checkout actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                "it has an anchor, `&`, before a value on its line",
+            ),
+            ("uses: *checkout", "it is an alias"),
+            (
+                "uses: !!str actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                "it has a tag, `!`",
+            ),
+            (
+                "uses: \"actions/checkout@\\x76\"",
+                "it is in quotes that the check does not read: with an escape, left open, or \
+                 followed by more",
+            ),
+            (
+                "uses: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                "it is in quotes that the check does not read: with an escape, left open, or \
+                 followed by more",
+            ),
+        ] {
+            assert_eq!(
+                one(problems(PATH, &second_key(written))),
+                format!(
+                    ".github/workflows/ci.yml:5: the check cannot read what this `uses:` names: \
+                     {why}. Write the reference on the line of `uses:`, plain or in quotes, \
+                     without an anchor, an alias or a tag (ADR 0075)."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn keys_are_read_in_quotes_in_any_case_and_after_an_anchor() {
+        for key in ["\"uses\"", "'uses'", "Uses", "USES", "&key uses"] {
+            let workflow = step("actions/checkout@v7.0.1").replace("- uses:", &format!("- {key}:"));
+            let problem = one(problems(PATH, &workflow));
+            assert!(
+                problem.starts_with(
+                    ".github/workflows/ci.yml:6: `uses: actions/checkout@v7.0.1` names an action"
+                ),
+                "{key}: {problem}"
+            );
+        }
+        let workflow = "\
+\"jobs\":
+  build:
+    'Steps':
+      - name: Check out
+        'uses': \"actions/checkout@v7.0.1\"
+";
+        assert!(one(problems(PATH, workflow)).starts_with(
+            ".github/workflows/ci.yml:5: `uses: actions/checkout@v7.0.1` names an action"
+        ));
+    }
+
+    #[test]
+    fn a_list_whose_items_start_at_its_keys_column_is_read() {
+        let workflow = "\
+jobs:
+  build:
+    steps:
+    - run: echo
+    -
+      uses: actions/checkout@v7.0.1
+    runs-on: ubuntu-latest
+  test:
+    needs:
+    - build
+    uses: octo-org/repo/.github/workflows/test.yml@v1
+";
+        let found = problems(PATH, workflow);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(
+            found[0].starts_with(".github/workflows/ci.yml:6: `uses: actions/checkout@v7.0.1`"),
+            "{}",
+            found[0]
+        );
+        assert!(
+            found[1].starts_with(
+                ".github/workflows/ci.yml:11: `uses: octo-org/repo/.github/workflows/test.yml@v1` \
+                 names a reusable workflow"
+            ),
+            "{}",
+            found[1]
+        );
+    }
+
+    #[test]
+    fn a_key_that_the_check_cannot_read_is_refused_where_a_job_or_a_step_may_be() {
+        for (written, why) in [
+            (
+                "<<: *defaults",
+                "a merge key, `<<`, brings in keys that the check does not read",
+            ),
+            (
+                "? uses\n        : actions/checkout@v7.0.1",
+                "its key is explicit, after `?`",
+            ),
+            (
+                "!!str uses: actions/checkout@v7.0.1",
+                "its key has a tag, `!`",
+            ),
+            (
+                "\"u\\x73es\": actions/checkout@v7.0.1",
+                "its key is in quotes that the check does not read: with an escape, or left open",
+            ),
+            ("*key : actions/checkout@v7.0.1", "its key is an alias"),
+        ] {
+            let found = problems(PATH, &second_key(written));
+            assert_eq!(
+                found.first(),
+                Some(&format!(
+                    ".github/workflows/ci.yml:5: the check cannot read this step: {why}. Write \
+                     the step out in full, in block style, one key a line, so that the check sees \
+                     each `uses:` in it (ADR 0075)."
+                )),
+                "{found:#?}"
+            );
+        }
+        for (workflow, what) in [
+            ("<<: *defaults\non: push\n", "workflow"),
+            ("jobs:\n  <<: *defaults\n", "mapping of jobs"),
+            ("jobs:\n  build:\n    <<: *defaults\n", "job"),
+        ] {
+            let problem = one(problems(PATH, workflow));
+            assert!(
+                problem.contains(&format!(
+                    "the check cannot read this {what}: a merge key, `<<`, brings in keys"
+                )),
+                "{problem}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_not_the_mapping_or_list_it_should_be_is_refused() {
+        for (workflow, line, what, why) in [
+            (
+                "- on: push\n- name: CI\n",
+                1,
+                "workflow",
+                "the line is not a key and its value",
+            ),
+            (
+                "on: push\n---\nname: CI\n",
+                2,
+                "workflow",
+                "the line is not a key and its value",
+            ),
+            (
+                "  on: push\nname: CI\n",
+                2,
+                "workflow",
+                "the line is less indented than the first key",
+            ),
+            (
+                "jobs:\n  - build\n",
+                2,
+                "mapping of jobs",
+                "it is not a mapping of keys",
+            ),
+            (
+                "jobs:\n  build:\n    runs-on: ubuntu-latest\n   steps:\n      - uses: \
+                 actions/checkout@v7.0.1\n",
+                4,
+                "mapping of jobs",
+                "the line is indented further than the keys before it",
+            ),
+            (
+                "jobs:\n  build: ubuntu-latest\n",
+                2,
+                "job",
+                "it is a single value",
+            ),
+            (
+                "jobs:\n  build:\n    steps:\n      uses: actions/checkout@v7.0.1\n",
+                4,
+                "list of steps",
+                "it is not a list",
+            ),
+            (
+                "jobs:\n  build:\n    steps:\n      - actions/checkout@v7.0.1\n",
+                4,
+                "step",
+                "it is a single value",
+            ),
+            (
+                "jobs:\n  build:\n    steps:\n      -\n        - uses: actions/checkout@v7.0.1\n",
+                5,
+                "step",
+                "it is not a mapping of keys",
+            ),
+        ] {
+            assert_eq!(
+                one(problems(PATH, workflow)),
+                format!(
+                    ".github/workflows/ci.yml:{line}: the check cannot read this {what}: {why}. \
+                     Write the {what} out in full, in block style, one key a line, so that the \
+                     check sees each `uses:` in it (ADR 0075)."
+                ),
+                "{workflow}"
+            );
+        }
+        // An empty step is no step of the next one.
+        let empty =
+            "jobs:\n  build:\n    steps:\n      - &empty\n      - uses: actions/checkout@v7.0.1\n";
+        assert!(one(problems(PATH, empty)).starts_with(
+            ".github/workflows/ci.yml:5: `uses: actions/checkout@v7.0.1` names an action"
+        ));
+    }
+
+    #[test]
+    fn problems_come_in_the_order_of_their_lines() {
+        let workflow = "\
+jobs:
+  build:
+    steps:
+      - *checkout
+      - uses: actions/checkout@v7.0.1
+";
+        let found = problems(PATH, workflow);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(
+            found[0].starts_with(".github/workflows/ci.yml:4: the check cannot tell what"),
+            "{found:#?}"
+        );
+        assert!(
+            found[1].starts_with(".github/workflows/ci.yml:5: `uses: actions/checkout@v7.0.1`"),
+            "{found:#?}"
+        );
+    }
+
+    #[test]
+    fn a_document_start_or_a_byte_order_mark_may_open_the_workflow() {
+        assert_eq!(
+            problems(PATH, &format!("---\n{SOUND}")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            problems(PATH, &format!("\u{feff}{SOUND}")),
+            Vec::<String>::new()
+        );
+        let after = one(problems(
+            PATH,
+            &format!("--- # a workflow\n{}", step("actions/checkout@v7.0.1")),
+        ));
+        assert!(after.starts_with(".github/workflows/ci.yml:7: "), "{after}");
+    }
+
+    #[test]
+    fn checking_reads_each_yml_and_yaml_file_of_the_folder_and_nothing_else() {
+        let fixture = crate::Fixture::new();
+        let tagged = step("actions/checkout@v7.0.1");
+        fixture.write(".github/workflows/sound.yml", SOUND);
+        fixture.write(".github/workflows/b.yaml", &tagged);
+        fixture.write(".github/workflows/a.yml", &tagged);
+        fixture.write(".github/workflows/README.md", &tagged);
+        fixture.write(".github/workflows/old/c.yml", &tagged);
+        fixture.write(".github/workflows/folder.yml/d.yml", &tagged);
+        fixture.write(".github/dependabot.yml", &tagged);
+
+        let found = check(&fixture.0);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(
+            found[0].starts_with(".github/workflows/a.yml:6: `uses: actions/checkout@v7.0.1`"),
+            "{}",
+            found[0]
+        );
+        assert!(
+            found[1].starts_with(".github/workflows/b.yaml:6: `uses: actions/checkout@v7.0.1`"),
+            "{}",
+            found[1]
+        );
+
+        // A repository without workflows has none to check.
+        assert_eq!(check(&crate::Fixture::new().0), Vec::<String>::new());
+    }
+}
