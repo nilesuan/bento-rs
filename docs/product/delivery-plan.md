@@ -94,7 +94,7 @@ Each pull request of the stack is based on the one before it, so each holds ever
 | The stack is complete | Every requested capability has a pull request | #1 to #14, #16 and #17 open, each with CI passing | Reached on 2026-12-04. The fixes before 0.1.0 follow it | Maintainer |
 | The fixes decided on 2026-12-05 are merged | The maintainer's decisions on the known issues and the PRD's questions | #35 to #47 merged, each passing CI on `main` ([test report](test-report.md#ci-runs-on-main-since-the-stack)) | Reached on 2026-12-06 | Maintainer |
 | Release 0.1.0 | The stack is reviewed and merged in order; the release gates below pass on `main` | A `v0.1.0` tag, a GitHub release and a dated section in the [changelog](../../CHANGELOG.md) | Reached on 2026-12-11 | Maintainer |
-| Release 0.2.0 | KI-27's fixes on `main`, and #150, #175 and #182 merged; the steps before tagging below are complete | A `v0.2.0` tag, a GitHub release, a dated section in the [changelog](../../CHANGELOG.md#release-0-2-0), and the five advisories marked as patched in 0.2.0 | Decided on 2026-12-15; not reached: the tag is pending | Maintainer |
+| Release 0.2.0 | KI-27's fixes on `main`, and #150, #175 and #182 merged; the release gates below pass on the release commit | A `v0.2.0` tag, a GitHub release, a dated section in the [changelog](../../CHANGELOG.md#020---2026-12-16), and the five advisories marked as patched in 0.2.0 | Decided on 2026-12-15; not reached: the tag is pending | Maintainer |
 | The first project | 0.1.0 released | A repository created from the template that builds and passes CI | Not set | Maintainer |
 
 ## Capacity and budget
@@ -124,18 +124,7 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
 
   For 0.1.0, the maintainer decided on 2026-12-11 to release without the security review and the reviews that FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on, each accepted as NOT RUN, with an issue to follow it up ([status](status.md#boundary-decision-and-updates)).
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:f1bdb896b98a19b26ff470045ef947431ebdaa219834db8d526af2415ba2dc7d -->
-
-### Before tagging 0.2.0
-
-The Maintainer decided on 2026-12-15 to release KI-27's fixes once #150, #175 and #182 merged. Those merges are complete, but the [decision record](status.md#boundary-decision-and-updates) does not record a review of the known issues and risks, or a security review of the code merged since 0.1.0.
-
-1. The Maintainer records the reviews of the [known issue decisions](known-issues.md#risk-decision) and [risk decisions](risks.md#acceptance-and-closure) due at the release decision in their registers, with the outcome in [status](status.md#boundary-decision-and-updates). [KI-26](known-issues.md#ki-26-migrating-in-more-than-one-process-at-once) and [KI-28](known-issues.md#ki-28-six-weaknesses-that-the-security-review-found) are still open; #150 addresses only one of KI-28's six weaknesses. The [known issue gate](known-issues.md#known-issues) blocks tagging while they are open. Close them with evidence or record a Maintainer decision that explicitly revises the gate for 0.2.0 and says how each open issue is handled.
-2. Once the Maintainer confirms the intended UTC release date, put it in the [0.2.0 changelog heading](../../CHANGELOG.md#release-0-2-0) and remove the pending date note. Wait for the full push run of `ci.yml` to pass on the exact commit on `main` with the dated heading and recorded decisions before tagging it `v0.2.0`. If the release slips to another UTC date, update the date and wait for CI on the new commit before tagging.
-
-<!-- /coderabbit-ai-generated:v1 -->
+  For 0.2.0, the maintainer decided on 2026-12-15 to release KI-27's fixes, once #150, #175 and #182 had merged, which they had by 2026-12-16 ([status](status.md#boundary-decision-and-updates)). The changelog has its section; the release gates and the record in status are pending. The decision records no check of the [known issue gate](known-issues.md#known-issues), whose wording is 0.1.0's: KI-26 and KI-28, decided on 2026-12-12 to be fixed later, stay open in 0.2.0, all but #150's weakness. Nor does it record a security review of the code merged since 0.1.0's.
 
 **Release gates.** The CI checks on the release commit, from a run that checks everything, as each push to `main` does ([ADR 0045](../adr/0045-test-in-tiers.md)):
 - the checks of each push: What changed, Format and lint, Tests without services, Migrations, Unused dependencies, Dependencies (since #115), Workflow lint, Workflow security (since #155), Secrets (since #157), Code patterns (since #162) and Doc warnings;

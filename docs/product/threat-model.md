@@ -215,7 +215,7 @@ AI: N/A, no AI input or model call at run time. Privacy: [DOC-14](privacy.md). A
 - link pages that keep tokens out of analytics and `Referer`;
 - access, retention and Sentry scrubbing at its telemetry backends;
 - malware scanning and quotas if files are shared; its own pipeline checks and threat model;
-- the fixes of [KI-27](known-issues.md), if it was made from 0.1.0, or from `main` before they merged, as 0.2.0's section of the [changelog](../../CHANGELOG.md#release-0-2-0) says.
+- the fixes of [KI-27](known-issues.md), if it was made from 0.1.0, or from `main` before they merged, as 0.2.0's section of the [changelog](../../CHANGELOG.md#020---2026-12-16) says.
 
 ## Completion check
 

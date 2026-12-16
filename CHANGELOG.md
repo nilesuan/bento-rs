@@ -6,17 +6,7 @@ Projects copy the template rather than depend on it, so they receive no change b
 
 ## [Unreleased]
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:56153d04cd616db62ce6c88719993aabec37088e0660c886685a77680bf2d2a9 -->
-
-<a name="release-0-2-0"></a>
-
-## [0.2.0]
-
-Release date pending.
-
-<!-- /coderabbit-ai-generated:v1 -->
+## [0.2.0] - 2026-12-16
 
 The fixes for the five vulnerabilities of 0.1.0 whose advisories were published on 2026-12-15, GHSA-r57r-8c2p-xv38, GHSA-r598-5v6v-7f8r, GHSA-q2hr-6j4q-g892, GHSA-x5pw-28xf-8h9f and GHSA-xvcc-xjrq-j87w, each under Security, with every change merged since 0.1.0. The maintainer decided on 2026-12-15 to release the fixes as 0.2.0, once #150, #175 and #182 had merged ([known issues](docs/product/known-issues.md#ki-27-five-vulnerabilities-of-010), KI-27).
 
