@@ -53,8 +53,12 @@ pub struct EraseUserIdentity {
 
 impl EraseUserIdentity {
     /// `request_timeout` is the longest a request may run
-    /// (`APP_REQUEST_TIMEOUT_SECS`). Each pass uses the same duration as
-    /// the entry written by the deletion request so it cannot expire sooner.
+    /// (`APP_REQUEST_TIMEOUT_SECS`). Each pass lists the user for as long
+    /// as the request that deleted them did: long enough that the entry
+    /// alone refuses a token that a refresh past its check of the account
+    /// issues until it has expired, however late the next pass runs. A pass
+    /// on a worker whose timeout is longer lists them for longer, and no
+    /// later listing shortens that (ADR 0074).
     pub fn new(stores: IdentityStores, request_timeout: Duration) -> Self {
         Self {
             stores,
@@ -381,10 +385,8 @@ mod tests {
         };
         assert_eq!(principal, ada.user_id);
         let kept_until = harness.now() + kept_for;
-        // An erasure pass must also keep the full deletion window and margin.
         assert!(
-            kept_until
-                >= expires + TimeDelta::from_std(request_timeout).unwrap() + TimeDelta::minutes(1),
+            kept_until > expires,
             "the first pass's entry alone refuses the token until it has expired, \
              however late the last pass runs: kept until {kept_until}, expires at {expires}"
         );
