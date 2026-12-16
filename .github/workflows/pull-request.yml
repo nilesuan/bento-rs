@@ -185,7 +185,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The BuildKit that a release builds with, pinned by version and
+      # digest, so that this job runs what a release will. Dependabot does
+      # not read it: move it here and in release.yml together, by hand
+      # (ADR 0072).
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -214,7 +220,8 @@ jobs:
       # cargo-auditable lists inside it. A vulnerability with no fix yet is
       # not counted: nothing in a pull request could remove it. Nor is one
       # that grype.yaml ignores, with the maintainer's agreement; a release's
-      # scan reads no such file.
+      # scan reads only the settings that release.yml writes, which ignore
+      # nothing.
       - name: Scan the image
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:

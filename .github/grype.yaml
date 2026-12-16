@@ -1,7 +1,8 @@
 # Grype's settings for the image scan of pull requests and of `main`
-# (workflows/pull-request.yml). A release's scan does not read them
-# (workflows/release.yml): it never tags an image with a known
-# vulnerability, high or critical, that has a fix.
+# (workflows/pull-request.yml). A release's scan does not read them: it
+# reads only the settings that workflows/release.yml writes, which ignore
+# nothing, so it never tags an image with a known vulnerability, high or
+# critical, that has a fix (ADR 0072).
 #
 # Each ignore needs the maintainer's agreement, its reason beside it, and a
 # known issue that says until when (AGENTS.md). It names the package's
