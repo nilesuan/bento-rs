@@ -56,7 +56,7 @@ tests/support/         what the tests that run the binary share: a database of t
 - **End-to-end tests** run the whole application with in-memory adapters:
   - start with `TestApp::in_memory()`;
   - then use `sign_up`, `admin`, `grant`, `get_as`, `post_as`, `graphql_as`, `run_jobs` and `emails`;
-  - `advance(by)` moves the app's clock on, and `sweep()` deletes what is past its retention period, as the `Sweeper` does.
+  - `advance(by)` moves the app's clock on, `now()` reads it, and `sweep()` deletes what is past its retention period, as the `Sweeper` does.
 
   A new route or GraphQL field gets a test there, for REST and for GraphQL.
 - **`schema.graphql`** is rewritten by `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` when the GraphQL schema changes. Never edit it by hand.

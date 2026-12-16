@@ -1,11 +1,12 @@
 //! The records of who changed what, and when, end to end: the access
 //! module's and the identity module's (ADR 0041), the features, users and
-//! jobs modules' (ADR 0049), and the audit module's one list of them all
-//! (ADR 0047), over REST and GraphQL, for admins only.
+//! jobs modules' (ADR 0049), the files module's (ADR 0054), and the audit
+//! module's one list of them all (ADR 0047), over REST and GraphQL, for
+//! admins only.
 
 use axum::http::StatusCode;
 use files_domain::jobs::DELETE_CONTENT;
-use kernel::NewJob;
+use kernel::{NewJob, TimeDelta, Timestamp};
 use serde_json::{Value, json};
 
 use crate::support::{TestApp, TestUser};
@@ -604,12 +605,19 @@ async fn the_one_list_says_who_deleted_a_user_and_what_the_erasure_took() {
         .put_as(&admin, &format!("/api/v1/users/{}/roles/support", ada.id))
         .await;
     assert_eq!(given.status, StatusCode::NO_CONTENT, "{given:?}");
+    let file = upload(&app, &ada, "notes.txt").await;
 
     let deleted = app
         .delete_as(&admin, &format!("/api/v1/users/{}", ada.id))
         .await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
     app.run_jobs().await;
+    let erased = app.get_as(&admin, &format!("/api/v1/files/{file}")).await;
+    assert_eq!(
+        erased.status,
+        StatusCode::NOT_FOUND,
+        "the erasure deleted her file, and recorded nothing of it (ADR 0049): {erased:?}"
+    );
 
     let about_ada = app
         .get_as(
@@ -641,6 +649,138 @@ async fn the_one_list_says_who_deleted_a_user_and_what_the_erasure_took() {
                 None
             ),
         ]
+    );
+}
+
+/// Uploads a small text file as `user`, and returns its id.
+async fn upload(app: &TestApp, user: &TestUser, name: &str) -> String {
+    let uploaded = app
+        .upload_as(
+            user,
+            &format!("/api/v1/files?name={name}"),
+            Some("text/plain"),
+            b"hello",
+        )
+        .await;
+    assert_eq!(uploaded.status, StatusCode::CREATED, "{uploaded:?}");
+    uploaded.body["id"].as_str().expect("an id").to_owned()
+}
+
+/// When a record says its change was made, as REST (`Z`) or GraphQL
+/// (`+00:00`) writes it.
+fn changed_at(change: &Value) -> Timestamp {
+    change["changedAt"]
+        .as_str()
+        .expect("a time")
+        .parse()
+        .expect("an RFC 3339 time")
+}
+
+#[tokio::test]
+async fn the_one_list_says_who_deleted_another_users_file_over_rest() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let hers = upload(&app, &ada, "diary.txt").await;
+    let own = upload(&app, &ada, "notes.txt").await;
+    // So that the app's clock is not the system's.
+    app.advance(TimeDelta::minutes(5));
+
+    let before = app.now();
+    let deleted = app
+        .delete_as(&admin, &format!("/api/v1/files/{hers}"))
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+    let after = app.now();
+    let again = app
+        .delete_as(&admin, &format!("/api/v1/files/{hers}"))
+        .await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{again:?}");
+    let her_own = app.delete_as(&ada, &format!("/api/v1/files/{own}")).await;
+    assert_eq!(her_own.status, StatusCode::NO_CONTENT, "{her_own:?}");
+
+    let about_ada = app
+        .get_as(
+            &admin,
+            &format!("/api/v1/audit/changes?principal={}", ada.id),
+        )
+        .await;
+    assert_eq!(about_ada.status, StatusCode::OK, "{about_ada:?}");
+    let file = format!("urn:bento::files:file/{hers}");
+    assert_eq!(
+        records(&about_ada.body["items"]),
+        [record("USER", &admin, "files:DeleteFile", &file, None)],
+        "the admin's deletion of her file, once: neither the request that found it gone \
+         nor hers of her own file adds one"
+    );
+    let deletion = &about_ada.body["items"][0];
+    assert_eq!(deletion["principalId"], json!(ada.id), "whose file it was");
+    let at = changed_at(deletion);
+    assert!(
+        before <= at && at <= after,
+        "{at:?} is on the app's clock, as the file went: {before:?} to {after:?}"
+    );
+    let by_resource = app
+        .get_as(&admin, &format!("/api/v1/audit/changes?resource={file}"))
+        .await;
+    assert_eq!(by_resource.body["items"], about_ada.body["items"]);
+}
+
+#[tokio::test]
+async fn the_one_list_says_who_deleted_another_users_file_over_graphql_too() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let hers = upload(&app, &ada, "diary.txt").await;
+    let own = upload(&app, &ada, "notes.txt").await;
+    app.advance(TimeDelta::minutes(5));
+    let delete = "mutation($id: UUID!) { deleteFile(id: $id) }";
+
+    let before = app.now();
+    let deleted = app.graphql_as(&admin, delete, json!({ "id": hers })).await;
+    assert_eq!(deleted["data"]["deleteFile"], true, "{deleted}");
+    let after = app.now();
+    let again = app.graphql_as(&admin, delete, json!({ "id": hers })).await;
+    assert_eq!(
+        again["errors"][0]["extensions"]["reason"], "files.not_found",
+        "{again}"
+    );
+    let her_own = app.graphql_as(&ada, delete, json!({ "id": own })).await;
+    assert_eq!(her_own["data"]["deleteFile"], true, "{her_own}");
+
+    let response = app
+        .graphql_as(
+            &admin,
+            "query($ada: UUID) {
+                auditChanges(principal: $ada) {
+                    edges { node { actorKind actorId action resource principalId changedAt } }
+                }
+            }",
+            json!({ "ada": ada.id }),
+        )
+        .await;
+
+    assert_eq!(response["errors"], Value::Null, "{response}");
+    let edges = response["data"]["auditChanges"]["edges"]
+        .as_array()
+        .expect("edges");
+    assert_eq!(edges.len(), 1, "the admin's deletion, once: {response}");
+    let deletion = &edges[0]["node"];
+    let at = changed_at(deletion);
+    assert!(
+        before <= at && at <= after,
+        "{at:?} is on the app's clock, as the file went: {before:?} to {after:?}"
+    );
+    assert_eq!(
+        deletion,
+        &json!({
+            "actorKind": "USER",
+            "actorId": admin.id,
+            "action": "files:DeleteFile",
+            "resource": format!("urn:bento::files:file/{hers}"),
+            "principalId": ada.id,
+            "changedAt": deletion["changedAt"],
+        })
     );
 }
 
