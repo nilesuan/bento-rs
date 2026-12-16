@@ -50,7 +50,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 # The floor set by the AWS SDK crates; sqlx 0.9 needs 1.94. CI checks the
 # workspace still builds with it, reading the version from here (ADR 0023).
