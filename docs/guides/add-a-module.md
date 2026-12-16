@@ -30,6 +30,8 @@ Orders needs the users module for its customers, and the copy brings its side of
 
 The copy also brings what erases a deleted customer's orders: `EraseCustomerOrders`, in `application/src/erase_customer.rs`, and `OrderRepository::delete_by_customer`. Keep them, renamed, if billing keeps anything about users, and adapt them in step 6.
 
+And it brings the record of what someone does to another user's data ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)): `CancelOrder` records a cancel of someone else's order, `OrderRepository::update` saves the record in `orders.changes`, and `OrdersUseCases::change_records`, with `application/src/change_records.rs`, gives what the `ChangeLog` port reads to the one list of changes. Keep them, renamed, for what billing lets someone do to another user's data, with a migration of billing's own that makes `billing.changes` as orders' `create_changes.sql` does (step 3), and add billing's records to the one list in step 4. Otherwise delete them, with their checks in the tests.
+
 ## 2. Register the crates
 
 In the root `Cargo.toml`, add each crate to the `members` list and to `[workspace.dependencies]`:

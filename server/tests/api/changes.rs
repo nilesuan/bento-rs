@@ -1,8 +1,8 @@
 //! The records of who changed what, and when, end to end: the access
 //! module's and the identity module's (ADR 0041), the features, users and
-//! jobs modules' (ADR 0049), the files module's (ADR 0054), and the audit
-//! module's one list of them all (ADR 0047), over REST and GraphQL, for
-//! admins only.
+//! jobs modules' (ADR 0049), the orders and files modules' (ADR 0054), and
+//! the audit module's one list of them all (ADR 0047), over REST and
+//! GraphQL, for admins only.
 
 use axum::http::StatusCode;
 use files_domain::jobs::DELETE_CONTENT;
@@ -606,6 +606,7 @@ async fn the_one_list_says_who_deleted_a_user_and_what_the_erasure_took() {
         .await;
     assert_eq!(given.status, StatusCode::NO_CONTENT, "{given:?}");
     let file = upload(&app, &ada, "notes.txt").await;
+    let order = place_order(&app, &ada).await;
 
     let deleted = app
         .delete_as(&admin, &format!("/api/v1/users/{}", ada.id))
@@ -617,6 +618,12 @@ async fn the_one_list_says_who_deleted_a_user_and_what_the_erasure_took() {
         erased.status,
         StatusCode::NOT_FOUND,
         "the erasure deleted her file, and recorded nothing of it (ADR 0049): {erased:?}"
+    );
+    let erased = app.get_as(&admin, &format!("/api/v1/orders/{order}")).await;
+    assert_eq!(
+        erased.status,
+        StatusCode::NOT_FOUND,
+        "the erasure deleted her order, and recorded nothing of it (ADR 0049): {erased:?}"
     );
 
     let about_ada = app
@@ -780,6 +787,149 @@ async fn the_one_list_says_who_deleted_another_users_file_over_graphql_too() {
             "resource": format!("urn:bento::files:file/{hers}"),
             "principalId": ada.id,
             "changedAt": deletion["changedAt"],
+        })
+    );
+}
+
+/// Places an order as `user`, and returns its id.
+async fn place_order(app: &TestApp, user: &TestUser) -> String {
+    let placed = app
+        .post_as(user, "/api/v1/orders", json!({ "totalCents": 4200 }))
+        .await;
+    assert_eq!(placed.status, StatusCode::CREATED, "{placed:?}");
+    placed.body["id"].as_str().expect("an id").to_owned()
+}
+
+/// When an order says it was cancelled, as REST or GraphQL writes it.
+fn cancelled_at(order: &Value) -> Timestamp {
+    order["cancelledAt"]
+        .as_str()
+        .expect("a time")
+        .parse()
+        .expect("an RFC 3339 time")
+}
+
+#[tokio::test]
+async fn the_one_list_says_who_cancelled_another_users_order_over_rest() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let support = app.user_with_role("support@example.com", "support").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let hers = place_order(&app, &ada).await;
+    let own = place_order(&app, &ada).await;
+    // So that the app's clock is not the system's.
+    app.advance(TimeDelta::minutes(5));
+    let cancel = |id: &str| format!("/api/v1/orders/{id}/cancel");
+
+    let refused = app.post_empty_as(&support, &cancel(&hers)).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{refused:?}");
+    let before = app.now();
+    let cancelled = app.post_empty_as(&admin, &cancel(&hers)).await;
+    assert_eq!(cancelled.status, StatusCode::OK, "{cancelled:?}");
+    let after = app.now();
+    let again = app.post_empty_as(&admin, &cancel(&hers)).await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{again:?}");
+    assert_eq!(again.body["code"], "orders.already_cancelled");
+    let her_own = app.post_empty_as(&ada, &cancel(&own)).await;
+    assert_eq!(her_own.status, StatusCode::OK, "{her_own:?}");
+
+    let about_ada = app
+        .get_as(
+            &admin,
+            &format!("/api/v1/audit/changes?principal={}", ada.id),
+        )
+        .await;
+    assert_eq!(about_ada.status, StatusCode::OK, "{about_ada:?}");
+    let order = format!("urn:bento::orders:order/{hers}");
+    assert_eq!(
+        records(&about_ada.body["items"]),
+        [record("USER", &admin, "orders:CancelOrder", &order, None)],
+        "the admin's cancel of her order, once: neither support's refused cancel, nor the \
+         one that found it cancelled, nor hers of her own order adds one"
+    );
+    let record = &about_ada.body["items"][0];
+    assert_eq!(record["principalId"], json!(ada.id), "whose order it was");
+    let at = changed_at(record);
+    assert_eq!(
+        at,
+        cancelled_at(&cancelled.body),
+        "when the order says it was cancelled"
+    );
+    assert!(
+        before <= at && at <= after,
+        "{at:?} is on the app's clock: {before:?} to {after:?}"
+    );
+    let by_resource = app
+        .get_as(&admin, &format!("/api/v1/audit/changes?resource={order}"))
+        .await;
+    assert_eq!(by_resource.body["items"], about_ada.body["items"]);
+}
+
+#[tokio::test]
+async fn the_one_list_says_who_cancelled_another_users_order_over_graphql_too() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let hers = place_order(&app, &ada).await;
+    let own = place_order(&app, &ada).await;
+    app.advance(TimeDelta::minutes(5));
+    let cancel = "mutation($id: UUID!) { cancelOrder(id: $id) { status cancelledAt } }";
+
+    let before = app.now();
+    let cancelled = app.graphql_as(&admin, cancel, json!({ "id": hers })).await;
+    assert_eq!(
+        cancelled["data"]["cancelOrder"]["status"], "CANCELLED",
+        "{cancelled}"
+    );
+    let after = app.now();
+    let again = app.graphql_as(&admin, cancel, json!({ "id": hers })).await;
+    assert_eq!(
+        again["errors"][0]["extensions"]["reason"], "orders.already_cancelled",
+        "{again}"
+    );
+    let her_own = app.graphql_as(&ada, cancel, json!({ "id": own })).await;
+    assert_eq!(
+        her_own["data"]["cancelOrder"]["status"], "CANCELLED",
+        "{her_own}"
+    );
+
+    let response = app
+        .graphql_as(
+            &admin,
+            "query($ada: UUID) {
+                auditChanges(principal: $ada) {
+                    edges { node { actorKind actorId action resource principalId changedAt } }
+                }
+            }",
+            json!({ "ada": ada.id }),
+        )
+        .await;
+
+    assert_eq!(response["errors"], Value::Null, "{response}");
+    let edges = response["data"]["auditChanges"]["edges"]
+        .as_array()
+        .expect("edges");
+    assert_eq!(edges.len(), 1, "the admin's cancel, once: {response}");
+    let record = &edges[0]["node"];
+    let at = changed_at(record);
+    assert_eq!(
+        at,
+        cancelled_at(&cancelled["data"]["cancelOrder"]),
+        "when the order says it was cancelled"
+    );
+    assert!(
+        before <= at && at <= after,
+        "{at:?} is on the app's clock: {before:?} to {after:?}"
+    );
+    assert_eq!(
+        record,
+        &json!({
+            "actorKind": "USER",
+            "actorId": admin.id,
+            "action": "orders:CancelOrder",
+            "resource": format!("urn:bento::orders:order/{hers}"),
+            "principalId": ada.id,
+            "changedAt": record["changedAt"],
         })
     );
 }

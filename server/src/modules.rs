@@ -41,7 +41,7 @@ use notifications_contracts::Notifier;
 use notifications_domain::{EmailSender, NotificationRepository};
 use notifications_infrastructure::{InMemoryNotificationRepository, PgNotificationRepository};
 use orders_application::OrdersUseCases;
-use orders_domain::{CustomerDirectory, OrderRepository};
+use orders_domain::{ChangeLog as OrderChangeLog, CustomerDirectory, OrderRepository};
 use orders_infrastructure::{CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository};
 use platform::{
     cache::{Cache, MemoryCache, RedisCache},
@@ -379,6 +379,7 @@ struct Adapters {
     users: Arc<dyn UserRepository>,
     user_changes: Arc<dyn UserChangeLog>,
     orders: Arc<dyn OrderRepository>,
+    order_changes: Arc<dyn OrderChangeLog>,
     orders_cache: Arc<dyn Cache>,
     files: Arc<dyn FileRepository>,
     file_changes: Arc<dyn FileChangeLog>,
@@ -430,6 +431,7 @@ impl Modules {
         let access = PgAccessStore::new(database("access")?);
         let features = PgFeatureStore::new(database("features")?);
         let users = PgUserRepository::new(database("users")?);
+        let orders = PgOrderRepository::new(database("orders")?);
         let files = PgFileRepository::new(database("files")?);
         let dead_jobs = PgDeadJobRepository::new(database("jobs")?);
         let identity = database("identity")?;
@@ -438,7 +440,8 @@ impl Modules {
         let adapters = Adapters {
             users: Arc::new(users.clone()),
             user_changes: Arc::new(users),
-            orders: Arc::new(PgOrderRepository::new(database("orders")?)),
+            orders: Arc::new(orders.clone()),
+            order_changes: Arc::new(orders),
             orders_cache: resources.module("orders")?.cache,
             files: Arc::new(files.clone()),
             file_changes: Arc::new(files),
@@ -505,13 +508,15 @@ impl Modules {
         .await
     }
 
-    /// In-memory wiring with a caller-owned order repository for seeded tests.
+    /// In-memory wiring with a caller-owned order repository for seeded
+    /// tests. It keeps the records of the orders cancelled by someone other
+    /// than their customer too, as the module's change log.
     pub async fn in_memory_with_orders(
         settings: &Settings,
         email: Arc<dyn EmailSender>,
         blobs: Arc<dyn BlobStore>,
         clock: Arc<dyn Clock>,
-        orders: Arc<dyn OrderRepository>,
+        orders: Arc<InMemoryOrderRepository>,
     ) -> anyhow::Result<Self> {
         let access = InMemoryAccessStore::default();
         let features = InMemoryFeatureStore::default();
@@ -524,7 +529,8 @@ impl Modules {
         let adapters = Adapters {
             users: Arc::new(users.clone()),
             user_changes: Arc::new(users),
-            orders,
+            orders: orders.clone(),
+            order_changes: orders,
             orders_cache: Arc::new(MemoryCache::default()),
             files: Arc::new(files.clone()),
             file_changes: Arc::new(files),
@@ -686,6 +692,7 @@ impl Modules {
             authorizer.clone(),
             flags,
             adapters.orders,
+            adapters.order_changes,
             customers,
             clock.clone(),
         );
@@ -826,6 +833,7 @@ impl Modules {
             ("features", features.change_records()),
             ("users", users.change_records()),
             ("jobs", jobs.change_records()),
+            ("orders", orders.change_records()),
             ("files", files.change_records()),
         ];
         changes.extend(
