@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="robots" content="noindex">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>GraphiQL</title>
+        <link rel="icon" href="data:,">
+        <link
+            rel="stylesheet"
+            href="https://unpkg.com/graphiql@4.1.2/graphiql.min.css"
+            integrity="sha384-1el1QShFBnnXTx9x/Cprg82hZWKt0ry29OAYIXt05swbi0KcZDFoj0CWguMpopJr"
+            crossorigin="anonymous"
+        >
+        <style>
+            body {
+                height: 100%;
+                margin: 0;
+                width: 100%;
+                overflow: hidden;
+            }
+
+            #graphiql {
+                height: 100vh;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="graphiql">Loading...</div>
+        <script
+            src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"
+            integrity="sha384-DGyLxAyjq0f9SPpVevD6IgztCFlnMF6oW/XQGmfe+IsZ8TqEiDrcHkMLKI6fiB/Z"
+            crossorigin="anonymous"
+        ></script>
+        <script
+            src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"
+            integrity="sha384-gTGxhz21lVGYNMcdJOyq01Edg0jhn/c22nsx0kyqP0TxaV5WVdsSH1fSDUf5YJj1"
+            crossorigin="anonymous"
+        ></script>
+        <script
+            src="https://unpkg.com/graphiql@4.1.2/graphiql.min.js"
+            integrity="sha384-9XdHu7ajgGJziD4J1zNBKQ842Q/+zZfDv+ib1eMhZWBH6hPAs806x+Jbcf0yNO6B"
+            crossorigin="anonymous"
+        ></script>
+        <script>
+            ReactDOM.createRoot(document.getElementById("graphiql")).render(
+                React.createElement(GraphiQL, {
+                    fetcher: GraphiQL.createFetcher({ url: "/graphql" }),
+                    defaultEditorToolsVisibility: true,
+                }),
+            );
+        </script>
+    </body>
+</html>
