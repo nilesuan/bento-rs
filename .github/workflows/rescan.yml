@@ -128,7 +128,9 @@ jobs:
         with:
           persist-credentials: false
       # cargo-deny reads the crate graph with `cargo metadata`.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       # As the Dependencies job installs it: the release's binary, checked
       # against the hash the action's manifest holds for that version, and
       # nothing else.

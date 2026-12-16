@@ -35,8 +35,9 @@ env:
 
 # Actions are pinned by commit, which a tag cannot move, and Dependabot
 # proposes new ones (ADR 0030). dtolnay/rust-toolchain publishes no
-# versions, only a branch per toolchain, so it is named by branch: it runs
-# with this read-only token, in jobs that build nothing that ships.
+# versions, only a branch per toolchain, so every job names the same commit
+# of its master branch, with `# master` beside it, and the toolchain in its
+# `toolchain` input (ADR 0073).
 
 jobs:
   # The packages that the branch's change can affect, since it left main,
@@ -60,7 +61,9 @@ jobs:
           # Every branch and its history, to find where this one left main.
           fetch-depth: 0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Prints `packages` (`--workspace`, or `-p <package>` for each
       # affected one, or nothing) and `all`, and explains them in the log.
@@ -90,8 +93,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -124,7 +128,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ needs.changes.outputs.all == 'true' }}
@@ -161,7 +167,9 @@ jobs:
           # is stacked on another (ADR 0027).
           fetch-depth: 0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ needs.changes.outputs.all == 'true' }}
@@ -241,7 +249,9 @@ jobs:
         with:
           persist-credentials: false
       # cargo-deny reads the crate graph with `cargo metadata`.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       # The release's binary, checked against the hash the action's
       # manifest holds for that version, and nothing else: no build from
       # source, and no other download, if the manifest lacks it.
@@ -276,8 +286,8 @@ jobs:
   # actions/checkout is v6 or later, which keeps the token in a file under
   # $RUNNER_TEMP rather than in .git/config, and rates a checkout that keeps
   # it low, though build scripts read it there all the same. Its settings,
-  # and the policy that lets dtolnay/rust-toolchain go by branch, are in
-  # .github/zizmor.yml; a finding it ignores has its reason beside it, in a
+  # which hold every action to a full commit, are in .github/zizmor.yml; a
+  # finding it ignores has its reason beside it, in a
   # `# zizmor: ignore[<audit>]` comment. The image is pinned by digest (ADR
   # 0030). With this job's token, which can only read, its online audits ask
   # GitHub whether each pinned commit belongs to its action, whether its
@@ -354,7 +364,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ needs.changes.outputs.all == 'true' }}
