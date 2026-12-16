@@ -85,7 +85,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0062](0062-fuzz-the-parsers-of-untrusted-text.md) | Fuzz the parsers of untrusted text, with cargo-fuzz and ClusterFuzzLite | accepted |
 | [0063](0063-refuse-indexing-slicing-and-panic-outside-tests.md) | Refuse indexing, slicing and `panic!` outside tests | accepted |
 | [0064](0064-run-codeqls-extended-query-suite.md) | Run CodeQL's extended query suite | accepted |
-| [0065](0065-test-the-running-server-from-outside.md) | Test the running server from outside: Schemathesis, graphql-cop, ZAP and Nuclei | accepted |
+| [0065](0065-test-the-running-server-from-outside.md) | Test the running server from outside: Schemathesis, graphql-cop, ZAP and Nuclei | accepted; amended by 0076 |
 | [0066](0066-rescan-the-released-image-and-mains-crates-every-week.md) | Rescan the released image and `main`'s crates every week | accepted |
 | [0067](0067-check-the-code-for-forbidden-patterns-with-ast-grep.md) | Check the code for the patterns that the rules forbid, with ast-grep | accepted |
 | [0068](0068-record-what-each-ci-job-connects-to-with-harden-runner.md) | Record what each CI job connects to, with Harden-Runner | accepted; amended by 0070 |
@@ -94,3 +94,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0071](0071-ask-about-each-item-a-list-returns.md) | Ask about each item a list returns, and refuse the page when one is refused | accepted |
 | [0072](0072-pin-buildkit-and-the-sbom-generator-and-give-the-releases-scan-its-own-settings.md) | Pin BuildKit and the SBOM generator by digest, and give the release's scan its own settings | accepted |
 | [0073](0073-pin-dtolnay-rust-toolchain-by-commit-in-every-job.md) | Pin `dtolnay/rust-toolchain` by a commit of its master branch, in every job | accepted |
+| [0076](0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md) | Leave GraphiQL and introspection off unless set, and pin GraphiQL's scripts | accepted |

@@ -106,7 +106,9 @@ audit-api = { path = "modules/audit/api" }
 # External crates. Add new ones here and use `{ workspace = true }` in members.
 anyhow = "1.0.105"
 argon2 = "0.6.0"
-async-graphql = { version = "7.2.1", default-features = false, features = ["graphiql", "uuid"] }
+# No `graphiql`: its page loads scripts by version ranges, with no
+# `integrity`. The server serves its own (server/src/graphiql.rs, ADR 0076).
+async-graphql = { version = "7.2.1", default-features = false, features = ["uuid"] }
 async-graphql-axum = "7.2.1"
 # The values a GraphQL query is written with, which may name variables: the
 # server measures a query before async-graphql checks it, and async-graphql

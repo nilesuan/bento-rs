@@ -14,7 +14,7 @@ One box, separate compartments: every module owns its code and its data, and no 
 - **One binary, many modules.** Each module is a set of crates, one per layer: `contracts`, `domain`, `application`, `infrastructure`, `api`. The `server` crate wires them into a single `bento` binary.
 - **Dependency inversion, enforced.** The domain declares ports (traits), infrastructure implements them, and only `server` chooses the implementations. `cargo test` fails when a dependency points the wrong way or a framework leaks into an inner layer.
 - **Adapters you can swap.** Each port has one contract suite that every adapter of it must pass: in memory, Postgres, a local directory, S3. Passing it is what lets one adapter replace another.
-- **REST and GraphQL over the same use cases.** axum 0.8 and async-graphql 7 share one set of wire types. GraphiQL is included, and the GraphQL schema is committed as a snapshot that the tests compare against.
+- **REST and GraphQL over the same use cases.** axum 0.8 and async-graphql 7 share one set of wire types. GraphiQL is included for development, where `.env.example` turns it on with introspection; a deployment serves neither unless it sets `APP_GRAPHIQL` and `APP_GRAPHQL_INTROSPECTION`. The GraphQL schema is committed as a snapshot that the tests compare against.
 - **PostgreSQL, partitioned by module.** sqlx 0.9; each module has its own schema and its own migration history; migrations are embedded in the binary.
 - **Central by default, separate when needed.** Every module uses the central database and cache, and any one of them can have its own database, read replica or Redis with one variable (`FILES_DATABASE_URL`). Lists read from a replica when there is one (`DATABASE_READ_URL`).
 - **Accounts and sign-in.** Sign-up, sign-in, email verification and password reset. Passwords are hashed with Argon2id; sessions are 15-minute JWT access tokens and refresh tokens that rotate on every use, and a stolen refresh token that gets used twice ends the session. Signing out stops the session's access tokens at once: on every instance when they share a Redis (`CACHE_URL`), and only on the one that took it when they do not. Sign-up is limited per address; sign-in and password reset link requests are also limited per email, and new verification link requests per user, in addition to their address limits. Token requests for existing service accounts have only an address limit. Disabling it leaves those requests unlimited, with no per-account limit. Past a limit, REST and the token endpoint answer 429 with `Retry-After`, and GraphQL a 200 with a `TOO_MANY_REQUESTS` error that carries `retryAfter`.
@@ -108,7 +108,7 @@ curl -s localhost:8080/graphql -H "authorization: Bearer $TOKEN" -H 'content-typ
 # {"data":{"me":{"email":"ada@example.com","name":"Ada Lovelace"},"orders":[{"totalCents":4200,"status":"PLACED"}]}}
 ```
 
-Or open <http://localhost:8080/graphql> for GraphiQL, add `{"Authorization": "Bearer <the accessToken>"}` under Headers, and try:
+Or open <http://localhost:8080/graphql> for GraphiQL, which the `.env` made from `.env.example` turns on. Its history keeps the headers of each operation it runs, a token among them, in the browser's local storage for that address. Add `{"Authorization": "Bearer <the accessToken>"}` under Headers, and try:
 
 ```graphql
 mutation {
