@@ -9,9 +9,13 @@
 //! which send email, refuse to start, while `serve` without them, and the
 //! other commands, which read none of those settings, still run. A pool of
 //! no connections is refused as every command starts, with an error rather
-//! than a panic. GraphiQL without introspection stops `serve`, the one
-//! command that serves GraphQL, before it reaches anything, while `migrate`
-//! still runs.
+//! than a panic. With a cache server for the identity module, `serve` and
+//! `work`, which use its list of revoked tokens, warn once as they start
+//! when the server may evict keys, or does not say whether it does, as
+//! ElastiCache and MemoryDB, which refuse `CONFIG`, do not; the other
+//! commands do not ask it. GraphiQL without introspection stops `serve`,
+//! the one command that serves GraphQL, before it reaches anything, while
+//! `migrate` still runs.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -23,12 +27,12 @@ mod database;
 
 use std::{
     fs,
-    io::{BufRead, BufReader},
-    net::{Ipv4Addr, TcpListener},
+    io::{BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -358,8 +362,9 @@ mod binary {
 
     /// Runs `command` until it logs a line that holds `said`, within a minute,
     /// then stops it with SIGTERM, and checks that it stops cleanly. It must
-    /// listen for SIGTERM by the time it logs that.
-    fn runs_until_told_to_stop(mut command: Command, said: &str) {
+    /// listen for SIGTERM by the time it logs that. Returns the lines it
+    /// logged until then, that one included.
+    fn runs_until_told_to_stop(mut command: Command, said: &str) -> Vec<String> {
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -374,11 +379,15 @@ mod binary {
                 }
             }
         });
+        let mut logged = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             match read.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(line) if line.contains(said) => break,
-                Ok(_) => {}
+                Ok(line) if line.contains(said) => {
+                    logged.push(line);
+                    break;
+                }
+                Ok(line) => logged.push(line),
                 Err(_) => {
                     let _ = child.kill();
                     let (_, stderr) = ended(child);
@@ -393,6 +402,7 @@ mod binary {
         assert!(killed.success());
         let (stopped, stderr) = ended(child);
         assert!(stopped, "it did not stop cleanly: {stderr}");
+        logged
     }
 
     /// `command` run until it ends, with only its stderr kept.
@@ -566,5 +576,216 @@ mod binary {
             command(&["serve"], &database.url, dir.path(), &files, &env),
             "background workers off",
         );
+    }
+
+    /// A cache server on this machine, for the identity module
+    /// (`IDENTITY_CACHE_URL`). It answers `PING`; `CONFIG` with its
+    /// `maxmemory-policy`, or, without one, with an error, as ElastiCache and
+    /// MemoryDB do; and anything else with an error, which the client ignores
+    /// as it connects. It keeps the name of each command it is sent.
+    struct FakeCache {
+        url: String,
+        names: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeCache {
+        fn new(policy: Option<&'static str>) -> Self {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+            let address = listener.local_addr().expect("a bound address");
+            let url = format!("redis://{address}");
+            let names = Arc::new(Mutex::new(Vec::new()));
+            let kept = Arc::clone(&names);
+            thread::spawn(move || {
+                for client in listener.incoming().map_while(Result::ok) {
+                    let kept = Arc::clone(&kept);
+                    thread::spawn(move || answer(client, policy, &kept));
+                }
+            });
+            Self { url, names }
+        }
+
+        /// The name of each command it was sent, in capitals.
+        fn names(&self) -> Vec<String> {
+            self.names.lock().expect("the names").clone()
+        }
+    }
+
+    /// Answers `client`, for a [`FakeCache`], until it goes.
+    fn answer(client: TcpStream, policy: Option<&str>, names: &Mutex<Vec<String>>) {
+        let _ = client.set_nodelay(true);
+        let Ok(mut replies) = client.try_clone() else {
+            return;
+        };
+        let mut commands = BufReader::new(client);
+        while let Some(name) = next_command(&mut commands) {
+            let reply = match (name.as_str(), policy) {
+                ("PING", _) => "+PONG\r\n".to_owned(),
+                ("CONFIG", Some(policy)) => {
+                    format!("*2\r\n{}{}", bulk("maxmemory-policy"), bulk(policy))
+                }
+                _ => format!("-ERR unknown command '{name}'\r\n"),
+            };
+            names.lock().expect("the names").push(name);
+            if replies.write_all(reply.as_bytes()).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The name of the next command on `client`, an array of bulk strings,
+    /// in capitals; `None` once the client has gone.
+    fn next_command(client: &mut BufReader<TcpStream>) -> Option<String> {
+        let count: usize = next_line(client)?.strip_prefix('*')?.parse().ok()?;
+        let arguments = (0..count)
+            .map(|_| next_bulk(client))
+            .collect::<Option<Vec<_>>>()?;
+        arguments.first().map(|name| name.to_ascii_uppercase())
+    }
+
+    /// The next line on `client`, without its end; `None` once it has gone.
+    fn next_line(client: &mut BufReader<TcpStream>) -> Option<String> {
+        let mut line = String::new();
+        match client.read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line.trim_end().to_owned()),
+        }
+    }
+
+    /// The next bulk string on `client`.
+    fn next_bulk(client: &mut BufReader<TcpStream>) -> Option<String> {
+        let length: usize = next_line(client)?.strip_prefix('$')?.parse().ok()?;
+        let mut bytes = vec![0_u8; length + 2];
+        client.read_exact(&mut bytes).ok()?;
+        bytes.truncate(length);
+        String::from_utf8(bytes).ok()
+    }
+
+    /// `text`, as a bulk string.
+    fn bulk(text: &str) -> String {
+        format!("${}\r\n{text}\r\n", text.len())
+    }
+
+    /// The WARN that `serve` and `work` log as they start where the identity
+    /// module's cache server does not say how it evicts keys.
+    const UNREAD: &str =
+        "the eviction policy of the identity module's cache server could not be read";
+
+    /// The WARN that they log where it may evict keys.
+    const EVICTS: &str =
+        "the identity module's cache server may evict keys when it runs out of memory";
+
+    /// How many of `lines`, logged as JSON, are WARNs that hold `message`.
+    fn warnings(lines: &[String], message: &str) -> usize {
+        lines
+            .iter()
+            .filter(|line| line.contains(r#""level":"WARN""#) && line.contains(message))
+            .count()
+    }
+
+    /// What `output` logged, line by line.
+    fn stdout_lines(output: &Output) -> Vec<String> {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn serve_and_work_warn_when_the_identity_cache_server_may_evict_or_does_not_say() {
+        let database = Database::create(
+            "eviction",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        // What the server answers CONFIG with, an error for None; then how
+        // many times each command warns that the policy could not be read,
+        // and that the server may evict keys.
+        let cases = [
+            (None, 1, 0),
+            (Some("allkeys-lru"), 0, 1),
+            (Some("noeviction"), 0, 0),
+        ];
+        for (policy, unread, evicts) in cases {
+            let cache = FakeCache::new(policy);
+            let port = free_port();
+            let env = [
+                JWT_SECRET,
+                ("APP_PORT", port.as_str()),
+                ("LOG_FORMAT", "json"),
+                ("IDENTITY_CACHE_URL", cache.url.as_str()),
+            ];
+            let start = |args: &str| command(&[args], &database.url, dir.path(), &files, &env);
+            // Each asks, and listens for SIGTERM, before it logs this.
+            let serve = runs_until_told_to_stop(start("serve"), "listening");
+            let work = runs_until_told_to_stop(start("work"), "running background jobs");
+            for (args, lines) in [("serve", serve), ("work", work)] {
+                let found = (warnings(&lines, UNREAD), warnings(&lines, EVICTS));
+                assert_eq!(found, (unread, evicts), "{args} {policy:?}: {lines:#?}");
+            }
+        }
+
+        // Without a cache server, the list is in the process's memory, and
+        // nothing is asked.
+        let port = free_port();
+        let env = [
+            JWT_SECRET,
+            ("APP_PORT", port.as_str()),
+            ("LOG_FORMAT", "json"),
+        ];
+        let lines = runs_until_told_to_stop(
+            command(&["serve"], &database.url, dir.path(), &files, &env),
+            "listening",
+        );
+        let found = (warnings(&lines, UNREAD), warnings(&lines, EVICTS));
+        assert_eq!(found, (0, 0), "{lines:#?}");
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn the_other_commands_do_not_ask_the_identity_cache_server_how_it_evicts() {
+        let database = Database::create(
+            "eviction_one_off",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let cache = FakeCache::new(None);
+        let env = [
+            JWT_SECRET,
+            ("LOG_FORMAT", "json"),
+            ("IDENTITY_CACHE_URL", cache.url.as_str()),
+        ];
+        let run = |args: &[&str]| bento_with(args, &database.url, dir.path(), &files, &env);
+
+        let migrate = run(&["migrate"]);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        // Through startup, with every module wired, to its own error: nobody
+        // has signed up.
+        let grant = run(&["grant-role", "nobody@example.com", "admin"]);
+        let stderr = String::from_utf8_lossy(&grant.stderr);
+        assert!(
+            stderr.contains(r#"no user has the email "nobody@example.com""#),
+            "{stderr}"
+        );
+        let mut logs = vec![stdout_lines(&migrate), stdout_lines(&grant)];
+        for args in [
+            ["detach-policy", "admin", "AdministratorAccess"],
+            ["attach-policy", "admin", "AdministratorAccess"],
+        ] {
+            let output = run(&args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{args:?}: {stderr}");
+            logs.push(stdout_lines(&output));
+        }
+
+        for lines in &logs {
+            let found = (warnings(lines, UNREAD), warnings(lines, EVICTS));
+            assert_eq!(found, (0, 0), "{lines:#?}");
+        }
+        let names = cache.names();
+        assert!(names.iter().all(|name| name != "CONFIG"), "{names:?}");
     }
 }
