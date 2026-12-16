@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-13
+- Amended by [0073](0073-pin-dtolnay-rust-toolchain-by-commit-in-every-job.md): `.github/zizmor.yml` holds every action to a full commit, `dtolnay/rust-toolchain` included
 
 ## Context
 
