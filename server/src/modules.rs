@@ -17,7 +17,7 @@ use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepo
 use identity_application::{
     AttemptLimits, EraseUserIdentity, IdentityPorts, IdentityStores, IdentityUseCases,
     MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, ProviderPorts, ProviderSettings,
-    ServiceAccountDirectoryService, SessionSettings,
+    ServiceAccountDirectoryService, SessionSettings, TokenRevocationService,
 };
 use identity_domain::{
     AttemptLimiter, ChangeLog as IdentityChangeLog, ClientSecretRepository, CredentialRepository,
@@ -61,6 +61,7 @@ use crate::{
         access::UsersAndServiceAccounts,
         identity::{AccessPrincipalGrants, NotificationsEmailOutbox, UsersAccounts},
         orders::UsersCustomerDirectory,
+        users::IdentityUserSessions,
     },
     jobs::{Handlers, TracedJobs},
 };
@@ -660,11 +661,18 @@ impl Modules {
         let flags: Arc<dyn FeatureFlags> = features.flags.clone();
 
         // users: deleting one queues a job that erases their data in every
-        // module, through the erasers collected below.
+        // module, through the erasers collected below, and ends their
+        // sessions at once, through a bridge to the identity module, which
+        // lists them as its eraser does (ADR 0074).
+        let token_revocation = Arc::new(TokenRevocationService::new(
+            adapters.revoked_tokens.clone(),
+            settings.request_timeout,
+        ));
         let users = UsersUseCases::new(
             authorizer.clone(),
             adapters.users,
             adapters.user_changes,
+            Arc::new(IdentityUserSessions::new(token_revocation)),
             queue.clone(),
             clock.clone(),
         );
@@ -788,8 +796,9 @@ impl Modules {
 
         // A deleted user's data is erased by every module that holds some,
         // in this order: identity first, so that their tokens stop before
-        // the rest is erased (ADR 0042). Adding a module that keeps data
-        // about users: add its user_eraser() here.
+        // the rest is erased, even where the deletion could not stop them
+        // (ADR 0042, ADR 0074). Adding a module that keeps data about
+        // users: add its user_eraser() here.
         let erasers: UserErasers = vec![
             ("identity", identity_eraser),
             ("access", access_grants),

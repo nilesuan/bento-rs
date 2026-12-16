@@ -49,6 +49,16 @@ fn millis(ttl: TimeDelta) -> u64 {
     u64::try_from(ttl.num_milliseconds()).unwrap_or(0).max(1)
 }
 
+/// Lists `KEYS[1]` for `ARGV[1]` milliseconds, unless it is listed for
+/// longer already: in one script, so that no other write comes between the
+/// look and the write. `PTTL` returns -2 for a missing key and -1 for a
+/// key without an expiry, which a finite revocation must not shorten.
+const LIST_UNTIL_LATER: &str = "local remaining = redis.call('PTTL', KEYS[1]) \
+     if remaining ~= -1 and remaining < tonumber(ARGV[1]) then \
+     redis.call('SET', KEYS[1], 1, 'PX', ARGV[1]) \
+     end \
+     return 1";
+
 /// [`RevokedTokens`] in this process's memory, for tests and for a server
 /// that runs as one instance. Each instance has its own list: with more
 /// than one, a token revoked through one keeps working on the others until
@@ -59,8 +69,9 @@ fn millis(ttl: TimeDelta) -> u64 {
 /// restart, a token signed out before it does not work again.
 ///
 /// An entry is refused until its time to live has passed, never less,
-/// however many there are. It stays in memory until the next revocation,
-/// which forgets every entry whose time has passed.
+/// however many there are, and one listed again keeps the later of its two
+/// ends. It stays in memory until the next revocation, which forgets every
+/// entry whose time has passed.
 #[derive(Debug, Clone)]
 pub struct InMemoryRevokedTokens {
     entries: Arc<Mutex<HashMap<Entry, Instant>>>,
@@ -95,7 +106,11 @@ impl InMemoryRevokedTokens {
         let until = now + Duration::from_millis(millis(ttl));
         let mut kept = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         kept.retain(|_, until| *until > now);
-        kept.extend(entries.into_iter().map(|entry| (entry, until)));
+        for entry in entries {
+            // The later end: never shorten what another revocation needed.
+            let kept_until = kept.entry(entry).or_insert(until);
+            *kept_until = (*kept_until).max(until);
+        }
     }
 }
 
@@ -133,7 +148,9 @@ impl RevokedTokens for InMemoryRevokedTokens {
 /// [`RevokedTokens`] in Redis, or a service that speaks its protocol, which
 /// every instance of the server shares: one key per entry,
 /// `identity:revoked:session:<id>` or `identity:revoked:principal:<id>`,
-/// which expires with it.
+/// which expires with it. A key listed again keeps the later of its two
+/// ends: a short Lua script, `LIST_UNTIL_LATER`, compares them on the
+/// server, so the server must allow `EVAL`.
 ///
 /// `identity:revoked:began`, which never expires, holds the second the list
 /// began. When it is missing, the server is new or lost its data, and its
@@ -180,11 +197,11 @@ impl RedisRevokedTokens {
     }
 
     async fn add(&self, entry: Entry, ttl: TimeDelta) -> Result<(), AppError> {
-        let mut command = redis::cmd("SET");
+        let mut command = redis::cmd("EVAL");
         command
-            .arg(entry.key(&self.prefix))
+            .arg(LIST_UNTIL_LATER)
             .arg(1)
-            .arg("PX")
+            .arg(entry.key(&self.prefix))
             .arg(millis(ttl));
         self.server.command::<()>(command).await
     }

@@ -352,6 +352,53 @@ impl RevokedTokens for UnreachableRevokedTokens {
     }
 }
 
+/// A list of revoked tokens that notes how long it is asked to keep each
+/// principal on it, and passes every call on to `inner`.
+pub struct NotedRevocations {
+    inner: Arc<dyn RevokedTokens>,
+    principals: Mutex<Vec<(Uuid, TimeDelta)>>,
+}
+
+impl NotedRevocations {
+    pub fn new(inner: Arc<dyn RevokedTokens>) -> Self {
+        Self {
+            inner,
+            principals: Mutex::default(),
+        }
+    }
+
+    /// Each principal it was asked to keep on the list, with for how long,
+    /// in order.
+    pub fn principals(&self) -> Vec<(Uuid, TimeDelta)> {
+        self.principals.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl RevokedTokens for NotedRevocations {
+    async fn revoke_sessions(
+        &self,
+        sessions: &[SessionId],
+        ttl: TimeDelta,
+    ) -> Result<(), AppError> {
+        self.inner.revoke_sessions(sessions, ttl).await
+    }
+
+    async fn revoke_principal(&self, principal: Uuid, ttl: TimeDelta) -> Result<(), AppError> {
+        self.principals.lock().unwrap().push((principal, ttl));
+        self.inner.revoke_principal(principal, ttl).await
+    }
+
+    async fn is_revoked(
+        &self,
+        principal: Uuid,
+        session: Option<SessionId>,
+        issued_at: Timestamp,
+    ) -> Result<bool, AppError> {
+        self.inner.is_revoked(principal, session, issued_at).await
+    }
+}
+
 /// The use cases on in-memory adapters and a fixed clock, with this server
 /// keeping the accounts. The authorizer allows everything, and records what
 /// it was asked.

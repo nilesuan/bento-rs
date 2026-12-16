@@ -1,4 +1,4 @@
-use std::{fmt, sync::Arc};
+use std::{fmt, sync::Arc, time::Duration};
 
 use identity_domain::{
     AccessClaims, AccessTokens, RefreshToken, RefreshTokenRepository, SecretToken, SessionId,
@@ -28,15 +28,32 @@ pub const MAX_REFRESH_TOKEN_TTL: TimeDelta = TimeDelta::days(3650);
 /// request that raced the revocation, and clocks that differ a little.
 pub(crate) const REVOCATION_TTL: TimeDelta = TimeDelta::seconds(60 * 60 + 60);
 
+/// How long a deleted user stays on the list of revoked tokens: as long as
+/// a revocation, and twice `request_timeout` more, the longest a request
+/// may run (`APP_REQUEST_TIMEOUT_SECS`). The request that deletes the user
+/// lists them before the account goes, which may take it that long; a
+/// refresh that was past its check of the account by then issues its token
+/// within as long again, and the token lives as long as any may. So the
+/// entry alone refuses it until it has expired, with the revocation's spare
+/// minute for clocks that differ a little. The identity eraser lists the
+/// user for as long, on each pass (ADR 0074).
+pub(crate) fn deleted_user_revocation(request_timeout: Duration) -> TimeDelta {
+    request_timeout
+        .checked_mul(2)
+        .and_then(|window| TimeDelta::from_std(window).ok())
+        .and_then(|window| REVOCATION_TTL.checked_add(window))
+        .unwrap_or(TimeDelta::MAX)
+}
+
 /// How long tokens live, and are kept once they stop working. `server`
 /// reads them from the configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionSettings {
     /// How long an access token works, unless its session ends, its client
-    /// secret is revoked or its service account is deleted first: each
-    /// stops it at once (ADR 0026). Role and policy changes apply at once
-    /// too, since the authorizer reads them on every request. At most
-    /// [`MAX_ACCESS_TOKEN_TTL`].
+    /// secret is revoked, or its service account or its user is deleted
+    /// first: each stops it at once (ADR 0026, ADR 0074). Role and policy
+    /// changes apply at once too, since the authorizer reads them on every
+    /// request. At most [`MAX_ACCESS_TOKEN_TTL`].
     pub access_token_ttl: TimeDelta,
     /// How long a session lasts without being used. At most
     /// [`MAX_REFRESH_TOKEN_TTL`].

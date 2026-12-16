@@ -925,6 +925,7 @@ mod revoked_tokens {
             a_revoked_session_is_refused_and_no_other,
             a_revoked_principal_is_refused_in_every_session_and_in_none,
             entries_last_their_time_to_live_and_no_longer,
+            an_entry_listed_again_keeps_the_later_end,
             several_sessions_or_none_can_be_revoked_at_once,
             a_token_issued_before_the_list_began_is_refused,
         ];
@@ -1023,6 +1024,52 @@ mod revoked_tokens {
 
         assert!(!revoked(list, Uuid::now_v7(), Some(session)).await);
         assert!(!revoked(list, principal, None).await);
+    }
+
+    /// Instances whose request timeouts differ list a deleted user for
+    /// different times: the last to write must not cut the other short.
+    async fn an_entry_listed_again_keeps_the_later_end(list: &dyn RevokedTokens) {
+        let (shortened, lengthened) = (Uuid::now_v7(), Uuid::now_v7());
+        let (session, other) = (SessionId::new(), SessionId::new());
+        let short = TimeDelta::milliseconds(300);
+
+        // Long, then short: the long one stays.
+        list.revoke_principal(shortened, MINUTE)
+            .await
+            .expect("revoke");
+        list.revoke_principal(shortened, short)
+            .await
+            .expect("revoke again");
+        list.revoke_sessions(&[session], MINUTE)
+            .await
+            .expect("revoke");
+        list.revoke_sessions(&[session], short)
+            .await
+            .expect("revoke again");
+        // Short, then long: the long one wins.
+        list.revoke_principal(lengthened, short)
+            .await
+            .expect("revoke");
+        list.revoke_principal(lengthened, MINUTE)
+            .await
+            .expect("revoke again");
+        list.revoke_sessions(&[other], short).await.expect("revoke");
+        list.revoke_sessions(&[other], MINUTE)
+            .await
+            .expect("revoke again");
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        assert!(
+            revoked(list, shortened, None).await,
+            "a shorter revocation cut a longer one short"
+        );
+        assert!(
+            revoked(list, Uuid::now_v7(), Some(session)).await,
+            "a shorter revocation cut a session's longer one short"
+        );
+        assert!(revoked(list, lengthened, None).await);
+        assert!(revoked(list, Uuid::now_v7(), Some(other)).await);
     }
 
     async fn several_sessions_or_none_can_be_revoked_at_once(list: &dyn RevokedTokens) {
@@ -1266,6 +1313,52 @@ mod postgres {
                 .expect("read consumed link")
                 .expect("link exists")
                 .is_usable_for(TokenPurpose::ResetPassword, now)
+        );
+    }
+}
+
+// The tests are in a module named after the integration whose service
+// they need, which CI selects them by (xtask/src/integrations.rs).
+mod redis {
+    use identity_domain::RevokedTokens;
+    use identity_infrastructure::RedisRevokedTokens;
+    use kernel::TimeDelta;
+    use platform::cache::{RedisCache, redis_connection};
+    use uuid::Uuid;
+
+    /// A key on the list of revoked tokens that has no end, which only
+    /// someone writing to the server by hand can make, keeps it: listing it
+    /// for a while would let it lapse.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revoked_tokens_script_never_gives_an_end_to_an_entry_that_has_none() {
+        let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
+        let server = RedisCache::new(
+            "the Valkey of docker-compose.yml",
+            connection.clone(),
+            connection,
+        );
+        let prefix = format!("test:revoked:{}", Uuid::now_v7());
+        let list = RedisRevokedTokens::with_prefix(server.clone(), prefix.clone());
+        let user = Uuid::now_v7();
+        let key = format!("{prefix}:principal:{user}");
+        // `::redis`, the crate: inside this module, `redis` is the module.
+        let mut set = ::redis::cmd("SET");
+        set.arg(&key).arg(1);
+        let () = server.command(set).await.expect("list the user for good");
+
+        let listed = list.revoke_principal(user, TimeDelta::minutes(1)).await;
+        let mut pttl = ::redis::cmd("PTTL");
+        pttl.arg(&key);
+        let left: i64 = server.command(pttl).await.expect("ask");
+        let mut del = ::redis::cmd("DEL");
+        del.arg(&key);
+        let _: i64 = server.command(del).await.expect("clean up");
+
+        listed.expect("list the user for a minute");
+        assert_eq!(
+            left, -1,
+            "listing the user for a minute gave the entry an end"
         );
     }
 }
