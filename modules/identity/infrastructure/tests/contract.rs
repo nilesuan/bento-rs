@@ -1317,14 +1317,101 @@ mod postgres {
     }
 }
 
+/// A cache server that does not answer may run the list's script once it
+/// does: its check says so, and refuses nothing.
+#[tokio::test]
+async fn the_revocation_scripts_check_tells_no_answer_from_a_refusal() {
+    // Nothing listens on port 1.
+    let connection = platform::cache::redis_connection("redis://127.0.0.1:1").expect("a valid URL");
+    let list = identity_infrastructure::RedisRevokedTokens::new(platform::cache::RedisCache::new(
+        "IDENTITY_CACHE_URL",
+        connection.clone(),
+        connection,
+    ));
+
+    let answer = list.check().await;
+
+    assert!(
+        matches!(answer, Err(platform::cache::Unchecked::NoAnswer { .. })),
+        "{answer:?}"
+    );
+}
+
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
 mod redis {
     use identity_domain::RevokedTokens;
     use identity_infrastructure::RedisRevokedTokens;
     use kernel::TimeDelta;
-    use platform::cache::{RedisCache, redis_connection};
+    use platform::cache::{RedisCache, Unchecked, redis_connection};
     use uuid::Uuid;
+
+    /// The Valkey of `docker-compose.yml`, on the writer alone, as its
+    /// default user, who may run every command.
+    fn admin() -> RedisCache {
+        server("redis://localhost:6379")
+    }
+
+    fn server(url: &str) -> RedisCache {
+        let connection = redis_connection(url).expect("a valid URL");
+        RedisCache::new("IDENTITY_CACHE_URL", connection.clone(), connection)
+    }
+
+    /// Adds a user of that Valkey, with the password `secret`, whom
+    /// `rules` limit, as an ACL may, and returns its name.
+    async fn limited_user(rules: &[&str]) -> String {
+        let name = format!("check-{}", Uuid::now_v7());
+        let mut command = ::redis::cmd("ACL");
+        command.arg("SETUSER").arg(&name).arg("on").arg(">secret");
+        for rule in rules {
+            command.arg(*rule);
+        }
+        let () = admin().command(command).await.expect("add the user");
+        name
+    }
+
+    async fn remove_user(name: &str) {
+        let mut command = ::redis::cmd("ACL");
+        command.arg("DELUSER").arg(name);
+        let _: i64 = admin().command(command).await.expect("remove the user");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revocation_scripts_check_passes_where_the_server_runs_it() {
+        let list =
+            RedisRevokedTokens::with_prefix(admin(), format!("test:revoked:{}", Uuid::now_v7()));
+
+        list.check().await.expect("the script runs");
+    }
+
+    /// An ACL that refuses scripts, or the list's keys while it gives the
+    /// limits on attempts theirs: the check finds either out, as a refusal.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revocation_scripts_check_finds_out_a_server_that_refuses_it() {
+        let prefix = format!("test:revoked:{}", Uuid::now_v7());
+        let without_scripts = limited_user(&["~*", "+@all", "-@scripting"]).await;
+        let other_keys = limited_user(&["~test:attempts:*", "+@all"]).await;
+        let mut answers = Vec::new();
+        for user in [&without_scripts, &other_keys] {
+            let server = server(&format!("redis://{user}:secret@localhost:6379"));
+            let list = RedisRevokedTokens::with_prefix(server, prefix.clone());
+            answers.push((user.clone(), list.check().await));
+        }
+        remove_user(&without_scripts).await;
+        remove_user(&other_keys).await;
+
+        for (user, answer) in answers {
+            match answer {
+                Err(Unchecked::Refused { cache, error }) => {
+                    assert_eq!(&*cache, "IDENTITY_CACHE_URL");
+                    assert!(!error.contains("secret"), "{error}");
+                }
+                other => panic!("{user}: {other:?}"),
+            }
+        }
+    }
 
     /// A key on the list of revoked tokens that has no end, which only
     /// someone writing to the server by hand can make, keeps it: listing it

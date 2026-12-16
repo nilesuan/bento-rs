@@ -12,7 +12,7 @@ use std::{
 use async_trait::async_trait;
 use identity_domain::{RevokedTokens, SessionId};
 use kernel::{AppError, TimeDelta, Timestamp};
-use platform::cache::RedisCache;
+use platform::cache::{RedisCache, Unchecked};
 use uuid::Uuid;
 
 /// What an entry refuses: the tokens of a session, or every token of a
@@ -58,6 +58,10 @@ const LIST_UNTIL_LATER: &str = "local remaining = redis.call('PTTL', KEYS[1]) \
      redis.call('SET', KEYS[1], 1, 'PX', ARGV[1]) \
      end \
      return 1";
+
+/// How long the key that [`RedisRevokedTokens::check`] lists lasts: a
+/// second, in milliseconds. Its script writes it, as it writes an entry.
+const CHECK_MILLIS: u64 = 1_000;
 
 /// [`RevokedTokens`] in this process's memory, for tests and for a server
 /// that runs as one instance. Each instance has its own list: with more
@@ -150,7 +154,9 @@ impl RevokedTokens for InMemoryRevokedTokens {
 /// `identity:revoked:session:<id>` or `identity:revoked:principal:<id>`,
 /// which expires with it. A key listed again keeps the later of its two
 /// ends: a short Lua script, `LIST_UNTIL_LATER`, compares them on the
-/// server, so the server must allow `EVAL`.
+/// server, so the server must allow `EVAL`, and the `PTTL` and `SET` that
+/// the script runs, on the list's keys. `server` stops `serve` and `work`
+/// as they start when it refuses them ([`RedisRevokedTokens::check`]).
 ///
 /// `identity:revoked:began`, which never expires, holds the second the list
 /// began. When it is missing, the server is new or lost its data, and its
@@ -190,6 +196,22 @@ impl RedisRevokedTokens {
             server,
             prefix: prefix.into(),
         }
+    }
+
+    /// Runs the script that lists an entry once, on a key of its own that
+    /// expires within a second, outside the pause after failures: as
+    /// `serve` and `work` start, so that a server that refuses `EVAL`, a
+    /// command that the script runs, or the list's keys, as an ACL may,
+    /// stops them there, rather than fails each sign-out and deletion
+    /// later. A server that does not answer is no refusal.
+    pub async fn check(&self) -> Result<(), Unchecked> {
+        let mut command = redis::cmd("EVAL");
+        command
+            .arg(LIST_UNTIL_LATER)
+            .arg(1)
+            .arg(format!("{}:check:{}", self.prefix, Uuid::now_v7()))
+            .arg(CHECK_MILLIS);
+        self.server.check::<()>(command).await
     }
 
     fn began_key(&self) -> String {
