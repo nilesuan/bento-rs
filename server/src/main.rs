@@ -41,8 +41,8 @@ use platform::{
     telemetry::{self, Service},
 };
 use server::{
-    App, ClientIp, Health, Heartbeat, Modules, Settings, Sweeper, Worker, deliver_notifications,
-    migrations, module_names, notification_heartbeat,
+    App, ClientIp, Health, Heartbeat, Modules, Settings, Sweeper, Worker, check_eviction_policy,
+    deliver_notifications, migrations, module_names, notification_heartbeat,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
@@ -97,6 +97,15 @@ impl Command {
             Self::Serve => config.workers.with_server,
             _ => false,
         }
+    }
+
+    /// Whether it uses the list of revoked access tokens: `serve`, which
+    /// asks it about each access token it signed, and `work`, whose erasure
+    /// of a deleted user puts the user on it. They ask the identity
+    /// module's cache server, as they start, whether it may evict the
+    /// list's entries; the others send it no `CONFIG`.
+    fn uses_revoked_tokens(&self) -> bool {
+        matches!(self, Self::Serve | Self::Work)
     }
 
     fn from_args() -> anyhow::Result<Self> {
@@ -179,6 +188,12 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
                 .with_context(|| format!("running the {module} module's migrations"))?;
         }
         tracing::info!("migrations applied");
+    }
+
+    // Once, as a command that uses the list of revoked tokens starts.
+    if command.uses_revoked_tokens() {
+        let identity = resources.module("identity")?;
+        check_eviction_policy(identity.cache_server.as_ref()).await;
     }
 
     match &command {

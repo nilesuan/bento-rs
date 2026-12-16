@@ -27,8 +27,8 @@ pub use graphql::{AppSchema, Mutation, Query, build_schema};
 pub use health::{Health, Heartbeat, Running};
 pub use jobs::{Handlers, JOB_POLL_INTERVAL, JOB_STALL, TracedJobs, Worker};
 pub use modules::{
-    Authentication, BUILT_INS_REVISION, Modules, Settings, catalog, job_catalog, migrations,
-    module_names,
+    Authentication, BUILT_INS_REVISION, Modules, Settings, catalog, check_eviction_policy,
+    job_catalog, migrations, module_names,
 };
 pub use retention::{SWEEP_INTERVAL, Sweeper, Swept};
 pub use worker::{POLL_INTERVAL, deliver_notifications, notification_heartbeat};
