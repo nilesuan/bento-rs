@@ -162,6 +162,11 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
+    // Only `serve` serves GraphQL: the other commands run whatever
+    // APP_GRAPHIQL says.
+    if matches!(command, Command::Serve) {
+        config.check_graphiql()?;
+    }
     if matches!(command, Command::Serve | Command::Work) {
         check_file_storage(config)?;
     }
@@ -510,6 +515,12 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
             "CORS allows web apps on these origins"
         );
     }
+    if config.http.graphql_introspection {
+        tracing::info!("GraphQL answers introspection (APP_GRAPHQL_INTROSPECTION=true)");
+    }
+    if config.http.graphiql {
+        tracing::info!("GET /graphql serves GraphiQL (APP_GRAPHIQL=true)");
+    }
     let app = App {
         modules,
         health: health.clone(),
@@ -517,6 +528,8 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
         client_ip,
         max_upload_bytes: config.files.max_bytes,
         cors_allowed_origins,
+        graphiql: config.http.graphiql,
+        introspection: config.http.graphql_introspection,
     };
     let addr = config.http.addr();
     let listener = TcpListener::bind(addr)

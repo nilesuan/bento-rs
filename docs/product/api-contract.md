@@ -20,7 +20,7 @@
 - **Environments and base addresses:** `http://localhost:8080` in development ([README](../../README.md)), and port 8080 in the image ([Dockerfile](../../Dockerfile)). Plain HTTP, so TLS ends in front. No deployed environment is defined ([build and deployment](build-and-deployment.md)).
 - **Compatibility and deprecation policy:** [ADR 0037](../adr/0037-what-the-api-promises-its-clients.md), since 2026-12-06. It defines a breaking change; a field or route is deprecated for at least one release before it goes (`@deprecated` in GraphQL; `Deprecation` and `Sunset` headers over REST); GraphQL has no versions, and `/api/v2` is only for a change that adding routes cannot make; before the template's 1.0.0, a minor release may break the example API, never without notice in the changelog. Error codes are never changed or reused ([ADR 0006](../adr/0006-one-error-model.md)).
 
-**Each project sets** its document ID, consumers, addresses and compatibility policy, and updates this document for its [configuration](../architecture.md#configuration) (`AUTH_PROVIDER`, `AUTH_JWT_ISSUER` or `AUTH_OIDC_*`, `AUTH_LIMIT_*`, `APP_WEB_URL`, `APP_CORS_ALLOWED_ORIGINS`, `FILES_MAX_BYTES`, `APP_REQUEST_TIMEOUT_SECS`), built-in policies and modules ([new project](../guides/new-project.md)).
+**Each project sets** its document ID, consumers, addresses and compatibility policy, and updates this document for its [configuration](../architecture.md#configuration) (`AUTH_PROVIDER`, `AUTH_JWT_ISSUER` or `AUTH_OIDC_*`, `AUTH_LIMIT_*`, `APP_WEB_URL`, `APP_CORS_ALLOWED_ORIGINS`, `APP_GRAPHIQL`, `APP_GRAPHQL_INTROSPECTION`, `FILES_MAX_BYTES`, `APP_REQUEST_TIMEOUT_SECS`), built-in policies and modules ([new project](../guides/new-project.md)).
 
 ## Operations
 
@@ -228,11 +228,11 @@ Every module's [records of changes](#records-of-changes) in one list: access's, 
 | Route | Who may call | Success | Notable errors |
 |---|---|---|---|
 | `POST /graphql` | Each field as its row | 200 `application/graphql-response+json`, errors included | 413 `request.too_large` over 64 KiB, `graphql.batch_too_long` over 10 operations, or `graphql.query_too_large` or `graphql.too_many_fields` past the limits below; 422 `request.invalid_body` if the body is not a GraphQL request |
-| `GET /graphql` | Public | 200 GraphiQL, with scripts from unpkg.com | — |
+| `GET /graphql` | Public, only with `APP_GRAPHIQL=true` | 200 GraphiQL's page, `text/html`, which loads exact versions of its scripts and stylesheet from unpkg.com, each with its `integrity` hash, under a `Content-Security-Policy`, with `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` | 405 `request.method_not_allowed`, `Allow: POST`, unless `APP_GRAPHIQL=true` |
 | `GET /health/live` | Public | 200 `{"status":"ok"}` | — |
 | `GET /health/ready` | Public | 200 `{"status":"ok"}` if every database answers (not caches) | 503 `{"status":"unavailable"}`; since #44, 503 `{"status":"stopping"}` from SIGTERM on, while the server still serves for `APP_SHUTDOWN_DELAY_SECS` |
 
-A batch is a JSON array of operations, run concurrently and answered in order, so none may depend on another. A body that is not `multipart/form-data` is read as JSON, whatever its `Content-Type`. GraphiQL and introspection are always on ([KI-17](known-issues.md)).
+A batch is a JSON array of operations, run concurrently and answered in order, so none may depend on another. A body that is not `multipart/form-data` is read as JSON, whatever its `Content-Type`. Since #144, GraphiQL and introspection are off unless a deployment turns them on ([KI-17](known-issues.md), [ADR 0076](../adr/0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md)): `APP_GRAPHIQL=true` serves GraphiQL, and `APP_GRAPHQL_INTROSPECTION=true`, which GraphiQL needs, answers introspection and suggests names in the errors of unknown fields and arguments. Off, `__schema` and `__type` answer `null`, without an error, and those errors suggest nothing. `.env.example` turns both on for development. The schema is in [`server/schema.graphql`](../../server/schema.graphql) either way.
 
 ### Events and webhooks
 
