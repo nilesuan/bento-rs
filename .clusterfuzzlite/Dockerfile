@@ -1,7 +1,7 @@
 # The image that ClusterFuzzLite builds the fuzz targets in (ADR 0062):
 # OSS-Fuzz's builder for Rust, with cargo-fuzz and the sanitizers. Pinned
 # by digest (ADR 0030); Dependabot proposes the next one.
-FROM gcr.io/oss-fuzz-base/base-builder-rust:v1@sha256:556a4635245ff76819ef848bb2247bc8e79d4c0310bf78627f8fe4af6d39da37
+FROM gcr.io/oss-fuzz-base/base-builder-rust:v1@sha256:6072f424973a05557fb93f96fd4ea6472278fe6b585a73843d363d24cad951de
 
 # The image's nightly, 1.91, is older than the workspace's rust-version, so
 # this one builds instead: RUSTUP_TOOLCHAIN wins over rust-toolchain.toml.
