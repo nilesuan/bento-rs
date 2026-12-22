@@ -81,7 +81,7 @@ To scale the workers apart, set `APP_RUN_WORKERS=false` on C-SERVE, and run C-WO
 |---|---|---|---|
 | 1. Qualify | On a commit of `main` whose run of `ci.yml`, which checks everything, passed: `gh run list --workflow ci.yml --commit <new> --branch main --event push --json conclusion --jq '.[].conclusion'`. A pull request leaves the image, the minimum Rust version and some tests to that run, and the release workflow checks for it too ([ADR 0045](../adr/0045-test-in-tiers.md#consequences)). Read the changelog, and run `git diff --name-status <deployed>..<new> -- 'modules/*/infrastructure/migrations/*'` | `success`, and only `A` lines | No run yet, or one that did not succeed: wait for it, or fix `main`. An `M` or `D` line, or a migration that the running release cannot work with. A commit from before #155: the tag would run that commit's own `release.yml`, which does not read the ruleset's checks |
 | 2. Build | Tag the commit `vX.Y.Z` and push the tag: [`release.yml`](../../.github/workflows/release.yml) checks that the tag is a version tag, that the commit is on `main`, that no migration of an earlier release changed, that the run of `ci.yml` for its push passed, waiting for one that is still going, with every check that the `main` ruleset requires (since #155), and that no signing key is a repository or organization secret. Then, in the `release` environment, it builds the image, starts its binary once, scans, publishes and signs it. A project that publishes without the workflow does each of its steps, though with its own BuildKit and no SBOM: `docker build --build-arg GIT_COMMIT="$(git rev-parse HEAD)" -t <image> .`, `docker run --rm <image> no-such-command`, which must fail with the binary's own "unknown command" error, `grype <image> -c <file> --only-fixed --fail-on high`, with a file outside the checkout that holds only `ignore: []`, as a release's scan uses since #150. Before running Grype, unset every `GRYPE_` variable, including `GRYPE_ONLY_NOTFIXED`: `-c` selects the settings file, but Grype still reads environment variables that can suppress findings. If the scan passes, push it, then `cosign sign --key cosign.key <image>@<digest>` on the pushed digest | A signed digest ([run the image](../guides/run-the-image.md#1-check-the-image)); record it | The ref is not a version tag, the commit is not on `main`, a migration of an earlier release changed, or the run of its push did not pass, or lacks a check that the ruleset requires; a signing key is a repository or organization secret; the binary does not start, the scan fails, or the signature does not verify |
-| 3. Configure | Set the [configuration](#configuration-and-data-changes) | | |
+| 3. Configure | Set the [configuration](#configuration-and-data-changes). With [two database roles](#two-database-roles), run their SQL before the first `migrate`, and give step 5 the migration role's database URLs | | |
 | 4. Back up | Take a backup, or note a restore point, of every database the migrations change: `DATABASE_URL`'s, and each module's own (`<MODULE>_DATABASE_URL`) | | Migrations, and a database with no restore point |
 | 5. Migrate | `docker run --rm --env-file <env file> <image> migrate`. A process that starts to migrate meanwhile waits its turn, but one of a release from before #152, such as 0.1.0, can deadlock with it ([KI-26](known-issues.md)): in the rollout from such a release, until it exits, start no other process that migrates: no second `migrate`, and no instance, old or new, or one-off command with `DATABASE_RUN_MIGRATIONS=true`; block the starts and automatic restarts of old instances that still have it | "migrations applied", and exit status 0. While another process migrates, it logs "another process is migrating this database; waiting for it to finish" first | Exit status 1: the error names the module |
 | 6. Roll out C-SERVE | With `DATABASE_RUN_MIGRATIONS=false` | "listening", and 200 from `/health/ready` | An instance exits or stays unready: keep the old ones |
@@ -101,7 +101,7 @@ The defaults suit development. A deployment sets `DATABASE_URL`, and `<MODULE>_D
 
 Secrets belong in the secret store: the database URLs, the cache and SMTP URLs that hold a password, `AUTH_JWT_SECRET`, `MAIL_API_KEY`, the AWS keys unless a role is used, `JOBS_RABBITMQ_URL`, the OTLP headers and `SENTRY_DSN`. The configuration's Debug output redacts those it holds. RB-08 rotates them.
 
-**Migrations** are embedded in the binary, and each module keeps its history in `<module>._sqlx_migrations`. They run in the order of `migrations()` in [`modules.rs`](../../server/src/modules.rs), at each start or with `bento migrate`, under an advisory lock, each in a transaction with its record. The first start creates each module's schema, so the database role must be allowed to. Only PostgreSQL 18 is tested. Migrations are append-only ([AGENTS.md](../../AGENTS.md), rule 10), and have no down scripts. A changed migration stops every start, and an older binary that migrates at start refuses a newer history.
+**Migrations** are embedded in the binary, and each module keeps its history in `<module>._sqlx_migrations`. They run in the order of `migrations()` in [`modules.rs`](../../server/src/modules.rs), at each start or with `bento migrate`, under an advisory lock, each in a transaction with its record. Each run asks to create each module's schema if it is missing, and Postgres checks the right to before it looks, so the login that migrates needs `CREATE` on each database on every run, not only the first. The instances can run as a role that needs none ([two database roles](#two-database-roles)). Only PostgreSQL 18 is tested. Migrations are append-only ([AGENTS.md](../../AGENTS.md), rule 10), and have no down scripts. A changed migration stops every start, and an older binary that migrates at start refuses a newer history.
 
 **Mixed versions** share the database during a rollout:
 - A migration must leave the running release working. Since #22, `cargo xtask migrations` fails on the statements that would break or block it, and review checks the rest ([rules](../guides/change-the-database-schema.md)).
@@ -111,6 +111,61 @@ Secrets belong in the secret store: the database URLs, the cache and SMTP URLs t
 - Where either release is from before #36, the older one still puts back its own versions of the built-ins, which the newer one restores only at its next start, and its workers kill the jobs of a kind they do not declare at once: "no module declares the job kind <kind> any more". One from before #32 also demotes the newer built-in roles, and the new release then refuses to start ([KI-14](known-issues.md)). Between such releases, once an instance of the new release has started, start no instance of the older one, and let the platform restart none: keep the old instances running, unrestarted, until the new ones replace them, and roll forward rather than back. Keep new kinds out of the queue until the pre-#36 workers stop, or stop those workers before enabling producers of the new kinds.
 
 The template takes no backups. Applying a migration, deleting a dead job or a file's content, and sending an email cannot be undone.
+
+### Two database roles
+
+With `bento migrate` as a step of its own ([step 5](#deployment-procedure)), the step can connect as a database role that owns the schemas, and the instances as one that may only read and write rows. An instance, and whatever runs SQL through it, then cannot change the schema, nor disable the trigger that refuses edits to the records of changes: only the tables' owner, or a superuser, can ([ADR 0046](../adr/0046-refuse-edits-to-records-of-changes.md)). No migration grants anything, since the roles are each project's own. The template's Compose file and CI use one login, a superuser.
+
+- **`migrate`** connects as the migration role, `bento_migrate` below, in `DATABASE_URL` and in each `<MODULE>_DATABASE_URL`, which are all the settings it needs. It needs `CREATE` on each database on every run, not only the first: each run asks to create each module's schema if it is missing, and Postgres checks the right before it looks.
+- **The instances, and the one-off commands run with their settings** (`grant-role`, `attach-policy` and `detach-policy`), connect as `bento_app`, with `DATABASE_RUN_MIGRATIONS=false`. With `true`, the default, each stops as it starts, with "permission denied for database", even once the schemas exist.
+
+Before the first `migrate`, run this SQL with psql. The roles are made once for the server, and the rest runs in each database: the central one, and each module's own.
+
+```sql
+-- As an administrator, once for the server; psql asks for each password:
+CREATE ROLE bento_migrate LOGIN;
+CREATE ROLE bento_app LOGIN;
+\password bento_migrate
+\password bento_app
+-- Then, for each database, naming it:
+GRANT CREATE ON DATABASE <database> TO bento_migrate;
+
+-- As bento_migrate, connected to each database:
+ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO bento_app;
+ALTER DEFAULT PRIVILEGES GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO bento_app;
+```
+
+`\password` sends each password hashed, so that it reaches neither the server's log nor psql's history. The defaults give `bento_app` what it needs on each schema and table that `bento_migrate` creates from then on, a new module's included; set `IN SCHEMA`, they would miss a new schema.
+
+**Where the migrations already ran,** the login that ran them owns the schemas, so it stays the migration role: put its name in place of `bento_migrate`, here and in the check below, and create only `bento_app`. Connected as that login to each database, run the two defaults above, then grant what exists, naming the modules' schemas in that database, which `\dn` lists:
+
+```sql
+GRANT USAGE ON SCHEMA <schemas> TO bento_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA <schemas> TO bento_app;
+```
+
+**Optionally,** `bento_migrate` takes back what the instances never use: `UPDATE` and `DELETE` on the records of changes, as [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md) suggests, and everything on the migration histories. Run each line in its module's database:
+
+```sql
+REVOKE UPDATE, DELETE ON <module>.changes FROM bento_app;  -- access, features, identity, jobs and users
+REVOKE ALL ON <module>._sqlx_migrations FROM bento_app;    -- every module
+```
+
+The trigger already refuses those edits; the revoke keeps refusing them to `bento_app` even if the trigger is disabled. Without `DELETE`, though, the instances could not delete old records of changes either, as a retention period for them would, if #89 adds one: a project that sets such a period keeps `DELETE`. A table that a later migration adds, such as a new module's history, gets the defaults, so revoke on it too.
+
+**Check each database**, since `/health/ready` cannot see a missing grant: with a schema missed, an instance reports ready while that module's requests answer 500, logging "permission denied for schema <module>". This query lists what `bento_app` may not do to each table that `bento_migrate` owns, but what the revokes above take back. It returns no rows when the grants are whole:
+
+```sql
+SELECT t.schemaname, t.tablename, p.privilege
+FROM pg_tables t
+CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE')) AS p(privilege)
+WHERE t.tableowner = 'bento_migrate' AND t.tablename <> '_sqlx_migrations'
+  AND NOT (t.tablename = 'changes' AND p.privilege IN ('UPDATE', 'DELETE'))
+  AND NOT (has_schema_privilege('bento_app', t.schemaname, 'USAGE')
+       AND has_table_privilege('bento_app', format('%I.%I', t.schemaname, t.tablename), p.privilege));
+```
+
+**Checked** by hand on 2026-12-22, at `a561df3`, on PostgreSQL 16.15, not in CI; #149 records the same grants run on PostgreSQL 18.7, at `1804b53`. In a central database and the files module's own (`FILES_DATABASE_URL`), with two roles that are not superusers, set up only by the SQL above, `migrate` exited 0, and the check returned no rows. As `bento_app`, with `DATABASE_RUN_MIGRATIONS=false`, `serve` and `work` answered 200 on `/health/ready`, and sign-up, sign-in, an order, an upload, a rollout, a service account and its token, `grant-role`, the one list of changes and a user's erasure worked, with no "permission denied" in the logs. After the revokes, the check still returned no rows, and changes in four modules were recorded and listed. `bento_app` could not disable the trigger ("must be owner of table changes"), truncate the records, or create a table or a schema. With users' schema missed, the check listed its tables while `/health/ready` answered 200 and sign-up 500. A database migrated before any grant passed the check, and served, after the SQL for migrations that already ran.
 
 ## Verification and observation
 
