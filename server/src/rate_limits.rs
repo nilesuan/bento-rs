@@ -48,7 +48,9 @@ const RATE_LIMIT: HeaderName = HeaderName::from_static("ratelimit");
 /// A route's own limits, declared in code beside the routes
 /// (`app::route_limits`). Its requests count in a bucket of their own,
 /// named after the route, against these limits, in place of the default:
-/// tighter, looser, or none at all when neither is set.
+/// tighter, looser, or none at all when neither is set. Limits for `GET`
+/// hold `HEAD` requests to the route too, which run its `GET` handler,
+/// unless `HEAD` has limits of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteLimit {
     /// The route's method.
@@ -179,15 +181,22 @@ impl RequestLimits {
     }
 
     /// The bucket that a request to `route` with `method` counts in: the
-    /// route's own, or the default.
+    /// route's own, or the default. The router runs a route's `GET` handler
+    /// for a `HEAD` request, so `HEAD` counts against the route's `GET`
+    /// limits, unless it has limits of its own.
     fn quota(&self, method: &Method, route: Option<&str>) -> &Quota {
-        route
-            .and_then(|route| {
+        let own = |method: &Method| {
+            route.and_then(|route| {
                 self.routes
                     .iter()
                     .find(|(own, path, _)| own == method && *path == route)
             })
-            .map_or(&self.default, |(_, _, quota)| quota)
+        };
+        let found = match own(method) {
+            None if *method == Method::HEAD => own(&Method::GET),
+            found => found,
+        };
+        found.map_or(&self.default, |(_, _, quota)| quota)
     }
 
     /// What `actor`'s request counts against in `quota`: its principal's
@@ -661,6 +670,39 @@ mod tests {
         assert_eq!(
             limiter.asked.lock().unwrap()[0],
             keys().requests_from("POST /things", IP)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_head_request_counts_against_the_limits_of_the_get_it_runs() {
+        let limiter = Arc::new(Recording::default());
+        let limits = limits(&config(0, 5), limiter.clone())
+            .with_routes([RouteLimit {
+                method: Method::GET,
+                route: "/things",
+                per_principal: 0,
+                per_address: 1,
+                window: Duration::from_secs(10),
+            }])
+            .unwrap();
+        let router = router(limits);
+        let anonymous = || Actor::anonymous().with_source_ip(IP);
+
+        // The router runs the GET handler for a HEAD request.
+        let first = send(&router, Method::HEAD, "/things", anonymous()).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let refused = send(&router, Method::HEAD, "/things", anonymous()).await;
+
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            refused.headers()[RATE_LIMIT_POLICY],
+            r#""GET /things";q=1;w=10"#
+        );
+        let get = send(&router, Method::GET, "/things", anonymous()).await;
+        assert_eq!(get.status(), StatusCode::TOO_MANY_REQUESTS, "one count");
+        assert_eq!(
+            limiter.asked.lock().unwrap()[0],
+            keys().requests_from("GET /things", IP)
         );
     }
 
