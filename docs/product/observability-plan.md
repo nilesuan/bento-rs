@@ -89,7 +89,10 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | INFO | `user deleted; their data is being erased` | `user.id`, `by` | [delete_user.rs] |
 | WARN | `could not delete the account of a user being erased; …` | `user.id`, `error` | [erase_user_data.rs] |
 | WARN | `could not erase a deleted user's data in a module; …` | `user.id`, `module`, `error` | [erase_user_data.rs] |
+| WARN | `could not erase part of what identity kept about a deleted user; …`, for each step of identity's that failed, such as `listing their tokens as revoked` while the list refuses its script | `user.id`, `step`, `error` | [identity erase_user.rs] |
 | INFO | `a deleted user's data is erased in every module`, at each pass; after the first, `…; a last pass erases what is still being written` | `user.id`; after the first pass, `last_pass_at` | [erase_user_data.rs] |
+| INFO | `a last pass of a deleted user's erasure is queued, though a step failed; …`, on the first pass's first try | `user.id`, `last_pass_at` | [erase_user_data.rs] |
+| WARN | `could not queue the last pass of a deleted user's erasure; …`, on the first pass's first try, when a step failed too | `user.id`, `error` | [erase_user_data.rs] |
 | INFO | `deleted rows kept past their retention period`, when a sweep deleted any | how many, for each table: `identity.refresh_tokens`, `identity.one_time_tokens`, `identity.client_secrets`, `notifications.notifications`, `jobs.dead_jobs` | [retention.rs] |
 | ERROR | `deleting rows past their retention period failed` | `module`, `error` (an internal error's cause, else the error), `details` (the error's full `Debug`) | [retention.rs] |
 | WARN | `the cache failed; …`, until INFO `the cache answers again` | `cache` (its variable), `error` | [cache.rs] |
@@ -262,3 +265,4 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [retention.rs]: ../../server/src/retention.rs
 [delete_user.rs]: ../../modules/users/application/src/delete_user.rs
 [erase_user_data.rs]: ../../modules/users/application/src/erase_user_data.rs
+[identity erase_user.rs]: ../../modules/identity/application/src/erase_user.rs
