@@ -206,8 +206,8 @@ impl File<'_> {
                  the release that is running.",
             );
         }
-        self.check_schemas(statement);
         let words = Words::new(&statement.tokens);
+        self.check_schemas(statement, &words);
         if words.starts_with(&["SET"]) {
             self.set(statement, &words);
         } else if words.starts_with(&["CREATE"]) {
@@ -975,12 +975,36 @@ impl File<'_> {
         }
     }
 
-    /// No statement may name another module's schema.
-    fn check_schemas(&mut self, statement: &Statement) {
-        let other = statement.tokens.iter().find_map(|token| {
-            let (schema, rest) = token.split_once('.')?;
-            (!rest.is_empty() && self.others.contains(&schema)).then_some(schema)
-        });
+    /// No statement may name another module's schema, and neither may the
+    /// body of a function, a procedure or a `DO` block, which Postgres runs
+    /// as SQL. A body is read as statements are, for its words: its comments
+    /// and strings are text, and a name built at run time goes unseen. Its
+    /// lines count from its own start, so a finding names the statement's.
+    fn check_schemas(&mut self, statement: &Statement, words: &Words) {
+        let at = if words.starts_with(&["CREATE", "OR", "REPLACE"]) {
+            3
+        } else {
+            1
+        };
+        let has_body = words.starts_with(&["DO"])
+            || (words.starts_with(&["CREATE"])
+                && (words.is(at, "FUNCTION") || words.is(at, "PROCEDURE")));
+        let bodies: Vec<Statement> = if has_body {
+            statement
+                .literals
+                .iter()
+                .flat_map(|literal| statements(literal))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let other = std::iter::once(statement)
+            .chain(&bodies)
+            .flat_map(|statement| &statement.tokens)
+            .find_map(|token| {
+                let (schema, rest) = token.split_once('.')?;
+                (!rest.is_empty() && self.others.contains(&schema)).then_some(schema)
+            });
         if let Some(schema) = other {
             self.report(
                 statement.line,
@@ -1769,6 +1793,53 @@ mod tests {
         passes("CREATE TEMP SEQUENCE scratch;");
         passes("CREATE TEMPORARY VIEW recent AS SELECT id FROM users.users;");
         passes("CREATE OR REPLACE TEMP RECURSIVE VIEW countdown (n) AS VALUES (1);");
+    }
+
+    /// Postgres runs the body of a function, a procedure or a `DO` block as
+    /// SQL, so its words keep to the module's schema too.
+    #[test]
+    fn a_body_stays_in_its_own_schema() {
+        for sql in [
+            "CREATE FUNCTION users.order_count(customer UUID) RETURNS BIGINT LANGUAGE sql\n    \
+             AS $$ SELECT count(*) FROM orders.orders WHERE customer_id = customer $$;",
+            "CREATE OR REPLACE FUNCTION users.cancel_all() RETURNS void\n    \
+             AS 'UPDATE orders.orders SET status = ''cancelled''' LANGUAGE sql;",
+            "CREATE FUNCTION users.cancel_all() RETURNS void AS $body$\nBEGIN\n  \
+             UPDATE \"orders\".orders SET status = 'cancelled';\nEND;\n$body$ LANGUAGE plpgsql;",
+            "CREATE PROCEDURE users.cancel_all() LANGUAGE sql \
+             AS $$ UPDATE orders.orders SET status = 'cancelled' $$;",
+            "DO $$ BEGIN UPDATE orders.orders SET status = 'cancelled'; END $$;",
+            "DO LANGUAGE plpgsql 'BEGIN DELETE FROM orders.orders; END';",
+            // A body in SQL's own form is the statement's words already.
+            "CREATE FUNCTION users.order_count() RETURNS BIGINT LANGUAGE sql \
+             RETURN (SELECT count(*) FROM orders.orders);",
+        ] {
+            fails(sql, "`orders` is the orders module's schema");
+        }
+        // A body counts its lines from its own start: the finding names the
+        // statement's, once, as it does for the statement's own words.
+        for sql in [
+            "-- How many orders each user has.\n\
+             CREATE FUNCTION users.order_count() RETURNS BIGINT\n    LANGUAGE sql\nAS $$\n    \
+             SELECT count(*)\n    FROM orders.orders\n$$;",
+            "-- How many orders each user has.\n\
+             CREATE FUNCTION users.order_count(status orders.status) RETURNS BIGINT\n    \
+             LANGUAGE sql\nAS $$ SELECT count(*) FROM orders.orders $$;",
+        ] {
+            let lines: Vec<usize> = lint("users", &modules(), sql)
+                .iter()
+                .map(|finding| finding.line)
+                .collect();
+            assert_eq!(lines, [2], "{sql}");
+        }
+        // Its own schema is fine, and its comments and strings are text, as
+        // a statement's are. So are the strings of other statements.
+        passes(
+            "CREATE FUNCTION users.touch() RETURNS trigger LANGUAGE plpgsql AS $$\n\
+             BEGIN\n  -- Unlike orders.orders, users.users is ours.\n  \
+             RAISE NOTICE 'orders.orders is not ours';\n  RETURN NEW;\nEND;\n$$;\n\
+             COMMENT ON FUNCTION users.touch() IS 'Unlike orders.orders, it is ours.';",
+        );
     }
 
     #[test]
