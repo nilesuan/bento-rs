@@ -289,6 +289,7 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
 
     violations.extend(check_migrations(root)?);
     violations.extend(crate::agents::check(root));
+    violations.extend(crate::links::check(root));
     violations.extend(crate::workflows::check(root));
     Ok(violations)
 }
