@@ -533,8 +533,9 @@ mod queue {
     /// the 45 seconds that a claim on SQS or RabbitMQ may go on taking jobs.
     /// On a busy machine, claims made at once can outlast a shorter lease,
     /// and a queue that keeps its own time then puts the job back. A later
-    /// claim takes it again, ahead of the jobs that none has taken yet, and
-    /// `claim_all`, which counts every job it takes, stops short of them.
+    /// claim may take it again ahead of the jobs that none has taken yet, as
+    /// RabbitMQ 4.4 does, and `claim_all`, which counts every job it takes,
+    /// then stops short of them.
     async fn claims_made_at_once_take_every_job(queue: &Queue) {
         let exclusive = matches!(queue.time, Time::Told(_));
         let lease = TimeDelta::minutes(1);
