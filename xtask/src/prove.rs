@@ -496,12 +496,17 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::Fixture;
+    use crate::{Fixture, affected::git};
 
-    /// What `cargo metadata` says of a workspace: each package's directory,
-    /// its dependencies and its `[package.metadata]`. A package is named
-    /// after its directory: `users-domain` for `modules/users/domain`.
+    /// What `cargo metadata` says of a workspace in `/repo`: each package's
+    /// directory, its dependencies and its `[package.metadata]`. A package is
+    /// named after its directory: `users-domain` for `modules/users/domain`.
     fn workspace(packages: &[(&str, &[&str], Value)]) -> Metadata {
+        workspace_in(Path::new("/repo"), packages)
+    }
+
+    /// The same, of a workspace in `root`.
+    fn workspace_in(root: &Path, packages: &[(&str, &[&str], Value)]) -> Metadata {
         let packages: Vec<Value> = packages
             .iter()
             .map(|(dir, dependencies, metadata)| {
@@ -511,15 +516,15 @@ mod tests {
                     .collect();
                 json!({
                     "name": dir.trim_start_matches("modules/").replace('/', "-"),
-                    "manifest_path": format!("/repo/{dir}/Cargo.toml"),
+                    "manifest_path": root.join(dir).join("Cargo.toml"),
                     "dependencies": dependencies,
                     "metadata": metadata,
                 })
             })
             .collect();
         serde_json::from_value(json!({
-            "workspace_root": "/repo",
-            "target_directory": "/repo/target",
+            "workspace_root": root,
+            "target_directory": root.join("target"),
             "packages": packages,
             "metadata": null,
         }))
@@ -572,6 +577,29 @@ mod tests {
             assert!(violations[0].starts_with("users-domain depends on vstd"));
             assert!(violations[0].ends_with("[package.metadata.verus]\n  verify = true"));
         }
+    }
+
+    #[test]
+    fn reads_the_code_of_the_crates_with_contracts_alone() {
+        let fixture = Fixture::new();
+        git(&fixture.0, &["init", "--quiet"]).expect("a repository");
+        let skipped = "#[verifier::external]\nfn skipped() {}\n";
+        fixture.write("modules/users/domain/src/user.rs", skipped);
+        fixture.write("modules/orders/domain/src/order.rs", skipped);
+        let metadata = workspace_in(
+            &fixture.0,
+            &[
+                ("modules/users/domain", &["kernel", "vstd"], asks()),
+                ("modules/orders/domain", &["kernel"], Value::Null),
+            ],
+        );
+
+        let violations = check(&metadata).expect("the files");
+
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(violations[0].starts_with(
+            "modules/users/domain/src/user.rs:1: an attribute names `verifier::external`"
+        ));
     }
 
     /// The lines and names of the attributes refused in `text`.
@@ -633,7 +661,7 @@ mod tests {
                      #[verifier::rlimit(50)]
                      fn proved(text: &[char]) -> (found: bool)
                          ensures found == exists|n: int| #[trigger] text[n] == '#',
-                     { verifier::external(text) }
+                     { verifier::external([verus::trusted, text]) }
                  }"
             ),
             Vec::<String>::new()
@@ -723,6 +751,23 @@ mod tests {
         assert_eq!(check_sha256(&fixture.0.join("empty.zip"), EMPTY), Ok(()));
         let error = check_sha256(&fixture.0.join("other.zip"), EMPTY).expect_err("another file");
         assert!(error.contains(&format!("not {EMPTY}. Nothing of it was run.")));
+    }
+
+    #[test]
+    fn a_program_that_fails_is_an_error() {
+        let git = |arg: &str| {
+            let mut git = Command::new("git");
+            git.arg(arg).stdout(Stdio::null()).stderr(Stdio::null());
+            git
+        };
+        assert_eq!(succeed(&mut git("--version")), Ok(()));
+        let error = succeed(&mut git("--no-such-option")).expect_err("it has no such option");
+        assert!(error.starts_with("`git` failed: "), "{error}");
+        let error = succeed(&mut Command::new("no-such-program")).expect_err("there is none");
+        assert!(
+            error.starts_with("could not run `no-such-program`: "),
+            "{error}"
+        );
     }
 
     #[test]
