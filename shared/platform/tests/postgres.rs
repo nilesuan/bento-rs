@@ -3,7 +3,9 @@
 //! binary form of a prepared query and in the text form of the simple query
 //! protocol, in any session time zone. About `migrate`: a process that waits
 //! for its turn to migrate lets the process that migrates build an index
-//! concurrently, and one whose migration fails leaves no lock held. Ignored
+//! concurrently, and one whose migration fails leaves no lock held; and one
+//! whose session sets `lock_timeout` or `statement_timeout` gives up once
+//! the smaller has passed, naming the session that holds the lock. Ignored
 //! by default, like the contracts' Postgres runs.
 
 // These are tests: a panic in one, or in a helper of one, fails that
@@ -17,11 +19,11 @@ use std::{
 };
 
 use kernel::Timestamp;
-use platform::database::{MIGRATION_LOCK, PgTimestamp, migrate};
+use platform::database::{MIGRATION_LOCK, MigrationError, PgTimestamp, migrate};
 use sqlx::{
     PgConnection, PgPool, Row as _, SqlSafeStr as _,
     migrate::{Migrate as _, MigrateError, Migration, MigrationType, Migrator},
-    postgres::PgPoolOptions,
+    postgres::{PgConnectOptions, PgPoolOptions},
 };
 use tracing::instrument::WithSubscriber as _;
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -368,7 +370,13 @@ mod postgres {
             .connect_lazy_with((*pool.connect_options()).clone());
         let failed = migrate(&server, &[&migrator("SELECT 1 / 0")]).await;
         assert!(
-            matches!(failed, Err(MigrateError::ExecuteMigration(_, 1))),
+            matches!(
+                failed,
+                Err(MigrationError::Migrate(MigrateError::ExecuteMigration(
+                    _,
+                    1
+                )))
+            ),
             "{failed:?}"
         );
 
@@ -383,5 +391,199 @@ mod postgres {
         }
         // Only now: closing its connections frees their locks.
         server.close().await;
+    }
+
+    /// The two `int4` values that `pg_locks` shows `MIGRATION_LOCK` with,
+    /// as its `classid` and `objid`. A lock taken with these two as its
+    /// keys shows them too, with `objsubid` 2 where `MIGRATION_LOCK` has 1,
+    /// and does not block it.
+    const CLASSID: i32 = 1_650_814_580;
+    const OBJID: i32 = 1_869_441_383;
+
+    /// The pid of `connection`'s session.
+    async fn pid(connection: &mut PgConnection) -> i32 {
+        sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(connection)
+            .await
+            .expect("Postgres names the session")
+    }
+
+    /// Takes `MIGRATION_LOCK` in `connection`'s session, as another process
+    /// that migrates does, and keeps it.
+    async fn hold_migration_lock(connection: &mut PgConnection) {
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(MIGRATION_LOCK)
+            .execute(connection)
+            .await
+            .expect("the lock is free");
+    }
+
+    /// A pool of one connection to the test's database, whose sessions set
+    /// `settings`, each as `-c <setting>=<value>` in a URL's `options`.
+    fn sessions_that_set(pool: &PgPool, settings: &[(&str, &str)]) -> PgPool {
+        PgPoolOptions::new().max_connections(1).connect_lazy_with(
+            (*pool.connect_options())
+                .clone()
+                .options(settings.iter().copied()),
+        )
+    }
+
+    /// A pool of one connection to the test's database, through
+    /// `DATABASE_URL` with `query` added to its query string, such as
+    /// `options=-c%20lock_timeout%3D5min`, which sets `lock_timeout` in each
+    /// of its sessions.
+    fn through_database_url(pool: &PgPool, query: &str) -> PgPool {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+        let separator = if url.contains('?') { '&' } else { '?' };
+        let options = format!("{url}{separator}{query}")
+            .parse::<PgConnectOptions>()
+            .expect("a database URL")
+            .database(
+                pool.connect_options()
+                    .get_database()
+                    .expect("the test's database"),
+            );
+        PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(options)
+    }
+
+    /// How long `migrate` takes on `pool` while another session holds
+    /// `MIGRATION_LOCK`, and the error that it gives up with.
+    async fn give_up_waiting(pool: &PgPool) -> (Duration, String) {
+        let started = Instant::now();
+        let migrated = tokio::time::timeout(
+            Duration::from_secs(20),
+            migrate(pool, &[&migrator("CREATE TABLE migrated (x int)")]),
+        )
+        .await
+        .expect("it stops waiting once its session's timeout has passed");
+        let waited = started.elapsed();
+        let error = migrated.expect_err("another session holds the lock");
+        (waited, error.to_string())
+    }
+
+    /// The pids that `message` names, each as `pid <n>`.
+    fn pids_named(message: &str) -> Vec<i32> {
+        message
+            .match_indices("pid ")
+            .filter_map(|(at, word)| {
+                let digits: String = message[at + word.len()..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                digits.parse().ok()
+            })
+            .collect()
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_process_that_waits_longer_than_its_lock_timeout_gives_up_naming_the_holder(
+        pool: PgPool,
+    ) {
+        // Another process migrates, and stays: it holds the lock, and its
+        // session goes on. A third session holds the lock on the two `int4`
+        // keys that `pg_locks` shows in the same columns, which blocks no
+        // one that migrates.
+        let mut holder = pool.acquire().await.unwrap();
+        hold_migration_lock(&mut holder).await;
+        let mut lookalike = pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock($1, $2)")
+            .bind(CLASSID)
+            .bind(OBJID)
+            .execute(&mut *lookalike)
+            .await
+            .unwrap();
+
+        // Its session sets `lock_timeout` through the URL's `options`, as a
+        // deployment can.
+        let waiting = through_database_url(&pool, "options=-c%20lock_timeout%3D1s");
+        let (waited, error) = give_up_waiting(&waiting).await;
+
+        assert!(
+            (Duration::from_secs(1)..Duration::from_secs(5)).contains(&waited),
+            "it gave up after {waited:?}: {error}"
+        );
+        assert!(error.contains("lock_timeout"), "{error}");
+        assert_eq!(pids_named(&error), [pid(&mut holder).await], "{error}");
+        // It closed its connection, as on any other error, and migrated
+        // nothing.
+        assert_eq!(waiting.size(), 0, "its connection is still open");
+        assert_eq!(table(&mut holder, "migrated").await, None);
+        // Once the others let go, no lock is held: it took none.
+        for connection in [&mut holder, &mut lookalike] {
+            sqlx::query("SELECT pg_advisory_unlock_all()")
+                .execute(&mut **connection)
+                .await
+                .unwrap();
+        }
+        assert_eq!(advisory_locks(&mut holder).await, 0, "a lock is still held");
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_process_that_waits_longer_than_its_statement_timeout_gives_up_naming_the_holder(
+        pool: PgPool,
+    ) {
+        let mut holder = pool.acquire().await.unwrap();
+        hold_migration_lock(&mut holder).await;
+
+        let waiting = sessions_that_set(&pool, &[("statement_timeout", "1s")]);
+        let (waited, error) = give_up_waiting(&waiting).await;
+
+        assert!(
+            (Duration::from_secs(1)..Duration::from_secs(5)).contains(&waited),
+            "it gave up after {waited:?}: {error}"
+        );
+        assert!(error.contains("statement_timeout"), "{error}");
+        assert_eq!(pids_named(&error), [pid(&mut holder).await], "{error}");
+        assert_eq!(waiting.size(), 0, "its connection is still open");
+        sqlx::query("SELECT pg_advisory_unlock_all()")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        assert_eq!(advisory_locks(&mut holder).await, 0, "a lock is still held");
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn with_both_timeouts_set_the_smaller_one_ends_the_wait(pool: PgPool) {
+        let mut holder = pool.acquire().await.unwrap();
+        hold_migration_lock(&mut holder).await;
+
+        // The settings, and the one that ends the wait, after 1 s. A
+        // timeout of 0 is no timeout: the other one ends the wait.
+        let cases = [
+            (
+                [("lock_timeout", "1s"), ("statement_timeout", "4s")],
+                "lock_timeout",
+            ),
+            (
+                [("lock_timeout", "4s"), ("statement_timeout", "1s")],
+                "statement_timeout",
+            ),
+            (
+                [("lock_timeout", "0"), ("statement_timeout", "1s")],
+                "statement_timeout",
+            ),
+        ];
+        for (settings, ends) in cases {
+            let other = if ends == "lock_timeout" {
+                "statement_timeout"
+            } else {
+                "lock_timeout"
+            };
+            let (waited, error) = give_up_waiting(&sessions_that_set(&pool, &settings)).await;
+
+            assert!(
+                (Duration::from_secs(1)..Duration::from_secs(4)).contains(&waited),
+                "{settings:?}: it gave up after {waited:?}: {error}"
+            );
+            assert!(
+                error.contains(ends) && !error.contains(other),
+                "{settings:?}: {error}"
+            );
+        }
     }
 }

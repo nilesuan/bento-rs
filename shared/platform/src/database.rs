@@ -14,6 +14,7 @@ use sqlx::{
     types::Uuid,
 };
 use time::{OffsetDateTime, macros::format_description};
+use tokio::time::Instant;
 
 /// A module's database, as its Postgres adapters see it: a writer, and a
 /// reader that may lag behind it.
@@ -70,13 +71,55 @@ pub fn pool(url: &str, max_connections: NonZeroU32) -> Result<PgPool, sqlx::Erro
 /// that processes that migrate at once take turns ([`migrate`]). Its key is
 /// `bentomig` in ASCII, above every key of sqlx's own lock, `0x3d32ad9e`
 /// times a CRC-32 of the database's name, so the two never collide.
-/// `pg_locks` shows it as the advisory lock whose `classid` is 1650814580
-/// and `objid` 1869441383.
+/// `pg_locks` shows it as the advisory lock whose `classid` is 1650814580,
+/// `objid` 1869441383 and `objsubid` 1, `granted` to the session that holds
+/// it. A lock on the two `int4` keys 1650814580 and 1869441383 shows the
+/// same `classid` and `objid`, with `objsubid` 2, and blocks no process
+/// that migrates; a session that waits for this lock within a statement
+/// shows it with `granted` false. [`MIGRATION_LOCK_HOLDERS`] names the
+/// session that holds it.
 pub const MIGRATION_LOCK: i64 = i64::from_be_bytes(*b"bentomig");
 
 /// How long a process that waits for [`MIGRATION_LOCK`] waits between two
 /// tries.
 const MIGRATION_LOCK_RETRY: Duration = Duration::from_millis(100);
+
+/// The sessions that hold [`MIGRATION_LOCK`] in the current database:
+/// RB-01's query, which names the process that a waiting one waits for.
+/// Postgres shows another role's `backend_start` as null, unless the login
+/// may read all statistics (`pg_read_all_stats`).
+const MIGRATION_LOCK_HOLDERS: &str = "SELECT a.pid, a.application_name, a.backend_start \
+     FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
+     WHERE l.locktype = 'advisory' AND l.classid = 1650814580 AND l.objid = 1869441383 \
+     AND l.objsubid = 1 AND l.granted AND a.datname = current_database()";
+
+/// Why [`migrate`] failed.
+#[derive(Debug, thiserror::Error)]
+pub enum MigrationError {
+    /// sqlx's migrator, or the database, failed.
+    #[error(transparent)]
+    Migrate(#[from] MigrateError),
+    /// Another process held [`MIGRATION_LOCK`] for `timeout`, the session's
+    /// `setting`: the smaller of its `lock_timeout` and `statement_timeout`
+    /// that is not 0. So this one gave up, as a statement that waited for
+    /// the lock would have. `holders` names the sessions that held it then,
+    /// as [`MIGRATION_LOCK_HOLDERS`] does, or says why it could not.
+    #[error(
+        "waited {timeout:?}, the session's {setting}, for another process to finish migrating \
+         this database; {holders}"
+    )]
+    LockTimeout {
+        setting: &'static str,
+        timeout: Duration,
+        holders: String,
+    },
+}
+
+impl From<sqlx::Error> for MigrationError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Migrate(error.into())
+    }
+}
 
 /// Applies each module's pending migrations, in the order given.
 ///
@@ -98,13 +141,19 @@ const MIGRATION_LOCK_RETRY: Duration = Duration::from_millis(100);
 /// of a release before this lock, which still waits for it within a
 /// statement, can hold it then.
 ///
+/// The wait ends where a statement's wait for the lock would: where the
+/// session sets `lock_timeout` or `statement_timeout`, the process gives up
+/// once the smaller that is not 0 has passed since its first try, with
+/// [`MigrationError::LockTimeout`], which names the session that holds the
+/// lock. With neither set, the default, it waits until the lock is free.
+///
 /// On an error, the connection is closed rather than returned to the pool:
 /// sqlx keeps its own lock when a migration fails, and Postgres frees a
 /// session's locks only when the session ends.
 ///
 /// Await it rather than spawn it: the compiler cannot show that its future
 /// is `Send`, as for any `Migrator::run` on a connection.
-pub async fn migrate(pool: &PgPool, migrators: &[&Migrator]) -> Result<(), MigrateError> {
+pub async fn migrate(pool: &PgPool, migrators: &[&Migrator]) -> Result<(), MigrationError> {
     let mut connection = pool.acquire().await?;
     let migrated = migrate_in_turn(&mut connection, migrators).await;
     if migrated.is_err() {
@@ -119,7 +168,7 @@ pub async fn migrate(pool: &PgPool, migrators: &[&Migrator]) -> Result<(), Migra
 async fn migrate_in_turn(
     connection: &mut PgConnection,
     migrators: &[&Migrator],
-) -> Result<(), MigrateError> {
+) -> Result<(), MigrationError> {
     take_migration_lock(connection).await?;
     for migrator in migrators {
         migrator.run(&mut *connection).await?;
@@ -131,21 +180,116 @@ async fn migrate_in_turn(
     Ok(())
 }
 
-/// Takes [`MIGRATION_LOCK`] on `connection`, trying it until it is free.
-async fn take_migration_lock(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+/// Takes [`MIGRATION_LOCK`] on `connection`, trying it until it is free,
+/// or until the session's [`LockWaitLimit`] has passed since the first try.
+async fn take_migration_lock(connection: &mut PgConnection) -> Result<(), MigrationError> {
+    let limit = LockWaitLimit::of(connection).await?;
+    let first_try = Instant::now();
     let mut waiting = false;
     while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
         .bind(MIGRATION_LOCK)
         .fetch_one(&mut *connection)
         .await?
     {
+        let mut pause = MIGRATION_LOCK_RETRY;
+        if let Some(LockWaitLimit { setting, timeout }) = limit {
+            let waited = first_try.elapsed();
+            if waited >= timeout {
+                return Err(MigrationError::LockTimeout {
+                    setting,
+                    timeout,
+                    holders: migration_lock_holders(connection).await,
+                });
+            }
+            pause = pause.min(timeout.saturating_sub(waited));
+        }
         if !waiting {
             tracing::info!("another process is migrating this database; waiting for it to finish");
             waiting = true;
         }
-        tokio::time::sleep(MIGRATION_LOCK_RETRY).await;
+        tokio::time::sleep(pause).await;
     }
     Ok(())
+}
+
+/// How long a session lets a statement wait for a lock: the smaller of its
+/// `lock_timeout` and `statement_timeout`, each of which 0 turns off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LockWaitLimit {
+    /// `lock_timeout` or `statement_timeout`.
+    setting: &'static str,
+    timeout: Duration,
+}
+
+impl LockWaitLimit {
+    /// The session's limit, from its settings.
+    async fn of(connection: &mut PgConnection) -> Result<Option<Self>, sqlx::Error> {
+        let (lock_timeout, statement_timeout) = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT \
+             (EXTRACT(EPOCH FROM current_setting('lock_timeout')::interval) * 1000)::bigint, \
+             (EXTRACT(EPOCH FROM current_setting('statement_timeout')::interval) * 1000)::bigint",
+        )
+        .fetch_one(connection)
+        .await?;
+        Ok(Self::from_millis(lock_timeout, statement_timeout))
+    }
+
+    /// The limit that `lock_timeout` and `statement_timeout`, in
+    /// milliseconds, set: the smaller that is above 0, `lock_timeout` when
+    /// they are equal. `None` when neither is, as by default.
+    fn from_millis(lock_timeout: i64, statement_timeout: i64) -> Option<Self> {
+        [
+            ("lock_timeout", lock_timeout),
+            ("statement_timeout", statement_timeout),
+        ]
+        .into_iter()
+        .filter_map(|(setting, millis)| {
+            let millis = u64::try_from(millis).ok().filter(|&millis| millis > 0)?;
+            Some(Self {
+                setting,
+                timeout: Duration::from_millis(millis),
+            })
+        })
+        .min_by_key(|limit| limit.timeout)
+    }
+}
+
+/// The sessions that hold [`MIGRATION_LOCK`], as [`MIGRATION_LOCK_HOLDERS`]
+/// names them, for an error: each one's pid, `application_name` and
+/// `backend_start`. If they cannot be read, why.
+async fn migration_lock_holders(connection: &mut PgConnection) -> String {
+    let holders =
+        sqlx::query_as::<_, (i32, Option<String>, Option<PgTimestamp>)>(MIGRATION_LOCK_HOLDERS)
+            .fetch_all(connection)
+            .await;
+    let holders = match holders {
+        Ok(holders) => holders,
+        Err(error) => {
+            return format!(
+                "the session that holds the migrations' lock could not be read: {error}"
+            );
+        }
+    };
+    let named: Vec<String> = holders
+        .into_iter()
+        .map(|(pid, application_name, backend_start)| {
+            let backend_start = backend_start.map_or_else(
+                || "unknown".to_owned(),
+                |at| Timestamp::from(at).to_string(),
+            );
+            // Quoted, so that an empty name shows, and a newline in one
+            // cannot start a line of its own.
+            let application_name = application_name.unwrap_or_default();
+            format!(
+                "pid {pid} (application_name {application_name:?}, backend_start {backend_start})"
+            )
+        })
+        .collect();
+    match named.as_slice() {
+        [] => "no session holds the migrations' lock now".to_owned(),
+        [holder] => format!("{holder} holds the migrations' lock"),
+        holders => format!("{} hold the migrations' lock", holders.join(" and ")),
+    }
 }
 
 /// A cheap round trip, used by the readiness probe.
@@ -524,6 +668,61 @@ mod tests {
             sql(&PageRequest::before(cursor, 5).unwrap(), true),
             "SELECT * FROM orders WHERE customer_id = $1 AND (placed_at, id) > ($2, $3) \
              ORDER BY placed_at ASC, id ASC LIMIT $4"
+        );
+    }
+
+    #[test]
+    fn the_wait_for_the_migration_lock_ends_at_the_smaller_timeout_that_is_set() {
+        let limit = |setting, millis| {
+            Some(LockWaitLimit {
+                setting,
+                timeout: Duration::from_millis(millis),
+            })
+        };
+
+        // 0 turns a timeout off, as it does in Postgres.
+        assert_eq!(LockWaitLimit::from_millis(0, 0), None);
+        assert_eq!(
+            LockWaitLimit::from_millis(5_000, 0),
+            limit("lock_timeout", 5_000)
+        );
+        assert_eq!(
+            LockWaitLimit::from_millis(0, 1_500),
+            limit("statement_timeout", 1_500)
+        );
+        assert_eq!(
+            LockWaitLimit::from_millis(5_000, 1_500),
+            limit("statement_timeout", 1_500)
+        );
+        assert_eq!(
+            LockWaitLimit::from_millis(1_500, 5_000),
+            limit("lock_timeout", 1_500)
+        );
+        assert_eq!(
+            LockWaitLimit::from_millis(2_000, 2_000),
+            limit("lock_timeout", 2_000)
+        );
+        // Postgres refuses a negative timeout; were one read, it would set
+        // no limit.
+        assert_eq!(
+            LockWaitLimit::from_millis(-1, 2_000),
+            limit("statement_timeout", 2_000)
+        );
+    }
+
+    #[test]
+    fn the_migration_locks_holders_are_read_as_pg_locks_shows_the_lock() {
+        // A `bigint` key's high half is the `classid`, its low half the
+        // `objid`, and `objsubid` is 1; two `int4` keys show as `objsubid` 2.
+        let classid = MIGRATION_LOCK >> 32;
+        let objid = MIGRATION_LOCK & 0xffff_ffff;
+
+        assert_eq!((classid, objid), (1_650_814_580, 1_869_441_383));
+        assert!(
+            MIGRATION_LOCK_HOLDERS.contains(&format!(
+                "l.classid = {classid} AND l.objid = {objid} AND l.objsubid = 1 AND l.granted"
+            )),
+            "{MIGRATION_LOCK_HOLDERS}"
         );
     }
 }
