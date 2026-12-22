@@ -9,7 +9,7 @@ This guide gives the rules, the steps for common changes, and how to release the
 
 ## How migrations run
 
-- Each module's migrations are SQL files in `modules/<module>/infrastructure/migrations/`, named `<UTC timestamp>_<description>.sql`. Make the name with `date -u +%Y%m%d%H%M%S`. A module changes only its own schema, and names every table `<module>.<table>` ([AGENTS.md](../../AGENTS.md), rule 4).
+- Each module's migrations are SQL files in `modules/<module>/infrastructure/migrations/`, named `<UTC timestamp>_<description>.sql`. Make the name with `date -u +%Y%m%d%H%M%S`. A module changes only its own schema ([AGENTS.md](../../AGENTS.md), rule 4). It names every table `<module>.<table>`, and everything else it creates `<module>.<name>`, such as a function, a type, a sequence or a view: without a schema, Postgres puts it in `public` by default, which every module on the database shares. The body of a function, a procedure or a `DO` block names no other module's schema ([ADR 0088](../adr/0088-keep-what-a-migration-creates-in-its-modules-schema.md)).
 - They are embedded in the binary. Each module keeps its history in `<module>._sqlx_migrations`.
 - They run with `bento migrate`, or at each start while `DATABASE_RUN_MIGRATIONS=true`, the default, in the order of `migrations()` in [`server/src/modules.rs`](../../server/src/modules.rs).
 - Processes that migrate a database at once take turns. Each tries an advisory lock of the server's own, `MIGRATION_LOCK` in [`platform::database`](../../shared/platform/src/database.rs), every 100 ms until it is free, and logs "another process is migrating this database; waiting for it to finish" once each time it waits. It never waits within a statement, which would keep a snapshot that an index built `CONCURRENTLY` waits to end, so it cannot deadlock with a process that builds one ([KI-26](../product/known-issues.md#ki-26-migrating-in-more-than-one-process-at-once)). While it holds the lock, it applies a module's migrations, under sqlx's own lock too.
@@ -128,7 +128,8 @@ To roll back, run the previous release with `DATABASE_RUN_MIGRATIONS=false`: the
 - an `UPDATE` or `DELETE` of an existing table, inside a `WITH` statement too;
 - a `NOT NULL` column added without a default, or with `DEFAULT NULL`;
 - a column that rewrites the table, or is checked against every row;
-- a table outside the module's schema;
+- a table, function, procedure, type, domain, sequence or view outside the module's schema, but a temporary one;
+- a name in another module's schema, in a statement or in the body of a function, a procedure or a `DO` block;
 - a new table whose primary key is not made of UUIDs, or that has none.
 
 `cargo xtask migrations --all` checks every migration against the rules, without git. CI runs the check in its Migrations job, and a test in `xtask/tests/migrations.rs` runs it on every migration.
@@ -144,4 +145,4 @@ ALTER TABLE users.users DROP COLUMN legacy_name;
 
 Reviewers read these reasons. Some rules take no reason, because following them always costs little: the lock timeout, a single statement without a transaction, `CONCURRENTLY` outside a transaction, `VALIDATE` in its own migration, and the module's own schema.
 
-The check reads statements, not data. It cannot see inside functions, and it does not know how large a table is. It accepts any `-- safe:` reason as written, without checking it, and it cannot tell whether the running release writes rows that a new constraint accepts. Review still decides whether a migration is safe to run.
+The check reads statements, not data. In the body of a function, a procedure or a `DO` block, it reads only the names, for another module's schema: not what the body does, nor a name in a string or built at run time. It does not know how large a table is. It accepts any `-- safe:` reason as written, without checking it, and it cannot tell whether the running release writes rows that a new constraint accepts. Review still decides whether a migration is safe to run.
