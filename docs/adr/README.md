@@ -96,4 +96,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0073](0073-pin-dtolnay-rust-toolchain-by-commit-in-every-job.md) | Pin `dtolnay/rust-toolchain` by a commit of its master branch, in every job | accepted |
 | [0075](0075-check-that-workflows-pin-what-they-run.md) | Check in `cargo test` that the workflows pin what they run | accepted |
 | [0076](0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md) | Leave GraphiQL and introspection off unless set, and pin GraphiQL's scripts | accepted |
-| [0078](0078-describe-the-rest-api-with-a-generated-openapi-document.md) | Describe the REST API with a generated OpenAPI document, committed as `server/openapi.json` and served at `/api/openapi.json` | accepted |
+| [0078](0078-describe-the-rest-api-with-a-generated-openapi-document.md) | Describe the REST API with a generated OpenAPI document, committed as `server/openapi.json` and served at `/api/openapi.json` when `APP_OPENAPI` is on | accepted |

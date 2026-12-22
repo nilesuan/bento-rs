@@ -38,13 +38,14 @@ pub const CLIENT_IP_HEADER: &str = "x-forwarded-for";
 pub const MAX_UPLOAD_BYTES: usize = 128 * 1024;
 
 /// The settings of the router that `Settings` does not hold. By default,
-/// those of a deployment that sets none of them: no CORS, no GraphiQL and
-/// no introspection.
+/// those of a deployment that sets none of them: no CORS, no GraphiQL, no
+/// introspection and no OpenAPI document.
 #[derive(Debug, Default)]
 struct Http {
     cors_allowed_origins: Vec<HeaderValue>,
     graphiql: bool,
     introspection: bool,
+    openapi: bool,
 }
 
 /// The app, driven in-process through `tower::ServiceExt::oneshot`.
@@ -193,6 +194,17 @@ impl TestApp {
         Self::build(&Settings::for_tests(), http).await
     }
 
+    /// The app, serving the REST API's OpenAPI document (`APP_OPENAPI`).
+    /// Every other test app has it off, as a deployment that does not set
+    /// it.
+    pub async fn with_openapi() -> Self {
+        let http = Http {
+            openapi: true,
+            ..Http::default()
+        };
+        Self::build(&Settings::for_tests(), http).await
+    }
+
     /// The app, with explicit timeout and CORS settings.
     pub async fn with_request_timeout_and_cors(
         request_timeout: Duration,
@@ -243,6 +255,7 @@ impl TestApp {
             cors_allowed_origins: http.cors_allowed_origins,
             graphiql: http.graphiql,
             introspection: http.introspection,
+            openapi: http.openapi,
         }
         .router();
         Self {

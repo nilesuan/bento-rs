@@ -60,6 +60,10 @@ pub struct App {
     /// Whether GraphQL answers introspection and suggests names in its
     /// errors (`APP_GRAPHQL_INTROSPECTION`): see [`build_schema`].
     pub introspection: bool,
+    /// Whether `GET /api/openapi.json` serves the REST API's OpenAPI
+    /// document (`APP_OPENAPI`). Off, it answers 404
+    /// `request.unknown_route`, as a path no route has.
+    pub openapi: bool,
 }
 
 impl App {
@@ -67,7 +71,7 @@ impl App {
     ///
     /// - every module's REST routes under `/api/v1/...`
     /// - `GET /api/openapi.json`, their OpenAPI document ([`openapi`]), to
-    ///   anyone
+    ///   anyone, only with `openapi` on
     /// - `POST /graphql` (queries and mutations), and `GET /graphql`
     ///   (GraphiQL, [`graphiql::page`]) only with `graphiql` on
     /// - `GET /health/live` and `GET /health/ready` (probes)
@@ -100,50 +104,53 @@ impl App {
         };
 
         // The REST routes and their document, from the same routers.
-        let (rest, document) =
+        let (mut rest, document) =
             openapi::rest(&self.modules, self.max_upload_bytes).split_for_parts();
-        let document = Bytes::from(openapi_json(&openapi::finish(document)));
+        // Off, the path is one that no route has.
+        if self.openapi {
+            let document = Bytes::from(openapi_json(&openapi::finish(document)));
+            rest = rest.route(
+                OPENAPI_PATH,
+                get(move || async move { openapi::serve(document) }),
+            );
+        }
 
-        rest.route(
-            OPENAPI_PATH,
-            get(move || async move { openapi::serve(document) }),
-        )
-        .route("/graphql", graphql_route.with_state(schema))
-        .merge(self.health.router())
-        .fallback(unknown_route)
-        // After every route: it applies to the routes there are.
-        .method_not_allowed_fallback(method_not_allowed)
-        // Every route, but the upload route, which sets its own limit
-        // closer to its handler, where it applies instead.
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(
-            Auth {
-                authenticate: self.modules.identity.authenticate.clone(),
-                client_ip: self.client_ip,
-            },
-            auth::resolve_actor,
-        ))
-        .layer(
-            ServiceBuilder::new()
-                .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
-                // Right after the id is set, so every response carries it, even a 503
-                // produced by the timeout below.
-                .layer(PropagateRequestIdLayer::x_request_id())
-                .layer(observability::trace())
-                // Outside the timeout, so that its 503s are measured too.
-                .layer(middleware::from_fn_with_state(
-                    HttpMetrics::new(&global::meter(env!("CARGO_PKG_NAME"))),
-                    observability::observe,
-                ))
-                // Outside the timeout and the caller's resolution: a
-                // preflight needs neither, and every answer, a 503 or a
-                // refused token included, tells the browser it may read it.
-                .option_layer(cors)
-                .layer(middleware::from_fn_with_state(
-                    self.request_timeout,
-                    time_out,
-                )),
-        )
+        rest.route("/graphql", graphql_route.with_state(schema))
+            .merge(self.health.router())
+            .fallback(unknown_route)
+            // After every route: it applies to the routes there are.
+            .method_not_allowed_fallback(method_not_allowed)
+            // Every route, but the upload route, which sets its own limit
+            // closer to its handler, where it applies instead.
+            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+            .layer(middleware::from_fn_with_state(
+                Auth {
+                    authenticate: self.modules.identity.authenticate.clone(),
+                    client_ip: self.client_ip,
+                },
+                auth::resolve_actor,
+            ))
+            .layer(
+                ServiceBuilder::new()
+                    .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+                    // Right after the id is set, so every response carries it, even a 503
+                    // produced by the timeout below.
+                    .layer(PropagateRequestIdLayer::x_request_id())
+                    .layer(observability::trace())
+                    // Outside the timeout, so that its 503s are measured too.
+                    .layer(middleware::from_fn_with_state(
+                        HttpMetrics::new(&global::meter(env!("CARGO_PKG_NAME"))),
+                        observability::observe,
+                    ))
+                    // Outside the timeout and the caller's resolution: a
+                    // preflight needs neither, and every answer, a 503 or a
+                    // refused token included, tells the browser it may read it.
+                    .option_layer(cors)
+                    .layer(middleware::from_fn_with_state(
+                        self.request_timeout,
+                        time_out,
+                    )),
+            )
     }
 }
 

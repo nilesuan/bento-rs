@@ -64,7 +64,7 @@ struct UploadParams {
     tag = "files",
     params(UploadParams),
     request_body(
-        content = Vec<u8>,
+        content = inline(Bytes),
         content_type = "*/*",
         description = "The file's content: its `Content-Type` is the file's media type."
     ),
@@ -173,7 +173,7 @@ async fn get_file(
         status = OK,
         description = "The content, in the file's media type.",
         content_type = "*/*",
-        body = Vec<u8>,
+        body = inline(Bytes),
         headers(("Content-Disposition" = String, description = "`attachment`, with the file's name."))
     ))
 )]

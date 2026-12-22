@@ -88,11 +88,24 @@ async fn openapi_document_matches_the_committed_snapshot() {
     );
 }
 
-/// Anyone may read the document, as anyone may read GraphQL's schema: it
-/// describes the routes, and grants nothing.
+/// A deployment that does not set `APP_OPENAPI` serves no document, as it
+/// answers no introspection: the path is one that no route has.
 #[tokio::test]
-async fn the_openapi_document_is_served_to_anyone() {
+async fn a_deployment_that_does_not_turn_it_on_serves_no_openapi_document() {
     let app = TestApp::in_memory().await;
+
+    let response = app.get("/api/openapi.json").await;
+
+    assert_eq!(response.status, StatusCode::NOT_FOUND, "{response:?}");
+    assert_eq!(response.body["code"], "request.unknown_route");
+}
+
+/// With `APP_OPENAPI=true`, anyone may read the document, as anyone may
+/// read GraphQL's schema with introspection on: it describes the routes,
+/// and grants nothing.
+#[tokio::test]
+async fn the_openapi_document_is_served_to_anyone_once_turned_on() {
+    let app = TestApp::with_openapi().await;
 
     let response = app
         .send_raw(Method::GET, "/api/openapi.json", Default::default(), &[])
