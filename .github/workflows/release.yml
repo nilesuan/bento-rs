@@ -47,12 +47,14 @@ jobs:
       # To read the history, and compare the commit with the default branch.
       contents: read
     steps:
-      # Only a version tag's run publishes, as the release environment
-      # allows: a tag whose name starts with `v` and holds no `/`. Any other
-      # run stops here, before it reads or builds anything (ADR 0057).
+      # Only a version tag's run publishes: a tag whose name starts with `v`,
+      # has at least one character after it, and holds no `/`. The release
+      # environment allows each such tag, and `v` alone, which names no
+      # version. Any other run stops here, before it reads or builds
+      # anything (ADR 0057).
       - name: Check that a version tag runs this
         run: |
-          if [ "$GITHUB_REF_TYPE" != tag ] || [[ "$GITHUB_REF_NAME" != v* ]] || [[ "$GITHUB_REF_NAME" == */* ]]; then
+          if [ "$GITHUB_REF_TYPE" != tag ] || [[ "$GITHUB_REF_NAME" != v?* ]] || [[ "$GITHUB_REF_NAME" == */* ]]; then
             echo "::error::$GITHUB_REF is not a version tag: only a run on a tag such as v0.1.0 publishes an image. Run it on one: gh workflow run release.yml --ref v0.1.0"
             exit 1
           fi
