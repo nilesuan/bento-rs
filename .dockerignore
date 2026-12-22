@@ -5,3 +5,6 @@ target
 rust-toolchain.toml
 # Configuration for the development services of docker-compose.yml.
 docker
+# A private signing key, which `cosign generate-key-pair` writes where it runs:
+# never sent to a build.
+**/cosign.key

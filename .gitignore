@@ -8,3 +8,5 @@
 # What cargo-mutants reads and writes in a run of docs/testing.md's command.
 /mutants.diff
 /mutants.out*
+# A private signing key, which `cosign generate-key-pair` writes where it runs.
+cosign.key
