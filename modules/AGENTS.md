@@ -33,20 +33,20 @@ Walkthrough with code: [docs/guides/add-a-use-case.md](../docs/guides/add-a-use-
 
 ## Change the database schema
 
-A migration runs while the previous release is still serving, and that release must keep working: during the rollout, and after a rollback. The reasons, and the steps for each common change, are in [docs/guides/change-the-database-schema.md](../docs/guides/change-the-database-schema.md).
+A migration runs while the previous release is still serving, and that release must keep working: during the rollout, and after a rollback. The reasons, the steps for each common change, and how to release them are in [docs/guides/change-the-database-schema.md](../docs/guides/change-the-database-schema.md).
 
-1. **Add a migration**, never edit one that is on `main`: `modules/<module>/infrastructure/migrations/<date -u +%Y%m%d%H%M%S>_<description>.sql`. It changes only its module's schema, and names tables `<module>.<table>`. A new table's key is `id UUID PRIMARY KEY`, or the pair of ids it links (rule 16).
-2. **Expand now, contract later.** Add tables, nullable columns, columns with a constant default, indexes, and constraints `NOT VALID`. Dropping, renaming, retyping or `SET NOT NULL` on what the previous release uses is a later pull request's migration. That migration ships only after the release whose code stopped using the old shape runs everywhere. A rename is a new column that the code writes alongside the old one, never `RENAME`.
-3. **Lock with a timeout.** A migration that changes an existing table, or adds a foreign key that references one, starts with `SET LOCAL lock_timeout = '5s';`. Never a plain `SET`, and never `0` or a `RESET` before the change. The timeout bounds how long queries wait behind the migration; it does not stop them waiting. The exception is step 4's migration, which holds one concurrent index statement and needs no timeout.
-4. **Index concurrently.** On an existing table: `CREATE INDEX CONCURRENTLY`, without `IF NOT EXISTS`, alone in a migration whose very first line is `-- no-transaction`. Such a migration holds exactly one statement.
-5. **Validate later.** Add a `CHECK` or foreign key to an existing table `NOT VALID`, and `VALIDATE CONSTRAINT` in a later migration. `NOT VALID` still checks new writes, so the running release must already write only rows that pass: if it does not, ship that code first.
+1. **Add a migration**, never edit one that is on `main`: `modules/<module>/infrastructure/migrations/<date -u +%Y%m%d%H%M%S>_<description>.sql`, in its module's schema only (`<module>.<table>`), with keys made of UUIDs (rule 16).
+2. **Expand now, contract later.** Add tables, nullable columns, columns with a constant default, indexes, and constraints `NOT VALID`. Drop, rename, retype or `SET NOT NULL` what the previous release uses only in a later release, once the one that stopped using it runs everywhere. A rename is a new column, never `RENAME`.
+3. **Lock with a timeout.** A migration that changes an existing table, or adds a foreign key that references one, starts with `SET LOCAL lock_timeout = '5s';`: never a plain `SET`, and never `0` or a `RESET` before the change. Step 4's migration needs none.
+4. **Index concurrently.** On an existing table: `CREATE INDEX CONCURRENTLY`, without `IF NOT EXISTS`, the one statement of a migration whose very first line is `-- no-transaction`.
+5. **Validate later.** Add a `CHECK` or foreign key to an existing table `NOT VALID`, and `VALIDATE CONSTRAINT` in a later migration. `NOT VALID` still checks new writes, so the running release must already write only rows that pass.
 6. **Change many rows from a job**, in batches, never with an `UPDATE` or `DELETE` in a migration.
-7. **Run `cargo xtask migrations`**, and fix what it reports. A `-- safe: <reason>` comment above a statement overrides a rule. Write one only with a reason that the person you work for has confirmed, such as which release stopped using a column, and never just to pass the check.
-8. **Deploying.** In deployment configuration that you write, run `bento migrate` as its own step before the rollout, and run the instances with `DATABASE_RUN_MIGRATIONS=false`. Never write a down migration, or undo one by hand: roll back the code, and fix the schema forward with a new migration.
+7. **Run `cargo xtask migrations`**, and fix what it reports. Write a `-- safe: <reason>` comment, which overrides a rule, only with a reason that the person you work for has confirmed, never just to pass the check.
+8. **Deploying.** In deployment configuration that you write, run `bento migrate` as its own step before the rollout, and instances with `DATABASE_RUN_MIGRATIONS=false`. Never write a down migration, or undo one by hand: roll back the code, and fix forward.
 
 ## Page a list
 
-A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::Page<T>`, read by keyset, never by offset or page number ([ADR 0018](../docs/adr/0018-keyset-pagination.md)). The Postgres adapter ends its `QueryBuilder` with `platform::database::push_page`; the in-memory one uses `page.read(items, sort_key)`, with the same `sort_key`. REST returns `Json(PageDto::new(page))`, GraphQL `web::connection(page)`. The use case asks about each item on the page with `authorize_each`, so that a list hides what a read hides. Copy the contract checks from the users module, and index the filter, then the time, then the id. The details are in [docs/conventions.md](../docs/conventions.md#lists).
+A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::Page<T>`, read by keyset, never by offset or page number ([ADR 0018](../docs/adr/0018-keyset-pagination.md)). The use case asks about each item on the page with `authorize_each`, so that a list hides what a read hides. How each layer pages, and what to index, is in [docs/conventions.md](../docs/conventions.md#lists); the contract checks to copy, in [testing](../docs/testing.md#writing-tests).
 
 ## Add an action or a policy
 
@@ -64,12 +64,7 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 
 ## Run work in the background
 
-1. **Declare the kind of job** in the module's `domain/src/jobs.rs`, and add it to `JOBS`: `pub const SEND_RECEIPT: JobKind = JobKind::new("orders:SendReceipt");` (10 tries and a 60-second timeout unless `.with_max_attempts(n)` or `.with_timeout(d)` say otherwise). A module's first job also needs `pub mod jobs;` in `domain/src/lib.rs`, and its `JOBS` in `job_catalog()` in `server/src/modules.rs`.
-2. **Handle it** in the application layer: a struct that implements `kernel::JobHandler`, reading its payload with `job.payload::<T>()?`. Make it idempotent, since a job can run twice, and return `Internal` only for what may pass: that is tried again, after longer and longer waits, and any other error kills the job at once. List it in `<Module>UseCases::job_handlers()`, which `Modules::wire` adds; the server does not start while a kind has no handler.
-3. **Queue it** from a use case, after the change it follows is saved: `self.jobs.enqueue(NewJob::new(SEND_RECEIPT, &payload)?).await?`, with `jobs: Arc<dyn kernel::Jobs>` passed to `<Module>UseCases::new` by `server`. Payloads hold ids and values, never secrets. `.at(when)` runs it later.
-4. **Test** the use case with `kernel::testing::FakeJobs` (`enqueued()`), the handler on its own with `kernel::Job::new(…)`, and end to end with `app.run_jobs()`, as `server/tests/api/jobs.rs` does.
-
-Never `tokio::spawn` work from a use case. Jobs wait in Postgres, or in SQS or RabbitMQ (`JOBS_QUEUE`); whichever it is, count on neither order nor a single run. Jobs that die wait for an admin at `/api/v1/jobs/dead`. Walkthrough with code: [docs/guides/run-work-in-the-background.md](../docs/guides/run-work-in-the-background.md); design: [ADR 0019](../docs/adr/0019-background-jobs.md).
+Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Its kind is declared in the module's `domain/src/jobs.rs`, in `JOBS`, and its handler, a `kernel::JobHandler` in the application layer, is listed in `<Module>UseCases::job_handlers()`. A handler is idempotent, since a job can run twice, and returns `Internal` only for what may pass: any other error kills the job at once. A payload holds ids and values, never secrets. Whatever the queue, count on neither order nor a single run. The steps, with code and tests: [docs/guides/run-work-in-the-background.md](../docs/guides/run-work-in-the-background.md).
 
 ## Erase a deleted user
 
@@ -83,11 +78,11 @@ A module with users' data has an idempotent `kernel::UserEraser` in `server`'s `
 
 ## Cache something
 
-Caching is an adapter's concern: wrap the port in an adapter that takes the module's `Arc<dyn platform::cache::Cache>`, as `orders_infrastructure::CachedCustomerDirectory` does. Cache only what can go stale safely or not at all, and treat a cache error as a miss. Add the wrapper to the port's contract, and give it `resources.module("<module>")?.cache` in `Modules::postgres` and a `MemoryCache` in `Modules::in_memory`. What must not be lost before it expires, such as the identity module's revoked tokens, is not a cache: an adapter runs commands on the module's `cache_server` and treats an error as an error ([ADR 0026](../docs/adr/0026-revoke-access-tokens.md)).
+Caching is an adapter's concern: wrap the port in one, as `orders_infrastructure::CachedCustomerDirectory` does, and add it to the port's contract. Cache only what can go stale safely or not at all, and treat a cache error as a miss. What must not be lost before it expires, such as the identity module's revoked tokens, is not a cache: it runs on the module's `cache_server`, and an error is an error. How each is wired: [caches](../docs/architecture.md#databases-and-caches-per-module).
 
 ## Add a module
 
-Follow [docs/guides/add-a-module.md](../docs/guides/add-a-module.md). In short: copy `modules/orders` and rename it, give it its own schema in `sqlx.toml`, register its crates in the root `Cargo.toml`, then wire it into `server/src/modules.rs` (its name and migrations go in `migrations()`, its `MODULE_ACCESS` in `catalog()`, its `FEATURES`, if it has any, in `feature_catalog()`, and its `JOBS` and `job_handlers()`, if it runs jobs, in `job_catalog()` and `wire`), `app.rs` and `graphql.rs`. If it needs another module, give it a port and a bridge (rule 3).
+Follow [docs/guides/add-a-module.md](../docs/guides/add-a-module.md): copy `modules/orders`, give it a schema of its own, register its crates, and wire it into `server`, as [its step 4](../docs/guides/add-a-module.md#4-wire-it-into-the-server) lists. If it needs another module, give it a port and a bridge (rule 3).
 
 ## Record what happens
 
