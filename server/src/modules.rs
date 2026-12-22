@@ -56,7 +56,7 @@ use users_domain::{ChangeLog as UserChangeLog, UserRepository};
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
 
 use crate::{
-    attempts::{CountedAttempts, attempt_limiter, attempt_limits},
+    attempts::{CountedAttempts, attempt_limiter, attempt_limits, attempts_key},
     bridges::{
         access::UsersAndServiceAccounts,
         identity::{AccessPrincipalGrants, NotificationsEmailOutbox, UsersAccounts},
@@ -221,8 +221,12 @@ pub enum Authentication {
         /// How often the account flows and the token endpoint may be
         /// tried (`AUTH_LIMIT_*`).
         attempts: AttemptLimits,
-        /// Signs access tokens. At least 32 bytes.
+        /// Signs access tokens, and reads them. At least 32 bytes.
         jwt_secret: String,
+        /// The secrets that `jwt_secret` replaced: they sign no more, and
+        /// still read the tokens they signed, until those expire. Each at
+        /// least 32 bytes, and none of them `jwt_secret` (ADR 0085).
+        jwt_previous_secrets: Vec<String>,
         jwt_issuer: String,
     },
     /// An identity provider, whose tokens are checked over OpenID Connect.
@@ -277,13 +281,15 @@ impl Settings {
                     "missing required environment variable AUTH_JWT_SECRET: every command but \
                      `migrate` signs or checks access tokens",
                 )?;
+                let counted_by = attempts_key(auth.attempts_key.as_deref(), &jwt_secret)?;
                 Authentication::Builtin {
                     sessions: SessionSettings {
                         access_token_ttl: access_token_ttl(auth.access_token_ttl)?,
                         refresh_token_ttl: refresh_token_ttl(auth.refresh_token_ttl)?,
                         token_retention: retention(auth.token_retention),
                     },
-                    attempts: attempt_limits(&auth.limits, &jwt_secret)?,
+                    attempts: attempt_limits(&auth.limits, counted_by)?,
+                    jwt_previous_secrets: auth.jwt_previous_secrets.clone(),
                     jwt_secret,
                     jwt_issuer: auth.jwt_issuer.clone(),
                 }
@@ -325,6 +331,7 @@ impl Settings {
                 attempts: attempt_limits(&AttemptLimitsConfig::default(), jwt_secret)
                     .expect("the default limits are valid"),
                 jwt_secret: jwt_secret.to_owned(),
+                jwt_previous_secrets: Vec::new(),
                 jwt_issuer: "bento".to_owned(),
             },
             web_url: "http://localhost:3000".to_owned(),
@@ -734,10 +741,15 @@ impl Modules {
                 sessions,
                 attempts,
                 jwt_secret,
+                jwt_previous_secrets,
                 jwt_issuer,
             } => {
+                // Each error names its setting, and a previous secret by
+                // where it is in the list, never by its value.
                 let access_tokens = JwtAccessTokens::new(jwt_secret.as_bytes(), jwt_issuer)
-                    .context("invalid AUTH_JWT_SECRET")?;
+                    .context("invalid AUTH_JWT_SECRET")?
+                    .accepting(jwt_previous_secrets)
+                    .context("invalid AUTH_JWT_PREVIOUS_SECRETS")?;
                 IdentityUseCases::new(
                     &IdentityPorts {
                         credentials: adapters.credentials,
@@ -1008,6 +1020,95 @@ mod tests {
 
         assert_eq!(err.kind(), kernel::ErrorKind::Internal);
         assert_eq!(modules.erased().len(), 1, "the modules erase all the same");
+    }
+
+    /// The settings that `Settings::from_config` makes of an environment
+    /// that holds `vars` and a database URL.
+    fn settings_of(vars: &[(&str, &str)]) -> anyhow::Result<Settings> {
+        let config = Config::from_lookup(&module_names(), |name| {
+            let set = vars.iter().find(|(var, _)| *var == name);
+            set.map(|(_, value)| (*value).to_owned())
+                .or_else(|| (name == "DATABASE_URL").then(|| "postgres://localhost/bento".into()))
+        })?;
+        Settings::from_config(&config)
+    }
+
+    /// The limits on attempts of an environment that holds `vars`.
+    fn attempts_of(vars: &[(&str, &str)]) -> AttemptLimits {
+        match settings_of(vars).unwrap().authentication {
+            Authentication::Builtin { attempts, .. } => attempts,
+            Authentication::Provider { .. } => panic!("this server keeps the accounts"),
+        }
+    }
+
+    /// Whether `after` refuses an attempt at signing in as Ada once
+    /// `before` has counted as many as one email may make.
+    async fn counts_carry_over(before: &AttemptLimits, after: &AttemptLimits) -> bool {
+        use identity_domain::{Attempt, AttemptFlow, AttemptLimit};
+        let limiter = InMemoryAttemptLimiter::default();
+        let at_ada = |limits: &AttemptLimits| {
+            let limit = limits.sign_in.per_account.expect("a limit per email");
+            let key = limits.keys.email(AttemptFlow::SignIn, "ada@example.com");
+            [AttemptLimit { key, limit }]
+        };
+        let (counted, tried) = (at_ada(before), at_ada(after));
+        for _ in 0..before.sign_in.per_account.expect("a limit").max.get() {
+            let attempt = limiter.attempt(AttemptFlow::SignIn, &counted).await;
+            assert_eq!(attempt.unwrap(), Attempt::Allowed);
+        }
+        let attempt = limiter.attempt(AttemptFlow::SignIn, &tried).await;
+        matches!(attempt.unwrap(), Attempt::Refused { .. })
+    }
+
+    /// ADR 0085: a new `AUTH_JWT_SECRET` keeps the counts kept by
+    /// `AUTH_ATTEMPTS_KEY`. Without it, they are kept by the JWT secret,
+    /// as before, and a new one starts them again, unless the key is set
+    /// to the secret that kept them.
+    #[tokio::test]
+    async fn the_attempts_key_keeps_the_counts_through_a_new_jwt_secret() {
+        let (old, new, key) = ("secret".repeat(6), "hunter2".repeat(5), "bento".repeat(7));
+        let rotated = [
+            ("AUTH_JWT_SECRET", new.as_str()),
+            ("AUTH_JWT_PREVIOUS_SECRETS", old.as_str()),
+        ];
+        let with_key = |vars: &[(&'static str, &str)]| {
+            let mut vars = vars.to_vec();
+            vars.push(("AUTH_ATTEMPTS_KEY", key.as_str()));
+            attempts_of(&vars)
+        };
+
+        let before = with_key(&[("AUTH_JWT_SECRET", old.as_str())]);
+        let after = with_key(&rotated);
+        assert!(counts_carry_over(&before, &after).await);
+
+        let unset_before = attempts_of(&[("AUTH_JWT_SECRET", old.as_str())]);
+        let unset_after = attempts_of(&rotated);
+        assert!(
+            !counts_carry_over(&unset_before, &unset_after).await,
+            "without AUTH_ATTEMPTS_KEY, as before"
+        );
+        let mut switched = rotated.to_vec();
+        switched.push(("AUTH_ATTEMPTS_KEY", old.as_str()));
+        assert!(counts_carry_over(&unset_before, &attempts_of(&switched)).await);
+    }
+
+    #[test]
+    fn an_attempts_key_too_short_stops_the_server_and_is_not_shown() {
+        let secret = "secret".repeat(6);
+
+        let err = settings_of(&[
+            ("AUTH_JWT_SECRET", secret.as_str()),
+            ("AUTH_ATTEMPTS_KEY", "hunter2"),
+        ])
+        .err()
+        .map(|err| format!("{err:#}"))
+        .unwrap_or_default();
+
+        assert!(
+            err.contains("AUTH_ATTEMPTS_KEY must be at least 32 bytes"),
+            "{err}"
+        );
+        assert!(!err.contains("hunter2"), "{err}");
     }
 
     #[test]

@@ -20,12 +20,29 @@ use platform::{cache::RedisCache, config::AttemptLimitsConfig};
 /// person waits.
 const MAX_WINDOW: TimeDelta = TimeDelta::days(1);
 
-/// The limits `config` sets, with keys derived from `jwt_secret`, which
-/// every instance shares, so that each makes the same keys.
-pub fn attempt_limits(
-    config: &AttemptLimitsConfig,
-    jwt_secret: &str,
-) -> anyhow::Result<AttemptLimits> {
+/// The fewest bytes `AUTH_ATTEMPTS_KEY` may have: 256 bits, as
+/// `AUTH_JWT_SECRET`, the size of HMAC-SHA256's key.
+const MIN_ATTEMPTS_KEY_BYTES: usize = 32;
+
+/// What the counts are kept by: `AUTH_ATTEMPTS_KEY`, which must be at least
+/// 32 bytes, when it is set, so that a new `AUTH_JWT_SECRET` keeps them;
+/// else `AUTH_JWT_SECRET`, as before the setting existed (ADR 0085). Set to
+/// the value of `AUTH_JWT_SECRET`, it keeps the counts made by it.
+pub fn attempts_key<'a>(key: Option<&'a str>, jwt_secret: &'a str) -> anyhow::Result<&'a str> {
+    match key {
+        Some(key) if key.len() < MIN_ATTEMPTS_KEY_BYTES => anyhow::bail!(
+            "AUTH_ATTEMPTS_KEY must be at least {MIN_ATTEMPTS_KEY_BYTES} bytes long: generate one \
+             with `openssl rand -base64 48`"
+        ),
+        Some(key) => Ok(key),
+        None => Ok(jwt_secret),
+    }
+}
+
+/// The limits `config` sets, with keys derived from `key`, which every
+/// instance shares, so that each makes the same keys: see
+/// [`attempts_key`].
+pub fn attempt_limits(config: &AttemptLimitsConfig, key: &str) -> anyhow::Result<AttemptLimits> {
     let window = TimeDelta::from_std(config.window)
         .ok()
         .filter(|window| *window >= TimeDelta::seconds(1) && *window <= MAX_WINDOW)
@@ -53,7 +70,7 @@ pub fn attempt_limits(
             config.verification_per_user,
         ),
         client_credentials: limits(config.token_per_address, 0),
-        ..AttemptLimits::unlimited(AttemptKeys::derived_from(jwt_secret.as_bytes()))
+        ..AttemptLimits::unlimited(AttemptKeys::derived_from(key.as_bytes()))
     })
 }
 
