@@ -94,6 +94,28 @@ async fn remove_content(&self, file: &File) -> Result<(), AppError> {
 - **Put ids in the payload, not records.** The job then reads what is current when it runs. A payload may be 64 KiB at most, whatever the queue: queuing a larger one fails.
 - **Never put a secret in a payload.** Payloads wait in the queue, and admins read those of the jobs that die.
 - **For later**, queue `NewJob::new(KIND, &payload)?.at(when)`. A job never runs before its time, and runs as soon after it as a worker is free.
+- **Once at a time**, queue `NewJob::new(KIND, &payload)?.unique_by(key)`: see below.
+
+### A job unique by a key
+
+A sweep, a resync or a report rebuild should not pile up when a button is pressed twice, or when a schedule fires while the last run still goes. Give such a job a key:
+
+```rust
+let job = NewJob::new(REBUILD_REPORT, &report)?.unique_by(report.id.to_string());
+let id = self.jobs.enqueue(job).await?;
+```
+
+While a job of the same kind with the same key waits, runs, or waits to be tried again, `enqueue` queues nothing and returns that job's id: the caller cannot tell the two apart, and needs not. The key is free again once the job succeeds, fails for good or dies, so the next dispatch queues a new job ([ADR 0086](../adr/0086-let-a-job-be-unique-by-a-key.md)).
+
+- **Build the key from what makes two jobs the same work**, such as the id of the report it rebuilds, and from ids rather than emails: the jobs module keeps only a hash of the key, never the key, and never logs it, but a hash of a guessable value can be matched. For one job of a kind at a time, give every job the same key.
+- **Keys are per kind**: two kinds may use the same key.
+- **A dispatch while the job runs is dropped.** If the job must see a change made while it runs, do not make it unique, or have it check again before it ends.
+- **Every queue keeps it the same way.** Keys live in the jobs module's database whatever `JOBS_QUEUE` is, and the job carries its key's hash with it.
+- **A key expires an hour after its job is next due**: its time, the end of a worker's lease on it, or the time a failed try gives it back for. A key that nothing releases, as when a broker loses a message or an instance stops between two steps, holds back its dispatches for an hour at most; a job that waits more than an hour past its time for a worker loses its key, and a dispatch can then queue a second one.
+- **An admin's retry of a dead job** runs without its key: a job queued since with that key may run beside it.
+- **Take this release everywhere first.** A worker of a release from before unique keys runs a unique job without releasing its key, which then holds for an hour after the job was due.
+
+Test it with `FakeJobs`: `enqueued()` holds each `NewJob`, and `unique_key()` says what it is unique by.
 
 ## 4. Test it
 
