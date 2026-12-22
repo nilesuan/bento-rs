@@ -80,7 +80,16 @@ fn opens_window(may_write: bool, response: &Response) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::StatusCode;
+    use std::{num::NonZeroU32, sync::Arc, time::Duration};
+
+    use axum::{Router, body::Body, http::StatusCode, middleware, routing::get};
+    use http_body_util::BodyExt as _;
+    use platform::{
+        cache::MemoryCache,
+        database::{self, Database},
+    };
+    use tower::ServiceExt as _;
+    use uuid::Uuid;
 
     use super::*;
 
@@ -131,5 +140,61 @@ mod tests {
             assert!(!opens_window(true, &response(status, false)), "{status}");
             assert!(!opens_window(false, &response(status, true)), "{status}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_callers_requests_read_the_writer_as_they_write_and_while_their_window_is_open() {
+        // Pools that connect on first use, which these never are: the
+        // route only names the host of the one it would read.
+        let pool = |host: &str| {
+            database::pool(&format!("postgres://{host}/app"), NonZeroU32::MIN).expect("a valid URL")
+        };
+        let database = Database::new(pool("writer"), pool("replica"));
+        let read = move || {
+            let database = database.clone();
+            async move { database.reader().connect_options().get_host().to_owned() }
+        };
+        let windows =
+            ReadYourWrites::new(Arc::new(MemoryCache::default()), Duration::from_secs(60));
+        let app = Router::new()
+            .route("/orders", get(read.clone()).post(read))
+            .layer(middleware::from_fn_with_state(Some(windows), follow_writes));
+        // As `auth::resolve_actor` leaves a signed-in caller's request.
+        let reads_from = |caller: Uuid, method: Method| {
+            let mut request = axum::http::Request::builder()
+                .method(method)
+                .uri("/orders")
+                .body(Body::empty())
+                .expect("a request");
+            request.extensions_mut().insert(Actor::user(caller));
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.expect("an answer");
+                let body = response.into_body().collect().await.expect("a body");
+                String::from_utf8(body.to_bytes().to_vec()).expect("a host")
+            }
+        };
+        let (ada, grace) = (Uuid::from_u128(1), Uuid::from_u128(2));
+
+        assert_eq!(
+            reads_from(ada, Method::GET).await,
+            "replica",
+            "before she writes"
+        );
+        assert_eq!(
+            reads_from(ada, Method::POST).await,
+            "writer",
+            "a request that may write reads the writer itself"
+        );
+        assert_eq!(
+            reads_from(ada, Method::GET).await,
+            "writer",
+            "and so do her next, while her window is open"
+        );
+        assert_eq!(
+            reads_from(grace, Method::GET).await,
+            "replica",
+            "another caller's still read the replica"
+        );
     }
 }
