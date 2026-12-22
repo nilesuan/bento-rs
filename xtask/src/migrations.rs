@@ -343,6 +343,20 @@ impl File<'_> {
             if self.exists(table) {
                 self.needs_lock_timeout(statement.line, table);
             }
+        } else if words.is(at, "RULE") {
+            // `RULE <name> AS ON <event> TO <table>`, read by position, since
+            // a quoted name may read as `ON` or `TO`. It blocks every read
+            // and write of its table until the migration ends.
+            if !(words.is(at + 2, "AS") && words.is(at + 3, "ON") && words.is(at + 5, "TO")) {
+                return;
+            }
+            let Some(table) = words.get(at + 6) else {
+                return;
+            };
+            self.qualified(statement.line, table);
+            if self.exists(table) {
+                self.needs_lock_timeout(statement.line, table);
+            }
         } else if KINDS.iter().any(|kind| words.is(at, kind)) {
             at += 1;
             if words.is(at, "IF") {
@@ -1652,6 +1666,40 @@ mod tests {
         );
     }
 
+    /// A rule takes an `ACCESS EXCLUSIVE` lock on its table, which blocks
+    /// every read and write of it, until the migration ends, as a local
+    /// Postgres 16.15 showed. So it needs a lock timeout as a trigger does,
+    /// and gets the trigger's message.
+    #[test]
+    fn a_rule_on_an_existing_table_needs_a_lock_timeout() {
+        let trigger = findings(
+            "CREATE TRIGGER users_touch BEFORE UPDATE ON users.users \
+             FOR EACH ROW EXECUTE FUNCTION users.touch();",
+        );
+        assert_eq!(
+            trigger,
+            [
+                "1: this locks `users.users`, which exists already. No lock timeout is set: \
+                 while it waits for a long transaction to release the table, every query that \
+                 its lock would block waits behind it. Start the migration with `SET LOCAL \
+                 lock_timeout = '5s';`."
+            ]
+        );
+        for rule in [
+            ARCHIVE,
+            "CREATE OR REPLACE RULE users_keep AS ON DELETE TO users.users DO INSTEAD NOTHING;",
+            "CREATE RULE users_touch AS ON UPDATE TO users.users WHERE NEW.email <> OLD.email \
+             DO ALSO UPDATE users.archive SET email = NEW.email WHERE id = NEW.id;",
+        ] {
+            assert_eq!(findings(rule), trigger, "{rule}");
+            passes(&format!("SET LOCAL lock_timeout = '5s';\n{rule}"));
+        }
+        passes(
+            "CREATE TABLE users.notes (id UUID PRIMARY KEY);\n\
+             CREATE OR REPLACE RULE notes_keep AS ON DELETE TO users.notes DO INSTEAD NOTHING;",
+        );
+    }
+
     #[test]
     fn contracting_needs_a_reason() {
         for statement in [
@@ -1824,6 +1872,44 @@ mod tests {
         fails(
             "CREATE TABLE public.addresses (id UUID);",
             "Name it `users.addresses`",
+        );
+    }
+
+    /// A rule's table, after `ON <event> TO`, is named in the module's
+    /// schema, as a trigger's is.
+    #[test]
+    fn a_rule_is_on_a_table_in_its_modules_schema() {
+        let rule = "SET LOCAL lock_timeout = '5s';\n\
+                    CREATE RULE users_keep AS ON DELETE TO {table} DO INSTEAD NOTHING;";
+        passes(&rule.replace("{table}", "users.users"));
+        for table in ["users", "public.users"] {
+            assert_eq!(
+                findings(&rule.replace("{table}", table)),
+                [format!(
+                    "2: `{table}` is not in the users schema. Name it `users.users`: each \
+                     module's tables live in its own schema."
+                )]
+            );
+        }
+        assert_eq!(
+            findings(&rule.replace("{table}", "orders.orders")),
+            [
+                "2: `orders` is the orders module's schema. A module's migrations change only \
+                 its own schema: another module's data is reached through its contracts, never \
+                 in SQL."
+            ]
+        );
+        // With `OR REPLACE`, a name that reads as a keyword, and a quoted
+        // table, its schema too.
+        passes(
+            "SET LOCAL lock_timeout = '5s';\n\
+             CREATE OR REPLACE RULE \"to\" AS ON UPDATE TO \"users\" . \"users\" \
+             DO INSTEAD NOTHING;",
+        );
+        fails(
+            "SET LOCAL lock_timeout = '5s';\n\
+             CREATE OR REPLACE RULE \"on\" AS ON INSERT TO \"users\" DO INSTEAD NOTHING;",
+            "Name it `users.users`",
         );
     }
 
@@ -2061,24 +2147,31 @@ mod tests {
         passes(&format!("SET LOCAL lock_timeout = '5s';\n{ARCHIVE}"));
         assert_eq!(statements(ARCHIVE).len(), 1);
         // The statement after the parentheses is read on its own.
-        let found = findings(&format!("{ARCHIVE}\nDELETE FROM users.ranges;"));
+        let found = findings(&format!(
+            "SET LOCAL lock_timeout = '5s';\n{ARCHIVE}\nDELETE FROM users.ranges;"
+        ));
         assert_eq!(found.len(), 1, "{found:#?}");
         assert!(
-            found[0].starts_with("5: `DELETE` of `users.ranges`"),
+            found[0].starts_with("6: `DELETE` of `users.ranges`"),
             "{found:#?}"
         );
     }
 
     /// So a `-- no-transaction` migration that creates such a rule holds one
-    /// statement.
+    /// statement. Its one finding is the lock timeout, which such a
+    /// migration cannot set.
     #[test]
     fn a_rule_is_one_statement_without_a_transaction() {
-        let found = findings(&format!("-- no-transaction\n{ARCHIVE}"));
-        assert!(
-            !found
-                .iter()
-                .any(|finding| finding.contains("holds one statement")),
-            "{found:#?}"
+        assert_eq!(
+            findings(&format!("-- no-transaction\n{ARCHIVE}")),
+            [
+                "2: this locks `users.users`, which exists already. No lock timeout is set: \
+                 while it waits for a long transaction to release the table, every query that \
+                 its lock would block waits behind it. A `-- no-transaction` migration holds \
+                 one statement, so it cannot set one: take `-- no-transaction` away, since \
+                 only statements that cannot run in a transaction need it, and start the \
+                 migration with `SET LOCAL lock_timeout = '5s';`."
+            ]
         );
     }
 
