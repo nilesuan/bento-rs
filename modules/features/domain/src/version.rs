@@ -11,7 +11,8 @@ use crate::FeatureError;
 /// It is the time the rollout was set, to the microsecond, as Postgres
 /// keeps it. Every write of a rollout sets that time, an admin's and the
 /// erasure of a deleted user's alike, so a rollout set again since it was
-/// read has another version.
+/// read has another version, unless it was set again in the same
+/// microsecond.
 ///
 /// Its text is opaque: clients send it back as they got it, and never read
 /// or build one, as what it holds may change. It is the microseconds since

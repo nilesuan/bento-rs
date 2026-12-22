@@ -27,7 +27,8 @@ pub trait FeatureStore: Send + Sync {
     /// [`FeatureError::ChangedConcurrently`](crate::FeatureError::ChangedConcurrently),
     /// and saves and records nothing (ADR 0083). Every write sets that
     /// time, [`forget_user`](Self::forget_user)'s included, so a change
-    /// decided on what was read never overwrites one made since. Without
+    /// decided on what was read does not overwrite one made since, unless
+    /// that one was set in the same microsecond as what was read. Without
     /// `read`, it replaces whatever is stored.
     async fn save(
         &self,
