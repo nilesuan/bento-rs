@@ -1228,7 +1228,7 @@ fn statements(sql: &str) -> Vec<Statement> {
             literals.push(literal);
         } else if c == ';' {
             end_word(&mut word, &mut tokens, &mut body);
-            if body.open > 0 || depth > 0 {
+            if body.open || depth > 0 {
                 // It ends one of the body's statements, or one of a rule's
                 // actions.
                 tokens.push(";".to_owned());
@@ -1294,11 +1294,12 @@ struct Body {
     quoted: bool,
     /// Whether the last word read was the keyword `BEGIN`.
     begin: bool,
+    /// Whether the last word read opened the body.
+    opened: bool,
     /// Whether the statement has such a body.
     atomic: bool,
-    /// The `END`s that the body waits for: its own, and one for each `CASE`
-    /// open in it.
-    open: usize,
+    /// Whether the body is open, so that a `;` ends one of its statements.
+    open: bool,
 }
 
 impl Body {
@@ -1311,6 +1312,7 @@ impl Body {
         });
         let keyword = !self.quoted && !after_dot;
         let after_begin = std::mem::replace(&mut self.begin, keyword && word == "begin");
+        let after_opening = std::mem::replace(&mut self.opened, false);
         if !keyword {
             return;
         }
@@ -1318,12 +1320,21 @@ impl Body {
             // Postgres refuses to create a function or a procedure in such a
             // body, so a `begin atomic` in it is a column, `begin`, with its
             // alias: it opens nothing.
-            "atomic" if after_begin && Words::new(tokens).creates_routine() => {
+            "atomic" if after_begin && !self.open && Words::new(tokens).creates_routine() => {
                 self.atomic = true;
-                self.open = self.open.max(1);
+                self.open = true;
+                self.opened = true;
             }
-            "case" if self.open > 0 => self.open += 1,
-            "end" if self.open > 0 => self.open -= 1,
+            // The body's own `END` follows the `;` of its last statement, or
+            // closes it as soon as it opens. Any other `end` in it closes a
+            // `CASE`, or is a column's label, `AS end` or bare, as `case` may
+            // be one too: counting `CASE`s would miss a label.
+            "end"
+                if self.open
+                    && (after_opening || tokens.last().is_some_and(|last| last == ";")) =>
+            {
+                self.open = false;
+            }
             _ => {}
         }
     }
@@ -2232,13 +2243,40 @@ mod tests {
             // Nor does the body go on past its own `END`.
             assert_eq!(statements(&format!("{sql}\nSELECT 1;")).len(), 2, "{sql}");
         }
-        // A `CASE` counts only in such a body: elsewhere a `;` ends the
-        // statement as it always did, even after a `CASE` that lacks its
-        // `END`, which Postgres refuses.
+        // Outside such a body, a `;` ends the statement as it always did,
+        // even after a `CASE` that lacks its `END`, which Postgres refuses.
         assert_eq!(
             statements("SELECT CASE WHEN true THEN 1;\nSELECT 1;").len(),
             2
         );
+    }
+
+    /// In such a body, a column's label may be `case` or `end`, after `AS`
+    /// or bare, as Postgres 16 accepts. Only the `END` after the body's last
+    /// `;` closes it, so such a label neither ends the body early nor keeps
+    /// it open past its own `END`, where it would hide the statements after
+    /// it from the check.
+    #[test]
+    fn a_label_named_case_or_end_ends_no_begin_atomic_body() {
+        for label in ["AS case", "case", "AS end", "end"] {
+            let procedure = format!(
+                "CREATE PROCEDURE users.forget(who UUID) LANGUAGE sql\n\
+                 BEGIN ATOMIC\n  \
+                 SELECT count(*) {label} FROM users.users WHERE id = who;\n  \
+                 DELETE FROM users.users WHERE id = who;\n\
+                 END;"
+            );
+            assert_eq!(statements(&procedure).len(), 1, "{procedure}");
+            passes(&procedure);
+            let sql = format!("{procedure}\nDROP TABLE users.legacy;");
+            assert_eq!(statements(&sql).len(), 2, "{sql}");
+            fails(&sql, "of `users.legacy` removes data");
+        }
+        // An empty body ends at its `END` too.
+        let sql = "CREATE PROCEDURE users.nothing() LANGUAGE sql BEGIN ATOMIC END;\n\
+                   DROP TABLE users.legacy;";
+        assert_eq!(statements(sql).len(), 2);
+        fails(sql, "of `users.legacy` removes data");
     }
 
     /// So a `-- no-transaction` migration that creates such a function holds
