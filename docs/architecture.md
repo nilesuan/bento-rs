@@ -346,6 +346,7 @@ The notifications module offers `notifications_contracts::Notifier`, which other
 
 - A failed delivery is retried after 1, 2, 4, 8 minutes, up to 5 attempts, then marked failed. A refusal fails at once: an SMTP 5xx reply, an HTTP 4xx other than 408, 420, 425 and 429, or a recipient that Mailchimp rejects. The reason is kept in `last_error`.
 - Each batch is claimed with `FOR UPDATE SKIP LOCKED` and a 5-minute lease, so several instances can run workers side by side, and a notification held by a worker that crashed is retried when its lease ends.
+- An attempt counts once it starts: the worker saves the count before the send, so an attempt whose outcome is never saved, as when the worker stops mid-send or the outbox cannot be written, counts too. An email claimed again after its fifth is marked failed unsent, with "out of tries" in `last_error`. One given back untried, as when the worker is told to stop, counts none.
 - Delivery is at least once: a crash between sending and recording can send an email twice.
 - An email sent or given up on is deleted `MAIL_RETENTION_DAYS` later (30 by default), with its address ([Data](#data)). A pending one is kept however old.
 
