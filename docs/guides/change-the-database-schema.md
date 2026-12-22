@@ -128,7 +128,7 @@ To roll back, run the previous release with `DATABASE_RUN_MIGRATIONS=false`: the
 - an `UPDATE` or `DELETE` of an existing table, inside a `WITH` statement too;
 - a `NOT NULL` column added without a default, or with `DEFAULT NULL`;
 - a column that rewrites the table, or is checked against every row;
-- a table, function, procedure, type, domain, sequence or view outside the module's schema, but a temporary one;
+- a table, function, procedure, type, domain, sequence or view outside the module's schema, but a temporary table, sequence or view;
 - a name in another module's schema, in a statement or in the body of a function, a procedure or a `DO` block;
 - a new table whose primary key is not made of UUIDs, or that has none.
 
