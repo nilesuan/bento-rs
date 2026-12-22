@@ -79,7 +79,16 @@ git add -A && git commit -m "chore: start my-api from bento-rs" && git push
 
 ## 7. Protect the repository
 
-A repository made from a template copies none of the template's settings. Once the first push is in, set yours, so that every later change passes CI before it lands:
+A repository made from a template copies none of the template's settings. Once the first push is in, set yours, so that every later change passes CI before it lands.
+
+First, in your checkout, set the repository that the `gh` commands of this section act on, and check that it prints yours, such as `you/my-api`:
+
+```sh
+export GH_REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
+echo "$GH_REPO"
+```
+
+Once `GH_REPO` is set, `gh pr`, `gh secret` and `gh workflow` act on the repository it names, wherever they run, even over the remote of the checkout they run in, and the `gh api` commands below name it in their paths: a `GH_REPO` left from earlier work would have them change another repository. `gh repo view` does not read it. It names one of the checkout's remotes, which may be another repository's, such as the template's if you keep it as a remote: hence the check. In a new shell, run both lines again before any other `gh` command. Then:
 
 - Under "General", allow squash merging only, and delete head branches once merged.
 - Under "Rules", prepare the checks before adding a ruleset for the default branch. Private repositories need GitHub Pro, Team or Enterprise Cloud to use branch and tag rulesets. On GitHub Free, create a public repository with `--public` in step 1, or use one of those plans to keep the repository private.
@@ -99,11 +108,10 @@ A repository made from a template copies none of the template's settings. Once t
 - Under "Environments", create `release` before the release workflow first runs: a run that names an environment that does not exist creates it, with no rules. Its one deployment rule lets only tags `v*` use it, so that only a version tag's run can publish and sign ([ADR 0057](../adr/0057-keep-the-signing-key-to-version-tags.md)):
 
   ```sh
-  repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner) &&
-  gh api -X PUT "repos/$repo/environments/release" --input - <<'EOF' &&
+  gh api -X PUT "repos/$GH_REPO/environments/release" --input - <<'EOF' &&
   {"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
   EOF
-  gh api -X POST "repos/$repo/environments/release/deployment-branch-policies" --input - <<'EOF'
+  gh api -X POST "repos/$GH_REPO/environments/release/deployment-branch-policies" --input - <<'EOF'
   {"name":"v*","type":"tag"}
   EOF
   ```
@@ -112,5 +120,5 @@ A repository made from a template copies none of the template's settings. Once t
 
   A private repository on GitHub Free has neither. Remove `environment: release` from the `image` job of `.github/workflows/release.yml`, set the repository variable `COSIGN_KEY_IN_REPOSITORY` to `accepted` (the workflow honors this only in private repositories), and set both repository secrets with `gh secret set COSIGN_PRIVATE_KEY < cosign.key` and `gh secret set COSIGN_PASSWORD`. Delete `cosign.key` and publish `cosign.pub`. A run on any branch can read repository secrets, so the signature does not prove the image came from a version tag run.
 
-  After upgrading a private repository from GitHub Free, pause releases, `gh workflow disable release.yml`, and create the `release` environment with the tag restriction above. Restore `environment: release` on the `image` job, and delete the repository variable `COSIGN_KEY_IN_REPOSITORY`, since the workflow cannot detect a private repository's plan. Then follow [replace the signing key](run-the-image.md#replace-the-signing-key), which installs a fresh key in the environment alone, removes both secrets from outside it, and resumes releases. Release from a new tag on a commit that holds the restored binding: a tag made before runs the workflow it holds.
+  After upgrading a private repository from GitHub Free, which comes later, likely in another shell, set `GH_REPO` again in the checkout, `export GH_REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner)`, and check that `echo "$GH_REPO"` prints your repository, as at the start of this section. Then pause releases, `gh workflow disable release.yml`, and create the `release` environment with the tag restriction above. Restore `environment: release` on the `image` job, and delete the repository variable `COSIGN_KEY_IN_REPOSITORY`, since the workflow cannot detect a private repository's plan. Then follow [replace the signing key](run-the-image.md#replace-the-signing-key), which installs a fresh key in the environment alone, removes both secrets from outside it, and resumes releases. Release from a new tag on a commit that holds the restored binding: a tag made before runs the workflow it holds.
 - Under "Actions", keep the workflows' token read-only, and require approval to run workflows for all outside contributors.
