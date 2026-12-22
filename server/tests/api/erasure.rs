@@ -2,14 +2,24 @@
 //! at once (ADR 0074), and that every module then erases what it held about
 //! them (ADR 0042).
 
+use std::{
+    num::NonZeroU32,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
 use axum::http::{StatusCode, header};
 use files_application::UploadFileInput;
 use identity_infrastructure::testing::FakeProvider;
-use kernel::{Actor, TimeDelta};
+use kernel::{Actor, AppError, ErasedUser, NewJob, TimeDelta, UserEraser};
 use notifications_application::QueueEmailInput;
 use orders_application::PlaceOrderInput;
 use serde_json::{Value, json};
-use server::Settings;
+use server::{Handlers, Settings, Worker};
+use users_application::UserErasers;
+use users_domain::jobs::ERASE_USER_DATA;
 
 use crate::support::{PASSWORD, TestApp, TestUser};
 
@@ -20,14 +30,18 @@ fn user_uri(user: &TestUser) -> String {
 /// What only an admin may read, as RB-02 checks an admin.
 const ADMIN_CHECK: &str = "/api/v1/jobs/dead?limit=1";
 
-/// How long after the erasure's first pass the last is due: a minute after
-/// the longest a request or a try of a job may run.
-fn until_the_last_pass() -> TimeDelta {
+/// The longest a request or a try of a job may run.
+fn longest_run() -> std::time::Duration {
     let longest_try = server::job_catalog()
         .expect("the modules' jobs")
         .longest_timeout();
-    let longest_run = Settings::for_tests().request_timeout.max(longest_try);
-    TimeDelta::from_std(longest_run).expect("a short time") + TimeDelta::minutes(1)
+    Settings::for_tests().request_timeout.max(longest_try)
+}
+
+/// How long after the erasure's first pass the last is due: a minute after
+/// the longest a request or a try of a job may run.
+fn until_the_last_pass() -> TimeDelta {
+    TimeDelta::from_std(longest_run()).expect("a short time") + TimeDelta::minutes(1)
 }
 
 /// Runs the erasure's last pass, and what it queues: moves the clock on
@@ -588,4 +602,154 @@ async fn what_lands_after_the_first_pass_the_last_one_erases() {
         .find(|feature| feature["name"] == "orders:Reorder")
         .expect("declared");
     assert_eq!(reorder["rollout"]["users"], json!([bob.id]));
+}
+
+/// Identity's step of the erasure while the identity module's cache server
+/// refuses the list's script, as one whose ACL changed under running
+/// instances does: it fails until the server allows the script again. It
+/// stands in for identity's eraser, which still deletes the rest
+/// meanwhile, as its own tests show, so that the job runs as the worker
+/// runs it.
+#[derive(Default)]
+struct RefusingTheScript(AtomicBool);
+
+impl RefusingTheScript {
+    fn allow_it(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl UserEraser for RefusingTheScript {
+    async fn erase_user(&self, _: &ErasedUser) -> Result<(), AppError> {
+        if self.0.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(AppError::internal(
+                "NOPERM this user has no permissions to run the 'eval' command",
+            ))
+        }
+    }
+}
+
+/// While identity's step keeps failing, the worker still deletes the
+/// account and erases the other modules, and the first try sets one last
+/// pass, however often the job is tried. Past their 20 tries, the job and
+/// that last pass wait as dead jobs, and an admin who retries them once the
+/// server allows the script again ends the erasure (RB-07).
+#[tokio::test]
+async fn while_identitys_step_keeps_failing_one_last_pass_waits_with_the_job_for_an_admin() {
+    let app = TestApp::in_memory().await;
+    app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let order = app
+        .post_as(&ada, "/api/v1/orders", json!({ "totalCents": 4200 }))
+        .await;
+    assert_eq!(order.status, StatusCode::CREATED, "{order:?}");
+    let modules = app.modules();
+    let identity = Arc::new(RefusingTheScript::default());
+    let erasers: UserErasers = vec![
+        ("identity", identity.clone()),
+        ("orders", modules.orders.user_eraser()),
+        ("files", modules.files.user_eraser()),
+        ("notifications", modules.notifications.user_eraser()),
+    ];
+    let mut handlers = Handlers::default();
+    handlers
+        .add(modules.files.job_handlers())
+        .expect("files' handlers");
+    handlers
+        .add(
+            modules
+                .users
+                .job_handlers(modules.users.account_eraser(), erasers, longest_run()),
+        )
+        .expect("the erasure's handler");
+    let worker = Worker::new(
+        &modules.jobs,
+        handlers,
+        NonZeroU32::new(16).expect("not zero"),
+    );
+    // As `DeleteUser` queued it before the list refused to stop her
+    // tokens: the request failed with 500, and left her account.
+    app.enqueue(
+        NewJob::new(
+            ERASE_USER_DATA,
+            &json!({
+                "userId": ada.uuid(),
+                "email": ada.email,
+                "deletedAt": app.now(),
+            }),
+        )
+        .expect("a payload"),
+    )
+    .await;
+
+    let mut tries = worker.run_due().await;
+    for _ in 0..60 {
+        app.advance(TimeDelta::hours(1));
+        tries += worker.run_due().await;
+    }
+
+    assert_eq!(
+        tries, 40,
+        "20 tries of the first pass, and 20 of the one last pass that its first try set"
+    );
+    let signed_in = app.sign_in("admin@example.com", PASSWORD).await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{signed_in:?}");
+    let admin = TestUser::with_token(
+        "admin@example.com",
+        signed_in.body["accessToken"]
+            .as_str()
+            .expect("a token")
+            .to_owned(),
+    );
+    for uri in [
+        user_uri(&ada),
+        format!(
+            "/api/v1/orders/{}",
+            order.body["id"].as_str().expect("an id")
+        ),
+    ] {
+        let found = app.get_as(&admin, &uri).await;
+        assert_eq!(found.status, StatusCode::NOT_FOUND, "{uri}: {found:?}");
+    }
+    let dead = dead_jobs(&app, &admin).await;
+    let dead = dead.as_array().expect("a list");
+    assert_eq!(dead.len(), 2, "the first pass and its last: {dead:?}");
+    for job in dead {
+        assert_eq!(job["kind"], "users:EraseUserData");
+        assert_eq!(job["attempts"], 20);
+    }
+    assert_eq!(
+        dead.iter()
+            .filter(|job| job["payload"].get("lastPassAt").is_some())
+            .count(),
+        1,
+        "one last pass: {dead:?}"
+    );
+
+    identity.allow_it();
+    for job in dead {
+        let retried = app
+            .post_empty_as(
+                &admin,
+                &format!(
+                    "/api/v1/jobs/dead/{}/retry",
+                    job["id"].as_str().expect("an id")
+                ),
+            )
+            .await;
+        assert_eq!(retried.status, StatusCode::ACCEPTED, "{retried:?}");
+    }
+    assert_eq!(worker.run_due().await, 2, "both succeed");
+    app.advance(until_the_last_pass());
+    assert_eq!(
+        worker.run_due().await,
+        1,
+        "the last pass that the first queued as it succeeded"
+    );
+    assert_eq!(dead_jobs(&app, &admin).await, json!([]), "nothing failed");
+    app.advance(TimeDelta::hours(1));
+    assert_eq!(worker.run_due().await, 0, "the erasure has ended");
 }
