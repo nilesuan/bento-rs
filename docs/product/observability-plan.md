@@ -93,6 +93,7 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | INFO | `deleted rows kept past their retention period`, when a sweep deleted any | how many, for each table: `identity.refresh_tokens`, `identity.one_time_tokens`, `identity.client_secrets`, `notifications.notifications`, `jobs.dead_jobs` | [retention.rs] |
 | ERROR | `deleting rows past their retention period failed` | `module`, `error` (an internal error's cause, else the error), `details` (the error's full `Debug`) | [retention.rs] |
 | WARN | `the cache failed; …`, until INFO `the cache answers again` | `cache` (its variable), `error` | [cache.rs] |
+| WARN | `callers' windows of read-your-writes cannot be read or opened: …`, as a failure of the cache that keeps them starts, until INFO `callers' windows of read-your-writes are kept again: …`; meanwhile every signed-in caller's lists read from the writers | `error` | [database.rs] |
 | WARN | `the identity module's cache server may evict keys when it runs out of memory, …`, once as `serve` and `work` start, when the server names a `maxmemory-policy` other than `noeviction` | `policy` | [modules.rs] |
 | WARN | `the eviction policy of the identity module's cache server could not be read: …`, once as `serve` and `work` start, when the server refuses `CONFIG`, as ElastiCache and MemoryDB do, or does not answer | none | [modules.rs] |
 | WARN | `the feature's rollout cannot be read, …` | `feature`, `error` | [flags.rs] |
@@ -242,6 +243,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [telemetry.rs]: ../../shared/platform/src/telemetry.rs
 [config.rs]: ../../shared/platform/src/config.rs
 [cache.rs]: ../../shared/platform/src/cache.rs
+[database.rs]: ../../shared/platform/src/database.rs
 [error.rs]: ../../shared/web/src/error.rs
 [provider.rs]: ../../modules/identity/application/src/provider.rs
 [oidc.rs]: ../../modules/identity/infrastructure/src/oidc.rs
