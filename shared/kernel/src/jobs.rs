@@ -152,7 +152,10 @@ impl NewJob {
     /// The same job, unique by `key` among the jobs of its kind: while a
     /// job of its kind with that key waits or runs, queuing this one
     /// queues nothing, and [`Jobs::enqueue`] returns the id of the job that
-    /// holds the key. Build the key from what makes two jobs the same
+    /// holds the key. The jobs module holds a key until an hour past its
+    /// job's time, or past the end of a worker's lease on it: a job that
+    /// waits longer for a worker loses its key, and a dispatch with the key
+    /// then queues another. Build the key from what makes two jobs the same
     /// work, such as the id of what the job rebuilds. The jobs module
     /// keeps only a hash of it, and never logs it.
     #[must_use]
@@ -197,7 +200,8 @@ pub trait Jobs: Send + Sync {
     ///
     /// A job [unique by a key](NewJob::unique_by) is queued only while no
     /// job of its kind with that key waits or runs: otherwise nothing is
-    /// queued, and this returns the id of the job that does.
+    /// queued, and this returns the id of the job that does. A key is held
+    /// for up to an hour past its job's time, as `unique_by` says.
     async fn enqueue(&self, job: NewJob) -> Result<Uuid, AppError>;
 }
 

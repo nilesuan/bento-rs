@@ -110,12 +110,12 @@ While a job of the same kind with the same key waits, runs, or waits to be tried
 - **Build the key from what makes two jobs the same work**, such as the id of the report it rebuilds, and from ids rather than emails: the jobs module keeps only a hash of the key, never the key, and never logs it, but a hash of a guessable value can be matched. For one job of a kind at a time, give every job the same key.
 - **Keys are per kind**: two kinds may use the same key.
 - **A dispatch while the job runs is dropped.** If the job must see a change made while it runs, do not make it unique, or have it check again before it ends.
-- **Every queue keeps it the same way.** Keys live in the jobs module's database whatever `JOBS_QUEUE` is, and the job carries its key's hash with it.
-- **A key expires an hour after its job is next due**: its time, the end of a worker's lease on it, or the time a failed try gives it back for. A key that nothing releases, as when a broker loses a message or an instance stops between two steps, holds back its dispatches for an hour at most; a job that waits more than an hour past its time for a worker loses its key, and a dispatch can then queue a second one.
+- **Every queue keeps it the same way.** Keys live in the jobs module's database whatever `JOBS_QUEUE` is, and the job carries its key's hash with it. On SQS alone, a worker whose lease ran out, or the first of two that SQS handed the job to at once, releases the key when its try ends the job, while the other may still run it.
+- **A key expires an hour after its job is next due**: its time, the end of a worker's lease on it, or the time a failed try gives it back for. A key that nothing releases, as when a broker loses a message or an instance stops between two steps, holds back its dispatches until then: an hour after the job's time or its last lease, and for a job queued for later, an hour after that time, however far ahead. A job that waits more than an hour past its time for a worker loses its key, and a dispatch can then queue a second one.
 - **An admin's retry of a dead job** runs without its key: a job queued since with that key may run beside it.
 - **Take this release everywhere first.** A worker of a release from before unique keys runs a unique job without releasing its key, which then holds for an hour after the job was due.
 
-Test it with `FakeJobs`: `enqueued()` holds each `NewJob`, and `unique_key()` says what it is unique by.
+Test it with `FakeJobs`: `enqueued()` holds each `NewJob` it kept, and `unique_key()` says what it is unique by. `FakeJobs` runs no job, so a job unique by a key holds it for good there: another of its kind with that key is not kept, and gets the first one's id.
 
 ## 4. Test it
 
