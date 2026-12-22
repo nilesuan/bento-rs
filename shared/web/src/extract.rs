@@ -10,6 +10,10 @@ use axum::{
 };
 use kernel::AppError;
 use serde::Serialize;
+use utoipa::{
+    PartialSchema, ToSchema,
+    openapi::{KnownFormat, ObjectBuilder, RefOr, Schema, SchemaFormat, Type},
+};
 
 use crate::ApiError;
 
@@ -32,6 +36,21 @@ impl<T: Serialize> IntoResponse for Json<T> {
 /// default is 2 MB.
 #[derive(Debug, Clone, Default)]
 pub struct Bytes(pub axum::body::Bytes);
+
+/// In the OpenAPI document, raw bytes: a string in the `binary` format,
+/// which OpenAPI tools read as a file's content. Describe a body of raw
+/// bytes, sent or answered, as `inline(Bytes)`: `Vec<u8>` would be an array
+/// of integers.
+impl PartialSchema for Bytes {
+    fn schema() -> RefOr<Schema> {
+        ObjectBuilder::new()
+            .schema_type(Type::String)
+            .format(Some(SchemaFormat::KnownFormat(KnownFormat::Binary)))
+            .into()
+    }
+}
+
+impl ToSchema for Bytes {}
 
 impl<S: Send + Sync> FromRequest<S> for Bytes {
     type Rejection = ApiError;

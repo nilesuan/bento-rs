@@ -43,26 +43,26 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0020](0020-jobs-on-sqs.md) | Let jobs wait in SQS, and have every queue promise only what all of them keep | accepted; amended by 0040 |
 | [0021](0021-jobs-on-rabbitmq.md) | Let jobs wait in RabbitMQ 4.4 or later, in a quorum queue | accepted |
 | [0022](0022-check-what-a-change-affects.md) | Check only what a change can affect | accepted; amended by 0045 |
-| [0023](0023-minimum-rust-1-94-1.md) | Raise the minimum Rust version to 1.94.1, and check exactly that | accepted |
+| [0023](0023-minimum-rust-1-94-1.md) | Raise the minimum Rust version to 1.94.1, and check exactly that | superseded by 0079 |
 | [0024](0024-groups-and-policies-on-users.md) | Let groups hold users, and attach policies to groups and to users | accepted; widened by 0025, amended by 0028 |
 | [0025](0025-service-accounts.md) | Let programs sign in as service accounts, with client secrets that expire, over OAuth's client credentials grant | accepted; amended by 0026, 0028, 0038 and 0039 |
-| [0026](0026-revoke-access-tokens.md) | Refuse revoked access tokens through a list in Redis that keeps each entry until the tokens it stops expire | accepted; amended by 0042 |
+| [0026](0026-revoke-access-tokens.md) | Refuse revoked access tokens through a list in Redis that keeps each entry until the tokens it stops expire | accepted; amended by 0042 and 0074 |
 | [0027](0027-merged-means-on-the-default-branch.md) | A migration is merged once it is on the default branch: until then, a pull request may rewrite it | accepted |
 | [0028](0028-uuid-primary-keys.md) | Every table's primary key is made of UUIDs | accepted |
 | [0029](0029-urn-resource-names.md) | Name resources with URNs | accepted |
 | [0030](0030-pin-scan-and-sign-the-image.md) | Pin what builds the image, scan it, describe it and sign it | accepted; amended by 0035, 0045, 0056, 0057, 0066, 0072, 0073 and 0075 |
 | [0031](0031-instructions-per-folder.md) | Give each folder with rules of its own an AGENTS.md | accepted |
 | [0032](0032-retire-built-ins-by-name.md) | Retire built-in roles and policies by name, and leave the ones a build does not know | accepted; amended by 0040 |
-| [0033](0033-who-authorizes.md) | Authorize before returning or changing anything, and let identity's own flows prove who is calling instead | accepted; amended by 0038 |
+| [0033](0033-who-authorizes.md) | Authorize before returning or changing anything, and let identity's own flows prove who is calling instead | accepted; amended by 0038 and 0080 |
 | [0034](0034-delivery-errors.md) | Let email senders report a failure as permanent or temporary, outside the one error type | accepted |
 | [0035](0035-image-without-openssl.md) | Run the image on distroless without OpenSSL, with libgcc from the build stage | accepted |
 | [0036](0036-version-numbers-say-what-porting-costs.md) | Number the template's releases by what taking them costs a project | accepted |
-| [0037](0037-what-the-api-promises-its-clients.md) | What the API promises its clients across releases: breaking changes, deprecation, the changelog | accepted |
+| [0037](0037-what-the-api-promises-its-clients.md) | What the API promises its clients across releases: breaking changes, deprecation, the changelog | accepted; amended by 0078 |
 | [0038](0038-limit-attempts.md) | Limit how often the account flows and the token endpoint are tried, per address and per account, in the identity module | accepted |
 | [0039](0039-delete-rows-past-their-retention-period.md) | Delete what the modules keep once its retention period has passed, a batch at a time, from each module's own use case | accepted; amended by 0042 |
 | [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md) | Leave what a newer release queued or wrote: pass jobs over, and record which revision wrote each built-in | accepted |
 | [0041](0041-record-changes-to-who-may-do-what.md) | Record each change to who may do what, with its author, in the module's schema and the change's transaction | accepted; amended by 0046, 0047 and 0049 |
-| [0042](0042-erase-a-user-in-every-module.md) | Erase a deleted user in every module, through a port each module implements and one job that runs them all | accepted; amended by 0052 |
+| [0042](0042-erase-a-user-in-every-module.md) | Erase a deleted user in every module, through a port each module implements and one job that runs them all | accepted; amended by 0052 and 0074 |
 | [0043](0043-only-confirmed-provider-addresses.md) | Use only the addresses a provider says it has confirmed, unless the operator vouches for every address it sends | accepted |
 | [0044](0044-drain-probe-workers-and-name-the-commit.md) | Drain before stopping, probe the workers on a port of their own, and name the build's commit | accepted |
 | [0045](0045-test-in-tiers.md) | Check each push without services, a pull request with the services its change touches, and `main` with everything | accepted; amended by 0057 |
@@ -91,9 +91,14 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0068](0068-record-what-each-ci-job-connects-to-with-harden-runner.md) | Record what each CI job connects to, with Harden-Runner | accepted; amended by 0070 |
 | [0069](0069-report-the-mutants-no-test-catches.md) | Report the mutants that no test catches, on each pull request, with cargo-mutants | accepted |
 | [0070](0070-leave-harden-runner-out-of-the-jobs-that-can-ask-for-an-oidc-token.md) | Leave Harden-Runner out of the jobs that can ask for an OIDC token | accepted |
-| [0071](0071-ask-about-each-item-a-list-returns.md) | Ask about each item a list returns, and refuse the page when one is refused | accepted |
+| [0071](0071-ask-about-each-item-a-list-returns.md) | Ask about each item a list returns, and refuse the page when one is refused | accepted; amended by 0077 |
 | [0072](0072-pin-buildkit-and-the-sbom-generator-and-give-the-releases-scan-its-own-settings.md) | Pin BuildKit and the SBOM generator by digest, and give the release's scan its own settings | accepted |
 | [0073](0073-pin-dtolnay-rust-toolchain-by-commit-in-every-job.md) | Pin `dtolnay/rust-toolchain` by a commit of its master branch, in every job | accepted |
+| [0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md) | Stop a deleted user's access tokens in the request that deletes the account | accepted |
 | [0075](0075-check-that-workflows-pin-what-they-run.md) | Check in `cargo test` that the workflows pin what they run | accepted |
 | [0076](0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md) | Leave GraphiQL and introspection off unless set, and pin GraphiQL's scripts | accepted |
+| [0077](0077-ask-about-each-user-policy-and-service-account-a-list-returns.md) | Ask about each user, policy and service account a list returns | accepted |
+| [0078](0078-describe-the-rest-api-with-a-generated-openapi-document.md) | Describe the REST API with a generated OpenAPI document, committed as `server/openapi.json` and served at `/api/openapi.json` when `APP_OPENAPI` is on | accepted |
+| [0079](0079-minimum-rust-1-95-0.md) | Raise the minimum Rust version to 1.95.0, for object_store 0.14.3 | accepted |
+| [0080](0080-check-that-use-cases-authorize.md) | Check that each use case asks its authorizer, or names its exception | accepted |
 | [0083](0083-refuse-a-rollout-change-made-from-a-stale-read.md) | Refuse a rollout change made from a stale read, with the version its client read | accepted |

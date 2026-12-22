@@ -4,11 +4,12 @@ use async_graphql::{InputObject, SimpleObject};
 use features_application::{FeatureView, RolloutVersion, RolloutView, UpdateFeatureInput};
 use kernel::AppError;
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 use uuid::Uuid;
 use web::DateTime;
 
 /// A feature that is being released, and who it is on for.
-#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Feature")]
 pub struct FeatureDto {
@@ -33,7 +34,7 @@ pub struct FeatureDto {
 
 /// Who a feature is on for: anyone that one of these includes. All empty
 /// means no one, which is where every feature starts.
-#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Rollout")]
 pub struct RolloutDto {
@@ -56,7 +57,7 @@ pub struct RolloutDto {
 /// With `expectedVersion`, the change is saved only while the rollout is
 /// still at that version, so that it undoes no change made since
 /// (ADR 0083).
-#[derive(Debug, Clone, Default, Deserialize, InputObject)]
+#[derive(Debug, Clone, Default, Deserialize, InputObject, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[graphql(name = "RolloutInput")]
 pub struct RolloutRequest {

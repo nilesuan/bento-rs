@@ -15,7 +15,7 @@ use std::{
 use async_trait::async_trait;
 use kernel::AppError;
 use redis::{
-    Cmd, FromRedisValue, RedisError,
+    Cmd, ErrorKind, FromRedisValue, RedisError, ServerErrorKind,
     aio::{ConnectionManager, ConnectionManagerConfig},
 };
 
@@ -222,6 +222,36 @@ impl RedisCache {
         reply.into_iter().nth(1)
     }
 
+    /// Runs `command` on the writer within [`TIMEOUT`](Self::TIMEOUT), and
+    /// outside the pause after failures, as
+    /// [`eviction_policy`](Self::eviction_policy) asks: for a check made as
+    /// a command starts, such as whether the server runs a module's script,
+    /// which tells a server that refuses the command from one that does not
+    /// answer, and pauses nothing.
+    pub async fn check<T: FromRedisValue>(&self, command: Cmd) -> Result<T, Unchecked> {
+        let outcome = tokio::time::timeout(
+            Self::TIMEOUT,
+            command.query_async::<T>(&mut self.writer.clone()),
+        )
+        .await;
+        let cache = self.name.clone();
+        match outcome {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(err)) if refused(&err) => Err(Unchecked::Refused {
+                cache,
+                error: err.to_string(),
+            }),
+            Ok(Err(err)) => Err(Unchecked::NoAnswer {
+                cache,
+                error: err.to_string(),
+            }),
+            Err(_) => Err(Unchecked::NoAnswer {
+                cache,
+                error: format!("no answer within {:?}", Self::TIMEOUT),
+            }),
+        }
+    }
+
     /// Runs `command` on `connection`, unless the cache is paused.
     async fn run<T: FromRedisValue>(
         &self,
@@ -274,6 +304,55 @@ impl RedisCache {
             "the cache at {} failed: {error}",
             self.name
         )))
+    }
+}
+
+/// Why [`RedisCache::check`] got no value. Each names the server by the
+/// variable that set its URL, never by the URL, which may hold a password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unchecked {
+    /// The server answered the command with an error, such as an ACL's
+    /// `NOPERM`, `ERR unknown command`, or a script's error: it refuses the
+    /// command, and will refuse it again until it is configured otherwise.
+    Refused { cache: Arc<str>, error: String },
+    /// The server did not answer within [`RedisCache::TIMEOUT`], could not
+    /// be reached or signed in to, or answered that it cannot yet, as while
+    /// it loads its data or fails over: it may run the command once it
+    /// answers.
+    NoAnswer { cache: Arc<str>, error: String },
+}
+
+impl fmt::Display for Unchecked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused { cache, error } => {
+                write!(f, "the cache at {cache} refused the command: {error}")
+            }
+            Self::NoAnswer { cache, error } => {
+                write!(f, "the cache at {cache} did not answer: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Unchecked {}
+
+/// Whether `err` is the server's refusal of a command, which it will
+/// repeat, rather than no answer: an error that the server sent back, but
+/// not one that says to try again, as while it loads its data, fails over
+/// or has just become a replica.
+fn refused(err: &RedisError) -> bool {
+    match err.kind() {
+        ErrorKind::Extension => true,
+        ErrorKind::Server(kind) => !matches!(
+            kind,
+            ServerErrorKind::BusyLoading
+                | ServerErrorKind::TryAgain
+                | ServerErrorKind::ClusterDown
+                | ServerErrorKind::MasterDown
+                | ServerErrorKind::ReadOnly
+        ),
+        _ => false,
     }
 }
 
@@ -450,6 +529,50 @@ mod tests {
     use super::*;
 
     const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_refusal_is_an_error_that_the_server_sent_and_will_send_again() {
+        for kind in [
+            ErrorKind::Server(ServerErrorKind::NoPerm),
+            ErrorKind::Server(ServerErrorKind::ResponseError),
+            ErrorKind::Server(ServerErrorKind::NoScript),
+            ErrorKind::Server(ServerErrorKind::CrossSlot),
+            ErrorKind::Extension,
+        ] {
+            assert!(refused(&RedisError::from((kind, "refused"))), "{kind:?}");
+        }
+        for kind in [
+            ErrorKind::Io,
+            ErrorKind::AuthenticationFailed,
+            ErrorKind::Server(ServerErrorKind::BusyLoading),
+            ErrorKind::Server(ServerErrorKind::TryAgain),
+            ErrorKind::Server(ServerErrorKind::ClusterDown),
+            ErrorKind::Server(ServerErrorKind::MasterDown),
+            ErrorKind::Server(ServerErrorKind::ReadOnly),
+        ] {
+            assert!(!refused(&RedisError::from((kind, "no answer"))), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn an_unchecked_command_names_the_variable_and_what_the_server_said() {
+        let refused = Unchecked::Refused {
+            cache: "IDENTITY_CACHE_URL".into(),
+            error: "NOPERM no permissions".into(),
+        };
+        assert_eq!(
+            refused.to_string(),
+            "the cache at IDENTITY_CACHE_URL refused the command: NOPERM no permissions"
+        );
+        let no_answer = Unchecked::NoAnswer {
+            cache: "CACHE_URL".into(),
+            error: "no answer within 500ms".into(),
+        };
+        assert_eq!(
+            no_answer.to_string(),
+            "the cache at CACHE_URL did not answer: no answer within 500ms"
+        );
+    }
 
     #[tokio::test]
     async fn a_full_memory_cache_drops_expired_entries_then_the_closest_to_expiring() {

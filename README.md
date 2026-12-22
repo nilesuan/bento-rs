@@ -3,7 +3,7 @@
 [![CI](https://github.com/nilesuan/bento-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/nilesuan/bento-rs/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/nilesuan/bento-rs/badge)](https://scorecard.dev/viewer/?uri=github.com/nilesuan/bento-rs)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Rust 1.94.1+](https://img.shields.io/badge/rust-1.94.1%2B-orange.svg)
+![Rust 1.95.0+](https://img.shields.io/badge/rust-1.95.0%2B-orange.svg)
 
 A Rust API boilerplate: a **modular monolith** built with **clean architecture**, serving **REST and GraphQL** from one binary, with accounts, IAM-style access policies, feature flags, email and file storage ready to use. It is designed to be extended by AI coding agents, with people reviewing.
 
@@ -249,7 +249,7 @@ To hand work to an agent, open an issue with the **Task** template (goal, accept
 
 ## Not included yet
 
-These are deliberate gaps, each a good first decision record and pull request: limits on requests beyond the account flows and the token endpoint, passwords and an identity provider together, multi-factor authentication without a provider, SMS and push notifications, asynchronous events between modules, an OpenAPI document, and streaming uploads and presigned S3 URLs.
+These are deliberate gaps, each a good first decision record and pull request: limits on requests beyond the account flows and the token endpoint, passwords and an identity provider together, multi-factor authentication without a provider, SMS and push notifications, asynchronous events between modules, and streaming uploads and presigned S3 URLs.
 
 ## License
 
