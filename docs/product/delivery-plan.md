@@ -3,18 +3,18 @@
 | Field | Value |
 |---|---|
 | Document ID | DOC-08 |
-| Product or service | bento-rs, the Rust API template: its first release (0.1.0) |
+| Product or service | bento-rs, the Rust API template: its first release (0.1.0), and 0.2.0 |
 | Owner | Maintainer |
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-11 |
+| Last reviewed | 2026-12-23 |
 | Review trigger | When a pull request is added to, merged from or dropped from the release, or a gate changes |
 | Related work | [PRD](prd.md), [roadmap](roadmap.md), [risks](risks.md), [status](status.md), [test report](test-report.md), [open pull requests](https://github.com/nilesuan/bento-rs/pulls) |
 
 ## Goal and boundaries
 
-- **Intended outcome and release scope:** release 0.1.0, the template with every capability in the [PRD](prd.md), on `main`.
+- **Intended outcome and release scope:** release 0.1.0, the template with every capability in the [PRD](prd.md), on `main`. Then 0.2.0, as the maintainer decided on 2026-12-15: the fixes for the five vulnerabilities of 0.1.0 ([KI-27](known-issues.md#ki-27-five-vulnerabilities-of-010)), with every change merged into `main` since 0.1.0, and on 2026-12-16 that it waits for the fixes of KI-08, KI-17, KI-26 and KI-28's weaknesses still open then.
 - **Invariants that must remain true at every merge:**
   - every CI check passes;
   - no module depends on another, and no inner layer on a framework;
@@ -80,6 +80,7 @@ Each pull request of the stack is based on the one before it, so each holds ever
 | 45 | #47 erasing a user and their data in every module (KI-16, ADR 0042) | Maintainer | `main` | Merged, 2026-12-06 | CI on the pull request and on `main` |
 | 46 | #48 docs: the roadmap plans the OpenAPI document (KI-08) | Maintainer | `main` | Merged, 2026-12-06 | CI on `main` |
 | Release | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Merge, and steps 32 to 46 | Done, 2026-12-11 | The tag `v0.1.0` on `d4873ee`, and its [GitHub release](https://github.com/nilesuan/bento-rs/releases/tag/v0.1.0) ([status](status.md#boundary-decision-and-updates)) |
+| Release 0.2.0 | Release 0.2.0: KI-27's fixes, and those of KI-08, KI-17, KI-26 and KI-28, with every change since 0.1.0; the changelog's release section, a tag and a GitHub release, then the five advisories marked as patched in it | Maintainer | #150, #175 and #182, merged by 2026-12-16; the fixes of KI-08, KI-17, KI-26 and KI-28, merged by @@274WHEN@@ | Decided on 2026-12-15 and 2026-12-16; the tag is pending | Pending: the tag `v0.2.0`, its image and its GitHub release ([status](status.md#boundary-decision-and-updates)) |
 | First project | The first project made from 0.1.0 | Maintainer | Release | Unknown | The project builds and passes CI after `cargo xtask rename` |
 
 **#15 and #31 were not part of the stack.** #15 added the Claude Code GitHub workflows, and #31 made the review check a pull request's head and base before it queues. Both were squash-merged into `main` on 2026-12-05, before the stack. Since 2026-12-05 the review workflow is turned off, and only the maintainer starts Claude in GitHub, until the maintainer decides otherwise ([AI-assisted delivery](ai-assisted-delivery.md#enforcement-design)).
@@ -93,6 +94,7 @@ Each pull request of the stack is based on the one before it, so each holds ever
 | The stack is complete | Every requested capability has a pull request | #1 to #14, #16 and #17 open, each with CI passing | Reached on 2026-12-04. The fixes before 0.1.0 follow it | Maintainer |
 | The fixes decided on 2026-12-05 are merged | The maintainer's decisions on the known issues and the PRD's questions | #35 to #47 merged, each passing CI on `main` ([test report](test-report.md#ci-runs-on-main-since-the-stack)) | Reached on 2026-12-06 | Maintainer |
 | Release 0.1.0 | The stack is reviewed and merged in order; the release gates below pass on `main` | A `v0.1.0` tag, a GitHub release and a dated section in the [changelog](../../CHANGELOG.md) | Reached on 2026-12-11 | Maintainer |
+| Release 0.2.0 | KI-27's fixes on `main`, #150, #175 and #182 merged, and the fixes of KI-08, KI-17, KI-26 and KI-28; the release gates below pass on the release commit | A `v0.2.0` tag, a GitHub release, a dated section in the [changelog](../../CHANGELOG.md#020---2026-12-23), and the five advisories marked as patched in 0.2.0 | Decided on 2026-12-15 and 2026-12-16; not reached: the tag is pending | Maintainer |
 | The first project | 0.1.0 released | A repository created from the template that builds and passes CI | Not set | Maintainer |
 
 ## Capacity and budget
@@ -121,6 +123,8 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
   - [status](status.md) records the release.
 
   For 0.1.0, the maintainer decided on 2026-12-11 to release without the security review and the reviews that FR-19, FR-20, NFR-08, NFR-11 and NFR-17 rest on, each accepted as NOT RUN, with an issue to follow it up ([status](status.md#boundary-decision-and-updates)).
+
+  For 0.2.0, the maintainer decided on 2026-12-15 to release KI-27's fixes, once #150, #175 and #182 had merged, which they had by 2026-12-16, and on 2026-12-16 that it waits for the fixes of KI-08, KI-17, KI-26 and KI-28's weaknesses still open then, which had all merged by @@274WHEN@@ ([status](status.md#boundary-decision-and-updates)). The changelog has its section, and status records the decisions. They record no check of the [known issue gate](known-issues.md#known-issues), whose wording is 0.1.0's, nor a security review of the code merged since 0.1.0's; the reviews that FR-19, FR-20 and NFR-17 rest on, #133 and #136, have not run.
 
 **Release gates.** The CI checks on the release commit, from a run that checks everything, as each push to `main` does ([ADR 0045](../adr/0045-test-in-tiers.md)):
 - the checks of each push: What changed, Format and lint, Tests without services, Migrations, Unused dependencies, Dependencies (since #115), Workflow lint, Workflow security (since #155), Secrets (since #157), Code patterns (since #162) and Doc warnings;

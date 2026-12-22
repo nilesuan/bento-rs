@@ -8,14 +8,14 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-11 |
+| Last reviewed | 2026-12-23 |
 | Review trigger | At each release, when a project made from the template reports a need, and when an assumption is tested |
 | Related work | [Product brief](product-brief.md), [PRD](prd.md), [delivery plan](delivery-plan.md), [assumptions](assumptions.md), [not included](../architecture.md#not-included-yet) |
 
 ## Direction and planning horizon
 
 The template is meant to be the starting point for the maintainer's future Rust APIs ([product brief](product-brief.md)).
-- **Now** is the first release, 0.1.0.
+- **Now** is the first release, 0.1.0, made on 2026-12-11, and 0.2.0, which the maintainer decided on 2026-12-15 to release with the fixes for five of its vulnerabilities.
 - **Next** holds what a project is likely to need before it faces the internet or grows.
 - **Later** holds the rest of what [architecture.md](../architecture.md#not-included-yet) leaves out.
 
@@ -25,7 +25,8 @@ No date on this page is a commitment. The order of Next and Later is a forecast,
 
 | Horizon | Outcome or problem | Candidate capability | Evidence and rationale | Success measure | Confidence | Dependency | Owner |
 |---|---|---|---|---|---|---|---|
-| Now | A project can start from working, tested foundations | Release 0.1.0: the initial template and the stack of pull requests ([PRD](prd.md), [delivery plan](delivery-plan.md#ordered-work)) | The maintainer's requests | Every CI check passes on the release commit. The [known issue gate](known-issues.md#known-issues) is met: KI-06 to KI-09 and KI-17 to KI-20 have recorded decisions, the other open issues are closed, and closure evidence covers every fix required for 0.1.0. The first project is created from the release | High: built and in review | The maintainer's review of the stack | Maintainer |
+| Now | A project can start from working, tested foundations | Release 0.1.0: the initial template and the stack of pull requests ([PRD](prd.md), [delivery plan](delivery-plan.md#ordered-work)) | The maintainer's requests | Every CI check passes on the release commit. The [known issue gate](known-issues.md#known-issues) is met: KI-06 to KI-09 and KI-17 to KI-20 have recorded decisions, the other open issues are closed, and closure evidence covers every fix required for 0.1.0. The first project is created from the release | Done: released on 2026-12-11 ([status](status.md#boundary-decision-and-updates)) | The maintainer's review of the stack | Maintainer |
+| Now | A project made from 0.1.0, and a deployment of it, can take the fixes for its vulnerabilities | Release 0.2.0: the fixes for KI-27's five vulnerabilities of 0.1.0, and those of KI-08, KI-17, KI-26 and KI-28, with every change merged since 0.1.0 ([changelog](../../CHANGELOG.md#020---2026-12-23)). Decided on 2026-12-15 and 2026-12-16 | [KI-27](known-issues.md#ki-27-five-vulnerabilities-of-010); [status](status.md#boundary-decision-and-updates) | Every CI check passes on the release commit; the tag `v0.2.0` publishes a signed image; each of the five advisories names 0.2.0 as patched | High: decided, and every fix it waits for merged; the tag is pending | None | Maintainer |
 | Now | A deployment rolls out, rolls back and stops safely | Done before 0.1.0: workers leave job kinds they do not know, and an older build leaves newer built-ins alone (KI-14, #36); a delay before shutdown while readiness answers 503, a health signal for `bento work` and the commit beside the version (#44); commands that repair access start while a provider is down (#45). Decided on 2026-12-05 | [PRD](prd.md#open-questions-and-decision) | A rollback and a rollout pass a test each | High: done | None | Maintainer |
 | Now | Clients know what the API promises | Done before 0.1.0: problem details for unknown routes, wrong methods and request timeouts (#40), where those responses had empty bodies; GraphQL `Int` values that fit 32 bits (#39); a written compatibility policy ([ADR 0037](../adr/0037-what-the-api-promises-its-clients.md)) and versioning policy ([ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md)). Decided on 2026-12-05 | [API contract](api-contract.md); [PRD](prd.md#open-questions-and-decision) | REST errors from routes and middleware have problem details, except OAuth token errors and readiness failures, which return their own JSON. Hyper can return 400, 414 or 431 without a body. GraphQL operation errors are in `errors` in a 200 response. No value overflows `Int` | High: done | None | Maintainer |
 | Now | A project need not add its own attempt limits or CORS before it faces the internet | Done before 0.1.0: limits on sign-in, sign-up, the emails and the token endpoint (#42), and CORS, off until a setting lists the origins (#41). Moved from Next on 2026-12-06 | architecture.md says those endpoints need it before they face the internet; [threat model](threat-model.md); KI-02, KI-03 | A project exposes the API with no attempt limit or CORS of its own to add. TLS in front, and the rest of the deployment's work in the [threat model](threat-model.md), stay the project's | High: done | None | Maintainer |
@@ -72,6 +73,7 @@ No date on this page is a commitment. The order of Next and Later is a forecast,
 | 2026-12-08 | Rows added for the maintainer's questions of 2026-12-08, each with its issue: issues #84 to #86 in Next, and #87 to #95 in Later, of which #92, passkeys, joins the row of stronger accounts. Two needed less than they seemed to: sent emails are already deleted after `MAIL_RETENTION_DAYS`, so the retention row is about the records of changes, which are kept for good; and single sign-on already works through an identity provider, so its row is docs only | The questions, checked against `main` at `3f7167d`; the verified facts in each issue | Maintainer | Pull request #96 |
 | 2026-12-09 | Advisory and licence checks in CI moved from Next to Now, done | Issue #69; [ADR 0056](../adr/0056-check-every-crates-advisories-and-licences.md) | Maintainer | Pull request #115 |
 | 2026-12-11 | The OpenAPI document set for the next release, when the maintainer decided the known issues still open, each as proposed | [KI-08](known-issues.md#ki-06-to-ki-09-and-ki-17-to-ki-20) | Maintainer | Pull request #137 |
+| 2026-12-23 | 0.1.0 marked released, and 0.2.0 added to Now: the maintainer decided on 2026-12-15 to release KI-27's fixes as 0.2.0, and on 2026-12-16 that it waits for the fixes of KI-08, KI-17, KI-26 and KI-28. The OpenAPI document and its check are in it; the outbox move and the telemetry, set for 0.2.0 on 2026-12-06, are not: their release is not set | [KI-27](known-issues.md#ki-27-five-vulnerabilities-of-010); [status](status.md#boundary-decision-and-updates) | Maintainer | Pull request #200 |
 
 ## Links
 
