@@ -925,6 +925,7 @@ mod revoked_tokens {
             a_revoked_session_is_refused_and_no_other,
             a_revoked_principal_is_refused_in_every_session_and_in_none,
             entries_last_their_time_to_live_and_no_longer,
+            an_entry_listed_again_keeps_the_later_end,
             several_sessions_or_none_can_be_revoked_at_once,
             a_token_issued_before_the_list_began_is_refused,
         ];
@@ -1023,6 +1024,52 @@ mod revoked_tokens {
 
         assert!(!revoked(list, Uuid::now_v7(), Some(session)).await);
         assert!(!revoked(list, principal, None).await);
+    }
+
+    /// Instances whose request timeouts differ list a deleted user for
+    /// different times: the last to write must not cut the other short.
+    async fn an_entry_listed_again_keeps_the_later_end(list: &dyn RevokedTokens) {
+        let (shortened, lengthened) = (Uuid::now_v7(), Uuid::now_v7());
+        let (session, other) = (SessionId::new(), SessionId::new());
+        let short = TimeDelta::milliseconds(300);
+
+        // Long, then short: the long one stays.
+        list.revoke_principal(shortened, MINUTE)
+            .await
+            .expect("revoke");
+        list.revoke_principal(shortened, short)
+            .await
+            .expect("revoke again");
+        list.revoke_sessions(&[session], MINUTE)
+            .await
+            .expect("revoke");
+        list.revoke_sessions(&[session], short)
+            .await
+            .expect("revoke again");
+        // Short, then long: the long one wins.
+        list.revoke_principal(lengthened, short)
+            .await
+            .expect("revoke");
+        list.revoke_principal(lengthened, MINUTE)
+            .await
+            .expect("revoke again");
+        list.revoke_sessions(&[other], short).await.expect("revoke");
+        list.revoke_sessions(&[other], MINUTE)
+            .await
+            .expect("revoke again");
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        assert!(
+            revoked(list, shortened, None).await,
+            "a shorter revocation cut a longer one short"
+        );
+        assert!(
+            revoked(list, Uuid::now_v7(), Some(session)).await,
+            "a shorter revocation cut a session's longer one short"
+        );
+        assert!(revoked(list, lengthened, None).await);
+        assert!(revoked(list, Uuid::now_v7(), Some(other)).await);
     }
 
     async fn several_sessions_or_none_can_be_revoked_at_once(list: &dyn RevokedTokens) {
@@ -1266,6 +1313,181 @@ mod postgres {
                 .expect("read consumed link")
                 .expect("link exists")
                 .is_usable_for(TokenPurpose::ResetPassword, now)
+        );
+    }
+}
+
+/// A cache server that does not answer may run the list's script once it
+/// does: its check says so, and refuses nothing.
+#[tokio::test]
+async fn the_revocation_scripts_check_tells_no_answer_from_a_refusal() {
+    // Nothing listens on port 1.
+    let connection = platform::cache::redis_connection("redis://127.0.0.1:1").expect("a valid URL");
+    let list = identity_infrastructure::RedisRevokedTokens::new(platform::cache::RedisCache::new(
+        "IDENTITY_CACHE_URL",
+        connection.clone(),
+        connection,
+    ));
+
+    let answer = list.check().await;
+
+    assert!(
+        matches!(answer, Err(platform::cache::Unchecked::NoAnswer { .. })),
+        "{answer:?}"
+    );
+}
+
+// The tests are in a module named after the integration whose service
+// they need, which CI selects them by (xtask/src/integrations.rs).
+mod redis {
+    use identity_domain::RevokedTokens;
+    use identity_infrastructure::RedisRevokedTokens;
+    use kernel::TimeDelta;
+    use platform::cache::{RedisCache, Unchecked, redis_connection};
+    use uuid::Uuid;
+
+    /// The Valkey of `docker-compose.yml`, on the writer alone, as its
+    /// default user, who may run every command.
+    fn admin() -> RedisCache {
+        server("redis://localhost:6379")
+    }
+
+    fn server(url: &str) -> RedisCache {
+        let connection = redis_connection(url).expect("a valid URL");
+        RedisCache::new("IDENTITY_CACHE_URL", connection.clone(), connection)
+    }
+
+    /// Adds a user of that Valkey, with the password `secret`, whom
+    /// `rules` limit, as an ACL may, and returns its name.
+    async fn limited_user(rules: &[&str]) -> String {
+        let name = format!("check-{}", Uuid::now_v7());
+        let mut command = ::redis::cmd("ACL");
+        command.arg("SETUSER").arg(&name).arg("on").arg(">secret");
+        for rule in rules {
+            command.arg(*rule);
+        }
+        let () = admin().command(command).await.expect("add the user");
+        name
+    }
+
+    async fn remove_user(name: &str) {
+        let mut command = ::redis::cmd("ACL");
+        command.arg("DELUSER").arg(name);
+        let _: i64 = admin().command(command).await.expect("remove the user");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revocation_scripts_check_passes_where_the_server_runs_it() {
+        let list =
+            RedisRevokedTokens::with_prefix(admin(), format!("test:revoked:{}", Uuid::now_v7()));
+
+        list.check().await.expect("the script runs");
+    }
+
+    /// An ACL that refuses scripts, or the list's keys while it gives the
+    /// limits on attempts theirs: the check finds either out, as a refusal.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revocation_scripts_check_finds_out_a_server_that_refuses_it() {
+        let prefix = format!("test:revoked:{}", Uuid::now_v7());
+        let without_scripts = limited_user(&["~*", "+@all", "-@scripting"]).await;
+        let other_keys = limited_user(&["~test:attempts:*", "+@all"]).await;
+        let mut answers = Vec::new();
+        for user in [&without_scripts, &other_keys] {
+            let server = server(&format!("redis://{user}:secret@localhost:6379"));
+            let list = RedisRevokedTokens::with_prefix(server, prefix.clone());
+            answers.push((user.clone(), list.check().await));
+        }
+        remove_user(&without_scripts).await;
+        remove_user(&other_keys).await;
+
+        for (user, answer) in answers {
+            match answer {
+                Err(Unchecked::Refused { cache, error }) => {
+                    assert_eq!(&*cache, "IDENTITY_CACHE_URL");
+                    assert!(!error.contains("secret"), "{error}");
+                }
+                other => panic!("{user}: {other:?}"),
+            }
+        }
+    }
+
+    /// An ACL that lets the script write some kinds of the list's keys but
+    /// not the other: the check runs it on a key of each kind that the list
+    /// writes, a session's and a principal's, so it finds out either, and
+    /// passes where the ACL allows those two kinds and nothing else.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revocation_scripts_check_runs_it_on_each_kind_of_key_that_the_list_writes() {
+        let prefix = format!("test:revoked:{}", Uuid::now_v7());
+        // `[^p]*`: every key of the list but principals'; `[^s]*`, but
+        // sessions'.
+        let but_principals = limited_user(&[&format!("~{prefix}:[^p]*"), "+@all"]).await;
+        let but_sessions = limited_user(&[&format!("~{prefix}:[^s]*"), "+@all"]).await;
+        let the_lists_keys = limited_user(&[
+            &format!("~{prefix}:session:*"),
+            &format!("~{prefix}:principal:*"),
+            "+@all",
+        ])
+        .await;
+        let mut answers = Vec::new();
+        for user in [&but_principals, &but_sessions, &the_lists_keys] {
+            let server = server(&format!("redis://{user}:secret@localhost:6379"));
+            let list = RedisRevokedTokens::with_prefix(server, prefix.clone());
+            answers.push(list.check().await);
+        }
+        for user in [&but_principals, &but_sessions, &the_lists_keys] {
+            remove_user(user).await;
+        }
+
+        let [principals, sessions, both] = &answers[..] else {
+            panic!("three answers: {answers:?}");
+        };
+        assert!(
+            matches!(principals, Err(Unchecked::Refused { .. })),
+            "a server that refuses principals' keys passed: {principals:?}"
+        );
+        assert!(
+            matches!(sessions, Err(Unchecked::Refused { .. })),
+            "a server that refuses sessions' keys passed: {sessions:?}"
+        );
+        assert_eq!(both, &Ok(()), "the list's own keys are enough");
+    }
+
+    /// A key on the list of revoked tokens that has no end, which only
+    /// someone writing to the server by hand can make, keeps it: listing it
+    /// for a while would let it lapse.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revoked_tokens_script_never_gives_an_end_to_an_entry_that_has_none() {
+        let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
+        let server = RedisCache::new(
+            "the Valkey of docker-compose.yml",
+            connection.clone(),
+            connection,
+        );
+        let prefix = format!("test:revoked:{}", Uuid::now_v7());
+        let list = RedisRevokedTokens::with_prefix(server.clone(), prefix.clone());
+        let user = Uuid::now_v7();
+        let key = format!("{prefix}:principal:{user}");
+        // `::redis`, the crate: inside this module, `redis` is the module.
+        let mut set = ::redis::cmd("SET");
+        set.arg(&key).arg(1);
+        let () = server.command(set).await.expect("list the user for good");
+
+        let listed = list.revoke_principal(user, TimeDelta::minutes(1)).await;
+        let mut pttl = ::redis::cmd("PTTL");
+        pttl.arg(&key);
+        let left: i64 = server.command(pttl).await.expect("ask");
+        let mut del = ::redis::cmd("DEL");
+        del.arg(&key);
+        let _: i64 = server.command(del).await.expect("clean up");
+
+        listed.expect("list the user for a minute");
+        assert_eq!(
+            left, -1,
+            "listing the user for a minute gave the entry an end"
         );
     }
 }
