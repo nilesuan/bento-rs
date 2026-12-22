@@ -459,7 +459,7 @@ impl Modules {
             identity_changes: Arc::new(service_accounts.clone()),
             client_secrets: Arc::new(service_accounts),
             attempts: attempt_limiter(identity_cache.clone()),
-            revoked_tokens: revoked_tokens(identity_cache, &*clock).await,
+            revoked_tokens: revoked_tokens(identity_cache, &*clock),
             job_queue,
             dead_jobs: Arc::new(dead_jobs.clone()),
             job_changes: Arc::new(dead_jobs),
@@ -846,12 +846,9 @@ impl Modules {
 
 /// The list of revoked access tokens (ADR 0026): on the identity module's
 /// cache server, which every instance shares, or in this process's memory
-/// when there is none, which begins as the process starts. Warns when the
-/// server may evict entries, which would let revoked tokens back in.
-async fn revoked_tokens(
-    cache_server: Option<RedisCache>,
-    clock: &dyn Clock,
-) -> Arc<dyn RevokedTokens> {
+/// when there is none, which begins as the process starts. Whether that
+/// server may evict the list's entries, [`check_eviction_policy`] asks.
+fn revoked_tokens(cache_server: Option<RedisCache>, clock: &dyn Clock) -> Arc<dyn RevokedTokens> {
     let Some(server) = cache_server else {
         tracing::info!(
             "revoked access tokens are kept in this process: with more than one instance, \
@@ -859,8 +856,24 @@ async fn revoked_tokens(
         );
         return Arc::new(InMemoryRevokedTokens::starting_at(clock.now()));
     };
+    Arc::new(RedisRevokedTokens::new(server))
+}
+
+/// Warns when the identity module's cache server may evict an entry of the
+/// list of revoked access tokens (ADR 0026), which would let the token it
+/// refuses back in until it expires: when the server says that its
+/// `maxmemory-policy` is not `noeviction`, and when it does not say, as
+/// ElastiCache and MemoryDB, which refuse `CONFIG`, do not. Without a
+/// cache server, the list is in this process's memory, and nothing is
+/// asked. `serve` and `work`, which use the list, call it once as they
+/// start; the other commands send the server no `CONFIG`. Neither warning
+/// names the server's URL, which may hold a password.
+pub async fn check_eviction_policy(cache_server: Option<&RedisCache>) {
+    let Some(server) = cache_server else {
+        return;
+    };
     match server.eviction_policy().await.as_deref() {
-        None | Some("noeviction") => {}
+        Some("noeviction") => {}
         Some(policy) => tracing::warn!(
             policy,
             "the identity module's cache server may evict keys when it runs out of memory, \
@@ -868,8 +881,15 @@ async fn revoked_tokens(
              set maxmemory-policy to noeviction, or give the module a server of its own \
              (IDENTITY_CACHE_URL)"
         ),
+        None => tracing::warn!(
+            "the eviction policy of the identity module's cache server could not be read: it \
+             refused CONFIG, as ElastiCache and MemoryDB do, or did not answer. A server that \
+             evicts keys when it runs out of memory lets a revoked access token whose entry it \
+             evicts work again until it expires: set maxmemory-policy to noeviction, and check \
+             it where the server is configured, such as its parameter group, or give the \
+             module a server of its own (IDENTITY_CACHE_URL)"
+        ),
     }
-    Arc::new(RedisRevokedTokens::new(server))
 }
 
 /// Every module, by name, with its migrations, in the order they run.
