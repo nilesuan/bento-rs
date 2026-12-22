@@ -741,7 +741,10 @@ type Query {
 	"""
 	Every user, newest first, a page at a time: the `first` users
 	(20, at most 100), older than the user `after` names, or the `last`
-	ones, newer than the user `before` names. Needs `users:ListUsers`.
+	ones, newer than the user `before` names. Needs `users:ListUsers`. A
+	page also needs `users:ListUsers` and `users:GetUser` for each user
+	on it, as reading the user does: a caller who may not read users is
+	refused every page that holds one, with `FORBIDDEN`.
 	"""
 	users(first: Int, after: String, last: Int, before: String): UserConnection!
 	"""
@@ -788,7 +791,11 @@ type Query {
 	"""
 	enabledFeatures: [String!]!
 	"""
-	Every policy, by name. Needs `access:ListPolicies`.
+	Every policy, by name, with its document. Needs
+	`access:ListPolicies`, then `access:ListPolicies` and
+	`access:GetPolicy` for each policy, as reading the policy does: a
+	caller who may not read policies is refused the list, with
+	`FORBIDDEN`.
 	"""
 	policies: [Policy!]!
 	"""
@@ -855,7 +862,11 @@ type Query {
 	The service accounts, the newest first, a page at a time: the
 	`first` ones (20, at most 100), created before the one `after`
 	names, or the `last` ones, created after the one `before` names.
-	Needs `identity:ListServiceAccounts`.
+	Needs `identity:ListServiceAccounts`. A page also needs
+	`identity:ListServiceAccounts` and `identity:GetServiceAccount` for
+	each account on it, as reading the account does: a caller who may
+	not read service accounts is refused every page that holds one, with
+	`FORBIDDEN`.
 	"""
 	serviceAccounts(first: Int, after: String, last: Int, before: String): ServiceAccountConnection!
 	"""
