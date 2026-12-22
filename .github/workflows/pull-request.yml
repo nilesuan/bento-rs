@@ -363,8 +363,12 @@ jobs:
           # settings from a .oasdiff.* or oasdiff.* file in the folder it
           # runs in, and one could hide every path from it, or upload the
           # documents. No document here refers to another file or address.
+          # server/openapi-levels.txt raises the levels that ADR 0037 calls
+          # breaking and oasdiff does not: an optional property taken out of
+          # a response, as every field that may be null is described.
           cd "$RUNNER_TEMP"
           oasdiff breaking base.json "$GITHUB_WORKSPACE/server/openapi.json" \
             --fail-on ERR \
+            --severity-levels "$GITHUB_WORKSPACE/server/openapi-levels.txt" \
             --err-ignore "$GITHUB_WORKSPACE/server/openapi-breaking.md" \
             --allow-external-refs=false

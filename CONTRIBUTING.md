@@ -32,7 +32,7 @@ CI already checks formatting, lints, tests, the dependency rule, the GraphQL sna
 - Do the tests show the behaviour, or do they just execute the code?
 - Is every new dependency needed, and is it in the right layer?
 - Do new error codes follow `<module>.<snake_case>`, with no shipped code changed?
-- Are the `server/schema.graphql` and `server/openapi.json` diffs intended, and backward compatible ([ADR 0037](docs/adr/0037-what-the-api-promises-its-clients.md))? A REST change shows in `server/openapi.json`. The REST compatibility job does not catch every break, such as an optional field removed from a response ([ADR 0090](docs/adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)); and is each line a change adds to `server/openapi-breaking.md` a break ADR 0037 allows, with its replacement, and in the changelog?
+- Are the `server/schema.graphql` and `server/openapi.json` diffs intended, and backward compatible ([ADR 0037](docs/adr/0037-what-the-api-promises-its-clients.md))? A REST change shows in `server/openapi.json`. The REST compatibility job does not catch every break, such as a deprecated route removed too soon ([ADR 0090](docs/adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)); and is each line a change adds to `server/openapi-breaking.md` a break ADR 0037 allows, with its replacement, and in the changelog?
 - Are migrations only added, never edited?
 - Are the docs and the AGENTS.md files still true?
 
