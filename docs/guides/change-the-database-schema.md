@@ -93,7 +93,7 @@ A foreign key joins tables of the same module only.
 In production, run `bento migrate` as its own step before the rollout, and run every instance with `DATABASE_RUN_MIGRATIONS=false`. A process that starts to migrate while the step runs waits its turn. A process of a release from before #152, such as 0.1.0, does not: it waits for sqlx's lock within a statement, and can deadlock with a process that builds an index `CONCURRENTLY` ([KI-26](../product/known-issues.md#ki-26-migrating-in-more-than-one-process-at-once)). So in the rollout from such a release, run the step alone: until it ends, start no other process that migrates, of either release. The steps are in [build and deployment](../product/build-and-deployment.md#deployment-procedure) and the [runbook](../product/runbook.md) (RB-01). A separate step has three advantages over migrating at each start:
 - a slow migration does not hold up an instance's start, or fail its health check;
 - a failure is one failed step, while the old release keeps serving, rather than instances that restart over and over;
-- the step can connect as a database role that may change the schema, and the instances as one that may only read and write the tables.
+- the step can connect as a database role that may change the schema, and the instances as one that may only read and write the tables ([the grants](../product/build-and-deployment.md#two-database-roles)).
 
 Migrating at each start suits development, and a single instance.
 
