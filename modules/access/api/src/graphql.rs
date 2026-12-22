@@ -21,7 +21,11 @@ impl AccessQuery {
 
 #[Object]
 impl AccessQuery {
-    /// Every policy, by name. Needs `access:ListPolicies`.
+    /// Every policy, by name, with its document. Needs
+    /// `access:ListPolicies`, then `access:ListPolicies` and
+    /// `access:GetPolicy` for each policy, as reading the policy does: a
+    /// caller who may not read policies is refused the list, with
+    /// `FORBIDDEN`.
     async fn policies(&self, ctx: &Context<'_>) -> Result<Vec<PolicyDto>> {
         let policies = self
             .use_cases
