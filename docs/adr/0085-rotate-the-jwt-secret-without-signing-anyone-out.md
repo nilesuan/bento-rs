@@ -30,7 +30,7 @@ The second changes what the use cases count: several keys for one address or acc
 ## Consequences
 
 - A routine rotation signs nobody out, and, with `AUTH_ATTEMPTS_KEY` set, starts no count again. A leaked secret is still cut off at once, by listing nothing; with `AUTH_ATTEMPTS_KEY` set, the counts survive that too.
-- While a rotation's restart rolls through the instances, one still on the old settings refuses the tokens that one on the new settings signs: its clients get one 401 and refresh, as refresh tokens owe nothing to the secret. To spare them that, list the new secret in `AUTH_JWT_PREVIOUS_SECRETS` on every instance first, then swap the two.
+- While a rotation's restart rolls through the instances, one still on the old settings refuses the tokens that one on the new settings signs: its clients get a 401 and refresh, again each time such a token reaches it, until it restarts, as refresh tokens owe nothing to the secret. To spare them that, list the new secret in `AUTH_JWT_PREVIOUS_SECRETS` on every instance first, then swap the two.
 - A token signed before this release has no `kid`, and only the current secret reads it: a rotation within one access-token lifetime of deploying this release refuses those tokens, and their clients refresh once.
 - A token is checked with one secret, however many are listed.
 - `AUTH_ATTEMPTS_KEY` is one more secret to keep in the secret store, the same on every instance. Changing it starts every count again. Anyone who learns it can tell whose a stored count is, if they can also read the store that holds the counts; set to an old JWT secret, it is as secret as that one was.

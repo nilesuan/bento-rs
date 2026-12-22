@@ -64,7 +64,7 @@ Replace the secret on a schedule, when someone who knew it leaves, or when it ma
 3. Once the last instance has restarted, wait one access-token lifetime, `AUTH_ACCESS_TOKEN_TTL_SECS`, 15 minutes by default: by then, every token that the old secret signed has expired.
 4. Remove the old secret from `AUTH_JWT_PREVIOUS_SECRETS`, and restart every instance again. No token that it signed works from then on.
 
-While step 2's restart rolls through, an instance still on the old settings refuses the tokens that the restarted ones sign, and its clients refresh once: refresh tokens owe nothing to the secret, so no session ends. To spare them even that, first add the new secret to `AUTH_JWT_PREVIOUS_SECRETS` alone, and restart every instance; then do step 2.
+While step 2's restart rolls through, an instance still on the old settings refuses the tokens that the restarted ones sign, and its clients refresh, again each time such a token reaches it, until it restarts: refresh tokens owe nothing to the secret, so no session ends. To spare them even that, first add the new secret to `AUTH_JWT_PREVIOUS_SECRETS` alone, and restart every instance; then do step 2.
 
 **An emergency replacement**, after a leak: set `AUTH_JWT_SECRET` to a new secret, leave the leaked one out of `AUTH_JWT_PREVIOUS_SECRETS`, and restart every instance at once. Every token that the leaked secret signed is refused from then on, and its clients refresh, unless their session was ended meanwhile. The counts of attempts go on, as they are kept by `AUTH_ATTEMPTS_KEY`; if that key leaked too, or holds the leaked value, replace it as well, and they start again. Then follow the runbook's [RB-08](../product/runbook.md#rb-08-rotate-a-secret).
 
