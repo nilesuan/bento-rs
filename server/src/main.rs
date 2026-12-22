@@ -26,6 +26,7 @@ use anyhow::{Context, bail};
 use axum::http::{HeaderName, HeaderValue};
 use files_domain::BlobStore;
 use files_infrastructure::{LocalBlobStore, S3BlobStore, S3Settings};
+use identity_domain::AttemptKeys;
 use jobs_domain::JobQueue;
 use jobs_infrastructure::{PgJobQueue, RabbitJobQueue, SqsJobQueue};
 use kernel::{Actor, Clock, SystemClock};
@@ -41,8 +42,9 @@ use platform::{
     telemetry::{self, Service},
 };
 use server::{
-    App, ClientIp, Health, Heartbeat, Modules, Settings, Sweeper, Worker, check_eviction_policy,
-    deliver_notifications, migrations, module_names, notification_heartbeat,
+    App, ClientIp, Health, Heartbeat, Modules, RequestLimits, Settings, Sweeper, Worker,
+    check_eviction_policy, deliver_notifications, migrations, module_names, notification_heartbeat,
+    request_limiter, route_limits,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
@@ -481,6 +483,44 @@ async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyho
     Ok(())
 }
 
+/// The limits on requests that `APP_RATE_LIMIT_*` set for every route,
+/// and the routes' own (`route_limits`), counted on the identity module's
+/// cache server beside the attempts, or in memory without one (ADR 0084).
+/// Their keys are the attempts': derived from `AUTH_JWT_SECRET`, which
+/// every instance shares. Behind an identity provider there is no such
+/// secret, so each instance draws its own, and counts apart.
+fn request_limits(config: &Config, resources: &Resources) -> anyhow::Result<RequestLimits> {
+    let settings = Settings::from_config(config)?;
+    let on = config.http.request_limits.per_principal > 0
+        || config.http.request_limits.per_address > 0
+        || !route_limits().is_empty();
+    let keys = match settings.attempt_keys() {
+        Some(keys) => keys.clone(),
+        None => {
+            if on {
+                tracing::info!(
+                    "requests are counted under keys of this process's own, as an identity \
+                     provider keeps the accounts and AUTH_JWT_SECRET is not set: with more than \
+                     one instance, each counts its own"
+                );
+            }
+            AttemptKeys::random()
+        }
+    };
+    let limiter = request_limiter(resources.module("identity")?.cache_server, on);
+    let limits = RequestLimits::new(&config.http.request_limits, keys, limiter)?
+        .with_routes(route_limits())?;
+    if limits.is_on() {
+        tracing::info!(
+            per_principal = config.http.request_limits.per_principal,
+            per_address = config.http.request_limits.per_address,
+            window_secs = config.http.request_limits.window.as_secs(),
+            "requests are limited (APP_RATE_LIMIT_*)"
+        );
+    }
+    Ok(limits)
+}
+
 /// Serves HTTP, and runs the background workers unless `APP_RUN_WORKERS`
 /// is false, until Ctrl-C or SIGTERM.
 async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyhow::Result<()> {
@@ -505,6 +545,7 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
         tracing::info!("background workers off (APP_RUN_WORKERS=false): run `bento work`");
         Vec::new()
     };
+    let request_limits = request_limits(config, &resources)?;
     let health = Health::new(Some(Arc::new(resources)), Vec::new());
 
     let client_ip = match &config.http.client_ip_header {
@@ -545,6 +586,7 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
         cors_allowed_origins,
         graphiql: config.http.graphiql,
         introspection: config.http.graphql_introspection,
+        request_limits,
     };
     let addr = config.http.addr();
     let listener = TcpListener::bind(addr)

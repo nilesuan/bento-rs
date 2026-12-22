@@ -20,9 +20,9 @@ use identity_application::{
     ServiceAccountDirectoryService, SessionSettings,
 };
 use identity_domain::{
-    AttemptLimiter, ChangeLog as IdentityChangeLog, ClientSecretRepository, CredentialRepository,
-    ExternalIdentityRepository, OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository,
-    RevokedTokens, ServiceAccountRepository,
+    AttemptKeys, AttemptLimiter, ChangeLog as IdentityChangeLog, ClientSecretRepository,
+    CredentialRepository, ExternalIdentityRepository, OneTimeTokenRepository, PasswordHasher,
+    RefreshTokenRepository, RevokedTokens, ServiceAccountRepository,
 };
 use identity_infrastructure::{
     Argon2PasswordHasher, EmailIdentityMailer, InMemoryAttemptLimiter,
@@ -332,6 +332,17 @@ impl Settings {
             checks_tokens: true,
             email_retention: TimeDelta::days(30),
             dead_job_retention: TimeDelta::days(90),
+        }
+    }
+
+    /// The keys that the limits on attempts count by, derived from
+    /// `AUTH_JWT_SECRET`, which every instance shares, or `None` when an
+    /// identity provider keeps the accounts, and this server has no such
+    /// secret. The limits on requests count by them too (ADR 0084).
+    pub fn attempt_keys(&self) -> Option<&AttemptKeys> {
+        match &self.authentication {
+            Authentication::Builtin { attempts, .. } => Some(&attempts.keys),
+            Authentication::Provider { .. } => None,
         }
     }
 

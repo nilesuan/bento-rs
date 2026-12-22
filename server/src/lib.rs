@@ -3,7 +3,8 @@
 //! This is the only crate that knows every module and every adapter. It
 //! decides which implementation answers each port ([`Modules`]), builds the
 //! GraphQL schema and the HTTP router ([`App`]), resolves the caller of
-//! each request (`auth.rs`), runs background work (the job [`Worker`],
+//! each request (`auth.rs`), holds callers to the limits on requests
+//! ([`RequestLimits`]), runs background work (the job [`Worker`],
 //! [`deliver_notifications`] and the retention [`Sweeper`]), and owns
 //! process concerns (configuration,
 //! startup, shutdown, health, and each request's telemetry). Modules never
@@ -19,10 +20,11 @@ mod health;
 mod jobs;
 mod modules;
 mod observability;
+mod rate_limits;
 mod retention;
 mod worker;
 
-pub use app::App;
+pub use app::{App, route_limits};
 pub use auth::ClientIp;
 pub use graphql::{AppSchema, Mutation, Query, build_schema};
 pub use health::{Health, Heartbeat, Running};
@@ -30,6 +32,9 @@ pub use jobs::{Handlers, JOB_POLL_INTERVAL, JOB_STALL, TracedJobs, Worker};
 pub use modules::{
     Authentication, BUILT_INS_REVISION, Modules, Settings, catalog, check_eviction_policy,
     job_catalog, migrations, module_names,
+};
+pub use rate_limits::{
+    DEFAULT_BUCKET, RequestLimits, RouteLimit, TOO_MANY_REQUESTS, request_limiter,
 };
 pub use retention::{SWEEP_INTERVAL, Sweeper, Swept};
 pub use worker::{POLL_INTERVAL, deliver_notifications, notification_heartbeat};

@@ -1,0 +1,726 @@
+//! Limits on requests to the API (ADR 0084): how many requests one caller
+//! may make in a window, over REST and `POST /graphql` alike. A signed-in
+//! user or service account counts by its id, an anonymous caller by its
+//! address. They are counted where the identity module counts its attempts
+//! (ADR 0038), by the same `AttemptLimiter`, under keyed hashes of their
+//! own: the store holds no id and no address.
+//!
+//! By default nothing is limited: `APP_RATE_LIMIT_PER_PRINCIPAL` and
+//! `APP_RATE_LIMIT_PER_ADDRESS` set the default for every route, and a
+//! route may declare limits of its own in code (`app::route_limits`).
+
+use std::{fmt::Write as _, sync::Arc, time::Duration};
+
+use anyhow::Context;
+use axum::{
+    Json,
+    extract::{MatchedPath, Request, State},
+    http::{HeaderName, HeaderValue, Method, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use identity_domain::{Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter, Limit};
+use identity_infrastructure::{InMemoryAttemptLimiter, RedisAttemptLimiter};
+use kernel::{Actor, AppError, TimeDelta};
+use platform::{cache::RedisCache, config::RequestLimitsConfig};
+use web::{ApiError, graphql_error, log_if_internal, retry_after_secs};
+
+/// The code of a request refused past a limit on requests. Once shipped,
+/// it never changes.
+pub const TOO_MANY_REQUESTS: &str = "request.too_many_requests";
+
+/// The bucket that every route without limits of its own counts in.
+pub const DEFAULT_BUCKET: &str = "default";
+
+/// The longest a window may be: a day, as for the limits on attempts. A
+/// caller past a limit waits until the window ends.
+const MAX_WINDOW: TimeDelta = TimeDelta::days(1);
+
+/// The OAuth token endpoint, which answers in OAuth's form, its refusals
+/// included (ADR 0025, ADR 0038).
+const TOKEN_ENDPOINT: &str = "/api/v1/auth/token";
+
+/// The draft standard's headers (draft-ietf-httpapi-ratelimit-headers):
+/// the limit that refused the request, and what is left of it.
+const RATE_LIMIT_POLICY: HeaderName = HeaderName::from_static("ratelimit-policy");
+const RATE_LIMIT: HeaderName = HeaderName::from_static("ratelimit");
+
+/// A route's own limits, declared in code beside the routes
+/// (`app::route_limits`). Its requests count in a bucket of their own,
+/// named after the route, against these limits, in place of the default:
+/// tighter, looser, or none at all when neither is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteLimit {
+    /// The route's method.
+    pub method: Method,
+    /// The route as the router declares it, parameters and all:
+    /// `/api/v1/files/{id}`.
+    pub route: &'static str,
+    /// Requests by one signed-in user or service account in a window:
+    /// `0` counts none.
+    pub per_principal: u32,
+    /// Requests by anonymous callers from one address in a window: `0`
+    /// counts none.
+    pub per_address: u32,
+    /// A second to a day.
+    pub window: Duration,
+}
+
+/// A bucket: its name, and the limits its requests are held to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Quota {
+    /// `default`, or a route's own, `POST /api/v1/files`: it names the
+    /// count in its keys and in the `RateLimit` headers.
+    name: String,
+    per_principal: Option<Limit>,
+    per_address: Option<Limit>,
+}
+
+impl Quota {
+    fn new(
+        name: String,
+        per_principal: u32,
+        per_address: u32,
+        window: Duration,
+    ) -> anyhow::Result<Self> {
+        let window = TimeDelta::from_std(window)
+            .ok()
+            .filter(|window| *window >= TimeDelta::seconds(1) && *window <= MAX_WINDOW)
+            .with_context(|| {
+                format!(
+                    "the window of the limits on requests to {name} must be 1 to {} seconds: a \
+                     caller past a limit waits until the window ends",
+                    MAX_WINDOW.num_seconds()
+                )
+            })?;
+        let limit = |max| std::num::NonZeroU32::new(max).map(|max| Limit { max, window });
+        Ok(Self {
+            name,
+            per_principal: limit(per_principal),
+            per_address: limit(per_address),
+        })
+    }
+
+    fn is_off(&self) -> bool {
+        self.per_principal.is_none() && self.per_address.is_none()
+    }
+}
+
+/// How many requests a caller may make, by route, and where they are
+/// counted. [`limit_requests`] holds each request to them.
+#[derive(Clone)]
+pub struct RequestLimits {
+    limiter: Arc<dyn AttemptLimiter>,
+    keys: AttemptKeys,
+    default: Quota,
+    /// The routes with limits of their own, by method and route.
+    routes: Vec<(Method, &'static str, Quota)>,
+}
+
+impl RequestLimits {
+    /// The default limits that `config` sets for every route, counted by
+    /// `limiter` under keys made by `keys`, which every instance that
+    /// shares the limiter must share. Fails when the window is not a
+    /// second to a day.
+    pub fn new(
+        config: &RequestLimitsConfig,
+        keys: AttemptKeys,
+        limiter: Arc<dyn AttemptLimiter>,
+    ) -> anyhow::Result<Self> {
+        let default = Quota::new(
+            DEFAULT_BUCKET.to_owned(),
+            config.per_principal,
+            config.per_address,
+            config.window,
+        )
+        .context("APP_RATE_LIMIT_WINDOW_SECS")?;
+        Ok(Self {
+            limiter,
+            keys,
+            default,
+            routes: Vec::new(),
+        })
+    }
+
+    /// No limit at all, as by default: every request goes through, and
+    /// nothing is counted.
+    pub fn off() -> Self {
+        Self::new(
+            &RequestLimitsConfig::default(),
+            AttemptKeys::random(),
+            Arc::new(InMemoryAttemptLimiter::default()),
+        )
+        .expect("the default window, a minute, is valid")
+    }
+
+    /// The same limits, with `routes` counting apart, against limits of
+    /// their own. Fails when a window is not a second to a day.
+    pub fn with_routes(
+        mut self,
+        routes: impl IntoIterator<Item = RouteLimit>,
+    ) -> anyhow::Result<Self> {
+        for route in routes {
+            let quota = Quota::new(
+                format!("{} {}", route.method, route.route),
+                route.per_principal,
+                route.per_address,
+                route.window,
+            )?;
+            self.routes
+                .retain(|(method, path, _)| !(*method == route.method && *path == route.route));
+            self.routes.push((route.method, route.route, quota));
+        }
+        Ok(self)
+    }
+
+    /// Whether any request is ever counted.
+    pub fn is_on(&self) -> bool {
+        !self.default.is_off() || self.routes.iter().any(|(_, _, quota)| !quota.is_off())
+    }
+
+    /// The bucket that a request to `route` with `method` counts in: the
+    /// route's own, or the default.
+    fn quota(&self, method: &Method, route: Option<&str>) -> &Quota {
+        route
+            .and_then(|route| {
+                self.routes
+                    .iter()
+                    .find(|(own, path, _)| own == method && *path == route)
+            })
+            .map_or(&self.default, |(_, _, quota)| quota)
+    }
+
+    /// What `actor`'s request counts against in `quota`: its principal's
+    /// count when it is signed in, its address's when it is anonymous.
+    /// Nothing when that limit is off, or the anonymous caller's address
+    /// is unknown, as the limits on attempts skip it (ADR 0038).
+    fn counted(&self, quota: &Quota, actor: &Actor) -> Option<AttemptLimit> {
+        match actor.principal_id() {
+            Some(id) => quota.per_principal.map(|limit| AttemptLimit {
+                key: self.keys.requests_by(&quota.name, id),
+                limit,
+            }),
+            None => quota
+                .per_address
+                .zip(actor.source_ip())
+                .map(|(limit, ip)| AttemptLimit {
+                    key: self.keys.requests_from(&quota.name, ip),
+                    limit,
+                }),
+        }
+    }
+}
+
+/// Where requests are counted: on the identity module's cache server,
+/// beside the attempts, which every instance shares, or in this process's
+/// memory when there is none.
+pub fn request_limiter(
+    cache_server: Option<RedisCache>,
+    limits_on: bool,
+) -> Arc<dyn AttemptLimiter> {
+    match cache_server {
+        Some(server) => Arc::new(RedisAttemptLimiter::with_prefix(server, "server:requests")),
+        None => {
+            if limits_on {
+                tracing::info!(
+                    "requests are counted in this process: with more than one instance, each \
+                     counts its own, so set CACHE_URL or IDENTITY_CACHE_URL"
+                );
+            }
+            Arc::new(InMemoryAttemptLimiter::default())
+        }
+    }
+}
+
+/// Holds each request to its route's limits, or the default's: counts it
+/// against its caller, then lets it through, or refuses it with 429 once
+/// the caller has made its most requests in the window.
+///
+/// It runs after the caller is known (`auth::resolve_actor`), on the routes
+/// alone: never on the health probes, an unknown path or a method a route
+/// does not take. Over REST, the refusal is problem details,
+/// `request.too_many_requests`; at `POST /graphql`, GraphQL's errors, with
+/// `extensions.code` `TOO_MANY_REQUESTS` and `retryAfter`; at the token
+/// endpoint, OAuth's `temporarily_unavailable`, as its own refusals are.
+/// Each carries `Retry-After`, `RateLimit-Policy` and `RateLimit`. When the
+/// counts cannot be had, the request fails with 500, as the limits on
+/// attempts do: an outage of the store never lifts a limit.
+pub async fn limit_requests(
+    State(limits): State<Arc<RequestLimits>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
+    let quota = limits.quota(request.method(), route);
+    let counted = request
+        .extensions()
+        .get::<Actor>()
+        .and_then(|actor| limits.counted(quota, actor));
+    let Some(counted) = counted else {
+        return next.run(request).await;
+    };
+    let form = Form::of(request.method(), route);
+    match limits
+        .limiter
+        .attempt(AttemptFlow::Request, &[counted])
+        .await
+    {
+        Ok(Attempt::Allowed) => next.run(request).await,
+        Ok(Attempt::Refused { retry_after }) => {
+            // The bucket only, which names a route: never the caller.
+            tracing::info!(bucket = %quota.name, "too many requests: refused");
+            refusal(quota, counted.limit, retry_after, form)
+        }
+        Err(err) if form == Form::OAuth => {
+            log_if_internal(&err);
+            oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal error",
+            )
+        }
+        Err(err) => ApiError(err).into_response(),
+    }
+}
+
+/// The form a route answers in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// Problem details, as every REST route.
+    Problem,
+    /// GraphQL's errors: `POST /graphql`.
+    GraphQl,
+    /// OAuth's errors: the token endpoint.
+    OAuth,
+}
+
+impl Form {
+    fn of(method: &Method, route: Option<&str>) -> Self {
+        match (method, route) {
+            (&Method::POST, Some("/graphql")) => Self::GraphQl,
+            (&Method::POST, Some(TOKEN_ENDPOINT)) => Self::OAuth,
+            _ => Self::Problem,
+        }
+    }
+}
+
+/// An OAuth error (RFC 6749, section 5.2), which no cache may keep.
+fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
+    let body = serde_json::json!({ "error": error, "error_description": description });
+    (
+        status,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(body),
+    )
+        .into_response()
+}
+
+/// The 429 of a request past `limit`, which allows one again after
+/// `retry_after`, in the route's `form`.
+fn refusal(quota: &Quota, limit: Limit, retry_after: TimeDelta, form: Form) -> Response {
+    let wait = retry_after.to_std().unwrap_or(Duration::from_secs(1));
+    let err = AppError::too_many_requests(
+        TOO_MANY_REQUESTS,
+        "too many requests: try again once the wait that Retry-After gives has passed",
+        wait,
+    );
+    let mut response = match form {
+        Form::Problem => ApiError(err).into_response(),
+        Form::GraphQl => {
+            // A request error, before any operation runs: `errors` alone.
+            let error = graphql_error(err);
+            let body = serde_json::json!({
+                "errors": [{ "message": error.message, "extensions": error.extensions }],
+            });
+            (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response()
+        }
+        // As the endpoint answers past its own limit on attempts (ADR 0038).
+        Form::OAuth => oauth_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "temporarily_unavailable",
+            "too many requests: wait as long as Retry-After says, then try again",
+        ),
+    };
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from(retry_after_secs(wait)),
+    );
+    let name = structured_string(&quota.name);
+    let window = limit.window.num_seconds();
+    let policy = format!("{name};q={};w={window}", limit.max);
+    let left = format!("{name};r=0;t={}", retry_after_secs(wait));
+    for (header, value) in [(RATE_LIMIT_POLICY, policy), (RATE_LIMIT, left)] {
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            response.headers_mut().insert(header, value);
+        }
+    }
+    response
+}
+
+/// `name` as a structured field's string (RFC 9651): in quotes, with `"`
+/// and `\` escaped, and any byte outside printable ASCII left out.
+fn structured_string(name: &str) -> String {
+    let mut quoted = String::with_capacity(name.len() + 2);
+    quoted.push('"');
+    for c in name.chars().filter(|c| (' '..='~').contains(c)) {
+        if c == '"' || c == '\\' {
+            quoted.push('\\');
+        }
+        let _ = quoted.write_char(c);
+    }
+    quoted.push('"');
+    quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        sync::Mutex,
+    };
+
+    use async_trait::async_trait;
+    use axum::{Router, body::Body, middleware, routing::get};
+    use identity_domain::AttemptKey;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    use super::*;
+
+    /// Records the keys it is asked about, and counts them in memory.
+    #[derive(Default)]
+    struct Recording {
+        asked: Mutex<Vec<AttemptKey>>,
+        counts: InMemoryAttemptLimiter,
+    }
+
+    #[async_trait]
+    impl AttemptLimiter for Recording {
+        async fn attempt(
+            &self,
+            flow: AttemptFlow,
+            limits: &[AttemptLimit],
+        ) -> Result<Attempt, AppError> {
+            assert_eq!(flow, AttemptFlow::Request);
+            self.asked
+                .lock()
+                .unwrap()
+                .extend(limits.iter().map(|limit| limit.key));
+            self.counts.attempt(flow, limits).await
+        }
+    }
+
+    const IP: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+
+    fn keys() -> AttemptKeys {
+        AttemptKeys::derived_from(b"secret")
+    }
+
+    fn config(per_principal: u32, per_address: u32) -> RequestLimitsConfig {
+        RequestLimitsConfig {
+            window: Duration::from_secs(60),
+            per_principal,
+            per_address,
+        }
+    }
+
+    fn limits(config: &RequestLimitsConfig, limiter: Arc<Recording>) -> RequestLimits {
+        RequestLimits::new(config, keys(), limiter).unwrap()
+    }
+
+    /// Two routes behind the limits, as the router has them, with the
+    /// caller `actor` already resolved.
+    fn router(limits: RequestLimits) -> Router {
+        Router::new()
+            .route(
+                "/things",
+                get(|| async { "things" }).post(|| async { "posted" }),
+            )
+            .route("/graphql", get(|| async { "page" }).post(|| async { "{}" }))
+            .route_layer(middleware::from_fn_with_state(
+                Arc::new(limits),
+                limit_requests,
+            ))
+    }
+
+    async fn send(router: &Router, method: Method, path: &str, actor: Actor) -> Response {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        request.extensions_mut().insert(actor);
+        router.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn json(response: Response) -> serde_json::Value {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_request_past_the_limit_is_refused_until_the_window_ends() {
+        let router = router(limits(&config(0, 3), Arc::default()));
+        let anonymous = || Actor::anonymous().with_source_ip(IP);
+
+        for _ in 0..3 {
+            let response = send(&router, Method::GET, "/things", anonymous()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let refused = send(&router, Method::GET, "/things", anonymous()).await;
+
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        let headers = refused.headers().clone();
+        let wait: u64 = headers[header::RETRY_AFTER]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1..=60).contains(&wait), "{wait}");
+        assert_eq!(headers[RATE_LIMIT_POLICY], r#""default";q=3;w=60"#);
+        assert_eq!(
+            headers[RATE_LIMIT].to_str().unwrap(),
+            format!(r#""default";r=0;t={wait}"#)
+        );
+        let problem = json(refused).await;
+        assert_eq!(problem["status"], 429);
+        assert_eq!(problem["code"], TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn graphql_is_refused_with_graphql_errors() {
+        let router = router(limits(&config(0, 1), Arc::default()));
+        let anonymous = || Actor::anonymous().with_source_ip(IP);
+        assert_eq!(
+            send(&router, Method::POST, "/graphql", anonymous())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        let refused = send(&router, Method::POST, "/graphql", anonymous()).await;
+
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        let wait = refused.headers()[header::RETRY_AFTER].clone();
+        let body = json(refused).await;
+        let extensions = &body["errors"][0]["extensions"];
+        assert_eq!(extensions["code"], "TOO_MANY_REQUESTS");
+        assert_eq!(extensions["reason"], TOO_MANY_REQUESTS);
+        assert_eq!(extensions["retryAfter"].to_string(), wait.to_str().unwrap());
+        assert!(body.get("data").is_none(), "no operation ran: {body}");
+        // The page, GraphiQL's, is a route like any other.
+        let page = send(&router, Method::GET, "/graphql", anonymous()).await;
+        assert_eq!(page.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(json(page).await["code"], TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn the_token_endpoint_is_refused_in_oauths_form() {
+        let limits = limits(&config(0, 1), Arc::default());
+        let router = Router::new()
+            .route(TOKEN_ENDPOINT, axum::routing::post(|| async { "{}" }))
+            .route_layer(middleware::from_fn_with_state(
+                Arc::new(limits),
+                limit_requests,
+            ));
+        let anonymous = || Actor::anonymous().with_source_ip(IP);
+        let first = send(&router, Method::POST, TOKEN_ENDPOINT, anonymous()).await;
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let refused = send(&router, Method::POST, TOKEN_ENDPOINT, anonymous()).await;
+
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(refused.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(
+            refused.headers()[RATE_LIMIT_POLICY],
+            r#""default";q=1;w=60"#
+        );
+        assert_eq!(json(refused).await["error"], "temporarily_unavailable");
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_caller_counts_by_principal_and_an_anonymous_one_by_address() {
+        let limiter = Arc::new(Recording::default());
+        let router = router(limits(&config(2, 1), limiter.clone()));
+        let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
+
+        for _ in 0..2 {
+            let response = send(
+                &router,
+                Method::GET,
+                "/things",
+                Actor::user(ada).with_source_ip(IP),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let refused = send(
+            &router,
+            Method::GET,
+            "/things",
+            Actor::user(ada).with_source_ip(IP),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            refused.headers()[RATE_LIMIT_POLICY],
+            r#""default";q=2;w=60"#
+        );
+        let others = [
+            Actor::user(bob).with_source_ip(IP),
+            Actor::service_account(Uuid::now_v7()).with_source_ip(IP),
+            Actor::anonymous().with_source_ip(IP),
+        ];
+        for actor in others {
+            let response = send(&router, Method::GET, "/things", actor).await;
+            assert_eq!(response.status(), StatusCode::OK, "each counts on its own");
+        }
+
+        let keys = keys();
+        let asked = limiter.asked.lock().unwrap().clone();
+        assert_eq!(asked[0], keys.requests_by(DEFAULT_BUCKET, ada));
+        assert_eq!(asked[3], keys.requests_by(DEFAULT_BUCKET, bob));
+        assert_eq!(asked[5], keys.requests_from(DEFAULT_BUCKET, IP));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_counted_when_the_limit_is_off_or_the_address_unknown() {
+        let limiter = Arc::new(Recording::default());
+        let router = router(limits(&config(0, 1), limiter.clone()));
+
+        for _ in 0..3 {
+            let signed_in =
+                send(&router, Method::GET, "/things", Actor::user(Uuid::now_v7())).await;
+            assert_eq!(signed_in.status(), StatusCode::OK);
+            let nowhere = send(&router, Method::GET, "/things", Actor::anonymous()).await;
+            assert_eq!(nowhere.status(), StatusCode::OK);
+        }
+
+        assert!(limiter.asked.lock().unwrap().is_empty());
+        assert!(!RequestLimits::off().is_on());
+    }
+
+    #[tokio::test]
+    async fn a_route_with_limits_of_its_own_counts_apart() {
+        let limiter = Arc::new(Recording::default());
+        let limits = limits(&config(0, 2), limiter.clone())
+            .with_routes([
+                RouteLimit {
+                    method: Method::POST,
+                    route: "/things",
+                    per_principal: 0,
+                    per_address: 1,
+                    window: Duration::from_secs(10),
+                },
+                RouteLimit {
+                    method: Method::GET,
+                    route: "/graphql",
+                    per_principal: 0,
+                    per_address: 0,
+                    window: Duration::from_secs(10),
+                },
+            ])
+            .unwrap();
+        let router = router(limits);
+        let anonymous = || Actor::anonymous().with_source_ip(IP);
+
+        assert_eq!(
+            send(&router, Method::POST, "/things", anonymous())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let refused = send(&router, Method::POST, "/things", anonymous()).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            refused.headers()[RATE_LIMIT_POLICY],
+            r#""POST /things";q=1;w=10"#
+        );
+        for _ in 0..2 {
+            let response = send(&router, Method::GET, "/things", anonymous()).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "the default's count is its own"
+            );
+        }
+        for _ in 0..3 {
+            let page = send(&router, Method::GET, "/graphql", anonymous()).await;
+            assert_eq!(
+                page.status(),
+                StatusCode::OK,
+                "a route without limits is never counted"
+            );
+        }
+        assert_eq!(
+            limiter.asked.lock().unwrap()[0],
+            keys().requests_from("POST /things", IP)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_that_cannot_count_fails_the_request() {
+        struct Down;
+
+        #[async_trait]
+        impl AttemptLimiter for Down {
+            async fn attempt(
+                &self,
+                _flow: AttemptFlow,
+                _limits: &[AttemptLimit],
+            ) -> Result<Attempt, AppError> {
+                Err(AppError::internal("the store is down"))
+            }
+        }
+        let limits = RequestLimits::new(&config(0, 5), keys(), Arc::new(Down)).unwrap();
+        let router = router(limits);
+
+        let response = send(
+            &router,
+            Method::GET,
+            "/things",
+            Actor::anonymous().with_source_ip(IP),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn a_window_is_a_second_to_a_day() {
+        for secs in [0, 86_401] {
+            let config = RequestLimitsConfig {
+                window: Duration::from_secs(secs),
+                ..config(1, 1)
+            };
+            let err = RequestLimits::new(&config, keys(), Arc::new(Recording::default()))
+                .err()
+                .expect("refused");
+            assert!(
+                format!("{err:#}").contains("APP_RATE_LIMIT_WINDOW_SECS"),
+                "{err:#}"
+            );
+        }
+        let route = RouteLimit {
+            method: Method::GET,
+            route: "/things",
+            per_principal: 1,
+            per_address: 1,
+            window: Duration::ZERO,
+        };
+        assert!(RequestLimits::off().with_routes([route]).is_err());
+    }
+
+    #[test]
+    fn names_are_structured_strings() {
+        assert_eq!(structured_string("default"), r#""default""#);
+        assert_eq!(structured_string(r#"a "b" \c"#), r#""a \"b\" \\c""#);
+        assert_eq!(structured_string("é\n"), r#""""#);
+    }
+}

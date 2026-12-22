@@ -13,14 +13,18 @@ use axum::{
 use files_infrastructure::InMemoryBlobStore;
 use http_body_util::BodyExt;
 use identity_application::{AttemptLimits, ProviderSettings};
-use identity_infrastructure::testing::FakeProvider;
+use identity_domain::AttemptLimiter;
+use identity_infrastructure::{InMemoryAttemptLimiter, testing::FakeProvider};
 use kernel::{Actor, Clock, NewJob, SystemClock, TimeDelta, Timestamp};
 use notifications_domain::Email;
 use notifications_infrastructure::InMemoryMailbox;
 use orders_domain::{CustomerId, Order, OrderId, OrderRepository, OrderStatus};
 use orders_infrastructure::InMemoryOrderRepository;
+use platform::config::RequestLimitsConfig;
 use serde_json::{Value, json};
-use server::{App, ClientIp, Health, Modules, Settings, Sweeper, Swept, Worker};
+use server::{
+    App, ClientIp, Health, Modules, RequestLimits, RouteLimit, Settings, Sweeper, Swept, Worker,
+};
 use tokio::sync::watch;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -38,13 +42,14 @@ pub const CLIENT_IP_HEADER: &str = "x-forwarded-for";
 pub const MAX_UPLOAD_BYTES: usize = 128 * 1024;
 
 /// The settings of the router that `Settings` does not hold. By default,
-/// those of a deployment that sets none of them: no CORS, no GraphiQL and
-/// no introspection.
-#[derive(Debug, Default)]
+/// those of a deployment that sets none of them: no CORS, no GraphiQL, no
+/// introspection, and no limit on requests.
+#[derive(Default)]
 struct Http {
     cors_allowed_origins: Vec<HeaderValue>,
     graphiql: bool,
     introspection: bool,
+    request_limits: Option<RequestLimits>,
 }
 
 /// The app, driven in-process through `tower::ServiceExt::oneshot`.
@@ -193,6 +198,41 @@ impl TestApp {
         Self::build(&Settings::for_tests(), http).await
     }
 
+    /// The app, with the limits on requests that `limits` sets
+    /// (`APP_RATE_LIMIT_*`), counted in memory, besides the routes' own
+    /// that `server::route_limits` declares, and `routes`.
+    pub async fn with_request_limits(limits: RequestLimitsConfig, routes: Vec<RouteLimit>) -> Self {
+        Self::with_request_limits_counted_by(
+            limits,
+            routes,
+            Arc::new(InMemoryAttemptLimiter::default()),
+        )
+        .await
+    }
+
+    /// The same, counted by `limiter`, which another app may share, as
+    /// instances share a cache server.
+    pub async fn with_request_limits_counted_by(
+        limits: RequestLimitsConfig,
+        routes: Vec<RouteLimit>,
+        limiter: Arc<dyn AttemptLimiter>,
+    ) -> Self {
+        let settings = Settings::for_tests();
+        let keys = settings
+            .attempt_keys()
+            .expect("the test settings keep the accounts")
+            .clone();
+        let request_limits = RequestLimits::new(&limits, keys, limiter)
+            .and_then(|limits| limits.with_routes(server::route_limits()))
+            .and_then(|limits| limits.with_routes(routes))
+            .expect("valid limits");
+        let http = Http {
+            request_limits: Some(request_limits),
+            ..Http::default()
+        };
+        Self::build(&settings, http).await
+    }
+
     /// The app, with explicit timeout and CORS settings.
     pub async fn with_request_timeout_and_cors(
         request_timeout: Duration,
@@ -243,6 +283,7 @@ impl TestApp {
             cors_allowed_origins: http.cors_allowed_origins,
             graphiql: http.graphiql,
             introspection: http.introspection,
+            request_limits: http.request_limits.unwrap_or_else(RequestLimits::off),
         }
         .router();
         Self {
