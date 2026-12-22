@@ -291,11 +291,30 @@ impl File<'_> {
     }
 
     fn create(&mut self, statement: &Statement, words: &Words) {
+        // What may come between `CREATE` and the kind of thing it creates.
+        // Not `TEMP`: a temporary table, sequence or view lives in a schema
+        // of the session's own, and Postgres refuses to name another.
+        const MODIFIERS: [&str; 7] = [
+            "OR",
+            "REPLACE",
+            "UNLOGGED",
+            "UNIQUE",
+            "CONSTRAINT",
+            "RECURSIVE",
+            "MATERIALIZED",
+        ];
+        // What else a migration may create, which lives in the module's
+        // schema as its tables do.
+        const KINDS: [&str; 6] = [
+            "FUNCTION",
+            "PROCEDURE",
+            "TYPE",
+            "DOMAIN",
+            "SEQUENCE",
+            "VIEW",
+        ];
         let mut at = 1;
-        while ["OR", "REPLACE", "UNLOGGED", "UNIQUE", "CONSTRAINT"]
-            .iter()
-            .any(|word| words.is(at, word))
-        {
+        while MODIFIERS.iter().any(|word| words.is(at, word)) {
             at += 1;
         }
         if words.is(at, "TABLE") {
@@ -323,6 +342,14 @@ impl File<'_> {
             self.qualified(statement.line, table);
             if self.exists(table) {
                 self.needs_lock_timeout(statement.line, table);
+            }
+        } else if KINDS.iter().any(|kind| words.is(at, kind)) {
+            at += 1;
+            if words.is(at, "IF") {
+                at += 3;
+            }
+            if let Some(name) = words.get(at) {
+                self.created_in_own_schema(statement.line, name);
             }
         }
     }
@@ -913,6 +940,24 @@ impl File<'_> {
 
     /// Names a table or index as `<module>.<name>`.
     fn qualified(&mut self, line: usize, name: &str) {
+        self.in_own_schema(line, name, "each module's tables live in its own schema.");
+    }
+
+    /// Names a function, procedure, type, domain, sequence or view that the
+    /// migration creates as `<module>.<name>`. Without a schema, Postgres
+    /// puts it in the first schema of `search_path` that exists: `public`,
+    /// by default, which every module on the database shares.
+    fn created_in_own_schema(&mut self, line: usize, name: &str) {
+        self.in_own_schema(
+            line,
+            name,
+            "what a module creates lives in its own schema, never in `public`, which every \
+             module shares.",
+        );
+    }
+
+    /// Reports `name` unless it is `<module>.<name>`, saying `why` it must be.
+    fn in_own_schema(&mut self, line: usize, name: &str, why: &str) {
         match name.split_once('.') {
             Some((schema, _)) if schema == self.module => {}
             // Reported by check_schemas.
@@ -923,8 +968,7 @@ impl File<'_> {
                 self.report(
                     line,
                     &format!(
-                        "`{name}` is not in the {module} schema. Name it `{module}.{short}`: \
-                         each module's tables live in its own schema."
+                        "`{name}` is not in the {module} schema. Name it `{module}.{short}`: {why}"
                     ),
                 );
             }
@@ -1677,6 +1721,54 @@ mod tests {
             "CREATE TABLE public.addresses (id UUID);",
             "Name it `users.addresses`",
         );
+    }
+
+    /// Without a schema, Postgres puts what a statement creates in the first
+    /// schema of `search_path` that exists: `public`, by default, which every
+    /// module on the database shares.
+    #[test]
+    fn what_a_migration_creates_is_in_its_modules_schema() {
+        for create in [
+            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN RETURN NEW; END; $$;",
+            "CREATE OR REPLACE FUNCTION {name}(n INT) RETURNS INT LANGUAGE sql AS 'SELECT n + 1';",
+            "CREATE PROCEDURE {name}() LANGUAGE sql AS $$ SELECT 1 $$;",
+            "CREATE OR REPLACE PROCEDURE {name}() LANGUAGE sql AS $$ SELECT 1 $$;",
+            "CREATE TYPE {name} AS ENUM ('calm', 'busy');",
+            "CREATE DOMAIN {name} AS TEXT CHECK (VALUE <> '');",
+            "CREATE SEQUENCE {name};",
+            "CREATE UNLOGGED SEQUENCE IF NOT EXISTS {name};",
+            "CREATE VIEW {name} AS SELECT id FROM users.users;",
+            "CREATE OR REPLACE RECURSIVE VIEW {name} (n) AS \
+             VALUES (1) UNION ALL SELECT n + 1 FROM touch WHERE n < 3;",
+            "CREATE MATERIALIZED VIEW {name} AS SELECT id FROM users.users;",
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS {name} AS SELECT id FROM users.users \
+             WITH NO DATA;",
+        ] {
+            for name in ["touch", "public.touch"] {
+                fails(
+                    &create.replace("{name}", name),
+                    "Name it `users.touch`: what a module creates lives in its own schema",
+                );
+            }
+            fails(
+                &create.replace("{name}", "orders.touch"),
+                "the orders module's schema",
+            );
+            passes(&create.replace("{name}", "users.touch"));
+        }
+        assert_eq!(
+            findings("CREATE TYPE mood AS ENUM ('calm', 'busy');"),
+            [
+                "1: `mood` is not in the users schema. Name it `users.mood`: what a module \
+                 creates lives in its own schema, never in `public`, which every module shares."
+            ]
+        );
+        // A temporary sequence or view lives in a schema of the session's
+        // own, and Postgres refuses to name another.
+        passes("CREATE TEMP SEQUENCE scratch;");
+        passes("CREATE TEMPORARY VIEW recent AS SELECT id FROM users.users;");
+        passes("CREATE OR REPLACE TEMP RECURSIVE VIEW countdown (n) AS VALUES (1);");
     }
 
     #[test]
