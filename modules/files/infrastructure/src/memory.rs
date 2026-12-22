@@ -4,27 +4,39 @@ use std::{
 };
 
 use async_trait::async_trait;
-use files_domain::{BlobKey, BlobStore, File, FileError, FileId, FileRepository, OwnerId};
-use kernel::{AppError, Page, PageRequest};
+use files_domain::{
+    BlobKey, BlobStore, ChangeLog, File, FileError, FileId, FileRepository, OwnerId,
+};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
 
-/// [`FileRepository`] kept in memory, for tests and for running the server
-/// without a database. Behaves like [`PgFileRepository`](crate::PgFileRepository).
+/// [`FileRepository`] and [`ChangeLog`] kept in memory, for tests and for
+/// running the server without a database. Behaves like
+/// [`PgFileRepository`](crate::PgFileRepository).
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryFileRepository {
-    files: Arc<RwLock<Vec<File>>>,
+    /// The files, and the records of those deleted by someone other than
+    /// their owner, in one lock, so that a deletion and its record are
+    /// saved together.
+    state: Arc<RwLock<State>>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    files: Vec<File>,
+    changes: Vec<Change>,
 }
 
 #[async_trait]
 impl FileRepository for InMemoryFileRepository {
     async fn insert(&self, file: &File) -> Result<(), AppError> {
-        let mut files = self.files.write().unwrap_or_else(PoisonError::into_inner);
-        files.push(file.clone());
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        state.files.push(file.clone());
         Ok(())
     }
 
     async fn find_by_id(&self, id: FileId) -> Result<Option<File>, AppError> {
-        let files = self.files.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(files.iter().find(|file| file.id() == id).cloned())
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(state.files.iter().find(|file| file.id() == id).cloned())
     }
 
     async fn list_by_owner(
@@ -32,8 +44,11 @@ impl FileRepository for InMemoryFileRepository {
         owner_id: OwnerId,
         page: PageRequest,
     ) -> Result<Page<File>, AppError> {
-        let files = self.files.read().unwrap_or_else(PoisonError::into_inner);
-        let theirs = files.iter().filter(|file| file.owner_id() == owner_id);
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let theirs = state
+            .files
+            .iter()
+            .filter(|file| file.owner_id() == owner_id);
         // Newest first, in Postgres's order. Only the page's files are
         // copied.
         Ok(page
@@ -41,24 +56,54 @@ impl FileRepository for InMemoryFileRepository {
             .map(File::clone))
     }
 
-    async fn delete(&self, id: FileId) -> Result<(), AppError> {
-        let mut files = self.files.write().unwrap_or_else(PoisonError::into_inner);
+    async fn delete(&self, id: FileId, change: Option<&Change>) -> Result<(), AppError> {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let State { files, changes } = &mut *state;
         let index = files
             .iter()
             .position(|file| file.id() == id)
             .ok_or(FileError::NotFound)?;
+        if let Some(change) = change {
+            // Refused before anything changes, as Postgres refuses the
+            // record and rolls the deletion back with it.
+            if changes.iter().any(|existing| existing.id == change.id) {
+                return Err(AppError::internal(format!(
+                    "a change with id {} exists",
+                    change.id
+                )));
+            }
+            changes.push(change.clone());
+        }
         files.remove(index);
         Ok(())
     }
 
     async fn some_of_owner(&self, owner_id: OwnerId, limit: u32) -> Result<Vec<File>, AppError> {
-        let files = self.files.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(files
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(state
+            .files
             .iter()
             .filter(|file| file.owner_id() == owner_id)
             .take(usize::try_from(limit).unwrap_or(usize::MAX))
             .cloned()
             .collect())
+    }
+}
+
+#[async_trait]
+impl ChangeLog for InMemoryFileRepository {
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let changes = state
+            .changes
+            .iter()
+            .filter(|change| filter.matches(change))
+            .cloned();
+        page.read(changes, Change::sort_key)
     }
 }
 
