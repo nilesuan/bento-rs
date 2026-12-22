@@ -25,8 +25,10 @@ pub struct Wrote;
 /// Sends a signed-in caller's reads to the writers while their window is
 /// open, and opens it after each request of theirs that may have written
 /// ([`may_write`], [`opens_window`]). A request that may write reads from
-/// the writers too, as do the operations batched with a mutation, so that
-/// it sees what it writes.
+/// the writers too, so that what it reads once it has written shows the
+/// write, as a mutation's answer does. The operations batched with a
+/// mutation read from the writers as well, but run beside it, so they may
+/// not see its write.
 ///
 /// It does nothing for an anonymous caller, who has no id to keep a window
 /// under, or without `windows`, which [`Resources::read_your_writes`] leaves
