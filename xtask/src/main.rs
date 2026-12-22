@@ -22,8 +22,10 @@ commands:
                     (xtask/src/integrations.rs)
   architecture    check crate dependencies and migrations against the rules
                   in docs/architecture.md, the AGENTS.md files, and that each
-                  workflow names what it runs by commit or digest (ADR 0075);
-                  also runs as part of `cargo test`
+                  job's and step's `uses:` names its action, reusable
+                  workflow or docker:// image by commit or digest, but not
+                  the images that `container:`, `services:` or a script
+                  start (ADR 0075); also runs as part of `cargo test`
   integrations    list the integrations: the services that some tests need,
                   and the files whose change calls for their tests
     --check [<cargo test options>]

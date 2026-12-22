@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-16
 - Amends [0030](0030-pin-scan-and-sign-the-image.md) and [0059](0059-check-the-workflows-security-with-zizmor.md)
+- Amended in place on 2026-12-22, after merge, by #253: a step's local action, `uses: ./…`, passes, as the repository has none, until the issue that adds the first composite or local action decides whether the check refuses one ([amendment](#amendment-after-merge-a-local-step-action-passes))
 
 ## Context
 
@@ -43,3 +44,16 @@ So an image named by a version tag without its digest passed every check, and on
 - Dependabot's updates keep the commit and the digest forms, so they pass.
 - Not checked: that a version comment names the commit beside it, or that the commit belongs to the repository it names, which zizmor's online audits ask GitHub; an image that a job's `container:` or `services:`, or a `run:` script, starts; composite actions, of which the repository has none; and what ADR 0030 leaves unpinned.
 - A project made from an earlier commit copies `xtask/src/workflows.rs`, declares it in `xtask/src/lib.rs`, calls it from `architecture::check`, and pins what the check then names.
+
+## Amendment, after merge: a local step action passes
+
+The text above stands as it was accepted; this section adds to it, on 2026-12-22.
+
+#253 found that the check passes a step's local action, `uses: ./path` in a step, as it passes a job's local reusable workflow, though the two run code from different places. A reusable workflow named by a path runs as the caller's commit holds it. A step's action named by a path runs as the job's workspace holds it when the step starts, and a job that checks out another commit, or another repository, into the root of its workspace has changed that. On `main` at `a561df3`, on 2026-12-22, no workflow names a local step action: the three `uses: ./…` are `ci.yml`'s calls of reusable workflows, and the repository holds no action of its own, composite or other.
+
+The options were to refuse a local step action in a job that checks out anything but the workflow's own commit into the root of its workspace, which needs the check to read the inputs of each `actions/checkout` step, or to pass it, and say so here. The second was taken, as #253 proposed, since the maintainer had asked for each such choice to take the proposed option.
+
+- **A step's local action passes**, as any path in this repository does. What it runs is left to review, with the checkouts before it in its job.
+- **The issue that adds the repository's first composite or local action decides whether the check refuses one**, and how. Until then, such an action is not checked, and neither is what a composite action's own steps name.
+
+#253 also made the check do what the decision above says in two places where it did not, which decides nothing new. It opens only files, following links, and reports, without opening it, any other entry of `.github/workflows/` with a workflow's name but a folder, such as a named pipe, which made it wait for ever. And on a line that it reads as a key and its value, it takes for an anchor only what YAML reads as one there, so that text in a script, such as `run: echo &lint`, is no longer the last `&lint` before an alias. Elsewhere, and where a key or a plain value holds what YAML may read as flow style, it still takes any `&name` for an anchor, and refuses an alias that may reuse what it does not read.
