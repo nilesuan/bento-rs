@@ -15,7 +15,7 @@
 
 use std::{
     fmt,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Once},
     time::{Duration, Instant},
 };
 
@@ -243,8 +243,31 @@ mod postgres {
         .expect("Postgres counts its locks")
     }
 
+    /// Makes a subscriber that listens to what `platform::database` logs at
+    /// `INFO`, and keeps none of it, the test binary's global one, the first
+    /// time. Each test that migrates calls it before it does. `tracing` works
+    /// out once whether anyone listens at a call site, and keeps the answer
+    /// for every thread: a test without a subscriber of its own that reached
+    /// `migrate`'s line while [`Logged`] was being set up could leave it at
+    /// no, and [`Logged`] then missed the line.
+    fn listen_to_migrate() {
+        static LISTENING: Once = Once::new();
+        LISTENING.call_once(|| {
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::registry().with(
+                    tracing_subscriber::filter::Targets::new()
+                        .with_target("platform::database", tracing::Level::INFO),
+                ),
+            )
+            .expect("no other global subscriber in this test binary");
+            // A call site reached while it was being set asked no one.
+            tracing::callsite::rebuild_interest_cache();
+        });
+    }
+
     /// What `platform::database` logs at `INFO`, in a future that has it
-    /// as its subscriber.
+    /// as its subscriber. A test that uses it calls [`listen_to_migrate`]
+    /// first.
     #[derive(Clone, Default)]
     struct Logged(Arc<Mutex<Vec<String>>>);
 
@@ -291,6 +314,7 @@ mod postgres {
     async fn a_process_that_waits_its_turn_to_migrate_lets_an_index_be_built_concurrently(
         pool: PgPool,
     ) {
+        listen_to_migrate();
         // Another process migrates: it holds both locks that `migrate`
         // takes, the server's and sqlx's, and builds an index concurrently.
         let mut other = pool.acquire().await.unwrap();
@@ -363,6 +387,7 @@ mod postgres {
     #[sqlx::test]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_migration_that_fails_leaves_no_lock_held(pool: PgPool) {
+        listen_to_migrate();
         // A pool that keeps an idle connection for minutes, as the server's
         // do. The test's own closes one within a second, which would free
         // its locks all the same.
@@ -452,6 +477,7 @@ mod postgres {
     /// How long `migrate` takes on `pool` while another session holds
     /// `MIGRATION_LOCK`, and the error that it gives up with.
     async fn give_up_waiting(pool: &PgPool) -> (Duration, String) {
+        listen_to_migrate();
         let started = Instant::now();
         let migrated = tokio::time::timeout(
             Duration::from_secs(20),
