@@ -130,7 +130,7 @@ mod tests {
     use files_domain::{BlobKey, FileId, authorization::SIZE};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
     use kernel::{
-        Page, PageRequest,
+        Change, Page, PageRequest,
         testing::{FakeAuthorizer, FakeJobs},
     };
     use uuid::Uuid;
@@ -287,7 +287,7 @@ mod tests {
             Ok(Page::empty())
         }
 
-        async fn delete(&self, _: FileId) -> Result<(), AppError> {
+        async fn delete(&self, _: FileId, _: Option<&Change>) -> Result<(), AppError> {
             Ok(())
         }
 

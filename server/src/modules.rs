@@ -12,7 +12,7 @@ use features_application::FeaturesUseCases;
 use features_domain::{ChangeLog as FeatureChangeLog, FeatureCatalog, FeatureStore};
 use features_infrastructure::{InMemoryFeatureStore, PgFeatureStore};
 use files_application::FilesUseCases;
-use files_domain::{BlobStore, FileRepository};
+use files_domain::{BlobStore, ChangeLog as FileChangeLog, FileRepository};
 use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepository};
 use identity_application::{
     AttemptLimits, EraseUserIdentity, IdentityPorts, IdentityStores, IdentityUseCases,
@@ -41,7 +41,7 @@ use notifications_contracts::Notifier;
 use notifications_domain::{EmailSender, NotificationRepository};
 use notifications_infrastructure::{InMemoryNotificationRepository, PgNotificationRepository};
 use orders_application::OrdersUseCases;
-use orders_domain::{CustomerDirectory, OrderRepository};
+use orders_domain::{ChangeLog as OrderChangeLog, CustomerDirectory, OrderRepository};
 use orders_infrastructure::{CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository};
 use platform::{
     cache::{Cache, MemoryCache, RedisCache, Unchecked},
@@ -380,8 +380,10 @@ struct Adapters {
     users: Arc<dyn UserRepository>,
     user_changes: Arc<dyn UserChangeLog>,
     orders: Arc<dyn OrderRepository>,
+    order_changes: Arc<dyn OrderChangeLog>,
     orders_cache: Arc<dyn Cache>,
     files: Arc<dyn FileRepository>,
+    file_changes: Arc<dyn FileChangeLog>,
     blobs: Arc<dyn BlobStore>,
     features: Arc<dyn FeatureStore>,
     feature_changes: Arc<dyn FeatureChangeLog>,
@@ -430,6 +432,8 @@ impl Modules {
         let access = PgAccessStore::new(database("access")?);
         let features = PgFeatureStore::new(database("features")?);
         let users = PgUserRepository::new(database("users")?);
+        let orders = PgOrderRepository::new(database("orders")?);
+        let files = PgFileRepository::new(database("files")?);
         let dead_jobs = PgDeadJobRepository::new(database("jobs")?);
         let identity = database("identity")?;
         let identity_cache = resources.module("identity")?.cache_server;
@@ -437,9 +441,11 @@ impl Modules {
         let adapters = Adapters {
             users: Arc::new(users.clone()),
             user_changes: Arc::new(users),
-            orders: Arc::new(PgOrderRepository::new(database("orders")?)),
+            orders: Arc::new(orders.clone()),
+            order_changes: Arc::new(orders),
             orders_cache: resources.module("orders")?.cache,
-            files: Arc::new(PgFileRepository::new(database("files")?)),
+            files: Arc::new(files.clone()),
+            file_changes: Arc::new(files),
             blobs,
             features: Arc::new(features.clone()),
             feature_changes: Arc::new(features),
@@ -503,17 +509,20 @@ impl Modules {
         .await
     }
 
-    /// In-memory wiring with a caller-owned order repository for seeded tests.
+    /// In-memory wiring with a caller-owned order repository for seeded
+    /// tests. It keeps the records of the orders cancelled by someone other
+    /// than their customer too, as the module's change log.
     pub async fn in_memory_with_orders(
         settings: &Settings,
         email: Arc<dyn EmailSender>,
         blobs: Arc<dyn BlobStore>,
         clock: Arc<dyn Clock>,
-        orders: Arc<dyn OrderRepository>,
+        orders: Arc<InMemoryOrderRepository>,
     ) -> anyhow::Result<Self> {
         let access = InMemoryAccessStore::default();
         let features = InMemoryFeatureStore::default();
         let users = InMemoryUserRepository::default();
+        let files = InMemoryFileRepository::default();
         let dead_jobs = InMemoryDeadJobRepository::default();
         let service_accounts = InMemoryServiceAccountStore::default();
         let credentials = InMemoryCredentialRepository::default();
@@ -521,9 +530,11 @@ impl Modules {
         let adapters = Adapters {
             users: Arc::new(users.clone()),
             user_changes: Arc::new(users),
-            orders,
+            orders: orders.clone(),
+            order_changes: orders,
             orders_cache: Arc::new(MemoryCache::default()),
-            files: Arc::new(InMemoryFileRepository::default()),
+            files: Arc::new(files.clone()),
+            file_changes: Arc::new(files),
             blobs,
             features: Arc::new(features.clone()),
             feature_changes: Arc::new(features),
@@ -689,6 +700,7 @@ impl Modules {
             authorizer.clone(),
             flags,
             adapters.orders,
+            adapters.order_changes,
             customers,
             clock.clone(),
         );
@@ -698,6 +710,7 @@ impl Modules {
         let files = FilesUseCases::new(
             authorizer.clone(),
             adapters.files,
+            adapters.file_changes,
             adapters.blobs,
             queue,
             clock.clone(),
@@ -829,6 +842,8 @@ impl Modules {
             ("features", features.change_records()),
             ("users", users.change_records()),
             ("jobs", jobs.change_records()),
+            ("orders", orders.change_records()),
+            ("files", files.change_records()),
         ];
         changes.extend(
             identity
