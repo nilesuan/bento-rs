@@ -12,6 +12,7 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 
 - **A failing check teaches.** Its message says what is wrong, why, and how to fix it, with an example where one helps.
 - **Changing what a check allows is an architecture decision.** Write the ADR first ([how](../docs/adr/README.md)). Never loosen a check to let a change through: fix the change.
+- **An inner layer uses only the external crates on `INNER_CRATES`**, each with what it is for ([ADR 0082](../docs/adr/0082-list-the-external-crates-that-inner-layers-may-use.md)). A crate that does no I/O and brings no framework, itself or through the crates it brings, joins it in the pull request that needs it, with no ADR of its own: ADR 0082 decided for every such crate, which makes it an exception to writing the ADR first. Any other crate never joins, and an inner layer that needs one defines a port. `FRAMEWORK_CRATES` names crates known to bring I/O or a framework, and only picks the message.
 - **Each rule is tested next to it**, on small fixtures. Test what it accepts, what it refuses, and the message it gives.
 - **`affected` must not miss a file that a build reads**, or CI skips what a change can break:
   - a new input to every build, such as a configuration file, goes in `EVERYTHING`, and so do the settings of a check of every package, such as `deny.toml`;
