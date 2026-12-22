@@ -132,10 +132,15 @@ mod queue {
 
         /// Claims up to `limit` jobs, leased for [`LEASE`].
         async fn claim(&self, limit: u32) -> Vec<ClaimedJob> {
+            self.claim_leased(limit, LEASE).await
+        }
+
+        /// Claims up to `limit` jobs, leased for `lease`.
+        async fn claim_leased(&self, limit: u32, lease: TimeDelta) -> Vec<ClaimedJob> {
             let now = self.now();
             let claimed = self
                 .queue
-                .claim(now, now + LEASE, limit)
+                .claim(now, now + lease, limit)
                 .await
                 .expect("claim");
             assert!(claimed.len() <= limit as usize, "no more than the limit");
@@ -144,11 +149,21 @@ mod queue {
 
         /// Claims, `limit` jobs at a time, until `wanted` jobs are claimed
         /// or a claim takes none: a queue may hand out fewer jobs at once
-        /// than are due.
+        /// than are due. Each claim leases its jobs for [`LEASE`].
         async fn claim_all(&self, wanted: usize, limit: u32) -> Vec<ClaimedJob> {
+            self.claim_all_leased(wanted, limit, LEASE).await
+        }
+
+        /// [`Self::claim_all`], with jobs leased for `lease`.
+        async fn claim_all_leased(
+            &self,
+            wanted: usize,
+            limit: u32,
+            lease: TimeDelta,
+        ) -> Vec<ClaimedJob> {
             let mut claimed = Vec::new();
             while claimed.len() < wanted {
-                let more = self.claim(limit).await;
+                let more = self.claim_leased(limit, lease).await;
                 if more.is_empty() {
                     break;
                 }
@@ -513,8 +528,16 @@ mod queue {
     /// Postgres and memory never hand one job to two claims. A standard SQS
     /// queue may, now and then, which ElasticMQ never does: a queue that
     /// keeps its own time is held only to taking every job.
+    ///
+    /// Its claims lease their jobs for a minute, not [`LEASE`]: longer than
+    /// the 45 seconds that a claim on SQS or RabbitMQ may go on taking jobs.
+    /// On a busy machine, claims made at once can outlast a shorter lease,
+    /// and a queue that keeps its own time then puts the job back. A later
+    /// claim takes it again, ahead of the jobs that none has taken yet, and
+    /// `claim_all`, which counts every job it takes, stops short of them.
     async fn claims_made_at_once_take_every_job(queue: &Queue) {
         let exclusive = matches!(queue.time, Time::Told(_));
+        let lease = TimeDelta::minutes(1);
         let now = queue.now();
         let mut pushed = HashSet::new();
         for n in 0..20 {
@@ -524,10 +547,10 @@ mod queue {
         }
 
         let (a, b, c, d) = tokio::join!(
-            queue.claim(6),
-            queue.claim(6),
-            queue.claim(6),
-            queue.claim(6),
+            queue.claim_leased(6, lease),
+            queue.claim_leased(6, lease),
+            queue.claim_leased(6, lease),
+            queue.claim_leased(6, lease),
         );
         let mut seen = HashSet::new();
         for claimed in [a, b, c, d].iter().flatten() {
@@ -536,7 +559,10 @@ mod queue {
                 "claimed twice"
             );
         }
-        for claimed in queue.claim_all(pushed.len() - seen.len(), 10).await {
+        for claimed in queue
+            .claim_all_leased(pushed.len() - seen.len(), 10, lease)
+            .await
+        {
             assert!(
                 seen.insert(claimed.job().id()) || !exclusive,
                 "claimed twice"
