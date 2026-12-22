@@ -31,10 +31,11 @@
 //! read, and holds no `uses:`. The lines of a block scalar that is the value
 //! of a key the check reads, such as a `run: |` script, hold no anchor. On
 //! the line of such a key, an anchor is only where YAML reads one, in a
-//! node's properties before the key or the value, unless the line holds,
-//! outside quotes, what YAML may read as flow style. On that line then, and
-//! on every other line, any word that starts with `&` may be one, so that an
-//! alias that may reuse what the check does not read is refused.
+//! node's properties before the key or the value, unless the line may hold
+//! more than a key and a scalar, as flow style outside quotes may. On that
+//! line then, and on every other line, any word that starts with `&` may be
+//! one, so that an alias that may reuse what the check does not read is
+//! refused.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -723,9 +724,10 @@ fn is_flow(text: &str) -> bool {
 /// when the line may hold more, or the check cannot tell: when its key, or
 /// its value out of quotes, holds what YAML may read as flow style, or what
 /// follows the value's properties is no scalar that the check reads to its
-/// end. Some YAML readers take a flow collection to go on over lines at any
-/// indentation, so the line may be one of its lines, where a node, and its
-/// anchor, may start after a comma.
+/// end, such as `- …`, `? …` or an alias with more after it. Some YAML
+/// readers take a flow collection to go on over lines at any indentation,
+/// so the line may be one of its lines, where a node, and its anchor, may
+/// start after a comma.
 fn anchors_on(text: &str) -> Option<Vec<&str>> {
     let (before, key) = properties(text);
     let rest = match key.chars().next()? {
@@ -743,6 +745,12 @@ fn anchors_on(text: &str) -> Option<Vec<&str>> {
         None => true,
         Some('|' | '>') => is_block_header(value),
         Some('"' | '\'') => quoted(value).is_some_and(|(_, after)| after.trim().is_empty()),
+        // An alias, and nothing after it.
+        Some('*') => token(value).1.is_empty(),
+        // What no plain scalar starts with, as `value_of` reads it: an item,
+        // an explicit key, or a character that YAML reserves.
+        Some('-' | '?' | ':') if is_indicator(value) => false,
+        Some('@' | '`' | '%') => false,
         Some(_) => !is_flow(value),
     };
     read.then(|| anchors_in(before).chain(anchors_in(marks)).collect())
@@ -1470,6 +1478,11 @@ jobs:
                 "run: echo\n        name: \"Lint\", &lint {uses: actions/checkout@v7.0.1}",
                 7,
             ),
+            // A value that YAML may read as more than a scalar: an item, an
+            // explicit key, or an alias with more after it.
+            ("run: echo\n        with: - &lint", 7),
+            ("run: echo\n        with: ? &lint", 7),
+            ("run: echo\n        with: *inputs &lint", 7),
         ] {
             let workflow = format!(
                 "jobs:\n  lint:\n    steps:\n      - &lint\n        run: echo\n      - {text}\n      \
@@ -1507,6 +1520,35 @@ jobs:
             ".github/workflows/ci.yml:10: the check cannot tell what this step, `*lint`, reuses: \
              `&lint`, on line 7, marks what the check does not read."
         ));
+    }
+
+    /// On a line that the check reads as a key and its value, an anchor in
+    /// the properties of the key or of the value is one, and the last
+    /// `&lint` before `*lint`, whatever an earlier `&lint` marks.
+    #[test]
+    fn an_anchor_before_a_key_or_its_value_is_the_last_before_an_alias() {
+        for (text, line) in [
+            ("&lint name: Lint", 6),
+            ("name: &lint Lint", 6),
+            ("run: &lint |\n          echo &lint", 6),
+            ("run: echo\n        env: &lint\n          A: a", 7),
+            ("run: echo\n        with: !!map &lint\n          a: b", 7),
+        ] {
+            let workflow = format!(
+                "jobs:\n  lint:\n    steps:\n      - &lint\n        run: echo\n      - {text}\n      \
+                 - *lint\n"
+            );
+            assert_eq!(
+                one(problems(PATH, &workflow)),
+                format!(
+                    ".github/workflows/ci.yml:{}: the check cannot tell what this step, `*lint`, \
+                     reuses: `&lint`, on line {line}, marks what the check does not read. Write \
+                     the step out in full (ADR 0075).",
+                    workflow.lines().count()
+                ),
+                "{workflow}"
+            );
+        }
     }
 
     #[test]
