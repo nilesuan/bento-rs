@@ -4,6 +4,7 @@
 - Date: 2026-12-05
 - Amends [0008](0008-identity-module.md) and [0025](0025-service-accounts.md)
 - Amended by [0042](0042-erase-a-user-in-every-module.md): a deleted user's entry lives `APP_REQUEST_TIMEOUT_SECS` longer, since a refresh that was past its check of the account issues its token within the request timeout, not within a minute
+- Amended by [0085](0085-rotate-the-jwt-secret-without-signing-anyone-out.md): a new `AUTH_JWT_SECRET` invalidates every token at once only when the secret it replaces is not listed in `AUTH_JWT_PREVIOUS_SECRETS`, which is still how a leaked secret is cut off
 
 ## Context
 

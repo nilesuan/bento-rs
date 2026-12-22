@@ -39,7 +39,7 @@ Then add your own modules: [add-a-module.md](add-a-module.md).
 ## 4. Configure sign-in and email
 
 - **Who keeps the accounts**: this server, by default, or an identity provider such as Firebase, Auth0, Cognito, Entra ID or Okta (`AUTH_PROVIDER=oidc`). Decide before real users arrive: switching later means linking every existing user to their identity at the provider. See [use-an-identity-provider.md](use-an-identity-provider.md).
-- **`AUTH_JWT_SECRET`** signs access tokens, when this server keeps the accounts. `.env.example` holds none, and the server refuses the example it once held, since that one is public. Give each environment its own, at least 32 bytes (`openssl rand -base64 48`), kept in your secret store.
+- **`AUTH_JWT_SECRET`** signs access tokens, when this server keeps the accounts. `.env.example` holds none, and the server refuses the example it once held, since that one is public. Give each environment its own, at least 32 bytes (`openssl rand -base64 48`), kept in your secret store, and an `AUTH_ATTEMPTS_KEY` of its own too, so that [rotating the secret](#rotate-auth_jwt_secret) keeps the limits' counts.
 - **`APP_WEB_URL`** is your web app. Verification and password-reset emails link to its `/verify-email?token=…` and `/reset-password?token=…` pages, which post the token to `POST /api/v1/auth/verify-email` and `POST /api/v1/auth/reset-password`.
 - **A web app on another origin**, such as `https://app.example.com` calling `https://api.example.com`, needs CORS, or browsers refuse its calls. List each origin that calls the API, in each environment, in `APP_CORS_ALLOWED_ORIGINS` (`https://app.example.com,http://localhost:3000`), as browsers write it: no path, no trailing slash, and no `*`, which the server refuses. A web app served from the API's own origin, through a proxy, needs none. The web app sends its access token in `Authorization`: the API reads no cookie, so CORS allows no credentials.
 - **GraphiQL and introspection** are off unless `APP_GRAPHIQL` and `APP_GRAPHQL_INTROSPECTION` are `true`, as `.env.example` sets them for development. Leave both unset wherever those who can reach the API should not read its schema: a tool that generates client code reads `server/schema.graphql` instead ([ADR 0076](../adr/0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md)).
@@ -50,6 +50,25 @@ Then add your own modules: [add-a-module.md](add-a-module.md).
 - **Behind a reverse proxy**, set `APP_CLIENT_IP_HEADER` to the header that carries the client's address (`X-Forwarded-For`), so that policies see it as `request:SourceIp`, and the limits on attempts count each client apart rather than every client as the proxy. Only do so when the proxy always sets that header, and the server cannot be reached except through it: the server trusts the header from whoever sends it. The server reads the rightmost address, which is the client's only behind a single proxy. Behind a chain, such as a load balancer then an ingress, it would be the outer proxy's for every client: make the last proxy write the client's address alone, from the header the first one set.
 
 See [Configuration](../architecture.md#configuration) for every variable.
+
+### Rotate `AUTH_JWT_SECRET`
+
+Replace the secret on a schedule, when someone who knew it leaves, or when it may have leaked ([ADR 0085](../adr/0085-rotate-the-jwt-secret-without-signing-anyone-out.md)). The server reads its settings only as it starts, so each step that changes one ends with a restart of every instance, `serve` and `work` alike.
+
+**First, once:** set `AUTH_ATTEMPTS_KEY`, which the limits on attempts keep their counts by. Unset, they keep them by `AUTH_JWT_SECRET`, and every new secret starts each count again, which an attacker who sees the rotation can use. Give it the value that `AUTH_JWT_SECRET` has now, and the counts go on as they were; or a new value of its own, from `openssl rand -base64 48`, and every count starts again, this once. Either way, at least 32 bytes, kept in the secret store, and the same on every instance.
+
+**A routine rotation** signs nobody out:
+
+1. Make the new secret: `openssl rand -base64 48`.
+2. Set `AUTH_JWT_SECRET` to the new secret, and `AUTH_JWT_PREVIOUS_SECRETS` to the old one, then restart every instance. Each signs with the new secret, and reads what either signed.
+3. Once the last instance has restarted, wait one access-token lifetime, `AUTH_ACCESS_TOKEN_TTL_SECS`, 15 minutes by default: by then, every token that the old secret signed has expired.
+4. Remove the old secret from `AUTH_JWT_PREVIOUS_SECRETS`, and restart every instance again. No token that it signed works from then on.
+
+While step 2's restart rolls through, an instance still on the old settings refuses the tokens that the restarted ones sign, and its clients refresh once: refresh tokens owe nothing to the secret, so no session ends. To spare them even that, first add the new secret to `AUTH_JWT_PREVIOUS_SECRETS` alone, and restart every instance; then do step 2.
+
+**An emergency replacement**, after a leak: set `AUTH_JWT_SECRET` to a new secret, leave the leaked one out of `AUTH_JWT_PREVIOUS_SECRETS`, and restart every instance at once. Every token that the leaked secret signed is refused from then on, and its clients refresh, unless their session was ended meanwhile. The counts of attempts go on, as they are kept by `AUTH_ATTEMPTS_KEY`; if that key leaked too, or holds the leaked value, replace it as well, and they start again. Then follow the runbook's [RB-08](../product/runbook.md#rb-08-rotate-a-secret).
+
+The server does not start with a previous secret that is shorter than 32 bytes, is the current secret, or is the example `.env.example` once held: the message names `AUTH_JWT_PREVIOUS_SECRETS` and which of its secrets it is, never the secret. Nor does it start with an `AUTH_ATTEMPTS_KEY` shorter than 32 bytes.
 
 ## 5. Make it yours
 

@@ -4,6 +4,7 @@
 - Date: 2026-12-06
 - Amends [0008](0008-identity-module.md), [0025](0025-service-accounts.md) and [0033](0033-who-authorizes.md)
 - Extends [0006](0006-one-error-model.md): the `TooManyRequests` kind (HTTP 429)
+- Amended by [0085](0085-rotate-the-jwt-secret-without-signing-anyone-out.md): the keys are derived from `AUTH_ATTEMPTS_KEY` when it is set, so that a new `AUTH_JWT_SECRET` keeps the counts, and from `AUTH_JWT_SECRET` otherwise, as before
 
 ## Context
 
