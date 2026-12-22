@@ -1,7 +1,9 @@
 //! The contracts of the orders ports: checks that every adapter must pass,
 //! so that any of them can replace another. `kernel::contract_tests!` runs
 //! each check against each adapter, as `orders::<adapter>::<check>` and
-//! `customers::<adapter>::<check>`.
+//! `customers::<adapter>::<check>`. The adapters of [`OrderRepository`]
+//! keep the records of cancels that its `update` saves, and read them as a
+//! [`ChangeLog`].
 //! Postgres is ignored by default; see
 //! `modules/users/infrastructure/tests/contract.rs`.
 
@@ -15,8 +17,14 @@ use std::{
 };
 
 use async_trait::async_trait;
-use kernel::{AppError, Clock, PageRequest, SystemClock, TimeAndId, TimeDelta, Timestamp};
-use orders_domain::{CustomerDirectory, CustomerId, Order, OrderRepository, OrderStatus};
+use kernel::{
+    Actor, AppError, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeAndId, TimeDelta,
+    Timestamp,
+};
+use orders_domain::{
+    ChangeLog, CustomerDirectory, CustomerId, Order, OrderRepository, OrderStatus,
+    authorization::{self, CANCEL_ORDER},
+};
 use orders_infrastructure::{CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository};
 use platform::{cache::MemoryCache, testing::with_read_only_reader};
 use sqlx::PgPool;
@@ -36,6 +44,8 @@ mod orders {
             an_update_decided_on_an_old_read_changes_nothing,
             updates_decided_on_one_read_at_once_save_one,
             deleting_a_customers_orders_leaves_the_others,
+            records_who_cancelled_each_order,
+            a_duplicate_record_leaves_the_order_as_it_was,
         ];
 
         #[tokio::test]
@@ -58,7 +68,32 @@ mod orders {
         order_at(customer_id, SystemClock.now())
     }
 
-    async fn stores_finds_and_updates_orders(orders: &dyn OrderRepository) {
+    /// An adapter of both ports, as each of ours is: the records are read
+    /// from the store that saves them.
+    trait Store: OrderRepository + ChangeLog {}
+    impl<T: OrderRepository + ChangeLog> Store for T {}
+
+    /// The record of `by` cancelling `order`, when the order says it was
+    /// cancelled.
+    fn cancelled_by(by: &Actor, order: &Order) -> Change {
+        let at = order.cancelled_at().expect("a cancelled order");
+        Change::new(by, CANCEL_ORDER, authorization::order(order.id()), at)
+            .principal(order.customer_id().as_uuid())
+    }
+
+    /// Someone other than the customer, such as an admin.
+    fn admin() -> Actor {
+        Actor::user(Uuid::now_v7())
+    }
+
+    async fn recorded(orders: &dyn Store, filter: &ChangeFilter) -> Vec<Change> {
+        ChangeLog::list(orders, filter, PageRequest::first(100).expect("a page"))
+            .await
+            .expect("the changes")
+            .into_items()
+    }
+
+    async fn stores_finds_and_updates_orders(orders: &dyn Store) {
         let mut placed = order(customer());
 
         orders.insert(&placed).await.expect("insert");
@@ -69,7 +104,7 @@ mod orders {
 
         placed.cancel(SystemClock.now()).expect("cancel");
         orders
-            .update(&placed, OrderStatus::Placed)
+            .update(&placed, OrderStatus::Placed, None)
             .await
             .expect("update");
 
@@ -80,6 +115,10 @@ mod orders {
             .expect("exists");
         assert_eq!(stored.status(), OrderStatus::Cancelled);
         assert_eq!(stored, placed);
+        assert!(
+            recorded(orders, &ChangeFilter::default()).await.is_empty(),
+            "no record given, none saved"
+        );
     }
 
     async fn lists_only_the_customers_orders_newest_first(orders: &dyn OrderRepository) {
@@ -190,7 +229,7 @@ mod orders {
         assert_eq!(second.items(), &all[2..4]);
     }
 
-    async fn deleting_a_customers_orders_leaves_the_others(orders: &dyn OrderRepository) {
+    async fn deleting_a_customers_orders_leaves_the_others(orders: &dyn Store) {
         let (ada, bob) = (customer(), customer());
         let now = SystemClock.now();
         let placed = Order::place(ada, 1_000, now).expect("valid");
@@ -200,8 +239,9 @@ mod orders {
             orders.insert(order).await.expect("insert");
         }
         cancelled.cancel(now).expect("cancel");
+        let cancel = cancelled_by(&admin(), &cancelled);
         orders
-            .update(&cancelled, OrderStatus::Placed)
+            .update(&cancelled, OrderStatus::Placed, Some(&cancel))
             .await
             .expect("update");
 
@@ -219,34 +259,52 @@ mod orders {
             orders.find_by_id(bobs.id()).await.expect("find"),
             Some(bobs)
         );
+        assert_eq!(
+            recorded(orders, &ChangeFilter::default()).await,
+            [cancel],
+            "a record outlives the order it names"
+        );
     }
 
-    async fn updating_a_missing_order_is_not_found(orders: &dyn OrderRepository) {
+    async fn updating_a_missing_order_is_not_found(orders: &dyn Store) {
+        let mut missing = order(customer());
+        missing.cancel(SystemClock.now()).expect("cancel");
+        let cancel = cancelled_by(&admin(), &missing);
+
         let err = orders
-            .update(&order(customer()), OrderStatus::Placed)
+            .update(&missing, OrderStatus::Placed, Some(&cancel))
             .await
             .expect_err("missing order");
 
         assert_eq!(err.code(), "orders.not_found");
+        assert!(
+            recorded(orders, &ChangeFilter::default()).await.is_empty(),
+            "nothing changed, nothing recorded"
+        );
     }
 
-    /// Two requests read the order placed, and each cancels it: the first
-    /// write wins, and the second, decided on a status the order no longer
-    /// has, changes nothing.
-    async fn an_update_decided_on_an_old_read_changes_nothing(orders: &dyn OrderRepository) {
+    /// Two requests read the order placed, and each cancels it, with a
+    /// record of it: the first write wins, and the second, decided on a
+    /// status the order no longer has, changes nothing, and saves no
+    /// record.
+    async fn an_update_decided_on_an_old_read_changes_nothing(orders: &dyn Store) {
         let placed = order(customer());
         orders.insert(&placed).await.expect("insert");
         let (mut first, mut second) = (placed.clone(), placed.clone());
         let now = SystemClock.now();
         first.cancel(now).expect("cancel");
         second.cancel(now + TimeDelta::seconds(1)).expect("cancel");
+        let (firsts, seconds) = (
+            cancelled_by(&admin(), &first),
+            cancelled_by(&admin(), &second),
+        );
 
         orders
-            .update(&first, OrderStatus::Placed)
+            .update(&first, OrderStatus::Placed, Some(&firsts))
             .await
             .expect("the first write");
         let err = orders
-            .update(&second, OrderStatus::Placed)
+            .update(&second, OrderStatus::Placed, Some(&seconds))
             .await
             .expect_err("the second write");
 
@@ -256,13 +314,19 @@ mod orders {
             Some(first),
             "the first write stays, with its cancelledAt"
         );
+        assert_eq!(
+            recorded(orders, &ChangeFilter::default()).await,
+            [firsts],
+            "only the write that was saved is recorded"
+        );
     }
 
     /// Eight requests read the order placed, and cancel it at once, each at
-    /// a time of its own: one write is saved, whichever comes first, and the
-    /// others change nothing. In Postgres, up to five of them, as many as a
-    /// test's pool connects, wait on one another for the row.
-    async fn updates_decided_on_one_read_at_once_save_one(orders: &dyn OrderRepository) {
+    /// a time of its own and with a record of its own: one write is saved,
+    /// whichever comes first, with its record, and the others change
+    /// nothing. In Postgres, up to five of them, as many as a test's pool
+    /// connects, wait on one another for the row.
+    async fn updates_decided_on_one_read_at_once_save_one(orders: &dyn Store) {
         let placed = order(customer());
         orders.insert(&placed).await.expect("insert");
         let now = SystemClock.now();
@@ -274,7 +338,11 @@ mod orders {
                 copy
             })
             .collect();
-        let write = |n: usize| orders.update(&cancelled[n], OrderStatus::Placed);
+        let records: Vec<Change> = cancelled
+            .iter()
+            .map(|copy| cancelled_by(&admin(), copy))
+            .collect();
+        let write = |n: usize| orders.update(&cancelled[n], OrderStatus::Placed, Some(&records[n]));
 
         let written = tokio::join!(
             write(0),
@@ -291,9 +359,13 @@ mod orders {
             written.0, written.1, written.2, written.3, written.4, written.5, written.6, written.7,
         ];
         let mut saved = Vec::new();
-        for (copy, result) in cancelled.iter().zip(&written) {
+        let mut saved_records = Vec::new();
+        for ((copy, record), result) in cancelled.iter().zip(&records).zip(&written) {
             match result {
-                Ok(()) => saved.push(copy.clone()),
+                Ok(()) => {
+                    saved.push(copy.clone());
+                    saved_records.push(record.clone());
+                }
                 Err(err) => assert_eq!(err.code(), "orders.changed_concurrently", "{err:?}"),
             }
         }
@@ -303,6 +375,115 @@ mod orders {
             saved.pop(),
             "the saved write stays, with its cancelledAt"
         );
+        assert_eq!(
+            recorded(orders, &ChangeFilter::default()).await,
+            saved_records,
+            "and its record, alone"
+        );
+    }
+
+    async fn records_who_cancelled_each_order(orders: &dyn Store) {
+        let (admin, robot) = (Uuid::now_v7(), Uuid::now_v7());
+        let (ada, bob) = (customer(), customer());
+        let now = SystemClock.now();
+        let mut records = Vec::new();
+        let mut cancelled = Vec::new();
+        for (minutes, whose, by) in [
+            (0, ada, Some(Actor::user(admin))),
+            (1, bob, Some(Actor::service_account(robot))),
+            // Her own: no record.
+            (2, ada, None),
+            (3, ada, Some(Actor::user(admin))),
+        ] {
+            let mut order = order_at(whose, now);
+            orders.insert(&order).await.expect("insert");
+            order
+                .cancel(now + TimeDelta::minutes(minutes))
+                .expect("cancel");
+            let change = by.map(|by| cancelled_by(&by, &order));
+            orders
+                .update(&order, OrderStatus::Placed, change.as_ref())
+                .await
+                .expect("update");
+            assert_eq!(
+                orders.find_by_id(order.id()).await.expect("find"),
+                Some(order.clone())
+            );
+            records.extend(change);
+            cancelled.push(order.id());
+        }
+        records.reverse();
+
+        assert_eq!(
+            recorded(orders, &ChangeFilter::default()).await,
+            records,
+            "each record as given, the newest first, and nothing else"
+        );
+        let by_the_admin = ChangeFilter {
+            actor: Some(admin),
+            ..ChangeFilter::default()
+        };
+        assert_eq!(
+            recorded(orders, &by_the_admin).await,
+            [records[0].clone(), records[2].clone()]
+        );
+        let about_bob = ChangeFilter {
+            principal: Some(bob.as_uuid()),
+            ..ChangeFilter::default()
+        };
+        assert_eq!(recorded(orders, &about_bob).await, &records[1..2]);
+        let on_bobs_order = ChangeFilter {
+            resource: Some(authorization::order(cancelled[1])),
+            ..ChangeFilter::default()
+        };
+        assert_eq!(recorded(orders, &on_bobs_order).await, &records[1..2]);
+        let first = ChangeLog::list(
+            orders,
+            &ChangeFilter::default(),
+            PageRequest::first(2).expect("a page"),
+        )
+        .await
+        .expect("a page");
+        let rest = ChangeLog::list(
+            orders,
+            &ChangeFilter::default(),
+            PageRequest::after(first.next_cursor().expect("more").clone(), 2).expect("a page"),
+        )
+        .await
+        .expect("a page");
+        assert_eq!(first.items(), &records[..2]);
+        assert_eq!(rest.items(), &records[2..]);
+    }
+
+    async fn a_duplicate_record_leaves_the_order_as_it_was(orders: &dyn Store) {
+        let (hers, his) = (order(customer()), order(customer()));
+        orders.insert(&hers).await.expect("insert hers");
+        orders.insert(&his).await.expect("insert his");
+        let admin = admin();
+        let now = SystemClock.now();
+        let (mut hers_cancelled, mut his_cancelled) = (hers.clone(), his.clone());
+        hers_cancelled.cancel(now).expect("cancel");
+        his_cancelled.cancel(now).expect("cancel");
+        let first = cancelled_by(&admin, &hers_cancelled);
+        orders
+            .update(&hers_cancelled, OrderStatus::Placed, Some(&first))
+            .await
+            .expect("cancel hers");
+
+        let mut duplicate = cancelled_by(&admin, &his_cancelled);
+        duplicate.id = first.id;
+        let err = orders
+            .update(&his_cancelled, OrderStatus::Placed, Some(&duplicate))
+            .await
+            .expect_err("duplicate change id");
+
+        assert_eq!(err.code(), "internal");
+        assert_eq!(
+            orders.find_by_id(his.id()).await.expect("find"),
+            Some(his),
+            "saved together or not at all"
+        );
+        assert_eq!(recorded(orders, &ChangeFilter::default()).await, [first]);
     }
 }
 

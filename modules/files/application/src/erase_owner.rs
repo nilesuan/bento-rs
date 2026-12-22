@@ -72,7 +72,9 @@ impl EraseOwnerFiles {
         }
         for file in files.into_iter().take(BATCH as usize) {
             self.jobs.enqueue(removal_of(&file)?).await?;
-            match self.files.delete(file.id()).await {
+            // No record: the users module records the deletion of the user
+            // that this erasure follows (ADR 0049).
+            match self.files.delete(file.id(), None).await {
                 Ok(()) => {}
                 // Gone already: another try of the job got there first.
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -95,9 +97,9 @@ impl EraseOwnerFiles {
 
 #[cfg(test)]
 mod tests {
-    use files_domain::{BlobStore, File, FileId, jobs::DELETE_CONTENT};
+    use files_domain::{BlobStore, ChangeLog, File, FileId, jobs::DELETE_CONTENT};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
-    use kernel::{Page, PageRequest, Timestamp, testing::FakeJobs};
+    use kernel::{Change, ChangeFilter, Page, PageRequest, Timestamp, testing::FakeJobs};
     use uuid::Uuid;
 
     use super::*;
@@ -170,6 +172,17 @@ mod tests {
 
         eraser.erase_user(&erased(ada)).await.unwrap();
         assert_eq!(jobs.enqueued().len(), hers.len() + 1, "nothing more to do");
+        let records = ChangeLog::list(
+            &*files,
+            &ChangeFilter::default(),
+            PageRequest::first(10).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            records.items().is_empty(),
+            "the users module records the deletion that the erasure follows (ADR 0049)"
+        );
     }
 
     /// The files, whose store fails once `deletes` of them have gone: a
@@ -197,14 +210,14 @@ mod tests {
             self.inner.list_by_owner(owner_id, page).await
         }
 
-        async fn delete(&self, id: FileId) -> Result<(), AppError> {
+        async fn delete(&self, id: FileId, change: Option<&Change>) -> Result<(), AppError> {
             let left = self.deletes.load(std::sync::atomic::Ordering::SeqCst);
             if left == 0 {
                 return Err(AppError::internal("the store stopped answering"));
             }
             self.deletes
                 .store(left - 1, std::sync::atomic::Ordering::SeqCst);
-            self.inner.delete(id).await
+            self.inner.delete(id, change).await
         }
 
         async fn some_of_owner(
