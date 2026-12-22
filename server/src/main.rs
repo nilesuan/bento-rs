@@ -545,6 +545,7 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
         cors_allowed_origins,
         graphiql: config.http.graphiql,
         introspection: config.http.graphql_introspection,
+        openapi: config.http.openapi,
     };
     let addr = config.http.addr();
     let listener = TcpListener::bind(addr)

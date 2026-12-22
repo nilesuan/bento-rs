@@ -143,6 +143,12 @@ pub struct HttpConfig {
     /// `null`, and the errors suggest nothing: clients read the schema from
     /// `server/schema.graphql`.
     pub graphql_introspection: bool,
+    /// Whether `GET /api/openapi.json` serves the REST API's OpenAPI
+    /// document (`APP_OPENAPI`, `false` by default; `.env.example` sets
+    /// `true`), as introspection serves GraphQL's schema. Off, it answers
+    /// 404, as a path no route has: clients read the document from
+    /// `server/openapi.json`.
+    pub openapi: bool,
 }
 
 impl HttpConfig {
@@ -821,6 +827,7 @@ impl Config {
                 cors_allowed_origins: env.origins("APP_CORS_ALLOWED_ORIGINS")?,
                 graphiql: env.parse_or("APP_GRAPHIQL", "false")?,
                 graphql_introspection: env.parse_or("APP_GRAPHQL_INTROSPECTION", "false")?,
+                openapi: env.parse_or("APP_OPENAPI", "false")?,
             },
             database: DatabaseConfig {
                 central: database,
@@ -1702,6 +1709,7 @@ mod tests {
         assert!(config.http.cors_allowed_origins.is_empty(), "CORS is off");
         assert!(!config.http.graphiql, "GraphiQL is off");
         assert!(!config.http.graphql_introspection, "introspection is off");
+        assert!(!config.http.openapi, "the OpenAPI document is off");
         assert_eq!(config.database.max_connections.get(), 10);
         assert!(config.database.run_migrations);
         assert_eq!(config.cache, None);
@@ -2971,6 +2979,26 @@ mod tests {
             assert!(
                 refused.contains("APP_GRAPHIQL") && refused.contains("APP_GRAPHQL_INTROSPECTION"),
                 "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_openapi_document_is_off_unless_set_to_true() {
+        let read = |openapi: Option<&str>| {
+            let mut vars = vec![DATABASE, SECRET];
+            vars.extend(openapi.map(|value| ("APP_OPENAPI", value)));
+            config(&vars).expect("it is read").http.openapi
+        };
+
+        assert!(!read(None));
+        assert!(!read(Some("false")));
+        assert!(read(Some("true")));
+        for value in ["yes", "1", "on", "TRUE", " true", ""] {
+            let err = config_err(&[DATABASE, SECRET, ("APP_OPENAPI", value)]);
+            assert!(
+                matches!(&err, ConfigError::Invalid { name: "APP_OPENAPI", value: shown, .. } if shown == value),
+                "APP_OPENAPI={value:?}: {err}"
             );
         }
     }

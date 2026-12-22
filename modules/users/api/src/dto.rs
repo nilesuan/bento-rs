@@ -4,11 +4,12 @@
 use async_graphql::SimpleObject;
 use serde::Serialize;
 use users_application::UserView;
+use utoipa::ToSchema;
 use uuid::Uuid;
 use web::DateTime;
 
 /// A registered user.
-#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "User")]
 pub struct UserDto {
