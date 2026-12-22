@@ -53,7 +53,7 @@ use crate::{
 /// built-in `AdministratorAccess` policy allows admins. `IdentitySelfService`
 /// lets a service account read its own account and rotate its own secrets.
 ///
-/// - `GET    /api/v1/service-accounts?limit&after&before` every service account, the newest first (`identity:ListServiceAccounts`)
+/// - `GET    /api/v1/service-accounts?limit&after&before` every service account, the newest first (`identity:ListServiceAccounts`, then `identity:ListServiceAccounts` and `identity:GetServiceAccount` for each account on the page: one refused refuses the page)
 /// - `POST   /api/v1/service-accounts` creates one (`identity:CreateServiceAccount`, 201)
 /// - `GET    /api/v1/service-accounts/{id}` one (`identity:GetServiceAccount`)
 /// - `DELETE /api/v1/service-accounts/{id}` deletes one, its secrets and its grants (`identity:DeleteServiceAccount`, 204)
