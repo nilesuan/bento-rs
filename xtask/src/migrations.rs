@@ -519,6 +519,9 @@ impl File<'_> {
         } else if kind == "DROP" {
             // DROP SCHEMA, TYPE, VIEW, FUNCTION, SEQUENCE...
             let what = words.get(1).unwrap_or_default().to_uppercase();
+            if ["TRIGGER", "RULE", "POLICY"].contains(&what.as_str()) {
+                self.drop_on_table(statement, words);
+            }
             self.unless_safe(
                 statement,
                 &format!(
@@ -566,6 +569,28 @@ impl File<'_> {
                      stopped using it`."
                 ),
             );
+        }
+    }
+
+    /// `DROP TRIGGER`, `DROP RULE` and `DROP POLICY`, each
+    /// `[IF EXISTS] <name> ON <table>`, read by position, since a quoted
+    /// name may read as `ON`, or as `IF`. Each blocks every read and write
+    /// of its table until the migration ends, as creating a trigger or a
+    /// rule does.
+    fn drop_on_table(&mut self, statement: &Statement, words: &Words) {
+        let mut at = 2;
+        if words.is(at, "IF") && words.is(at + 1, "EXISTS") {
+            at += 2;
+        }
+        if !words.is(at + 1, "ON") {
+            return;
+        }
+        let Some(table) = words.get(at + 2) else {
+            return;
+        };
+        self.qualified(statement.line, table);
+        if self.exists(table) {
+            self.needs_lock_timeout(statement.line, table);
         }
     }
 
@@ -1700,6 +1725,58 @@ mod tests {
         );
     }
 
+    /// `DROP TRIGGER`, `DROP RULE` and `DROP POLICY`, each
+    /// `[IF EXISTS] <name> ON <table>`, with `CASCADE`, `RESTRICT` or
+    /// neither after it.
+    const DROPS: [&str; 6] = [
+        "DROP TRIGGER users_touch ON {table}",
+        "DROP TRIGGER IF EXISTS users_touch ON {table} CASCADE",
+        "DROP RULE users_keep ON {table} RESTRICT",
+        "DROP RULE IF EXISTS users_keep ON {table}",
+        "DROP POLICY users_own ON {table} CASCADE",
+        "DROP POLICY IF EXISTS users_own ON {table} RESTRICT",
+    ];
+
+    /// Dropping a trigger, a rule or a policy takes an `ACCESS EXCLUSIVE`
+    /// lock on its table, which blocks every read and write of it, until the
+    /// migration ends, as a local Postgres 16.15 showed. So each needs a lock
+    /// timeout as a trigger does, and gets the trigger's message: its
+    /// `-- safe:` vouches for the drop, never for the wait.
+    #[test]
+    fn a_drop_on_an_existing_table_needs_a_lock_timeout() {
+        let safe = "-- safe: 0.4.0 stopped relying on it.\n";
+        let trigger = findings(&format!(
+            "{safe}CREATE TRIGGER users_touch BEFORE UPDATE ON users.users \
+             FOR EACH ROW EXECUTE FUNCTION users.touch();"
+        ));
+        assert_eq!(trigger.len(), 1, "{trigger:#?}");
+        assert!(
+            trigger[0].starts_with("2: this locks `users.users`, which exists already."),
+            "{trigger:#?}"
+        );
+        for drop in DROPS {
+            let drop = drop.replace("{table}", "users.users");
+            assert_eq!(findings(&format!("{safe}{drop};")), trigger, "{drop}");
+            passes(&format!("SET LOCAL lock_timeout = '5s';\n{safe}{drop};"));
+            // The drop still needs its reason.
+            fails(
+                &format!("SET LOCAL lock_timeout = '5s';\n{drop};"),
+                "removes something that the running release may still use",
+            );
+        }
+        // A table that the migration created blocks no one.
+        passes(&format!(
+            "CREATE TABLE users.notes (id UUID PRIMARY KEY);\n\
+             CREATE TRIGGER notes_touch BEFORE UPDATE ON users.notes \
+             FOR EACH ROW EXECUTE FUNCTION users.touch();\n\
+             CREATE RULE notes_keep AS ON DELETE TO users.notes DO INSTEAD NOTHING;\n\
+             CREATE POLICY notes_own ON users.notes USING (true);\n\
+             {safe}DROP TRIGGER notes_touch ON users.notes;\n\
+             {safe}DROP RULE IF EXISTS notes_keep ON users.notes CASCADE;\n\
+             {safe}DROP POLICY notes_own ON users.notes RESTRICT;"
+        ));
+    }
+
     #[test]
     fn contracting_needs_a_reason() {
         for statement in [
@@ -1911,6 +1988,47 @@ mod tests {
              CREATE OR REPLACE RULE \"on\" AS ON INSERT TO \"users\" DO INSTEAD NOTHING;",
             "Name it `users.users`",
         );
+    }
+
+    /// The table of a dropped trigger, rule or policy, after `ON`, is named
+    /// in the module's schema, as a created one's is.
+    #[test]
+    fn a_drop_is_on_a_table_in_its_modules_schema() {
+        let before = "SET LOCAL lock_timeout = '5s';\n-- safe: 0.4.0 stopped relying on it.\n";
+        for drop in DROPS {
+            let sql = format!("{before}{drop};");
+            passes(&sql.replace("{table}", "users.users"));
+            for table in ["users", "public.users"] {
+                assert_eq!(
+                    findings(&sql.replace("{table}", table)),
+                    [format!(
+                        "3: `{table}` is not in the users schema. Name it `users.users`: each \
+                         module's tables live in its own schema."
+                    )],
+                    "{drop}"
+                );
+            }
+            assert_eq!(
+                findings(&sql.replace("{table}", "orders.orders")),
+                [
+                    "3: `orders` is the orders module's schema. A module's migrations change only \
+                     its own schema: another module's data is reached through its contracts, never \
+                     in SQL."
+                ],
+                "{drop}"
+            );
+        }
+        // Read by position: a quoted name that reads as `ON`, or as `IF`
+        // without `EXISTS`, and a quoted table, its schema too.
+        passes(&format!(
+            "{before}DROP TRIGGER \"on\" ON \"users\" . \"users\";"
+        ));
+        for drop in [
+            "DROP RULE \"if\" ON \"users\";",
+            "DROP POLICY IF EXISTS \"on\" ON users CASCADE;",
+        ] {
+            fails(&format!("{before}{drop}"), "Name it `users.users`");
+        }
     }
 
     /// Without a schema, Postgres puts what a statement creates in the first
