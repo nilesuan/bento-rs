@@ -18,7 +18,7 @@ Issue #205 weighed three options:
 - **An opaque `version`**, on each answer, which the API derives from `updated_at` to the microsecond, and an optional `expectedVersion` on a change, sent back unchanged.
 - **`expectedUpdatedAt`**: no new output, but a client that turns `updatedAt` into a JavaScript `Date`, which holds milliseconds, and back, loses its microseconds, so that almost every save it made would be refused.
 
-The Maintainer's standing answer to such a choice is to take the issue's recommendation: the opaque version, with the codes `features.changed_concurrently` and `features.invalid_version`.
+The second option was taken, as the issue recommends, since the maintainer had asked for each such choice to take the proposed option, with the issue's names: `version`, `expectedVersion`, and the codes `features.changed_concurrently` and `features.invalid_version`.
 
 ## Decision
 
