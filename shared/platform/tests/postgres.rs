@@ -1,16 +1,30 @@
-//! What only Postgres can show about `PgTimestamp` (ADR 0058): a time reads
+//! What only Postgres can show. About `PgTimestamp` (ADR 0058): a time reads
 //! back as it was bound, and a stored time reads as chrono read it, in the
 //! binary form of a prepared query and in the text form of the simple query
-//! protocol, in any session time zone. Ignored by default, like the
-//! contracts' Postgres runs.
+//! protocol, in any session time zone. About `migrate`: a process that waits
+//! for its turn to migrate lets the process that migrates build an index
+//! concurrently, and one whose migration fails leaves no lock held. Ignored
+//! by default, like the contracts' Postgres runs.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
 #![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
 
+use std::{
+    fmt,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
 use kernel::Timestamp;
-use platform::database::PgTimestamp;
-use sqlx::{PgConnection, PgPool, Row as _};
+use platform::database::{MIGRATION_LOCK, PgTimestamp, migrate};
+use sqlx::{
+    PgConnection, PgPool, Row as _, SqlSafeStr as _,
+    migrate::{Migrate as _, MigrateError, Migration, MigrationType, Migrator},
+    postgres::PgPoolOptions,
+};
+use tracing::instrument::WithSubscriber as _;
+use tracing_subscriber::layer::SubscriberExt as _;
 
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
@@ -193,5 +207,181 @@ mod postgres {
             .await,
             [Some(Timestamp::MAX); 2]
         );
+    }
+
+    /// A module's migrations, as `migrate` is given them: one, `sql`.
+    fn migrator(sql: &'static str) -> Migrator {
+        Migrator::with_migrations(vec![Migration::new(
+            1,
+            "the only one".into(),
+            MigrationType::Simple,
+            sql.into_sql_str(),
+            false,
+        )])
+    }
+
+    /// The table `name`, if there is one.
+    async fn table(connection: &mut PgConnection, name: &str) -> Option<String> {
+        sqlx::query_scalar("SELECT to_regclass($1)::text")
+            .bind(name)
+            .fetch_one(connection)
+            .await
+            .expect("Postgres looks the table up")
+    }
+
+    /// How many advisory locks the sessions of this database hold.
+    async fn advisory_locks(connection: &mut PgConnection) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted \
+             AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .fetch_one(connection)
+        .await
+        .expect("Postgres counts its locks")
+    }
+
+    /// What `platform::database` logs at `INFO`, in a future that has it
+    /// as its subscriber.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<String>>>);
+
+    impl Logged {
+        fn messages(&self) -> Vec<String> {
+            self.0.lock().expect("no test panicked holding it").clone()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let metadata = event.metadata();
+            if metadata.target() == "platform::database"
+                && *metadata.level() == tracing::Level::INFO
+            {
+                let mut message = Message::default();
+                event.record(&mut message);
+                self.0
+                    .lock()
+                    .expect("no test panicked holding it")
+                    .push(message.0);
+            }
+        }
+    }
+
+    /// What an event says.
+    #[derive(Default)]
+    struct Message(String);
+
+    impl tracing::field::Visit for Message {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_process_that_waits_its_turn_to_migrate_lets_an_index_be_built_concurrently(
+        pool: PgPool,
+    ) {
+        // Another process migrates: it holds both locks that `migrate`
+        // takes, the server's and sqlx's, and builds an index concurrently.
+        let mut other = pool.acquire().await.unwrap();
+        sqlx::raw_sql("CREATE TABLE indexed (x int)")
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(MIGRATION_LOCK)
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        other.lock().await.unwrap();
+
+        let logged = Logged::default();
+        let migrators = [&migrator("CREATE TABLE migrated (x int)")];
+        let migrating = migrate(&pool, &migrators)
+            .with_subscriber(tracing_subscriber::registry().with(logged.clone()));
+        let building = async {
+            // Longer than `deadlock_timeout`, 1 s by default. A statement
+            // that has waited that long for a lock has looked for a deadlock
+            // once, found none, and looks no more. Had `migrate` waited so,
+            // the build, which waits for that statement's snapshot to end,
+            // would find the deadlock, and Postgres would stop the build.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            sqlx::raw_sql("CREATE INDEX CONCURRENTLY indexed_x_idx ON indexed (x)")
+                .execute(&mut *other)
+                .await
+                .expect("the index is built while the process waits its turn");
+            let valid: bool = sqlx::query_scalar(
+                "SELECT indisvalid FROM pg_index WHERE indexrelid = 'indexed_x_idx'::regclass",
+            )
+            .fetch_one(&mut *other)
+            .await
+            .unwrap();
+            assert!(valid, "the index was left invalid");
+            assert_eq!(
+                table(&mut other, "migrated").await,
+                None,
+                "it migrated while the other process held the locks"
+            );
+
+            // The other process is done: this one takes its turn.
+            other.unlock().await.unwrap();
+            sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(MIGRATION_LOCK)
+                .execute(&mut *other)
+                .await
+                .unwrap();
+        };
+        let (migrated, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(migrating, building)
+        })
+        .await
+        .expect("it migrates once the locks are free");
+        migrated.unwrap();
+
+        assert_eq!(
+            table(&mut other, "migrated").await.as_deref(),
+            Some("migrated")
+        );
+        assert_eq!(advisory_locks(&mut other).await, 0, "a lock is still held");
+        // It said that it waited, once, however often it tried.
+        assert_eq!(
+            logged.messages(),
+            ["another process is migrating this database; waiting for it to finish"]
+        );
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_migration_that_fails_leaves_no_lock_held(pool: PgPool) {
+        // A pool that keeps an idle connection for minutes, as the server's
+        // do. The test's own closes one within a second, which would free
+        // its locks all the same.
+        let server = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with((*pool.connect_options()).clone());
+        let failed = migrate(&server, &[&migrator("SELECT 1 / 0")]).await;
+        assert!(
+            matches!(failed, Err(MigrateError::ExecuteMigration(_, 1))),
+            "{failed:?}"
+        );
+
+        // sqlx keeps its lock when a migration fails. Back in the pool, the
+        // session would keep it, and every process that migrates would wait
+        // for it. Postgres frees a session's locks once the session ends.
+        let mut connection = pool.acquire().await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while advisory_locks(&mut connection).await > 0 {
+            assert!(Instant::now() < deadline, "a lock is still held");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Only now: closing its connections frees their locks.
+        server.close().await;
     }
 }

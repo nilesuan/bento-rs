@@ -66,14 +66,84 @@ pub fn pool(url: &str, max_connections: NonZeroU32) -> Result<PgPool, sqlx::Erro
         .connect_lazy(url)
 }
 
+/// The advisory lock that a process holds while it migrates a database, so
+/// that processes that migrate at once take turns ([`migrate`]). Its key is
+/// `bentomig` in ASCII, above every key of sqlx's own lock, `0x3d32ad9e`
+/// times a CRC-32 of the database's name, so the two never collide.
+/// `pg_locks` shows it as the advisory lock whose `classid` is 1650814580
+/// and `objid` 1869441383.
+pub const MIGRATION_LOCK: i64 = i64::from_be_bytes(*b"bentomig");
+
+/// How long a process that waits for [`MIGRATION_LOCK`] waits between two
+/// tries.
+const MIGRATION_LOCK_RETRY: Duration = Duration::from_millis(100);
+
 /// Applies each module's pending migrations, in the order given.
 ///
 /// Every module keeps its migration history in its own schema
 /// (`<module>._sqlx_migrations`, set in that module's `sqlx.toml`), so the
 /// modules' migration versions never collide, in one database or several.
+///
+/// Processes that migrate a database at once take turns, with
+/// [`MIGRATION_LOCK`]. On one connection, outside a transaction, a process
+/// tries the lock with `pg_try_advisory_lock` every
+/// [`MIGRATION_LOCK_RETRY`] until it is free, and logs at `INFO`, once,
+/// that it waits. So it never waits within a statement, as sqlx waits for
+/// its own lock: a statement that waits keeps its snapshot, which
+/// `CREATE INDEX CONCURRENTLY` waits to end, so it would deadlock with a
+/// process that builds an index, and Postgres would stop one of the two,
+/// leaving the index invalid if it stopped the build (KI-26). With the lock
+/// held, the process runs each migrator on that connection, then frees the
+/// lock. sqlx's lock stays on: each migrator takes it, and only a process
+/// of a release before this lock, which still waits for it within a
+/// statement, can hold it then.
+///
+/// On an error, the connection is closed rather than returned to the pool:
+/// sqlx keeps its own lock when a migration fails, and Postgres frees a
+/// session's locks only when the session ends.
+///
+/// Await it rather than spawn it: the compiler cannot show that its future
+/// is `Send`, as for any `Migrator::run` on a connection.
 pub async fn migrate(pool: &PgPool, migrators: &[&Migrator]) -> Result<(), MigrateError> {
+    let mut connection = pool.acquire().await?;
+    let migrated = migrate_in_turn(&mut connection, migrators).await;
+    if migrated.is_err() {
+        // The session ends with the connection, whether or not it closes
+        // cleanly: the error that matters is the migration's.
+        let _ = connection.close().await;
+    }
+    migrated
+}
+
+/// [`migrate`], on the connection that takes [`MIGRATION_LOCK`].
+async fn migrate_in_turn(
+    connection: &mut PgConnection,
+    migrators: &[&Migrator],
+) -> Result<(), MigrateError> {
+    take_migration_lock(connection).await?;
     for migrator in migrators {
-        migrator.run(pool).await?;
+        migrator.run(&mut *connection).await?;
+    }
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(MIGRATION_LOCK)
+        .execute(&mut *connection)
+        .await?;
+    Ok(())
+}
+
+/// Takes [`MIGRATION_LOCK`] on `connection`, trying it until it is free.
+async fn take_migration_lock(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let mut waiting = false;
+    while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+        .bind(MIGRATION_LOCK)
+        .fetch_one(&mut *connection)
+        .await?
+    {
+        if !waiting {
+            tracing::info!("another process is migrating this database; waiting for it to finish");
+            waiting = true;
+        }
+        tokio::time::sleep(MIGRATION_LOCK_RETRY).await;
     }
     Ok(())
 }
