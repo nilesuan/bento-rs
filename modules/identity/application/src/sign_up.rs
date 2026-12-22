@@ -73,6 +73,8 @@ impl SignUp {
 
     /// `actor` is whoever is calling, signed in or not: only its address
     /// counts.
+    // authorization: signing up, identity's flow that gives the caller who
+    // they are, which no policy governs (ADR 0033).
     pub async fn execute(&self, actor: &Actor, input: SignUpInput) -> Result<Session, AppError> {
         // Check and hash the password before creating the user, so that a
         // weak password leaves nothing behind.
