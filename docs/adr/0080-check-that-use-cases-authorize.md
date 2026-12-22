@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-12-22
 - Amends [0033](0033-who-authorizes.md)
-- Amended by [0091](0091-count-only-the-asks-that-every-build-without-tests-makes.md): only the asks that every build without `test` makes count. An ask under a `cfg` or `cfg_attr` that a feature or the target decides, or in an item declared in a body, does not; nor does a call through a name that a local binding takes, or one that may lead to a version that does not ask. Only a real comment names an exception
+- Amended by [0092](0092-count-only-the-asks-that-every-build-without-tests-makes.md): only the asks that every build without `test` makes count. An ask under a `cfg` or `cfg_attr` that a feature or the target decides, or in an item declared in a body, does not; nor does a call through a name that a local binding takes, or one that may lead to a version that does not ask. Only a real comment names an exception
 
 ## Context
 
