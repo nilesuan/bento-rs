@@ -1413,6 +1413,48 @@ mod redis {
         }
     }
 
+    /// An ACL that lets the script write some kinds of the list's keys but
+    /// not the other: the check runs it on a key of each kind that the list
+    /// writes, a session's and a principal's, so it finds out either, and
+    /// passes where the ACL allows those two kinds and nothing else.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revocation_scripts_check_runs_it_on_each_kind_of_key_that_the_list_writes() {
+        let prefix = format!("test:revoked:{}", Uuid::now_v7());
+        // `[^p]*`: every key of the list but principals'; `[^s]*`, but
+        // sessions'.
+        let but_principals = limited_user(&[&format!("~{prefix}:[^p]*"), "+@all"]).await;
+        let but_sessions = limited_user(&[&format!("~{prefix}:[^s]*"), "+@all"]).await;
+        let the_lists_keys = limited_user(&[
+            &format!("~{prefix}:session:*"),
+            &format!("~{prefix}:principal:*"),
+            "+@all",
+        ])
+        .await;
+        let mut answers = Vec::new();
+        for user in [&but_principals, &but_sessions, &the_lists_keys] {
+            let server = server(&format!("redis://{user}:secret@localhost:6379"));
+            let list = RedisRevokedTokens::with_prefix(server, prefix.clone());
+            answers.push(list.check().await);
+        }
+        for user in [&but_principals, &but_sessions, &the_lists_keys] {
+            remove_user(user).await;
+        }
+
+        let [principals, sessions, both] = &answers[..] else {
+            panic!("three answers: {answers:?}");
+        };
+        assert!(
+            matches!(principals, Err(Unchecked::Refused { .. })),
+            "a server that refuses principals' keys passed: {principals:?}"
+        );
+        assert!(
+            matches!(sessions, Err(Unchecked::Refused { .. })),
+            "a server that refuses sessions' keys passed: {sessions:?}"
+        );
+        assert_eq!(both, &Ok(()), "the list's own keys are enough");
+    }
+
     /// A key on the list of revoked tokens that has no end, which only
     /// someone writing to the server by hand can make, keeps it: listing it
     /// for a while would let it lapse.

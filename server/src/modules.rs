@@ -917,17 +917,23 @@ pub async fn check_eviction_policy(cache_server: Option<&RedisCache>) {
     }
 }
 
-/// Runs the script of the list of revoked access tokens once on the
-/// identity module's cache server, on a key of its own that expires within
-/// a second (ADR 0074). A server that refuses it, as one whose ACL does not
-/// allow `EVAL`, or `PTTL` and `SET` on the list's keys, does, would fail
-/// each sign-out, each deletion of a user and each erasure until it is
-/// changed, and the tokens they revoke would keep working: `serve` and
-/// `work`, which use the list, call it once as they start, and stop on the
-/// error it returns, which names the variable that set the server's URL,
-/// never the URL, and what the server answered. A server that does not
-/// answer is no refusal: it warns, and the command starts. Without a cache
-/// server, the list is in this process's memory, and nothing is run.
+/// Runs the script of the list of revoked access tokens on the identity
+/// module's cache server, through [`RedisRevokedTokens::check`], on one key
+/// of each kind that the list writes, `identity:revoked:session:<id>` and
+/// `identity:revoked:principal:<id>`, each for a fresh id that no token
+/// carries and for a second (ADR 0074). A server that refuses it on either,
+/// as one whose ACL does not allow `EVAL`, or `PTTL` and `SET` on that kind
+/// of key, does, would fail each sign-out, password reset, reuse of a
+/// refresh token, revocation of a client secret, deletion of a user or of a
+/// service account, and erasure until it is changed, and the tokens they
+/// revoke would keep working: `serve` and `work`, which use the list, call
+/// it once as they start, and stop on the error it returns, which names the
+/// variable that set the server's URL, never the URL, and what the server
+/// answered. It checks nothing else: not `MGET`, which reads the list, nor
+/// `GET` and `SET` on `identity:revoked:began`, which the list ran before it
+/// had a script. A server that does not answer is no refusal: it warns, and
+/// the command starts. Without a cache server, the list is in this
+/// process's memory, and nothing is run.
 pub async fn check_revocation_script(cache_server: Option<&RedisCache>) -> Result<(), Unchecked> {
     let Some(server) = cache_server else {
         return Ok(());
