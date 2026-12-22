@@ -200,6 +200,13 @@ type Feature {
 	or if the system did.
 	"""
 	updatedBy: UUID
+	"""
+	The version of its rollout. Send it back unchanged, as
+	`expectedVersion`, with a change decided on this answer, so that the
+	change is refused if the rollout changed since. Opaque: never read
+	or build one. Null if its rollout was never set.
+	"""
+	version: String
 }
 
 """
@@ -428,7 +435,10 @@ type Mutation {
 	"""
 	Sets who a feature is on for, replacing what it was: an empty
 	rollout turns it off. Needs `features:UpdateFeature`. Applies from
-	the next request.
+	the next request. Given the `expectedVersion` that an answer gave,
+	it sets the rollout only if it is still at that version; otherwise
+	it fails with `features.changed_concurrently` (`CONFLICT`), and
+	changes nothing.
 	"""
 	updateFeature(name: String!, rollout: RolloutInput!): Feature!
 	"""
@@ -966,6 +976,10 @@ out are empty, so `{}` turns the feature off.
 
 Unknown fields are refused: since this replaces the whole rollout, a
 misspelt `everyone` would otherwise turn the feature off.
+
+With `expectedVersion`, the change is saved only while the rollout is
+still at that version, so that it undoes no change made since
+(ADR 0083).
 """
 input RolloutInput {
 	"""
@@ -980,6 +994,16 @@ input RolloutInput {
 	These signed-in users, at most 1000.
 	"""
 	users: [UUID!]! = []
+	"""
+	The `version` of the feature that this change was decided on, as an
+	answer gave it. The change is then saved only while the rollout is
+	still at that version. Once anyone has changed it since, an admin or
+	the erasure of a deleted user, it is refused with
+	`features.changed_concurrently` (409; `CONFLICT` over GraphQL), and
+	nothing changes: read the feature again, and decide again. Left
+	out, the change replaces the rollout, whatever it is now.
+	"""
+	expectedVersion: String
 }
 
 """

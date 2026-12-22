@@ -19,7 +19,22 @@ pub trait FeatureStore: Send + Sync {
     /// Inserts the state, or replaces the one with its name, and saves
     /// `change`, the record of the action that set it, in the same
     /// transaction (ADR 0049): both are kept, or neither is.
-    async fn save(&self, state: &FeatureState, change: &Change) -> Result<(), AppError>;
+    ///
+    /// Given `read`, the `updated_at` of the stored state that `state` was
+    /// decided on, it saves only while the stored state was still set at
+    /// that time, to the microsecond, as Postgres keeps it. Otherwise, or
+    /// when none is stored, it fails with
+    /// [`FeatureError::ChangedConcurrently`](crate::FeatureError::ChangedConcurrently),
+    /// and saves and records nothing (ADR 0083). Every write sets that
+    /// time, [`forget_user`](Self::forget_user)'s included, so a change
+    /// decided on what was read never overwrites one made since. Without
+    /// `read`, it replaces whatever is stored.
+    async fn save(
+        &self,
+        state: &FeatureState,
+        read: Option<Timestamp>,
+        change: &Change,
+    ) -> Result<(), AppError>;
 
     /// Takes the user `user_id`, who was deleted, out of every rollout that
     /// names them. Each rollout it changes is then the system's, set `at`;
