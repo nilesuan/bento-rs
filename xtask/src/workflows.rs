@@ -385,12 +385,13 @@ struct Flow {
     holder: String,
     /// Whether it is in flow style, rather than a scalar in quotes.
     collection: bool,
-    /// It as two YAML readers read it: one that ends a plain scalar in flow
-    /// style at a `:` or a `?` only where YAML 1.2 says, and one that ends
-    /// it at any, as earlier versions of libyaml do. Other readers end it
-    /// at some of them, as PyYAML does at any `?`: where the two agree on
-    /// where each scalar in quotes and each comment starts, and where the
-    /// value ends, so do those.
+    /// It read twice: ending a plain scalar in flow style at a `:` or a `?`
+    /// only where YAML 1.2 says, and at any. A YAML reader ends one where
+    /// YAML 1.2 says, or at some of the others, or refuses the workflow
+    /// there: PyYAML ends one at any `?`, and earlier versions of libyaml
+    /// and PyYAML refuse a `:` that no white space follows. Where the two
+    /// readings agree on where each scalar in quotes and each comment
+    /// starts, and where the value ends, so does each reader that reads it.
     readings: [Reading; 2],
     /// Whether a line it goes on to was refused.
     refused: bool,
@@ -416,9 +417,9 @@ impl Flow {
         }
         Err(format!(
             "the check cannot read this line: YAML readers differ on what it holds of the value \
-             in flow style, in braces or brackets, that starts on line {}, as some end a plain \
-             scalar in flow style at a `:` or a `?` that others read as part of it. Write each \
-             such scalar of that value in quotes (ADR 0075).",
+             in flow style, in braces or brackets, that starts on line {}, as some read a `:` or \
+             a `?` in a plain scalar there as part of it, and others end the scalar there, or \
+             refuse it. Write each such scalar of that value in quotes (ADR 0075).",
             self.line
         ))
     }
@@ -2200,10 +2201,11 @@ jobs:
     }
 
     /// YAML readers differ on where a plain scalar in flow style ends: some
-    /// end it at any `:` or `?`, and others only where YAML 1.2 says, at a
-    /// `:` that white space or a flow indicator follows. Where that changes
+    /// only where YAML 1.2 says, at a `:` that white space or a flow
+    /// indicator follows, and others at any `?`, or they refuse a `:` that
+    /// no white space follows. Where ending it at any `:` or `?` changes
     /// where a scalar in quotes or a comment starts, or where the value
-    /// ends, they read different keys, values and anchors, and the check
+    /// ends, they may read different keys, values and anchors, and the check
     /// refuses the line. Where it changes nothing, the check reads on.
     #[test]
     fn a_value_in_flow_style_that_yaml_readers_read_differently_is_refused() {
@@ -2229,9 +2231,9 @@ jobs:
                 format!(
                     ".github/workflows/ci.yml:{line}: the check cannot read this line: YAML \
                      readers differ on what it holds of the value in flow style, in braces or \
-                     brackets, that starts on line {start}, as some end a plain scalar in flow \
-                     style at a `:` or a `?` that others read as part of it. Write each such \
-                     scalar of that value in quotes (ADR 0075)."
+                     brackets, that starts on line {start}, as some read a `:` or a `?` in a \
+                     plain scalar there as part of it, and others end the scalar there, or \
+                     refuse it. Write each such scalar of that value in quotes (ADR 0075)."
                 ),
                 "{workflow}"
             );
