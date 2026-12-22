@@ -20,6 +20,7 @@ mod http;
 mod identity;
 mod jobs;
 mod provider;
+mod read_your_writes;
 mod rest;
 mod retention;
 mod schema;

@@ -3,7 +3,8 @@
 //! This is the only crate that knows every module and every adapter. It
 //! decides which implementation answers each port ([`Modules`]), builds the
 //! GraphQL schema and the HTTP router ([`App`]), resolves the caller of
-//! each request (`auth.rs`), runs background work (the job [`Worker`],
+//! each request (`auth.rs`), sends a caller's reads to the writers just
+//! after they write (`read_your_writes.rs`), runs background work (the job [`Worker`],
 //! [`deliver_notifications`] and the retention [`Sweeper`]), and owns
 //! process concerns (configuration,
 //! startup, shutdown, health, and each request's telemetry). Modules never
@@ -19,6 +20,7 @@ mod health;
 mod jobs;
 mod modules;
 mod observability;
+mod read_your_writes;
 mod retention;
 mod worker;
 

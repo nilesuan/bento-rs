@@ -1,0 +1,133 @@
+//! Middleware: a signed-in caller's reads go to the writers for a window
+//! after they write, so that their next list shows what they wrote while
+//! the replicas catch up ([ADR 0087](../../docs/adr/0087-send-a-callers-reads-to-the-writers-after-they-write.md)).
+
+use axum::{
+    extract::{Request, State},
+    http::Method,
+    middleware::Next,
+    response::Response,
+};
+use kernel::Actor;
+use platform::database::{ReadYourWrites, reading_from_writer};
+
+/// The route whose `POST`s may only read: GraphQL's, where a query comes
+/// in a `POST` as a mutation does. Its handler says which held a mutation,
+/// with [`Wrote`].
+pub const GRAPHQL_PATH: &str = "/graphql";
+
+/// Put in a response's extensions by a handler whose request may have
+/// written though its method does not say so: a `POST /graphql` that held
+/// a mutation.
+#[derive(Debug, Clone, Copy)]
+pub struct Wrote;
+
+/// Sends a signed-in caller's reads to the writers while their window is
+/// open, and opens it after each request of theirs that may have written
+/// ([`may_write`], [`opens_window`]). A request that may write reads from
+/// the writers too, as do the operations batched with a mutation, so that
+/// it sees what it writes.
+///
+/// It does nothing for an anonymous caller, who has no id to keep a window
+/// under, or without `windows`, which [`Resources::read_your_writes`] leaves
+/// out where no module reads a replica: nothing asks a cache then. Only the
+/// caller's own window is asked about: other callers' reads still go to
+/// the replicas. A request that runs out of time opens none.
+///
+/// [`Resources::read_your_writes`]: platform::resources::Resources::read_your_writes
+pub async fn follow_writes(
+    State(windows): State<Option<ReadYourWrites>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let caller = request
+        .extensions()
+        .get::<Actor>()
+        .and_then(Actor::principal_id);
+    let (Some(windows), Some(caller)) = (windows, caller) else {
+        return next.run(request).await;
+    };
+    let writes = may_write(request.method(), request.uri().path());
+    let response = if writes || windows.must_read_writer(caller).await {
+        reading_from_writer(next.run(request)).await
+    } else {
+        next.run(request).await
+    };
+    if opens_window(writes, &response) {
+        windows.wrote(caller).await;
+    }
+    response
+}
+
+/// Whether a request may write, as its method and path say: one with any
+/// method but the safe ones, `GET`, `HEAD`, `OPTIONS` and `TRACE`, except
+/// on [`GRAPHQL_PATH`], whose handler says ([`Wrote`]).
+fn may_write(method: &Method, path: &str) -> bool {
+    !method.is_safe() && path != GRAPHQL_PATH
+}
+
+/// Whether a request that `may_write`, answered with `response`, opens its
+/// caller's window: when it may write, or its handler says it did, unless
+/// it was refused (4xx), as a request is before it writes anything. A
+/// success may have written, and so may a server error, after a write that
+/// stays.
+fn opens_window(may_write: bool, response: &Response) -> bool {
+    (may_write || response.extensions().get::<Wrote>().is_some())
+        && !response.status().is_client_error()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+
+    use super::*;
+
+    fn response(status: StatusCode, wrote: bool) -> Response {
+        let mut response = Response::new(axum::body::Body::empty());
+        *response.status_mut() = status;
+        if wrote {
+            response.extensions_mut().insert(Wrote);
+        }
+        response
+    }
+
+    #[test]
+    fn a_request_may_write_unless_its_method_is_safe_or_it_is_graphqls() {
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            assert!(may_write(&method, "/api/v1/orders"), "{method}");
+            assert!(!may_write(&method, GRAPHQL_PATH), "{method} /graphql");
+        }
+        for method in [Method::GET, Method::HEAD, Method::OPTIONS, Method::TRACE] {
+            assert!(!may_write(&method, "/api/v1/orders"), "{method}");
+        }
+        assert!(may_write(&Method::POST, "/graphql/"), "not GraphQL's route");
+    }
+
+    #[test]
+    fn a_request_that_may_have_written_opens_the_window_unless_it_was_refused() {
+        for status in [
+            StatusCode::OK,
+            StatusCode::CREATED,
+            StatusCode::NO_CONTENT,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(opens_window(true, &response(status, false)), "{status}");
+            assert!(opens_window(false, &response(status, true)), "{status}");
+            assert!(!opens_window(false, &response(status, false)), "{status}");
+        }
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::CONFLICT,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            assert!(!opens_window(true, &response(status, false)), "{status}");
+            assert!(!opens_window(false, &response(status, true)), "{status}");
+        }
+    }
+}

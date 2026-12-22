@@ -19,6 +19,7 @@ use notifications_domain::Email;
 use notifications_infrastructure::InMemoryMailbox;
 use orders_domain::{CustomerId, Order, OrderId, OrderRepository, OrderStatus};
 use orders_infrastructure::InMemoryOrderRepository;
+use platform::database::ReadYourWrites;
 use serde_json::{Value, json};
 use server::{App, ClientIp, Health, Modules, Settings, Sweeper, Swept, Worker};
 use tokio::sync::watch;
@@ -39,12 +40,14 @@ pub const MAX_UPLOAD_BYTES: usize = 128 * 1024;
 
 /// The settings of the router that `Settings` does not hold. By default,
 /// those of a deployment that sets none of them: no CORS, no GraphiQL and
-/// no introspection.
+/// no introspection; and of one without a replica, which keeps no window
+/// of read-your-writes.
 #[derive(Debug, Default)]
 struct Http {
     cors_allowed_origins: Vec<HeaderValue>,
     graphiql: bool,
     introspection: bool,
+    read_your_writes: Option<ReadYourWrites>,
 }
 
 /// The app, driven in-process through `tower::ServiceExt::oneshot`.
@@ -193,6 +196,18 @@ impl TestApp {
         Self::build(&Settings::for_tests(), http).await
     }
 
+    /// The app, keeping callers' windows of read-your-writes in `windows`,
+    /// as it does when a module reads a replica. Its in-memory stores have
+    /// no replica, so a window changes no answer: ask `windows` which are
+    /// open.
+    pub async fn with_read_your_writes(windows: ReadYourWrites) -> Self {
+        let http = Http {
+            read_your_writes: Some(windows),
+            ..Http::default()
+        };
+        Self::build(&Settings::for_tests(), http).await
+    }
+
     /// The app, with explicit timeout and CORS settings.
     pub async fn with_request_timeout_and_cors(
         request_timeout: Duration,
@@ -243,6 +258,7 @@ impl TestApp {
             cors_allowed_origins: http.cors_allowed_origins,
             graphiql: http.graphiql,
             introspection: http.introspection,
+            read_your_writes: http.read_your_writes,
         }
         .router();
         Self {

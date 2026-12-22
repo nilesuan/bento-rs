@@ -6,7 +6,8 @@ use async_graphql::{
     parser::{
         Positioned, parse_query,
         types::{
-            Directive, ExecutableDocument, Field, FragmentDefinition, Selection, SelectionSet,
+            Directive, ExecutableDocument, Field, FragmentDefinition, OperationType, Selection,
+            SelectionSet,
         },
     },
 };
@@ -153,6 +154,21 @@ pub async fn read_operations(body: &[u8]) -> Result<BatchRequest, AppError> {
         ));
     }
     Ok(operations)
+}
+
+/// Whether one of `operations` defines a mutation, so that the request may
+/// write, whichever operation it names: a cheap rule that errs toward a
+/// write, for reading one's own writes (ADR 0087). A query that does not
+/// parse writes nothing: async-graphql refuses it.
+pub fn holds_mutation(operations: &mut BatchRequest) -> bool {
+    operations.iter_mut().any(|request| {
+        request.parsed_query().is_ok_and(|document| {
+            document
+                .operations
+                .iter()
+                .any(|(_, operation)| matches!(operation.node.ty, OperationType::Mutation))
+        })
+    })
 }
 
 fn query_too_large() -> AppError {
@@ -693,6 +709,37 @@ mod tests {
 
     fn nodes_and_root_fields(size: Option<Size>) -> Option<(u64, u64)> {
         size.map(|size| (size.nodes, size.root_fields))
+    }
+
+    #[test]
+    fn a_request_may_write_when_one_of_its_documents_defines_a_mutation() {
+        let mutates = |queries: &[&str]| {
+            let mut requests: Vec<_> = queries
+                .iter()
+                .map(|query| async_graphql::Request::new(*query))
+                .collect();
+            let mut operations = match requests.len() {
+                1 => BatchRequest::Single(requests.remove(0)),
+                _ => BatchRequest::Batch(requests),
+            };
+            holds_mutation(&mut operations)
+        };
+
+        assert!(!mutates(&["{ me { id } }"]));
+        assert!(!mutates(&["query Orders { orders { totalCount } }"]));
+        assert!(mutates(&["mutation { signOut }"]));
+        assert!(mutates(&["mutation Out { signOut }"]));
+        // Whichever operation it names: the rule errs toward a write.
+        assert!(mutates(&[
+            "query Me { me { id } } mutation Out { signOut }"
+        ]));
+        assert!(mutates(&["{ me { id } }", "mutation { signOut }"]));
+        assert!(!mutates(&[
+            "{ me { id } }",
+            "query { orders { totalCount } }"
+        ]));
+        // Refused before it runs, so it writes nothing.
+        assert!(!mutates(&["mutation {"]));
     }
 
     /// `fragment f0` spreads `f1`, which spreads `f2`, and so on to `f{n}`,

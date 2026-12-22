@@ -11,6 +11,7 @@ use axum::{
 };
 use kernel::AppError;
 use opentelemetry::global;
+use platform::database::{ReadYourWrites, reading_from_writer};
 use tower::ServiceBuilder;
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
@@ -23,8 +24,9 @@ use crate::{
     AppSchema, Health, Modules,
     auth::{self, Auth, ClientIp},
     build_schema, graphiql,
-    graphql::read_operations,
+    graphql::{holds_mutation, read_operations},
     observability::{self, HttpMetrics},
+    read_your_writes::{self, GRAPHQL_PATH, Wrote},
 };
 
 /// The largest body a route reads, in bytes, but uploads, which take up to
@@ -58,6 +60,12 @@ pub struct App {
     /// Whether GraphQL answers introspection and suggests names in its
     /// errors (`APP_GRAPHQL_INTROSPECTION`): see [`build_schema`].
     pub introspection: bool,
+    /// Where callers' windows of read-your-writes are kept
+    /// (`DATABASE_READ_YOUR_WRITES_SECS`), from
+    /// `platform::resources::Resources::read_your_writes`: for a window
+    /// after a signed-in caller writes, their reads go to the writers.
+    /// `None` where no module reads a replica, and for in-memory modules.
+    pub read_your_writes: Option<ReadYourWrites>,
 }
 
 impl App {
@@ -70,7 +78,9 @@ impl App {
     ///
     /// Every request is traced and measured (`observability.rs`), then goes
     /// through [`auth::resolve_actor`], which turns its access token and
-    /// address into the caller that use cases check. With origins to allow,
+    /// address into the caller that use cases check, then through
+    /// [`read_your_writes::follow_writes`], which sends a signed-in caller's
+    /// reads to the writers just after they write. With origins to allow,
     /// [`cors`] answers browsers' preflight requests before that, so they
     /// need no token. The body limit is [`MAX_BODY_BYTES`], or
     /// `max_upload_bytes` on the upload route. The extractor rejects a
@@ -107,7 +117,7 @@ impl App {
             ))
             .merge(features_api::router(self.modules.features.clone()))
             .merge(jobs_api::router(self.modules.jobs.clone()))
-            .route("/graphql", graphql_route.with_state(schema))
+            .route(GRAPHQL_PATH, graphql_route.with_state(schema))
             .merge(self.health.router())
             .fallback(unknown_route)
             // After every route: it applies to the routes there are.
@@ -115,6 +125,11 @@ impl App {
             // Every route, but the upload route, which sets its own limit
             // closer to its handler, where it applies instead.
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+            // Inside the caller's resolution, whose actor it reads.
+            .layer(middleware::from_fn_with_state(
+                self.read_your_writes,
+                read_your_writes::follow_writes,
+            ))
             .layer(middleware::from_fn_with_state(
                 Auth {
                     authenticate: self.modules.identity.authenticate.clone(),
@@ -242,20 +257,34 @@ fn cors(origins: Vec<HeaderValue>) -> Option<CorsLayer> {
 /// not a GraphQL request, the caller gets a problem response, as over REST.
 /// The operations share one `web::CostlyCalls`, so the request runs one
 /// field that checks a password or sends an email.
+///
+/// A request that holds a mutation reads from the writers, every operation
+/// of its batch included, and says that it may have written ([`Wrote`]),
+/// so that its caller's next reads go to the writers too: its `POST` alone
+/// does not tell, as a query comes in one as well.
 async fn graphql(
     State(schema): State<AppSchema>,
     CurrentActor(actor): CurrentActor,
     web::Bytes(body): web::Bytes,
-) -> Result<impl IntoResponse, ApiError> {
-    let operations = read_operations(&body).await?;
-    let response: GraphQLResponse = schema
-        .execute_batch(operations.data(actor).data(CostlyCalls::default()))
-        .await
-        .into();
+) -> Result<Response, ApiError> {
+    let mut operations = read_operations(&body).await?;
+    let mutates = holds_mutation(&mut operations);
+    let execution = schema.execute_batch(operations.data(actor).data(CostlyCalls::default()));
+    let response: GraphQLResponse = if mutates {
+        reading_from_writer(execution).await
+    } else {
+        execution.await
+    }
+    .into();
     // Each answer is the caller's own, and some carry tokens or a new
     // client secret: no cache may keep one, as over REST.
-    Ok((
+    let mut response = (
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         response,
-    ))
+    )
+        .into_response();
+    if mutates {
+        response.extensions_mut().insert(Wrote);
+    }
+    Ok(response)
 }

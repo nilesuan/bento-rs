@@ -18,6 +18,7 @@ src/auth.rs            middleware: access token and address -> kernel::Actor for
 src/attempts.rs        the identity module's limits on attempts: settings -> AttemptLimits, where they are counted,
                        and the identity.attempts.refused metric
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
+src/read_your_writes.rs  middleware: a signed-in caller's reads go to the writers for a window after they write (ADR 0087)
 src/graphql.rs         the GraphQL schema, merged from every module
 src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
 src/worker.rs          background delivery of queued notifications
@@ -33,6 +34,7 @@ tests/commands.rs      serve and work stop at start where they cannot store file
 tests/mail_transport.rs  each start that uses MAIL_TRANSPORT=log warns, once, that no email is sent, and each but migrate
                        of an http APP_WEB_URL off this machine
 tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue
+tests/read_your_writes.rs  on Postgres, with a replica that lags: a caller lists their own write at once, others read the replica
 tests/support/         what the tests that run the binary share: a database of their own, requests over TCP
 ```
 
