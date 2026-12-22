@@ -5,6 +5,7 @@ use std::{
     error::Error as StdError,
     num::NonZeroU32,
     sync::Arc,
+    time::Duration,
 };
 
 use redis::aio::ConnectionManager;
@@ -13,7 +14,7 @@ use sqlx::PgPool;
 use crate::{
     cache::{self, Cache, MemoryCache, Namespaced, RedisCache},
     config::{Config, Endpoint},
-    database::{self, Database},
+    database::{self, Database, ReadYourWrites},
 };
 
 /// What a module is given: its database, and its cache.
@@ -40,6 +41,9 @@ pub struct Resources {
     pools: Vec<(String, PgPool)>,
     /// Each distinct cache connection, likewise.
     caches: Vec<(String, ConnectionManager)>,
+    /// Where callers' windows of read-your-writes are kept: see
+    /// [`read_your_writes`](Self::read_your_writes).
+    read_your_writes: Option<ReadYourWrites>,
 }
 
 /// Names the variable at fault, never its URL, which may hold a password.
@@ -82,6 +86,7 @@ impl Resources {
                 modules: BTreeMap::new(),
                 pools: Vec::new(),
                 caches: Vec::new(),
+                read_your_writes: None,
             },
         };
         for (name, module) in &config.modules {
@@ -115,7 +120,31 @@ impl Resources {
                 },
             );
         }
+        let window = config.database.read_your_writes;
+        let replica = config
+            .modules
+            .values()
+            .any(|module| module.database.reader.url != module.database.writer.url);
+        if replica && !window.is_zero() {
+            connections.resources.read_your_writes = Some(connections.read_your_writes(
+                config.cache.as_ref().map(|endpoints| &endpoints.writer),
+                window,
+            )?);
+        }
         Ok(connections.resources)
+    }
+
+    /// Where callers' windows of read-your-writes are kept, for `server` to
+    /// send a caller's reads to the writers for
+    /// `DATABASE_READ_YOUR_WRITES_SECS` after they write. `None` when no
+    /// module reads from a replica, since every read is then the writer's,
+    /// and when the setting is 0: nothing asks a cache then.
+    ///
+    /// The windows are kept on the central cache server's writer
+    /// (`CACHE_URL`, never `CACHE_READ_URL`), which every instance shares;
+    /// without one, in this process's memory, which suits one instance.
+    pub fn read_your_writes(&self) -> Option<ReadYourWrites> {
+        self.read_your_writes.clone()
     }
 
     /// The database and cache of the module called `name`.
@@ -192,6 +221,27 @@ impl Connections {
             .push((endpoint.variable.clone(), connection.clone()));
         Ok(connection)
     }
+
+    /// Windows of `window`, on the cache server at `writer`, read and
+    /// written there alone, or in this process's memory without one.
+    fn read_your_writes(
+        &mut self,
+        writer: Option<&Endpoint>,
+        window: Duration,
+    ) -> Result<ReadYourWrites, ResourceError> {
+        let cache: Arc<dyn Cache> = match writer {
+            None => Arc::new(MemoryCache::default()),
+            Some(writer) => {
+                let connection = self.cache(writer)?;
+                Arc::new(RedisCache::new(
+                    &writer.variable,
+                    connection.clone(),
+                    connection,
+                ))
+            }
+        };
+        Ok(ReadYourWrites::new(cache, window))
+    }
 }
 
 fn unavailable(variable: &str, err: impl StdError + Send + Sync + 'static) -> ResourceError {
@@ -263,6 +313,67 @@ mod tests {
         );
         let cache_server = |module| resources.module(module).unwrap().cache_server;
         assert!(cache_server("orders").is_some() && cache_server("files").is_some());
+    }
+
+    #[tokio::test]
+    async fn callers_windows_are_kept_only_where_a_module_reads_a_replica() {
+        let window = |vars: &[(&str, &str)]| {
+            resources(vars)
+                .unwrap()
+                .read_your_writes()
+                .map(|windows| windows.window())
+        };
+        let central = ("DATABASE_URL", "postgres://central/app");
+        let replica = ("DATABASE_READ_URL", "postgres://replica/app");
+        let secs = |secs| ("DATABASE_READ_YOUR_WRITES_SECS", secs);
+
+        assert_eq!(window(&[central]), None, "every read is the writer's");
+        assert_eq!(
+            window(&[central, ("DATABASE_READ_URL", "postgres://central/app")]),
+            None,
+            "the writer under another name"
+        );
+        assert_eq!(window(&[central, replica]), Some(Duration::from_secs(5)));
+        assert_eq!(
+            window(&[
+                central,
+                ("FILES_DATABASE_READ_URL", "postgres://files-replica/app")
+            ]),
+            Some(Duration::from_secs(5)),
+            "one module's own replica"
+        );
+        assert_eq!(
+            window(&[central, replica, secs("2")]),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(window(&[central, replica, secs("0")]), None, "turned off");
+    }
+
+    #[tokio::test]
+    async fn callers_windows_are_kept_on_the_central_cache_servers_writer() {
+        // Each module has a cache of its own, so that only the windows
+        // could use the central one.
+        let own_caches = [
+            ("DATABASE_URL", "postgres://central/app"),
+            ("CACHE_URL", "redis://central:6379"),
+            ("CACHE_READ_URL", "redis://central-replica:6379"),
+            ("ORDERS_CACHE_URL", "redis://orders:6379"),
+            ("FILES_CACHE_URL", "redis://files:6379"),
+        ];
+        let replica = [("DATABASE_READ_URL", "postgres://replica/app")];
+
+        let without = resources(&own_caches).unwrap();
+        let with = resources(&[&own_caches[..], &replica[..]].concat()).unwrap();
+
+        assert_eq!(
+            variables(&without.caches),
+            ["FILES_CACHE_URL", "ORDERS_CACHE_URL"]
+        );
+        assert_eq!(
+            variables(&with.caches),
+            ["CACHE_URL", "FILES_CACHE_URL", "ORDERS_CACHE_URL"],
+            "the central server's writer, never its replica"
+        );
     }
 
     #[tokio::test]

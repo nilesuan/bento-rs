@@ -163,6 +163,13 @@ pub struct DatabaseConfig {
     pub max_connections: NonZeroU32,
     /// Apply pending migrations when the server starts.
     pub run_migrations: bool,
+    /// How long, after a signed-in caller writes, their reads go to the
+    /// writers rather than the replicas, so that their next list shows what
+    /// they wrote while the replicas catch up
+    /// (`DATABASE_READ_YOUR_WRITES_SECS`, 5 seconds by default). Zero turns
+    /// it off. Without a replica it changes nothing: see
+    /// [`Resources::read_your_writes`](crate::resources::Resources::read_your_writes).
+    pub read_your_writes: Duration,
 }
 
 /// The address of a database or cache server, and the variable that set it.
@@ -826,6 +833,9 @@ impl Config {
                 central: database,
                 max_connections: env.parse_or("DATABASE_MAX_CONNECTIONS", "10")?,
                 run_migrations: env.parse_or("DATABASE_RUN_MIGRATIONS", "true")?,
+                read_your_writes: Duration::from_secs(
+                    env.parse_or("DATABASE_READ_YOUR_WRITES_SECS", "5")?,
+                ),
             },
             cache,
             modules,
@@ -1704,6 +1714,7 @@ mod tests {
         assert!(!config.http.graphql_introspection, "introspection is off");
         assert_eq!(config.database.max_connections.get(), 10);
         assert!(config.database.run_migrations);
+        assert_eq!(config.database.read_your_writes, Duration::from_secs(5));
         assert_eq!(config.cache, None);
         assert_eq!(config.log.format, LogFormat::Pretty);
         let AuthConfig::Builtin(auth) = &config.auth else {
@@ -1877,6 +1888,25 @@ mod tests {
                 .starts_with("invalid value \"0\" for DATABASE_MAX_CONNECTIONS"),
             "{none}"
         );
+    }
+
+    #[test]
+    fn a_callers_reads_follow_their_writes_for_whole_seconds_or_not_at_all() {
+        let set = config(&[DATABASE, SECRET, ("DATABASE_READ_YOUR_WRITES_SECS", "30")]).unwrap();
+        let off = config(&[DATABASE, SECRET, ("DATABASE_READ_YOUR_WRITES_SECS", "0")]).unwrap();
+
+        assert_eq!(set.database.read_your_writes, Duration::from_secs(30));
+        assert_eq!(off.database.read_your_writes, Duration::ZERO);
+        for value in ["-1", "1.5", "5s"] {
+            let err =
+                config(&[DATABASE, SECRET, ("DATABASE_READ_YOUR_WRITES_SECS", value)]).unwrap_err();
+            assert!(
+                err.to_string().starts_with(&format!(
+                    "invalid value {value:?} for DATABASE_READ_YOUR_WRITES_SECS"
+                )),
+                "{err}"
+            );
+        }
     }
 
     #[test]

@@ -1,6 +1,15 @@
 //! Postgres: a module's database, pools, and the migration runner.
 
-use std::{mem, num::NonZeroU32, time::Duration};
+use std::{
+    future::Future,
+    mem,
+    num::NonZeroU32,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use kernel::{
     AppError, Author, Change, ChangeFilter, Direction, Page, PageRequest, TimeAndId, Timestamp,
@@ -15,6 +24,8 @@ use sqlx::{
 };
 use time::{OffsetDateTime, macros::format_description};
 
+use crate::cache::{Cache, Namespaced};
+
 /// A module's database, as its Postgres adapters see it: a writer, and a
 /// reader that may lag behind it.
 ///
@@ -24,7 +35,9 @@ use time::{OffsetDateTime, macros::format_description};
 /// - [`reader`](Self::reader) takes the reads that may be a moment out of
 ///   date, such as lists. It is a replica (`DATABASE_READ_URL`, or the
 ///   module's own `<MODULE>_DATABASE_READ_URL`) when one is configured, and
-///   the writer otherwise.
+///   the writer otherwise. Within [`reading_from_writer`], it is the writer
+///   too: `server` runs a request there while its caller has just written,
+///   so that their lists show what they wrote ([`ReadYourWrites`]).
 ///
 /// Cloning is cheap: both are handles to shared pools.
 #[derive(Debug, Clone)]
@@ -42,8 +55,14 @@ impl Database {
         &self.writer
     }
 
+    /// The replica, or the writer when there is none, or when the task
+    /// runs within [`reading_from_writer`].
     pub fn reader(&self) -> &PgPool {
-        &self.reader
+        if FROM_WRITER.try_with(|_| ()).is_ok() {
+            &self.writer
+        } else {
+            &self.reader
+        }
     }
 }
 
@@ -54,6 +73,120 @@ impl From<PgPool> for Database {
             writer: pool.clone(),
             reader: pool,
         }
+    }
+}
+
+tokio::task_local! {
+    /// Set while a task runs within [`reading_from_writer`].
+    static FROM_WRITER: ();
+}
+
+/// Runs `future` with every [`Database::reader`] answering its writer, so
+/// that each read it makes sees the latest writes: for a caller who has
+/// just written, whose lists must show it ([`ReadYourWrites`]). It holds
+/// in the future's own task, and in none that the future spawns.
+pub async fn reading_from_writer<F: Future>(future: F) -> F::Output {
+    FROM_WRITER.scope((), future).await
+}
+
+/// A caller reads their own writes: for a window after they write, their
+/// reads go to the writers, so that their next list shows what they wrote
+/// while the replicas catch up, and the other callers' reads still go to
+/// the replicas ([ADR 0087](../../../docs/adr/0087-send-a-callers-reads-to-the-writers-after-they-write.md)).
+///
+/// `server` opens a caller's window after each request of theirs that may
+/// have written ([`wrote`](Self::wrote)), and asks about it before each
+/// other request ([`must_read_writer`](Self::must_read_writer)), which it
+/// then runs within [`reading_from_writer`] while the window is open. The
+/// windows are kept in a cache, under the caller's principal id, for
+/// [`window`](Self::window): one that every instance shares, on its writer
+/// alone, since a replica of it could miss a window just opened.
+///
+/// When the cache cannot be read, the caller's reads go to the writers,
+/// which are always current: an outage moves the replicas' load to the
+/// writers, and never shows a caller a list without their write. Its
+/// failures are logged at `WARN` as they start and at `INFO` as they end.
+///
+/// Cloning is cheap: clones share the cache.
+#[derive(Clone)]
+pub struct ReadYourWrites {
+    cache: Arc<dyn Cache>,
+    window: Duration,
+    /// Whether the cache failed last time, so that an outage is logged
+    /// once rather than for each request.
+    failing: Arc<AtomicBool>,
+}
+
+impl ReadYourWrites {
+    /// Where the windows are kept in the cache: under
+    /// `read-your-writes:<principal id>`.
+    pub const NAMESPACE: &str = "read-your-writes";
+
+    /// Windows of `window`, kept in `cache` under [`NAMESPACE`](Self::NAMESPACE).
+    pub fn new(cache: Arc<dyn Cache>, window: Duration) -> Self {
+        Self {
+            cache: Arc::new(Namespaced::new(cache, Self::NAMESPACE)),
+            window,
+            failing: Arc::default(),
+        }
+    }
+
+    /// How long a caller's reads go to the writers after they write.
+    pub fn window(&self) -> Duration {
+        self.window
+    }
+
+    /// Opens `principal`'s window, for the whole [`window`](Self::window)
+    /// from now, however much of an earlier one was left: they may have
+    /// just written.
+    pub async fn wrote(&self, principal: Uuid) {
+        let opened = self
+            .cache
+            .set(&principal.to_string(), b"1", self.window)
+            .await;
+        self.record(opened.err());
+    }
+
+    /// Whether `principal`'s window is open, so that their reads must go to
+    /// the writers: also when the cache cannot say.
+    pub async fn must_read_writer(&self, principal: Uuid) -> bool {
+        match self.cache.get(&principal.to_string()).await {
+            Ok(window) => {
+                self.record(None);
+                window.is_some()
+            }
+            Err(err) => {
+                self.record(Some(err));
+                true
+            }
+        }
+    }
+
+    /// Logs a failure of the cache as an outage starts, and its end. The
+    /// error names the cache's variable, never its URL.
+    fn record(&self, failure: Option<AppError>) {
+        match failure {
+            Some(err) if !self.failing.swap(true, Ordering::Relaxed) => tracing::warn!(
+                error = %err,
+                "callers' windows of read-your-writes cannot be read or opened: until the \
+                 cache answers, every signed-in caller's lists read from the writers"
+            ),
+            Some(err) => tracing::debug!(error = %err, "read-your-writes: the cache failed"),
+            None if self.failing.swap(false, Ordering::Relaxed) => tracing::info!(
+                "callers' windows of read-your-writes are kept again: lists outside them read \
+                 from the replicas"
+            ),
+            None => {}
+        }
+    }
+}
+
+/// Written by hand: a cache has nothing worth logging.
+impl std::fmt::Debug for ReadYourWrites {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadYourWrites")
+            .field("window", &self.window)
+            .finish_non_exhaustive()
     }
 }
 
@@ -422,10 +555,182 @@ pub async fn list_changes(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
     use kernel::CursorKey as _;
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
     use uuid::Uuid;
 
     use super::*;
+    use crate::cache::MemoryCache;
+
+    const ADA: Uuid = Uuid::from_u128(1);
+    const GRACE: Uuid = Uuid::from_u128(2);
+
+    /// The host of the database `pool` connects to.
+    fn host(pool: &PgPool) -> String {
+        pool.connect_options().get_host().to_owned()
+    }
+
+    /// A cache that fails every command while it is down, as a server that
+    /// does not answer does, and keeps entries in memory while it is up.
+    #[derive(Default)]
+    struct Flaky {
+        down: AtomicBool,
+        entries: MemoryCache,
+    }
+
+    impl Flaky {
+        fn check(&self) -> Result<(), AppError> {
+            if self.down.load(Ordering::Relaxed) {
+                Err(AppError::internal(
+                    "the cache at TEST_CACHE_URL failed: down",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Cache for Flaky {
+        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, AppError> {
+            self.check()?;
+            self.entries.get(key).await
+        }
+
+        async fn set(&self, key: &str, value: &[u8], ttl: Duration) -> Result<(), AppError> {
+            self.check()?;
+            self.entries.set(key, value, ttl).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), AppError> {
+            self.check()?;
+            self.entries.delete(key).await
+        }
+    }
+
+    /// The levels of what `platform::database` logs at `INFO` and above,
+    /// in a future that has it as its subscriber.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<tracing::Level>>>);
+
+    impl Logged {
+        fn levels(&self) -> Vec<tracing::Level> {
+            self.0.lock().expect("no test panicked holding it").clone()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let metadata = event.metadata();
+            if metadata.target() == "platform::database"
+                && *metadata.level() <= tracing::Level::INFO
+            {
+                self.0
+                    .lock()
+                    .expect("no test panicked holding it")
+                    .push(*metadata.level());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_go_to_the_writer_within_reading_from_writer_alone() {
+        let pool = |host: &str| {
+            PgPoolOptions::new()
+                .connect_lazy(&format!("postgres://{host}/app"))
+                .unwrap()
+        };
+        let database = Database::new(pool("writer"), pool("replica"));
+
+        assert_eq!(host(database.reader()), "replica");
+        let within = reading_from_writer(async {
+            let reader = host(database.reader());
+            let spawned = tokio::spawn({
+                let database = database.clone();
+                async move { host(database.reader()) }
+            });
+            (reader, spawned.await.unwrap())
+        })
+        .await;
+        assert_eq!(
+            within,
+            ("writer".to_owned(), "replica".to_owned()),
+            "within, but not in a task it spawns"
+        );
+        assert_eq!(host(database.reader()), "replica", "and after");
+        assert_eq!(host(database.writer()), "writer");
+    }
+
+    #[tokio::test]
+    async fn a_callers_window_opens_when_they_write_and_closes_after_it() {
+        let window = Duration::from_millis(200);
+        let windows = ReadYourWrites::new(Arc::new(MemoryCache::default()), window);
+        assert!(
+            !windows.must_read_writer(ADA).await,
+            "not before they write"
+        );
+
+        windows.wrote(ADA).await;
+
+        assert!(windows.must_read_writer(ADA).await);
+        assert!(
+            !windows.must_read_writer(GRACE).await,
+            "another caller's reads still go to the replicas"
+        );
+        tokio::time::sleep(window + Duration::from_millis(100)).await;
+        assert!(
+            !windows.must_read_writer(ADA).await,
+            "the window has closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_are_kept_under_their_callers_ids_in_their_own_namespace() {
+        let cache = Arc::new(MemoryCache::default());
+        let windows = ReadYourWrites::new(cache.clone(), Duration::from_secs(60));
+
+        windows.wrote(ADA).await;
+
+        let key = format!("read-your-writes:{ADA}");
+        assert!(cache.get(&key).await.unwrap().is_some(), "{key}");
+    }
+
+    #[tokio::test]
+    async fn while_the_cache_fails_every_callers_reads_go_to_the_writer() {
+        let cache = Arc::new(Flaky::default());
+        let windows = ReadYourWrites::new(cache.clone(), Duration::from_secs(60));
+        let logged = Logged::default();
+
+        let answers = async {
+            cache.down.store(true, Ordering::Relaxed);
+            let during = [
+                windows.must_read_writer(ADA).await,
+                windows.must_read_writer(GRACE).await,
+            ];
+            // Lost: the cache is down.
+            windows.wrote(ADA).await;
+            cache.down.store(false, Ordering::Relaxed);
+            let after = windows.must_read_writer(ADA).await;
+            (during, after)
+        }
+        .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
+        .await;
+
+        assert_eq!(answers, ([true, true], false));
+        assert_eq!(
+            logged.levels(),
+            [tracing::Level::WARN, tracing::Level::INFO],
+            "once as the outage starts, once as it ends"
+        );
+    }
 
     fn sql(page: &PageRequest, filtered: bool) -> String {
         let mut query = QueryBuilder::new("SELECT * FROM orders");
