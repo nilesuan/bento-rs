@@ -174,6 +174,8 @@ The query takes `actor` (a UUID), `principal` (a UUID) and `resource` (a URN, ma
 | `POST /orders/{id}/cancel` | `cancelOrder` | `orders:CancelOrder` (own); readers 403 | 200 | 404 `orders.not_found`; 409 `orders.already_cancelled`, `orders.changed_concurrently` |
 | `POST /orders/{id}/reorder` | `reorder` | Feature `orders:Reorder`; `orders:GetOrder`, `orders:PlaceOrder` (own) | 201 | 404 `feature.unavailable` while it is off |
 
+A cancel of someone else's order, by an admin or anyone else a policy lets cancel it, saves a record of who cancelled it, and when, in the transaction that saves the order cancelled ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)). Admins read it in [the one list](#audit), at `GET /audit/changes`, as `orders:CancelOrder` on `urn:bento::orders:order/<id>`, with the order's customer as its principal, at the order's `cancelledAt`. A customer's cancel of their own order, a request that fails, and the erasure of a deleted user's orders record nothing.
+
 ### Files
 
 [rest.rs](../../modules/files/api/src/rest.rs) ([files](../architecture.md#files)). An upload's `Content-Type` defaults to `application/octet-stream`.
@@ -185,6 +187,8 @@ The query takes `actor` (a UUID), `principal` (a UUID) and `resource` (a URN, ma
 | `GET /files/{id}` | `file` | `files:GetFile` (own); hidden | 200 | 404 `files.not_found` |
 | `GET /files/{id}/content` | None | `files:GetFile` (own); hidden | 200 attachment | 404 `files.not_found` |
 | `DELETE /files/{id}` | `deleteFile` | `files:DeleteFile` (own); readers 403 | 204 | 404 `files.not_found` |
+
+A deletion of someone else's file, by an admin or anyone else a policy lets delete it, saves a record of who deleted it, and when, in the transaction that deletes the file's record ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)). Admins read it in [the one list](#audit), at `GET /audit/changes`, as `files:DeleteFile` on `urn:bento::files:file/<id>`, with the file's owner as its principal. An owner's deletion of their own file, a request that fails, and the erasure of a deleted user's files record nothing.
 
 ### Features
 
@@ -219,7 +223,7 @@ Each retry and each deletion saves a record of who did it, and when, with the fo
 |---|---|---|---|---|
 | `GET /audit/changes` | `auditChanges` | `audit:ListChanges`, and the own list of each module in it: `access:ListChanges`, and `identity:ListChanges` unless `AUTH_PROVIDER=oidc` | 200 page of every module's records, the newest first | 422 `request.invalid_query`, `page.invalid_cursor` |
 
-Every module's [records of changes](#records-of-changes) in one list: access's, features', users', jobs', and identity's unless `AUTH_PROVIDER=oidc`. It takes the same filters and pages, with one cursor for every module. A module that cannot answer fails the list: 500 over REST, and over GraphQL an error whose `extensions.code` is `INTERNAL_SERVER_ERROR`. A walk through the list that outlasts a change of its modules, such as a release that adds one or a change of `AUTH_PROVIDER`, does not show the added module's records in the pages it read before the change: start again to read them.
+Every module's [records of changes](#records-of-changes) in one list: access's, features', users', jobs', orders', files', and identity's unless `AUTH_PROVIDER=oidc`. It takes the same filters and pages, with one cursor for every module. A module that cannot answer fails the list: 500 over REST, and over GraphQL an error whose `extensions.code` is `INTERNAL_SERVER_ERROR`. A walk through the list that outlasts a change of its modules, such as a release that adds one or a change of `AUTH_PROVIDER`, does not show the added module's records in the pages it read before the change: start again to read them.
 
 ### Operational endpoints
 

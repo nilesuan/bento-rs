@@ -292,6 +292,12 @@ impl TestApp {
         *self.clock.0.lock().unwrap_or_else(PoisonError::into_inner) += by;
     }
 
+    /// The time on the app's clock, as far as [`advance`](Self::advance)
+    /// moved it.
+    pub fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
     /// Whether no file's content is stored.
     pub fn no_file_content(&self) -> bool {
         self.blobs.is_empty()
