@@ -11,7 +11,9 @@
 //! no connections is refused as every command starts, with an error rather
 //! than a panic. GraphiQL without introspection stops `serve`, the one
 //! command that serves GraphQL, before it reaches anything, while `migrate`
-//! still runs.
+//! still runs. Processes that migrate a database at once take turns: three
+//! `migrate` started together all succeed and leave no index invalid, and
+//! one that waits for its turn says so once.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -34,6 +36,8 @@ use std::{
 };
 
 use database::Database;
+use platform::database::MIGRATION_LOCK;
+use sqlx::{Connection as _, PgConnection};
 
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
@@ -565,6 +569,144 @@ mod binary {
         runs_until_told_to_stop(
             command(&["serve"], &database.url, dir.path(), &files, &env),
             "background workers off",
+        );
+    }
+
+    /// The number that `sql` reads in `database`.
+    fn count(database: &Database, sql: &'static str) -> i64 {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(async {
+                let mut connection = PgConnection::connect(&database.url).await?;
+                let count = sqlx::query_scalar(sql).fetch_one(&mut connection).await?;
+                connection.close().await?;
+                Ok::<_, sqlx::Error>(count)
+            })
+            .unwrap_or_else(|err| panic!("{sql}: {err}"))
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn processes_that_migrate_at_once_take_turns() {
+        let admin = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+
+        // Each time on an empty database, where every migration is pending,
+        // five of them building an index concurrently.
+        for run in 1..=5 {
+            let database = Database::create(&format!("migrate_at_once_{run}"), &admin);
+            let processes: Vec<Child> = (0..3)
+                .map(|_| {
+                    command(
+                        &["migrate"],
+                        &database.url,
+                        dir.path(),
+                        &files,
+                        &[JWT_SECRET],
+                    )
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("the binary runs")
+                })
+                .collect();
+            for process in processes {
+                let (migrated, stderr) = ended(process);
+                assert!(migrated, "run {run}: {stderr}");
+            }
+            assert_eq!(
+                count(
+                    &database,
+                    "SELECT count(*) FROM pg_index WHERE NOT indisvalid"
+                ),
+                0,
+                "run {run}: an index was left invalid"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn a_migrate_that_waits_its_turn_says_so_once() {
+        const WAITING: &str =
+            "another process is migrating this database; waiting for it to finish";
+        let database = Database::create(
+            "migrate_waits",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        // Another process is migrating.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let mut other = runtime
+            .block_on(PgConnection::connect(&database.url))
+            .expect("a connection");
+        runtime
+            .block_on(
+                sqlx::query("SELECT pg_advisory_lock($1)")
+                    .bind(MIGRATION_LOCK)
+                    .execute(&mut other),
+            )
+            .expect("the lock");
+
+        let mut child = command(
+            &["migrate"],
+            &database.url,
+            dir.path(),
+            &files,
+            &[JWT_SECRET, ("LOG_FORMAT", "json")],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary runs");
+        let (lines, read) = mpsc::channel();
+        let stdout = child.stdout.take().expect("its stdout");
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if lines.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut logged = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !logged.iter().any(|line: &String| line.contains(WAITING)) {
+            match read.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(line) => logged.push(line),
+                Err(_) => {
+                    let _ = child.kill();
+                    let (_, stderr) = ended(child);
+                    panic!("it never said that it waits: {logged:?} {stderr}");
+                }
+            }
+        }
+        // It waits for as long as the other process migrates.
+        thread::sleep(Duration::from_millis(500));
+        assert!(
+            child.try_wait().expect("its status").is_none(),
+            "it stopped waiting: {logged:?}"
+        );
+
+        runtime
+            .block_on(other.close())
+            .expect("the other process ends");
+        let (migrated, stderr) = ended(child);
+        assert!(migrated, "{stderr}");
+        logged.extend(read.iter());
+        let waiting = logged.iter().filter(|line| line.contains(WAITING)).count();
+        assert_eq!(waiting, 1, "{logged:?}");
+        assert!(
+            logged
+                .iter()
+                .any(|line| line.contains("migrations applied")),
+            "{logged:?}"
         );
     }
 }
