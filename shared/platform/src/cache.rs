@@ -149,6 +149,18 @@ impl Cache for MemoryCache {
 /// A [`Cache`] in Redis, or in a service that speaks its protocol: Valkey,
 /// ElastiCache, MemoryDB. Every instance of the server shares it.
 ///
+/// The identity module's cache server, `IDENTITY_CACHE_URL`'s or else
+/// `CACHE_URL`'s, must run without cluster mode. Through
+/// [`command`](Self::command), the identity module checks its list of
+/// revoked tokens with one `MGET` of two or three keys, and counts an
+/// attempt with one `EVAL` of a key per limit, two for signing in by
+/// default: in cluster mode, a server refuses a command whose keys are in
+/// more than one hash slot, with `CROSSSLOT`. So Redis or Valkey, with or
+/// without replicas, or an ElastiCache node-based cluster with cluster mode
+/// disabled, can keep them; MemoryDB, ElastiCache Serverless and
+/// ElastiCache with cluster mode enabled run in cluster mode, and are not
+/// supported for it (ADR 0038).
+///
 /// Reads go to the reader, writes to the writer; they are the same
 /// connection unless a replica is configured (`CACHE_READ_URL`). A read
 /// from a replica can miss a value set a moment before, which a cache
