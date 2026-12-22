@@ -1,14 +1,18 @@
 use async_trait::async_trait;
 use files_domain::{
-    BlobKey, ContentType, File, FileError, FileId, FileInsertNotSaved, FileName, FileRepository,
-    OwnerId,
+    BlobKey, ChangeLog, ContentType, File, FileError, FileId, FileInsertNotSaved, FileName,
+    FileRepository, OwnerId,
 };
-use kernel::{AppError, Page, PageRequest, TimeAndId, Timestamp};
-use platform::database::{Database, PgTimestamp, push_page};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId, Timestamp};
+use platform::database::{Database, PgTimestamp, list_changes, push_page, record_change};
 use sqlx::QueryBuilder;
 use uuid::Uuid;
 
-/// [`FileRepository`] backed by the `files.files` table.
+/// The module's records of changes (ADR 0054).
+const CHANGES: &str = "files.changes";
+
+/// [`FileRepository`] backed by the `files.files` table, and [`ChangeLog`]
+/// by `files.changes`.
 #[derive(Debug, Clone)]
 pub struct PgFileRepository {
     db: Database,
@@ -123,15 +127,20 @@ impl FileRepository for PgFileRepository {
         page.try_page(files, FileRow::into_file, sort_key)
     }
 
-    async fn delete(&self, id: FileId) -> Result<(), AppError> {
+    async fn delete(&self, id: FileId, change: Option<&Change>) -> Result<(), AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         let result = sqlx::query("DELETE FROM files.files WHERE id = $1")
             .bind(id.as_uuid())
-            .execute(self.db.writer())
+            .execute(&mut *tx)
             .await
             .map_err(AppError::internal)?;
         if result.rows_affected() == 0 {
             return Err(FileError::NotFound.into());
         }
+        if let Some(change) = change {
+            record_change(&mut tx, CHANGES, change).await?;
+        }
+        tx.commit().await.map_err(AppError::internal)?;
         Ok(())
     }
 
@@ -149,6 +158,17 @@ impl FileRepository for PgFileRepository {
         .into_iter()
         .map(FileRow::into_file)
         .collect()
+    }
+}
+
+#[async_trait]
+impl ChangeLog for PgFileRepository {
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError> {
+        list_changes(self.db.reader(), CHANGES, filter, &page).await
     }
 }
 

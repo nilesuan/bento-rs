@@ -1,7 +1,9 @@
-//! Orders use cases, one file each, and [`EraseCustomerOrders`], which
-//! erases a deleted user's orders.
+//! Orders use cases, one file each, [`EraseCustomerOrders`], which erases a
+//! deleted user's orders, and the records of the orders that someone other
+//! than their customer cancelled, for the audit module.
 
 mod cancel_order;
+mod change_records;
 mod erase_customer;
 mod get_order;
 mod list_customer_orders;
@@ -11,8 +13,10 @@ mod view;
 
 use std::sync::Arc;
 
-use kernel::{Authorizer, Clock, FeatureFlags, UserEraser};
-use orders_domain::{CustomerDirectory, OrderRepository};
+use kernel::{Authorizer, ChangeRecords, Clock, FeatureFlags, UserEraser};
+use orders_domain::{ChangeLog, CustomerDirectory, OrderRepository};
+
+use crate::change_records::Records;
 
 pub use cancel_order::CancelOrder;
 pub use erase_customer::EraseCustomerOrders;
@@ -34,16 +38,19 @@ pub struct OrdersUseCases {
     /// Behind the `orders:Reorder` feature.
     pub reorder: Reorder,
     erase_customer_orders: EraseCustomerOrders,
+    changes: Arc<dyn ChangeLog>,
 }
 
 impl OrdersUseCases {
     /// `authorizer` decides what each caller may do, and `features` which
     /// features are on for them: the access and features modules', in the
-    /// server.
+    /// server. `changes` reads the records that `orders` saves with each
+    /// cancel of someone else's order.
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
         features: Arc<dyn FeatureFlags>,
         orders: Arc<dyn OrderRepository>,
+        changes: Arc<dyn ChangeLog>,
         customers: Arc<dyn CustomerDirectory>,
         clock: Arc<dyn Clock>,
     ) -> Self {
@@ -57,6 +64,7 @@ impl OrdersUseCases {
             list_customer_orders: ListCustomerOrders::new(authorizer.clone(), orders.clone()),
             cancel_order: CancelOrder::new(authorizer, orders.clone(), clock),
             erase_customer_orders: EraseCustomerOrders::new(orders),
+            changes,
         }
     }
 
@@ -64,6 +72,13 @@ impl OrdersUseCases {
     /// to the users module (ADR 0042).
     pub fn user_eraser(&self) -> Arc<dyn UserEraser> {
         Arc::new(self.erase_customer_orders.clone())
+    }
+
+    /// The records of the orders that someone other than their customer
+    /// cancelled: `server` gives them to the audit module, for admins' one
+    /// list of changes (ADR 0047). The module has no list of its own.
+    pub fn change_records(&self) -> Arc<dyn ChangeRecords> {
+        Arc::new(Records(self.changes.clone()))
     }
 }
 

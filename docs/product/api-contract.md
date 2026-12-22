@@ -62,7 +62,7 @@ The third column is the action that the use case asks for ([what they may do](..
 | Route | GraphQL | Who may call | Success | Notable errors |
 |---|---|---|---|---|
 | `POST /auth/token` | — | A service account, with its id and a client secret | 200 `{access_token, token_type, expires_in}`, with `no-store` | OAuth's, below; 429 `temporarily_unavailable` |
-| `GET /service-accounts` | `serviceAccounts` | `identity:ListServiceAccounts` | 200 page | — |
+| `GET /service-accounts` | `serviceAccounts` | `identity:ListServiceAccounts`, then `identity:ListServiceAccounts` and `identity:GetServiceAccount` on each service account of the page | 200 page | 403 `authorization.denied` for a page that holds a service account, when the caller may not read them ([ADR 0077](../adr/0077-ask-about-each-user-policy-and-service-account-a-list-returns.md)) |
 | `POST /service-accounts` | `createServiceAccount` | `identity:CreateServiceAccount` | 201 | 409 `identity.service_account_name_taken`; 422 `identity.invalid_service_account_name`, `identity.invalid_description` |
 | `GET /service-accounts/{id}` | `serviceAccount` | `identity:GetServiceAccount` (self) | 200 | 404 `identity.unknown_service_account` |
 | `DELETE /service-accounts/{id}` | `deleteServiceAccount` | `identity:DeleteServiceAccount` | 204; its secrets, roles, groups and policies go too | 404 `identity.unknown_service_account` |
@@ -97,7 +97,7 @@ Creating and deleting a service account, and creating and revoking a client secr
 |---|---|---|---|---|
 | `GET /users/me` | `me` | Signed in; `users:GetUser` (own) | 200 | — |
 | `GET /users/{id}` | `user` | `users:GetUser` (own, support); hidden | 200 | 404 `users.not_found` |
-| `GET /users` | `users` | `users:ListUsers` (support) | 200 page | — |
+| `GET /users` | `users` | `users:ListUsers`, then `users:ListUsers` and `users:GetUser` on each user of the page (support) | 200 page | 403 `authorization.denied` for a page that holds a user, when the caller may not read them ([ADR 0077](../adr/0077-ask-about-each-user-policy-and-service-account-a-list-returns.md)) |
 | `DELETE /users/{id}` | `deleteUser` | `users:DeleteUser`; readers 403 | 204 (GraphQL: `true`) once the account is gone; a `users:EraseUserData` job erases the rest of the user's data in every module ([erasing a user](../architecture.md#erasing-a-user)) | 404 `users.not_found` |
 
 Each deletion saves a record of who deleted the user, and when, in the transaction that deletes the account ([ADR 0049](../adr/0049-record-every-admin-action.md)). Admins read it in [the one list](#audit), at `GET /audit/changes`, as `users:DeleteUser` on `urn:bento::users:user/<id>`, with the user as its principal. If the request fails once the erasure is queued, the job deletes the account, and the record still names the admin ([ADR 0052](../adr/0052-record-an-account-the-erasure-job-deletes-as-the-admins-deletion.md)).
@@ -108,7 +108,7 @@ Each deletion saves a record of who deleted the user, and when, in the transacti
 
 | Route | GraphQL | Who may call | Success | Notable errors |
 |---|---|---|---|---|
-| `GET /policies` | `policies` | `access:ListPolicies` | 200 | — |
+| `GET /policies` | `policies` | `access:ListPolicies`, then `access:ListPolicies` and `access:GetPolicy` on each policy | 200 | 403 `authorization.denied` when the caller may not read policies ([ADR 0077](../adr/0077-ask-about-each-user-policy-and-service-account-a-list-returns.md)) |
 | `GET /policies/{name}` | `policy` | `access:GetPolicy` | 200 | 404 `access.unknown_policy` |
 | `PUT /policies/{name}` | `putPolicy` | `access:PutPolicy` | 200, even on create | 409 `access.built_in_policy`, `access.changed_concurrently`; 422 `access.invalid_policy` |
 | `DELETE /policies/{name}` | `deletePolicy` | `access:DeletePolicy` | 204 | 404 `access.unknown_policy`; 409 `access.policy_in_use`, `access.built_in_policy` |
@@ -174,6 +174,8 @@ The query takes `actor` (a UUID), `principal` (a UUID) and `resource` (a URN, ma
 | `POST /orders/{id}/cancel` | `cancelOrder` | `orders:CancelOrder` (own); readers 403 | 200 | 404 `orders.not_found`; 409 `orders.already_cancelled`, `orders.changed_concurrently` |
 | `POST /orders/{id}/reorder` | `reorder` | Feature `orders:Reorder`; `orders:GetOrder`, `orders:PlaceOrder` (own) | 201 | 404 `feature.unavailable` while it is off |
 
+A cancel of someone else's order, by an admin or anyone else a policy lets cancel it, saves a record of who cancelled it, and when, in the transaction that saves the order cancelled ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)). Admins read it in [the one list](#audit), at `GET /audit/changes`, as `orders:CancelOrder` on `urn:bento::orders:order/<id>`, with the order's customer as its principal, at the order's `cancelledAt`. A customer's cancel of their own order, a request that fails, and the erasure of a deleted user's orders record nothing.
+
 ### Files
 
 [rest.rs](../../modules/files/api/src/rest.rs) ([files](../architecture.md#files)). An upload's `Content-Type` defaults to `application/octet-stream`.
@@ -185,6 +187,8 @@ The query takes `actor` (a UUID), `principal` (a UUID) and `resource` (a URN, ma
 | `GET /files/{id}` | `file` | `files:GetFile` (own); hidden | 200 | 404 `files.not_found` |
 | `GET /files/{id}/content` | None | `files:GetFile` (own); hidden | 200 attachment | 404 `files.not_found` |
 | `DELETE /files/{id}` | `deleteFile` | `files:DeleteFile` (own); readers 403 | 204 | 404 `files.not_found` |
+
+A deletion of someone else's file, by an admin or anyone else a policy lets delete it, saves a record of who deleted it, and when, in the transaction that deletes the file's record ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)). Admins read it in [the one list](#audit), at `GET /audit/changes`, as `files:DeleteFile` on `urn:bento::files:file/<id>`, with the file's owner as its principal. An owner's deletion of their own file, a request that fails, and the erasure of a deleted user's files record nothing.
 
 ### Features
 
@@ -219,7 +223,7 @@ Each retry and each deletion saves a record of who did it, and when, with the fo
 |---|---|---|---|---|
 | `GET /audit/changes` | `auditChanges` | `audit:ListChanges`, and the own list of each module in it: `access:ListChanges`, and `identity:ListChanges` unless `AUTH_PROVIDER=oidc` | 200 page of every module's records, the newest first | 422 `request.invalid_query`, `page.invalid_cursor` |
 
-Every module's [records of changes](#records-of-changes) in one list: access's, features', users', jobs', and identity's unless `AUTH_PROVIDER=oidc`. It takes the same filters and pages, with one cursor for every module. A module that cannot answer fails the list: 500 over REST, and over GraphQL an error whose `extensions.code` is `INTERNAL_SERVER_ERROR`. A walk through the list that outlasts a change of its modules, such as a release that adds one or a change of `AUTH_PROVIDER`, does not show the added module's records in the pages it read before the change: start again to read them.
+Every module's [records of changes](#records-of-changes) in one list: access's, features', users', jobs', orders', files', and identity's unless `AUTH_PROVIDER=oidc`. It takes the same filters and pages, with one cursor for every module. A module that cannot answer fails the list: 500 over REST, and over GraphQL an error whose `extensions.code` is `INTERNAL_SERVER_ERROR`. A walk through the list that outlasts a change of its modules, such as a release that adds one or a change of `AUTH_PROVIDER`, does not show the added module's records in the pages it read before the change: start again to read them.
 
 ### Operational endpoints
 

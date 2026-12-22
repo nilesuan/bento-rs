@@ -1,11 +1,17 @@
 use async_trait::async_trait;
-use kernel::{AppError, Page, PageRequest, TimeAndId, Timestamp};
-use orders_domain::{CustomerId, Order, OrderError, OrderId, OrderRepository, OrderStatus};
-use platform::database::{Database, PgTimestamp, push_page};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId, Timestamp};
+use orders_domain::{
+    ChangeLog, CustomerId, Order, OrderError, OrderId, OrderRepository, OrderStatus,
+};
+use platform::database::{Database, PgTimestamp, list_changes, push_page, record_change};
 use sqlx::QueryBuilder;
 use uuid::Uuid;
 
-/// [`OrderRepository`] backed by the `orders.orders` table.
+/// The module's records of changes (ADR 0054).
+const CHANGES: &str = "orders.changes";
+
+/// [`OrderRepository`] backed by the `orders.orders` table, and
+/// [`ChangeLog`] by `orders.changes`.
 #[derive(Debug, Clone)]
 pub struct PgOrderRepository {
     db: Database,
@@ -79,7 +85,13 @@ impl OrderRepository for PgOrderRepository {
         Ok(())
     }
 
-    async fn update(&self, order: &Order, read: OrderStatus) -> Result<(), AppError> {
+    async fn update(
+        &self,
+        order: &Order,
+        read: OrderStatus,
+        change: Option<&Change>,
+    ) -> Result<(), AppError> {
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         // Only while the row still has the status that was read: of two
         // writes decided on the same read, the second changes nothing.
         let result = sqlx::query(
@@ -90,27 +102,32 @@ impl OrderRepository for PgOrderRepository {
         .bind(status_column(order.status()))
         .bind(order.cancelled_at().map(PgTimestamp::from))
         .bind(status_column(read))
-        .execute(self.db.writer())
+        .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        if result.rows_affected() > 0 {
-            return Ok(());
+        if result.rows_affected() == 0 {
+            // Nothing changed: the order is missing, or its status is no
+            // longer the one that was read. Nothing is recorded either: the
+            // transaction rolls back as it is dropped.
+            let exists = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM orders.orders WHERE id = $1)",
+            )
+            .bind(order.id().as_uuid())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(AppError::internal)?;
+            return Err(if exists {
+                OrderError::ChangedConcurrently
+            } else {
+                OrderError::NotFound
+            }
+            .into());
         }
-        // Nothing changed: the order is missing, or its status is no longer
-        // the one that was read.
-        let exists = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM orders.orders WHERE id = $1)",
-        )
-        .bind(order.id().as_uuid())
-        .fetch_one(self.db.writer())
-        .await
-        .map_err(AppError::internal)?;
-        Err(if exists {
-            OrderError::ChangedConcurrently
-        } else {
-            OrderError::NotFound
+        if let Some(change) = change {
+            record_change(&mut tx, CHANGES, change).await?;
         }
-        .into())
+        tx.commit().await.map_err(AppError::internal)?;
+        Ok(())
     }
 
     async fn find_by_id(&self, id: OrderId) -> Result<Option<Order>, AppError> {
@@ -153,6 +170,17 @@ impl OrderRepository for PgOrderRepository {
             .await
             .map_err(AppError::internal)?;
         Ok(result.rows_affected())
+    }
+}
+
+#[async_trait]
+impl ChangeLog for PgOrderRepository {
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError> {
+        list_changes(self.db.reader(), CHANGES, filter, &page).await
     }
 }
 

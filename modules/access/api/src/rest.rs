@@ -17,7 +17,7 @@ use crate::dto::{
 /// The access REST routes, mounted by `server`. Each needs the action in
 /// brackets, which the built-in `AdministratorAccess` policy allows admins.
 ///
-/// - `GET    /api/v1/policies` every policy (`access:ListPolicies`)
+/// - `GET    /api/v1/policies` every policy (`access:ListPolicies`, then `access:ListPolicies` and `access:GetPolicy` for each policy: one refused refuses the list)
 /// - `GET    /api/v1/policies/{name}` one policy (`access:GetPolicy`)
 /// - `PUT    /api/v1/policies/{name}` creates or replaces one (`access:PutPolicy`)
 /// - `DELETE /api/v1/policies/{name}` deletes one attached to no role, group or user (`access:DeletePolicy`, 204)

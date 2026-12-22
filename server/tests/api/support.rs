@@ -111,6 +111,19 @@ impl RawResponse {
     }
 }
 
+/// The callers of a list whose items have a read action of their own
+/// ([`TestApp::list_callers`]): such a list answers only a caller who may
+/// also read what it returns (ADR 0071, ADR 0077), so only `reading` gets a
+/// page that holds an item.
+pub struct ListCallers {
+    /// Allowed the list action alone.
+    pub listing: TestUser,
+    /// Allowed the list and read actions, and denied the read action.
+    pub denied_reading: TestUser,
+    /// Allowed the list and read actions.
+    pub reading: TestUser,
+}
+
 /// A signed-in user and their tokens.
 #[derive(Debug, Clone)]
 pub struct TestUser {
@@ -290,6 +303,12 @@ impl TestApp {
     /// before may expire: sign in again.
     pub fn advance(&self, by: TimeDelta) {
         *self.clock.0.lock().unwrap_or_else(PoisonError::into_inner) += by;
+    }
+
+    /// The time on the app's clock, as far as [`advance`](Self::advance)
+    /// moved it.
+    pub fn now(&self) -> Timestamp {
+        self.clock.now()
     }
 
     /// Whether no file's content is stored.
@@ -513,6 +532,51 @@ impl TestApp {
             .put_as(admin, &format!("/api/v1/roles/{role}/policies/{policy}"))
             .await;
         assert_eq!(attached.status, StatusCode::NO_CONTENT, "{attached:?}");
+    }
+
+    /// Signs up the [`ListCallers`] of a list whose items have a read action
+    /// of their own: `list` and `read` are its actions, such as
+    /// `users:ListUsers` and `users:GetUser`, which policies that `admin`
+    /// writes allow, or deny, on every resource. They apply from the
+    /// callers' next request.
+    pub async fn list_callers(&self, admin: &TestUser, list: &str, read: &str) -> ListCallers {
+        let allow =
+            |actions: Value| json!({ "Effect": "Allow", "Action": actions, "Resource": "*" });
+        let deny_read = json!({ "Effect": "Deny", "Action": read, "Resource": "*" });
+        ListCallers {
+            listing: self
+                .user_allowed(admin, "listing", json!([allow(json!(list))]))
+                .await,
+            denied_reading: self
+                .user_allowed(
+                    admin,
+                    "denied_reading",
+                    json!([allow(json!([list, read])), deny_read]),
+                )
+                .await,
+            reading: self
+                .user_allowed(admin, "reading", json!([allow(json!([list, read]))]))
+                .await,
+        }
+    }
+
+    /// Signs a user up as `<role>@example.com`, and gives them `role`, a
+    /// role of their own, with one policy of the same name that holds
+    /// `statements`.
+    async fn user_allowed(&self, admin: &TestUser, role: &str, statements: Value) -> TestUser {
+        self.grant(admin, role, role, json!({ "Statement": statements }))
+            .await;
+        self.user_with_role(&format!("{role}@example.com"), role)
+            .await
+    }
+
+    /// A list as `user` reads it: over REST at `uri`, and over GraphQL with
+    /// `query`.
+    pub async fn list_as(&self, user: &TestUser, uri: &str, query: &str) -> (TestResponse, Value) {
+        (
+            self.get_as(user, uri).await,
+            self.graphql_as(user, query, json!({})).await,
+        )
     }
 
     /// Queues `job` as a module would, and returns its id.

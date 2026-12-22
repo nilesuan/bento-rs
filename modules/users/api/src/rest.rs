@@ -12,7 +12,7 @@ use crate::dto::UserDto;
 ///
 /// - `GET /api/v1/users/me` the signed-in user
 /// - `GET /api/v1/users/{id}` one user: yourself, or anyone a policy lets you read (`users:GetUser`)
-/// - `GET /api/v1/users?limit&after&before` a page of users, newest first (`users:ListUsers`)
+/// - `GET /api/v1/users?limit&after&before` a page of users, newest first (`users:ListUsers`, then `users:ListUsers` and `users:GetUser` for each user on the page: one refused refuses the page)
 /// - `DELETE /api/v1/users/{id}` deletes a user and erases their data in every module (`users:DeleteUser`, 204; admins only, by default)
 pub fn router(use_cases: UsersUseCases) -> Router {
     Router::new()

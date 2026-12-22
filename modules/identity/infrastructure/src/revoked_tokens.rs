@@ -151,8 +151,9 @@ impl RevokedTokens for InMemoryRevokedTokens {
 ///
 /// An entry must outlive the tokens it refuses, so the server must not
 /// evict keys when it runs out of memory: `maxmemory-policy noeviction`.
-/// `server` warns at startup when [`RedisCache::eviction_policy`] says
-/// otherwise.
+/// `server` warns as `serve` and `work` start when
+/// [`RedisCache::eviction_policy`] says otherwise, and when it cannot
+/// tell, as on ElastiCache and MemoryDB, which refuse `CONFIG`.
 #[derive(Debug, Clone)]
 pub struct RedisRevokedTokens {
     server: RedisCache,
