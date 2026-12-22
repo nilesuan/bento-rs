@@ -625,6 +625,36 @@ pub(crate) fn compiled(attrs: &[syn::Attribute], build: Build<'_>) -> bool {
     attributes_in(attrs, build).is_some()
 }
 
+/// Whether `attrs` leave their item in every build without `test`, as far
+/// as their syntax shows: each `cfg` among them holds in all of them, and
+/// so does each that a `cfg_attr` gives where its own condition may hold.
+/// False where that depends on another option, such as a feature or the
+/// target, and for a `cfg` or `cfg_attr` that does not parse.
+pub(crate) fn always_compiled(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().all(|attr| kept_outside_tests(&attr.meta))
+}
+
+/// Whether `meta`, an attribute, leaves its item in every build without
+/// `test`.
+fn kept_outside_tests(meta: &syn::Meta) -> bool {
+    let path = meta.path();
+    if !path.is_ident("cfg") && !path.is_ident("cfg_attr") {
+        return true;
+    }
+    let syn::Meta::List(list) = meta else {
+        return false;
+    };
+    if path.is_ident("cfg") {
+        return list
+            .parse_args::<Predicate>()
+            .is_ok_and(|predicate| predicate.outside_tests() == Some(true));
+    }
+    list.parse_args::<CfgAttr>().is_ok_and(|cfg_attr| {
+        cfg_attr.predicate.outside_tests() == Some(false)
+            || cfg_attr.attributes.iter().all(kept_outside_tests)
+    })
+}
+
 /// The attributes that `attrs` give an item in `build`, of those the reader
 /// looks for: `None` when a `cfg` among them leaves the item out there, and
 /// otherwise the others, each `cfg_attr` replaced by what it gives there.
@@ -649,10 +679,16 @@ fn give(meta: &syn::Meta, build: Build<'_>, given: &mut Vec<Given>) -> bool {
         }
         if list.path.is_ident("cfg_attr") {
             return match list.parse_args::<CfgAttr>() {
-                Ok(cfg_attr) if build.holds(&cfg_attr.predicate) => cfg_attr
-                    .attributes
-                    .iter()
-                    .all(|meta| give(meta, build, given)),
+                Ok(cfg_attr) if build.holds(&cfg_attr.predicate) => {
+                    let kept = cfg_attr
+                        .attributes
+                        .iter()
+                        .all(|meta| give(meta, build, given));
+                    // Without `test`, a build where its condition does not
+                    // hold compiles the item, whatever `cfg` it gives.
+                    kept || matches!(build, Build::OutsideTests)
+                        && cfg_attr.predicate.outside_tests() != Some(true)
+                }
                 _ => true,
             };
         }
@@ -963,11 +999,11 @@ pub struct Declarations {
     /// The files it is built from: the one its modules start from, and each
     /// that one of their `mod`s brings in.
     pub files: Vec<PathBuf>,
-    /// The module that each of `files` is, by the names of the modules from
+    /// The modules that each of `files` is, by the names of the modules from
     /// the one its modules start from: `[]` for that file, `["queue"]` for
-    /// the file of its `mod queue;`. A file that two `mod`s bring in is the
-    /// first's.
-    pub modules: BTreeMap<PathBuf, Vec<String>>,
+    /// the file of its `mod queue;`. A file that two `mod`s bring in, as
+    /// a `#[path]` can, is each of them, in the order they are read.
+    pub modules: BTreeMap<PathBuf, Vec<Vec<String>>>,
 }
 
 /// The ignored tests of one test binary in `build`, as its files declare
@@ -1018,9 +1054,10 @@ impl Walk<'_> {
         };
         if !self.found.files.iter().any(|found| found == file) {
             self.found.files.push(file.to_path_buf());
-            self.found
-                .modules
-                .insert(file.to_path_buf(), modules.clone());
+        }
+        let module_paths = self.found.modules.entry(file.to_path_buf()).or_default();
+        if !module_paths.contains(&modules) {
+            module_paths.push(modules.clone());
         }
         let Some(read) = read(&contents, self.build) else {
             self.found.unread.push(file.to_path_buf());
@@ -2652,13 +2689,35 @@ cargo() {{
         assert_eq!(
             declared(root, Build::Of(&split), read).modules,
             BTreeMap::from([
-                (PathBuf::from("tests/configured.rs"), Vec::new()),
+                (PathBuf::from("tests/configured.rs"), vec![Vec::new()]),
                 (
                     PathBuf::from("tests/support/split.rs"),
-                    vec!["checks".to_owned()]
+                    vec![vec!["checks".to_owned()]]
                 ),
             ]),
             "each file is the module whose `mod` brings it in"
+        );
+        // A file that two `mod`s bring in is each module.
+        let twice: BTreeMap<PathBuf, String> = [
+            (
+                "src/lib.rs",
+                "mod first;\n#[path = \"first.rs\"]\nmod second;\n",
+            ),
+            ("src/first.rs", "pub fn f() {}\n"),
+        ]
+        .into_iter()
+        .map(|(path, contents)| (PathBuf::from(path), contents.to_owned()))
+        .collect();
+        let found = declared(Path::new("src/lib.rs"), Build::Of(&unix), |path: &Path| {
+            twice.get(path).cloned()
+        });
+        assert_eq!(
+            found.files,
+            [PathBuf::from("src/lib.rs"), PathBuf::from("src/first.rs")]
+        );
+        assert_eq!(
+            found.modules.get(Path::new("src/first.rs")),
+            Some(&vec![vec!["first".to_owned()], vec!["second".to_owned()]]),
         );
     }
 
@@ -2678,6 +2737,9 @@ cargo() {{
             "#[cfg(all(not(test), windows))]",
             "#[cfg(all())]",
             "#[cfg_attr(test, cfg(any()))]",
+            // A build that is not Unix compiles it.
+            "#[cfg_attr(unix, cfg(test))]",
+            "#[cfg_attr(feature = \"live\", cfg(any()), path = \"live.rs\")]",
         ] {
             assert!(given(attributes).is_some(), "{attributes}");
         }
@@ -2687,9 +2749,47 @@ cargo() {{
             "#[cfg(not(any(unix, not(test))))]",
             "#[cfg(any())]",
             "#[cfg(false)]",
-            "#[cfg_attr(unix, cfg(test))]",
+            "#[cfg_attr(not(test), cfg(test))]",
+            "#[cfg_attr(all(), cfg_attr(not(test), cfg(any())))]",
         ] {
             assert!(given(attributes).is_none(), "{attributes}");
+        }
+    }
+
+    #[test]
+    fn only_what_every_build_without_test_holds_is_always_compiled() {
+        let always = |attributes: &str| {
+            let function: syn::ItemFn = syn::parse_str(&format!("{attributes}\nfn f() {{}}"))
+                .expect("the attributes are a function's");
+            always_compiled(&function.attrs)
+        };
+        for attributes in [
+            "",
+            "#[allow(unused)]\n/// Docs.",
+            "#[cfg(not(test))]",
+            "#[cfg(all())]",
+            "#[cfg(any(unix, not(test)))]",
+            "#[cfg_attr(test, cfg(any()))]",
+            "#[cfg_attr(feature = \"x\", allow(unused))]",
+            "#[cfg_attr(unix, cfg(not(test)))]",
+        ] {
+            assert!(always(attributes), "{attributes}");
+        }
+        for attributes in [
+            "#[cfg(test)]",
+            "#[cfg(unix)]",
+            "#[cfg(feature = \"x\")]",
+            "#[cfg(not(unix))]",
+            "#[cfg(any(test, unix))]",
+            "#[cfg_attr(unix, cfg(test))]",
+            "#[cfg_attr(feature = \"x\", cfg(windows))]",
+            "#[cfg_attr(all(), cfg_attr(unix, cfg(any())))]",
+            // What does not parse is not known.
+            "#[cfg(version(\"1.80\"))]",
+            "#[cfg]",
+            "#[cfg_attr(unix)]",
+        ] {
+            assert!(!always(attributes), "{attributes}");
         }
     }
 
