@@ -96,8 +96,13 @@ pub struct Notification {
 }
 
 impl Notification {
-    /// Attempts before a notification is given up on.
+    /// Attempts before a notification is given up on. Each counts once it
+    /// starts ([`Self::start_try`]).
     pub const MAX_ATTEMPTS: u32 = 5;
+
+    /// The reason a notification claimed again after its last try is given
+    /// up on.
+    const OUT_OF_TRIES: &str = "out of tries: its last try never ended";
 
     /// A new notification, due at once.
     pub fn new(message: Message, now: Timestamp) -> Self {
@@ -114,22 +119,48 @@ impl Notification {
         }
     }
 
-    /// Records a successful delivery. The message's contents are dropped:
-    /// nothing sends it again, and an email's body may hold a working link.
-    pub fn record_delivery(&mut self, now: Timestamp) {
+    /// Starts a try at delivering it, and counts the try now, before the
+    /// send, so that a try whose outcome is never recorded, as when the
+    /// process stops mid-send, counts all the same. Returns whether to send
+    /// it.
+    ///
+    /// With [`Self::MAX_ATTEMPTS`] tries counted already, the last of them
+    /// never ended, since its outcome would have settled the notification:
+    /// it is given up on instead, unsent, with "out of tries" in
+    /// [`last_error`](Self::last_error), and its contents are dropped, as
+    /// after a failure. One that is not pending is left as it is, unsent.
+    #[must_use = "only a try that started may send the notification"]
+    pub fn start_try(&mut self) -> bool {
+        if self.status != NotificationStatus::Pending {
+            return false;
+        }
+        if self.attempts >= Self::MAX_ATTEMPTS {
+            self.status = NotificationStatus::Failed;
+            self.last_error = Some(Self::OUT_OF_TRIES.to_owned());
+            self.message.forget_contents();
+            return false;
+        }
         self.attempts += 1;
+        true
+    }
+
+    /// Records a successful delivery, by the try that
+    /// [`start_try`](Self::start_try) counted. The message's contents are
+    /// dropped: nothing sends it again, and an email's body may hold a
+    /// working link.
+    pub fn record_delivery(&mut self, now: Timestamp) {
         self.status = NotificationStatus::Sent;
         self.last_error = None;
         self.sent_at = Some(now);
         self.message.forget_contents();
     }
 
-    /// Records a failed delivery. A temporary failure is retried after 1,
-    /// 2, 4 and 8 minutes; after [`Self::MAX_ATTEMPTS`] attempts, or at the
-    /// first permanent failure, the notification is given up on, and its
-    /// contents are dropped as after a delivery.
+    /// Records a failed delivery, by the try that
+    /// [`start_try`](Self::start_try) counted. A temporary failure is
+    /// retried after 1, 2, 4 and 8 minutes; after [`Self::MAX_ATTEMPTS`]
+    /// tries, or at the first permanent failure, the notification is given
+    /// up on, and its contents are dropped as after a delivery.
     pub fn record_failure(&mut self, error: &DeliveryError, now: Timestamp) {
-        self.attempts += 1;
         self.last_error = Some(error.reason.clone());
         if error.permanent || self.attempts >= Self::MAX_ATTEMPTS {
             self.status = NotificationStatus::Failed;
@@ -282,6 +313,7 @@ mod tests {
     fn a_delivery_is_recorded() {
         let mut notification = notification();
 
+        assert!(notification.start_try());
         notification.record_delivery(now());
 
         assert_eq!(notification.status(), NotificationStatus::Sent);
@@ -291,26 +323,72 @@ mod tests {
     }
 
     #[test]
+    fn a_try_counts_once_it_starts_and_its_outcome_counts_none() {
+        let mut notification = notification();
+
+        assert!(notification.start_try(), "a pending email is sent");
+        assert_eq!(notification.attempts(), 1);
+        notification.record_failure(&DeliveryError::temporary("busy"), now());
+        assert_eq!(notification.attempts(), 1, "its failure counts no try");
+
+        assert!(notification.start_try());
+        notification.record_delivery(now());
+        assert_eq!(notification.attempts(), 2, "nor does its delivery");
+
+        assert!(!notification.start_try(), "a sent email is not sent again");
+        assert_eq!(notification.attempts(), 2);
+        assert_eq!(notification.status(), NotificationStatus::Sent);
+    }
+
+    #[test]
+    fn the_try_after_the_last_gives_the_email_up_unsent() {
+        let mut notification = notification();
+        // Tries that never ended: none of their outcomes was recorded.
+        for _ in 0..Notification::MAX_ATTEMPTS {
+            assert!(notification.start_try());
+        }
+        assert_eq!(notification.status(), NotificationStatus::Pending);
+        assert_eq!(body(&notification), "Hi Ada");
+
+        assert!(!notification.start_try(), "the sixth is not sent");
+
+        assert_eq!(notification.status(), NotificationStatus::Failed);
+        assert_eq!(notification.attempts(), Notification::MAX_ATTEMPTS);
+        assert_eq!(
+            notification.last_error(),
+            Some("out of tries: its last try never ended")
+        );
+        assert_eq!(body(&notification), "", "given up on, it keeps no body");
+        assert_eq!(notification.sent_at(), None);
+        assert!(!notification.is_due(now()));
+    }
+
+    #[test]
     fn temporary_failures_back_off_then_give_up() {
         let mut notification = notification();
         let error = DeliveryError::temporary("connection refused");
+        let fail = |notification: &mut Notification| {
+            assert!(notification.start_try());
+            notification.record_failure(&error, now());
+        };
 
-        notification.record_failure(&error, now());
+        fail(&mut notification);
         assert_eq!(notification.status(), NotificationStatus::Pending);
         assert_eq!(
             notification.next_attempt_at(),
             now() + TimeDelta::minutes(1)
         );
-        notification.record_failure(&error, now());
+        fail(&mut notification);
         assert_eq!(
             notification.next_attempt_at(),
             now() + TimeDelta::minutes(2)
         );
 
         for _ in 2..Notification::MAX_ATTEMPTS {
-            notification.record_failure(&error, now());
+            fail(&mut notification);
         }
         assert_eq!(notification.status(), NotificationStatus::Failed);
+        assert_eq!(notification.attempts(), Notification::MAX_ATTEMPTS);
         assert_eq!(notification.last_error(), Some("connection refused"));
     }
 
@@ -338,6 +416,7 @@ mod tests {
     fn a_permanent_failure_gives_up_at_once() {
         let mut notification = notification();
 
+        assert!(notification.start_try());
         notification.record_failure(&DeliveryError::permanent("no such mailbox"), now());
 
         assert_eq!(notification.status(), NotificationStatus::Failed);
