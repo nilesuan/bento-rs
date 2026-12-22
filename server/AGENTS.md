@@ -34,7 +34,8 @@ tests/commands.rs      serve and work stop at start where they cannot store file
                        processes that migrate at once take turns
 tests/mail_transport.rs  each start that uses MAIL_TRANSPORT=log warns, once, that no email is sent, and each but migrate
                        of an http APP_WEB_URL off this machine
-tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue
+tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue;
+                       serve limits requests once APP_RATE_LIMIT_* sets a limit, but never the probes
 tests/support/         what the tests that run the binary share: a database of their own, requests over TCP
 ```
 

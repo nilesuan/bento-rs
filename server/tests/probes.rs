@@ -2,7 +2,7 @@
 //! stop, answers readiness with 503 while it still serves, for
 //! `APP_SHUTDOWN_DELAY_SECS`, then stops; `work` answers the probes on
 //! `APP_HEALTH_PORT`, and its readiness fails while it cannot reach the job
-//! queue.
+//! queue. Past a limit on requests, `serve` still answers the probes.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -139,6 +139,41 @@ mod binary {
             told.elapsed()
         );
         assert_eq!(get(port, "/health/live", Instant::now() + delay), None);
+    }
+
+    /// The limits on requests, as `serve` wires them from its settings
+    /// (ADR 0084): with no cache server, counted in memory, by the TCP
+    /// peer's address, under keys from `AUTH_JWT_SECRET`.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn serve_limits_requests_once_a_limit_is_set_and_never_the_probes() {
+        let database = Database::create(
+            "request_limits",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let port = free_port();
+        let _serve = Bento::start(
+            "serve",
+            &database.url,
+            dir.path(),
+            &[
+                ("APP_PORT", &port.to_string()),
+                ("APP_RATE_LIMIT_PER_ADDRESS", "2"),
+            ],
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        wait_for(port, "/health/ready", 200, deadline);
+
+        // Anonymous, from 127.0.0.1: two requests in the minute, then none.
+        assert_eq!(get(port, "/api/v1/users/me", deadline), Some(401));
+        assert_eq!(get(port, "/api/v1/users/me", deadline), Some(401));
+        assert_eq!(get(port, "/api/v1/users/me", deadline), Some(429));
+        assert_eq!(get(port, "/api/v1/features/enabled", deadline), Some(429));
+
+        for probe in ["/health/live", "/health/ready"] {
+            assert_eq!(get(port, probe, deadline), Some(200), "{probe}");
+        }
     }
 
     #[test]
