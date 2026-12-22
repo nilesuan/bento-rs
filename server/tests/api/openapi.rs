@@ -406,17 +406,20 @@ async fn the_openapi_document_describes_the_token_endpoint_as_oauth() {
 }
 
 /// Every list's `limit` is a number from 1 to 100, and a number out of
-/// range is still refused as it was.
+/// range is still refused as it was, `GET /api/v1/orders?limit=0` among
+/// them.
 #[tokio::test]
 async fn every_limit_in_the_openapi_document_is_from_1_to_100() {
     let document = document().await;
-    let mut lists = 0;
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let mut lists = Vec::new();
     for (path, method, operation) in operations(&document) {
         for parameter in operation["parameters"].as_array().into_iter().flatten() {
             if parameter["name"] != "limit" {
                 continue;
             }
-            lists += 1;
+            lists.push(path.clone());
             let schema = &parameter["schema"];
             assert_eq!(parameter["in"], "query", "{method} {path}");
             assert_eq!(parameter["required"], false, "{method} {path}");
@@ -424,13 +427,26 @@ async fn every_limit_in_the_openapi_document_is_from_1_to_100() {
             assert_eq!(schema["minimum"], 1, "{method} {path}");
             assert_eq!(schema["maximum"], 100, "{method} {path}");
             assert_eq!(schema["default"], 20, "{method} {path}");
+
+            let response = app.get_as(&ada, &format!("{}?limit=0", fill(&path))).await;
+            assert_eq!(
+                response.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{method} {path}: {response:?}"
+            );
+            assert_eq!(
+                response.body["code"], "page.invalid_limit",
+                "{method} {path}"
+            );
         }
     }
-    assert_eq!(lists, LISTS, "the lists that are read a page at a time");
-
-    let app = TestApp::in_memory().await;
-    let ada = app.sign_up("ada@example.com").await;
-    let response = app.get_as(&ada, "/api/v1/users?limit=0").await;
-    assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(response.body["code"], "page.invalid_limit");
+    assert_eq!(
+        lists.len(),
+        LISTS,
+        "the lists that are read a page at a time"
+    );
+    assert!(
+        lists.iter().any(|path| path == "/api/v1/orders"),
+        "{lists:?}"
+    );
 }
