@@ -7,6 +7,7 @@ use axum::{
 };
 use kernel::{AppError, ErrorKind};
 use serde::Serialize;
+use utoipa::ToSchema;
 
 /// An [`AppError`] on its way out over HTTP. Handlers return [`ApiResult`]
 /// and use `?` on use-case results.
@@ -21,14 +22,23 @@ impl From<AppError> for ApiError {
     }
 }
 
-/// RFC 9457 problem details, plus our stable `code`.
-#[derive(Serialize)]
-struct Problem<'a> {
+/// RFC 9457 problem details, plus our stable `code`: the body of every
+/// error but the OAuth token endpoint's, as `application/problem+json`.
+// The OpenAPI document's `Problem`, which `crate::ApiConventions` gives
+// every operation as its `default` response.
+#[derive(Serialize, ToSchema)]
+pub struct Problem<'a> {
+    /// Always `about:blank`: the status and the `code` say what went wrong.
     #[serde(rename = "type")]
     problem_type: &'static str,
+    /// The status's reason phrase, such as `Not Found`.
     title: &'static str,
+    /// The HTTP status code.
     status: u16,
+    /// What went wrong, for a person to read. It may change: never match on it.
     detail: &'a str,
+    /// The stable code of the error, such as `users.email_taken`. Once
+    /// shipped, it never changes: match on it.
     code: &'a str,
 }
 
