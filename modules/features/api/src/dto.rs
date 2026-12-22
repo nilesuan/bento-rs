@@ -25,7 +25,9 @@ pub struct FeatureDto {
     /// The version of its rollout. Send it back unchanged, as
     /// `expectedVersion`, with a change decided on this answer, so that the
     /// change is refused if the rollout changed since. Opaque: never read
-    /// or build one. Null if its rollout was never set.
+    /// or build one. Null if its rollout was never set: a change decided on
+    /// this answer then has none to send, and replaces whatever is set by
+    /// the time it is saved.
     pub version: Option<String>,
 }
 
@@ -76,7 +78,7 @@ pub struct RolloutRequest {
     /// the erasure of a deleted user, it is refused with
     /// `features.changed_concurrently` (409; `CONFLICT` over GraphQL), and
     /// nothing changes: read the feature again, and decide again. Left
-    /// out, the change replaces the rollout, whatever it is now.
+    /// out or null, the change replaces the rollout, whatever it is now.
     pub expected_version: Option<String>,
 }
 
@@ -106,7 +108,7 @@ impl From<RolloutView> for RolloutDto {
 }
 
 /// Fails with `features.invalid_version` (422) when `expectedVersion` is
-/// not a version that an answer gave.
+/// not written as an answer writes a version.
 impl TryFrom<RolloutRequest> for UpdateFeatureInput {
     type Error = AppError;
 

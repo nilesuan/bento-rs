@@ -27,8 +27,8 @@ impl RolloutVersion {
 
     /// Reads a version that a client sent back. Fails with
     /// [`FeatureError::InvalidVersion`] unless it is the text of a version,
-    /// exactly as an answer gave it: the text of a time in other words,
-    /// such as the rollout's `updatedAt`, is not one.
+    /// written exactly as an answer writes one: the text of a time in other
+    /// words, such as the rollout's `updatedAt`, is not one.
     pub fn parse(text: &str) -> Result<Self, FeatureError> {
         text.parse::<i64>()
             .ok()
