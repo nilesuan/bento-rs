@@ -17,6 +17,8 @@ src/health.rs          the health probes, for serve and for work (APP_HEALTH_POR
 src/auth.rs            middleware: access token and address -> kernel::Actor for each request
 src/attempts.rs        the identity module's limits on attempts: settings -> AttemptLimits, where they are counted,
                        and the identity.attempts.refused metric
+src/rate_limits.rs     middleware: the limits on requests to every route but the probes (APP_RATE_LIMIT_*, ADR 0084),
+                       per principal or per address, counted in the attempts' store; a route's own in app.rs's route_limits()
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
 src/graphql.rs         the GraphQL schema, merged from every module
 src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
@@ -62,9 +64,11 @@ tests/support/         what the tests that run the binary share: a database of t
   - start with `TestApp::in_memory()`;
   - then use `sign_up`, `admin`, `grant`, `get_as`, `post_as`, `graphql_as`, `run_jobs` and `emails`;
   - `advance(by)` moves the app's clock on, `now()` reads it, and `sweep()` deletes what is past its retention period, as the `Sweeper` does;
-  - GraphiQL and introspection are off, as in a deployment that sets neither: `TestApp::with_graphql(graphiql, introspection)` turns them on.
+  - GraphiQL and introspection are off, as in a deployment that sets neither: `TestApp::with_graphql(graphiql, introspection)` turns them on;
+  - requests are not limited, as in a deployment that sets no `APP_RATE_LIMIT_*`: `TestApp::with_request_limits(limits, routes)` sets them, and counts in memory.
 
   A new route or GraphQL field gets a test there, for REST and for GraphQL.
 - **GraphiQL's page loads only the files it names by exact version and `integrity` hash**, which `POLICY`, in `src/graphiql.rs`, names too, with the hash of the page's own script. A change to the page, a version or a hash changes both, as [ADR 0076](../docs/adr/0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md) says; `tests/api/graphiql.rs` checks that they agree.
+- **A route's own limits on requests** are declared in `route_limits()` in `src/app.rs`, beside the routes, by method and route as the router declares it: its requests then count apart, in place of the default ([ADR 0084](../docs/adr/0084-limit-requests-to-every-route.md)). The probes are merged after the limiter's `route_layer`, and stay so: they are never counted.
 - **`schema.graphql`** is rewritten by `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` when the GraphQL schema changes. Never edit it by hand.
 - **`BUILT_INS_REVISION`** (`src/modules.rs`) goes up by one in any pull request that changes a built-in role or policy, in any module: an older build leaves what a later revision wrote ([ADR 0040](../docs/adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)). The test `built_ins` refuses built-ins that changed under the same revision, and then writes `built-ins.json` with `UPDATE_SNAPSHOTS=1`. Never edit that file by hand.
