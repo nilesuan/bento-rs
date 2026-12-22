@@ -188,6 +188,9 @@ opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
     "metrics",
     "trace",
 ] }
+# Where syn found what it parsed, for xtask's messages: `span-locations`
+# gives each span its line, outside a procedural macro too.
+proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
 # Property tests of the parsers of untrusted text: a dev-dependency only.
 # `std` alone runs each case in the test's process, without forking.
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
@@ -230,8 +233,9 @@ sqlx = { version = "0.9.1", default-features = false, features = [
     "uuid",
 ] }
 # Rust's syntax, for xtask: the tests a file ignores and why, read so that a
-# comment or a string that shows the attribute is no test.
-syn = { version = "2.0.119", default-features = false, features = ["full", "parsing"] }
+# comment or a string that shows the attribute is no test, and what a use
+# case calls (`visit`), to check that it asks its authorizer.
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 # The kernel's Timestamp and TimeDelta wrap its types, and platform's

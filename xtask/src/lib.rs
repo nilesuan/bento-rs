@@ -8,6 +8,7 @@
 pub mod affected;
 pub mod agents;
 pub mod architecture;
+pub mod authorization;
 pub mod integrations;
 mod metadata;
 pub mod migrations;

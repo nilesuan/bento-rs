@@ -578,6 +578,12 @@ enum Given {
     Path(String),
 }
 
+/// Whether `attrs` leave their item in `build`: false when a `cfg` among
+/// them, or one that a `cfg_attr` gives, leaves it out there.
+pub(crate) fn compiled(attrs: &[syn::Attribute], build: Build<'_>) -> bool {
+    attributes_in(attrs, build).is_some()
+}
+
 /// The attributes that `attrs` give an item in `build`, of those the reader
 /// looks for: `None` when a `cfg` among them leaves the item out there, and
 /// otherwise the others, each `cfg_attr` replaced by what it gives there.
