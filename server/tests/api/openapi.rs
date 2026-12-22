@@ -418,6 +418,60 @@ async fn the_openapi_document_describes_the_token_endpoint_as_oauth() {
     );
 }
 
+/// Each error that the token endpoint answers a malformed or
+/// unauthenticated request with is named where the document describes its
+/// status, and among the codes of OAuth's error body: a client generated
+/// from the document learns that a `scope` is refused, not ignored.
+#[tokio::test]
+async fn the_openapi_document_names_each_error_of_the_token_endpoint() {
+    let document = document().await;
+    let token = &document["paths"][identity_api::TOKEN_PATH]["post"];
+    let codes =
+        document["components"]["schemas"]["TokenError"]["properties"]["error"]["description"]
+            .as_str()
+            .expect("the codes of OAuth's error body");
+    let app = TestApp::in_memory().await;
+
+    for form in [
+        "",
+        "grant_type=password&username=ada&password=hunter2",
+        "grant_type=client_credentials&scope=orders",
+        "grant_type=client_credentials",
+    ] {
+        let response = app
+            .send_raw(
+                Method::POST,
+                identity_api::TOKEN_PATH,
+                form.to_owned().into(),
+                &[(
+                    axum::http::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded".to_owned(),
+                )],
+            )
+            .await
+            .json();
+        let error = response.body["error"].as_str().expect("OAuth's error");
+        let described = token["responses"][response.status.as_str()]["description"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{form:?}: no {} in the document", response.status));
+
+        assert!(
+            described.contains(&format!("`{error}`")),
+            "{form:?} answers {} `{error}`, which its description does not name: {described}",
+            response.status
+        );
+        assert!(
+            codes.contains(&format!("`{error}`")),
+            "{form:?}: `{error}` is not among the codes of the error body: {codes}"
+        );
+    }
+    let scope =
+        document["components"]["schemas"]["TokenForm"]["properties"]["scope"]["description"]
+            .as_str()
+            .expect("scope's description");
+    assert!(scope.contains("`invalid_scope`"), "{scope}");
+}
+
 /// Every list's `limit` is a number from 1 to 100, and a number out of
 /// range is still refused as it was, `GET /api/v1/orders?limit=0` among
 /// them.

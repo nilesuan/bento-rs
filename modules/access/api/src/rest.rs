@@ -108,7 +108,8 @@ async fn list_changes(
 
 /// Every policy.
 ///
-/// `access:ListPolicies`.
+/// `access:ListPolicies`, then `access:ListPolicies` and `access:GetPolicy`
+/// for each policy: one refused refuses the list.
 #[utoipa::path(
     get,
     path = "/api/v1/policies",
@@ -440,7 +441,7 @@ async fn detach_user_policy(
 
 /// The roles a service account was given.
 ///
-/// `access:ListUserRoles`; everyone may list their own.
+/// `access:ListUserRoles`.
 /// On `urn:bento::identity:service-account/<id>`.
 #[utoipa::path(
     get,
@@ -497,7 +498,7 @@ async fn revoke_service_account_role(
 
 /// The groups a service account is in.
 ///
-/// `access:ListUserGroups`; everyone may list their own.
+/// `access:ListUserGroups`.
 /// On `urn:bento::identity:service-account/<id>`.
 #[utoipa::path(
     get,
@@ -516,7 +517,7 @@ async fn list_service_account_groups(
 
 /// The policies attached to a service account.
 ///
-/// `access:ListUserPolicies`; everyone may list their own.
+/// `access:ListUserPolicies`.
 /// On `urn:bento::identity:service-account/<id>`.
 #[utoipa::path(
     get,

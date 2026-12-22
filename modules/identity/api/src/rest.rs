@@ -288,7 +288,9 @@ struct ListParams {
 
 /// A page of service accounts.
 ///
-/// The newest first (`identity:ListServiceAccounts`).
+/// The newest first (`identity:ListServiceAccounts`, then
+/// `identity:ListServiceAccounts` and `identity:GetServiceAccount` for each
+/// account on the page: one refused refuses the page).
 #[utoipa::path(
     get,
     path = "/api/v1/service-accounts",

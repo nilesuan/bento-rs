@@ -98,7 +98,8 @@ struct ListUsersParams {
 
 /// A page of users.
 ///
-/// The newest first (`users:ListUsers`).
+/// The newest first (`users:ListUsers`, then `users:ListUsers` and
+/// `users:GetUser` for each user on the page: one refused refuses the page).
 #[utoipa::path(
     get,
     path = "/api/v1/users",

@@ -43,7 +43,8 @@ struct TokenForm {
     client_id: Option<String>,
     /// One of its client secrets, unless HTTP Basic sends it.
     client_secret: Option<String>,
-    /// Ignored: a token carries no scope, and policies decide what it may do.
+    /// Leave it out: a token carries no scope, and policies decide what it
+    /// may do, so a `scope` is refused with `invalid_scope`.
     scope: Option<String>,
 }
 
@@ -105,7 +106,8 @@ impl OAuthError {
 #[schema(as = TokenError)]
 struct ErrorBody {
     /// OAuth's code: `invalid_request`, `invalid_client`,
-    /// `unsupported_grant_type`, `temporarily_unavailable` or `server_error`.
+    /// `unsupported_grant_type`, `invalid_scope`, `temporarily_unavailable`
+    /// or `server_error`.
     error: &'static str,
     /// What went wrong, for a person to read.
     error_description: &'static str,
@@ -217,7 +219,7 @@ pub(crate) fn schemes() -> OpenApi {
     security((), ("basic" = [])),
     responses(
         (status = OK, description = "An access token.", body = TokenResponse),
-        (status = BAD_REQUEST, description = "The request is not a client credentials grant: `invalid_request` or `unsupported_grant_type`.", body = ErrorBody),
+        (status = BAD_REQUEST, description = "The request is not a client credentials grant: `invalid_request` or `unsupported_grant_type`; or it sends a `scope`, which tokens here do not have: `invalid_scope`.", body = ErrorBody),
         (status = UNAUTHORIZED, description = "`invalid_client`: the client id or the secret is wrong, or the secret has expired or was revoked. `WWW-Authenticate` names Basic.", body = ErrorBody),
         (status = TOO_MANY_REQUESTS, description = "`temporarily_unavailable`: too many token requests from this address. `Retry-After` says how long to wait.", body = ErrorBody),
         (status = INTERNAL_SERVER_ERROR, description = "`server_error`: something failed that the client cannot fix.", body = ErrorBody),

@@ -442,7 +442,7 @@
             }
           },
           "400": {
-            "description": "The request is not a client credentials grant: `invalid_request` or `unsupported_grant_type`.",
+            "description": "The request is not a client credentials grant: `invalid_request` or `unsupported_grant_type`; or it sends a `scope`, which tokens here do not have: `invalid_scope`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1737,7 +1737,7 @@
           "access"
         ],
         "summary": "Every policy.",
-        "description": "`access:ListPolicies`.",
+        "description": "`access:ListPolicies`, then `access:ListPolicies` and `access:GetPolicy`\nfor each policy: one refused refuses the list.",
         "operationId": "list_policies",
         "responses": {
           "200": {
@@ -2047,7 +2047,7 @@
           "identity"
         ],
         "summary": "A page of service accounts.",
-        "description": "The newest first (`identity:ListServiceAccounts`).",
+        "description": "The newest first (`identity:ListServiceAccounts`, then\n`identity:ListServiceAccounts` and `identity:GetServiceAccount` for each\naccount on the page: one refused refuses the page).",
         "operationId": "list_service_accounts",
         "parameters": [
           {
@@ -2209,7 +2209,7 @@
           "access"
         ],
         "summary": "The groups a service account is in.",
-        "description": "`access:ListUserGroups`; everyone may list their own.\nOn `urn:bento::identity:service-account/<id>`.",
+        "description": "`access:ListUserGroups`.\nOn `urn:bento::identity:service-account/<id>`.",
         "operationId": "list_service_account_groups",
         "parameters": [
           {
@@ -2249,7 +2249,7 @@
           "access"
         ],
         "summary": "The policies attached to a service account.",
-        "description": "`access:ListUserPolicies`; everyone may list their own.\nOn `urn:bento::identity:service-account/<id>`.",
+        "description": "`access:ListUserPolicies`.\nOn `urn:bento::identity:service-account/<id>`.",
         "operationId": "list_service_account_policies",
         "parameters": [
           {
@@ -2365,7 +2365,7 @@
           "access"
         ],
         "summary": "The roles a service account was given.",
-        "description": "`access:ListUserRoles`; everyone may list their own.\nOn `urn:bento::identity:service-account/<id>`.",
+        "description": "`access:ListUserRoles`.\nOn `urn:bento::identity:service-account/<id>`.",
         "operationId": "list_service_account_roles",
         "parameters": [
           {
@@ -2614,7 +2614,7 @@
           "users"
         ],
         "summary": "A page of users.",
-        "description": "The newest first (`users:ListUsers`).",
+        "description": "The newest first (`users:ListUsers`, then `users:ListUsers` and\n`users:GetUser` for each user on the page: one refused refuses the page).",
         "operationId": "list_users",
         "parameters": [
           {
@@ -4245,7 +4245,7 @@
         "properties": {
           "error": {
             "type": "string",
-            "description": "OAuth's code: `invalid_request`, `invalid_client`,\n`unsupported_grant_type`, `temporarily_unavailable` or `server_error`."
+            "description": "OAuth's code: `invalid_request`, `invalid_client`,\n`unsupported_grant_type`, `invalid_scope`, `temporarily_unavailable`\nor `server_error`."
           },
           "error_description": {
             "type": "string",
@@ -4283,7 +4283,7 @@
               "string",
               "null"
             ],
-            "description": "Ignored: a token carries no scope, and policies decide what it may do."
+            "description": "Leave it out: a token carries no scope, and policies decide what it\nmay do, so a `scope` is refused with `invalid_scope`."
           }
         }
       },
