@@ -57,11 +57,13 @@ CI checks in three tiers, one workflow each, and each checks only what a change 
 | Workflow | Runs on | Checks |
 | --- | --- | --- |
 | [Commit](../.github/workflows/commit.yml) | Each push to a branch other than `main` | What changed; Format and lint; Tests without services; Migrations; Unused dependencies; Dependencies; Workflow lint; Workflow security; Code patterns; Doc warnings |
-| [Pull request](../.github/workflows/pull-request.yml) | Each pull request | What the pull request changes; Integration tests; Minimum Rust version; Docker image; Fuzzing |
+| [Pull request](../.github/workflows/pull-request.yml) | Each pull request | What the pull request changes; Integration tests; Minimum Rust version; Docker image; Fuzzing; REST compatibility |
 | [CI](../.github/workflows/ci.yml) | Each push to `main`, and Run workflow (Actions, then CI) on any branch | Commit, Secrets and Pull request, on everything: every package, every service and every test, the minimum Rust version, the image and the fuzz targets |
 | [Nightly fuzzing](../.github/workflows/fuzz.yml) | Each night, and Run workflow | Batch fuzzing, for an hour, at 03:17Z; Corpus pruning, at 06:17Z ([fuzzing](#fuzzing)) |
 
 On the same pushes as Commit, [Secrets](../.github/workflows/secrets.yml) scans every commit of the history for secrets, with Betterleaks, in a workflow of its own: a push stops the Commit run of the push before it, but never a scan ([ADR 0061](adr/0061-scan-every-commit-for-secrets-with-betterleaks.md)).
+
+**REST compatibility**, in Pull request, compares the base's `server/openapi.json` with the change's, with oasdiff 1.46.0, and fails on each breaking change of oasdiff's level ERR, such as a route removed or an input made required, that [`server/openapi-breaking.md`](../server/openapi-breaking.md) does not declare. A pull request is compared with the base it merges into, and a push to `main` with the commit before it, never a branch with its own previous commit; with no document in the base, it passes ([ADR 0090](adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)). It does not catch all that [ADR 0037](adr/0037-what-the-api-promises-its-clients.md) calls breaking, such as a deprecated route removed too soon, so review still reads the document's diff; an optional field removed from a response, and a request's parameter or field removed without deprecation, fail, as [`server/openapi-levels.txt`](../server/openapi-levels.txt) raises them to ERR. It is not a required check until the maintainer adds it to the ruleset.
 
 Outside the tiers, [Scorecard](../.github/workflows/scorecard.yml) scores how the repository guards its supply chain, on each push to `main` and weekly. It holds nothing: what falls short is an alert in code scanning ([ADR 0060](adr/0060-score-the-supply-chain-with-openssf-scorecard.md)).
 

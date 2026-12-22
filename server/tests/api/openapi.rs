@@ -5,6 +5,7 @@
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use axum::http::{Method, StatusCode};
+use identity_infrastructure::testing::FakeProvider;
 use kernel::SystemClock;
 use notifications_infrastructure::InMemoryMailbox;
 use serde_json::Value;
@@ -397,6 +398,11 @@ async fn the_openapi_document_describes_the_token_endpoint_as_oauth() {
         properties(form),
         BTreeSet::from(["grant_type", "client_id", "client_secret", "scope"].map(String::from))
     );
+    // Every grant names its type: a form without it is refused, so a
+    // client generated from the document always sends it.
+    let form = resolve(&document, form);
+    assert_eq!(form["required"], serde_json::json!(["grant_type"]));
+    assert_eq!(form["properties"]["grant_type"]["type"], "string");
     assert_eq!(
         properties(&token["responses"]["200"]["content"]["application/json"]["schema"]),
         BTreeSet::from(["access_token", "token_type", "expires_in"].map(String::from))
@@ -405,6 +411,20 @@ async fn the_openapi_document_describes_the_token_endpoint_as_oauth() {
         assert_eq!(
             properties(&token["responses"][status]["content"]["application/json"]["schema"]),
             BTreeSet::from(["error", "error_description"].map(String::from)),
+            "{status}"
+        );
+    }
+    // What answers before OAuth does, or instead of it, answers as every
+    // other route does: a problem.
+    for status in ["404", "413", "503"] {
+        let response = resolve(&document, &token["responses"][status]);
+        assert!(
+            response["content"].get("application/json").is_none(),
+            "{status}: {response}"
+        );
+        assert_eq!(
+            properties(&response["content"]["application/problem+json"]["schema"]),
+            BTreeSet::from(["type", "title", "status", "detail", "code"].map(String::from)),
             "{status}"
         );
     }
@@ -470,6 +490,100 @@ async fn the_openapi_document_names_each_error_of_the_token_endpoint() {
             .as_str()
             .expect("scope's description");
     assert!(scope.contains("`invalid_scope`"), "{scope}");
+}
+
+/// What the token endpoint answers as a problem rather than in OAuth's
+/// form, the document describes as a problem: a body over the limit, 413,
+/// and, behind an identity provider, which keeps no service accounts, 404.
+/// A form without `grant_type`, which the document requires, still gets
+/// OAuth's `invalid_request`.
+#[tokio::test]
+async fn the_token_endpoints_problems_are_those_the_openapi_document_describes() {
+    let document = document().await;
+    let token = &document["paths"][identity_api::TOKEN_PATH]["post"];
+    let form = |body: String| -> (axum::body::Body, Vec<_>) {
+        (
+            body.into(),
+            vec![(
+                axum::http::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded".to_owned(),
+            )],
+        )
+    };
+    let app = TestApp::in_memory().await;
+    let provider = FakeProvider::start().await;
+    let behind_a_provider = TestApp::with_provider(&provider).await;
+    let too_large = format!(
+        "grant_type=client_credentials&client_id={}",
+        "a".repeat(64 * 1024)
+    );
+
+    for (app, body, status, code) in [
+        (
+            &app,
+            too_large,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request.too_large",
+        ),
+        (
+            &behind_a_provider,
+            "grant_type=client_credentials".to_owned(),
+            StatusCode::NOT_FOUND,
+            "identity.provider_managed",
+        ),
+    ] {
+        let (body, headers) = form(body);
+        let response = app
+            .send_raw(Method::POST, identity_api::TOKEN_PATH, body, &headers)
+            .await
+            .json();
+
+        assert_eq!(response.status, status, "{response:?}");
+        assert_eq!(
+            response.content_type.as_deref(),
+            Some("application/problem+json")
+        );
+        assert_eq!(response.body["code"], code);
+        let described = resolve(&document, &token["responses"][status.as_str()]);
+        assert!(
+            described["content"]["application/problem+json"].is_object(),
+            "{status} is not described as a problem: {described}"
+        );
+    }
+
+    let (body, headers) = form(String::new());
+    let response = app
+        .send_raw(Method::POST, identity_api::TOKEN_PATH, body, &headers)
+        .await
+        .json();
+    assert_eq!(response.status, StatusCode::BAD_REQUEST, "{response:?}");
+    assert_eq!(response.body["error"], "invalid_request");
+}
+
+/// Giving and taking a role are authorized on the role,
+/// `urn:bento::access:role/<role>`, for a user and a service account
+/// alike, as `AssignRole` and `RevokeRole` ask: the document says so, and
+/// names no principal as their resource.
+#[tokio::test]
+async fn giving_and_taking_a_role_are_described_on_the_role() {
+    let document = document().await;
+
+    for prefix in ["/api/v1/users/{id}", "/api/v1/service-accounts/{id}"] {
+        for method in ["put", "delete"] {
+            let path = format!("{prefix}/roles/{{role}}");
+            let description = document["paths"][&path][method]["description"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{method} {path} has no description"));
+            assert!(
+                description.contains("`urn:bento::access:role/<role>`"),
+                "{method} {path}: {description}"
+            );
+            assert!(
+                !description.contains("service-account/<id>") && !description.contains("user/<id>"),
+                "{method} {path}: {description}"
+            );
+        }
+    }
 }
 
 /// Every list's `limit` is a number from 1 to 100, and a number out of

@@ -38,6 +38,10 @@ pub const TOKEN_PATH: &str = "/api/v1/auth/token";
 #[derive(Default, Deserialize, ToSchema)]
 struct TokenForm {
     /// `client_credentials`, the only grant there is.
+    // Required in the document, since a form without it is refused, but
+    // optional here, so that such a form gets OAuth's `invalid_request`
+    // rather than a parse error.
+    #[schema(value_type = String, required = true)]
     grant_type: Option<String>,
     /// The service account's client id, unless HTTP Basic sends it.
     client_id: Option<String>,
@@ -205,8 +209,10 @@ pub(crate) fn schemes() -> OpenApi {
 /// form rather than this API's: a form-encoded request, the credentials in
 /// it or in HTTP Basic, and OAuth's field names and errors, each with
 /// `Cache-Control: no-store`. It counts its attempts per address, and past
-/// its limit answers 429 with `Retry-After`. Behind an identity provider it
-/// answers 404 `identity.provider_managed`.
+/// its limit answers 429 with `Retry-After`. What answers before OAuth
+/// does, or instead of it, answers as every other route does, with a
+/// problem: behind an identity provider, 404 `identity.provider_managed`;
+/// a body over the limit, 413; a request out of time, 503.
 #[utoipa::path(
     post,
     path = "/api/v1/auth/token",
@@ -223,6 +229,9 @@ pub(crate) fn schemes() -> OpenApi {
         (status = UNAUTHORIZED, description = "`invalid_client`: the client id or the secret is wrong, or the secret has expired or was revoked. `WWW-Authenticate` names Basic.", body = ErrorBody),
         (status = TOO_MANY_REQUESTS, description = "`temporarily_unavailable`: too many token requests from this address. `Retry-After` says how long to wait.", body = ErrorBody),
         (status = INTERNAL_SERVER_ERROR, description = "`server_error`: something failed that the client cannot fix.", body = ErrorBody),
+        (status = NOT_FOUND, description = "`identity.provider_managed`, as a problem: an identity provider keeps the accounts, and this server has no service accounts.", body = web::Problem, content_type = "application/problem+json"),
+        (status = PAYLOAD_TOO_LARGE, description = "`request.too_large`, as a problem: the body is over the limit that every route but the upload has.", body = web::Problem, content_type = "application/problem+json"),
+        (status = SERVICE_UNAVAILABLE, description = "`request.timeout`, as a problem: the request ran out of time (`APP_REQUEST_TIMEOUT_SECS`).", body = web::Problem, content_type = "application/problem+json"),
     )
 )]
 pub(crate) async fn token(
