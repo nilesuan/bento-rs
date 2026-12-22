@@ -8,11 +8,12 @@ use identity_application::{
     SignInInput, SignUpInput,
 };
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 use uuid::Uuid;
 use web::DateTime;
 
 /// Body of `POST /api/v1/auth/sign-up`, input of the `signUp` mutation.
-#[derive(Clone, Deserialize, InputObject)]
+#[derive(Clone, Deserialize, InputObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "SignUpInput")]
 pub struct SignUpRequest {
@@ -33,7 +34,7 @@ impl From<SignUpRequest> for SignUpInput {
 }
 
 /// Body of `POST /api/v1/auth/sign-in`, input of the `signIn` mutation.
-#[derive(Clone, Deserialize, InputObject)]
+#[derive(Clone, Deserialize, InputObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "SignInInput")]
 pub struct SignInRequest {
@@ -52,7 +53,7 @@ impl From<SignInRequest> for SignInInput {
 
 /// Body of `POST /api/v1/auth/reset-password`, input of the
 /// `resetPassword` mutation.
-#[derive(Clone, Deserialize, InputObject)]
+#[derive(Clone, Deserialize, InputObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "ResetPasswordInput")]
 pub struct ResetPasswordRequest {
@@ -73,7 +74,7 @@ impl From<ResetPasswordRequest> for ResetPasswordInput {
 
 /// Body of `POST /api/v1/auth/refresh` and `POST /api/v1/auth/sign-out`.
 /// The mutations take `refreshToken` as an argument.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RefreshTokenRequest {
     pub refresh_token: String,
@@ -81,7 +82,7 @@ pub struct RefreshTokenRequest {
 
 /// Body of `POST /api/v1/auth/verify-email`. The mutation takes `token`
 /// as an argument.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, ToSchema)]
 pub struct LinkTokenRequest {
     /// The token from the link in the email.
     pub token: String,
@@ -89,14 +90,14 @@ pub struct LinkTokenRequest {
 
 /// Body of `POST /api/v1/auth/request-password-reset`. The mutation takes
 /// `email` as an argument.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct EmailRequest {
     pub email: String,
 }
 
 /// The tokens of a session, returned by sign-up, sign-in and refresh. The
 /// field names follow OAuth 2.0 token responses, in camelCase.
-#[derive(Clone, Serialize, SimpleObject)]
+#[derive(Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Session")]
 pub struct SessionDto {
@@ -127,7 +128,7 @@ impl From<Session> for SessionDto {
 }
 
 /// A service account: a program that calls the API on its own behalf.
-#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "ServiceAccount")]
 pub struct ServiceAccountDto {
@@ -151,7 +152,7 @@ impl From<ServiceAccountView> for ServiceAccountDto {
 
 /// Body of `POST /api/v1/service-accounts`, input of the
 /// `createServiceAccount` mutation.
-#[derive(Debug, Clone, Deserialize, InputObject)]
+#[derive(Debug, Clone, Deserialize, InputObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "CreateServiceAccountInput")]
 pub struct CreateServiceAccountRequest {
@@ -166,7 +167,7 @@ pub struct CreateServiceAccountRequest {
 
 /// A client secret, as it is known once handed over: when it expires and
 /// was last used. Never the secret, which is not kept.
-#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "ClientSecret")]
 pub struct ClientSecretDto {
@@ -192,7 +193,7 @@ impl From<ClientSecretView> for ClientSecretDto {
 /// A new client secret, with the secret itself: returned this once, since
 /// only its hash is kept.
 // Not `Debug`, so that the secret cannot end up in a log.
-#[derive(Clone, Serialize, SimpleObject)]
+#[derive(Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "NewClientSecret")]
 pub struct NewClientSecretDto {
@@ -220,7 +221,7 @@ impl From<NewClientSecret> for NewClientSecretDto {
 
 /// Body of `POST /api/v1/service-accounts/{id}/secrets` (`{}` for the
 /// defaults), input of the `createClientSecret` mutation.
-#[derive(Debug, Clone, Default, Deserialize, InputObject)]
+#[derive(Debug, Clone, Default, Deserialize, InputObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "CreateClientSecretInput")]
 pub struct CreateClientSecretRequest {

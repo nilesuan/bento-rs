@@ -28,4 +28,5 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
   - `DateTime`, the GraphQL scalar of a `Timestamp`, which writes `+00:00` where REST writes `Z`;
   - `PageDto` and GraphQL connections;
   - `ChangeDto` and `ChangeQuery`, a record of a change and the filters of its list;
+  - their OpenAPI schemas, `DateTime`'s and the `Problem`'s, and `ApiConventions`, which gives every REST operation the optional bearer scheme and its `default` problem response ([ADR 0078](../docs/adr/0078-describe-the-rest-api-with-a-generated-openapi-document.md));
   - the `Costly` guard.
