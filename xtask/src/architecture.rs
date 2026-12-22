@@ -1165,4 +1165,56 @@ mod tests {
         }
         assert_eq!(found.len(), expected.len(), "{found:#?}");
     }
+
+    /// A dependency that a feature turns on, or that one platform alone
+    /// builds, is named in the manifest all the same: the check holds it
+    /// to the list, whether or not anything turns the feature on.
+    #[test]
+    fn the_check_holds_what_a_feature_or_a_platform_brings_to_the_list() {
+        let fixture = crate::Fixture::new();
+        fixture.write(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"modules/users/domain\"]\n",
+        );
+        fixture.write(
+            "modules/users/domain/Cargo.toml",
+            &manifest(
+                "users-domain",
+                "[features]\n\
+                 errors = [\"dep:anyhow\"]\n\
+                 tls = [\"dep:rustls\"]\n\
+                 \n\
+                 [dependencies]\n\
+                 anyhow = { version = \"1\", optional = true }\n\
+                 rustls = { version = \"0.23\", optional = true }\n\
+                 uuid = { version = \"1\", optional = true }\n\
+                 \n\
+                 [target.'cfg(unix)'.dependencies]\n\
+                 dotenvy = \"0.15\"\n",
+            ),
+        );
+        fixture.write("modules/users/domain/src/lib.rs", "");
+
+        let found = check(&fixture.0).expect("the fixture can be read");
+        let refused = |dependency: &str, why: &str| {
+            format!("users-domain (modules/users/domain) depends on {dependency}, which {why}")
+        };
+        let framework = "brings I/O or a framework into an inner layer.";
+        let expected = [
+            refused("anyhow", "is not on INNER_CRATES"),
+            refused("dotenvy", framework),
+            refused("rustls", framework),
+        ];
+        for start in &expected {
+            assert_eq!(
+                found
+                    .iter()
+                    .filter(|message| message.starts_with(start.as_str()))
+                    .count(),
+                1,
+                "{start}\n\n{found:#?}"
+            );
+        }
+        assert_eq!(found.len(), expected.len(), "{found:#?}");
+    }
 }
