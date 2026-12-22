@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use platform::{cache::MemoryCache, database::ReadYourWrites};
 use serde_json::json;
 
-use crate::support::TestApp;
+use crate::{service_accounts, support::TestApp};
 
 /// Windows long enough to outlast any test.
 fn windows() -> ReadYourWrites {
@@ -43,6 +43,35 @@ async fn a_write_over_rest_opens_its_callers_window_and_a_read_does_not() {
     assert!(
         !windows.must_read_writer(grace.uuid()).await,
         "and no one else's"
+    );
+}
+
+#[tokio::test]
+async fn a_service_accounts_write_opens_its_own_window() {
+    let windows = windows();
+    let app = TestApp::with_read_your_writes(windows.clone()).await;
+    let admin = app.admin("admin@example.com").await;
+    let account = service_accounts::create(&app, &admin, "billing-worker").await;
+    // Buying a token is anonymous: its caller is not signed in until it
+    // answers.
+    let worker = service_accounts::signed_in(&app, &account.id, &account.client_secret).await;
+    assert!(
+        !windows.must_read_writer(worker.uuid()).await,
+        "not before it writes"
+    );
+
+    // It rotates its own secrets, as the `service` role lets it.
+    let rotated = app
+        .post_as(
+            &worker,
+            &format!("/api/v1/service-accounts/{}/secrets", account.id),
+            json!({}),
+        )
+        .await;
+    assert_eq!(rotated.status, StatusCode::CREATED, "{rotated:?}");
+    assert!(
+        windows.must_read_writer(worker.uuid()).await,
+        "the write opens the window under the service account's own id"
     );
 }
 

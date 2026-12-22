@@ -296,6 +296,50 @@ mod postgres {
 
     #[test]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    fn the_operations_batched_with_a_mutation_read_from_the_writer() {
+        let admin_url = admin_url();
+        let writer = Database::create("ryw_batch_writer", &admin_url);
+        let replica = Database::create("ryw_batch_replica", &admin_url);
+        run(async {
+            let app = TestApp::start(&writer, Some(&replica), None).await;
+            let ada = app.sign_up("ada@example.com").await;
+            let grace = app.admin("grace@example.com").await;
+            let order = app.place_order(&ada).await;
+            assert_eq!(
+                app.listed(&grace, &ada).await,
+                Vec::<String>::new(),
+                "Grace has written nothing, so her lists read the replica"
+            );
+
+            // Grace places an order, and in the same batch lists Ada's,
+            // placed before it. The operations of a batch run at once, so
+            // the list may not see Grace's own order, but it reads the
+            // writer, which holds Ada's.
+            let batch = json!([
+                { "query": "mutation { placeOrder(input: { totalCents: 700 }) { id } }" },
+                {
+                    "query": "query($customer: UUID) { orders(customerId: $customer) { nodes { id } } }",
+                    "variables": { "customer": ada.id },
+                },
+            ]);
+            let (status, answers) = app
+                .send(Method::POST, "/graphql", Some(&grace), Some(batch))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{answers}");
+            assert!(
+                answers[0]["errors"].is_null() && answers[1]["errors"].is_null(),
+                "{answers}"
+            );
+            assert_eq!(
+                answers[1]["data"]["orders"]["nodes"],
+                json!([{ "id": order }]),
+                "an operation batched with a mutation reads the writer"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     fn with_the_window_at_zero_a_caller_misses_their_own_write_on_the_replica() {
         let admin_url = admin_url();
         let writer = Database::create("ryw_off_writer", &admin_url);
