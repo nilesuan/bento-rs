@@ -1062,7 +1062,10 @@ struct Statement {
 /// quoted strings, where a `;` ends nothing. In a body in SQL's own form,
 /// `BEGIN ATOMIC … END`, a `;` ends one of the body's statements: Postgres
 /// reads the body as part of the statement that creates the function or
-/// procedure.
+/// procedure. In parentheses, as psql reads them, a `;` ends nothing either:
+/// it separates a rule's actions, `DO ALSO (…; …)`, which Postgres reads as
+/// part of the `CREATE RULE`. A `)` that closes no `(` is ignored, as psql
+/// ignores it, so that it hides no statement after it.
 fn statements(sql: &str) -> Vec<Statement> {
     let chars: Vec<char> = sql.chars().collect();
     let mut statements = Vec::new();
@@ -1070,6 +1073,8 @@ fn statements(sql: &str) -> Vec<Statement> {
     let mut literals: Vec<String> = Vec::new();
     let mut word = String::new();
     let mut body = Body::default();
+    // The parentheses open where the splitter reads.
+    let mut depth = 0usize;
     let mut safe = None;
     let mut first_line = None;
     let mut line = 1;
@@ -1184,8 +1189,9 @@ fn statements(sql: &str) -> Vec<Statement> {
             literals.push(literal);
         } else if c == ';' {
             end_word(&mut word, &mut tokens, &mut body);
-            if body.open > 0 {
-                // It ends one of the body's statements.
+            if body.open > 0 || depth > 0 {
+                // It ends one of the body's statements, or one of a rule's
+                // actions.
                 tokens.push(";".to_owned());
             } else {
                 if let Some(first) = first_line.take() {
@@ -1217,6 +1223,11 @@ fn statements(sql: &str) -> Vec<Statement> {
         } else {
             end_word(&mut word, &mut tokens, &mut body);
             first_line.get_or_insert(line);
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
             tokens.push(c.to_string());
             at += 1;
         }
@@ -2031,6 +2042,77 @@ mod tests {
     #[test]
     fn a_begin_atomic_body_is_one_statement_without_a_transaction() {
         passes(&format!("-- no-transaction\n{FORGET}"));
+    }
+
+    /// A rule whose actions are a list in parentheses, separated by `;`.
+    /// Postgres 16 accepts it, sent as one message, as sqlx sends a
+    /// migration, and psql sends it as one statement.
+    const ARCHIVE: &str = "CREATE RULE users_forget AS ON DELETE TO users.users DO ALSO (\n  \
+                           INSERT INTO users.archive (id, email) VALUES (OLD.id, OLD.email);\n  \
+                           DELETE FROM users.ranges WHERE id = OLD.id\n\
+                           );";
+
+    /// A `;` in parentheses ends one of the rule's actions, not the
+    /// statement: the `DELETE` runs when a user is deleted, never in the
+    /// migration, so it is no backfill. The rule locks `users.users`, so the
+    /// migration sets a lock timeout first.
+    #[test]
+    fn a_semicolon_in_parentheses_ends_no_statement() {
+        passes(&format!("SET LOCAL lock_timeout = '5s';\n{ARCHIVE}"));
+        assert_eq!(statements(ARCHIVE).len(), 1);
+        // The statement after the parentheses is read on its own.
+        let found = findings(&format!("{ARCHIVE}\nDELETE FROM users.ranges;"));
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(
+            found[0].starts_with("5: `DELETE` of `users.ranges`"),
+            "{found:#?}"
+        );
+    }
+
+    /// So a `-- no-transaction` migration that creates such a rule holds one
+    /// statement.
+    #[test]
+    fn a_rule_is_one_statement_without_a_transaction() {
+        let found = findings(&format!("-- no-transaction\n{ARCHIVE}"));
+        assert!(
+            !found
+                .iter()
+                .any(|finding| finding.contains("holds one statement")),
+            "{found:#?}"
+        );
+    }
+
+    /// A `)` that closes no `(` is ignored, as psql ignores it: the next
+    /// `;` still ends the statement, which Postgres refuses, and the
+    /// statement after it is read, and checked, on its own.
+    #[test]
+    fn a_parenthesis_that_closes_none_hides_no_statement() {
+        for sql in [
+            "SELECT 1);\nDELETE FROM users.ranges;",
+            "CREATE RULE users_forget AS ON DELETE TO users.users DO ALSO (\n  \
+             DELETE FROM users.archive WHERE id = OLD.id));\nDELETE FROM users.ranges;",
+        ] {
+            assert_eq!(statements(sql).len(), 2, "{sql}");
+            fails(sql, "`DELETE` of `users.ranges`");
+            fails(&format!("-- no-transaction\n{sql}"), "holds one statement");
+        }
+    }
+
+    /// Nor does a parenthesis in a string, a quoted name, a comment or a
+    /// body in dollar quotes count: the splitter skips them.
+    #[test]
+    fn a_parenthesis_in_text_opens_nothing() {
+        for sql in [
+            "SELECT '(';\nDELETE FROM users.ranges;",
+            "SELECT E'\\'(';\nDELETE FROM users.ranges;",
+            "SELECT 1 AS \"(\";\nDELETE FROM users.ranges;",
+            "SELECT 1 /* ( /* ( */ */;\nDELETE FROM users.ranges;",
+            "SELECT 1 -- (\n;\nDELETE FROM users.ranges;",
+            "SELECT $q$($q$;\nDELETE FROM users.ranges;",
+        ] {
+            assert_eq!(statements(sql).len(), 2, "{sql}");
+            fails(sql, "`DELETE` of `users.ranges`");
+        }
     }
 
     #[test]
