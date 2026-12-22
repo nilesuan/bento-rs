@@ -25,20 +25,26 @@
 //! lines at a line feed, which may follow a carriage return, and refuses a file
 //! that holds any other line break of YAML: a carriage return that no line feed
 //! follows, or U+0085, U+2028 or U+2029, which YAML 1.1 reads as line breaks.
-//! It skips the value of every other key, so the text of a block scalar, such
-//! as a `run: |` script, and a key called `uses` in a step's `with:`, are never
-//! taken for a reference. Where a job or a step may be, it refuses what it does
-//! not read, such as flow style, `- {uses: …}`, rather than guess. A job or a
-//! step written as an alias, `*name`, passes when the node that the last
-//! `&name` before it marks is one that the check read, and holds no `uses:`.
-//! The lines of a block scalar that is the value of a key the check reads, such
-//! as a `run: |` script, hold no anchor. On the line of such a key, an anchor
-//! is only where YAML reads one, in a node's properties before the key or the
-//! value, unless the line may hold more than a key and a scalar, as flow style
-//! outside quotes may. On that line then, and on every other line, any `&name`
-//! where a node may start is taken for one, in flow style right after a colon
-//! too, as in `{"a":&name …}`, so that an alias that may reuse what the check
-//! does not read is refused.
+//! It skips the value of every other key, the lines below it that are indented
+//! further, so the text of a block scalar, such as a `run: |` script, and a key
+//! called `uses` in a step's `with:`, are never taken for a reference. Some
+//! YAML readers, libyaml's family among them, read the lines of a value in flow
+//! style, `[…]` or `{…}`, or in quotes, at any indentation, so the check
+//! refuses a line that goes on such a value and is not indented further than
+//! its key, and a line where YAML readers differ on what such a value holds, as
+//! they differ on whether a plain scalar in flow style ends at a `:` or a `?`.
+//! Where a job or a step may be, it refuses what it does not read, such as flow
+//! style, `- {uses: …}`, rather than guess. A job or a step written as an
+//! alias, `*name`, passes when the node that the last `&name` before it marks
+//! is one that the check read, and holds no `uses:`. The lines of a block
+//! scalar that is the value of a key the check reads, such as a `run: |`
+//! script, hold no anchor. On the line of such a key, an anchor is only where
+//! YAML reads one, in a node's properties before the key or the value, unless
+//! the line may hold more than a key and a scalar, as flow style outside quotes
+//! may. On that line then, and on every other line, any `&name` where a node
+//! may start is taken for one, right after a colon too, as in `{"a":&name …}`,
+//! and so is any that a YAML reader reads in a value in flow style, so that an
+//! alias that may reuse what the check does not read is refused.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -134,11 +140,16 @@ fn not_a_file(name: &str, link: bool) -> String {
 pub fn problems(path: &str, text: &str) -> Vec<String> {
     // A byte order mark may start the file.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    // Where the check would not break the lines where YAML does, it reports
-    // only that: what it would find in them could be wrong.
+    // Where the check would not break the lines where YAML does, or would
+    // read as a key or a step a line that YAML reads as part of a value, it
+    // reports only that: what it would find past it could be wrong.
     let mut found = line_breaks(text);
+    let raw: Vec<&str> = text.lines().collect();
+    let mut flowing = Vec::new();
     if found.is_empty() {
-        let raw: Vec<&str> = text.lines().collect();
+        found = flow_values(&raw, &mut flowing);
+    }
+    if found.is_empty() {
         let mut reader = Reader {
             lines: significant(&raw),
             at: 0,
@@ -147,6 +158,7 @@ pub fn problems(path: &str, text: &str) -> Vec<String> {
             aliases: Vec::new(),
             known: HashMap::new(),
             scalars: HashSet::new(),
+            flowing,
         };
         reader.workflow();
         reader.check_aliases(&raw);
@@ -196,6 +208,378 @@ fn line_breaks(text: &str) -> Vec<(usize, String)> {
         }
     }
     found
+}
+
+/// Each line that goes on a value in flow style, `[…]` or `{…}`, or in
+/// quotes, from a line above, and is not indented further than the value's
+/// key there, or, where no key holds the value, than the `-`, `?` or `:`
+/// before it, or that line; or, where YAML readers differ on what such a
+/// value holds on a line, that line. Some YAML readers, libyaml's family
+/// among them, read such a value's lines at any indentation, where the
+/// check reads the lines below a key that are indented further as its
+/// value, and the others as keys and items. Each line indented further than
+/// the key is one that the check skips with it.
+///
+/// It reads each line as far as it must to find where such a value starts
+/// and ends: in block style, after a key, `- `, `? `, `: ` and a node's
+/// properties. The lines of a block scalar, and those of a plain scalar
+/// that go on, are text: those indented further than its key or its item.
+/// It adds to `anchors` each anchor that a YAML reader reads in a value in
+/// flow style: the number of its line, and its name.
+fn flow_values<'a>(raw: &[&'a str], anchors: &mut Vec<(usize, &'a str)>) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    let mut between = Between::Block;
+    for (index, &line) in raw.iter().enumerate() {
+        let number = index + 1;
+        let bytes = line.as_bytes();
+        let indent = bytes.iter().take_while(|&&byte| byte == b' ').count();
+        let blank = bytes.iter().all(|&byte| is_blank(byte));
+        // Where each anchor's name starts and ends on the line.
+        let mut marks = Vec::new();
+        let read = 'line: {
+            let from = match &mut between {
+                Between::Text(parent) if blank || indent > *parent => break 'line Ok(()),
+                Between::Flow(flow) => {
+                    if !blank && indent <= flow.column && !flow.refused {
+                        flow.refused = true;
+                        found.push((number, flow.problem()));
+                    }
+                    match flow.read(bytes, 0, &mut marks) {
+                        Ok(Some(end)) => end,
+                        Ok(None) => break 'line Ok(()),
+                        Err(problem) => break 'line Err(problem),
+                    }
+                }
+                _ if blank => break 'line Ok(()),
+                _ => 0,
+            };
+            block_line(bytes, number, indent, from, &mut marks).map(|next| between = next)
+        };
+        anchors.extend(
+            marks
+                .into_iter()
+                .map(|(start, end)| (number, &line[start..end])),
+        );
+        if let Err(problem) = read {
+            found.push((number, problem));
+            return found;
+        }
+    }
+    found
+}
+
+/// What YAML reads on the lines that follow a line, as far as
+/// `flow_values` needs it.
+enum Between {
+    /// A node or a key, in block style.
+    Block,
+    /// Text, on the lines indented further than this column and blank
+    /// lines: those of a block scalar, or of a plain scalar that goes on.
+    Text(usize),
+    /// More of a value in flow style or in quotes.
+    Flow(Flow),
+}
+
+/// Reads `bytes`, a line indented by `indent` and numbered `number`, from
+/// `at`, where YAML reads block style, and says what YAML reads on the lines
+/// that follow; or, where YAML readers differ on what a value in flow style
+/// on it holds, what to say of it. Adds to `marks` where the name of each
+/// anchor that a YAML reader reads in such a value starts and ends.
+fn block_line(
+    bytes: &[u8],
+    number: usize,
+    indent: usize,
+    mut at: usize,
+    marks: &mut Vec<(usize, usize)>,
+) -> Result<Between, String> {
+    // The column that a block or a plain scalar's lines are indented
+    // further than, and that of the key that holds the value, if any.
+    let mut parent = indent;
+    let mut key = None;
+    loop {
+        // The start or the end of a document.
+        if at == 0
+            && (bytes.starts_with(b"---") || bytes.starts_with(b"..."))
+            && bytes.get(3).is_none_or(|&b| is_blank(b))
+        {
+            at = 3;
+        }
+        at = skip_blanks(bytes, at);
+        let Some(&first) = bytes.get(at) else {
+            return Ok(Between::Block);
+        };
+        // An item, an explicit key or its value.
+        if matches!(first, b'-' | b'?' | b':') && bytes.get(at + 1).is_none_or(|&b| is_blank(b)) {
+            parent = at;
+            at += 1;
+            continue;
+        }
+        let start = at;
+        // A node's properties: its anchor and its tag.
+        while matches!(bytes.get(at), Some(b'&' | b'!')) {
+            at = skip_blanks(bytes, token_end(bytes, at));
+        }
+        let end = match bytes.get(at) {
+            None | Some(b'#') => return Ok(Between::Block),
+            Some(b'|' | b'>') => return Ok(Between::Text(parent)),
+            Some(b'*') => token_end(bytes, at),
+            Some(&opening @ (b'"' | b'\'' | b'[' | b'{')) => {
+                let holder = match key {
+                    Some(_) => "its key there".to_owned(),
+                    None if parent == indent => format!("line {number}"),
+                    None => format!("the `{}` before it there", char::from(bytes[parent])),
+                };
+                let mut flow = Flow {
+                    line: number,
+                    column: parent,
+                    holder,
+                    collection: matches!(opening, b'[' | b'{'),
+                    readings: [
+                        Reading::default(),
+                        Reading {
+                            loose: true,
+                            ..Reading::default()
+                        },
+                    ],
+                    refused: false,
+                };
+                match flow.read(bytes, at, marks)? {
+                    Some(end) => end,
+                    None => return Ok(Between::Flow(flow)),
+                }
+            }
+            // A plain scalar: a key, if `: ` follows it on its line.
+            Some(_) => {
+                let mut end = at;
+                loop {
+                    match bytes.get(end) {
+                        None => return Ok(Between::Text(parent)),
+                        Some(b':') if bytes.get(end + 1).is_none_or(|&b| is_blank(b)) => break end,
+                        Some(b'#') if is_blank(bytes[end - 1]) => return Ok(Between::Block),
+                        Some(_) => end += 1,
+                    }
+                }
+            }
+        };
+        // After a node, the colon of a key, or nothing that the check needs.
+        let after = skip_blanks(bytes, end);
+        if bytes.get(after) != Some(&b':') || !bytes.get(after + 1).is_none_or(|&b| is_blank(b)) {
+            return Ok(Between::Block);
+        }
+        key = Some(start);
+        parent = start;
+        at = after + 1;
+    }
+}
+
+/// A value in flow style, `[…]` or `{…}`, or in quotes, that goes on over
+/// lines.
+struct Flow {
+    /// The line where it starts.
+    line: usize,
+    /// The column that each line it goes on to is indented further than:
+    /// that of its key, or else of the `-`, `?` or `:` before it, or else
+    /// its first line's indentation.
+    column: usize,
+    /// What is at that column, as the message says it.
+    holder: String,
+    /// Whether it is in flow style, rather than a scalar in quotes.
+    collection: bool,
+    /// It as two YAML readers read it: one that ends a plain scalar in flow
+    /// style at a `:` or a `?` only where YAML 1.2 says, and one that ends
+    /// it at any, as earlier versions of libyaml do. Other readers end it
+    /// at some of them, as PyYAML does at any `?`: where the two agree on
+    /// where each scalar in quotes and each comment starts, and where the
+    /// value ends, so do those.
+    readings: [Reading; 2],
+    /// Whether a line it goes on to was refused.
+    refused: bool,
+}
+
+impl Flow {
+    /// Reads `bytes`, a line, from `at`: where the value ends on it, if it
+    /// does, after adding to `marks` where the name of each anchor that a
+    /// YAML reader reads on it starts and ends; or, where YAML readers differ
+    /// on where on the line a scalar in quotes or a comment starts, or the
+    /// value ends, what to say of it.
+    fn read(
+        &mut self,
+        bytes: &[u8],
+        at: usize,
+        marks: &mut Vec<(usize, usize)>,
+    ) -> Result<Option<usize>, String> {
+        let [strict, loose] = &mut self.readings;
+        let end = strict.read(bytes, at);
+        if loose.read(bytes, at) == end && strict.starts == loose.starts {
+            marks.extend(strict.anchors.iter().chain(&loose.anchors));
+            return Ok(end);
+        }
+        Err(format!(
+            "the check cannot read this line: YAML readers differ on what it holds of the value \
+             in flow style, in braces or brackets, that starts on line {}, as some end a plain \
+             scalar in flow style at a `:` or a `?` that others read as part of it. Write each \
+             such scalar of that value in quotes (ADR 0075).",
+            self.line
+        ))
+    }
+
+    /// What to say of a line that the value goes on to, which is not
+    /// indented further than `column`.
+    fn problem(&self) -> String {
+        let start = self.line;
+        let what = if self.collection {
+            "a value in flow style, in braces or brackets,"
+        } else {
+            "a value in quotes,"
+        };
+        let holder = &self.holder;
+        format!(
+            "the check cannot read this line: it is part of {what} that starts on line {start}, \
+             and some YAML readers, libyaml's family among them, read such a value's lines at \
+             any indentation, though the check reads each line by its indentation. Write the \
+             value on one line, or indent each of its lines below line {start} further than \
+             {holder} (ADR 0075)."
+        )
+    }
+}
+
+/// How far a reading of a value in flow style, or in quotes, has got.
+#[derive(Default)]
+struct Reading {
+    /// Whether a plain scalar in flow style ends at any `:` or `?`, which
+    /// then starts a key or a value, rather than only where YAML 1.2 says:
+    /// at a `:` that white space or a flow indicator follows. Where a node
+    /// may start, YAML 1.2 reads `:` and `?` as such only when they are not
+    /// the first character of a plain scalar: when white space or a flow
+    /// indicator follows them, or, for a `:`, a node in quotes or brackets
+    /// comes before it.
+    loose: bool,
+    /// The brackets open, `[` and `{`.
+    brackets: Vec<u8>,
+    /// The quote open, `"` or `'`.
+    quote: Option<u8>,
+    /// Whether a plain scalar goes on.
+    plain: bool,
+    /// Whether the last node was in quotes or brackets, after which, as
+    /// JSON writes it, a colon may come right before the value.
+    json: bool,
+    /// Where, on the line it read last, each scalar in quotes and each
+    /// comment starts.
+    starts: Vec<usize>,
+    /// Where, on the line it read last, the name of each anchor starts and
+    /// ends.
+    anchors: Vec<(usize, usize)>,
+}
+
+impl Reading {
+    /// Reads `bytes`, a line, from `at`, and returns where the value ends,
+    /// if it does on this line.
+    fn read(&mut self, bytes: &[u8], mut at: usize) -> Option<usize> {
+        self.starts.clear();
+        self.anchors.clear();
+        while let Some(&byte) = bytes.get(at) {
+            at += 1;
+            let next = bytes.get(at).copied();
+            if let Some(quote) = self.quote {
+                if byte == b'\\' && quote == b'"' {
+                    // An escape.
+                    at += 1;
+                } else if byte == quote && quote == b'\'' && next == Some(b'\'') {
+                    // `''` is a quote, in single quotes.
+                    at += 1;
+                } else if byte == quote {
+                    self.quote = None;
+                    self.json = true;
+                    if self.brackets.is_empty() {
+                        return Some(at);
+                    }
+                }
+                continue;
+            }
+            // Where a value may start, `:` and `?` are indicators unless a
+            // character of a plain scalar follows them.
+            let indicates = next.is_none_or(|next| is_blank(next) || is_flow_indicator(next));
+            if self.plain {
+                let ends = match byte {
+                    b':' => self.loose || indicates,
+                    b'?' => self.loose,
+                    b'#' => at == 1 || is_blank(bytes[at - 2]),
+                    _ => is_flow_indicator(byte),
+                };
+                if !ends {
+                    continue;
+                }
+                self.plain = false;
+            }
+            let json = std::mem::take(&mut self.json);
+            match byte {
+                b' ' | b'\t' => self.json = json,
+                // A comment, which libyaml reads after any token.
+                b'#' => {
+                    self.starts.push(at - 1);
+                    return None;
+                }
+                b'[' | b'{' => self.brackets.push(byte),
+                b']' | b'}' => {
+                    self.brackets.pop();
+                    self.json = true;
+                    if self.brackets.is_empty() {
+                        return Some(at);
+                    }
+                }
+                b'"' | b'\'' => {
+                    self.quote = Some(byte);
+                    self.starts.push(at - 1);
+                }
+                b':' if self.loose || indicates || json => {}
+                b'?' if self.loose || indicates => {}
+                b',' => {}
+                // An anchor, a tag or an alias, up to white space or a flow
+                // indicator.
+                b'&' | b'!' | b'*' => {
+                    let name = at;
+                    while bytes
+                        .get(at)
+                        .is_some_and(|&b| !is_blank(b) && !is_flow_indicator(b))
+                    {
+                        at += 1;
+                    }
+                    if byte == b'&' && at > name {
+                        self.anchors.push((name, at));
+                    }
+                }
+                _ => self.plain = true,
+            }
+        }
+        // A comment, or the end of the line, ends no quote, bracket or plain
+        // scalar in flow style.
+        None
+    }
+}
+
+fn is_blank(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t')
+}
+
+fn is_flow_indicator(byte: u8) -> bool {
+    matches!(byte, b',' | b'[' | b']' | b'{' | b'}')
+}
+
+/// Where the blanks that `bytes` holds from `at` end.
+fn skip_blanks(bytes: &[u8], mut at: usize) -> usize {
+    while bytes.get(at).is_some_and(|&byte| is_blank(byte)) {
+        at += 1;
+    }
+    at
+}
+
+/// Where the token that starts at `at` in `bytes`, in block style, ends: at
+/// white space, or the end of the line.
+fn token_end(bytes: &[u8], mut at: usize) -> usize {
+    while bytes.get(at).is_some_and(|&byte| !is_blank(byte)) {
+        at += 1;
+    }
+    at
 }
 
 /// A line that holds more than a comment.
@@ -290,6 +674,9 @@ struct Reader<'a> {
     /// key the check read, such as a `run: |` script: text, whatever they
     /// hold.
     scalars: HashSet<usize>,
+    /// Each anchor that a YAML reader reads in a value in flow style: the
+    /// number of its line, and its name (`flow_values`).
+    flowing: Vec<(usize, &'a str)>,
 }
 
 impl<'a> Reader<'a> {
@@ -584,13 +971,21 @@ impl<'a> Reader<'a> {
     }
 
     /// Whether line `number` of `raw`, the file's lines, may hold an anchor
-    /// called `name`. The lines of a block scalar that is the value of a key
-    /// the check read hold none. On a line whose anchors the check knows
-    /// (`anchors_on`), one may be only in a node's properties. Any other
-    /// line may hold one wherever `&` may start a node (`anchors_in`): the
-    /// check does not know what YAML reads there, and the alias is refused
-    /// unless the anchor is one that the check read.
+    /// called `name`. It does where a YAML reader reads one in a value in
+    /// flow style (`flow_values`). The lines of a block scalar that is the
+    /// value of a key the check read hold no other. On a line whose anchors
+    /// the check knows (`anchors_on`), one may be only in a node's
+    /// properties. Any other line may hold one wherever `&` may start a node
+    /// (`anchors_in`): the check does not know what YAML reads there, and the
+    /// alias is refused unless the anchor is one that the check read.
     fn may_mark(&self, raw: &[&str], number: usize, name: &str) -> bool {
+        if self
+            .flowing
+            .iter()
+            .any(|&(line, anchor)| line == number && anchor == name)
+        {
+            return true;
+        }
         if self.scalars.contains(&number) {
             return false;
         }
@@ -859,10 +1254,9 @@ fn uncommented(line: &str) -> &str {
             Some(open) if character == open => quote = None,
             Some(_) => {}
             None if character == '#' && previous.is_whitespace() => return &line[..at],
-            // A quote opens a string only where a value starts, which in
-            // flow style may be right after a colon: `{"a":"b # c"}`.
+            // A quote opens a string only where a value starts.
             None if matches!(character, '"' | '\'')
-                && (previous.is_whitespace() || matches!(previous, '[' | '{' | ',' | ':')) =>
+                && (previous.is_whitespace() || matches!(previous, '[' | '{' | ',')) =>
             {
                 quote = Some(character);
             }
@@ -1577,10 +1971,11 @@ jobs:
             );
         }
 
-        // A flow collection may go on over the lines below, at any
-        // indentation for some YAML readers, which take `&lint`, after a
-        // comma, for an anchor. The check reads that line as a key, `B`, and
-        // a value in plain text, but holds such a value's `&lint` an anchor.
+        // A flow collection may go on over the lines below, where YAML takes
+        // `&lint`, after a comma, for an anchor. The check skips those lines
+        // with the key, `env`, and holds such an `&lint` an anchor. (A line
+        // that it goes on to at the key's column is refused: see
+        // `a_value_in_flow_style_or_in_quotes_goes_on_only_to_lines_indented_further`.)
         let flow = "\
 jobs:
   lint:
@@ -1588,7 +1983,7 @@ jobs:
       - &lint
         run: echo
     env: { A: a,
-    B: b, C: &lint {uses: actions/checkout@v7.0.1} }
+      B: b, C: &lint {uses: actions/checkout@v7.0.1} }
   again:
     steps:
       - *lint
@@ -1699,6 +2094,170 @@ jobs:
             crlf.starts_with(".github/workflows/ci.yml:6: `uses: actions/checkout@v7.0.1` names"),
             "{crlf}"
         );
+    }
+
+    /// Some YAML readers, libyaml's family among them, read the lines of a
+    /// value in flow style, or in quotes, at any indentation, where the check
+    /// reads each line by its indentation. So each line below the first of
+    /// such a value is indented further than its key, and otherwise the
+    /// check refuses the line, rather than read it as a key or a step.
+    #[test]
+    fn a_value_in_flow_style_or_in_quotes_goes_on_only_to_lines_indented_further() {
+        let flow = "a value in flow style, in braces or brackets,";
+        let quotes = "a value in quotes,";
+        let key = "its key there";
+        for (value, line, what, start, holder) in [
+            // At a job's keys, at the steps' items and at the step's keys.
+            ("with: { a: b,\n    c: d }", 6, flow, 5, key),
+            ("with: { a: b,\n      c: d }", 6, flow, 5, key),
+            ("with: [a,\n        b]", 6, flow, 5, key),
+            ("with:\n          a: [x,\n    b: c]", 7, flow, 6, key),
+            ("env:\n          A: \"a\n    b: c\"", 7, quotes, 6, key),
+            ("name: 'a\n    b: c'", 6, quotes, 5, key),
+            ("name: \"a\n        uses: ./b\"", 6, quotes, 5, key),
+            // A quote in a value in flow style, and a value below its key.
+            ("with: {a: \"b\n    c\"}", 6, flow, 5, key),
+            ("with:\n          [a,\n          b]", 7, flow, 6, "line 6"),
+            (
+                "with:\n          - - [a,\n           b]",
+                7,
+                flow,
+                6,
+                "the `-` before it there",
+            ),
+        ] {
+            let workflow = format!(
+                "jobs:\n  build:\n    steps:\n      - run: echo\n        {value}\n      - uses: \
+                 docker://alpine:3.20\n"
+            );
+            assert_eq!(
+                one(problems(PATH, &workflow)),
+                format!(
+                    ".github/workflows/ci.yml:{line}: the check cannot read this line: it is part \
+                     of {what} that starts on line {start}, and some YAML readers, libyaml's \
+                     family among them, read such a value's lines at any indentation, though the \
+                     check reads each line by its indentation. Write the value on one line, or \
+                     indent each of its lines below line {start} further than {holder} (ADR \
+                     0075)."
+                ),
+                "{workflow}"
+            );
+        }
+
+        // At a job's keys, where the check would read `B` as a key, and the
+        // line of `&lint` as one whose anchors it knows.
+        let at_the_keys = "\
+jobs:
+  lint:
+    steps:
+      - &lint
+        run: echo
+    env: { A: a,
+    B: b, C: &lint {uses: actions/checkout@v7.0.1} }
+  again:
+    steps:
+      - *lint
+";
+        assert_eq!(
+            one(problems(PATH, at_the_keys)),
+            ".github/workflows/ci.yml:7: the check cannot read this line: it is part of a value in \
+             flow style, in braces or brackets, that starts on line 6, and some YAML readers, \
+             libyaml's family among them, read such a value's lines at any indentation, though \
+             the check reads each line by its indentation. Write the value on one line, or indent \
+             each of its lines below line 6 further than its key there (ADR 0075)."
+        );
+
+        // Indented further than its key, such a value is read as YAML reads
+        // it, and so is the step after it, whose tag is refused. What looks
+        // like flow style or quotes in a plain or a block scalar is text.
+        let further = "\
+jobs:
+  build:
+    steps:
+      - run: echo
+        with: { a: b,
+          c: [d,
+         e] }
+        env:
+          A: \"a
+            b: c\"
+          B: 'a
+           ''b'''
+      - name: 'Lint, \"a
+          [x'
+        if: a
+          [b
+        run: |
+          {
+          \"c
+      - uses: docker://alpine:3.20
+";
+        let problem = one(problems(PATH, further));
+        assert!(
+            problem.starts_with(".github/workflows/ci.yml:20: `uses: docker://alpine:3.20` names"),
+            "{problem}"
+        );
+    }
+
+    /// YAML readers differ on where a plain scalar in flow style ends: some
+    /// end it at any `:` or `?`, and others only where YAML 1.2 says, at a
+    /// `:` that white space or a flow indicator follows. Where that changes
+    /// where a scalar in quotes or a comment starts, or where the value
+    /// ends, they read different keys, values and anchors, and the check
+    /// refuses the line. Where it changes nothing, the check reads on.
+    #[test]
+    fn a_value_in_flow_style_that_yaml_readers_read_differently_is_refused() {
+        for (value, line, start) in [
+            // In quotes, or a plain scalar, after the colon.
+            ("with: {a:\"b, c: d\", e: f}", 5, 5),
+            ("with: {a:'b # c', d: e,\n          f: g}", 5, 5),
+            // In quotes, or a plain scalar, after the question mark.
+            ("with: {a?\"b\", c: d}", 5, 5),
+            // A comment, or a plain scalar, after the colon.
+            ("with: [a:#b, c]", 5, 5),
+            // At the start of a node.
+            ("with: [a, :\"b, c\"]", 5, 5),
+            // On a line that the value goes on to.
+            ("with: {a: b,\n          c:'d # e', f: g}", 6, 5),
+        ] {
+            let workflow = format!(
+                "jobs:\n  build:\n    steps:\n      - run: echo\n        {value}\n      - uses: \
+                 actions/checkout@v7.0.1\n"
+            );
+            assert_eq!(
+                one(problems(PATH, &workflow)),
+                format!(
+                    ".github/workflows/ci.yml:{line}: the check cannot read this line: YAML \
+                     readers differ on what it holds of the value in flow style, in braces or \
+                     brackets, that starts on line {start}, as some end a plain scalar in flow \
+                     style at a `:` or a `?` that others read as part of it. Write each such \
+                     scalar of that value in quotes (ADR 0075)."
+                ),
+                "{workflow}"
+            );
+        }
+
+        // Where the readers agree, the check reads on, and refuses the tag
+        // of the step after the value.
+        for value in [
+            "with: {url: http://example.com/a?b=c#d, e: f}",
+            "with: {\"a\":\"b # c\", 'd':'e', f: [g]}",
+            "with: {a: \"b:c\", d: 'e?f', g: h:i}",
+            "with: {a: b,\n          c: d}",
+        ] {
+            let workflow = format!(
+                "jobs:\n  build:\n    steps:\n      - run: echo\n        {value}\n      - uses: \
+                 actions/checkout@v7.0.1\n"
+            );
+            let problem = one(problems(PATH, &workflow));
+            let line = 6 + value.matches('\n').count();
+            assert!(
+                problem.starts_with(&format!(
+                    ".github/workflows/ci.yml:{line}: `uses: actions/checkout@v7.0.1` names"
+                )),
+                "{workflow}\n{problem}"
+            );
+        }
     }
 
     /// What no `uses:` names is left to review (ADR 0075, ADR 0081): the
