@@ -77,7 +77,7 @@ The maintainer decided on 2026-12-05 to fix KI-02, KI-03, KI-05 and KI-13 to KI-
 ### KI-02, no rate limiting
 
 - **Consequence and affected scope:** password guessing, and email sent in bulk, for any project that exposes the API without a limit in front of it.
-- **Evidence and uncertainty:** the "not included" list. Whether projects will put a gateway in front is unknown ([ASM-07](assumptions.md)).
+- **Evidence and uncertainty:** the "not included" list, until #213. Whether projects will set the limits on requests, or put a gateway in front, is unknown ([ASM-07](assumptions.md)).
 - **Options considered:**
   - build rate limiting into the template;
   - document it as each project's job;
