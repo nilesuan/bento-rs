@@ -68,6 +68,8 @@ See [Configuration](../architecture.md#configuration) for every variable.
 
 Push the initial changes before enabling the default branch ruleset in step 7.
 
+If you removed `files` or `orders`, declare each route that went with it in `server/openapi-breaking.md` before you push. The push runs the REST compatibility job, which compares your `server/openapi.json` with the template's and fails on each break that the file does not declare ([ADR 0090](../adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)). The job's command in [`.github/AGENTS.md`](../../.github/AGENTS.md#commands) lists them. Add a line for each, as the file says: the date in UTC, the method and the path, oasdiff's text, and why no client can fail, such as `- 2026-12-22: GET /api/v1/files API path removed without deprecation. No client used it: the module was removed before the first release.`
+
 ```sh
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
