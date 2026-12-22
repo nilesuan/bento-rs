@@ -404,7 +404,8 @@ A new module that keeps users' data adds an eraser ([add a module](guides/add-a-
 
 - `src/modules.rs` builds every use case with concrete adapters: `Modules::postgres(resources, email, blobs, job_queue, settings, clock)` in production, where `resources` holds each module's database and cache, and `Modules::in_memory(email, clock)` for tests and demos (`Modules::in_memory_with(settings, email, blobs, clock)` for other settings, such as an identity provider's, or a blob store a test reads). `Settings::authentication` says who keeps the accounts: this server, which signs its own tokens, or an identity provider, whose keys `OidcTokens` fetches before the modules start. Both install the built-in roles and policies. `catalog()` collects what each module can be asked (`MODULE_ACCESS`), `feature_catalog()` every feature the modules declare (`FEATURES`), `job_catalog()` every kind of job (`JOBS`), with each module's `job_handlers()`, `wire` the modules' `UserEraser`s, in the order they run, and `migrations()` lists every module by name, with its migrations.
 - `src/bridges/` answers one module's ports with another module's contracts, one file per module whose ports it answers.
-- `src/app.rs` mounts each module's REST router, `/graphql` and the health probes, and adds middleware.
+- `src/openapi.rs` merges each module's REST router, an `OpenApiRouter` that holds each route with its entry in the OpenAPI document, and finishes the document with `web::ApiConventions` ([ADR 0078](adr/0078-describe-the-rest-api-with-a-generated-openapi-document.md)).
+- `src/app.rs` mounts those routes, the document at `GET /api/openapi.json`, `/graphql` and the health probes, and adds middleware.
 - `src/graphiql.rs` serves GraphiQL's page, `graphiql.html`, the repository's own, under a Content Security Policy, at `GET /graphql`, only with `APP_GRAPHIQL=true` ([ADR 0076](adr/0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md)).
 - `src/health.rs` answers the probes, for `bento serve` beside the API and for `bento work` on a port of its own, and holds the `Heartbeat` that the job worker's and the notification worker's loops beat.
 - `src/auth.rs` is the middleware that turns a request's access token and address into its `Actor`.
@@ -587,6 +588,7 @@ Every export names the service, `service.name` and `service.version`, and, when 
 | `GET` | `/api/v1/jobs/dead/{id}` | `jobs:GetDeadJob` | Get one: its payload, tries and last error |
 | `POST` | `/api/v1/jobs/dead/{id}/retry` | `jobs:RetryDeadJob` | Queue it again, with all its tries ahead of it (202) |
 | `DELETE` | `/api/v1/jobs/dead/{id}` | `jobs:DeleteDeadJob` | Forget it without running it (204) |
+| `GET` | `/api/openapi.json` | anyone | The OpenAPI 3.1 document of every route under `/api/v1`, generated from the handlers and the wire types, as `server/openapi.json` holds it ([ADR 0078](adr/0078-describe-the-rest-api-with-a-generated-openapi-document.md)) |
 | `POST` | `/graphql` | as above, per field | GraphQL queries and mutations |
 | `GET` | `/graphql` | anyone, only with `APP_GRAPHIQL=true`; otherwise 405 | GraphiQL, from scripts pinned by their hashes, under a Content Security Policy |
 | `GET` | `/health/live` | anyone | Liveness: the process is up |
@@ -708,7 +710,6 @@ These are deliberate gaps, each a good first decision record and pull request:
 - Operations that answer at once, with 202, while a job does the work, and keep its status and result for the caller to read.
 - Tenants: one deployment serving many organizations, each with its data kept apart. Resource names keep a slot for a tenant, left empty ([ADR 0029](adr/0029-urn-resource-names.md)).
 - Other brokers for jobs, such as Azure Service Bus or NATS JetStream: each is an adapter of `JobQueue` that passes its contract. Jobs that recur on a schedule, a job's progress, and cancelling a job in flight.
-- An OpenAPI document for the REST API.
 - Streaming uploads and downloads, and presigned S3 URLs: contents pass through the server and are held in memory, up to `FILES_MAX_BYTES`. A sweeper for contents that a failure left without a record.
 - OTLP over gRPC (a collector translates), and continuous profiling.
 - One builder of outbound HTTP clients, with timeouts and a span for each call, for adapters that keep a module's data in another service.

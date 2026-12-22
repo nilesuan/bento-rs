@@ -25,9 +25,9 @@ modules/<module>/
 1. **Domain**: add the behaviour to the entity. Add any new error variant together with its code in the `From<…Error> for AppError` impl. Add a port method if you need new data. Declare the use case's action in `authorization.rs` (see "Add an action or a policy").
 2. **Infrastructure**: implement new port methods in every adapter of the port (`postgres.rs`, `memory.rs`, and for contents also `local.rs` and `s3.rs`). Add a migration if the schema changes.
 3. **Application**: add `src/<verb_noun>.rs` with a `VerbNoun` struct, `new(…)` and `async fn execute(&self, actor: &Actor, …) -> Result<_, AppError>` that checks the actor first (rule 13), plus unit tests that use the in-memory adapters and `kernel::testing::FakeAuthorizer`: what the use case asks (`asked()`), and what a caller gets when the answer is no (403, or the 404 of someone's data; 401 when anonymous). Register it in `<Module>UseCases`.
-4. **API**: add a handler and route in `rest.rs` (take `CurrentActor`), a field in `graphql.rs` (use `graphql_actor(ctx)`) and wire types in `dto.rs`.
+4. **API**: add a handler in `rest.rs` (take `CurrentActor`; `#[utoipa::path]`, `routes!`), a field in `graphql.rs` (use `graphql_actor(ctx)`) and wire types in `dto.rs` (`ToSchema`).
 5. **Tests**: end to end in `server/tests/api/`. A new port method gets checks in the port's contract, `infrastructure/tests/contract.rs`, which runs them against every adapter, Postgres included.
-6. If the GraphQL schema changed, run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` and commit `server/schema.graphql`.
+6. If the API changed, run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi` and commit what it rewrites.
 
 Walkthrough with code: [docs/guides/add-a-use-case.md](../docs/guides/add-a-use-case.md).
 

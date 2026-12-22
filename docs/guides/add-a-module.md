@@ -8,7 +8,7 @@ A module is one business capability together with its data: `users`, `orders`, `
 cp -R modules/orders modules/billing
 ```
 
-In the copied `Cargo.toml` files, rename each package (`orders-domain` → `billing-domain`, and so on) and each internal dependency (`orders-domain.workspace = true` → `billing-domain.workspace = true`). In the Rust code, rename the crate paths (`orders_domain` → `billing_domain`), the types, routes and GraphQL names, and what `domain/src/authorization.rs` declares: the module name in `MODULE_ACCESS`, the actions (`orders:GetOrder` → `billing:GetInvoice`), the resource type (`order` → `invoice`), the condition keys, and the built-in policies in `domain/policies/` (`OrdersSelfService` → `BillingSelfService`). Then replace the example's behaviour with yours.
+In the copied `Cargo.toml` files, rename each package (`orders-domain` → `billing-domain`, and so on) and each internal dependency (`orders-domain.workspace = true` → `billing-domain.workspace = true`). In the Rust code, rename the crate paths (`orders_domain` → `billing_domain`), the types, routes and GraphQL names, the `path` and `tag` of each `#[utoipa::path]` in `api/src/rest.rs`, and what `domain/src/authorization.rs` declares: the module name in `MODULE_ACCESS`, the actions (`orders:GetOrder` → `billing:GetInvoice`), the resource type (`order` → `invoice`), the condition keys, and the built-in policies in `domain/policies/` (`OrdersSelfService` → `BillingSelfService`). Then replace the example's behaviour with yours.
 
 The copy brings `orders:Reorder` and the use case behind it. If billing has no feature to release:
 
@@ -84,7 +84,7 @@ Every table goes in the module's schema, and its primary key is made of UUIDs (`
   - if billing keeps anything about users, add `("billing", billing.user_eraser())` to `erasers`, after identity's (step 6);
   - if admins act on billing, it records each such action in a `billing.changes` table, as features does ([ADR 0049](../adr/0049-record-every-admin-action.md)): add `("billing", billing.change_records())` to `changes`, so that admins read them in the one list of changes ([ADR 0047](../adr/0047-one-list-of-every-modules-changes.md)), and add billing's records to `server/tests/api/changes.rs`;
   - add `("billing", &billing_infrastructure::MIGRATOR)` to `migrations()` and update the array length. The name gives the module its database and cache, and its own settings: `BILLING_DATABASE_URL`, `BILLING_CACHE_URL`.
-- `server/src/app.rs`: `.merge(billing_api::router(self.modules.billing.clone()))`.
+- `server/src/openapi.rs`: `.merge(billing_api::router(modules.billing.clone()))` in `rest`, which gives `App::router` billing's routes and `openapi()` their part of the [OpenAPI document](../adr/0078-describe-the-rest-api-with-a-generated-openapi-document.md).
 - `server/src/graphql.rs`: add `BillingQuery` to `Query(...)` and `BillingMutation` to `Mutation(...)`, both in the struct definitions and in `build_schema`.
 
 ## 5. Decide who may use it
@@ -139,12 +139,13 @@ If another module will need billing, add `modules/billing/contracts` (start from
 
 ## 8. Test and check
 
-Add end-to-end tests for the new routes, for example `server/tests/api/billing.rs` registered in `server/tests/api/main.rs`. Sign users up with `app.sign_up(...)`, call the routes with `get_as` and `post_as`, and cover each kind of caller: the owner, someone a policy allows (`app.user_with_role(...)`), another user, and an anonymous caller. Then:
+Add end-to-end tests for the new routes, for example `server/tests/api/billing.rs` registered in `server/tests/api/main.rs`. Sign users up with `app.sign_up(...)`, call the routes with `get_as` and `post_as`, and cover each kind of caller: the owner, someone a policy allows (`app.user_with_role(...)`), another user, and an anonymous caller. In `server/tests/api/openapi.rs`, raise `PATHS`, `OPERATIONS` and `LISTS` by the paths, operations and paged lists that billing adds. Then:
 
 ```sh
 cargo xtask architecture                                  # layer rules, migration names, sqlx.toml, build.rs
 cargo xtask migrations                                    # the new migrations keep a running release working
 UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema # accept the new GraphQL fields
+UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi # accept the new REST routes
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

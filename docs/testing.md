@@ -12,6 +12,7 @@
 | Bridge | `server/src/bridges/*.rs` | one module's port, answered by another module: run against that module, in memory | nothing |
 | API | `server/tests/api/` | routes, status codes, wire format, error format, GraphQL | nothing |
 | Schema snapshot | `server/tests/api/schema.rs` | GraphQL contract changes are deliberate | nothing |
+| OpenAPI snapshot | `server/tests/api/openapi.rs` | REST contract changes are deliberate: `server/openapi.json` is the document the code generates, every operation in it is a route, and every route is in it, by count ([ADR 0078](adr/0078-describe-the-rest-api-with-a-generated-openapi-document.md)) | nothing |
 | Binary | `server/tests/telemetry.rs`, `server/tests/commands.rs`, `server/tests/mail_transport.rs`, `server/tests/probes.rs` | the binary exports traces, metrics and logs over OTLP, as its environment says; `serve` and `work` stop at start where they cannot store files, and the one-off commands still run there; `serve` stops at start with `APP_GRAPHIQL=true` but not `APP_GRAPHQL_INTROSPECTION=true`, and `migrate` runs; while the identity provider is down, `serve` does not start and `work` runs, and while RabbitMQ is down, neither starts, while the commands that repair access run through both; each start that uses `MAIL_TRANSPORT=log` warns once that no email is sent; `serve`, on SIGTERM, answers readiness with 503 while it still serves, for `APP_SHUTDOWN_DELAY_SECS`, then exits; `work` answers its probes on `APP_HEALTH_PORT`, and, while SQS is out of reach, is not ready from its first answer. Readiness follows the job worker's last claim: while every slot runs a job, the worker claims nothing, and readiness keeps that answer. Three `migrate` started at once on an empty database all succeed, and leave no index invalid, and one that waits for its turn says so once | `DATABASE_URL` |
 | Architecture | `xtask/tests/architecture.rs` | the dependency rule, the migration layout, the AGENTS.md files, and that each workflow names what it runs by commit or digest | nothing |
 | Migrations | `xtask/tests/migrations.rs`, and `cargo xtask migrations` for a branch | each migration follows the [rules](guides/change-the-database-schema.md#the-check); a branch changes no merged migration. A rules check, not a proof: it accepts any `-- safe:` reason as written, so review still decides whether the running release keeps working | nothing |
@@ -35,6 +36,7 @@ DATABASE_URL=postgres://bento:bento@localhost:5432/bento \
   cargo test --workspace -- --include-ignored
 
 UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema   # accept a GraphQL schema change
+UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi  # accept a REST change: server/openapi.json
 
 git diff "$(git merge-base origin/main HEAD)" > mutants.diff
 cargo mutants --in-diff mutants.diff --test-workspace=true --timeout 300 --gitignore=true
