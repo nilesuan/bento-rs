@@ -53,7 +53,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0030](0030-pin-scan-and-sign-the-image.md) | Pin what builds the image, scan it, describe it and sign it | accepted; amended by 0035, 0045, 0056, 0057, 0066, 0072, 0073 and 0075 |
 | [0031](0031-instructions-per-folder.md) | Give each folder with rules of its own an AGENTS.md | accepted |
 | [0032](0032-retire-built-ins-by-name.md) | Retire built-in roles and policies by name, and leave the ones a build does not know | accepted; amended by 0040 |
-| [0033](0033-who-authorizes.md) | Authorize before returning or changing anything, and let identity's own flows prove who is calling instead | accepted; amended by 0038 |
+| [0033](0033-who-authorizes.md) | Authorize before returning or changing anything, and let identity's own flows prove who is calling instead | accepted; amended by 0038 and 0080 |
 | [0034](0034-delivery-errors.md) | Let email senders report a failure as permanent or temporary, outside the one error type | accepted |
 | [0035](0035-image-without-openssl.md) | Run the image on distroless without OpenSSL, with libgcc from the build stage | accepted |
 | [0036](0036-version-numbers-say-what-porting-costs.md) | Number the template's releases by what taking them costs a project | accepted |
@@ -99,3 +99,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0077](0077-ask-about-each-user-policy-and-service-account-a-list-returns.md) | Ask about each user, policy and service account a list returns | accepted |
 | [0078](0078-describe-the-rest-api-with-a-generated-openapi-document.md) | Describe the REST API with a generated OpenAPI document, committed as `server/openapi.json` and served at `/api/openapi.json` when `APP_OPENAPI` is on | accepted |
 | [0079](0079-minimum-rust-1-95-0.md) | Raise the minimum Rust version to 1.95.0, for object_store 0.14.3 | accepted |
+| [0080](0080-check-that-use-cases-authorize.md) | Check that each use case asks its authorizer, or names its exception | accepted |
