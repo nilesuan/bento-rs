@@ -4,13 +4,14 @@ use access_application::{GroupView, MemberView, PolicyView, PutPolicyInput, Role
 use async_graphql::{InputObject, Json as JsonScalar, SimpleObject};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use utoipa::ToSchema;
 use uuid::Uuid;
 use web::DateTime;
 
 /// A policy: statements that allow or deny actions on resources, in the
 /// grammar of AWS IAM. It applies to the roles, groups and users it is
 /// attached to.
-#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Policy")]
 pub struct PolicyDto {
@@ -20,6 +21,7 @@ pub struct PolicyDto {
     pub description: String,
     /// The policy document, in canonical form: `Version` first, then
     /// `Statement` as an array.
+    #[schema(value_type = Object)]
     pub document: JsonScalar<Value>,
     /// Ships with the code: it changes with the code, and cannot be changed
     /// or deleted through the API.
@@ -44,7 +46,7 @@ impl From<PolicyView> for PolicyDto {
 
 /// A role: who the policies attached to it apply to. Every signed-in user
 /// holds `authenticated`, and every anonymous caller `anonymous`.
-#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Role")]
 pub struct RoleDto {
@@ -73,7 +75,7 @@ impl From<RoleView> for RoleDto {
 
 /// Body of `PUT /api/v1/policies/{name}`, input of the `putPolicy`
 /// mutation.
-#[derive(Debug, Clone, Deserialize, InputObject)]
+#[derive(Debug, Clone, Deserialize, InputObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "PutPolicyInput")]
 pub struct PutPolicyRequest {
@@ -83,6 +85,7 @@ pub struct PutPolicyRequest {
     pub description: String,
     /// The policy document, in the IAM grammar: `{ "Statement": [{ "Effect":
     /// "Allow", "Action": "orders:GetOrder", "Resource": "urn:bento::orders:order/*" }] }`.
+    #[schema(value_type = Object)]
     pub document: JsonScalar<Value>,
 }
 
@@ -96,7 +99,7 @@ impl From<PutPolicyRequest> for PutPolicyInput {
 }
 
 /// Body of `PUT /api/v1/roles/{role}`, input of the `putRole` mutation.
-#[derive(Debug, Clone, Deserialize, InputObject)]
+#[derive(Debug, Clone, Deserialize, InputObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "PutRoleInput")]
 pub struct PutRoleRequest {
@@ -108,7 +111,7 @@ pub struct PutRoleRequest {
 
 /// A group of users. Its members hold the roles given to it, and the
 /// policies attached to it apply to them.
-#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Group")]
 pub struct GroupDto {
@@ -135,7 +138,7 @@ impl From<GroupView> for GroupDto {
 }
 
 /// A member of a group.
-#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "GroupMember")]
 pub struct MemberDto {
@@ -155,7 +158,7 @@ impl From<MemberView> for MemberDto {
 }
 
 /// Body of `PUT /api/v1/groups/{group}`, input of the `putGroup` mutation.
-#[derive(Debug, Clone, Deserialize, InputObject)]
+#[derive(Debug, Clone, Deserialize, InputObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "PutGroupInput")]
 pub struct PutGroupRequest {

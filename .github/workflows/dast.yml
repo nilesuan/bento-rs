@@ -100,9 +100,10 @@ jobs:
       ZAP: ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
       NUCLEI: projectdiscovery/nuclei:v3.11.1@sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb
       # The server's settings: those of .env.example, but for a signing key
-      # made for the run, access tokens that outlast the scans, and GraphiQL
-      # and introspection, left off, as in a deployment that sets neither
-      # APP_GRAPHIQL nor APP_GRAPHQL_INTROSPECTION (ADR 0076).
+      # made for the run, access tokens that outlast the scans, and GraphiQL,
+      # introspection and the OpenAPI document, left off, as in a deployment
+      # that sets none of APP_GRAPHIQL, APP_GRAPHQL_INTROSPECTION and
+      # APP_OPENAPI (ADRs 0076 and 0078).
       APP_HOST: 127.0.0.1
       APP_PORT: "8080"
       DATABASE_URL: postgres://bento:bento@localhost:5432/bento

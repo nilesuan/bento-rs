@@ -23,7 +23,7 @@ This repository is AI-first: most changes are expected to be written by coding a
 
 ## Reviewing a pull request
 
-CI already checks formatting, lints, tests, the dependency rule and the GraphQL snapshot. Reviewers focus on what machines can't check:
+CI already checks formatting, lints, tests, the dependency rule, the GraphQL snapshot and the OpenAPI snapshot. Reviewers focus on what machines can't check:
 
 - Does it do what the issue asked, and nothing more?
 - Are the business rules in the domain and the use cases, rather than in handlers, resolvers or adapters?
@@ -32,7 +32,7 @@ CI already checks formatting, lints, tests, the dependency rule and the GraphQL 
 - Do the tests show the behaviour, or do they just execute the code?
 - Is every new dependency needed, and is it in the right layer?
 - Do new error codes follow `<module>.<snake_case>`, with no shipped code changed?
-- Is the `server/schema.graphql` diff intended, and backward compatible ([ADR 0037](docs/adr/0037-what-the-api-promises-its-clients.md))? A REST change too?
+- Are the `server/schema.graphql` and `server/openapi.json` diffs intended, and backward compatible ([ADR 0037](docs/adr/0037-what-the-api-promises-its-clients.md))? A REST change shows in `server/openapi.json`.
 - Are migrations only added, never edited?
 - Are the docs and the AGENTS.md files still true?
 

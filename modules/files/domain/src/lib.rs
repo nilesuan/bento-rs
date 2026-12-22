@@ -7,7 +7,9 @@
 //!
 //! Deleting a file removes its record at once and queues the removal of
 //! its content as a job ([`jobs::DELETE_CONTENT`]), which is tried again
-//! while the store does not answer.
+//! while the store does not answer. A deletion of someone else's file is
+//! recorded with it, and the records are read through a [`ChangeLog`]
+//! (ADR 0054).
 
 pub mod authorization;
 mod error;
@@ -17,4 +19,4 @@ mod ports;
 
 pub use error::{FileError, FileInsertNotSaved};
 pub use file::{BlobKey, ContentType, File, FileId, FileName, OwnerId};
-pub use ports::{BlobStore, FileRepository};
+pub use ports::{BlobStore, ChangeLog, FileRepository};
