@@ -365,7 +365,9 @@ jobs:
           # documents. No document here refers to another file or address.
           # server/openapi-levels.txt raises the levels that ADR 0037 calls
           # breaking and oasdiff does not: an optional property taken out of
-          # a response, as every field that may be null is described.
+          # a response, as every field that may be null is described, and a
+          # request's parameter or property taken out without deprecation,
+          # which a client may still send.
           cd "$RUNNER_TEMP"
           oasdiff breaking base.json "$GITHUB_WORKSPACE/server/openapi.json" \
             --fail-on ERR \
