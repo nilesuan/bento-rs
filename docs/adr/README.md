@@ -22,7 +22,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | # | Decision | Status |
 | --- | --- | --- |
 | [0001](0001-modular-monolith.md) | Ship a modular monolith | accepted |
-| [0002](0002-layers-as-crates.md) | Clean-architecture layers are crates, and a test enforces the rule | accepted |
+| [0002](0002-layers-as-crates.md) | Clean-architecture layers are crates, and a test enforces the rule | accepted; amended by 0082 |
 | [0003](0003-modules-communicate-through-contracts.md) | Modules communicate through contracts and consumer-owned ports | superseded by 0014 |
 | [0004](0004-rest-and-graphql-share-use-cases.md) | REST and GraphQL are thin adapters over the same use cases | accepted |
 | [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted; amended by 0027, 0028 and 0055 |
@@ -96,3 +96,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0073](0073-pin-dtolnay-rust-toolchain-by-commit-in-every-job.md) | Pin `dtolnay/rust-toolchain` by a commit of its master branch, in every job | accepted |
 | [0075](0075-check-that-workflows-pin-what-they-run.md) | Check in `cargo test` that the workflows pin what they run | accepted |
 | [0076](0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md) | Leave GraphiQL and introspection off unless set, and pin GraphiQL's scripts | accepted |
+| [0082](0082-list-the-external-crates-that-inner-layers-may-use.md) | List the external crates that inner layers may use, and refuse the rest | accepted |
