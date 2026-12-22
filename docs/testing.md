@@ -41,7 +41,8 @@ cargo mutants --in-diff mutants.diff --test-workspace=true --timeout 300 --gitig
                                             # the mutants of your change that no test catches,
                                             # each tested with every test that needs no service,
                                             # in a copy of the tree without what git ignores,
-                                            # such as .env and any worktree kept inside the clone;
+                                            # such as .env; a worktree kept inside the clone
+                                            # is copied, unless git ignores it;
                                             # it writes what it found to mutants.out;
                                             # install it first with
                                             # cargo install --locked cargo-mutants@27.1.0
