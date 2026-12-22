@@ -980,15 +980,10 @@ impl File<'_> {
     /// as SQL. A body is read as statements are, for its words: its comments
     /// and strings are text, and a name built at run time goes unseen. Its
     /// lines count from its own start, so a finding names the statement's.
+    /// A body in SQL's own form, `BEGIN ATOMIC … END`, is the statement's
+    /// words already, so no string of that statement is read as a body.
     fn check_schemas(&mut self, statement: &Statement, words: &Words) {
-        let at = if words.starts_with(&["CREATE", "OR", "REPLACE"]) {
-            3
-        } else {
-            1
-        };
-        let has_body = words.starts_with(&["DO"])
-            || (words.starts_with(&["CREATE"])
-                && (words.is(at, "FUNCTION") || words.is(at, "PROCEDURE")));
+        let has_body = words.starts_with(&["DO"]) || (words.creates_routine() && !statement.atomic);
         let bodies: Vec<Statement> = if has_body {
             statement
                 .literals
@@ -1056,34 +1051,43 @@ struct Statement {
     tokens: Vec<String>,
     /// What each quoted string holds, in order.
     literals: Vec<String>,
+    /// Whether it creates a function or a procedure whose body is in SQL's
+    /// own form, `BEGIN ATOMIC … END`, which its tokens hold.
+    atomic: bool,
     /// The reason in a `-- safe: <reason>` comment above or inside it.
     safe: Option<String>,
 }
 
 /// Splits a migration into statements, skipping comments and the inside of
-/// quoted strings, where a `;` ends nothing.
+/// quoted strings, where a `;` ends nothing. In a body in SQL's own form,
+/// `BEGIN ATOMIC … END`, a `;` ends one of the body's statements: Postgres
+/// reads the body as part of the statement that creates the function or
+/// procedure.
 fn statements(sql: &str) -> Vec<Statement> {
     let chars: Vec<char> = sql.chars().collect();
     let mut statements = Vec::new();
     let mut tokens: Vec<String> = Vec::new();
     let mut literals: Vec<String> = Vec::new();
     let mut word = String::new();
+    let mut body = Body::default();
     let mut safe = None;
     let mut first_line = None;
     let mut line = 1;
     let mut at = 0;
 
-    let end_word = |word: &mut String, tokens: &mut Vec<String>| {
+    let end_word = |word: &mut String, tokens: &mut Vec<String>, body: &mut Body| {
         if !word.is_empty() {
+            body.read(word, tokens);
             tokens.push(std::mem::take(word));
         }
+        body.quoted = false;
     };
 
     while at < chars.len() {
         let c = chars[at];
         let next = chars.get(at + 1).copied();
         if c == '-' && next == Some('-') {
-            end_word(&mut word, &mut tokens);
+            end_word(&mut word, &mut tokens, &mut body);
             let end = chars[at..]
                 .iter()
                 .position(|&c| c == '\n')
@@ -1094,7 +1098,7 @@ fn statements(sql: &str) -> Vec<Statement> {
             }
             at = end;
         } else if c == '/' && next == Some('*') {
-            end_word(&mut word, &mut tokens);
+            end_word(&mut word, &mut tokens, &mut body);
             let mut depth = 0;
             while at < chars.len() {
                 if chars[at] == '/' && chars.get(at + 1) == Some(&'*') {
@@ -1118,7 +1122,7 @@ fn statements(sql: &str) -> Vec<Statement> {
             if escapes {
                 word.clear();
             }
-            end_word(&mut word, &mut tokens);
+            end_word(&mut word, &mut tokens, &mut body);
             first_line.get_or_insert(line);
             at += 1;
             let mut literal = String::new();
@@ -1147,6 +1151,7 @@ fn statements(sql: &str) -> Vec<Statement> {
             literals.push(literal);
         } else if c == '"' {
             // A quoted name joins the word it is part of, without its quotes.
+            body.quoted = true;
             first_line.get_or_insert(line);
             at += 1;
             while at < chars.len() {
@@ -1178,21 +1183,28 @@ fn statements(sql: &str) -> Vec<Statement> {
             tokens.push("'".to_owned());
             literals.push(literal);
         } else if c == ';' {
-            end_word(&mut word, &mut tokens);
-            if let Some(first) = first_line.take() {
-                statements.push(Statement {
-                    line: first,
-                    tokens: join_qualified(std::mem::take(&mut tokens)),
-                    literals: std::mem::take(&mut literals),
-                    safe: safe.take(),
-                });
+            end_word(&mut word, &mut tokens, &mut body);
+            if body.open > 0 {
+                // It ends one of the body's statements.
+                tokens.push(";".to_owned());
+            } else {
+                if let Some(first) = first_line.take() {
+                    statements.push(Statement {
+                        line: first,
+                        tokens: join_qualified(std::mem::take(&mut tokens)),
+                        literals: std::mem::take(&mut literals),
+                        atomic: body.atomic,
+                        safe: safe.take(),
+                    });
+                }
+                tokens.clear();
+                literals.clear();
+                body = Body::default();
+                safe = None;
             }
-            tokens.clear();
-            literals.clear();
-            safe = None;
             at += 1;
         } else if c.is_whitespace() {
-            end_word(&mut word, &mut tokens);
+            end_word(&mut word, &mut tokens, &mut body);
             if c == '\n' {
                 line += 1;
             }
@@ -1203,22 +1215,68 @@ fn statements(sql: &str) -> Vec<Statement> {
             word.push(c.to_ascii_lowercase());
             at += 1;
         } else {
-            end_word(&mut word, &mut tokens);
+            end_word(&mut word, &mut tokens, &mut body);
             first_line.get_or_insert(line);
             tokens.push(c.to_string());
             at += 1;
         }
     }
-    end_word(&mut word, &mut tokens);
+    end_word(&mut word, &mut tokens, &mut body);
     if let Some(first) = first_line {
         statements.push(Statement {
             line: first,
             tokens: join_qualified(tokens),
             literals,
+            atomic: body.atomic,
             safe,
         });
     }
     statements
+}
+
+/// What `statements` knows, as it reads a statement, of the body in SQL's
+/// own form that a function or a procedure may have: `BEGIN ATOMIC`,
+/// statements that each end with `;`, and `END`.
+#[derive(Default)]
+struct Body {
+    /// Whether the word being read is, or holds, a quoted name, such as
+    /// `"end"`: a name, never a keyword.
+    quoted: bool,
+    /// Whether the last word read was the keyword `BEGIN`.
+    begin: bool,
+    /// Whether the statement has such a body.
+    atomic: bool,
+    /// The `END`s that the body waits for: its own, and one for each `CASE`
+    /// open in it.
+    open: usize,
+}
+
+impl Body {
+    /// Reads `word`, which comes after `tokens` in the statement.
+    fn read(&mut self, word: &str, tokens: &[String]) {
+        // A word after a name's dot, such as `end` in `r . end`, is a
+        // column's name. The dot of a number, such as `1.`, is not a name's.
+        let after_dot = tokens.last().is_some_and(|last| {
+            last.ends_with('.') && !last.starts_with(|c: char| c.is_ascii_digit())
+        });
+        let keyword = !self.quoted && !after_dot;
+        let after_begin = std::mem::replace(&mut self.begin, keyword && word == "begin");
+        if !keyword {
+            return;
+        }
+        match word {
+            // Postgres refuses to create a function or a procedure in such a
+            // body, so a `begin atomic` in it is a column, `begin`, with its
+            // alias: it opens nothing.
+            "atomic" if after_begin && Words::new(tokens).creates_routine() => {
+                self.atomic = true;
+                self.open = self.open.max(1);
+            }
+            "case" if self.open > 0 => self.open += 1,
+            "end" if self.open > 0 => self.open -= 1,
+            _ => {}
+        }
+    }
 }
 
 /// Joins `schema . name`, with spaces around the dot, into `schema.name`,
@@ -1326,6 +1384,17 @@ impl<'a> Words<'a> {
                 .enumerate()
                 .all(|(offset, keyword)| self.is(at + offset, keyword))
         })
+    }
+
+    /// Whether the statement creates a function or a procedure, with `OR
+    /// REPLACE` or without.
+    fn creates_routine(&self) -> bool {
+        let at = if self.starts_with(&["CREATE", "OR", "REPLACE"]) {
+            3
+        } else {
+            1
+        };
+        self.is(0, "CREATE") && (self.is(at, "FUNCTION") || self.is(at, "PROCEDURE"))
     }
 
     /// The functions called in a `DEFAULT`'s expression, parentheses or
@@ -1840,6 +1909,128 @@ mod tests {
              RAISE NOTICE 'orders.orders is not ours';\n  RETURN NEW;\nEND;\n$$;\n\
              COMMENT ON FUNCTION users.touch() IS 'Unlike orders.orders, it is ours.';",
         );
+    }
+
+    /// A function whose body is in SQL's own form, `BEGIN ATOMIC … END`,
+    /// with two statements in it. Postgres 16 accepts it, sent as one
+    /// message, as sqlx sends a migration.
+    const FORGET: &str = "CREATE FUNCTION users.forget(who UUID) RETURNS void LANGUAGE sql\n\
+                          BEGIN ATOMIC\n  \
+                          UPDATE users.users SET name = NULL, email = NULL WHERE id = who;\n  \
+                          DELETE FROM users.users WHERE id = who;\n\
+                          END;";
+
+    /// Postgres reads a `;` in such a body as the end of one of the body's
+    /// statements, not of the statement that creates it.
+    #[test]
+    fn a_begin_atomic_body_is_part_of_its_statement() {
+        assert_eq!(statements(FORGET).len(), 1);
+        passes(FORGET);
+        // In a procedure, in lower case, with a comment in it: the body ends
+        // at its `END`, and the statement after it is read on its own.
+        let sql = "CREATE OR REPLACE PROCEDURE users.forget(who UUID) LANGUAGE sql\n\
+                   begin /* in lower case */ atomic\n  \
+                   DELETE FROM users.users WHERE id = who;\nend;\n\
+                   DELETE FROM users.users;";
+        assert_eq!(statements(sql).len(), 2);
+        let found = findings(sql);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(
+            found[0].starts_with("5: `DELETE` of `users.users`"),
+            "{found:#?}"
+        );
+        // Elsewhere, `begin` and `atomic` may be names, which open no body: a
+        // column `begin` with its alias, or a parameter.
+        for sql in [
+            "SELECT begin atomic FROM users.ranges;",
+            "CREATE FUNCTION users.twice(atomic INT) RETURNS INT LANGUAGE sql \
+             RETURN atomic * 2;",
+        ] {
+            assert_eq!(statements(&format!("{sql}\nSELECT 1;")).len(), 2, "{sql}");
+        }
+    }
+
+    /// The words of a body in SQL's own form are its statement's: one that
+    /// names another module's schema is refused at the statement's line,
+    /// once. Its comments and strings are text, as a quoted body's are.
+    #[test]
+    fn a_begin_atomic_body_stays_in_its_own_schema() {
+        for sql in [
+            "-- How many orders a user has.\n\
+             CREATE FUNCTION users.order_count(who UUID) RETURNS BIGINT LANGUAGE sql\n\
+             BEGIN ATOMIC\n  \
+             SELECT count(*) FROM users.users WHERE id = who;\n  \
+             SELECT count(*) FROM orders.orders WHERE customer_id = who;\n\
+             END;",
+            "-- Cancel a user's orders.\n\
+             CREATE OR REPLACE PROCEDURE users.cancel(who UUID) LANGUAGE sql\n\
+             BEGIN ATOMIC\n  \
+             UPDATE users.users SET name = NULL WHERE id = who;\n  \
+             UPDATE orders.orders SET status = 'cancelled' WHERE customer_id = who;\n\
+             END;",
+        ] {
+            assert_eq!(
+                findings(sql),
+                [
+                    "2: `orders` is the orders module's schema. A module's migrations change \
+                     only its own schema: another module's data is reached through its \
+                     contracts, never in SQL."
+                ],
+                "{sql}"
+            );
+        }
+        passes(
+            "CREATE FUNCTION users.note() RETURNS TEXT LANGUAGE sql\n\
+             BEGIN ATOMIC\n  \
+             -- Unlike orders.orders, users.users is ours.\n  \
+             SELECT 'orders.orders is not ours';\n\
+             END;",
+        );
+    }
+
+    /// In such a body, an `END` closes a `CASE` too. A quoted name, such as
+    /// `"end"`, a word after a name's dot, such as `end` in `r . end`, and
+    /// `begin atomic`, a column with an alias, are names: Postgres 16 read
+    /// each so in such a body.
+    #[test]
+    fn a_case_in_a_begin_atomic_body_does_not_end_it() {
+        for sql in [
+            "CREATE FUNCTION users.forget(who UUID) RETURNS TEXT LANGUAGE sql\n\
+             BEGIN ATOMIC\n  \
+             SELECT CASE WHEN name IS NULL THEN 'none'\n    \
+             ELSE (CASE WHEN email IS NULL THEN 'name' ELSE 'both' END) END\n    \
+             FROM users.users WHERE id = who;\n  \
+             DELETE FROM users.users WHERE id = who RETURNING name;\n\
+             END;",
+            "CREATE FUNCTION users.forget() RETURNS INT LANGUAGE sql\n\
+             BEGIN ATOMIC\n  \
+             -- END; in a comment ends nothing,\n  \
+             /* nor END; in this one, */\n  \
+             SELECT \"end\" FROM users.ranges WHERE 'nor END; in a string' <> '';\n  \
+             SELECT CASE WHEN r.end > 0 THEN 1. END + r . end FROM users.ranges AS r;\n  \
+             SELECT begin atomic FROM users.ranges;\n  \
+             DELETE FROM users.ranges RETURNING \"end\";\n\
+             END;",
+        ] {
+            assert_eq!(statements(sql).len(), 1, "{sql}");
+            passes(sql);
+            // Nor does the body go on past its own `END`.
+            assert_eq!(statements(&format!("{sql}\nSELECT 1;")).len(), 2, "{sql}");
+        }
+        // A `CASE` counts only in such a body: elsewhere a `;` ends the
+        // statement as it always did, even after a `CASE` that lacks its
+        // `END`, which Postgres refuses.
+        assert_eq!(
+            statements("SELECT CASE WHEN true THEN 1;\nSELECT 1;").len(),
+            2
+        );
+    }
+
+    /// So a `-- no-transaction` migration that creates such a function holds
+    /// one statement.
+    #[test]
+    fn a_begin_atomic_body_is_one_statement_without_a_transaction() {
+        passes(&format!("-- no-transaction\n{FORGET}"));
     }
 
     #[test]
