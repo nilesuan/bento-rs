@@ -12,3 +12,4 @@ invalid:
   - state.authorizer.authorize(&actor, &READ_ORDER.on(order(id))).await?;
   - self.authorizer.authorize_or_hide(&actor, &request, NotFound).await?;
   - let decision = authorizer.decide(&actor, &request).await?;
+  - state.authorizer.authorize_each(&actor, &requests).await?;

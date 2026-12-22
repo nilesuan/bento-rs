@@ -438,6 +438,7 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
     }
 
     violations.extend(check_migrations(root)?);
+    violations.extend(crate::authorization::check(root)?);
     violations.extend(crate::agents::check(root));
     violations.extend(crate::workflows::check(root));
     Ok(violations)
@@ -638,7 +639,8 @@ fn has_own_migration_history(config: &str, module: &str) -> bool {
     compact.contains(&table) && creates_schema
 }
 
-fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
+/// The entries of `dir`, sorted.
+pub(crate) fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut paths = fs::read_dir(dir)
         .map_err(|err| format!("could not read {}: {err}", dir.display()))?
         .map(|entry| entry.map(|entry| entry.path()))
@@ -648,7 +650,8 @@ fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
-fn file_name(path: &Path) -> String {
+/// The last part of `path`, lossily as text.
+pub(crate) fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()

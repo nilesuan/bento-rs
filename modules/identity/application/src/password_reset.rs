@@ -46,6 +46,9 @@ impl RequestPasswordReset {
 
     /// `actor` is whoever is calling, signed in or not: only its address
     /// counts.
+    // authorization: asking for a password reset, identity's flow that proves
+    // who the caller is by a link to their address, which no policy governs
+    // (ADR 0033).
     pub async fn execute(&self, actor: &Actor, email: &str) -> Result<(), AppError> {
         self.attempts
             .count(AttemptFlow::PasswordReset, actor, Target::Email(email))
