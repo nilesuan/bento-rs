@@ -26,10 +26,11 @@ const PROBLEM: &str = "Problem";
 ///   (rule 13), not the document;
 /// - a `default` response, the `Problem` schema as
 ///   `application/problem+json`, on every operation but those of
-///   `own_errors`, which answer their errors in a format of their own, as
-///   OAuth's token endpoint does.
+///   `own_errors`, which describe their errors themselves, as OAuth's
+///   token endpoint describes OAuth's.
 pub struct ApiConventions {
-    /// The paths whose operations describe every error they answer.
+    /// The paths whose operations describe their errors themselves, in a
+    /// format of their own, and get no `default` problem.
     pub own_errors: &'static [&'static str],
 }
 
