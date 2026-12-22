@@ -75,8 +75,9 @@ pub fn check(root: &Path) -> Vec<String> {
         }
         let path = dir.join(&name);
         // What the entry is, before it is opened: a link, what it leads to.
+        let link = kind.as_ref().is_ok_and(fs::FileType::is_symlink);
         let kind = match kind {
-            Ok(kind) if kind.is_symlink() => fs::metadata(&path).map(|target| target.file_type()),
+            Ok(_) if link => fs::metadata(&path).map(|target| target.file_type()),
             kind => kind,
         };
         match kind {
@@ -86,7 +87,7 @@ pub fn check(root: &Path) -> Vec<String> {
                 Ok(text) => found.extend(problems(&format!("{WORKFLOWS}/{shown}"), &text)),
                 Err(err) => found.push(could_not_read(&path, &err)),
             },
-            Ok(_) => found.push(not_a_file(&shown)),
+            Ok(_) => found.push(not_a_file(&shown, link)),
             Err(err) => found.push(could_not_read(&path, &err)),
         }
     }
@@ -107,13 +108,20 @@ fn could_not_read(path: &Path, err: &io::Error) -> String {
 }
 
 /// What to say of the entry of the folder called `name`, with a workflow's
-/// name, that is neither a file nor a folder. Opening a named pipe waits
-/// until something opens it to write, so the check never opens one.
-fn not_a_file(name: &str) -> String {
+/// name, that is neither a file nor a folder, or a `link` to such a thing,
+/// which a commit can hold. Opening a named pipe waits until something
+/// opens it to write, so the check never opens one.
+fn not_a_file(name: &str, link: bool) -> String {
+    let what = if link {
+        "a link to something that is neither a file nor a folder, such as a named pipe or a \
+         device"
+    } else {
+        "neither a file nor a folder, but something such as a named pipe or a device, which no \
+         commit can hold"
+    };
     format!(
-        "{WORKFLOWS}/{name} is neither a file nor a folder, but something such as a named pipe \
-         or a device, which no commit can hold, so it is no workflow. The check does not open \
-         it, since reading it may wait for ever: remove it, or move it out of {WORKFLOWS}."
+        "{WORKFLOWS}/{name} is {what}, so it is no workflow. The check does not open it, since \
+         reading it may wait for ever: remove it, or move it out of {WORKFLOWS}."
     )
 }
 
@@ -1914,7 +1922,8 @@ jobs:
     }
 
     /// A link is checked as what it leads to: a file is read, a folder is
-    /// skipped, and a link that leads nowhere cannot be read.
+    /// skipped, a device is reported without being opened, and a link that
+    /// leads nowhere cannot be read.
     #[cfg(unix)]
     #[test]
     fn a_link_is_checked_as_what_it_leads_to() {
@@ -1928,25 +1937,34 @@ jobs:
             ("elsewhere/tagged.yml", "file.yml"),
             ("elsewhere/folder", "folder.yml"),
             ("elsewhere/gone.yml", "gone.yml"),
+            // A commit may hold a link to a device.
+            ("/dev/null", "device.yml"),
         ] {
             std::os::unix::fs::symlink(fixture.0.join(target), workflows.join(name))
                 .expect("make a link");
         }
 
         let found = check(&fixture.0);
-        assert_eq!(found.len(), 2, "{found:#?}");
-        assert!(
-            found[0].starts_with(".github/workflows/file.yml:6: `uses: actions/checkout@v7.0.1`"),
-            "{}",
-            found[0]
+        assert_eq!(found.len(), 3, "{found:#?}");
+        assert_eq!(
+            found[0],
+            ".github/workflows/device.yml is a link to something that is neither a file nor a \
+             folder, such as a named pipe or a device, so it is no workflow. The check does not \
+             open it, since reading it may wait for ever: remove it, or move it out of \
+             .github/workflows."
         );
         assert!(
-            found[1].starts_with(&format!(
-                "Could not read {}: ",
-                workflows.join("gone.yml").display()
-            )) && found[1].ends_with(". Make it readable, or remove it."),
+            found[1].starts_with(".github/workflows/file.yml:6: `uses: actions/checkout@v7.0.1`"),
             "{}",
             found[1]
+        );
+        assert!(
+            found[2].starts_with(&format!(
+                "Could not read {}: ",
+                workflows.join("gone.yml").display()
+            )) && found[2].ends_with(". Make it readable, or remove it."),
+            "{}",
+            found[2]
         );
     }
 }
