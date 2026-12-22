@@ -105,9 +105,9 @@ To roll back, run the previous release with `DATABASE_RUN_MIGRATIONS=false`: the
 
 `bento migrate` exits with status 1, and the error names the module and the migration. The migrations before it stay applied.
 
-- **"canceling statement due to lock timeout".** A long transaction held the table. The migration rolled back, and nothing changed. To see which transactions are open longest, run `SELECT pid, now() - xact_start AS open_for, state, left(query, 80) FROM pg_stat_activity WHERE xact_start IS NOT NULL ORDER BY xact_start LIMIT 5;`. Then run `migrate` again.
+- **"canceling statement due to lock timeout".** A long transaction held the table. The migration rolled back, and nothing changed. To see which transactions are open longest, run `SELECT pid, now() - xact_start AS open_for, state, left(query, 80) FROM pg_stat_activity WHERE xact_start IS NOT NULL ORDER BY xact_start LIMIT 5;`. With [two database roles](../product/build-and-deployment.md#two-database-roles), run it as the instances' role, or as a member of `pg_read_all_stats`: the migration role sees neither the time nor the query of the instances' sessions, so it would list none of their transactions. Then run `migrate` again.
 - **A `CREATE INDEX CONCURRENTLY` failed.** It leaves an invalid index behind, which Postgres updates but never uses. Drop that index, and only that one:
-  1. Read the index's name in the failed migration's SQL, and connect to its module's writer: `<MODULE>_DATABASE_URL` if the module has a database of its own, otherwise `DATABASE_URL`.
+  1. Read the index's name in the failed migration's SQL, and connect to its module's writer with the URL that `migrate` uses, whose role owns the index: `<MODULE>_DATABASE_URL` if the module has a database of its own, otherwise `DATABASE_URL`.
   2. Check that it is invalid: `SELECT indisvalid FROM pg_index WHERE indexrelid = '<module>.<index>'::regclass;` shows `f`. Another invalid index belongs to something else: leave it.
   3. Check that nothing else is building it: no other `migrate` runs, and `SELECT pid, query FROM pg_stat_activity WHERE query ILIKE '%<index>%';` shows only your own query.
   4. `DROP INDEX CONCURRENTLY <module>.<index>;`, then run `migrate` again.
