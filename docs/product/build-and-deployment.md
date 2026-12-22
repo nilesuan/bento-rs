@@ -153,7 +153,7 @@ REVOKE ALL ON <module>._sqlx_migrations FROM bento_app;    -- every module
 
 The trigger already refuses those edits; the revoke keeps refusing them to `bento_app` even if the trigger is disabled. Without `DELETE`, though, the instances could not delete old records of changes either, as a retention period for them would, if #89 adds one: a project that sets such a period keeps `DELETE`. A table that a later migration adds, such as a new module's history, gets the defaults, so revoke on it too.
 
-**Check each database**, since `/health/ready` cannot see a missing grant: with a schema missed, an instance reports ready while that module's requests answer 500, logging "permission denied for schema <module>". This query lists what `bento_app` may not do to each table that `bento_migrate` owns, but what the revokes above take back. It returns no rows when the grants are whole:
+**Check each database**, since `/health/ready` cannot see a missing grant: with a schema missed, an instance reports ready while that module's requests answer 500, logging "permission denied for schema" and its name. This query lists what `bento_app` may not do to each table that `bento_migrate` owns, but what the revokes above take back. It returns no rows when the grants are whole:
 
 ```sql
 SELECT t.schemaname, t.tablename, p.privilege
