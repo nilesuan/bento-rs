@@ -4,11 +4,16 @@
 //! ([ADR 0030](../../docs/adr/0030-pin-scan-and-sign-the-image.md),
 //! [ADR 0075](../../docs/adr/0075-check-that-workflows-pin-what-they-run.md)).
 //!
-//! The check reads each `.yml` and `.yaml` file of `.github/workflows/`, and
-//! passes a job's or a step's `uses:` only when it names:
+//! The check reads each `.yml` and `.yaml` file of `.github/workflows/`, a
+//! link as what it leads to, and reports any other entry of such a name but
+//! a folder, such as a named pipe, without opening it. It passes a job's or
+//! a step's `uses:` only when it names:
 //!
-//! - a path in this repository, `./…` or `$/…`, which runs as the commit
-//!   under test holds it;
+//! - a path in this repository, `./…` or `$/…`. A reusable workflow there
+//!   runs as the caller's commit holds it, and a step's action as the job's
+//!   workspace holds it, which a job that checks out another commit or
+//!   repository there changes: the repository has no such action, and the
+//!   check leaves one to review;
 //! - an action or a reusable workflow of another repository by a full
 //!   commit, `owner/repo@<commit>` or `owner/repo/path@<commit>`, in 40
 //!   lowercase hexadecimal characters;
@@ -23,9 +28,17 @@
 //! it refuses what it does not read, such as flow style, `- {uses: …}`,
 //! rather than guess. A job or a step written as an alias, `*name`, passes
 //! when the node that the last `&name` before it marks is one that the check
-//! read, and holds no `uses:`.
+//! read, and holds no `uses:`. On a line that the check reads as a key and
+//! its value, an anchor is only where YAML reads one, in a node's properties
+//! before the key or the value, and a block scalar there holds none. On any
+//! other line, every word that starts with `&` may be one, so that an alias
+//! that may reuse what the check does not read is refused.
 
-use std::{fs, io, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+    path::Path,
+};
 
 /// Where GitHub reads the workflows from, relative to the root: the files
 /// in it, and none in the folders below it.
@@ -44,24 +57,33 @@ pub fn check(root: &Path) -> Vec<String> {
         Err(err) => return vec![could_not_read(&dir, &err)],
     };
     let mut found = Vec::new();
-    let mut names = Vec::new();
+    let mut named = Vec::new();
     for entry in entries {
         match entry {
-            Ok(entry) => names.push(entry.file_name()),
+            Ok(entry) => named.push((entry.file_name(), entry.file_type())),
             Err(err) => found.push(could_not_read(&dir, &err)),
         }
     }
-    names.sort();
-    for name in names {
+    named.sort_by(|(one, _), (other, _)| one.cmp(other));
+    for (name, kind) in named {
         let shown = name.to_string_lossy();
         if !is_workflow(&shown) {
             continue;
         }
         let path = dir.join(&name);
-        match fs::read_to_string(&path) {
-            Ok(text) => found.extend(problems(&format!("{WORKFLOWS}/{shown}"), &text)),
+        // What the entry is, before it is opened: a link, what it leads to.
+        let kind = match kind {
+            Ok(kind) if kind.is_symlink() => fs::metadata(&path).map(|target| target.file_type()),
+            kind => kind,
+        };
+        match kind {
             // A folder is no workflow, whatever its name.
-            Err(_) if path.is_dir() => {}
+            Ok(kind) if kind.is_dir() => {}
+            Ok(kind) if kind.is_file() => match fs::read_to_string(&path) {
+                Ok(text) => found.extend(problems(&format!("{WORKFLOWS}/{shown}"), &text)),
+                Err(err) => found.push(could_not_read(&path, &err)),
+            },
+            Ok(_) => found.push(not_a_file(&shown)),
             Err(err) => found.push(could_not_read(&path, &err)),
         }
     }
@@ -81,6 +103,17 @@ fn could_not_read(path: &Path, err: &io::Error) -> String {
     )
 }
 
+/// What to say of the entry of the folder called `name`, with a workflow's
+/// name, that is neither a file nor a folder. Opening a named pipe waits
+/// until something opens it to write, so the check never opens one.
+fn not_a_file(name: &str) -> String {
+    format!(
+        "{WORKFLOWS}/{name} is neither a file nor a folder, but something such as a named pipe \
+         or a device, which no commit can hold, so it is no workflow. The check does not open \
+         it, since reading it may wait for ever: remove it, or move it out of {WORKFLOWS}."
+    )
+}
+
 /// What is wrong with the workflow at `path`, relative to the root, whose
 /// text is `text`: each `uses:` that is not pinned, and each place where a
 /// job or a step may be that the check does not read.
@@ -94,6 +127,8 @@ pub fn problems(path: &str, text: &str) -> Vec<String> {
         problems: Vec::new(),
         anchors: Vec::new(),
         aliases: Vec::new(),
+        known: HashMap::new(),
+        scalars: HashSet::new(),
     };
     reader.workflow();
     reader.check_aliases(&raw);
@@ -190,6 +225,14 @@ struct Reader<'a> {
     /// Each alias, `*name`, where a job or a step may be: the name, the
     /// line, and what may be there.
     aliases: Vec<(&'a str, usize, Place)>,
+    /// The lines read as a key and its value whose anchors the check knows,
+    /// by number, each with their names: those that YAML reads there, in
+    /// the properties of the key and of the value (`anchors_on`).
+    known: HashMap<usize, Vec<&'a str>>,
+    /// The numbers of the lines of each block scalar that is the value of a
+    /// key the check read, such as a `run: |` script: text, whatever they
+    /// hold.
+    scalars: HashSet<usize>,
 }
 
 impl<'a> Reader<'a> {
@@ -237,7 +280,14 @@ impl<'a> Reader<'a> {
                 continue;
             }
             match split_entry(line.text) {
-                Some((key, inline)) => holds |= self.entry(key, inline, line.number, column, place),
+                Some((key, inline)) => {
+                    if key.as_ref().is_ok_and(|key| key != "<<")
+                        && let Some(anchors) = anchors_on(line.text)
+                    {
+                        self.known.insert(line.number, anchors);
+                    }
+                    holds |= self.entry(key, inline, line.number, column, place);
+                }
                 None => {
                     self.unreadable(line.number, place, "the line is not a key and its value");
                     self.skip_value(column);
@@ -282,6 +332,14 @@ impl<'a> Reader<'a> {
                 true
             }
             _ => {
+                if is_block_header(properties(inline).1) {
+                    // A block scalar, such as a `run: |` script: its lines
+                    // are those indented further than its key.
+                    let first = self.at;
+                    self.skip_below(column);
+                    let lines = &self.lines[first..self.at];
+                    self.scalars.extend(lines.iter().map(|line| line.number));
+                }
                 self.skip_value(column);
                 false
             }
@@ -439,10 +497,9 @@ impl<'a> Reader<'a> {
     fn check_aliases(&mut self, raw: &[&str]) {
         for (name, number, place) in std::mem::take(&mut self.aliases) {
             let what = place.what();
-            let marked = raw[..number - 1]
-                .iter()
-                .rposition(|line| anchors_in(uncommented(line)).any(|anchor| anchor == name))
-                .map(|at| at + 1);
+            let marked = (1..number)
+                .rev()
+                .find(|&line| self.may_mark(raw, line, name));
             let read = marked.and_then(|line| {
                 self.anchors
                     .iter()
@@ -466,6 +523,24 @@ impl<'a> Reader<'a> {
                 ),
             };
             self.problems.push((number, problem));
+        }
+    }
+
+    /// Whether line `number` of `raw`, the file's lines, may hold an anchor
+    /// called `name`. On a line that the check read as a key and its value,
+    /// one may be only where YAML reads one, and a block scalar there holds
+    /// none. Any other line may hold one wherever a word starts with `&`:
+    /// the check does not know what YAML reads there, and the alias is
+    /// refused unless the anchor is one that the check read.
+    fn may_mark(&self, raw: &[&str], number: usize, name: &str) -> bool {
+        if self.scalars.contains(&number) {
+            return false;
+        }
+        match self.known.get(&number) {
+            Some(anchors) => anchors.contains(&name),
+            None => raw
+                .get(number - 1)
+                .is_some_and(|line| anchors_in(uncommented(line)).any(|anchor| anchor == name)),
         }
     }
 
@@ -603,6 +678,71 @@ fn value_of(text: &str) -> Value<'_> {
     }
 }
 
+/// The properties that `text` starts with, each anchor, `&name`, and tag,
+/// `!tag`, of a node, with the white space after it, and what follows them.
+fn properties(text: &str) -> (&str, &str) {
+    let mut rest = text;
+    while rest.starts_with(['&', '!']) {
+        rest = token(rest).1;
+    }
+    text.split_at(text.len() - rest.len())
+}
+
+/// Whether `value`, what follows a key's colon and the value's properties,
+/// is a block scalar's header: `|` or `>`, then at most an indentation
+/// indicator, a digit from 1 to 9, and a chomping indicator, `+` or `-`, in
+/// either order. The scalar's lines follow it, indented further than the
+/// key, and YAML reads them as text, whatever they hold.
+fn is_block_header(value: &str) -> bool {
+    let Some(indicators) = value.strip_prefix(['|', '>']) else {
+        return false;
+    };
+    let digits = indicators
+        .chars()
+        .filter(|c| matches!(c, '1'..='9'))
+        .count();
+    let chomps = indicators
+        .chars()
+        .filter(|c| matches!(c, '+' | '-'))
+        .count();
+    digits <= 1 && chomps <= 1 && digits + chomps == indicators.chars().count()
+}
+
+/// Whether `text` holds a character that YAML may read as flow style:
+/// `,`, `[`, `]`, `{`, `}` or `:`.
+fn is_flow(text: &str) -> bool {
+    text.contains([',', '[', ']', '{', '}', ':'])
+}
+
+/// The names of the anchors on a line that the check read as a key and its
+/// value, `text`, without its comment: those in the properties of the key
+/// and of the value, where YAML reads them, and none in a scalar. `None`
+/// when the line may hold more: when its key, or its value but in quotes,
+/// holds what YAML may read as flow style. Some YAML readers take a flow
+/// collection to go on over lines at any indentation, so the line may be
+/// one of its lines, where a node, and its anchor, may start after a comma.
+fn anchors_on(text: &str) -> Option<Vec<&str>> {
+    let (before, key) = properties(text);
+    let rest = match key.chars().next()? {
+        '"' | '\'' => quoted(key)?.1.trim_start_matches([' ', '\t']),
+        _ => {
+            let (key, rest) = key.split_at(separator(key)?);
+            if is_flow(key) {
+                return None;
+            }
+            rest
+        }
+    };
+    let (marks, value) = properties(rest.strip_prefix(':')?.trim_start_matches([' ', '\t']));
+    let read = match value.chars().next() {
+        None => true,
+        Some('|' | '>') => is_block_header(value),
+        Some('"' | '\'') => quoted(value).is_some_and(|(_, after)| after.trim().is_empty()),
+        Some(_) => !is_flow(value),
+    };
+    read.then(|| anchors_in(before).chain(anchors_in(marks)).collect())
+}
+
 /// The word that `text` starts with, up to white space, and what follows
 /// that white space.
 fn token(text: &str) -> (&str, &str) {
@@ -686,6 +826,11 @@ fn anchors_in(line: &str) -> impl Iterator<Item = &str> {
 /// Whether `reference`, what a `uses:` names, is pinned; if not, what to
 /// say, after the file and the line.
 fn pinned(reference: &str) -> Result<(), String> {
+    // A path here. A reusable workflow there runs as the caller's commit
+    // holds it, and a step's action as the job's workspace holds it, which
+    // a job that checks out another commit or repository there changes. No
+    // workflow here names such an action: the issue that adds the first
+    // decides whether the check refuses one (ADR 0075).
     if reference.starts_with("./") || reference.starts_with("$/") {
         return Ok(());
     }
@@ -731,13 +876,46 @@ fn pinned(reference: &str) -> Result<(), String> {
         "an action"
     };
     let repository = name.split('/').take(2).collect::<Vec<_>>().join("/");
-    Err(format!(
+    let unpinned = format!(
         "`uses: {reference}` names {kind} by `{version}`, a tag, a branch or a short commit, \
          which whoever can push to {repository} can point at other code, and the job runs that \
-         code with its token. Name it by its full commit, 40 lowercase hexadecimal characters, \
-         with the version in a comment, as `uses: {name}@<commit> # {version}`: `gh api \
+         code with its token."
+    );
+    if name.eq_ignore_ascii_case("dtolnay/rust-toolchain") {
+        // The head of another of its branches is a commit that git may
+        // collect once the branch moves on. A commit of master stays, and
+        // needs the toolchain as an input.
+        let toolchain = toolchain(version);
+        return Err(format!(
+            "{unpinned} The action has no versions, only branches: name it by a full commit of \
+             its master branch, with `# master` beside it, and give it the toolchain as its \
+             `toolchain` input, which master needs, as the minimum-version job of \
+             `pull-request.yml` does: `uses: {name}@<commit> # master`, with `toolchain: \
+             {toolchain}` under `with:`. Name the commit that the other jobs name, which \
+             Dependabot moves with them, or master's newest: `gh api \
+             repos/{name}/commits/master --jq .sha` prints it (ADR 0073)."
+        ));
+    }
+    Err(format!(
+        "{unpinned} Name it by its full commit, 40 lowercase hexadecimal characters, with the \
+         version in a comment, as `uses: {name}@<commit> # {version}`: `gh api \
          repos/{repository}/commits/{version} --jq .sha` prints the commit (ADR 0030)."
     ))
+}
+
+/// The toolchain that a step which named `dtolnay/rust-toolchain` by
+/// `version` gives the action as its input once it names a commit of
+/// master. Each other branch installs the toolchain that it is named after,
+/// such as `stable` or `1.94.1`. For master, or what may be a commit, the
+/// step says which.
+fn toolchain(version: &str) -> &str {
+    let commit =
+        (7..=40).contains(&version.len()) && version.bytes().all(|b| b.is_ascii_hexdigit());
+    if commit || version.eq_ignore_ascii_case("master") {
+        "<toolchain>"
+    } else {
+        version
+    }
 }
 
 /// Whether `name` is `owner/repo`, or `owner/repo/path`.
@@ -916,6 +1094,51 @@ jobs:
                 "{text}{problem}"
             );
         }
+    }
+
+    /// ADR 0073: the action has only branches, and a commit of its master
+    /// branch needs the toolchain as an input. The commit of another branch
+    /// would not do.
+    #[test]
+    fn the_toolchain_by_a_branch_is_repaired_as_adr_0073_says() {
+        assert_eq!(
+            one(problems(PATH, &step("dtolnay/rust-toolchain@stable"))),
+            ".github/workflows/ci.yml:6: `uses: dtolnay/rust-toolchain@stable` names an action by \
+             `stable`, a tag, a branch or a short commit, which whoever can push to \
+             dtolnay/rust-toolchain can point at other code, and the job runs that code with its \
+             token. The action has no versions, only branches: name it by a full commit of its \
+             master branch, with `# master` beside it, and give it the toolchain as its \
+             `toolchain` input, which master needs, as the minimum-version job of \
+             `pull-request.yml` does: `uses: dtolnay/rust-toolchain@<commit> # master`, with \
+             `toolchain: stable` under `with:`. Name the commit that the other jobs name, which \
+             Dependabot moves with them, or master's newest: `gh api \
+             repos/dtolnay/rust-toolchain/commits/master --jq .sha` prints it (ADR 0073)."
+        );
+        // A branch named after a toolchain installs it. Master, or what may
+        // be a commit, installs the one that the step asks for.
+        for (reference, toolchain) in [
+            ("dtolnay/rust-toolchain@nightly", "nightly"),
+            ("dtolnay/rust-toolchain@1.94.1", "1.94.1"),
+            ("dtolnay/rust-toolchain@master", "<toolchain>"),
+            ("dtolnay/rust-toolchain@d915a31", "<toolchain>"),
+            ("Dtolnay/Rust-Toolchain@stable", "stable"),
+        ] {
+            let problem = one(problems(PATH, &step(reference)));
+            let name = reference
+                .split_once('@')
+                .map_or(reference, |(name, _)| name);
+            assert!(
+                problem.contains(&format!(
+                    "`uses: {name}@<commit> # master`, with `toolchain: {toolchain}` under `with:`"
+                )) && problem.contains(&format!("`gh api repos/{name}/commits/master --jq .sha`")),
+                "{problem}"
+            );
+        }
+        // Any other action is named by the commit that its version names.
+        assert!(
+            one(problems(PATH, &step("taiki-e/install-action@stable")))
+                .ends_with("--jq .sha` prints the commit (ADR 0030).")
+        );
     }
 
     #[test]
@@ -1158,6 +1381,117 @@ jobs:
         assert!(one(problems(PATH, "jobs: *jobs\n")).starts_with(
             ".github/workflows/ci.yml:1: the check cannot tell what this mapping of jobs, \
                  `*jobs`, reuses: no `&jobs` comes before it."
+        ));
+    }
+
+    /// YAML reads an anchor only in a node's properties: before a key, before
+    /// its value, or after an item's `-`. Text in a scalar that the check
+    /// reads, such as a script, between `&lint` and `*lint`, is no anchor,
+    /// and leaves the alias as it was.
+    #[test]
+    fn text_in_a_scalar_that_the_check_reads_is_no_anchor() {
+        for (anchored, outcome) in [
+            ("run: echo", None),
+            (
+                "uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+                Some(
+                    "this step, `*lint`, reuses `&lint`, from line 4, which holds a `uses:`. The \
+                     check reads each `uses:` where it is written",
+                ),
+            ),
+        ] {
+            for script in [
+                // As #253 found it: a script on the line of its key.
+                "run: echo &lint",
+                "run: 'echo &lint'",
+                "run: \"echo &lint\"",
+                "name: Lint &lint",
+                "run: &script echo &lint",
+                // A block scalar, whose lines are text whatever they hold.
+                "run: |\n          echo &lint\n          &lint\n          - &lint\n          # &lint",
+                "run: >-\n          &lint &lint\n\n          &lint",
+                "run: &script |2-\n           &lint",
+            ] {
+                let workflow = |text: &str| {
+                    format!(
+                        "jobs:\n  lint:\n    steps:\n      - &lint\n        {anchored}\n      - \
+                         {text}\n      - *lint\n"
+                    )
+                };
+                let with_text = workflow(script);
+                let found = problems(PATH, &with_text);
+                assert_eq!(
+                    found,
+                    problems(PATH, &workflow(&script.replace("&lint", "lint"))),
+                    "{with_text}"
+                );
+                match outcome {
+                    None => assert_eq!(found, Vec::<String>::new(), "{with_text}"),
+                    Some(problem) => assert!(
+                        one(found).starts_with(&format!(
+                            ".github/workflows/ci.yml:{}: {problem}",
+                            with_text.lines().count()
+                        )),
+                        "{with_text}"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Where the check does not read, or YAML may read flow style, it takes
+    /// any word that starts with `&` for an anchor, and refuses an alias
+    /// that may reuse it, rather than guess.
+    #[test]
+    fn text_that_the_check_does_not_read_may_be_an_anchor() {
+        for (text, line) in [
+            // The values of a step's `env:`, which the check skips.
+            ("env:\n          SCRIPT: |\n            &lint", 8),
+            // Flow style, where `&lint` marks the mapping after it.
+            (
+                "run: echo\n        with: {a: b, c: &lint {uses: actions/checkout@v7.0.1}}",
+                7,
+            ),
+            (
+                "run: echo\n        with: [a, &lint {uses: actions/checkout@v7.0.1}]",
+                7,
+            ),
+        ] {
+            let workflow = format!(
+                "jobs:\n  lint:\n    steps:\n      - &lint\n        run: echo\n      - {text}\n      \
+                 - *lint\n"
+            );
+            assert_eq!(
+                one(problems(PATH, &workflow)),
+                format!(
+                    ".github/workflows/ci.yml:{}: the check cannot tell what this step, `*lint`, \
+                     reuses: `&lint`, on line {line}, marks what the check does not read. Write \
+                     the step out in full (ADR 0075).",
+                    workflow.lines().count()
+                ),
+                "{workflow}"
+            );
+        }
+
+        // A flow collection may go on over the lines below, at any
+        // indentation for some YAML readers, which take `&lint`, after a
+        // comma, for an anchor. The check reads that line as a key, `B`, and
+        // a value in plain text, but holds such a value's `&lint` an anchor.
+        let flow = "\
+jobs:
+  lint:
+    steps:
+      - &lint
+        run: echo
+    env: { A: a,
+    B: b, C: &lint {uses: actions/checkout@v7.0.1} }
+  again:
+    steps:
+      - *lint
+";
+        assert!(one(problems(PATH, flow)).starts_with(
+            ".github/workflows/ci.yml:10: the check cannot tell what this step, `*lint`, reuses: \
+             `&lint`, on line 7, marks what the check does not read."
         ));
     }
 
@@ -1488,5 +1822,75 @@ jobs:
 
         // A repository without workflows has none to check.
         assert_eq!(check(&crate::Fixture::new().0), Vec::<String>::new());
+    }
+
+    /// Opening a named pipe waits until something opens it to write. The
+    /// check reports an entry with a workflow's name that is neither a file
+    /// nor a folder, such as a pipe, without opening it, and so returns.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_neither_a_file_nor_a_folder_is_reported_without_being_opened() {
+        let fixture = crate::Fixture::new();
+        fixture.write(".github/workflows/sound.yml", SOUND);
+        let pipe = fixture.0.join(WORKFLOWS).join("x.yml");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo {}", pipe.display());
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let root = fixture.0.clone();
+        // A check that opens the pipe waits for ever: this thread with it.
+        let _checking = std::thread::spawn(move || sender.send(check(&root)));
+        let found = receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("the check returns within a second");
+        assert_eq!(
+            found,
+            [
+                ".github/workflows/x.yml is neither a file nor a folder, but something such as a \
+              named pipe or a device, which no commit can hold, so it is no workflow. The check \
+              does not open it, since reading it may wait for ever: remove it, or move it out of \
+              .github/workflows."
+            ]
+        );
+    }
+
+    /// A link is checked as what it leads to: a file is read, a folder is
+    /// skipped, and a link that leads nowhere cannot be read.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_checked_as_what_it_leads_to() {
+        let fixture = crate::Fixture::new();
+        let tagged = step("actions/checkout@v7.0.1");
+        fixture.write("elsewhere/tagged.yml", &tagged);
+        fixture.write("elsewhere/folder/a.yml", &tagged);
+        fixture.write(".github/workflows/sound.yml", SOUND);
+        let workflows = fixture.0.join(WORKFLOWS);
+        for (target, name) in [
+            ("elsewhere/tagged.yml", "file.yml"),
+            ("elsewhere/folder", "folder.yml"),
+            ("elsewhere/gone.yml", "gone.yml"),
+        ] {
+            std::os::unix::fs::symlink(fixture.0.join(target), workflows.join(name))
+                .expect("make a link");
+        }
+
+        let found = check(&fixture.0);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(
+            found[0].starts_with(".github/workflows/file.yml:6: `uses: actions/checkout@v7.0.1`"),
+            "{}",
+            found[0]
+        );
+        assert!(
+            found[1].starts_with(&format!(
+                "Could not read {}: ",
+                workflows.join("gone.yml").display()
+            )) && found[1].ends_with(". Make it readable, or remove it."),
+            "{}",
+            found[1]
+        );
     }
 }
