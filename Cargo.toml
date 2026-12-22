@@ -257,6 +257,23 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 utoipa = { version = "6.0.0", features = ["axum_extras", "uuid", "preserve_order"] }
 utoipa-axum = "0.3.0"
 uuid = { version = "1.29.3", features = ["serde", "v7"] }
+# Verus's library, which contracts and proofs are written with (ADR 0091).
+# It is the one made for the Verus of `[workspace.metadata.prove]`, below:
+# move the two together.
+vstd = "=0.0.0-2026-12-20-0236"
+
+# The Verus release that `cargo xtask prove` fetches (ADR 0091): the version
+# of Rust it runs on, and the SHA-256 of its archive for each platform. How
+# to move to a new one: docs/guides/prove-a-function.md.
+[workspace.metadata.prove]
+verus = "0.2026.12.20.7c69201"
+rust = "1.100.1"
+
+[workspace.metadata.prove.sha256]
+arm64-linux = "56a7e8e065e86b8fb0532f5543c7290061f8c86b0788d15df8b6a8b1f22bb8aa"
+arm64-macos = "2b4d17369c8e8e19d20455cda8ac057685c0f0735483ea964f99f4c7ba56627c"
+x86-linux = "eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365"
+x86-macos = "0b9bceedafd35b5965216d9f4fa5e488e4e2fa2c9048e2c5293add2d9e68843a"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
