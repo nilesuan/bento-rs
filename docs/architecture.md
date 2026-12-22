@@ -77,6 +77,8 @@ No crate of a module depends on a crate of another module, not even as a dev-dep
 
 In addition, `kernel`, `contracts`, `domain` and `application` must not depend on framework or I/O crates (axum, async-graphql, sqlx, tokio, tower, lettre, …). The list is `FRAMEWORK_CRATES` in `xtask/src/architecture.rs`.
 
+`vstd`, the library that contracts and proofs are written with, is for `kernel` and the domains alone ([ADR 0091](adr/0091-prove-what-tests-cannot-cover-with-verus.md)).
+
 `cargo test` runs the check through `xtask/tests/architecture.rs`; `cargo xtask architecture` runs it alone. Rules live in code, not just in this document, so they cannot drift apart unnoticed.
 
 ### Dependency inversion

@@ -26,6 +26,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Lint, exactly as CI does on `main` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Format | `cargo fmt --all` |
 | Architecture check | `cargo xtask architecture` |
+| Prove the contracts in `verus!` blocks, as CI does | `cargo xtask prove` (`-p <crate>` for one) |
 | Check new migrations against the rules, as CI does | `cargo xtask migrations` (`--base <branch>` if it does not merge into `main`) |
 | Update the GraphQL and OpenAPI snapshots | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi` |
 | Make `.env`, once | `cp .env.example .env && echo "AUTH_JWT_SECRET=$(openssl rand -base64 48)" >> .env` |
@@ -53,7 +54,7 @@ CI runs the same commands and rejects any failure: on a branch, only for what yo
 
 ## Rules
 
-The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), `cargo xtask migrations`, clippy and the snapshots enforce these. A failing check says how to fix the problem: fix the code, don't weaken the check. Changing a rule is an architecture decision and needs an ADR.
+The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), `cargo xtask migrations`, `cargo xtask prove`, clippy and the snapshots enforce these. A failing check says how to fix the problem: fix the code, don't weaken the check. Changing a rule is an architecture decision and needs an ADR.
 
 1. **Dependencies point inward.** Inside a module: `api → application → domain ← infrastructure`, and `application` may use its own `contracts`. The full table is in [docs/architecture.md](docs/architecture.md#the-dependency-rule).
 2. **Inner layers stay pure.** `shared/kernel`, `contracts`, `domain` and `application` must not depend on axum, async-graphql, sqlx, tokio, tower or any other I/O crate. If you need I/O, define a trait (a port) in `domain` and implement it in `infrastructure`.
@@ -71,6 +72,7 @@ The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), `ca
 14. **Secrets stay secret.** Passwords, tokens and client secrets are stored only as hashes, except in the emails that carry a link: the notifications outbox keeps each email's body until it is sent or given up on. They are never logged, and never in a `Debug` output: types that hold one implement `Debug` by hand and redact it. An email's body counts, since it may carry a link with a token in it.
 15. **Features are off by default.** Put behaviour behind a feature when it should reach users gradually, or be switched off without a deploy. A feature is a `kernel::Feature` declared in the module's `domain/src/features.rs` and listed in its `FEATURES`. The use case asks for it first, `self.features.require(actor, REORDER).await?`, so that while the feature is off for the caller the use case does not exist (`feature.unavailable`, 404). A feature is off until an admin turns it on, for everyone, a share of users or named users, and off whenever its rollout cannot be read. Nothing in code turns one on. Flags decide what is released, policies who may use it. Once a feature is on for everyone, delete it and its checks, and never reuse its name. See [docs/architecture.md](docs/architecture.md#feature-flags).
 16. **Every primary key is made of UUIDs** ([ADR 0028](docs/adr/0028-uuid-primary-keys.md)). Use `id UUID PRIMARY KEY` with UUIDv7: the domain makes entity IDs as newtypes; adapters make IDs for rows the domain never shows, such as tokens. Only built-in roles and policies and identity provider users get derived UUIDv8 IDs. A link table is keyed by the IDs it links. Routes and policies use lookup values such as names or hashes, kept `NOT NULL UNIQUE`. `cargo xtask migrations` checks that keys use UUIDs.
+17. **Prove what tests cannot cover.** When you write, or fix a bug in, pure code that decides who may do what, matches or reads what a caller sent, or computes a limit, state its contract in a `verus!` block of its `domain` crate and prove it, where Verus can: [how](docs/guides/prove-a-function.md), as access's `glob` does ([ADR 0091](docs/adr/0091-prove-what-tests-cannot-cover-with-verus.md)). After each change to code with a contract, `cargo xtask prove` and the crate's tests pass. The contract is the maintainer's: one on `main` changes only with their agreement. Never make a proof pass by promising less, adding a `requires` or moving code out of `verus!`: stop, and say what fails.
 
 ## Configure, without code
 
@@ -82,7 +84,7 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 
 ## Definition of done
 
-- `cargo fmt --all`, clippy with `-D warnings` and `cargo test --workspace` pass. If you touched SQL, the Postgres tests pass too, and so does `cargo xtask migrations`.
+- `cargo fmt --all`, clippy with `-D warnings` and `cargo test --workspace` pass. If you touched SQL, the Postgres tests pass too, and so does `cargo xtask migrations`; if a crate with contracts, `cargo xtask prove`.
 - New behaviour has tests at the lowest level that can show it ([docs/testing.md](docs/testing.md)).
 - `server/schema.graphql` and `server/openapi.json` are regenerated and committed if the API changed.
 - Docs are updated when commands, rules, layout or behaviour change, including this file and the AGENTS.md of the folder you changed.

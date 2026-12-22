@@ -23,13 +23,14 @@ This repository is AI-first: most changes are expected to be written by coding a
 
 ## Reviewing a pull request
 
-CI already checks formatting, lints, tests, the dependency rule, the GraphQL snapshot and the OpenAPI snapshot. Reviewers focus on what machines can't check:
+CI already checks formatting, lints, tests, proofs, the dependency rule, the GraphQL snapshot and the OpenAPI snapshot. Reviewers focus on what machines can't check:
 
 - Does it do what the issue asked, and nothing more?
 - Are the business rules in the domain and the use cases, rather than in handlers, resolvers or adapters?
 - Does every use case that reads or changes data ask the authorizer about its caller (`&Actor`) first, and do the tests try the callers who must be refused: another user, someone no policy allows, nobody signed in? Does a new action have a place in a built-in policy, or a reason not to?
 - Do passwords, tokens and other secrets stay out of logs, `Debug` output and error messages?
 - Do the tests show the behaviour, or do they just execute the code?
+- Does each new or changed contract in a `verus!` block promise all that the function should do, and no less than before? A proof shows only that the code keeps its contract ([ADR 0091](docs/adr/0091-prove-what-tests-cannot-cover-with-verus.md)).
 - Is every new dependency needed, and is it in the right layer?
 - Do new error codes follow `<module>.<snake_case>`, with no shipped code changed?
 - Are the `server/schema.graphql` and `server/openapi.json` diffs intended, and backward compatible ([ADR 0037](docs/adr/0037-what-the-api-promises-its-clients.md))? A REST change shows in `server/openapi.json`.
