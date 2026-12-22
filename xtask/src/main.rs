@@ -21,7 +21,11 @@ commands:
                     calls for: `integrations`, `services` and `runs`
                     (xtask/src/integrations.rs)
   architecture    check crate dependencies and migrations against the rules
-                  in docs/architecture.md (also runs as part of `cargo test`)
+                  in docs/architecture.md, that each use case asks its
+                  authorizer or names its exception (ADR 0080), the
+                  AGENTS.md files, and that each workflow names what it runs
+                  by commit or digest (ADR 0075); also runs as part of
+                  `cargo test`
   integrations    list the integrations: the services that some tests need,
                   and the files whose change calls for their tests
     --check [<cargo test options>]

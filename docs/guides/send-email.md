@@ -29,7 +29,7 @@ Every transport needs `MAIL_FROM`, such as `Shop <no-reply@shop.example>`. Its d
 | --- | --- | --- |
 | `MAIL_TRANSPORT` | `smtp` | One of the transports above |
 | `MAIL_FROM` | `no-reply@example.com` | The sender: an address, or a name and an address |
-| `MAIL_SMTP_URL` | `smtp://localhost:1025` | For `smtp`, the server: [below](#smtp-relays) |
+| `MAIL_SMTP_URL` | `smtp://localhost:1025` | For `smtp`, the server: [below](#smtp-relays). With a password, off this machine, only over TLS |
 | `MAIL_API_KEY` | required for an API but SES's | The provider's API key, or Postmark's server token. Keep it in your secret store; it never reaches the logs |
 | `MAIL_API_URL` | the provider's usual address | Only when the API is somewhere else, such as another region. `https` only, or `http` on localhost |
 | `MAIL_MAILGUN_DOMAIN` | required for `mailgun` | The sending domain you set up at Mailgun, such as `mg.shop.example` |
@@ -151,7 +151,8 @@ Every one of these providers also runs an SMTP relay, and so do others, such as 
 
 - `smtps://…:465` for TLS from the start.
 - `smtp://…:587?tls=required` for STARTTLS.
-- Never use plain `smtp://` without `?tls=required` outside your machine, since it sends the password and every email unencrypted.
+- Plain `smtp://` sends the password and every email unencrypted, and so does `?tls=opportunistic` whenever the relay does not offer STARTTLS, which whoever is on the way can arrange. A URL that holds a password, for a relay off this machine, must use one of the two above, or no command starts: `invalid value for MAIL_SMTP_URL (not shown, as it may hold a secret)`, followed by what to use. Plain SMTP is for a relay on this machine, such as Mailpit's `smtp://localhost:1025`, or for one that takes no password, whose emails, links included, still cross the network in clear.
+- The client trusts only public certificate authorities, so a relay whose certificate a private one signed needs a public certificate, or must take no password.
 - `tls` is the only parameter. Any other, such as a misspelt `tls`, a second `tls` or a fragment (`#…`), stops the server at start.
 
 | Provider | `MAIL_SMTP_URL` | User name | Password |

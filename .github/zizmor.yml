@@ -6,16 +6,11 @@ rules:
   unpinned-uses:
     config:
       policies:
-        # ADR 0030's one exception: dtolnay/rust-toolchain has branches, not
-        # versions, so it is named `@stable` in jobs that ship nothing.
-        # zizmor cannot tell which jobs those are, so here it may go by any
-        # branch or tag; #145 asks for a check that holds it to `@stable`, in
-        # jobs whose token can only read.
-        dtolnay/rust-toolchain: ref-pin
-        # Every other action and reusable workflow by a full commit. This
-        # policy leaves images out: zizmor fails a `docker://` step whose
-        # image has neither a tag nor a digest, or `latest` and no digest, but
-        # passes one named by any other tag, such as a version, without its
-        # digest (ADR 0059). Pin that by digest all the same, as the root's
-        # AGENTS.md says.
+        # Every action and reusable workflow by a full commit,
+        # dtolnay/rust-toolchain included: every job names the same commit of
+        # its master branch (ADR 0073). This policy leaves images out: zizmor
+        # fails a `docker://` step whose image has neither a tag nor a digest,
+        # or `latest` and no digest, but passes one named by any other tag,
+        # such as a version, without its digest (ADR 0059). `cargo test`
+        # refuses that one, and any `uses:` that is not pinned (ADR 0075).
         "*": hash-pin

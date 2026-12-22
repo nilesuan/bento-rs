@@ -1,19 +1,25 @@
 //! The contracts of the files ports: checks that every adapter must pass,
 //! so that any of them can replace another. `kernel::contract_tests!` runs
-//! each check against each adapter, as `<adapter>::<check>`.
+//! each check against each adapter, as `<adapter>::<check>`. The adapters
+//! of [`FileRepository`] keep the records of deletions that its `delete`
+//! saves, and read them as a [`ChangeLog`].
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
 #![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
 
 use files_domain::{
-    BlobKey, BlobStore, ContentType, File, FileId, FileName, FileRepository, OwnerId,
+    BlobKey, BlobStore, ChangeLog, ContentType, File, FileId, FileName, FileRepository, OwnerId,
+    authorization::{self, DELETE_FILE},
 };
 use files_infrastructure::{
     InMemoryBlobStore, InMemoryFileRepository, LocalBlobStore, PgFileRepository, S3BlobStore,
     S3Settings,
 };
-use kernel::{AppError, PageRequest, TimeAndId, TimeDelta, Timestamp};
+use kernel::{
+    Actor, AppError, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeAndId, TimeDelta,
+    Timestamp,
+};
 use object_store::aws::AmazonS3Builder;
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
@@ -32,6 +38,8 @@ mod records {
             deletes_files,
             deleting_a_missing_file_is_not_found,
             finds_some_of_an_owners_files_up_to_a_limit,
+            records_who_deleted_each_file,
+            a_duplicate_record_leaves_the_file_as_it_was,
         ];
 
         #[tokio::test]
@@ -55,6 +63,24 @@ mod records {
 
     fn owner() -> OwnerId {
         OwnerId::from_uuid(Uuid::now_v7())
+    }
+
+    /// An adapter of both ports, as each of ours is: the records are read
+    /// from the store that saves them.
+    trait Store: FileRepository + ChangeLog {}
+    impl<T: FileRepository + ChangeLog> Store for T {}
+
+    /// The record of `by` deleting `file`, `at`.
+    fn deleted_by(by: &Actor, file: &File, at: Timestamp) -> Change {
+        Change::new(by, DELETE_FILE, authorization::file(file.id()), at)
+            .principal(file.owner_id().as_uuid())
+    }
+
+    async fn recorded(files: &dyn Store, filter: &ChangeFilter) -> Vec<Change> {
+        ChangeLog::list(files, filter, PageRequest::first(100).expect("a page"))
+            .await
+            .expect("the changes")
+            .into_items()
     }
 
     async fn stores_and_finds_files(files: &dyn FileRepository) {
@@ -183,25 +209,36 @@ mod records {
         assert_eq!(second.items(), &all[2..4]);
     }
 
-    async fn deletes_files(files: &dyn FileRepository) {
+    async fn deletes_files(files: &dyn Store) {
         let file = file_at(owner(), "a.txt", Timestamp::now());
         let kept = file_at(file.owner_id(), "b.txt", Timestamp::now());
         files.insert(&file).await.expect("insert");
         files.insert(&kept).await.expect("insert");
 
-        files.delete(file.id()).await.expect("delete");
+        files.delete(file.id(), None).await.expect("delete");
 
         assert_eq!(files.find_by_id(file.id()).await.expect("find"), None);
         assert_eq!(files.find_by_id(kept.id()).await.expect("find"), Some(kept));
+        assert!(
+            recorded(files, &ChangeFilter::default()).await.is_empty(),
+            "no record given, none saved"
+        );
     }
 
-    async fn deleting_a_missing_file_is_not_found(files: &dyn FileRepository) {
+    async fn deleting_a_missing_file_is_not_found(files: &dyn Store) {
+        let missing = file_at(owner(), "a.txt", Timestamp::now());
+        let deletion = deleted_by(&Actor::user(Uuid::now_v7()), &missing, SystemClock.now());
+
         let err = files
-            .delete(FileId::generate())
+            .delete(missing.id(), Some(&deletion))
             .await
             .expect_err("no such file");
 
         assert_eq!(err.code(), "files.not_found");
+        assert!(
+            recorded(files, &ChangeFilter::default()).await.is_empty(),
+            "nothing deleted, nothing recorded"
+        );
     }
 
     async fn finds_some_of_an_owners_files_up_to_a_limit(files: &dyn FileRepository) {
@@ -231,6 +268,103 @@ mod records {
         assert!(two.iter().all(|file| adas.contains(file)), "only hers");
         assert_eq!(by_id(all), adas);
         assert!(none.is_empty());
+    }
+
+    async fn records_who_deleted_each_file(files: &dyn Store) {
+        let (admin, robot) = (Uuid::now_v7(), Uuid::now_v7());
+        let (ada, bob) = (owner(), owner());
+        let now = SystemClock.now();
+        let mut records = Vec::new();
+        let mut deleted = Vec::new();
+        for (minutes, whose, by) in [
+            (0, ada, Some(Actor::user(admin))),
+            (1, bob, Some(Actor::service_account(robot))),
+            // Her own: no record.
+            (2, ada, None),
+            (3, ada, Some(Actor::user(admin))),
+        ] {
+            let file = file_at(whose, "a.txt", now);
+            files.insert(&file).await.expect("insert");
+            let change = by.map(|by| deleted_by(&by, &file, now + TimeDelta::minutes(minutes)));
+            files
+                .delete(file.id(), change.as_ref())
+                .await
+                .expect("delete");
+            assert_eq!(files.find_by_id(file.id()).await.expect("find"), None);
+            records.extend(change);
+            deleted.push(file.id());
+        }
+        records.reverse();
+
+        assert_eq!(
+            recorded(files, &ChangeFilter::default()).await,
+            records,
+            "each record as given, the newest first, and nothing else"
+        );
+        let by_the_admin = ChangeFilter {
+            actor: Some(admin),
+            ..ChangeFilter::default()
+        };
+        assert_eq!(
+            recorded(files, &by_the_admin).await,
+            [records[0].clone(), records[2].clone()]
+        );
+        let about_bob = ChangeFilter {
+            principal: Some(bob.as_uuid()),
+            ..ChangeFilter::default()
+        };
+        assert_eq!(recorded(files, &about_bob).await, &records[1..2]);
+        let on_bobs_file = ChangeFilter {
+            resource: Some(authorization::file(deleted[1])),
+            ..ChangeFilter::default()
+        };
+        assert_eq!(recorded(files, &on_bobs_file).await, &records[1..2]);
+        let first = ChangeLog::list(
+            files,
+            &ChangeFilter::default(),
+            PageRequest::first(2).expect("a page"),
+        )
+        .await
+        .expect("a page");
+        let rest = ChangeLog::list(
+            files,
+            &ChangeFilter::default(),
+            PageRequest::after(first.next_cursor().expect("more").clone(), 2).expect("a page"),
+        )
+        .await
+        .expect("a page");
+        assert_eq!(first.items(), &records[..2]);
+        assert_eq!(rest.items(), &records[2..]);
+    }
+
+    async fn a_duplicate_record_leaves_the_file_as_it_was(files: &dyn Store) {
+        let (ada, bob) = (owner(), owner());
+        let hers = file_at(ada, "a.txt", Timestamp::now());
+        let his = file_at(bob, "b.txt", Timestamp::now());
+        files.insert(&hers).await.expect("insert hers");
+        files.insert(&his).await.expect("insert his");
+        let admin = Actor::user(Uuid::now_v7());
+        let now = SystemClock.now();
+        let first = deleted_by(&admin, &hers, now);
+        files
+            .delete(hers.id(), Some(&first))
+            .await
+            .expect("delete hers");
+
+        let mut duplicate = deleted_by(&admin, &his, now);
+        duplicate.id = first.id;
+        let err = files
+            .delete(his.id(), Some(&duplicate))
+            .await
+            .expect_err("duplicate change id");
+
+        assert_eq!(err.code(), "internal");
+        assert_eq!(
+            files.find_by_id(his.id()).await.expect("find"),
+            Some(his),
+            "saved together or not at all"
+        );
+        assert_eq!(recorded(files, &ChangeFilter::default()).await, [first]);
     }
 }
 

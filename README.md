@@ -3,7 +3,7 @@
 [![CI](https://github.com/nilesuan/bento-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/nilesuan/bento-rs/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/nilesuan/bento-rs/badge)](https://scorecard.dev/viewer/?uri=github.com/nilesuan/bento-rs)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Rust 1.94.1+](https://img.shields.io/badge/rust-1.94.1%2B-orange.svg)
+![Rust 1.95.0+](https://img.shields.io/badge/rust-1.95.0%2B-orange.svg)
 
 A Rust API boilerplate: a **modular monolith** built with **clean architecture**, serving **REST and GraphQL** from one binary, with accounts, IAM-style access policies, feature flags, email and file storage ready to use. It is designed to be extended by AI coding agents, with people reviewing.
 
@@ -14,7 +14,7 @@ One box, separate compartments: every module owns its code and its data, and no 
 - **One binary, many modules.** Each module is a set of crates, one per layer: `contracts`, `domain`, `application`, `infrastructure`, `api`. The `server` crate wires them into a single `bento` binary.
 - **Dependency inversion, enforced.** The domain declares ports (traits), infrastructure implements them, and only `server` chooses the implementations. `cargo test` fails when a dependency points the wrong way or a framework leaks into an inner layer.
 - **Adapters you can swap.** Each port has one contract suite that every adapter of it must pass: in memory, Postgres, a local directory, S3. Passing it is what lets one adapter replace another.
-- **REST and GraphQL over the same use cases.** axum 0.8 and async-graphql 7 share one set of wire types. GraphiQL is included, and the GraphQL schema is committed as a snapshot that the tests compare against.
+- **REST and GraphQL over the same use cases.** axum 0.8 and async-graphql 7 share one set of wire types. GraphiQL is included for development, where `.env.example` turns it on with introspection; a deployment serves neither unless it sets `APP_GRAPHIQL` and `APP_GRAPHQL_INTROSPECTION`. The GraphQL schema is committed as a snapshot that the tests compare against.
 - **PostgreSQL, partitioned by module.** sqlx 0.9; each module has its own schema and its own migration history; migrations are embedded in the binary.
 - **Central by default, separate when needed.** Every module uses the central database and cache, and any one of them can have its own database, read replica or Redis with one variable (`FILES_DATABASE_URL`). Lists read from a replica when there is one (`DATABASE_READ_URL`).
 - **Accounts and sign-in.** Sign-up, sign-in, email verification and password reset. Passwords are hashed with Argon2id; sessions are 15-minute JWT access tokens and refresh tokens that rotate on every use, and a stolen refresh token that gets used twice ends the session. Signing out stops the session's access tokens at once: on every instance when they share a Redis (`CACHE_URL`), and only on the one that took it when they do not. Sign-up is limited per address; sign-in and password reset link requests are also limited per email, and new verification link requests per user, in addition to their address limits. Token requests for existing service accounts have only an address limit. Disabling it leaves those requests unlimited, with no per-account limit. Past a limit, REST and the token endpoint answer 429 with `Retry-After`, and GraphQL a 200 with a `TOO_MANY_REQUESTS` error that carries `retryAfter`.
@@ -108,7 +108,7 @@ curl -s localhost:8080/graphql -H "authorization: Bearer $TOKEN" -H 'content-typ
 # {"data":{"me":{"email":"ada@example.com","name":"Ada Lovelace"},"orders":[{"totalCents":4200,"status":"PLACED"}]}}
 ```
 
-Or open <http://localhost:8080/graphql> for GraphiQL, add `{"Authorization": "Bearer <the accessToken>"}` under Headers, and try:
+Or open <http://localhost:8080/graphql> for GraphiQL, which the `.env` made from `.env.example` turns on. Its history keeps the headers of each operation it runs, a token among them, in the browser's local storage for that address. Add `{"Authorization": "Bearer <the accessToken>"}` under Headers, and try:
 
 ```graphql
 mutation {
@@ -204,7 +204,7 @@ docs/                    architecture, conventions, testing, guides, decision re
 | `cargo xtask affected` | The packages your change can affect, which CI checks on each push: `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi`, which tests nothing when nothing is affected. On stderr, the integration tests a pull request runs for it, and the commands that run them |
 | `cargo test --workspace -- --include-ignored` | Every test, as CI runs them on `main`, with `DATABASE_URL` set to a running Postgres, and S3Mock, ElasticMQ, RabbitMQ and Valkey running |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lint, as CI does |
-| `cargo xtask architecture` | Check the dependency rule and migration layout |
+| `cargo xtask architecture` | Check the dependency rule, the migration layout, the AGENTS.md files, and that each workflow names what it runs by commit or digest |
 | `cargo xtask migrations` | Check that your new migrations keep the running release working, and that merged ones are unchanged |
 | `cargo xtask rename <name>` | Turn the template into your project |
 | `docker build -t bento .` | Build the production image |
@@ -225,7 +225,7 @@ The full steps are in [docs/guides/new-project.md](docs/guides/new-project.md).
 This repository is built to be changed by coding agents and reviewed by people:
 
 - **[AGENTS.md](AGENTS.md)** holds the commands, rules and definition of done. Each folder with rules of its own has an AGENTS.md too, such as [modules/AGENTS.md](modules/AGENTS.md), with the recipes for work in a module. Codex, Cursor, Copilot, Gemini and others read them directly; Claude Code reads each through the CLAUDE.md beside it.
-- **Rules are executable.** Layer dependencies, framework-free inner layers, migration names, migrations that would break or block the running release, `unwrap`, indexing, slicing and `panic!` outside tests and changes to the GraphQL schema are all checked by `cargo test`, `cargo xtask`, clippy and CI, with messages that explain the fix.
+- **Rules are executable.** Layer dependencies, framework-free inner layers, migration names, migrations that would break or block the running release, actions and images that a workflow does not pin, `unwrap`, indexing, slicing and `panic!` outside tests and changes to the GraphQL schema are all checked by `cargo test`, `cargo xtask`, clippy and CI, with messages that explain the fix.
 - **Feedback is fast.** The test suite runs in seconds without a database, so agents can run it after every change.
 - **There are patterns to copy.** Eight complete modules, and guides for [adding a use case](docs/guides/add-a-use-case.md), [adding a module](docs/guides/add-a-module.md) and [running work in the background](docs/guides/run-work-in-the-background.md) whose code has been compiled and tested.
 - **Decisions are written down** in [docs/adr/](docs/adr/), so they are not undone by accident.
@@ -249,7 +249,7 @@ To hand work to an agent, open an issue with the **Task** template (goal, accept
 
 ## Not included yet
 
-These are deliberate gaps, each a good first decision record and pull request: limits on requests beyond the account flows and the token endpoint, passwords and an identity provider together, multi-factor authentication without a provider, SMS and push notifications, asynchronous events between modules, an OpenAPI document, and streaming uploads and presigned S3 URLs.
+These are deliberate gaps, each a good first decision record and pull request: limits on requests beyond the account flows and the token endpoint, passwords and an identity provider together, multi-factor authentication without a provider, SMS and push notifications, asynchronous events between modules, and streaming uploads and presigned S3 URLs.
 
 ## License
 

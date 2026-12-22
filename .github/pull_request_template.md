@@ -22,7 +22,7 @@
 - [ ] New behaviour has tests at the right level ([docs/testing.md](../docs/testing.md))
 - [ ] New use cases check the caller, with tests for the callers who must be refused
 - [ ] Behaviour that should reach users gradually is behind a feature, off until an admin turns it on
-- [ ] `server/schema.graphql` is regenerated if the GraphQL schema changed
+- [ ] `server/schema.graphql` is regenerated if the GraphQL schema changed, and `server/openapi.json` if a REST route or wire type did
 - [ ] Migrations are new files only; no merged migration was edited
 - [ ] Docs, and the AGENTS.md of each folder changed, are updated if commands, rules, layout or behaviour changed
 - [ ] An ADR is added for any architectural decision

@@ -5,6 +5,7 @@
 use async_graphql::{Enum, SimpleObject};
 use kernel::{AppError, Author, Change, ChangeFilter, PageRequest};
 use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::DateTime;
@@ -12,7 +13,7 @@ use crate::DateTime;
 /// Who made a change: `USER`, `SERVICE_ACCOUNT`, `SYSTEM` (startup, a
 /// command such as `bento grant-role`, or a job such as a deleted user's
 /// erasure) or `ANONYMOUS`, the same in JSON and GraphQL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Enum, ToSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[graphql(name = "ChangeActorKind")]
 pub enum ActorKindDto {
@@ -24,7 +25,7 @@ pub enum ActorKindDto {
 
 /// A change to who may do what: who made it, which action, on what, and
 /// when. Kept for good: nothing changes or deletes one.
-#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Change")]
 pub struct ChangeDto {
@@ -70,14 +71,23 @@ impl From<Change> for ChangeDto {
 /// The query of a REST list of changes:
 /// `?actor=<id>&principal=<id>&resource=<urn>&limit&after&before`. An id
 /// that is not a UUID gets the standard 400.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct ChangeQuery {
+    /// Only the changes that this user or service account made.
     actor: Option<Uuid>,
+    /// Only the changes that gave something to this user or service
+    /// account, or took something from them.
     principal: Option<Uuid>,
+    /// Only the changes to this resource, by its URN.
     resource: Option<String>,
-    /// As sent, so that any value out of range is `page.invalid_limit`.
+    /// How many changes a page holds.
+    // Read as sent, so that any value out of range is `page.invalid_limit`.
+    #[param(value_type = u32, required = false, minimum = 1, maximum = 100, default = 20)]
     limit: Option<String>,
+    /// The `nextCursor` of the page before the one wanted.
     after: Option<String>,
+    /// The `previousCursor` of the page after the one wanted.
     before: Option<String>,
 }
 

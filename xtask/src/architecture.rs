@@ -202,7 +202,8 @@ fn rule(role: &Role) -> &'static str {
 ///
 /// Telemetry's crates are among them: inner layers record what happens
 /// with `tracing` alone, and only `platform::telemetry` decides where it
-/// goes (ADR 0017).
+/// goes (ADR 0017). So are utoipa's: only `web`, the `api` crates and
+/// `server` describe the REST API (ADR 0078).
 pub const FRAMEWORK_CRATES: &[&str] = &[
     "actix-web",
     "async-graphql",
@@ -228,6 +229,8 @@ pub const FRAMEWORK_CRATES: &[&str] = &[
     "tower",
     "tower-http",
     "tracing-opentelemetry",
+    "utoipa",
+    "utoipa-axum",
 ];
 
 /// Checks the workspace at `root`. Returns one message per broken rule; each
@@ -270,26 +273,34 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
                     target,
                     dev,
                 )),
-                None if !dev
-                    && role.is_inner()
-                    && FRAMEWORK_CRATES.contains(&dependency.name.as_str()) =>
-                {
-                    violations.push(format!(
-                        "{from} ({role}) depends on {dep}, which brings I/O or a framework into an \
-                         inner layer. Define a trait (a port) in the domain and implement it in the \
-                         module's infrastructure or api crate instead.",
-                        from = package.name,
-                        dep = dependency.name,
-                    ));
-                }
-                None => {}
+                None => violations.extend(framework_violation(
+                    &package.name,
+                    role,
+                    &dependency.name,
+                    dev,
+                )),
             }
         }
     }
 
     violations.extend(check_migrations(root)?);
+    violations.extend(crate::authorization::check(root)?);
     violations.extend(crate::agents::check(root));
+    violations.extend(crate::workflows::check(root));
     Ok(violations)
+}
+
+/// Why `from`, of `role`, may not depend on `dependency`, a crate outside
+/// the workspace, or `None` when it may: an inner layer may not use one of
+/// [`FRAMEWORK_CRATES`], except in its tests.
+fn framework_violation(from: &str, role: &Role, dependency: &str, dev: bool) -> Option<String> {
+    (!dev && role.is_inner() && FRAMEWORK_CRATES.contains(&dependency)).then(|| {
+        format!(
+            "{from} ({role}) depends on {dependency}, which brings I/O or a framework into an \
+             inner layer. Define a trait (a port) in the domain and implement it in the \
+             module's infrastructure or api crate instead."
+        )
+    })
 }
 
 /// Extra advice for the most common mistakes.
@@ -487,7 +498,8 @@ fn has_own_migration_history(config: &str, module: &str) -> bool {
     compact.contains(&table) && creates_schema
 }
 
-fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
+/// The entries of `dir`, sorted.
+pub(crate) fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut paths = fs::read_dir(dir)
         .map_err(|err| format!("could not read {}: {err}", dir.display()))?
         .map(|entry| entry.map(|entry| entry.path()))
@@ -497,7 +509,8 @@ fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
-fn file_name(path: &Path) -> String {
+/// The last part of `path`, lossily as text.
+pub(crate) fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
@@ -617,6 +630,47 @@ mod tests {
         assert!(!may_depend_on(&module("users", Domain), &Role::Platform));
         assert!(!may_depend_on(&module("users", Api), &Role::Platform));
         assert!(!may_depend_on(&module("users", Api), &Role::Server));
+    }
+
+    #[test]
+    fn only_the_outer_layers_describe_the_api() {
+        use Layer::*;
+        for crate_name in ["utoipa", "utoipa-axum"] {
+            let refused = framework_violation(
+                "orders-domain",
+                &module("orders", Domain),
+                crate_name,
+                false,
+            )
+            .expect("a domain crate that describes the API is refused");
+            assert!(
+                refused.contains(&format!(
+                    "orders-domain (modules/orders/domain) depends on {crate_name}, which \
+                     brings I/O or a framework into an inner layer"
+                )),
+                "{refused}"
+            );
+            assert!(refused.contains("Define a trait (a port)"), "{refused}");
+            for inner in [Contracts, Application] {
+                assert!(
+                    framework_violation("orders-x", &module("orders", inner), crate_name, false)
+                        .is_some(),
+                    "{inner:?} -> {crate_name}"
+                );
+            }
+            assert!(framework_violation("kernel", &Role::Kernel, crate_name, false).is_some());
+            for outer in [Role::Web, Role::Server, module("orders", Api)] {
+                assert_eq!(
+                    framework_violation("outer", &outer, crate_name, false),
+                    None,
+                    "{outer:?} -> {crate_name}"
+                );
+            }
+        }
+        assert_eq!(
+            framework_violation("orders-domain", &module("orders", Domain), "serde", false),
+            None
+        );
     }
 
     #[test]

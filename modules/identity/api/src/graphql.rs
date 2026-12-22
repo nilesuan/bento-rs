@@ -31,7 +31,11 @@ impl IdentityQuery {
     /// The service accounts, the newest first, a page at a time: the
     /// `first` ones (20, at most 100), created before the one `after`
     /// names, or the `last` ones, created after the one `before` names.
-    /// Needs `identity:ListServiceAccounts`.
+    /// Needs `identity:ListServiceAccounts`. A page also needs
+    /// `identity:ListServiceAccounts` and `identity:GetServiceAccount` for
+    /// each account on it, as reading the account does: a caller who may
+    /// not read service accounts is refused every page that holds one, with
+    /// `FORBIDDEN`.
     async fn service_accounts(
         &self,
         ctx: &Context<'_>,

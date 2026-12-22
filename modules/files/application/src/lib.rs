@@ -1,6 +1,9 @@
-//! Files use cases, one file each, the handlers of the module's jobs, and
-//! [`EraseOwnerFiles`], which erases a deleted user's files.
+//! Files use cases, one file each, the handlers of the module's jobs,
+//! [`EraseOwnerFiles`], which erases a deleted user's files, and the
+//! records of the files someone deleted from another user, for the audit
+//! module.
 
+mod change_records;
 mod delete_content;
 mod delete_file;
 mod download_file;
@@ -12,8 +15,10 @@ mod view;
 
 use std::sync::Arc;
 
-use files_domain::{BlobStore, FileRepository, jobs::DELETE_CONTENT};
-use kernel::{Authorizer, Clock, JobHandler, JobKind, Jobs, UserEraser};
+use files_domain::{BlobStore, ChangeLog, FileRepository, jobs::DELETE_CONTENT};
+use kernel::{Authorizer, ChangeRecords, Clock, JobHandler, JobKind, Jobs, UserEraser};
+
+use crate::change_records::Records;
 
 pub use delete_content::DeleteContent;
 pub use delete_file::DeleteFile;
@@ -35,15 +40,19 @@ pub struct FilesUseCases {
     pub delete_file: DeleteFile,
     pub delete_content: DeleteContent,
     erase_owner_files: EraseOwnerFiles,
+    changes: Arc<dyn ChangeLog>,
 }
 
 impl FilesUseCases {
     /// `authorizer` decides what each caller may do: the access module's,
-    /// in the server. `blobs` keeps the contents, wherever `server` decided.
-    /// `jobs` queues the module's jobs: the jobs module's, in the server.
+    /// in the server. `changes` reads the records that `files` saves with
+    /// each deletion of someone else's file. `blobs` keeps the contents,
+    /// wherever `server` decided. `jobs` queues the module's jobs: the jobs
+    /// module's, in the server.
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
         files: Arc<dyn FileRepository>,
+        changes: Arc<dyn ChangeLog>,
         blobs: Arc<dyn BlobStore>,
         jobs: Arc<dyn Jobs>,
         clock: Arc<dyn Clock>,
@@ -54,15 +63,23 @@ impl FilesUseCases {
                 files.clone(),
                 blobs.clone(),
                 jobs.clone(),
-                clock,
+                clock.clone(),
             ),
             get_file: GetFile::new(authorizer.clone(), files.clone()),
             download_file: DownloadFile::new(authorizer.clone(), files.clone(), blobs.clone()),
             list_files: ListFiles::new(authorizer.clone(), files.clone()),
-            delete_file: DeleteFile::new(authorizer, files.clone(), jobs.clone()),
+            delete_file: DeleteFile::new(authorizer, files.clone(), jobs.clone(), clock),
             delete_content: DeleteContent::new(blobs),
             erase_owner_files: EraseOwnerFiles::new(files, jobs),
+            changes,
         }
+    }
+
+    /// The records of the files that someone deleted from another user:
+    /// `server` gives them to the audit module, for admins' one list of
+    /// changes (ADR 0047). The module has no list of its own.
+    pub fn change_records(&self) -> Arc<dyn ChangeRecords> {
+        Arc::new(Records(self.changes.clone()))
     }
 
     /// The handler of each kind of job the module runs, as

@@ -10,7 +10,7 @@ checksum = "fe438c63458706e03479442743baae6c88256498e6431708f6dfc520a26515d3"
 
 [[package]]
 name = "access-api"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "access-application",
  "async-graphql",
@@ -18,13 +18,15 @@ dependencies = [
  "kernel",
  "serde",
  "serde_json",
+ "utoipa",
+ "utoipa-axum",
  "uuid",
  "web",
 ]
 
 [[package]]
 name = "access-application"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "access-contracts",
  "access-domain",
@@ -38,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "access-contracts"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -47,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "access-domain"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -60,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "access-infrastructure"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "access-domain",
  "async-trait",
@@ -328,7 +330,6 @@ dependencies = [
  "bytes",
  "fnv",
  "futures-util",
- "handlebars",
  "http",
  "indexmap",
  "mime",
@@ -369,7 +370,7 @@ checksum = "2e6cbeadc8515e66450fba0985ce722192e28443697799988265d86304d7cc68"
 dependencies = [
  "Inflector",
  "async-graphql-parser",
- "darling 0.23.0",
+ "darling",
  "proc-macro-crate",
  "proc-macro2",
  "quote",
@@ -491,19 +492,21 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audit-api"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-graphql",
  "audit-application",
  "axum",
  "kernel",
+ "utoipa",
+ "utoipa-axum",
  "uuid",
  "web",
 ]
 
 [[package]]
 name = "audit-application"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "audit-domain",
  "kernel",
@@ -513,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "audit-domain"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "kernel",
 ]
@@ -1470,36 +1473,12 @@ dependencies = [
 
 [[package]]
 name = "darling"
-version = "0.20.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc7f46116c46ff9ab3eb1597a45688b6715c6e628b5c133e288e709a29bcb4ee"
-dependencies = [
- "darling_core 0.20.11",
- "darling_macro 0.20.11",
-]
-
-[[package]]
-name = "darling"
 version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "25ae13da2f202d56bd7f91c25fba009e7717a1e4a1cc98a76d844b65ae912e9d"
 dependencies = [
- "darling_core 0.23.0",
- "darling_macro 0.23.0",
-]
-
-[[package]]
-name = "darling_core"
-version = "0.20.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d00b9596d185e565c2207a0b01f8bd1a135483d02d9b7b0a54b11da8d53412e"
-dependencies = [
- "fnv",
- "ident_case",
- "proc-macro2",
- "quote",
- "strsim",
- "syn 2.0.119",
+ "darling_core",
+ "darling_macro",
 ]
 
 [[package]]
@@ -1517,22 +1496,11 @@ dependencies = [
 
 [[package]]
 name = "darling_macro"
-version = "0.20.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc34b93ccb385b40dc71c6fceac4b2ad23662c7eeb248cf10d529b7e055b6ead"
-dependencies = [
- "darling_core 0.20.11",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "darling_macro"
 version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac3984ec7bd6cfa798e62b4a642426a5be0e68f9401cfc2a01e3fa9ea2fcdb8d"
 dependencies = [
- "darling_core 0.23.0",
+ "darling_core",
  "quote",
  "syn 2.0.119",
 ]
@@ -1607,37 +1575,6 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
-
-[[package]]
-name = "derive_builder"
-version = "0.20.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "507dfb09ea8b7fa618fcf76e953f4f5e192547945816d5358edffe39f6f94947"
-dependencies = [
- "derive_builder_macro",
-]
-
-[[package]]
-name = "derive_builder_core"
-version = "0.20.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d5bcf7b024d6835cfb3d473887cd966994907effbe9227e8c8219824d06c4e8"
-dependencies = [
- "darling 0.20.11",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "derive_builder_macro"
-version = "0.20.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab63b0e2bf4d5928aff72e83a7dace85d7bba5fe12dcc3c5a572d78caffd3f3c"
-dependencies = [
- "derive_builder_core",
- "syn 2.0.119",
-]
 
 [[package]]
 name = "des"
@@ -1857,19 +1794,21 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "features-api"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-graphql",
  "axum",
  "features-application",
  "serde",
+ "utoipa",
+ "utoipa-axum",
  "uuid",
  "web",
 ]
 
 [[package]]
 name = "features-application"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "features-domain",
@@ -1882,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "features-domain"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -1893,7 +1832,7 @@ dependencies = [
 
 [[package]]
 name = "features-infrastructure"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "features-domain",
@@ -1922,7 +1861,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "files-api"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -1930,13 +1869,15 @@ dependencies = [
  "kernel",
  "serde",
  "tokio",
+ "utoipa",
+ "utoipa-axum",
  "uuid",
  "web",
 ]
 
 [[package]]
 name = "files-application"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "files-domain",
@@ -1950,7 +1891,7 @@ dependencies = [
 
 [[package]]
 name = "files-domain"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -1961,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "files-infrastructure"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "files-domain",
@@ -2081,8 +2022,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d930c203dd0b6ff06e0201a4a2fe9149b43c684fd4420555b26d21b1a02956f"
 dependencies = [
  "futures-core",
- "lock_api",
- "parking_lot",
+ "lock_api 0.4.14",
+ "parking_lot 0.12.5",
 ]
 
 [[package]]
@@ -2240,22 +2181,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "handlebars"
-version = "6.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75c54236f9045c8004a77942bebc52145b4844639db934a5c70fe08617fbe61a"
-dependencies = [
- "derive_builder",
- "log",
- "num-order",
- "pest",
- "pest_derive",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2359,7 +2284,7 @@ dependencies = [
  "moka",
  "ndk-context",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rand 0.10.4",
  "resolv-conf",
  "smallvec",
@@ -2452,12 +2377,6 @@ name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
-
-[[package]]
-name = "humantime"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
 
 [[package]]
 name = "hybrid-array"
@@ -2647,7 +2566,7 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 
 [[package]]
 name = "identity-api"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -2658,13 +2577,15 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "tokio",
+ "utoipa",
+ "utoipa-axum",
  "uuid",
  "web",
 ]
 
 [[package]]
 name = "identity-application"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "identity-contracts",
@@ -2678,7 +2599,7 @@ dependencies = [
 
 [[package]]
 name = "identity-contracts"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -2687,7 +2608,7 @@ dependencies = [
 
 [[package]]
 name = "identity-domain"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2702,7 +2623,7 @@ dependencies = [
 
 [[package]]
 name = "identity-infrastructure"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -2854,7 +2775,7 @@ dependencies = [
 
 [[package]]
 name = "jobs-api"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -2862,13 +2783,15 @@ dependencies = [
  "kernel",
  "serde",
  "serde_json",
+ "utoipa",
+ "utoipa-axum",
  "uuid",
  "web",
 ]
 
 [[package]]
 name = "jobs-application"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "jobs-domain",
@@ -2881,7 +2804,7 @@ dependencies = [
 
 [[package]]
 name = "jobs-domain"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -2891,7 +2814,7 @@ dependencies = [
 
 [[package]]
 name = "jobs-infrastructure"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2952,7 +2875,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3064,6 +2987,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3159,7 +3091,7 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "equivalent",
- "parking_lot",
+ "parking_lot 0.12.5",
  "portable-atomic",
  "smallvec",
  "tagptr",
@@ -3228,7 +3160,7 @@ dependencies = [
 
 [[package]]
 name = "notifications-application"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -3242,7 +3174,7 @@ dependencies = [
 
 [[package]]
 name = "notifications-contracts"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -3251,7 +3183,7 @@ dependencies = [
 
 [[package]]
 name = "notifications-domain"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -3262,7 +3194,7 @@ dependencies = [
 
 [[package]]
 name = "notifications-infrastructure"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -3313,21 +3245,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
 dependencies = [
  "num-traits",
-]
-
-[[package]]
-name = "num-modular"
-version = "0.6.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd8e500409e6cd603b03e477c26a6caecdc27ac58979a53e881c75eafc079f44"
-
-[[package]]
-name = "num-order"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "537b596b97c40fcf8056d153049eb22f481c17ebce72a513ec9286e4986d1bb6"
-dependencies = [
- "num-modular",
 ]
 
 [[package]]
@@ -3527,9 +3444,9 @@ dependencies = [
 
 [[package]]
 name = "object_store"
-version = "0.14.2"
+version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1796bc93603f78c5760a69f2d58badc9618d22adade0a95385bb2adbae4eb94"
+checksum = "051c2a7c924939feca727590c50b06d1dbe6cd3842f017c5229980cfabbf9c89"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -3543,11 +3460,10 @@ dependencies = [
  "futures-util",
  "http",
  "http-body-util",
- "humantime",
  "hyper",
  "itertools",
  "md-5",
- "parking_lot",
+ "parking_lot 0.13.0",
  "percent-encoding",
  "quick-xml",
  "rand 0.10.4",
@@ -3676,7 +3592,7 @@ dependencies = [
 
 [[package]]
 name = "orders-api"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -3684,13 +3600,15 @@ dependencies = [
  "orders-application",
  "serde",
  "tokio",
+ "utoipa",
+ "utoipa-axum",
  "uuid",
  "web",
 ]
 
 [[package]]
 name = "orders-application"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -3702,7 +3620,7 @@ dependencies = [
 
 [[package]]
 name = "orders-domain"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -3712,7 +3630,7 @@ dependencies = [
 
 [[package]]
 name = "orders-infrastructure"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -3808,8 +3726,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -3820,7 +3748,19 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if",
  "libc",
- "redox_syscall",
+ "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link 0.2.1",
 ]
@@ -3834,6 +3774,12 @@ dependencies = [
  "getrandom 0.4.3",
  "phc",
 ]
+
+[[package]]
+name = "pastey"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pbkdf2"
@@ -3878,38 +3824,6 @@ dependencies = [
  "memchr",
  "pest_stack_guard",
  "ucd-trie",
-]
-
-[[package]]
-name = "pest_derive"
-version = "2.9.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "082f5f21b49230a02b9ee78a8a39d5771fd0ed6dc4d88ecc9fd583cb781e5751"
-dependencies = [
- "pest",
- "pest_generator",
-]
-
-[[package]]
-name = "pest_generator"
-version = "2.9.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e4725db179c5bc5ea719d3312ce518f4b70d368139d630f4c9309d9117a3ac1"
-dependencies = [
- "pest",
- "pest_meta",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "pest_meta"
-version = "2.9.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8363b5d48f0960fc3db68b1c8aa0bdc1a370d465a8c74287172ed5093a4cf293"
-dependencies = [
- "pest",
 ]
 
 [[package]]
@@ -4008,7 +3922,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -4182,9 +4096,9 @@ dependencies = [
 
 [[package]]
 name = "quick-xml"
-version = "0.41.0"
+version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
  "serde",
@@ -4382,6 +4296,15 @@ name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
+name = "redox_syscall"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags",
 ]
@@ -4945,7 +4868,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "access-api",
  "access-application",
@@ -4995,6 +4918,7 @@ dependencies = [
  "platform",
  "rustls",
  "serde_json",
+ "sha2 0.11.3",
  "sqlx",
  "tempfile",
  "tokio",
@@ -5008,6 +4932,8 @@ dependencies = [
  "users-contracts",
  "users-domain",
  "users-infrastructure",
+ "utoipa",
+ "utoipa-axum",
  "uuid",
  "web",
 ]
@@ -5144,7 +5070,7 @@ version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 dependencies = [
- "lock_api",
+ "lock_api 0.4.14",
 ]
 
 [[package]]
@@ -6043,20 +5969,22 @@ checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
 
 [[package]]
 name = "users-api"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-graphql",
  "axum",
  "kernel",
  "serde",
  "users-application",
+ "utoipa",
+ "utoipa-axum",
  "uuid",
  "web",
 ]
 
 [[package]]
 name = "users-application"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -6071,7 +5999,7 @@ dependencies = [
 
 [[package]]
 name = "users-contracts"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -6080,7 +6008,7 @@ dependencies = [
 
 [[package]]
 name = "users-domain"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -6091,7 +6019,7 @@ dependencies = [
 
 [[package]]
 name = "users-infrastructure"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -6122,6 +6050,44 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
+name = "utoipa"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8765fe27aeff71012a3f90fa474cf1df863a7d0dd81ed25de4e63fff2544994f"
+dependencies = [
+ "indexmap",
+ "serde",
+ "serde_json",
+ "utoipa-gen",
+]
+
+[[package]]
+name = "utoipa-axum"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "865319162dc3d0032e1e40ed11bd49d5b78e8ef576740589fd6823e2e9977423"
+dependencies = [
+ "axum",
+ "pastey",
+ "tower-layer",
+ "tower-service",
+ "utoipa",
+]
+
+[[package]]
+name = "utoipa-gen"
+version = "6.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d935f1c83fdf8b88f09bbe050d0cea78ea4afee6d7b0317403228c1200b2c8ab"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "regex",
+ "syn 3.0.10",
+ "uuid",
+]
 
 [[package]]
 name = "uuid"
@@ -6263,7 +6229,7 @@ dependencies = [
 
 [[package]]
 name = "web"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -6273,6 +6239,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "utoipa",
  "uuid",
 ]
 
@@ -6608,8 +6575,9 @@ checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
+ "proc-macro2",
  "serde",
  "serde_json",
  "syn 2.0.119",

@@ -41,8 +41,9 @@ use platform::{
     telemetry::{self, Service},
 };
 use server::{
-    App, ClientIp, Health, Heartbeat, Modules, Settings, Sweeper, Worker, deliver_notifications,
-    migrations, module_names, notification_heartbeat,
+    App, ClientIp, Health, Heartbeat, Modules, Settings, Sweeper, Worker, check_eviction_policy,
+    check_revocation_script, deliver_notifications, migrations, module_names,
+    notification_heartbeat,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
@@ -97,6 +98,16 @@ impl Command {
             Self::Serve => config.workers.with_server,
             _ => false,
         }
+    }
+
+    /// Whether it uses the list of revoked access tokens: `serve`, which
+    /// asks it about each access token it signed, and `work`, whose erasure
+    /// of a deleted user puts the user on it. They ask the identity
+    /// module's cache server, as they start, whether it may evict the
+    /// list's entries, and run the list's script once, to stop where the
+    /// server refuses it; the others send it no `CONFIG` and no `EVAL`.
+    fn uses_revoked_tokens(&self) -> bool {
+        matches!(self, Self::Serve | Self::Work)
     }
 
     fn from_args() -> anyhow::Result<Self> {
@@ -162,6 +173,11 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
+    // Only `serve` serves GraphQL: the other commands run whatever
+    // APP_GRAPHIQL says.
+    if matches!(command, Command::Serve) {
+        config.check_graphiql()?;
+    }
     if matches!(command, Command::Serve | Command::Work) {
         check_file_storage(config)?;
     }
@@ -179,6 +195,19 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
                 .with_context(|| format!("running the {module} module's migrations"))?;
         }
         tracing::info!("migrations applied");
+    }
+
+    // Once, as a command that uses the list of revoked tokens starts.
+    if command.uses_revoked_tokens() {
+        let identity = resources.module("identity")?;
+        check_eviction_policy(identity.cache_server.as_ref()).await;
+        check_revocation_script(identity.cache_server.as_ref())
+            .await
+            .context(
+                "the identity module's cache server must run the script that lists revoked \
+                 access tokens: allow EVAL, and PTTL and SET on identity:revoked:*, to the user \
+                 that its URL signs in as (docs/guides/run-the-image.md)",
+            )?;
     }
 
     match &command {
@@ -213,6 +242,11 @@ async fn modules(
     resources: &Resources,
     command: &Command,
 ) -> anyhow::Result<Modules> {
+    // Once, as the process starts: each names its variable, never its
+    // value, which may hold a password.
+    for setting in config.sent_in_clear() {
+        tracing::warn!(variable = %setting.variable, "{setting}");
+    }
     let mut settings = Settings::from_config(config)?;
     if !command.checks_tokens() {
         settings = settings.checking_no_tokens();
@@ -505,6 +539,12 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
             "CORS allows web apps on these origins"
         );
     }
+    if config.http.graphql_introspection {
+        tracing::info!("GraphQL answers introspection (APP_GRAPHQL_INTROSPECTION=true)");
+    }
+    if config.http.graphiql {
+        tracing::info!("GET /graphql serves GraphiQL (APP_GRAPHIQL=true)");
+    }
     let app = App {
         modules,
         health: health.clone(),
@@ -512,6 +552,9 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
         client_ip,
         max_upload_bytes: config.files.max_bytes,
         cors_allowed_origins,
+        graphiql: config.http.graphiql,
+        introspection: config.http.graphql_introspection,
+        openapi: config.http.openapi,
     };
     let addr = config.http.addr();
     let listener = TcpListener::bind(addr)

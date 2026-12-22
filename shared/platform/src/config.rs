@@ -130,6 +130,25 @@ pub struct HttpConfig {
     /// `https://app.example.com`, `http://localhost:3000`. Empty, the
     /// default, CORS is off, and browsers refuse such calls.
     pub cors_allowed_origins: Vec<String>,
+    /// Whether `GET /graphql` serves GraphiQL, the GraphQL IDE that runs in
+    /// a browser (`APP_GRAPHIQL`, `false` by default; `.env.example` sets
+    /// `true`). It reads the schema by introspection, so `serve` refuses it
+    /// without [`graphql_introspection`](Self::graphql_introspection):
+    /// see [`Config::check_graphiql`]. Off, `GET /graphql` answers 405.
+    pub graphiql: bool,
+    /// Whether GraphQL answers introspection, `__schema` and `__type`, and
+    /// suggests names in the errors of a field or an argument it does not
+    /// know (`APP_GRAPHQL_INTROSPECTION`, `false` by default;
+    /// `.env.example` sets `true`). Off, `__schema` and `__type` answer
+    /// `null`, and the errors suggest nothing: clients read the schema from
+    /// `server/schema.graphql`.
+    pub graphql_introspection: bool,
+    /// Whether `GET /api/openapi.json` serves the REST API's OpenAPI
+    /// document (`APP_OPENAPI`, `false` by default; `.env.example` sets
+    /// `true`), as introspection serves GraphQL's schema. Off, it answers
+    /// 404, as a path no route has: clients read the document from
+    /// `server/openapi.json`.
+    pub openapi: bool,
 }
 
 impl HttpConfig {
@@ -735,6 +754,29 @@ pub enum ConfigError {
     /// An invalid value that may hold a secret, so it is not repeated.
     #[error("invalid value for {name} (not shown, as it may hold a secret): {reason}")]
     InvalidSecret { name: &'static str, reason: String },
+    /// GraphiQL on, and introspection off: see [`Config::check_graphiql`].
+    #[error(
+        "APP_GRAPHIQL is true, but APP_GRAPHQL_INTROSPECTION is not: GraphiQL reads the schema \
+         by introspection. Set APP_GRAPHQL_INTROSPECTION=true too, or APP_GRAPHIQL=false"
+    )]
+    GraphiqlWithoutIntrospection,
+}
+
+/// A setting that the server accepts, though it would put a secret on the
+/// network in clear, to a host off this machine: see
+/// [`Config::sent_in_clear`]. It shows its variable, never its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentInClear {
+    /// The variable, such as `FILES_CACHE_URL`.
+    pub variable: String,
+    /// What would cross the network in clear, and what to use instead.
+    pub why: &'static str,
+}
+
+impl fmt::Display for SentInClear {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.variable, self.why)
+    }
 }
 
 impl Config {
@@ -783,6 +825,9 @@ impl Config {
                 web_url: env.parse_or("APP_WEB_URL", "http://localhost:3000")?,
                 client_ip_header: env.optional("APP_CLIENT_IP_HEADER"),
                 cors_allowed_origins: env.origins("APP_CORS_ALLOWED_ORIGINS")?,
+                graphiql: env.parse_or("APP_GRAPHIQL", "false")?,
+                graphql_introspection: env.parse_or("APP_GRAPHQL_INTROSPECTION", "false")?,
+                openapi: env.parse_or("APP_OPENAPI", "false")?,
             },
             database: DatabaseConfig {
                 central: database,
@@ -835,7 +880,7 @@ impl Config {
             mail: MailConfig {
                 transport: match env.parse_or("MAIL_TRANSPORT", "smtp")? {
                     TransportKind::Smtp => MailTransport::Smtp {
-                        url: env.parse_or("MAIL_SMTP_URL", "smtp://localhost:1025")?,
+                        url: env.smtp_url()?,
                     },
                     TransportKind::Ses => MailTransport::Ses(MailSesConfig {
                         region: env.optional("MAIL_SES_REGION"),
@@ -890,6 +935,67 @@ impl Config {
             },
         };
         Ok(config)
+    }
+
+    /// The settings that would put a secret on the network in clear, to a
+    /// host off this machine, each named once, in the order of their names:
+    /// the URL of each cache server that a module uses, when it is
+    /// `redis://` or `valkey://` and holds a password, which then goes with
+    /// every entry; and `APP_WEB_URL` when it is `http`, since each link in
+    /// an email carries a token there. `unix://`, `redis+unix://` and
+    /// `valkey+unix://` name sockets, on this machine. The server warns of
+    /// these, and starts: the cache's client trusts only public certificate
+    /// authorities, so a cache under a private name could take TLS only with
+    /// a public certificate, and the server sends nothing to `APP_WEB_URL`,
+    /// whose web app is the project's. A password over plain SMTP or AMQP is
+    /// refused instead, as the configuration is read, and so are
+    /// credentials over `http` to the OTLP endpoints and `SENTRY_DSN`.
+    pub fn sent_in_clear(&self) -> Vec<SentInClear> {
+        let mut found = BTreeMap::new();
+        let caches = self
+            .modules
+            .values()
+            .filter_map(|module| module.cache.as_ref());
+        // A module reuses the central cache's endpoints, and a cache
+        // without a replica reads from its writer: each is named once.
+        for endpoint in caches.flat_map(|cache| [&cache.writer, &cache.reader]) {
+            let in_clear = reqwest::Url::parse(&endpoint.url).is_ok_and(|url| {
+                matches!(url.scheme(), "redis" | "valkey") && password_off_machine(&url)
+            });
+            if in_clear {
+                found.insert(
+                    endpoint.variable.clone(),
+                    "is redis:// or valkey:// with a password, to a server off this machine: \
+                     the password, and every entry, cross the network in clear. Use rediss:// \
+                     or valkeys://",
+                );
+            }
+        }
+        let web_url_in_clear = reqwest::Url::parse(&self.http.web_url)
+            .is_ok_and(|url| url.scheme() == "http" && !url.host_str().is_some_and(is_loopback));
+        if web_url_in_clear {
+            found.insert(
+                "APP_WEB_URL".to_owned(),
+                "is http, to a web app off this machine: each verification and password-reset \
+                 link puts its token on the network in clear when it is opened. Use https",
+            );
+        }
+        found
+            .into_iter()
+            .map(|(variable, why)| SentInClear { variable, why })
+            .collect()
+    }
+
+    /// Refuses GraphiQL without introspection, with an error that names
+    /// both settings: GraphiQL reads the schema by introspection, so its
+    /// page would load and then find no schema. Only `serve` calls this, as
+    /// only it serves GraphQL: `migrate`, `work` and the commands that
+    /// repair access run whatever these settings say.
+    pub fn check_graphiql(&self) -> Result<(), ConfigError> {
+        if self.http.graphiql && !self.http.graphql_introspection {
+            return Err(ConfigError::GraphiqlWithoutIntrospection);
+        }
+        Ok(())
     }
 }
 
@@ -1193,7 +1299,9 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
     }
 
     /// `JOBS_RABBITMQ_URL`, the broker's `amqp://` or `amqps://` URL. It
-    /// usually holds a password, so no error repeats it.
+    /// usually holds a password, so no error repeats it. Its password goes
+    /// to a broker off this machine only over TLS, `amqps://`: lapin signs
+    /// in with PLAIN, which sends it as written.
     fn rabbitmq_url(&self) -> Result<Endpoint, ConfigError> {
         let name = "JOBS_RABBITMQ_URL";
         let url = self.non_blank(name)?;
@@ -1203,7 +1311,38 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
                 reason: "expected an `amqp://` or `amqps://` URL".to_owned(),
             });
         }
+        refuse_password_in_clear(
+            name,
+            &url,
+            |url| url.scheme() == "amqp",
+            "it would send its password in clear to a broker off this machine: use amqps://",
+        )?;
         Ok(Endpoint::new(name, url))
+    }
+
+    /// `MAIL_SMTP_URL`, Mailpit's `smtp://localhost:1025` by default. Its
+    /// password goes to a server off this machine only over TLS: `smtps://`,
+    /// or `smtp://` with `?tls=required`, which stops unless the server
+    /// takes STARTTLS. Plain `smtp://` would send it, and every email, in
+    /// clear, and so would `?tls=opportunistic` whenever STARTTLS is not
+    /// offered, which whoever is on the way can arrange.
+    fn smtp_url(&self) -> Result<String, ConfigError> {
+        let name = "MAIL_SMTP_URL";
+        let url: String = self.parse_or(name, "smtp://localhost:1025")?;
+        refuse_password_in_clear(
+            name,
+            &url,
+            |url| {
+                url.scheme() == "smtp"
+                    && !url
+                        .query_pairs()
+                        .any(|(key, value)| key == "tls" && value == "required")
+            },
+            "it would send its password, and every email, in clear to a server off this \
+             machine: use smtps://, or smtp:// with ?tls=required, never \
+             ?tls=opportunistic, which goes on in clear when STARTTLS is not offered",
+        )?;
+        Ok(url)
     }
 
     /// Email through `provider`'s HTTP API, with `MAIL_API_KEY`.
@@ -1431,6 +1570,36 @@ fn is_loopback(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Whether `url` holds a password, which `Url` reads only when it is not
+/// empty, for a host off this machine.
+fn password_off_machine(url: &reqwest::Url) -> bool {
+    url.password().is_some() && !url.host_str().is_some_and(is_loopback)
+}
+
+/// Refuses `url`, the value of `name`, when it would send its password in
+/// clear: when it holds one, for a host off this machine, and `in_clear`
+/// says that its scheme and parameters ask for no TLS. It is read as its
+/// client reads it, with `Url`, which writes the scheme in lower case. A URL
+/// that `Url` cannot read is left to its client, which refuses it, or, as
+/// lapin does with an `amqp://` URL that names no host, reads it as on this
+/// machine. `reason` says what to use instead: no error repeats the URL.
+fn refuse_password_in_clear(
+    name: &'static str,
+    url: &str,
+    in_clear: impl Fn(&reqwest::Url) -> bool,
+    reason: &str,
+) -> Result<(), ConfigError> {
+    match reqwest::Url::parse(url) {
+        Ok(url) if password_off_machine(&url) && in_clear(&url) => {
+            Err(ConfigError::InvalidSecret {
+                name,
+                reason: reason.to_owned(),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 /// `SENTRY_DSN`, if Sentry can use it. The reason given never repeats it.
 /// It must be https, unless Sentry runs on this machine: the DSN's key
 /// goes with every event.
@@ -1538,6 +1707,9 @@ mod tests {
         assert_eq!(config.http.web_url, "http://localhost:3000");
         assert_eq!(config.http.client_ip_header, None);
         assert!(config.http.cors_allowed_origins.is_empty(), "CORS is off");
+        assert!(!config.http.graphiql, "GraphiQL is off");
+        assert!(!config.http.graphql_introspection, "introspection is off");
+        assert!(!config.http.openapi, "the OpenAPI document is off");
         assert_eq!(config.database.max_connections.get(), 10);
         assert!(config.database.run_migrations);
         assert_eq!(config.cache, None);
@@ -2486,6 +2658,183 @@ mod tests {
     }
 
     #[test]
+    fn passwords_go_over_plain_smtp_and_amqp_only_on_this_machine() {
+        let smtp = |url| config(&[DATABASE, SECRET, ("MAIL_SMTP_URL", url)]);
+        let amqp = |url| {
+            config(&[
+                DATABASE,
+                SECRET,
+                ("JOBS_QUEUE", "rabbitmq"),
+                ("JOBS_RABBITMQ_URL", url),
+            ])
+        };
+
+        for (name, refused, advice) in [
+            (
+                "MAIL_SMTP_URL",
+                smtp("smtp://user:secret@smtp.example.com:587"),
+                "?tls=required",
+            ),
+            // It falls back to plain text when STARTTLS is not offered,
+            // which whoever is on the way can make sure of.
+            (
+                "MAIL_SMTP_URL",
+                smtp("smtp://user:secret@smtp.example.com:587?tls=opportunistic"),
+                "?tls=required",
+            ),
+            // The clients read the scheme in any case.
+            (
+                "MAIL_SMTP_URL",
+                smtp("SMTP://user:secret@smtp.example.com:587"),
+                "smtps://",
+            ),
+            // A password alone, which lettre sends with an empty user name,
+            // to a private address: another machine, on a network that can
+            // be read.
+            (
+                "MAIL_SMTP_URL",
+                smtp("smtp://:secret@10.0.0.25"),
+                "smtps://",
+            ),
+            (
+                "JOBS_RABBITMQ_URL",
+                amqp("amqp://user:secret@rabbitmq.example.com"),
+                "amqps://",
+            ),
+            // A compose service's name is another machine too.
+            (
+                "JOBS_RABBITMQ_URL",
+                amqp("amqp://:secret@rabbitmq"),
+                "amqps://",
+            ),
+        ] {
+            let err = refused.expect_err("a password in clear to another machine");
+            assert!(
+                matches!(&err, ConfigError::InvalidSecret { name: n, reason } if *n == name && reason.contains(advice)),
+                "{name}: {err}"
+            );
+            assert!(!err.to_string().contains(":secret@"), "{err}");
+        }
+
+        for url in [
+            "smtps://user:secret@smtp.example.com:465",
+            "smtp://user:secret@smtp.example.com:587?tls=required",
+            "smtp://user:secret@localhost:1025",
+            "smtp://user:secret@LOCALHOST:1025",
+            "smtp://user:secret@127.0.0.1:1025",
+            "smtp://user:secret@[::1]:1025",
+            // No password, nothing secret: a relay that trusts the network.
+            "smtp://user@smtp.example.com:25",
+            "smtp://smtp.example.com:25",
+        ] {
+            assert!(smtp(url).is_ok(), "{url}");
+        }
+        for url in [
+            "amqps://user:secret@rabbitmq.example.com/jobs",
+            "amqp://user:secret@localhost:5672",
+            "amqp://user:secret@LOCALHOST:5672",
+            "amqp://user:secret@127.0.0.1:5672",
+            "amqp://user:secret@[::1]:5672",
+            // A user name alone: lapin sends the password `guest`.
+            "amqp://user@rabbitmq.example.com",
+            // No host: lapin connects to localhost.
+            "amqp://user:secret@",
+            "amqp://user:secret@:5672",
+        ] {
+            assert!(amqp(url).is_ok(), "{url}");
+        }
+        // Not read unless SMTP sends the email.
+        assert!(
+            config(&[
+                DATABASE,
+                SECRET,
+                ("MAIL_TRANSPORT", "log"),
+                ("MAIL_SMTP_URL", "smtp://user:secret@smtp.example.com:587"),
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn settings_that_would_put_a_secret_on_the_network_in_clear_are_named_once_each() {
+        let named = |vars: &[(&str, &str)]| {
+            let mut all = vec![DATABASE, SECRET];
+            all.extend_from_slice(vars);
+            config(&all)
+                .expect("accepted, to be warned of")
+                .sent_in_clear()
+                .into_iter()
+                .map(|setting| setting.variable)
+                .collect::<Vec<_>>()
+        };
+
+        // Both modules, orders and files, write and read there.
+        assert_eq!(
+            named(&[("CACHE_URL", "redis://:secret@cache.example.com:6379")]),
+            ["CACHE_URL"]
+        );
+        assert_eq!(
+            named(&[
+                ("CACHE_URL", "rediss://cache.example.com"),
+                ("CACHE_READ_URL", "valkey://user:secret@replica.example.com"),
+            ]),
+            ["CACHE_READ_URL"]
+        );
+        assert_eq!(
+            named(&[("FILES_CACHE_URL", "redis://:secret@files-cache:6379")]),
+            ["FILES_CACHE_URL"]
+        );
+        assert_eq!(
+            named(&[("APP_WEB_URL", "http://app.example.com")]),
+            ["APP_WEB_URL"]
+        );
+        // The client reads the scheme in any case.
+        assert_eq!(
+            named(&[
+                ("APP_WEB_URL", "HTTP://app.example.com"),
+                ("CACHE_URL", "REDIS://:secret@10.0.0.7"),
+                ("ORDERS_CACHE_READ_URL", "valkey://:secret@orders-replica"),
+            ]),
+            ["APP_WEB_URL", "CACHE_URL", "ORDERS_CACHE_READ_URL"]
+        );
+
+        for vars in [
+            &[("CACHE_URL", "rediss://:secret@cache.example.com:6380")][..],
+            &[("CACHE_URL", "valkeys://user:secret@cache.example.com")],
+            &[("CACHE_URL", "redis://cache:6379")],
+            // A user name alone: no password is sent.
+            &[("CACHE_URL", "redis://user@cache:6379")],
+            &[("CACHE_URL", "redis://:secret@localhost:6379")],
+            &[("CACHE_URL", "valkey://:secret@[::1]:6379")],
+            &[("CACHE_URL", "unix:///run/redis.sock?pass=secret")],
+            &[("CACHE_URL", "redis+unix:///run/redis.sock?pass=secret")],
+            &[("CACHE_URL", "valkey+unix:///run/valkey.sock?pass=secret")],
+            &[("APP_WEB_URL", "https://app.example.com")],
+            &[("APP_WEB_URL", "http://127.0.0.1:3000")],
+            &[("APP_WEB_URL", "http://localhost:3000")],
+        ] {
+            assert_eq!(named(vars), Vec::<String>::new(), "{vars:?}");
+        }
+
+        // What the server logs names the variable, never its value.
+        let listed = config(&[
+            DATABASE,
+            SECRET,
+            ("FILES_CACHE_URL", "redis://:secret@files-cache:6379"),
+        ])
+        .unwrap()
+        .sent_in_clear();
+        let [setting] = listed.as_slice() else {
+            panic!("one setting, not {listed:?}");
+        };
+        let warning = setting.to_string();
+        assert!(warning.starts_with("FILES_CACHE_URL is "), "{warning}");
+        assert!(warning.contains("rediss://"), "{warning}");
+        assert!(!warning.contains(":secret@"), "{warning}");
+        assert!(!warning.contains("files-cache"), "{warning}");
+    }
+
+    #[test]
     fn otlp_headers_are_written_as_opentelemetry_reads_them() {
         for headers in [
             "api-key=abc123",
@@ -2598,6 +2947,72 @@ mod tests {
                 matches!(&err, ConfigError::Invalid { name: "APP_CORS_ALLOWED_ORIGINS", reason, .. } if reason.contains(says)),
                 "{value}: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn graphiql_and_introspection_are_off_unless_set_to_true() {
+        let read = |graphiql: Option<&str>, introspection: Option<&str>| {
+            let mut vars = vec![DATABASE, SECRET];
+            vars.extend(graphiql.map(|value| ("APP_GRAPHIQL", value)));
+            vars.extend(introspection.map(|value| ("APP_GRAPHQL_INTROSPECTION", value)));
+            let config = config(&vars).expect("both are read");
+            let checked = config.check_graphiql().map_err(|err| err.to_string());
+            (
+                config.http.graphiql,
+                config.http.graphql_introspection,
+                checked,
+            )
+        };
+
+        assert_eq!(read(None, None), (false, false, Ok(())));
+        assert_eq!(read(Some("false"), Some("false")), (false, false, Ok(())));
+        assert_eq!(read(Some("true"), Some("true")), (true, true, Ok(())));
+        // For clients that generate code from the schema.
+        assert_eq!(read(None, Some("true")), (false, true, Ok(())));
+        // Read, so that the commands that serve no GraphQL still run; only
+        // `serve` checks.
+        for introspection in [None, Some("false")] {
+            let (graphiql, introspected, checked) = read(Some("true"), introspection);
+            assert!(graphiql && !introspected);
+            let refused = checked.expect_err("serve refuses GraphiQL without introspection");
+            assert!(
+                refused.contains("APP_GRAPHIQL") && refused.contains("APP_GRAPHQL_INTROSPECTION"),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_openapi_document_is_off_unless_set_to_true() {
+        let read = |openapi: Option<&str>| {
+            let mut vars = vec![DATABASE, SECRET];
+            vars.extend(openapi.map(|value| ("APP_OPENAPI", value)));
+            config(&vars).expect("it is read").http.openapi
+        };
+
+        assert!(!read(None));
+        assert!(!read(Some("false")));
+        assert!(read(Some("true")));
+        for value in ["yes", "1", "on", "TRUE", " true", ""] {
+            let err = config_err(&[DATABASE, SECRET, ("APP_OPENAPI", value)]);
+            assert!(
+                matches!(&err, ConfigError::Invalid { name: "APP_OPENAPI", value: shown, .. } if shown == value),
+                "APP_OPENAPI={value:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn graphiql_and_introspection_are_true_or_false_and_nothing_else() {
+        for name in ["APP_GRAPHIQL", "APP_GRAPHQL_INTROSPECTION"] {
+            for value in ["yes", "1", "on", "TRUE", " true", ""] {
+                let err = config_err(&[DATABASE, SECRET, (name, value)]);
+                assert!(
+                    matches!(&err, ConfigError::Invalid { name: invalid, value: shown, .. } if *invalid == name && shown == value),
+                    "{name}={value:?}: {err}"
+                );
+            }
         }
     }
 

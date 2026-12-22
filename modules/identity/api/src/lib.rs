@@ -9,4 +9,5 @@ mod rest;
 
 pub use dto::{ResetPasswordRequest, SessionDto, SignInRequest, SignUpRequest};
 pub use graphql::{IdentityMutation, IdentityQuery};
+pub use oauth::TOKEN_PATH;
 pub use rest::router;

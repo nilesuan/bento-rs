@@ -50,11 +50,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.1.0"
 edition = "2024"
-# The floor set by the AWS SDK crates; sqlx 0.9 needs 1.94. CI checks the
-# workspace still builds with it, reading the version from here (ADR 0023).
-rust-version = "1.94.1"
+# The floor set by object_store 0.14.3; the AWS SDK crates need 1.94.1. CI
+# checks the workspace still builds with it, reading it from here (ADR 0079).
+rust-version = "1.95.0"
 license = "MIT"
 repository = "https://github.com/nilesuan/bento-rs"
 publish = false
@@ -106,7 +106,9 @@ audit-api = { path = "modules/audit/api" }
 # External crates. Add new ones here and use `{ workspace = true }` in members.
 anyhow = "1.0.105"
 argon2 = "0.6.0"
-async-graphql = { version = "7.2.1", default-features = false, features = ["graphiql", "uuid"] }
+# No `graphiql`: its page loads scripts by version ranges, with no
+# `integrity`. The server serves its own (server/src/graphiql.rs, ADR 0076).
+async-graphql = { version = "7.2.1", default-features = false, features = ["uuid"] }
 async-graphql-axum = "7.2.1"
 # The values a GraphQL query is written with, which may name variables: the
 # server measures a query before async-graphql checks it, and async-graphql
@@ -144,8 +146,10 @@ getrandom = "0.4.3"
 hmac = "0.13.0"
 http-body-util = "0.1.5"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
-# RabbitMQ (AMQP 0.9.1), for the job queue: on tokio, with rustls, the
-# aws-lc-rs crypto provider and the webpki roots for amqps://.
+# RabbitMQ (AMQP 0.9.1), for the job queue: on tokio, with rustls and the
+# aws-lc-rs crypto provider. Its `rustls` feature brings the platform
+# verifier, which tcp-stream prefers to the webpki roots: amqps:// trusts the
+# system's certificate authorities, or those of SSL_CERT_FILE, on Linux.
 lapin = { version = "4.13.0", default-features = false, features = [
     "rustls",
     "rustls--aws_lc_rs",
@@ -163,7 +167,7 @@ lettre = { version = "0.11.26", default-features = false, features = [
 ] }
 # S3, and any service with the same API. `aws` brings reqwest with rustls
 # and the aws-lc-rs crypto provider.
-object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
+object_store = { version = "0.14.3", default-features = false, features = ["aws"] }
 # Traces, metrics and logs, exported over OTLP/HTTP with protobuf: no gRPC,
 # and the same TLS as the rest. See shared/platform/src/telemetry.rs.
 opentelemetry = { version = "0.33.1", default-features = false, features = ["logs", "metrics", "trace"] }
@@ -184,6 +188,9 @@ opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
     "metrics",
     "trace",
 ] }
+# Where syn found what it parsed, for xtask's messages: `span-locations`
+# gives each span its line, outside a procedural macro too.
+proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
 # Property tests of the parsers of untrusted text: a dev-dependency only.
 # `std` alone runs each case in the test's process, without forking.
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
@@ -226,8 +233,9 @@ sqlx = { version = "0.9.1", default-features = false, features = [
     "uuid",
 ] }
 # Rust's syntax, for xtask: the tests a file ignores and why, read so that a
-# comment or a string that shows the attribute is no test.
-syn = { version = "2.0.119", default-features = false, features = ["full", "parsing"] }
+# comment or a string that shows the attribute is no test, and what a use
+# case calls (`visit`), to check that it asks its authorizer.
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 # The kernel's Timestamp and TimeDelta wrap its types, and platform's
@@ -240,6 +248,14 @@ tower-http = { version = "0.7.1", features = ["cors", "request-id", "trace"] }
 tracing = "0.1.44"
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+# The OpenAPI document of the REST API, generated from the handlers and the
+# wire types (ADR 0078). Only `web`, the modules' `api` crates and `server`
+# may use them: `cargo xtask architecture` refuses them in an inner layer.
+# No `chrono`: the wire types' times are web's `DateTime` (ADR 0058). No
+# viewer: no `utoipa-swagger-ui`, `utoipa-redoc`, `utoipa-rapidoc` or
+# `utoipa-scalar`.
+utoipa = { version = "6.0.0", features = ["axum_extras", "uuid", "preserve_order"] }
+utoipa-axum = "0.3.0"
 uuid = { version = "1.29.3", features = ["serde", "v7"] }
 
 [workspace.lints.rust]

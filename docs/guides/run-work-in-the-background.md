@@ -69,10 +69,13 @@ pub fn job_handlers(&self) -> Vec<(JobKind, Arc<dyn JobHandler>)> {
 
 ## 3. Queue jobs from a use case
 
-The use case takes `jobs: Arc<dyn kernel::Jobs>`, which `server` passes to the module's `<Module>UseCases::new`. `DeleteFile` queues the job once the record is deleted:
+The use case takes `jobs: Arc<dyn kernel::Jobs>`, which `server` passes to the module's `<Module>UseCases::new`. `DeleteFile` queues the job once the record is deleted, with `change`, the record of the deletion when someone other than the file's owner deletes it ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)):
 
 ```rust
-self.files.delete(id).await?;
+self.files.delete(id, change.as_ref()).await?;
+if let Some(change) = change {
+    change.trace();
+}
 if let Err(err) = self.remove_content(&file).await {
     tracing::warn!(key = %file.blob_key(), error = ?err, "could not queue the removal of a deleted file's content; it is left behind");
 }
@@ -172,7 +175,7 @@ What differs from Postgres:
    JOBS_RABBITMQ_URL=amqps://bento:<password>@rabbitmq.example.com/bento
    JOBS_RABBITMQ_QUEUE=bento-jobs   # the default
    ```
-   The URL's path is the virtual host: leave it out for `/`. `bento serve` and `bento work` declare the queue as they start, durable and of the quorum type, unless it exists, and do not start while RabbitMQ cannot be reached. `grant-role` and the policy commands queue no job, and start without it. A queue of that name of another type stops `serve` and `work` from starting, and so does one declared with arguments: RabbitMQ refuses to declare a queue again with arguments other than those it has. Give the queue what else it needs with policies.
+   The URL's path is the virtual host: leave it out for `/`. To a broker off this machine, a URL with a password must be `amqps://`: lapin, the AMQP client, signs in by sending the password as written, so with `amqp://` no command starts, and the error names `JOBS_RABBITMQ_URL` but not its value. lapin trusts the system's certificate authorities, as the server's HTTPS clients do: for a broker whose certificate a private one signed, on Linux, point `SSL_CERT_FILE` at a PEM file that holds it, the public ones, and any other that the server already needs, such as one that signed the identity provider's certificate; on macOS, which ignores `SSL_CERT_FILE`, add it to the system keychain. Either way, check that a new `bento serve` starts, since it reaches both RabbitMQ and the identity provider as it starts, before it replaces the instances that serve. That file, or the keychain, is then the trust of every HTTPS client of the server too, the one that fetches an identity provider's signing keys included, so a private certificate authority added there for the broker could sign a certificate for that provider as well: add only one that you would trust for every host, or give the broker a certificate that a public one signed. `bento serve` and `bento work` declare the queue as they start, durable and of the quorum type, unless it exists, and do not start while RabbitMQ cannot be reached. `grant-role` and the policy commands queue no job, and start without it. A queue of that name of another type stops `serve` and `work` from starting, and so does one declared with arguments: RabbitMQ refuses to declare a queue again with arguments other than those it has. Give the queue what else it needs with policies.
 3. **Allow** the server's user to configure and read the queue, and to write to the default exchange, which sends to it: `rabbitmqctl set_permissions -p bento bento '^bento-jobs$' '^amq\.default$' '^bento-jobs$'`.
 4. **Keep the delivery limit higher than the most tries** of any kind of job: 10 by default, and 20 for `users:EraseUserData`, so above 20 in the template. A quorum queue drops a message once it has had it back more often than the limit, which is 20 unless a policy sets another: too few for the template. A lease that runs out counts, and so does a worker that stops, and so does a job that died while the dead jobs' database was down: it stays in the queue, and comes back when its lease runs out. A dead-letter exchange, set by a policy, keeps what the queue drops instead, and also the messages that hold no job, which a worker logs and rejects. RabbitMQ dead-letters at most once unless told otherwise: a message is lost if the exchange cannot take it then. Ask for `at-least-once`, which needs `reject-publish` as the queue's overflow.
 5. **Keep the consumer timeout longer than the longest lease**, which is the longest timeout of any kind of job plus a minute. RabbitMQ's is 30 minutes, unless `consumer_timeout` in `rabbitmq.conf` or a `consumer-timeout` policy sets another. Past it, RabbitMQ closes the worker's channel, and every job the worker holds goes back in the queue and runs again, perhaps while it still runs.

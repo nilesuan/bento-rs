@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use kernel::{AppError, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
 
 use crate::{CustomerId, Order, OrderId, OrderStatus};
 
@@ -9,13 +9,21 @@ pub trait OrderRepository: Send + Sync {
     async fn insert(&self, order: &Order) -> Result<(), AppError>;
 
     /// Saves the changes to an existing order, which was read with the
-    /// status `read`, only if the stored order still has it. Fails with
+    /// status `read`, only if the stored order still has it, and `change`,
+    /// the record of the action that made them, if there is one, in the
+    /// same transaction (ADR 0054). Fails with
     /// [`OrderError::NotFound`](crate::OrderError::NotFound) if it does not
     /// exist, and with
-    /// [`OrderError::ChangedConcurrently`](crate::OrderError::ChangedConcurrently),
-    /// saving nothing, if another request changed its status since: a change
-    /// decided on what was read never overwrites one made since.
-    async fn update(&self, order: &Order, read: OrderStatus) -> Result<(), AppError>;
+    /// [`OrderError::ChangedConcurrently`](crate::OrderError::ChangedConcurrently)
+    /// if another request changed its status since, saving nothing either
+    /// way, the record included: a change decided on what was read never
+    /// overwrites one made since.
+    async fn update(
+        &self,
+        order: &Order,
+        read: OrderStatus,
+        change: Option<&Change>,
+    ) -> Result<(), AppError>;
 
     async fn find_by_id(&self, id: OrderId) -> Result<Option<Order>, AppError>;
 
@@ -30,6 +38,19 @@ pub trait OrderRepository: Send + Sync {
     /// Deletes every order of the customer, whatever its status: the
     /// customer was deleted. Returns how many there were.
     async fn delete_by_customer(&self, customer_id: CustomerId) -> Result<u64, AppError>;
+}
+
+/// The records of the orders that someone other than their customer
+/// cancelled (ADR 0054). Read only: nothing changes or deletes a record.
+#[async_trait]
+pub trait ChangeLog: Send + Sync {
+    /// The changes that `filter` lists, the newest first, a page at a time.
+    /// May lag a moment behind the writes.
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError>;
 }
 
 /// Tells the orders module whether a customer exists.

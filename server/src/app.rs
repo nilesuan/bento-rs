@@ -1,14 +1,14 @@
 use std::time::Duration;
 
-use async_graphql::http::GraphiQLSource;
 use async_graphql_axum::GraphQLResponse;
 use axum::{
     Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Request, State},
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
-    routing::get,
+    response::{IntoResponse, Response},
+    routing::{get, post},
 };
 use kernel::AppError;
 use opentelemetry::global;
@@ -23,9 +23,10 @@ use web::{ApiError, CostlyCalls, CurrentActor};
 use crate::{
     AppSchema, Health, Modules,
     auth::{self, Auth, ClientIp},
-    build_schema,
+    build_schema, graphiql,
     graphql::read_operations,
     observability::{self, HttpMetrics},
+    openapi::{self, OPENAPI_PATH, openapi_json},
 };
 
 /// The largest body a route reads, in bytes, but uploads, which take up to
@@ -53,13 +54,26 @@ pub struct App {
     /// (`APP_CORS_ALLOWED_ORIGINS`), exactly as browsers send them. Empty,
     /// CORS is off.
     pub cors_allowed_origins: Vec<HeaderValue>,
+    /// Whether `GET /graphql` serves GraphiQL (`APP_GRAPHIQL`). Off, it
+    /// answers 405, and `Allow` names `POST` alone.
+    pub graphiql: bool,
+    /// Whether GraphQL answers introspection and suggests names in its
+    /// errors (`APP_GRAPHQL_INTROSPECTION`): see [`build_schema`].
+    pub introspection: bool,
+    /// Whether `GET /api/openapi.json` serves the REST API's OpenAPI
+    /// document (`APP_OPENAPI`). Off, it answers 404
+    /// `request.unknown_route`, as a path no route has.
+    pub openapi: bool,
 }
 
 impl App {
     /// The whole HTTP surface:
     ///
     /// - every module's REST routes under `/api/v1/...`
-    /// - `POST /graphql` (queries and mutations), `GET /graphql` (GraphiQL)
+    /// - `GET /api/openapi.json`, their OpenAPI document ([`openapi`]), to
+    ///   anyone, only with `openapi` on
+    /// - `POST /graphql` (queries and mutations), and `GET /graphql`
+    ///   (GraphiQL, [`graphiql::page`]) only with `graphiql` on
     /// - `GET /health/live` and `GET /health/ready` (probes)
     ///
     /// Every request is traced and measured (`observability.rs`), then goes
@@ -80,22 +94,28 @@ impl App {
     /// Serve it with `into_make_service_with_connect_info::<SocketAddr>()`
     /// so that the peer's address is known.
     pub fn router(self) -> Router {
-        let schema = build_schema(&self.modules);
+        let schema = build_schema(&self.modules, self.introspection);
         let cors = cors(self.cors_allowed_origins);
+        // Off, the route takes only POST, so `GET /graphql` answers 405.
+        let graphql_route = if self.graphiql {
+            get(graphiql::page).post(graphql)
+        } else {
+            post(graphql)
+        };
 
-        Router::new()
-            .merge(identity_api::router(self.modules.identity.clone()))
-            .merge(users_api::router(self.modules.users.clone()))
-            .merge(access_api::router(self.modules.access.clone()))
-            .merge(audit_api::router(self.modules.audit.clone()))
-            .merge(orders_api::router(self.modules.orders.clone()))
-            .merge(files_api::router(
-                self.modules.files.clone(),
-                self.max_upload_bytes,
-            ))
-            .merge(features_api::router(self.modules.features.clone()))
-            .merge(jobs_api::router(self.modules.jobs.clone()))
-            .route("/graphql", get(graphiql).post(graphql).with_state(schema))
+        // The REST routes and their document, from the same routers.
+        let (mut rest, document) =
+            openapi::rest(&self.modules, self.max_upload_bytes).split_for_parts();
+        // Off, the path is one that no route has.
+        if self.openapi {
+            let document = Bytes::from(openapi_json(&openapi::finish(document)));
+            rest = rest.route(
+                OPENAPI_PATH,
+                get(move || async move { openapi::serve(document) }),
+            );
+        }
+
+        rest.route("/graphql", graphql_route.with_state(schema))
             .merge(self.health.router())
             .fallback(unknown_route)
             // After every route: it applies to the routes there are.
@@ -246,8 +266,4 @@ async fn graphql(
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         response,
     ))
-}
-
-async fn graphiql() -> Html<String> {
-    Html(GraphiQLSource::build().endpoint("/graphql").finish())
 }

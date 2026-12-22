@@ -52,7 +52,10 @@ impl UsersQuery {
 
     /// Every user, newest first, a page at a time: the `first` users
     /// (20, at most 100), older than the user `after` names, or the `last`
-    /// ones, newer than the user `before` names. Needs `users:ListUsers`.
+    /// ones, newer than the user `before` names. Needs `users:ListUsers`. A
+    /// page also needs `users:ListUsers` and `users:GetUser` for each user
+    /// on it, as reading the user does: a caller who may not read users is
+    /// refused every page that holds one, with `FORBIDDEN`.
     async fn users(
         &self,
         ctx: &Context<'_>,

@@ -9,7 +9,18 @@
 //! which send email, refuse to start, while `serve` without them, and the
 //! other commands, which read none of those settings, still run. A pool of
 //! no connections is refused as every command starts, with an error rather
-//! than a panic.
+//! than a panic. With a cache server for the identity module, `serve` and
+//! `work`, which use its list of revoked tokens, warn once as they start
+//! when the server may evict keys, or does not say whether it does, as
+//! ElastiCache and MemoryDB, which refuse `CONFIG`, do not, and stop when
+//! it refuses the list's script, as a server whose ACL does not let its
+//! user run scripts does, naming the variable and never its password; the
+//! other commands neither ask it nor run the script, and still run where
+//! it refuses both. GraphiQL without introspection stops `serve`,
+//! the one command that serves GraphQL, before it reaches anything, while
+//! `migrate` still runs. Processes that migrate a database at once take turns: three
+//! `migrate` started together all succeed and leave no index invalid, and
+//! one that waits for its turn says so once.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -21,17 +32,19 @@ mod database;
 
 use std::{
     fs,
-    io::{BufRead, BufReader},
-    net::{Ipv4Addr, TcpListener},
+    io::{BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use database::Database;
+use platform::database::MIGRATION_LOCK;
+use sqlx::{Connection as _, PgConnection};
 
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
@@ -230,6 +243,65 @@ mod binary {
         assert!(stderr.contains("AUTH_JWT_SECRET"), "{stderr}");
     }
 
+    /// Whether `stderr` names both of GraphiQL's settings.
+    fn names_graphiqls_settings(stderr: &str) -> bool {
+        stderr.contains("APP_GRAPHIQL") && stderr.contains("APP_GRAPHQL_INTROSPECTION")
+    }
+
+    #[test]
+    fn serve_stops_at_once_with_graphiql_but_not_introspection() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // Nothing answers there: the check comes before the database.
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+        let port = free_port();
+
+        for introspection in ["", "false"] {
+            let mut env = vec![
+                JWT_SECRET,
+                ("APP_GRAPHIQL", "true"),
+                ("APP_PORT", port.as_str()),
+            ];
+            if !introspection.is_empty() {
+                env.push(("APP_GRAPHQL_INTROSPECTION", introspection));
+            }
+            let (started, stderr) =
+                run_to_the_end(command(&["serve"], nowhere, dir.path(), dir.path(), &env));
+
+            assert!(!started, "serve started");
+            assert!(names_graphiqls_settings(&stderr), "{stderr}");
+            assert!(!stderr.contains("connecting to the databases"), "{stderr}");
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn migrate_runs_with_graphiql_alone_and_serve_does_not_start() {
+        let database = Database::create(
+            "graphiql",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let port = free_port();
+        let env = [
+            JWT_SECRET,
+            ("APP_GRAPHIQL", "true"),
+            ("APP_PORT", port.as_str()),
+        ];
+
+        // It serves no GraphQL, so GraphiQL's settings do not stop it.
+        let migrate = bento_with(&["migrate"], &database.url, dir.path(), &files, &env);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        assert!(!names_graphiqls_settings(&stderr), "{stderr}");
+
+        // GraphiQL reads the schema by introspection, which is off.
+        let (started, stderr) =
+            run_to_the_end(command(&["serve"], &database.url, dir.path(), &files, &env));
+        assert!(!started, "serve started");
+        assert!(names_graphiqls_settings(&stderr), "{stderr}");
+    }
+
     /// `host:port` on this machine, where nothing listens: a connection to it
     /// is refused at once.
     fn refused() -> String {
@@ -297,8 +369,9 @@ mod binary {
 
     /// Runs `command` until it logs a line that holds `said`, within a minute,
     /// then stops it with SIGTERM, and checks that it stops cleanly. It must
-    /// listen for SIGTERM by the time it logs that.
-    fn runs_until_told_to_stop(mut command: Command, said: &str) {
+    /// listen for SIGTERM by the time it logs that. Returns the lines it
+    /// logged until then, that one included.
+    fn runs_until_told_to_stop(mut command: Command, said: &str) -> Vec<String> {
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -313,11 +386,15 @@ mod binary {
                 }
             }
         });
+        let mut logged = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             match read.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(line) if line.contains(said) => break,
-                Ok(_) => {}
+                Ok(line) if line.contains(said) => {
+                    logged.push(line);
+                    break;
+                }
+                Ok(line) => logged.push(line),
                 Err(_) => {
                     let _ = child.kill();
                     let (_, stderr) = ended(child);
@@ -332,6 +409,7 @@ mod binary {
         assert!(killed.success());
         let (stopped, stderr) = ended(child);
         assert!(stopped, "it did not stop cleanly: {stderr}");
+        logged
     }
 
     /// `command` run until it ends, with only its stderr kept.
@@ -504,6 +582,428 @@ mod binary {
         runs_until_told_to_stop(
             command(&["serve"], &database.url, dir.path(), &files, &env),
             "background workers off",
+        );
+    }
+
+    /// A cache server on this machine, for the identity module
+    /// (`IDENTITY_CACHE_URL`). It answers `PING`, and `AUTH` whatever the
+    /// password; `CONFIG` with its `maxmemory-policy`, or, without one, with
+    /// an error, as ElastiCache and MemoryDB do; `EVAL` as a script that
+    /// returns 1 does, or with the error it is given; and anything else with
+    /// an error, which the client ignores as it connects. It keeps the name of
+    /// each command it is sent.
+    struct FakeCache {
+        url: String,
+        names: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeCache {
+        /// One that runs scripts.
+        fn new(policy: Option<&'static str>) -> Self {
+            Self::answering(policy, None)
+        }
+
+        /// One that answers `EVAL` with `refusal`, an error.
+        fn answering(policy: Option<&'static str>, refusal: Option<&'static str>) -> Self {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+            let address = listener.local_addr().expect("a bound address");
+            let url = format!("redis://{address}");
+            let names = Arc::new(Mutex::new(Vec::new()));
+            let kept = Arc::clone(&names);
+            thread::spawn(move || {
+                for client in listener.incoming().map_while(Result::ok) {
+                    let kept = Arc::clone(&kept);
+                    thread::spawn(move || answer(client, policy, refusal, &kept));
+                }
+            });
+            Self { url, names }
+        }
+
+        /// The name of each command it was sent, in capitals.
+        fn names(&self) -> Vec<String> {
+            self.names.lock().expect("the names").clone()
+        }
+    }
+
+    /// Answers `client`, for a [`FakeCache`], until it goes.
+    fn answer(
+        client: TcpStream,
+        policy: Option<&str>,
+        refusal: Option<&str>,
+        names: &Mutex<Vec<String>>,
+    ) {
+        let _ = client.set_nodelay(true);
+        let Ok(mut replies) = client.try_clone() else {
+            return;
+        };
+        let mut commands = BufReader::new(client);
+        while let Some(name) = next_command(&mut commands) {
+            let reply = match (name.as_str(), policy, refusal) {
+                ("PING", _, _) => "+PONG\r\n".to_owned(),
+                ("AUTH", _, _) => "+OK\r\n".to_owned(),
+                ("CONFIG", Some(policy), _) => {
+                    format!("*2\r\n{}{}", bulk("maxmemory-policy"), bulk(policy))
+                }
+                ("EVAL", _, None) => ":1\r\n".to_owned(),
+                ("EVAL", _, Some(refusal)) => format!("-{refusal}\r\n"),
+                _ => format!("-ERR unknown command '{name}'\r\n"),
+            };
+            names.lock().expect("the names").push(name);
+            if replies.write_all(reply.as_bytes()).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The name of the next command on `client`, an array of bulk strings,
+    /// in capitals; `None` once the client has gone.
+    fn next_command(client: &mut BufReader<TcpStream>) -> Option<String> {
+        let count: usize = next_line(client)?.strip_prefix('*')?.parse().ok()?;
+        let arguments = (0..count)
+            .map(|_| next_bulk(client))
+            .collect::<Option<Vec<_>>>()?;
+        arguments.first().map(|name| name.to_ascii_uppercase())
+    }
+
+    /// The next line on `client`, without its end; `None` once it has gone.
+    fn next_line(client: &mut BufReader<TcpStream>) -> Option<String> {
+        let mut line = String::new();
+        match client.read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line.trim_end().to_owned()),
+        }
+    }
+
+    /// The next bulk string on `client`.
+    fn next_bulk(client: &mut BufReader<TcpStream>) -> Option<String> {
+        let length: usize = next_line(client)?.strip_prefix('$')?.parse().ok()?;
+        let mut bytes = vec![0_u8; length + 2];
+        client.read_exact(&mut bytes).ok()?;
+        bytes.truncate(length);
+        String::from_utf8(bytes).ok()
+    }
+
+    /// `text`, as a bulk string.
+    fn bulk(text: &str) -> String {
+        format!("${}\r\n{text}\r\n", text.len())
+    }
+
+    /// The WARN that `serve` and `work` log as they start where the identity
+    /// module's cache server does not say how it evicts keys.
+    const UNREAD: &str =
+        "the eviction policy of the identity module's cache server could not be read";
+
+    /// The WARN that they log where it may evict keys.
+    const EVICTS: &str =
+        "the identity module's cache server may evict keys when it runs out of memory";
+
+    /// What a server whose ACL does not let its user run scripts answers
+    /// `EVAL` with.
+    const NOPERM: &str = "NOPERM User bento has no permissions to run the 'eval' command";
+
+    /// How many of `lines`, logged as JSON, are WARNs that hold `message`.
+    fn warnings(lines: &[String], message: &str) -> usize {
+        lines
+            .iter()
+            .filter(|line| line.contains(r#""level":"WARN""#) && line.contains(message))
+            .count()
+    }
+
+    /// What `output` logged, line by line.
+    fn stdout_lines(output: &Output) -> Vec<String> {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn serve_and_work_warn_when_the_identity_cache_server_may_evict_or_does_not_say() {
+        let database = Database::create(
+            "eviction",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        // What the server answers CONFIG with, an error for None; then how
+        // many times each command warns that the policy could not be read,
+        // and that the server may evict keys.
+        let cases = [
+            (None, 1, 0),
+            (Some("allkeys-lru"), 0, 1),
+            (Some("noeviction"), 0, 0),
+        ];
+        for (policy, unread, evicts) in cases {
+            let cache = FakeCache::new(policy);
+            let port = free_port();
+            let env = [
+                JWT_SECRET,
+                ("APP_PORT", port.as_str()),
+                ("LOG_FORMAT", "json"),
+                ("IDENTITY_CACHE_URL", cache.url.as_str()),
+            ];
+            let start = |args: &str| command(&[args], &database.url, dir.path(), &files, &env);
+            // Each asks, and listens for SIGTERM, before it logs this.
+            let serve = runs_until_told_to_stop(start("serve"), "listening");
+            let work = runs_until_told_to_stop(start("work"), "running background jobs");
+            for (args, lines) in [("serve", serve), ("work", work)] {
+                let found = (warnings(&lines, UNREAD), warnings(&lines, EVICTS));
+                assert_eq!(found, (unread, evicts), "{args} {policy:?}: {lines:#?}");
+            }
+        }
+
+        // Without a cache server, the list is in the process's memory, and
+        // nothing is asked.
+        let port = free_port();
+        let env = [
+            JWT_SECRET,
+            ("APP_PORT", port.as_str()),
+            ("LOG_FORMAT", "json"),
+        ];
+        let lines = runs_until_told_to_stop(
+            command(&["serve"], &database.url, dir.path(), &files, &env),
+            "listening",
+        );
+        let found = (warnings(&lines, UNREAD), warnings(&lines, EVICTS));
+        assert_eq!(found, (0, 0), "{lines:#?}");
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn serve_and_work_stop_where_the_identity_cache_server_refuses_the_revocation_script() {
+        let database = Database::create(
+            "revocation_script",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let cache = FakeCache::answering(Some("noeviction"), Some(NOPERM));
+        // With a password, which neither may print.
+        let url = cache.url.replace("redis://", "redis://bento:hunter2@");
+        let port = free_port();
+        let env = [
+            JWT_SECRET,
+            ("APP_PORT", port.as_str()),
+            ("LOG_FORMAT", "json"),
+            ("IDENTITY_CACHE_URL", url.as_str()),
+        ];
+        for args in ["serve", "work"] {
+            let log = dir.path().join(format!("{args}.log"));
+            let (started, stderr) = ended(
+                command(&[args], &database.url, dir.path(), &files, &env)
+                    .stdout(fs::File::create(&log).expect("a log file"))
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("the binary runs"),
+            );
+            let logged = fs::read_to_string(&log).expect("its log");
+            assert!(!started, "{args} started: {logged}");
+            // The variable, and what the server said.
+            assert!(
+                stderr.contains("IDENTITY_CACHE_URL")
+                    && stderr.contains("no permissions to run the 'eval' command"),
+                "{args}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("hunter2") && !logged.contains("hunter2"),
+                "{args}: {stderr} {logged}"
+            );
+        }
+        let names = cache.names();
+        assert_eq!(
+            names.iter().filter(|name| *name == "EVAL").count(),
+            2,
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn the_other_commands_neither_ask_the_identity_cache_server_how_it_evicts_nor_run_its_script() {
+        let database = Database::create(
+            "eviction_one_off",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        // It refuses both, and they still run.
+        let cache = FakeCache::answering(None, Some(NOPERM));
+        let env = [
+            JWT_SECRET,
+            ("LOG_FORMAT", "json"),
+            ("IDENTITY_CACHE_URL", cache.url.as_str()),
+        ];
+        let run = |args: &[&str]| bento_with(args, &database.url, dir.path(), &files, &env);
+
+        let migrate = run(&["migrate"]);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        // Through startup, with every module wired, to its own error: nobody
+        // has signed up.
+        let grant = run(&["grant-role", "nobody@example.com", "admin"]);
+        let stderr = String::from_utf8_lossy(&grant.stderr);
+        assert!(
+            stderr.contains(r#"no user has the email "nobody@example.com""#),
+            "{stderr}"
+        );
+        let mut logs = vec![stdout_lines(&migrate), stdout_lines(&grant)];
+        for args in [
+            ["detach-policy", "admin", "AdministratorAccess"],
+            ["attach-policy", "admin", "AdministratorAccess"],
+        ] {
+            let output = run(&args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{args:?}: {stderr}");
+            logs.push(stdout_lines(&output));
+        }
+
+        for lines in &logs {
+            let found = (warnings(lines, UNREAD), warnings(lines, EVICTS));
+            assert_eq!(found, (0, 0), "{lines:#?}");
+        }
+        let names = cache.names();
+        assert!(
+            names.iter().all(|name| name != "CONFIG" && name != "EVAL"),
+            "{names:?}"
+        );
+    }
+
+    /// The number that `sql` reads in `database`.
+    fn count(database: &Database, sql: &'static str) -> i64 {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(async {
+                let mut connection = PgConnection::connect(&database.url).await?;
+                let count = sqlx::query_scalar(sql).fetch_one(&mut connection).await?;
+                connection.close().await?;
+                Ok::<_, sqlx::Error>(count)
+            })
+            .unwrap_or_else(|err| panic!("{sql}: {err}"))
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn processes_that_migrate_at_once_take_turns() {
+        let admin = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+
+        // Each time on an empty database, where every migration is pending,
+        // five of them building an index concurrently.
+        for run in 1..=5 {
+            let database = Database::create(&format!("migrate_at_once_{run}"), &admin);
+            let processes: Vec<Child> = (0..3)
+                .map(|_| {
+                    command(
+                        &["migrate"],
+                        &database.url,
+                        dir.path(),
+                        &files,
+                        &[JWT_SECRET],
+                    )
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("the binary runs")
+                })
+                .collect();
+            for process in processes {
+                let (migrated, stderr) = ended(process);
+                assert!(migrated, "run {run}: {stderr}");
+            }
+            assert_eq!(
+                count(
+                    &database,
+                    "SELECT count(*) FROM pg_index WHERE NOT indisvalid"
+                ),
+                0,
+                "run {run}: an index was left invalid"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn a_migrate_that_waits_its_turn_says_so_once() {
+        const WAITING: &str =
+            "another process is migrating this database; waiting for it to finish";
+        let database = Database::create(
+            "migrate_waits",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        // Another process is migrating.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let mut other = runtime
+            .block_on(PgConnection::connect(&database.url))
+            .expect("a connection");
+        runtime
+            .block_on(
+                sqlx::query("SELECT pg_advisory_lock($1)")
+                    .bind(MIGRATION_LOCK)
+                    .execute(&mut other),
+            )
+            .expect("the lock");
+
+        let mut child = command(
+            &["migrate"],
+            &database.url,
+            dir.path(),
+            &files,
+            &[JWT_SECRET, ("LOG_FORMAT", "json")],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary runs");
+        let (lines, read) = mpsc::channel();
+        let stdout = child.stdout.take().expect("its stdout");
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if lines.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut logged = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !logged.iter().any(|line: &String| line.contains(WAITING)) {
+            match read.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(line) => logged.push(line),
+                Err(_) => {
+                    let _ = child.kill();
+                    let (_, stderr) = ended(child);
+                    panic!("it never said that it waits: {logged:?} {stderr}");
+                }
+            }
+        }
+        // It waits for as long as the other process migrates.
+        thread::sleep(Duration::from_millis(500));
+        assert!(
+            child.try_wait().expect("its status").is_none(),
+            "it stopped waiting: {logged:?}"
+        );
+
+        runtime
+            .block_on(other.close())
+            .expect("the other process ends");
+        let (migrated, stderr) = ended(child);
+        assert!(migrated, "{stderr}");
+        logged.extend(read.iter());
+        let waiting = logged.iter().filter(|line| line.contains(WAITING)).count();
+        assert_eq!(waiting, 1, "{logged:?}");
+        assert!(
+            logged
+                .iter()
+                .any(|line| line.contains("migrations applied")),
+            "{logged:?}"
         );
     }
 }

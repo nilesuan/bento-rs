@@ -8,6 +8,8 @@
 - Amended by [0057](0057-keep-the-signing-key-to-version-tags.md): only a version tag's run publishes and signs, in the `release` environment, which only `v*` tags may use, and a signing key is kept in its secrets alone
 - Amended by [0066](0066-rescan-the-released-image-and-mains-crates-every-week.md): the newest release's image is scanned again every week, as its release scanned it, and each vulnerability in it with a fix is an alert in code scanning
 - Amended by [0072](0072-pin-buildkit-and-the-sbom-generator-and-give-the-releases-scan-its-own-settings.md): BuildKit, the same in CI and a release, and the SBOM generator are pinned by version and digest, and moved by hand, and a release's scan reads only the settings that `release.yml` writes, which ignore nothing
+- Amended by [0073](0073-pin-dtolnay-rust-toolchain-by-commit-in-every-job.md): `dtolnay/rust-toolchain` is named by commit too, in every job: by a commit of its master branch, with the toolchain as its `toolchain` input
+- Amended by [0075](0075-check-that-workflows-pin-what-they-run.md): `cargo test` refuses a workflow's `uses:` that names an action or a reusable workflow of another repository by anything but a full commit, or an image without its digest
 
 ## Context
 
