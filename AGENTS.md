@@ -27,7 +27,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Format | `cargo fmt --all` |
 | Architecture check | `cargo xtask architecture` |
 | Check new migrations against the rules, as CI does | `cargo xtask migrations` (`--base <branch>` if it does not merge into `main`) |
-| Update the GraphQL schema snapshot | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` |
+| Update the GraphQL and OpenAPI snapshots | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi` |
 | Make `.env`, once | `cp .env.example .env && echo "AUTH_JWT_SECRET=$(openssl rand -base64 48)" >> .env` |
 | Run the server | `docker compose up -d && cargo run -p server` |
 | Apply migrations and exit | `cargo run -p server -- migrate` |
@@ -53,7 +53,7 @@ CI runs the same commands and rejects any failure: on a branch, only for what yo
 
 ## Rules
 
-The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), `cargo xtask migrations`, clippy and the schema snapshot enforce these. A failing check says how to fix the problem: fix the code, don't weaken the check. Changing a rule is an architecture decision and needs an ADR.
+The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), `cargo xtask migrations`, clippy and the snapshots enforce these. A failing check says how to fix the problem: fix the code, don't weaken the check. Changing a rule is an architecture decision and needs an ADR.
 
 1. **Dependencies point inward.** Inside a module: `api → application → domain ← infrastructure`, and `application` may use its own `contracts`. The full table is in [docs/architecture.md](docs/architecture.md#the-dependency-rule).
 2. **Inner layers stay pure.** `shared/kernel`, `contracts`, `domain` and `application` must not depend on axum, async-graphql, sqlx, tokio, tower or any other I/O crate. If you need I/O, define a trait (a port) in `domain` and implement it in `infrastructure`.
@@ -63,7 +63,7 @@ The architecture test (`xtask/tests/architecture.rs`, part of `cargo test`), `ca
 6. **One error type.** Ports and use cases return `kernel::AppError`, except `EmailSender::send`, whose `DeliveryError` never reaches a client ([ADR 0034](docs/adr/0034-delivery-errors.md)). Each module's domain error enum converts into it, and that `From` impl defines the module's stable error codes (`users.email_taken`). Codes are part of the API: never change or reuse one that has shipped. For unexpected failures use `AppError::internal(source)`: the source is logged and the client only sees "internal error".
 7. **Handlers are thin.** REST handlers and GraphQL resolvers parse the input, call one use case and map the result. Business rules live in the domain and the use cases.
 8. **Use `web::{Json, Path, Query, Bytes}`**, never axum's own extractors, so bad input gets the standard problem-details response. In resolvers, convert errors with `.map_err(graphql_error)`.
-9. **REST and GraphQL stay in step.** Both use the same wire types from `api/src/dto.rs`, camelCase in both. A new use case usually gets a REST route and a GraphQL field. Uploads are the exception: a GraphQL request is JSON, so file contents go over REST only (`POST /api/v1/files`). A field that hashes or checks a password, or sends an email, takes `#[graphql(guard = "Costly")]` from `web`: an HTTP request runs one such field, as a REST request makes one call.
+9. **REST and GraphQL stay in step.** Both use the same wire types from `api/src/dto.rs`, camelCase in both. A new use case usually gets a REST route and a GraphQL field. Uploads go over REST only (`POST /api/v1/files`): a GraphQL request is JSON. A field that hashes or checks a password, or sends an email, takes `#[graphql(guard = "Costly")]` from `web`: an HTTP request runs one such field, as a REST request makes one call.
 10. **Migrations are append-only, and keep the running release working.** Never edit, rename or delete a migration that has been merged, that is, one that is on `main`, which releases are built from. Until then, a migration may still change in its pull request, or in one stacked on it ([ADR 0027](docs/adr/0027-merged-means-on-the-default-branch.md)); say in the pull request that databases which ran the earlier version need that schema reset. Add a new one named `<UTC timestamp>_<description>.sql` (`date -u +%Y%m%d%H%M%S`). A migration runs while the previous release still serves, so it only adds, takes its locks with a timeout, and leaves removing things to a later release: follow "Change the database schema" in [modules/AGENTS.md](modules/AGENTS.md#change-the-database-schema). `cargo xtask migrations` checks this, and CI runs it.
 11. **No `unwrap()` outside tests** (clippy enforces this). Use `?`, or `expect("why this cannot fail")` for real invariants.
 12. **Every implementation of a port behaves the same.** When you change a port, update every adapter, and add checks to the port's contract (`infrastructure/tests/contract.rs`), which `kernel::contract_tests!` runs against each of them. A bridge is tested next to it, in `server/src/bridges/`, against the module it calls.
@@ -84,7 +84,7 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 
 - `cargo fmt --all`, clippy with `-D warnings` and `cargo test --workspace` pass. If you touched SQL, the Postgres tests pass too, and so does `cargo xtask migrations`.
 - New behaviour has tests at the lowest level that can show it ([docs/testing.md](docs/testing.md)).
-- `server/schema.graphql` is regenerated and committed if the GraphQL schema changed.
+- `server/schema.graphql` and `server/openapi.json` are regenerated and committed if the API changed.
 - Docs are updated when commands, rules, layout or behaviour change, including this file and the AGENTS.md of the folder you changed.
 - Architectural decisions are recorded in [docs/adr/](docs/adr/).
 - A notable change has an entry in the Unreleased section of [CHANGELOG.md](CHANGELOG.md). A fix says what a project made from the template must change to get it.
@@ -97,7 +97,7 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 
 - Add a dependency to an inner layer to make something compile.
 - Silence a lint with `#[allow(…)]` without a comment saying why.
-- Edit `server/schema.graphql` by hand, or a migration that is on `main`.
+- Edit `server/schema.graphql` or `server/openapi.json` by hand, or a migration that is on `main`.
 - Drop, rename or retype a column or table in the release whose code stops using it, or write `-- safe:` in a migration to quiet the check.
 - Put business logic in handlers, resolvers or adapters.
 - Commit `.env` or any secret.
