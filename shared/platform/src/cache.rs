@@ -157,9 +157,9 @@ impl Cache for MemoryCache {
 /// default: in cluster mode, a server refuses a command whose keys are in
 /// more than one hash slot, with `CROSSSLOT`. So Redis or Valkey, with or
 /// without replicas, or an ElastiCache node-based cluster with cluster mode
-/// disabled, can keep them; MemoryDB, ElastiCache Serverless and
-/// ElastiCache with cluster mode enabled run in cluster mode, and are not
-/// supported for it (ADR 0038).
+/// disabled, can keep them, set to `noeviction`; MemoryDB, ElastiCache
+/// Serverless and ElastiCache with cluster mode enabled run in cluster
+/// mode, and are not supported for it (ADR 0038).
 ///
 /// Reads go to the reader, writes to the writer; they are the same
 /// connection unless a replica is configured (`CACHE_READ_URL`). A read
