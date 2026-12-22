@@ -93,6 +93,8 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | INFO | `deleted rows kept past their retention period`, when a sweep deleted any | how many, for each table: `identity.refresh_tokens`, `identity.one_time_tokens`, `identity.client_secrets`, `notifications.notifications`, `jobs.dead_jobs` | [retention.rs] |
 | ERROR | `deleting rows past their retention period failed` | `module`, `error` (an internal error's cause, else the error), `details` (the error's full `Debug`) | [retention.rs] |
 | WARN | `the cache failed; …`, until INFO `the cache answers again` | `cache` (its variable), `error` | [cache.rs] |
+| WARN | `the identity module's cache server may evict keys when it runs out of memory, …`, once as `serve` and `work` start, when the server names a `maxmemory-policy` other than `noeviction` | `policy` | [modules.rs] |
+| WARN | `the eviction policy of the identity module's cache server could not be read: …`, once as `serve` and `work` start, when the server refuses `CONFIG`, as ElastiCache and MemoryDB do, or does not answer | none | [modules.rs] |
 | WARN | `the feature's rollout cannot be read, …` | `feature`, `error` | [flags.rs] |
 | INFO | `feature rollout set` | `feature`, `everyone`, `percent`, `users` (a count), `by` | [update_feature.rs] |
 | WARN | `slow statement: …` (sqlx, 1 second or more) | `summary`, `db.statement`, `elapsed_secs`, `slow_threshold` and others | sqlx defaults |
