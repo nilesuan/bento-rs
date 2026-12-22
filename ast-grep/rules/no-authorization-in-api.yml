@@ -17,7 +17,7 @@ rule:
         kind: field_expression
         has:
           field: field
-          regex: ^(decide|authorize|authorize_or_hide|authorize_or_hide_unless_readable)$
+          regex: ^(decide|authorize|authorize_each|authorize_or_hide|authorize_or_hide_unless_readable)$
     - not:
         inside:
           stopBy: end
