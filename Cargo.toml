@@ -244,6 +244,14 @@ tower-http = { version = "0.7.1", features = ["cors", "request-id", "trace"] }
 tracing = "0.1.44"
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+# The OpenAPI document of the REST API, generated from the handlers and the
+# wire types (ADR 0078). Only `web`, the modules' `api` crates and `server`
+# may use them: `cargo xtask architecture` refuses them in an inner layer.
+# No `chrono`: the wire types' times are web's `DateTime` (ADR 0058). No
+# viewer: no `utoipa-swagger-ui`, `utoipa-redoc`, `utoipa-rapidoc` or
+# `utoipa-scalar`.
+utoipa = { version = "6.0.0", features = ["axum_extras", "uuid", "preserve_order"] }
+utoipa-axum = "0.3.0"
 uuid = { version = "1.29.3", features = ["serde", "v7"] }
 
 [workspace.lints.rust]

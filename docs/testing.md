@@ -12,6 +12,7 @@
 | Bridge | `server/src/bridges/*.rs` | one module's port, answered by another module: run against that module, in memory | nothing |
 | API | `server/tests/api/` | routes, status codes, wire format, error format, GraphQL | nothing |
 | Schema snapshot | `server/tests/api/schema.rs` | GraphQL contract changes are deliberate | nothing |
+| OpenAPI snapshot | `server/tests/api/openapi.rs` | REST contract changes are deliberate: `server/openapi.json` is the document the code generates, every operation in it is a route, and a route that leaves it changes its counts of paths and operations; review catches a route served with `.route(…)`, which never enters it ([ADR 0078](adr/0078-describe-the-rest-api-with-a-generated-openapi-document.md)) | nothing |
 | Binary | `server/tests/telemetry.rs`, `server/tests/commands.rs`, `server/tests/mail_transport.rs`, `server/tests/probes.rs` | the binary exports traces, metrics and logs over OTLP, as its environment says; `serve` and `work` stop at start where they cannot store files, and the one-off commands still run there; `serve` stops at start with `APP_GRAPHIQL=true` but not `APP_GRAPHQL_INTROSPECTION=true`, and `migrate` runs; while the identity provider is down, `serve` does not start and `work` runs, and while RabbitMQ is down, neither starts, while the commands that repair access run through both; each start that uses `MAIL_TRANSPORT=log` warns once that no email is sent; with a cache server for the identity module, `serve` and `work` warn once as they start when it may evict keys, or does not say, and the other commands do not ask it; `serve`, on SIGTERM, answers readiness with 503 while it still serves, for `APP_SHUTDOWN_DELAY_SECS`, then exits; `work` answers its probes on `APP_HEALTH_PORT`, and, while SQS is out of reach, is not ready from its first answer. Readiness follows the job worker's last claim: while every slot runs a job, the worker claims nothing, and readiness keeps that answer Three `migrate` started at once on an empty database all succeed, and leave no index invalid, and one that waits for its turn says so once | `DATABASE_URL` |
 | Architecture | `xtask/tests/architecture.rs` | the dependency rule, the migration layout, the AGENTS.md files, and that each workflow names what it runs by commit or digest | nothing |
 | Migrations | `xtask/tests/migrations.rs`, and `cargo xtask migrations` for a branch | each migration follows the [rules](guides/change-the-database-schema.md#the-check); a branch changes no merged migration. A rules check, not a proof: it accepts any `-- safe:` reason as written, so review still decides whether the running release keeps working | nothing |
@@ -35,12 +36,16 @@ DATABASE_URL=postgres://bento:bento@localhost:5432/bento \
   cargo test --workspace -- --include-ignored
 
 UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema   # accept a GraphQL schema change
+UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi  # accept a REST change: server/openapi.json
 
 git diff "$(git merge-base origin/main HEAD)" > mutants.diff
 cargo mutants --in-diff mutants.diff --test-workspace=true --timeout 300 --gitignore=true
                                             # the mutants of your change that no test catches,
                                             # each tested with every test that needs no service,
-                                            # in a copy of the tree without what git ignores;
+                                            # in a copy of the tree without what git ignores,
+                                            # such as .env; a worktree kept inside the clone
+                                            # is copied, unless git ignores it;
+                                            # it writes what it found to mutants.out;
                                             # install it first with
                                             # cargo install --locked cargo-mutants@27.1.0
 ```
@@ -60,7 +65,7 @@ On the same pushes as Commit, [Secrets](../.github/workflows/secrets.yml) scans 
 
 Outside the tiers, [Scorecard](../.github/workflows/scorecard.yml) scores how the repository guards its supply chain, on each push to `main` and weekly. It holds nothing: what falls short is an alert in code scanning ([ADR 0060](adr/0060-score-the-supply-chain-with-openssf-scorecard.md)).
 
-[Rescan](../.github/workflows/rescan.yml) learns what was published since the last push, every Monday and from Run workflow. Released image scans the newest release's image with Grype, as its release did, ignoring nothing, and Advisories checks `main`'s crates against RustSec's advisories with cargo-deny. It holds nothing: GitHub notifies the maintainer of a failed run, and each vulnerability with a fix in the image is an alert in code scanning ([ADR 0066](adr/0066-rescan-the-released-image-and-mains-crates-every-week.md)).
+[Rescan](../.github/workflows/rescan.yml) learns what was published since the last push, every Monday and from Run workflow. Released image scans the newest release's image with Grype, as its release did, ignoring nothing, and Advisories checks `main`'s crates against RustSec's advisories with cargo-deny. It holds nothing: GitHub notifies a failed run to the user who created the workflow, or who last changed its schedule or enabled it, so once it is on `main` the maintainer disables and enables it; and each vulnerability with a fix in the image is an alert in code scanning ([ADR 0066](adr/0066-rescan-the-released-image-and-mains-crates-every-week.md)).
 
 [Mutants](../.github/workflows/mutants.yml), outside the tiers too, reports the mutants that no test catches, on each pull request whose change holds Rust code. A mutant is the change's code with one small edit, such as `>` made `>=`, and a test should fail on it. cargo-mutants tests each mutant of the lines that the change adds or alters with the tests that need no service of the packages that the change can affect, as Tests without services runs them. The job's summary holds the counts and the mutants that no test caught, and its artifact, `mutants.out`, each mutant's diff and log. It reports and never gates: no ruleset requires it, `ci.yml` does not call it, and it passes whatever it finds. A missed mutant is a question for the review, not a failure: a test that needs a service may check its line, as the contract tests check the adapters' SQL ([ADR 0069](adr/0069-report-the-mutants-no-test-catches.md)).
 
@@ -166,6 +171,7 @@ A crash leaves its input in `fuzz/artifacts/`, which git ignores, or in the run'
   - `modules()` gives the use cases, to do what a request that is still running would; `no_file_content()` says whether the blob store is empty.
   - `TestApp::with_provider(&provider)` starts the app with an identity provider keeping the accounts: `identity_infrastructure::testing::FakeProvider` (the crate's `testing` feature), a provider on 127.0.0.1 that publishes its discovery document and keys, signs tokens (`provider.token("ada")`, or `provider.sign(&claims)` for claims of your own), rotates its keys and goes down on request. `TestUser::with_token(email, token)` sends such a token; `give_role(id, role)` gives its user a role once their first call has made them.
   - GraphiQL and introspection are off, as in a deployment that sets neither `APP_GRAPHIQL` nor `APP_GRAPHQL_INTROSPECTION`: `TestApp::with_graphql(graphiql, introspection)` starts the app with each as given (`server/tests/api/graphiql.rs`).
+  - The OpenAPI document is off, as in a deployment that does not set `APP_OPENAPI`: `TestApp::with_openapi()` serves it (`server/tests/api/openapi.rs`).
 - To test who may do something, test both sides: someone a policy allows succeeds, and someone it does not gets a 403 (or a 404 for another person's data, or a 401 without a token).
 - S3 tests run against the S3Mock of `docker-compose.yml`, in its `bento-test` bucket, each under a prefix of its own. They are `#[ignore]`d like the Postgres tests.
 - SQS tests run against the ElasticMQ of `docker-compose.yml`, each check in a queue that it creates. A broker keeps its own clock, so the job queue's contract gives each check a queue and its time: memory and Postgres are told the time, which moves on at once, and the SQS checks wait for real seconds (`Queue::told` and `Queue::live` in `modules/jobs/infrastructure/tests/contract.rs`). A contract that a broker must pass checks what every adapter keeps, and nothing more: no order, and a job may come more than once. They are `#[ignore]`d like the Postgres tests.

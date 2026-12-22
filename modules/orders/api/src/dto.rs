@@ -3,11 +3,12 @@
 use async_graphql::{ComplexObject, Enum, InputObject, SimpleObject};
 use orders_application::{OrderStatus, OrderView, PlaceOrderInput};
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 use uuid::Uuid;
 use web::DateTime;
 
 /// `PLACED` or `CANCELLED`, the same in JSON and GraphQL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Enum, ToSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[graphql(name = "OrderStatus")]
 pub enum OrderStatusDto {
@@ -25,7 +26,7 @@ impl From<OrderStatus> for OrderStatusDto {
 }
 
 /// An order.
-#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Order", complex)]
 pub struct OrderDto {
@@ -70,7 +71,7 @@ impl From<OrderView> for OrderDto {
 /// customer is the signed-in user. Unknown fields are refused, as GraphQL
 /// refuses them: a client that still sends `customerId` learns that it is
 /// not used, rather than have the order placed for the caller.
-#[derive(Debug, Clone, Deserialize, InputObject)]
+#[derive(Debug, Clone, Deserialize, InputObject, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[graphql(name = "PlaceOrderInput")]
 pub struct PlaceOrderRequest {

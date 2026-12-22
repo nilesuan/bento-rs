@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-15
 - Amends [0019](0019-background-jobs.md)
+- Amended by [0077](0077-ask-about-each-user-policy-and-service-account-a-list-returns.md): the users, policies and service-accounts lists ask about each item too, for `users:GetUser`, `access:GetPolicy` and `identity:GetServiceAccount` as well as their list actions, on the list's resource
 
 ## Context
 

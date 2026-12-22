@@ -262,7 +262,8 @@ pub const INNER_CRATES: &[(&str, &str)] = &[
 ///
 /// Telemetry's crates are among them: inner layers record what happens
 /// with `tracing` alone, and only `platform::telemetry` decides where it
-/// goes (ADR 0017).
+/// goes (ADR 0017). So are utoipa's: only `web`, the `api` crates and
+/// `server` describe the REST API (ADR 0078).
 pub const FRAMEWORK_CRATES: &[&str] = &[
     "actix-web",
     "async-graphql",
@@ -297,6 +298,8 @@ pub const FRAMEWORK_CRATES: &[&str] = &[
     "tower-http",
     "tracing-opentelemetry",
     "tracing-subscriber",
+    "utoipa",
+    "utoipa-axum",
 ];
 
 /// What a dependency is for, as `cargo metadata` says: the crate's own
@@ -765,6 +768,60 @@ mod tests {
         assert!(!may_depend_on(&module("users", Domain), &Role::Platform));
         assert!(!may_depend_on(&module("users", Api), &Role::Platform));
         assert!(!may_depend_on(&module("users", Api), &Role::Server));
+    }
+
+    #[test]
+    fn only_the_outer_layers_describe_the_api() {
+        use Layer::*;
+        for crate_name in ["utoipa", "utoipa-axum"] {
+            let refused = external_violation(
+                "orders-domain",
+                &module("orders", Domain),
+                crate_name,
+                DependencyKind::Normal,
+            )
+            .expect("a domain crate that describes the API is refused");
+            assert!(
+                refused.contains(&format!(
+                    "orders-domain (modules/orders/domain) depends on {crate_name}, which \
+                     brings I/O or a framework into an inner layer"
+                )),
+                "{refused}"
+            );
+            assert!(refused.contains("Define a trait (a port)"), "{refused}");
+            for inner in [Contracts, Application] {
+                assert!(
+                    external_violation(
+                        "orders-x",
+                        &module("orders", inner),
+                        crate_name,
+                        DependencyKind::Normal,
+                    )
+                    .is_some(),
+                    "{inner:?} -> {crate_name}"
+                );
+            }
+            assert!(
+                external_violation("kernel", &Role::Kernel, crate_name, DependencyKind::Normal)
+                    .is_some()
+            );
+            for outer in [Role::Web, Role::Server, module("orders", Api)] {
+                assert_eq!(
+                    external_violation("outer", &outer, crate_name, DependencyKind::Normal),
+                    None,
+                    "{outer:?} -> {crate_name}"
+                );
+            }
+        }
+        assert_eq!(
+            external_violation(
+                "orders-domain",
+                &module("orders", Domain),
+                "serde",
+                DependencyKind::Normal
+            ),
+            None
+        );
     }
 
     #[test]
