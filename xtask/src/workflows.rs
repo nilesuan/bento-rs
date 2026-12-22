@@ -35,9 +35,10 @@
 //! as a `run: |` script, hold no anchor. On the line of such a key, an anchor
 //! is only where YAML reads one, in a node's properties before the key or the
 //! value, unless the line may hold more than a key and a scalar, as flow style
-//! outside quotes may. On that line then, and on every other line, any word
-//! that starts with `&` may be one, so that an alias that may reuse what the
-//! check does not read is refused.
+//! outside quotes may. On that line then, and on every other line, any `&name`
+//! where a node may start is taken for one, in flow style right after a colon
+//! too, as in `{"a":&name …}`, so that an alias that may reuse what the check
+//! does not read is refused.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -586,9 +587,9 @@ impl<'a> Reader<'a> {
     /// called `name`. The lines of a block scalar that is the value of a key
     /// the check read hold none. On a line whose anchors the check knows
     /// (`anchors_on`), one may be only in a node's properties. Any other
-    /// line may hold one wherever a word starts with `&`: the check does not
-    /// know what YAML reads there, and the alias is refused unless the
-    /// anchor is one that the check read.
+    /// line may hold one wherever `&` may start a node (`anchors_in`): the
+    /// check does not know what YAML reads there, and the alias is refused
+    /// unless the anchor is one that the check read.
     fn may_mark(&self, raw: &[&str], number: usize, name: &str) -> bool {
         if self.scalars.contains(&number) {
             return false;
@@ -858,9 +859,10 @@ fn uncommented(line: &str) -> &str {
             Some(open) if character == open => quote = None,
             Some(_) => {}
             None if character == '#' && previous.is_whitespace() => return &line[..at],
-            // A quote opens a string only where a value starts.
+            // A quote opens a string only where a value starts, which in
+            // flow style may be right after a colon: `{"a":"b # c"}`.
             None if matches!(character, '"' | '\'')
-                && (previous.is_whitespace() || matches!(previous, '[' | '{' | ',')) =>
+                && (previous.is_whitespace() || matches!(previous, '[' | '{' | ',' | ':')) =>
             {
                 quote = Some(character);
             }
@@ -871,14 +873,17 @@ fn uncommented(line: &str) -> &str {
     line
 }
 
-/// The names of the anchors, `&name`, that `line` may hold: each word that
-/// starts with `&`, without it.
+/// The names of the anchors, `&name`, that `line` may hold: after each `&`
+/// at the line's start, or after white space, `[`, `{`, `,` or `:`, where a
+/// node may start.
 fn anchors_in(line: &str) -> impl Iterator<Item = &str> {
     line.match_indices('&').filter_map(move |(at, _)| {
+        // In flow style, a value may follow a colon with no space between
+        // them, after a key in quotes, as JSON writes it: `{"a":&name …}`.
         let starts_a_word = line[..at]
             .chars()
             .next_back()
-            .is_none_or(|before| before.is_whitespace() || matches!(before, '[' | '{' | ','));
+            .is_none_or(|before| before.is_whitespace() || matches!(before, '[' | '{' | ',' | ':'));
         let name = &line[at + 1..];
         let end = name
             .find(|after: char| {
@@ -1618,6 +1623,31 @@ jobs:
                      the step out in full (ADR 0075).",
                     workflow.lines().count()
                 ),
+                "{workflow}"
+            );
+        }
+    }
+
+    /// In flow style, a value may follow the colon of a key in quotes with
+    /// no space between them, as JSON writes it, so an anchor may start
+    /// right after a colon: `{"a":&lint …}` marks the mapping after it.
+    #[test]
+    fn an_anchor_right_after_a_colon_marks_the_value_after_it() {
+        for text in [
+            "with: {\"a\":&lint {uses: docker://alpine:3.20}}",
+            "with: {\"a\":'b', \"c\":&lint {uses: docker://alpine:3.20}}",
+            // A `#` in quotes after a colon starts no comment.
+            "with: {\"a\":\"b # c\", \"d\":&lint {uses: docker://alpine:3.20}}",
+        ] {
+            let workflow = format!(
+                "jobs:\n  lint:\n    steps:\n      - &lint\n        run: echo\n      - run: echo\n        \
+                 {text}\n      - *lint\n"
+            );
+            assert_eq!(
+                one(problems(PATH, &workflow)),
+                ".github/workflows/ci.yml:8: the check cannot tell what this step, `*lint`, \
+                 reuses: `&lint`, on line 7, marks what the check does not read. Write the step \
+                 out in full (ADR 0075).",
                 "{workflow}"
             );
         }
