@@ -2114,6 +2114,11 @@ mod tests {
                  creates lives in its own schema, never in `public`, which every module shares."
             ]
         );
+        // The module's own schema takes no `-- safe:`.
+        fails(
+            "-- safe: only this module uses it.\nCREATE TYPE mood AS ENUM ('calm', 'busy');",
+            "Name it `users.mood`",
+        );
         // A temporary sequence or view lives in a schema of the session's
         // own, and Postgres refuses to name another.
         passes("CREATE TEMP SEQUENCE scratch;");
@@ -2165,6 +2170,12 @@ mod tests {
              BEGIN\n  -- Unlike orders.orders, users.users is ours.\n  \
              RAISE NOTICE 'orders.orders is not ours';\n  RETURN NEW;\nEND;\n$$;\n\
              COMMENT ON FUNCTION users.touch() IS 'Unlike orders.orders, it is ours.';",
+        );
+        // A `-- safe:` lets no body through.
+        fails(
+            "-- safe: a few rows.\n\
+             DO $$ BEGIN UPDATE orders.orders SET status = 'cancelled'; END $$;",
+            "`orders` is the orders module's schema",
         );
     }
 
