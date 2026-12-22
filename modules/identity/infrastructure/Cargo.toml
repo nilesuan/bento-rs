@@ -14,12 +14,15 @@ platform.workspace = true
 identity-domain.workspace = true
 argon2.workspace = true
 async-trait.workspace = true
+# The `kid` of an access token: HMAC-SHA256, keyed with its secret.
+hmac.workspace = true
 jsonwebtoken.workspace = true
 # The list of revoked tokens, through platform's RedisCache.
 redis.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
