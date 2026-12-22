@@ -4,9 +4,9 @@
 //!
 //! The check reads each Markdown file of the repository, `*.md`: each that
 //! git tracks, and each new one that it does not ignore. Outside fenced
-//! code and code spans, it reads each inline link, `[text](target)`, and
-//! each link reference definition, `[label]: target`, and checks its
-//! target:
+//! code, code spans and HTML comments, it reads each inline link,
+//! `[text](target)`, and each link reference definition, `[label]:
+//! target`, and checks its target:
 //!
 //! - **Its path names a file or a folder of the repository**, from the
 //!   folder of the file that holds the link, or from the root when it
@@ -275,9 +275,9 @@ struct Link {
 }
 
 /// The links of `text`, in the order of their lines, but images and those
-/// in code.
+/// in code or in HTML comments.
 fn links(text: &str) -> Vec<Link> {
-    let prose = without_spans(&without_fences(text));
+    let prose = without_spans(&without_comments(&without_fences(text)));
     let bytes = prose.as_bytes();
     let starts: Vec<usize> = std::iter::once(0)
         .chain(prose.match_indices('\n').map(|(at, _)| at + 1))
@@ -523,6 +523,41 @@ fn without_spans(text: &str) -> String {
     kept.into_iter().collect()
 }
 
+/// `text` with each HTML comment, `<!-- … -->`, made spaces, its line
+/// breaks kept, as [`without_fences`] does with blocks. One in a code span
+/// is code, and one that is not closed is text.
+fn without_comments(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut kept = chars.clone();
+    let mut at = 0;
+    while let Some(&c) = chars.get(at) {
+        match c {
+            '\\' => at += 2,
+            '`' => {
+                let run = ticks(&chars, at);
+                at = closing(&chars, at + run, run).map_or(at + run, |close| close + run);
+            }
+            '<' if chars[at..].starts_with(&['<', '!', '-', '-']) => {
+                let end =
+                    (at + 2..chars.len()).find(|&end| chars[end..].starts_with(&['-', '-', '>']));
+                match end {
+                    Some(end) => {
+                        for c in &mut kept[at..end + 3] {
+                            if *c != '\n' {
+                                *c = ' ';
+                            }
+                        }
+                        at = end + 3;
+                    }
+                    None => at += 1,
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    kept.into_iter().collect()
+}
+
 /// How many backticks start at `at`.
 fn ticks(chars: &[char], at: usize) -> usize {
     chars
@@ -562,10 +597,13 @@ fn closing(chars: &[char], mut from: usize, run: usize) -> Option<usize> {
 /// The anchors of the Markdown file whose text is `text`: GitHub's, for
 /// each of its headings, and each that an `<a id>` or an `<a name>` sets.
 fn anchors(text: &str) -> BTreeSet<String> {
-    let fenceless = without_fences(text);
+    let shown = without_comments(&without_fences(text));
+    let lines: Vec<&str> = shown.lines().collect();
     let mut anchors = BTreeSet::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
-    for content in fenceless.lines().filter_map(heading) {
+    let headings =
+        (0..lines.len()).filter_map(|at| heading(lines[at]).or_else(|| setext(&lines, at)));
+    for content in headings {
         let anchor = slug(&plain(content));
         let repeats = seen.entry(anchor.clone()).or_default();
         anchors.insert(match *repeats {
@@ -574,8 +612,38 @@ fn anchors(text: &str) -> BTreeSet<String> {
         });
         *repeats += 1;
     }
-    anchors.extend(named(&without_spans(&fenceless)));
+    anchors.extend(named(&without_spans(&shown)));
     anchors
+}
+
+/// The content of the setext heading whose text is the line at `at` of
+/// `lines`, `Title` over a line of `=` or `-`, if it is one. One of more
+/// than one line makes none, rather than a guess.
+fn setext<'a>(lines: &[&'a str], at: usize) -> Option<&'a str> {
+    let underline = lines.get(at + 1)?;
+    let marks = underline.trim();
+    let indent = underline.len() - underline.trim_start_matches(' ').len();
+    let underlined = indent <= 3
+        && !marks.is_empty()
+        && (marks.chars().all(|c| c == '=') || marks.chars().all(|c| c == '-'));
+    let first = at
+        .checked_sub(1)
+        .is_none_or(|before| !paragraph(lines[before]));
+    (underlined && first && paragraph(lines[at])).then(|| lines[at].trim())
+}
+
+/// Whether `line` can be a line of a paragraph: text that starts no other
+/// block, such as a heading, a quote, a list's item, a table's row, HTML or
+/// a rule.
+fn paragraph(line: &str) -> bool {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    let text = line.trim();
+    let marks: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let rule = marks.len() >= 3
+        && ['-', '*', '_']
+            .iter()
+            .any(|&mark| marks.iter().all(|&c| c == mark));
+    indent <= 3 && !starts_block(text) && !text.starts_with('<') && !rule
 }
 
 /// The content of the heading on `line`, `## Heading`, without the `#`s
@@ -681,6 +749,16 @@ fn plain(content: &str) -> String {
                     }
                 }
             }
+            '&' => match entity(&chars[at..]) {
+                Some((decoded, length)) => {
+                    text.push(decoded);
+                    at += length;
+                }
+                None => {
+                    text.push(c);
+                    at += 1;
+                }
+            },
             '_' => {
                 let run = chars[at..].iter().take_while(|&&c| c == '_').count();
                 let before = at.checked_sub(1).and_then(|before| chars.get(before));
@@ -699,6 +777,42 @@ fn plain(content: &str) -> String {
         }
     }
     text
+}
+
+/// The character that the HTML entity at the start of `chars` stands for,
+/// and the entity's length: one by number, `&#35;` or `&#x23;`, or one of
+/// the names that text needs most, `&amp;`, `&lt;`, `&gt;`, `&quot;`,
+/// `&apos;` and `&nbsp;`. `None` for any other, which stays as it is.
+fn entity(chars: &[char]) -> Option<(char, usize)> {
+    let end = chars.iter().take(12).position(|&c| c == ';')?;
+    let name: String = chars.get(1..end)?.iter().collect();
+    let decoded = match name.as_str() {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{a0}',
+        _ => {
+            let number = name.strip_prefix('#')?;
+            let value = match number.strip_prefix(['x', 'X']) {
+                Some(hex)
+                    if (1..=6).contains(&hex.len())
+                        && hex.chars().all(|c| c.is_ascii_hexdigit()) =>
+                {
+                    u32::from_str_radix(hex, 16).ok()?
+                }
+                None if (1..=7).contains(&number.len())
+                    && number.chars().all(|c| c.is_ascii_digit()) =>
+                {
+                    number.parse().ok()?
+                }
+                _ => return None,
+            };
+            char::from_u32(value).unwrap_or(char::REPLACEMENT_CHARACTER)
+        }
+    };
+    Some((decoded, end + 1))
 }
 
 /// Where the text of the link or image whose `[` is at `open` ends, at its
@@ -1280,6 +1394,9 @@ See the grant [1] and the guide [2].
             ("C# & F#", "c--f"),
             ("Closed ##", "closed"),
             ("Ünïcödé Straße", "ünïcödé-straße"),
+            ("Q&amp;A on `Vec&lt;T&gt;`", "qa-on-veclttgt"),
+            ("Vec&lt;T&gt; and Step&nbsp;1", "vect-and-step1"),
+            ("&#35;1 &#x41;&#X42; &unknown;", "1-ab-unknown"),
         ] {
             assert_eq!(
                 anchors(&format!("## {heading}\n")),
@@ -1291,6 +1408,53 @@ See the grant [1] and the guide [2].
         for line in ["#hashtag", "    # Indented: code", "####### Seven"] {
             assert_eq!(anchors(line), BTreeSet::new(), "{line}");
         }
+    }
+
+    #[test]
+    fn a_setext_heading_makes_its_anchor() {
+        let guide = "\
+Setup
+=====
+
+Setup
+-----
+
+A heading of
+two lines, which makes none
+---------
+
+- A list item, then a rule
+---
+
+---
+After a rule
+
+## Setup
+";
+        assert_eq!(
+            anchors(guide),
+            BTreeSet::from([
+                "setup".to_owned(),
+                "setup-1".to_owned(),
+                "setup-2".to_owned(),
+            ])
+        );
+    }
+
+    #[test]
+    fn an_html_comment_holds_no_link_and_no_anchor() {
+        let readme = "\
+# Read me
+
+<!-- [x](gone.md)
+## Hidden
+<a id=\"hidden-too\"></a> -->
+Text <!-- [y](gone.md) --> and `<!--` [z](#hidden), [w](#hidden-too).
+";
+        let found = checked(&[("README.md", readme)], &[]);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(found[0].starts_with("README.md:6: `#hidden` names the anchor #hidden"));
+        assert!(found[1].starts_with("README.md:6: `#hidden-too` names the anchor #hidden-too"));
     }
 
     #[test]
