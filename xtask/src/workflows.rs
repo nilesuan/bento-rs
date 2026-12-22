@@ -1924,6 +1924,12 @@ jobs:
                 "run: echo\n        with: [a, &lint {uses: actions/checkout@v7.0.1}]",
                 7,
             ),
+            // A `"` within a plain value opens no quote, so a `#` in the
+            // quotes after it starts no comment.
+            (
+                "run: echo\n        with: {a: b \"c, d: \"e # f\", g: &lint {uses: actions/checkout@v7.0.1}}",
+                7,
+            ),
             // A bracket or a brace alone, where `&lint` marks the mapping on
             // the line below, as libyaml and go-yaml read it.
             (
