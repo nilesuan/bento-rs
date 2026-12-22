@@ -23,6 +23,7 @@
 - [ ] New use cases check the caller, with tests for the callers who must be refused
 - [ ] Behaviour that should reach users gradually is behind a feature, off until an admin turns it on
 - [ ] `server/schema.graphql` is regenerated if the GraphQL schema changed, and `server/openapi.json` if a REST route or wire type did
+- [ ] A REST change that breaks clients on purpose declares each of REST compatibility's findings in `server/openapi-breaking.md`, with its date and replacement, and in `CHANGELOG.md`
 - [ ] Migrations are new files only; no merged migration was edited
 - [ ] Contracts in `verus!` blocks are unchanged, or "How" says what each new or changed one promises, and links the maintainer's agreement to a change
 - [ ] Docs, and the AGENTS.md of each folder changed, are updated if commands, rules, layout or behaviour changed

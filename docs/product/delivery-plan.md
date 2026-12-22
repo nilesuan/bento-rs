@@ -117,6 +117,7 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
   - the stack's security review is done ([register](register.md));
   - the release gates pass on `main`;
   - the [known issue gate](known-issues.md#known-issues) is met: KI-06 to KI-09 and KI-17 to KI-20 have recorded decisions, the other open issues are closed, and closure evidence covers every fix required for 0.1.0;
+  - each break that [`server/openapi-breaking.md`](../../server/openapi-breaking.md) declares is in the release's section of the changelog, and the file holds no declaration any more ([ADR 0090](../adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md));
   - the [changelog](../../CHANGELOG.md) has the release's section, and its number follows [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md): a patch only fixes, a minor adds, and a major, or a minor before 1.0.0, changes what a project's modules are built on;
   - [status](status.md) records the release.
 
@@ -124,7 +125,7 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
 
 **Release gates.** The CI checks on the release commit, from a run that checks everything, as each push to `main` does ([ADR 0045](../adr/0045-test-in-tiers.md)):
 - the checks of each push: What changed, Format and lint, Tests without services, Proofs (since [ADR 0091](../adr/0091-prove-what-tests-cannot-cover-with-verus.md)), Migrations, Unused dependencies, Dependencies (since #115), Workflow lint, Workflow security (since #155), Secrets (since #157), Code patterns (since #162) and Doc warnings;
-- the checks of each pull request: What the pull request changes, Integration tests, Minimum Rust version, Docker image and Fuzzing (since #159).
+- the checks of each pull request: What the pull request changes, Integration tests, Minimum Rust version, Docker image, Fuzzing (since #159) and REST compatibility (since #67).
 
 Since #155, `release.yml` holds those of them that the `main` ruleset requires when the release runs: it refuses a commit whose push run of `ci.yml` did not pass each one ([ADR 0059](../adr/0059-check-the-workflows-security-with-zizmor.md)). Since 2026-12-13, the ruleset requires Workflow security, Secrets, Fuzzing and Code patterns too. A tag runs the `release.yml` of the commit it names, so a commit from before #155 is held to its run's result alone: release a later one.
 

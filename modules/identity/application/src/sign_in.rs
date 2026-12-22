@@ -66,6 +66,9 @@ impl SignIn {
         self.attempts
             .count(AttemptFlow::SignIn, actor, Target::Email(&input.email))
             .await?;
+        // Before the account is found: the session is issued as of then,
+        // however long checking the password takes (ADR 0074).
+        let now = self.sessions.now();
         let credential = match self.accounts.find_by_email(&input.email).await? {
             Some(account) => self.credentials.find(account.id).await?,
             None => None,
@@ -89,6 +92,7 @@ impl SignIn {
                 credential.user_id(),
                 session_id,
                 credential.is_email_verified(),
+                now,
             )
             .await?;
         // A password reset that commits while the password above is being
@@ -110,12 +114,18 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
-    use identity_domain::{Credential, CredentialRepository, PasswordHash};
-    use kernel::{Actor, AppError, ErrorKind};
+    use identity_domain::{
+        Credential, CredentialRepository, Password, PasswordHash, PasswordHasher,
+    };
+    use kernel::{Actor, AppError, ErrorKind, TimeDelta};
 
     use crate::{
-        AttemptLimits, FlowLimits, IdentityPorts, SessionSettings, SignIn, SignInInput,
-        testing::{ADDRESS, Harness, IssuedRefreshTokens, OTHER_ADDRESS, PASSWORD, limit},
+        AttemptLimits, FlowLimits, IdentityPorts, MAX_ACCESS_TOKEN_TTL, SessionSettings, SignIn,
+        SignInInput,
+        testing::{
+            ADDRESS, DeletedWhileUnderWay, Harness, IssuedRefreshTokens, OTHER_ADDRESS, PASSWORD,
+            limit,
+        },
     };
 
     fn input(email: &str, password: &str) -> SignInInput {
@@ -325,5 +335,80 @@ mod tests {
         assert_eq!(wrong.code(), "identity.invalid_credentials");
         assert_eq!(unknown.code(), wrong.code());
         assert_eq!(unknown.message(), wrong.message());
+    }
+
+    /// Checks `user`'s password only once they have been deleted, by a
+    /// sign-in that was past its check of the account, which then takes
+    /// long.
+    struct CheckedAfterDeletion {
+        inner: Arc<dyn PasswordHasher>,
+        user: uuid::Uuid,
+        deletion: Arc<DeletedWhileUnderWay>,
+    }
+
+    #[async_trait::async_trait]
+    impl PasswordHasher for CheckedAfterDeletion {
+        async fn hash(&self, password: &Password) -> Result<PasswordHash, AppError> {
+            self.inner.hash(password).await
+        }
+
+        async fn verify(&self, password: &str, hash: &PasswordHash) -> Result<bool, AppError> {
+            self.deletion.delete(self.user).await?;
+            self.inner.verify(password, hash).await
+        }
+
+        async fn verify_decoy(&self, password: &str) -> Result<(), AppError> {
+            self.inner.verify_decoy(password).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_signed_in_as_its_user_is_deleted_expires_before_their_entry_however_long_the_sign_in_runs()
+     {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await;
+        // The instance that deletes her lets a request run 30 seconds, the
+        // default. The one she signs in on lets it run ten minutes, and the
+        // sign-in takes them, once it has found her account.
+        let deletion = Arc::new(DeletedWhileUnderWay::new(
+            &harness,
+            std::time::Duration::from_secs(30),
+            TimeDelta::minutes(10),
+        ));
+        let ports = harness.ports();
+        let sign_in = SignIn::new(
+            &IdentityPorts {
+                passwords: Arc::new(CheckedAfterDeletion {
+                    inner: ports.passwords.clone(),
+                    user: ada.user_id,
+                    deletion: deletion.clone(),
+                }),
+                clock: deletion.clock.clone(),
+                ..ports.clone()
+            },
+            SessionSettings {
+                access_token_ttl: MAX_ACCESS_TOKEN_TTL,
+                ..SessionSettings::default()
+            },
+            &harness.limits(),
+        );
+
+        let late = sign_in
+            .execute(&Actor::anonymous(), input("ada@example.com", PASSWORD))
+            .await
+            .unwrap();
+
+        assert!(!harness.works(&late.access_token).await, "refused at once");
+        let expires = ports
+            .access_tokens
+            .read(&late.access_token)
+            .expect("a token the server signed")
+            .expires_at;
+        let listed_until = deletion.listed_until(&harness);
+        assert!(
+            listed_until >= expires + TimeDelta::minutes(1),
+            "her entry alone refuses the token until it has expired, with a minute for \
+             clocks: listed until {listed_until}, the token expires at {expires}"
+        );
     }
 }
