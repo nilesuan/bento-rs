@@ -1111,6 +1111,68 @@ mod tests {
         assert!(!err.contains("hunter2"), "{err}");
     }
 
+    /// The modules, in memory, of an environment that holds `vars`.
+    async fn modules_of(vars: &[(&str, &str)]) -> anyhow::Result<Modules> {
+        Modules::in_memory_with(
+            &settings_of(vars)?,
+            Arc::new(notifications_infrastructure::LogEmailSender),
+            Arc::new(InMemoryBlobStore::default()),
+            Arc::new(kernel::SystemClock),
+        )
+        .await
+    }
+
+    /// ADR 0085, from the environment to the identity module: the access
+    /// tokens of a secret that `AUTH_JWT_PREVIOUS_SECRETS` lists are read,
+    /// and refused once it is not listed; a list that holds the current
+    /// secret stops the modules, and names the setting and the secret's
+    /// place, never its value.
+    #[tokio::test]
+    async fn auth_jwt_previous_secrets_reaches_the_identity_module() {
+        use identity_domain::{AccessClaims, AccessTokens as _, Subject};
+        let (old, new, other) = ("secret".repeat(6), "hunter2".repeat(5), "bento".repeat(7));
+        let now = kernel::Timestamp::now();
+        let token = JwtAccessTokens::new(old.as_bytes(), "bento")
+            .unwrap()
+            .sign(&AccessClaims {
+                subject: Subject::User(uuid::Uuid::now_v7()),
+                session: None,
+                issued_at: now,
+                expires_at: now + TimeDelta::minutes(15),
+            })
+            .unwrap();
+        let (listed, again) = (format!("{other}, {old}"), format!("{other},{new}"));
+
+        let rotated = modules_of(&[
+            ("AUTH_JWT_SECRET", new.as_str()),
+            ("AUTH_JWT_PREVIOUS_SECRETS", listed.as_str()),
+        ])
+        .await
+        .unwrap();
+        let replaced = modules_of(&[("AUTH_JWT_SECRET", new.as_str())])
+            .await
+            .unwrap();
+        let refused = modules_of(&[
+            ("AUTH_JWT_SECRET", new.as_str()),
+            ("AUTH_JWT_PREVIOUS_SECRETS", again.as_str()),
+        ])
+        .await;
+
+        let read = rotated.identity.authenticate.execute(&token).await;
+        assert!(read.is_ok(), "{read:?}");
+        let read = replaced.identity.authenticate.execute(&token).await;
+        assert!(read.is_err(), "{read:?}");
+        let err = refused
+            .err()
+            .map(|err| format!("{err:#}"))
+            .unwrap_or_default();
+        assert_eq!(
+            err,
+            "invalid AUTH_JWT_PREVIOUS_SECRETS: previous JWT secret number 2 is the current \
+             secret: list only the secrets that it replaced"
+        );
+    }
+
     #[test]
     fn an_access_token_may_live_an_hour_at_most() {
         assert_eq!(
