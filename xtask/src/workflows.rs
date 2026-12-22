@@ -19,23 +19,25 @@
 //!   lowercase hexadecimal characters;
 //! - an image by its digest, `docker://<image>@sha256:<digest>`, in 64.
 //!
-//! xtask has no YAML library, so the check reads the workflows line by
-//! line, as far as it must to find each job and each step: the `jobs:`
-//! mapping, each job, its `steps:` and each step, in block style, one key a
-//! line. It skips the value of every other key, so the text of a block
-//! scalar, such as a `run: |` script, and a key called `uses` in a step's
-//! `with:`, are never taken for a reference. Where a job or a step may be,
-//! it refuses what it does not read, such as flow style, `- {uses: …}`,
-//! rather than guess. A job or a step written as an alias, `*name`, passes
-//! when the node that the last `&name` before it marks is one that the check
-//! read, and holds no `uses:`. The lines of a block scalar that is the value
-//! of a key the check reads, such as a `run: |` script, hold no anchor. On
-//! the line of such a key, an anchor is only where YAML reads one, in a
-//! node's properties before the key or the value, unless the line may hold
-//! more than a key and a scalar, as flow style outside quotes may. On that
-//! line then, and on every other line, any word that starts with `&` may be
-//! one, so that an alias that may reuse what the check does not read is
-//! refused.
+//! xtask has no YAML library, so the check reads the workflows line by line, as
+//! far as it must to find each job and each step: the `jobs:` mapping, each
+//! job, its `steps:` and each step, in block style, one key a line. It breaks
+//! lines at a line feed, which may follow a carriage return, and refuses a file
+//! that holds any other line break of YAML: a carriage return that no line feed
+//! follows, or U+0085, U+2028 or U+2029, which YAML 1.1 reads as line breaks.
+//! It skips the value of every other key, so the text of a block scalar, such
+//! as a `run: |` script, and a key called `uses` in a step's `with:`, are never
+//! taken for a reference. Where a job or a step may be, it refuses what it does
+//! not read, such as flow style, `- {uses: …}`, rather than guess. A job or a
+//! step written as an alias, `*name`, passes when the node that the last
+//! `&name` before it marks is one that the check read, and holds no `uses:`.
+//! The lines of a block scalar that is the value of a key the check reads, such
+//! as a `run: |` script, hold no anchor. On the line of such a key, an anchor
+//! is only where YAML reads one, in a node's properties before the key or the
+//! value, unless the line may hold more than a key and a scalar, as flow style
+//! outside quotes may. On that line then, and on every other line, any word
+//! that starts with `&` may be one, so that an alias that may reuse what the
+//! check does not read is refused.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -131,25 +133,68 @@ fn not_a_file(name: &str, link: bool) -> String {
 pub fn problems(path: &str, text: &str) -> Vec<String> {
     // A byte order mark may start the file.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let raw: Vec<&str> = text.lines().collect();
-    let mut reader = Reader {
-        lines: significant(&raw),
-        at: 0,
-        problems: Vec::new(),
-        anchors: Vec::new(),
-        aliases: Vec::new(),
-        known: HashMap::new(),
-        scalars: HashSet::new(),
-    };
-    reader.workflow();
-    reader.check_aliases(&raw);
+    // Where the check would not break the lines where YAML does, it reports
+    // only that: what it would find in them could be wrong.
+    let mut found = line_breaks(text);
+    if found.is_empty() {
+        let raw: Vec<&str> = text.lines().collect();
+        let mut reader = Reader {
+            lines: significant(&raw),
+            at: 0,
+            problems: Vec::new(),
+            anchors: Vec::new(),
+            aliases: Vec::new(),
+            known: HashMap::new(),
+            scalars: HashSet::new(),
+        };
+        reader.workflow();
+        reader.check_aliases(&raw);
+        found = reader.problems;
+    }
     // In the order of their lines, whichever part of the check found them.
-    let mut found = reader.problems;
     found.sort_by_key(|&(number, _)| number);
     found
         .into_iter()
         .map(|(number, problem)| format!("{path}:{number}: {problem}"))
         .collect()
+}
+
+/// Each line of `text` that holds a line break other than a line feed, with
+/// what to say of it. The check breaks lines only at a line feed, which may
+/// follow a carriage return, and counts them so. YAML also breaks a line at
+/// a carriage return that no line feed follows, and YAML 1.1, as libyaml
+/// reads it, at U+0085, U+2028 and U+2029: the check would read as one line
+/// what YAML reads as two.
+fn line_breaks(text: &str) -> Vec<(usize, String)> {
+    let mut found: Vec<(usize, String)> = Vec::new();
+    let mut number = 1;
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        let (what, reader) = match character {
+            '\n' => {
+                number += 1;
+                continue;
+            }
+            '\r' if characters.peek() != Some(&'\n') => {
+                ("a carriage return that no line feed follows", "YAML")
+            }
+            '\u{85}' => ("U+0085, the next line character", "YAML 1.1"),
+            '\u{2028}' => ("U+2028, the line separator", "YAML 1.1"),
+            '\u{2029}' => ("U+2029, the paragraph separator", "YAML 1.1"),
+            _ => continue,
+        };
+        if found.last().is_none_or(|&(line, _)| line != number) {
+            found.push((
+                number,
+                format!(
+                    "the check cannot read this line: it holds {what}, which {reader} reads as a \
+                     line break, though the check breaks lines only at a line feed. End each line \
+                     with `\\n` or `\\r\\n`, and write no other line break (ADR 0075)."
+                ),
+            ));
+        }
+    }
+    found
 }
 
 /// A line that holds more than a comment.
@@ -1576,6 +1621,54 @@ jobs:
                 "{workflow}"
             );
         }
+    }
+
+    /// YAML reads a carriage return that no line feed follows as a line
+    /// break, and YAML 1.1, as libyaml reads it, U+0085, U+2028 and U+2029
+    /// too. The check breaks lines only at a line feed, so it refuses each
+    /// of them. A carriage return before a line feed ends a line, as before.
+    #[test]
+    fn a_line_break_without_a_line_feed_is_refused() {
+        for (written, what, reader) in [
+            ("\r", "a carriage return that no line feed follows", "YAML"),
+            ("\u{85}", "U+0085, the next line character", "YAML 1.1"),
+            ("\u{2028}", "U+2028, the line separator", "YAML 1.1"),
+            ("\u{2029}", "U+2029, the paragraph separator", "YAML 1.1"),
+        ] {
+            // Before a step, and before a key of the step on its line.
+            for after in [
+                "run: echo{}      - uses: docker://alpine:3.20",
+                "name: Lint{}        uses: docker://alpine:3.20",
+            ] {
+                let workflow = format!(
+                    "jobs:\n  build:\n    steps:\n      - {}\n",
+                    after.replace("{}", written)
+                );
+                assert_eq!(
+                    one(problems(PATH, &workflow)),
+                    format!(
+                        ".github/workflows/ci.yml:4: the check cannot read this line: it holds \
+                         {what}, which {reader} reads as a line break, though the check breaks \
+                         lines only at a line feed. End each line with `\\n` or `\\r\\n`, and \
+                         write no other line break (ADR 0075)."
+                    ),
+                    "{workflow:?}"
+                );
+            }
+        }
+
+        assert_eq!(
+            problems(PATH, &SOUND.replace('\n', "\r\n")),
+            Vec::<String>::new()
+        );
+        let crlf = one(problems(
+            PATH,
+            &step("actions/checkout@v7.0.1").replace('\n', "\r\n"),
+        ));
+        assert!(
+            crlf.starts_with(".github/workflows/ci.yml:6: `uses: actions/checkout@v7.0.1` names"),
+            "{crlf}"
+        );
     }
 
     /// What no `uses:` names is left to review (ADR 0075, ADR 0081): the
