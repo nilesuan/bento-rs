@@ -148,7 +148,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The `rust-version` of Cargo.toml, exactly (ADR 0023). A minor version
+      # The `rust-version` of Cargo.toml, exactly (ADR 0079). A minor version
       # alone, such as `1.94`, would install its newest patch release.
       - id: msrv
         run: |
