@@ -68,6 +68,7 @@ async fn a_feature_is_off_until_an_admin_turns_it_on() {
         json!({ "everyone": false, "percent": 0, "users": [] })
     );
     assert_eq!(listed.body[0]["updatedAt"], Value::Null);
+    assert_eq!(listed.body[0]["version"], Value::Null, "never set");
 
     let on = app
         .put_json_as(&admin, REORDER, json!({ "everyone": true }))
