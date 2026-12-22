@@ -42,7 +42,10 @@ git diff "$(git merge-base origin/main HEAD)" > mutants.diff
 cargo mutants --in-diff mutants.diff --test-workspace=true --timeout 300 --gitignore=true
                                             # the mutants of your change that no test catches,
                                             # each tested with every test that needs no service,
-                                            # in a copy of the tree without what git ignores;
+                                            # in a copy of the tree without what git ignores,
+                                            # such as .env; a worktree kept inside the clone
+                                            # is copied, unless git ignores it;
+                                            # it writes what it found to mutants.out;
                                             # install it first with
                                             # cargo install --locked cargo-mutants@27.1.0
 ```
@@ -62,7 +65,7 @@ On the same pushes as Commit, [Secrets](../.github/workflows/secrets.yml) scans 
 
 Outside the tiers, [Scorecard](../.github/workflows/scorecard.yml) scores how the repository guards its supply chain, on each push to `main` and weekly. It holds nothing: what falls short is an alert in code scanning ([ADR 0060](adr/0060-score-the-supply-chain-with-openssf-scorecard.md)).
 
-[Rescan](../.github/workflows/rescan.yml) learns what was published since the last push, every Monday and from Run workflow. Released image scans the newest release's image with Grype, as its release did, ignoring nothing, and Advisories checks `main`'s crates against RustSec's advisories with cargo-deny. It holds nothing: GitHub notifies the maintainer of a failed run, and each vulnerability with a fix in the image is an alert in code scanning ([ADR 0066](adr/0066-rescan-the-released-image-and-mains-crates-every-week.md)).
+[Rescan](../.github/workflows/rescan.yml) learns what was published since the last push, every Monday and from Run workflow. Released image scans the newest release's image with Grype, as its release did, ignoring nothing, and Advisories checks `main`'s crates against RustSec's advisories with cargo-deny. It holds nothing: GitHub notifies a failed run to the user who created the workflow, or who last changed its schedule or enabled it, so once it is on `main` the maintainer disables and enables it; and each vulnerability with a fix in the image is an alert in code scanning ([ADR 0066](adr/0066-rescan-the-released-image-and-mains-crates-every-week.md)).
 
 [Mutants](../.github/workflows/mutants.yml), outside the tiers too, reports the mutants that no test catches, on each pull request whose change holds Rust code. A mutant is the change's code with one small edit, such as `>` made `>=`, and a test should fail on it. cargo-mutants tests each mutant of the lines that the change adds or alters with the tests that need no service of the packages that the change can affect, as Tests without services runs them. The job's summary holds the counts and the mutants that no test caught, and its artifact, `mutants.out`, each mutant's diff and log. It reports and never gates: no ruleset requires it, `ci.yml` does not call it, and it passes whatever it finds. A missed mutant is a question for the review, not a failure: a test that needs a service may check its line, as the contract tests check the adapters' SQL ([ADR 0069](adr/0069-report-the-mutants-no-test-catches.md)).
 
