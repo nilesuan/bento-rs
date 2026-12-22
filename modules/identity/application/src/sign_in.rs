@@ -60,6 +60,8 @@ impl SignIn {
 
     /// `actor` is whoever is calling, signed in or not: only its address
     /// counts.
+    // authorization: signing in, identity's flow that proves who the caller
+    // is by a password, which no policy governs (ADR 0033).
     pub async fn execute(&self, actor: &Actor, input: SignInInput) -> Result<Session, AppError> {
         self.attempts
             .count(AttemptFlow::SignIn, actor, Target::Email(&input.email))
