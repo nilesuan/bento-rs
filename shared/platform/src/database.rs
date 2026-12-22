@@ -141,9 +141,9 @@ impl From<sqlx::Error> for MigrationError {
 /// of a release before this lock, which still waits for it within a
 /// statement, can hold it then.
 ///
-/// The wait ends where a statement's wait for the lock would: where the
-/// session sets `lock_timeout` or `statement_timeout`, the process gives up
-/// once the smaller that is not 0 has passed since its first try, with
+/// Where the session sets `lock_timeout` or `statement_timeout`, the
+/// process gives up once the smaller that is not 0 has passed since its
+/// first try, as a statement that waited for the lock would, with
 /// [`MigrationError::LockTimeout`], which names the session that holds the
 /// lock. With neither set, the default, it waits until the lock is free.
 ///
