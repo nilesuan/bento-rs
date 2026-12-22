@@ -12,8 +12,11 @@
 //! than a panic. With a cache server for the identity module, `serve` and
 //! `work`, which use its list of revoked tokens, warn once as they start
 //! when the server may evict keys, or does not say whether it does, as
-//! ElastiCache and MemoryDB, which refuse `CONFIG`, do not; the other
-//! commands do not ask it. GraphiQL without introspection stops `serve`,
+//! ElastiCache and MemoryDB, which refuse `CONFIG`, do not, and stop when
+//! it refuses the list's script, as a server whose ACL does not let its
+//! user run scripts does, naming the variable and never its password; the
+//! other commands neither ask it nor run the script, and still run where
+//! it refuses both. GraphiQL without introspection stops `serve`,
 //! the one command that serves GraphQL, before it reaches anything, while
 //! `migrate` still runs. Processes that migrate a database at once take turns: three
 //! `migrate` started together all succeed and leave no index invalid, and
@@ -583,17 +586,25 @@ mod binary {
     }
 
     /// A cache server on this machine, for the identity module
-    /// (`IDENTITY_CACHE_URL`). It answers `PING`; `CONFIG` with its
-    /// `maxmemory-policy`, or, without one, with an error, as ElastiCache and
-    /// MemoryDB do; and anything else with an error, which the client ignores
-    /// as it connects. It keeps the name of each command it is sent.
+    /// (`IDENTITY_CACHE_URL`). It answers `PING`, and `AUTH` whatever the
+    /// password; `CONFIG` with its `maxmemory-policy`, or, without one, with
+    /// an error, as ElastiCache and MemoryDB do; `EVAL` as a script that
+    /// returns 1 does, or with the error it is given; and anything else with
+    /// an error, which the client ignores as it connects. It keeps the name of
+    /// each command it is sent.
     struct FakeCache {
         url: String,
         names: Arc<Mutex<Vec<String>>>,
     }
 
     impl FakeCache {
+        /// One that runs scripts.
         fn new(policy: Option<&'static str>) -> Self {
+            Self::answering(policy, None)
+        }
+
+        /// One that answers `EVAL` with `refusal`, an error.
+        fn answering(policy: Option<&'static str>, refusal: Option<&'static str>) -> Self {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
             let address = listener.local_addr().expect("a bound address");
             let url = format!("redis://{address}");
@@ -602,7 +613,7 @@ mod binary {
             thread::spawn(move || {
                 for client in listener.incoming().map_while(Result::ok) {
                     let kept = Arc::clone(&kept);
-                    thread::spawn(move || answer(client, policy, &kept));
+                    thread::spawn(move || answer(client, policy, refusal, &kept));
                 }
             });
             Self { url, names }
@@ -615,18 +626,26 @@ mod binary {
     }
 
     /// Answers `client`, for a [`FakeCache`], until it goes.
-    fn answer(client: TcpStream, policy: Option<&str>, names: &Mutex<Vec<String>>) {
+    fn answer(
+        client: TcpStream,
+        policy: Option<&str>,
+        refusal: Option<&str>,
+        names: &Mutex<Vec<String>>,
+    ) {
         let _ = client.set_nodelay(true);
         let Ok(mut replies) = client.try_clone() else {
             return;
         };
         let mut commands = BufReader::new(client);
         while let Some(name) = next_command(&mut commands) {
-            let reply = match (name.as_str(), policy) {
-                ("PING", _) => "+PONG\r\n".to_owned(),
-                ("CONFIG", Some(policy)) => {
+            let reply = match (name.as_str(), policy, refusal) {
+                ("PING", _, _) => "+PONG\r\n".to_owned(),
+                ("AUTH", _, _) => "+OK\r\n".to_owned(),
+                ("CONFIG", Some(policy), _) => {
                     format!("*2\r\n{}{}", bulk("maxmemory-policy"), bulk(policy))
                 }
+                ("EVAL", _, None) => ":1\r\n".to_owned(),
+                ("EVAL", _, Some(refusal)) => format!("-{refusal}\r\n"),
                 _ => format!("-ERR unknown command '{name}'\r\n"),
             };
             names.lock().expect("the names").push(name);
@@ -677,6 +696,10 @@ mod binary {
     /// The WARN that they log where it may evict keys.
     const EVICTS: &str =
         "the identity module's cache server may evict keys when it runs out of memory";
+
+    /// What a server whose ACL does not let its user run scripts answers
+    /// `EVAL` with.
+    const NOPERM: &str = "NOPERM User bento has no permissions to run the 'eval' command";
 
     /// How many of `lines`, logged as JSON, are WARNs that hold `message`.
     fn warnings(lines: &[String], message: &str) -> usize {
@@ -748,14 +771,64 @@ mod binary {
 
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
-    fn the_other_commands_do_not_ask_the_identity_cache_server_how_it_evicts() {
+    fn serve_and_work_stop_where_the_identity_cache_server_refuses_the_revocation_script() {
+        let database = Database::create(
+            "revocation_script",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let cache = FakeCache::answering(Some("noeviction"), Some(NOPERM));
+        // With a password, which neither may print.
+        let url = cache.url.replace("redis://", "redis://bento:hunter2@");
+        let port = free_port();
+        let env = [
+            JWT_SECRET,
+            ("APP_PORT", port.as_str()),
+            ("LOG_FORMAT", "json"),
+            ("IDENTITY_CACHE_URL", url.as_str()),
+        ];
+        for args in ["serve", "work"] {
+            let log = dir.path().join(format!("{args}.log"));
+            let (started, stderr) = ended(
+                command(&[args], &database.url, dir.path(), &files, &env)
+                    .stdout(fs::File::create(&log).expect("a log file"))
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("the binary runs"),
+            );
+            let logged = fs::read_to_string(&log).expect("its log");
+            assert!(!started, "{args} started: {logged}");
+            // The variable, and what the server said.
+            assert!(
+                stderr.contains("IDENTITY_CACHE_URL")
+                    && stderr.contains("no permissions to run the 'eval' command"),
+                "{args}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("hunter2") && !logged.contains("hunter2"),
+                "{args}: {stderr} {logged}"
+            );
+        }
+        let names = cache.names();
+        assert_eq!(
+            names.iter().filter(|name| *name == "EVAL").count(),
+            2,
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn the_other_commands_neither_ask_the_identity_cache_server_how_it_evicts_nor_run_its_script() {
         let database = Database::create(
             "eviction_one_off",
             &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
         );
         let dir = tempfile::tempdir().expect("a directory");
         let files = dir.path().join("files");
-        let cache = FakeCache::new(None);
+        // It refuses both, and they still run.
+        let cache = FakeCache::answering(None, Some(NOPERM));
         let env = [
             JWT_SECRET,
             ("LOG_FORMAT", "json"),
@@ -790,7 +863,10 @@ mod binary {
             assert_eq!(found, (0, 0), "{lines:#?}");
         }
         let names = cache.names();
-        assert!(names.iter().all(|name| name != "CONFIG"), "{names:?}");
+        assert!(
+            names.iter().all(|name| name != "CONFIG" && name != "EVAL"),
+            "{names:?}"
+        );
     }
 
     /// The number that `sql` reads in `database`.

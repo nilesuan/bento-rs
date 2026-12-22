@@ -29,7 +29,8 @@ built-ins.json         the built-in roles and policies, and their revision, BUIL
 tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
 tests/commands.rs      serve and work stop at start where they cannot store files, reach a service they use, or find the SES region they send with; the other commands still run;
-                       serve and work warn once at start when the identity module's cache server may evict keys or does not say, and the others do not ask it;
+                       serve and work warn once at start when the identity module's cache server may evict keys or does not say, and stop when it refuses
+                       the revocation script; the others neither ask it nor run the script;
                        serve stops at once with APP_GRAPHIQL=true but not APP_GRAPHQL_INTROSPECTION;
                        processes that migrate at once take turns
 tests/mail_transport.rs  each start that uses MAIL_TRANSPORT=log warns, once, that no email is sent, and each but migrate
