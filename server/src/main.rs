@@ -524,6 +524,9 @@ fn request_limits(config: &Config, resources: &Resources) -> anyhow::Result<Requ
 /// Serves HTTP, and runs the background workers unless `APP_RUN_WORKERS`
 /// is false, until Ctrl-C or SIGTERM.
 async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyhow::Result<()> {
+    // Before the workers start, so that limits it refuses, such as a window
+    // out of range, stop serve before any work begins.
+    let request_limits = request_limits(config, &resources)?;
     // A cache only saves work: without one, the server is slower, not
     // broken, so it serves anyway.
     if let Err(err) = resources.check_caches().await {
@@ -545,7 +548,6 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
         tracing::info!("background workers off (APP_RUN_WORKERS=false): run `bento work`");
         Vec::new()
     };
-    let request_limits = request_limits(config, &resources)?;
     let health = Health::new(Some(Arc::new(resources)), Vec::new());
 
     let client_ip = match &config.http.client_ip_header {

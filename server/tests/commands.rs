@@ -15,7 +15,8 @@
 //! ElastiCache and MemoryDB, which refuse `CONFIG`, do not; the other
 //! commands do not ask it. GraphiQL without introspection stops `serve`,
 //! the one command that serves GraphQL, before it reaches anything, while
-//! `migrate` still runs. Processes that migrate a database at once take turns: three
+//! `migrate` still runs. A window of the limits on requests out of range
+//! stops `serve` before its workers start. Processes that migrate a database at once take turns: three
 //! `migrate` started together all succeed and leave no index invalid, and
 //! one that waits for its turn says so once.
 
@@ -299,6 +300,48 @@ mod binary {
         assert!(names_graphiqls_settings(&stderr), "{stderr}");
     }
 
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn serve_stops_before_its_workers_start_with_a_window_out_of_range() {
+        let database = Database::create(
+            "request_window",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let port = free_port();
+
+        for window in ["0", "86401"] {
+            let env = [
+                JWT_SECRET,
+                ("APP_PORT", port.as_str()),
+                ("APP_RATE_LIMIT_PER_ADDRESS", "100"),
+                ("APP_RATE_LIMIT_WINDOW_SECS", window),
+                // The workers log as they start, on stdout: little else.
+                ("RUST_LOG", "warn,bento=info"),
+            ];
+            let output = output_once_ended(
+                command(&["serve"], &database.url, dir.path(), &files, &env)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("the binary runs"),
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let logs = String::from_utf8_lossy(&output.stdout);
+
+            assert!(
+                !output.status.success(),
+                "serve started with a window of {window} seconds"
+            );
+            assert!(stderr.contains("APP_RATE_LIMIT_WINDOW_SECS"), "{stderr}");
+            assert!(
+                !logs.contains("running background jobs"),
+                "the workers started: {logs}"
+            );
+        }
+    }
+
     /// `host:port` on this machine, where nothing listens: a connection to it
     /// is refused at once.
     fn refused() -> String {
@@ -348,7 +391,17 @@ mod binary {
 
     /// Whether `child` succeeded, and what it wrote on stderr, once it ends,
     /// within a minute. Killed if it is still running then.
-    fn ended(mut child: Child) -> (bool, String) {
+    fn ended(child: Child) -> (bool, String) {
+        let output = output_once_ended(child);
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    /// What `child` wrote, once it ends, within a minute. Killed if it is
+    /// still running then. What it writes must fit in its pipes meanwhile.
+    fn output_once_ended(mut child: Child) -> Output {
         let deadline = Instant::now() + Duration::from_secs(60);
         while child.try_wait().expect("its status").is_none() {
             if Instant::now() > deadline {
@@ -357,11 +410,7 @@ mod binary {
             }
             thread::sleep(Duration::from_millis(50));
         }
-        let output = child.wait_with_output().expect("its output");
-        (
-            output.status.success(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        )
+        child.wait_with_output().expect("its output")
     }
 
     /// Runs `command` until it logs a line that holds `said`, within a minute,
