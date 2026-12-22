@@ -247,6 +247,12 @@ mod queue {
         )
     }
 
+    /// `job`, unique by a key: every claim must give the key back, after a
+    /// retry and a pass-over too, or its job would never release it.
+    fn keyed(job: QueuedJob) -> QueuedJob {
+        job.with_unique_key(Some(UniqueKey::of("files/1")))
+    }
+
     fn ids(claimed: &[ClaimedJob]) -> HashSet<JobId> {
         claimed.iter().map(|claim| claim.job().id()).collect()
     }
@@ -254,7 +260,7 @@ mod queue {
     async fn claims_due_jobs_and_leases_them(queue: &Queue) {
         let now = queue.now();
         let newer = job_at(now - TimeDelta::seconds(10));
-        let older = job_at(now - TimeDelta::seconds(20));
+        let older = keyed(job_at(now - TimeDelta::seconds(20)));
         let not_yet = job_at(now + TimeDelta::seconds(10));
         for job in [&newer, &not_yet, &older] {
             queue.push(job).await;
@@ -278,15 +284,23 @@ mod queue {
                 first.kind(),
                 first.payload(),
                 first.enqueued_at(),
-                first.trace()
+                first.trace(),
+                first.unique_key()
             ),
             (
                 older.kind(),
                 older.payload(),
                 older.enqueued_at(),
-                older.trace()
+                older.trace(),
+                older.unique_key()
             )
         );
+        let second = claimed
+            .iter()
+            .map(ClaimedJob::job)
+            .find(|job| job.id() == newer.id())
+            .expect("the newer job");
+        assert_eq!(second.unique_key(), None, "unique by nothing");
         assert!(queue.claim(10).await.is_empty(), "leased");
     }
 
@@ -321,7 +335,7 @@ mod queue {
     }
 
     async fn a_job_given_back_is_due_again_at_its_time_with_its_error(queue: &Queue) {
-        queue.push(&job_at(queue.now())).await;
+        queue.push(&keyed(job_at(queue.now()))).await;
         let first = queue.claim_one().await;
 
         queue
@@ -339,6 +353,11 @@ mod queue {
             (2, Some("the store did not answer"))
         );
         assert_eq!(again.job().trace(), first.job().trace());
+        assert_eq!(
+            again.job().unique_key(),
+            Some(UniqueKey::of("files/1")),
+            "its key, which only the job's end releases"
+        );
     }
 
     async fn a_job_whose_lease_runs_out_is_claimed_again(queue: &Queue) {
@@ -391,7 +410,7 @@ mod queue {
     /// A worker that does not know the job's kind gives it back for one that
     /// does: its claim was no try.
     async fn a_job_passed_over_is_due_again_at_its_time_untried(queue: &Queue) {
-        queue.push(&job_at(queue.now())).await;
+        queue.push(&keyed(job_at(queue.now()))).await;
         let first = queue.claim_one().await;
         queue
             .queue
@@ -419,6 +438,11 @@ mod queue {
         );
         assert_eq!(third.job().passed_over_at(), Some(since));
         assert_eq!(third.job().trace(), first.job().trace());
+        assert_eq!(
+            third.job().unique_key(),
+            Some(UniqueKey::of("files/1")),
+            "its key, after a retry and a pass-over"
+        );
     }
 
     /// A worker that knows the job's kind has tried it.
@@ -940,6 +964,7 @@ mod unique {
     async fn a_key_is_free_again_once_its_job_succeeds(jobs: &Unique) {
         let first = jobs.dispatch(SWEEP, "reports/1").await;
         let running = jobs.claim_one().await;
+        assert_eq!(jobs.dispatch(SWEEP, "reports/1").await, first, "held");
         assert_eq!(jobs.finish(&running, Ok(())).await, Outcome::Done);
 
         let next = jobs.dispatch(SWEEP, "reports/1").await;
@@ -951,6 +976,7 @@ mod unique {
     async fn a_key_is_free_again_once_its_job_fails_for_good(jobs: &Unique) {
         let first = jobs.dispatch(SWEEP, "reports/1").await;
         let running = jobs.claim_one().await;
+        assert_eq!(jobs.dispatch(SWEEP, "reports/1").await, first, "held");
         let gone = AppError::not_found("reports.not_found", "no report has that id");
         assert_eq!(jobs.finish(&running, Err(gone)).await, Outcome::Dead);
 
@@ -963,6 +989,7 @@ mod unique {
     async fn a_key_is_free_again_once_its_job_dies_out_of_tries(jobs: &Unique) {
         let first = jobs.dispatch(BUILD, "reports/1").await;
         let running = jobs.claim_one().await;
+        assert_eq!(jobs.dispatch(BUILD, "reports/1").await, first, "held");
         let down = AppError::internal("the store did not answer".to_owned());
         assert_eq!(jobs.finish(&running, Err(down)).await, Outcome::Dead);
 
