@@ -33,8 +33,11 @@ use identity_infrastructure::{
     PgServiceAccountStore, RedisRevokedTokens,
 };
 use jobs_application::JobsUseCases;
-use jobs_domain::{ChangeLog as JobChangeLog, DeadJobRepository, JobCatalog, JobQueue};
-use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue, PgDeadJobRepository};
+use jobs_domain::{ChangeLog as JobChangeLog, DeadJobRepository, JobCatalog, JobQueue, UniqueKeys};
+use jobs_infrastructure::{
+    InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys, PgDeadJobRepository,
+    PgUniqueKeys,
+};
 use kernel::{Clock, FeatureFlags, Jobs, TimeDelta};
 use notifications_application::{NotificationsUseCases, NotifierService};
 use notifications_contracts::Notifier;
@@ -407,6 +410,7 @@ struct Adapters {
     job_queue: Arc<dyn JobQueue>,
     dead_jobs: Arc<dyn DeadJobRepository>,
     job_changes: Arc<dyn JobChangeLog>,
+    job_keys: Arc<dyn UniqueKeys>,
 }
 
 impl Modules {
@@ -469,6 +473,8 @@ impl Modules {
             job_queue,
             dead_jobs: Arc::new(dead_jobs.clone()),
             job_changes: Arc::new(dead_jobs),
+            // Whatever the queue, unique keys stay in the jobs database.
+            job_keys: Arc::new(PgUniqueKeys::new(database("jobs")?)),
         };
         Self::wire(adapters, settings, clock).await
     }
@@ -558,6 +564,7 @@ impl Modules {
             job_queue: Arc::new(InMemoryJobQueue::default()),
             dead_jobs: Arc::new(dead_jobs.clone()),
             job_changes: Arc::new(dead_jobs),
+            job_keys: Arc::new(InMemoryUniqueKeys::default()),
         };
         Self::wire(adapters, settings, clock).await
     }
@@ -653,6 +660,7 @@ impl Modules {
             adapters.job_queue,
             adapters.dead_jobs,
             adapters.job_changes,
+            adapters.job_keys,
             job_catalog()?,
             clock.clone(),
             settings.dead_job_retention,

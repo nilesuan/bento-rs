@@ -1,11 +1,12 @@
 use std::{error::Error as _, sync::Arc, time::Duration};
 
 use jobs_domain::{
-    ClaimedJob, DeadJobRepository, JobCatalog, JobQueue, UNKNOWN_KIND_PATIENCE, pass_over_delay,
+    ClaimedJob, DeadJobRepository, JobCatalog, JobQueue, UNKNOWN_KIND_PATIENCE, UniqueKeys,
+    pass_over_delay,
 };
 use kernel::{AppError, Clock, Job, JobKind, TimeDelta, Timestamp};
 
-use crate::finish_job::bury;
+use crate::{enqueue_job::refresh, finish_job::bury};
 
 /// How much longer than the longest try a lease lasts: time for a worker
 /// to end a try that has timed out.
@@ -20,6 +21,7 @@ const MOST_CLAIMS: usize = 10;
 pub struct ClaimJobs {
     queue: Arc<dyn JobQueue>,
     dead: Arc<dyn DeadJobRepository>,
+    keys: Arc<dyn UniqueKeys>,
     catalog: Arc<JobCatalog>,
     clock: Arc<dyn Clock>,
 }
@@ -28,12 +30,14 @@ impl ClaimJobs {
     pub fn new(
         queue: Arc<dyn JobQueue>,
         dead: Arc<dyn DeadJobRepository>,
+        keys: Arc<dyn UniqueKeys>,
         catalog: Arc<JobCatalog>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             queue,
             dead,
+            keys,
             catalog,
             clock,
         }
@@ -61,6 +65,9 @@ impl ClaimJobs {
     /// claim it again once its lease ran out. Its lease covers its try while
     /// setting aside the rest of its own claim takes less than
     /// [`LEASE_GRACE`].
+    ///
+    /// A job unique by a key keeps it until [`KEY_HOLD`](jobs_domain::KEY_HOLD)
+    /// after its lease ends, and releases it if it is kept as a dead job.
     pub async fn execute(&self, limit: u32) -> Result<Vec<Claim>, AppError> {
         let lease = TimeDelta::from_std(self.catalog.longest_timeout() + LEASE_GRACE)
             .map_err(AppError::internal)?;
@@ -75,6 +82,8 @@ impl ClaimJobs {
                 break;
             }
             for job in claimed {
+                // Due again when its lease ends, unless its try ends first.
+                refresh(&*self.keys, job.job(), job.job().run_at()).await;
                 match self.catalog.find(job.job().kind()) {
                     Some(kind) if job.job().attempts() <= kind.max_attempts() => {
                         claims.push(Claim { job, kind });
@@ -152,7 +161,17 @@ impl ClaimJobs {
         let queued = job.job();
         // This claim runs nothing: the job was tried one time fewer.
         let tries = queued.attempts().saturating_sub(1);
-        match bury(&*self.queue, &*self.dead, job, tries, reason, now).await {
+        match bury(
+            &*self.queue,
+            &*self.dead,
+            &*self.keys,
+            job,
+            tries,
+            reason,
+            now,
+        )
+        .await
+        {
             Ok(()) => tracing::error!(
                 error = %reason,
                 job.id = %queued.id(),
@@ -228,6 +247,7 @@ mod tests {
         ClaimJobs::new(
             jobs.queue.clone(),
             jobs.dead.clone(),
+            jobs.keys.clone(),
             Arc::new(JobCatalog::new([DELETE_CONTENT, SEND_RECEIPT]).unwrap()),
             Arc::new(Slow {
                 read: AtomicBool::new(false),
@@ -356,6 +376,7 @@ mod tests {
         let claim = ClaimJobs::new(
             jobs.queue.clone(),
             Arc::new(Down),
+            jobs.keys.clone(),
             Arc::new(JobCatalog::new([DELETE_CONTENT, SEND_RECEIPT]).unwrap()),
             Arc::new(FixedClock(at(2 * lease + 1))),
         );

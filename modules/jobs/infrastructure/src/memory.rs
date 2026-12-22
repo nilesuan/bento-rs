@@ -1,11 +1,12 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, PoisonError, RwLock},
 };
 
 use async_trait::async_trait;
 use jobs_domain::{
-    ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease, QueuedJob,
+    ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease,
+    QueuedJob, UniqueKey, UniqueKeys,
 };
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 use uuid::Uuid;
@@ -153,6 +154,64 @@ fn with(
         job.trace().map(str::to_owned),
         passed_over_at,
     )
+    .with_unique_key(job.unique_key())
+}
+
+/// [`UniqueKeys`] kept in memory, for tests and for running the server
+/// without a database. Behaves like [`PgUniqueKeys`](crate::PgUniqueKeys):
+/// each call holds the lock throughout, so calls made at once give a key to
+/// one job.
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryUniqueKeys {
+    keys: Arc<Mutex<HeldKeys>>,
+}
+
+/// The job that holds each key of each kind, and when the key expires.
+type HeldKeys = HashMap<(String, UniqueKey), (JobId, Timestamp)>;
+
+#[async_trait]
+impl UniqueKeys for InMemoryUniqueKeys {
+    async fn take(
+        &self,
+        kind: &str,
+        key: UniqueKey,
+        job: JobId,
+        now: Timestamp,
+        until: Timestamp,
+    ) -> Result<JobId, AppError> {
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = keys.entry((kind.to_owned(), key)).or_insert((job, until));
+        if held.1 <= now {
+            *held = (job, until);
+        }
+        Ok(held.0)
+    }
+
+    async fn refresh(
+        &self,
+        kind: &str,
+        key: UniqueKey,
+        job: JobId,
+        until: Timestamp,
+    ) -> Result<(), AppError> {
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = keys
+            .get_mut(&(kind.to_owned(), key))
+            .filter(|held| held.0 == job)
+        {
+            held.1 = held.1.max(until);
+        }
+        Ok(())
+    }
+
+    async fn release(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError> {
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = (kind.to_owned(), key);
+        if keys.get(&slot).is_some_and(|held| held.0 == job) {
+            keys.remove(&slot);
+        }
+        Ok(())
+    }
 }
 
 /// [`DeadJobRepository`] and [`ChangeLog`] kept in memory, for tests and

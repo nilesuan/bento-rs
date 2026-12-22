@@ -1,6 +1,6 @@
 [package]
 name = "jobs-infrastructure"
-description = "Jobs adapters: the queue in Postgres, SQS, RabbitMQ or memory, and the dead jobs in Postgres or memory."
+description = "Jobs adapters: the queue in Postgres, SQS, RabbitMQ or memory, and the dead jobs and unique keys in Postgres or memory."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -26,6 +26,9 @@ uuid.workspace = true
 [dev-dependencies]
 kernel = { workspace = true, features = ["testing"] }
 platform = { workspace = true, features = ["testing"] }
+# The contract of unique keys runs the use cases that take, keep and release
+# them over each queue: a test may use any crate of its own module.
+jobs-application.workspace = true
 
 [lints]
 workspace = true

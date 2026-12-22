@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use jobs_domain::{
-    ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease, QueuedJob,
+    ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease,
+    QueuedJob, UniqueKey, UniqueKeys,
 };
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId, Timestamp};
 use platform::database::{Database, PgTimestamp, list_changes, push_page, record_change};
@@ -23,7 +24,8 @@ impl PgJobQueue {
 
 macro_rules! job_columns {
     () => {
-        "id, kind, payload, run_at, attempts, enqueued_at, last_error, trace, passed_over_at"
+        "id, kind, payload, run_at, attempts, enqueued_at, last_error, trace, passed_over_at, \
+         unique_key"
     };
 }
 
@@ -40,10 +42,12 @@ struct JobRow {
     last_error: Option<String>,
     trace: Option<String>,
     passed_over_at: Option<PgTimestamp>,
+    unique_key: Option<Vec<u8>>,
 }
 
 impl JobRow {
     fn into_job(self) -> Result<QueuedJob, AppError> {
+        let unique_key = self.unique_key.as_deref().map(key_hash).transpose()?;
         Ok(QueuedJob::restore(
             JobId::from_uuid(self.id),
             self.kind,
@@ -54,8 +58,19 @@ impl JobRow {
             self.last_error,
             self.trace,
             self.passed_over_at.map(Timestamp::from),
-        ))
+        )
+        .with_unique_key(unique_key))
     }
+}
+
+/// A stored key's hash.
+fn key_hash(bytes: &[u8]) -> Result<UniqueKey, AppError> {
+    UniqueKey::from_slice(bytes).ok_or_else(|| {
+        AppError::internal(format!(
+            "a unique key's hash is {} bytes, not 32",
+            bytes.len()
+        ))
+    })
 }
 
 #[async_trait]
@@ -66,7 +81,7 @@ impl JobQueue for PgJobQueue {
         let added = sqlx::query(concat!(
             "INSERT INTO jobs.jobs (",
             job_columns!(),
-            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING"
+            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (id) DO NOTHING"
         ))
         .bind(job.id().as_uuid())
         .bind(job.kind())
@@ -77,6 +92,7 @@ impl JobQueue for PgJobQueue {
         .bind(job.last_error())
         .bind(job.trace())
         .bind(job.passed_over_at().map(PgTimestamp::from))
+        .bind(job.unique_key().map(|key| key.as_bytes().to_vec()))
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
@@ -172,6 +188,90 @@ impl JobQueue for PgJobQueue {
         .bind(lease(job)?)
         .bind(PgTimestamp::from(run_at))
         .bind(PgTimestamp::from(since))
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(())
+    }
+}
+
+/// [`UniqueKeys`] backed by the `jobs.unique_keys` table, whatever queue
+/// the jobs wait in. Each call is one statement, so instances that take a
+/// key at once give it to one job: the unique index on the kind and the
+/// key's hash decides.
+#[derive(Debug, Clone)]
+pub struct PgUniqueKeys {
+    db: Database,
+}
+
+impl PgUniqueKeys {
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
+    }
+}
+
+#[async_trait]
+impl UniqueKeys for PgUniqueKeys {
+    async fn take(
+        &self,
+        kind: &str,
+        key: UniqueKey,
+        job: JobId,
+        now: Timestamp,
+        until: Timestamp,
+    ) -> Result<JobId, AppError> {
+        // A key held already is updated to itself, which locks its row and
+        // returns its holder, unless it has expired: then it is taken over.
+        let holder: Uuid = sqlx::query_scalar(
+            "INSERT INTO jobs.unique_keys AS held (id, kind, key_hash, job_id, expires_at) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (kind, key_hash) DO UPDATE SET \
+                 job_id = CASE WHEN held.expires_at <= $6 THEN EXCLUDED.job_id \
+                     ELSE held.job_id END, \
+                 expires_at = CASE WHEN held.expires_at <= $6 THEN EXCLUDED.expires_at \
+                     ELSE held.expires_at END \
+             RETURNING job_id",
+        )
+        .bind(Uuid::now_v7())
+        .bind(kind)
+        .bind(key.as_bytes().as_slice())
+        .bind(job.as_uuid())
+        .bind(PgTimestamp::from(until))
+        .bind(PgTimestamp::from(now))
+        .fetch_one(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(JobId::from_uuid(holder))
+    }
+
+    async fn refresh(
+        &self,
+        kind: &str,
+        key: UniqueKey,
+        job: JobId,
+        until: Timestamp,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            "UPDATE jobs.unique_keys SET expires_at = GREATEST(expires_at, $4) \
+             WHERE kind = $1 AND key_hash = $2 AND job_id = $3",
+        )
+        .bind(kind)
+        .bind(key.as_bytes().as_slice())
+        .bind(job.as_uuid())
+        .bind(PgTimestamp::from(until))
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(())
+    }
+
+    async fn release(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError> {
+        sqlx::query(
+            "DELETE FROM jobs.unique_keys WHERE kind = $1 AND key_hash = $2 AND job_id = $3",
+        )
+        .bind(kind)
+        .bind(key.as_bytes().as_slice())
+        .bind(job.as_uuid())
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;

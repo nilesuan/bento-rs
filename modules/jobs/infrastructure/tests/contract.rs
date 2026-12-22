@@ -1,7 +1,9 @@
 //! The contracts of the jobs ports: checks that every adapter must pass, so
 //! that any of them can replace another. `kernel::contract_tests!` runs
-//! each check against each adapter, as `queue::<adapter>::<check>` and
-//! `dead_jobs::<adapter>::<check>`.
+//! each check against each adapter, as `queue::<adapter>::<check>`,
+//! `dead_jobs::<adapter>::<check>` and `keys::<adapter>::<check>`; and
+//! `unique::<queue>::<check>` runs the use cases that queue, claim and end
+//! jobs unique by a key over each queue.
 //! Postgres is ignored by default; see
 //! `modules/users/infrastructure/tests/contract.rs`. So are SQS and
 //! RabbitMQ, which run against the ElasticMQ and the RabbitMQ of
@@ -14,9 +16,12 @@
 
 mod support;
 
-use jobs_domain::{ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob};
+use jobs_domain::{
+    ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob, UniqueKey, UniqueKeys,
+};
 use jobs_infrastructure::{
-    InMemoryDeadJobRepository, InMemoryJobQueue, PgDeadJobRepository, PgJobQueue,
+    InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys, PgDeadJobRepository,
+    PgJobQueue, PgUniqueKeys,
 };
 use kernel::{AppError, Clock, PageRequest, SystemClock, TimeAndId, TimeDelta, Timestamp};
 use platform::testing::with_read_only_reader;
@@ -200,7 +205,7 @@ mod queue {
     }
 
     /// A queue of its own on the ElasticMQ of `docker-compose.yml`.
-    async fn sqs_queue() -> SqsJobQueue {
+    pub(crate) async fn sqs_queue() -> SqsJobQueue {
         let config = aws_sdk_sqs::Config::builder()
             .behavior_version(BehaviorVersion::latest())
             .endpoint_url("http://localhost:9324")
@@ -543,6 +548,471 @@ mod queue {
             );
         }
         assert_eq!(seen, pushed, "every job");
+    }
+}
+
+/// Which job holds each unique key, whatever queue the jobs wait in.
+mod keys {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [
+            a_key_is_held_by_one_job_of_its_kind,
+            an_expired_key_is_free_and_refreshing_it_keeps_it,
+            only_the_job_that_holds_a_key_releases_it,
+            takes_made_at_once_give_the_key_to_one_job,
+        ];
+
+        #[tokio::test]
+        in_memory() => InMemoryUniqueKeys::default();
+
+        #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PgUniqueKeys::new(with_read_only_reader(pool));
+    }
+
+    const SWEEP: &str = "reports:Sweep";
+
+    /// To the microsecond, as Postgres keeps a time.
+    fn now() -> Timestamp {
+        SystemClock.now().trunc_subsecs(6)
+    }
+
+    async fn a_key_is_held_by_one_job_of_its_kind(keys: &dyn UniqueKeys) {
+        let (now, key) = (now(), UniqueKey::of("reports/1"));
+        let until = now + TimeDelta::hours(1);
+        let (first, second) = (JobId::generate(), JobId::generate());
+
+        assert_eq!(
+            keys.take(SWEEP, key, first, now, until)
+                .await
+                .expect("take"),
+            first
+        );
+        assert_eq!(
+            keys.take(SWEEP, key, second, now, until)
+                .await
+                .expect("take"),
+            first,
+            "held"
+        );
+        assert_eq!(
+            keys.take(SWEEP, key, first, now, until)
+                .await
+                .expect("take"),
+            first,
+            "taking it again changes nothing"
+        );
+        assert_eq!(
+            keys.take("reports:Build", key, second, now, until)
+                .await
+                .expect("take"),
+            second,
+            "another kind's"
+        );
+        let other = UniqueKey::of("reports/2");
+        assert_eq!(
+            keys.take(SWEEP, other, second, now, until)
+                .await
+                .expect("take"),
+            second
+        );
+    }
+
+    async fn an_expired_key_is_free_and_refreshing_it_keeps_it(keys: &dyn UniqueKeys) {
+        let (now, key) = (now(), UniqueKey::of("reports/1"));
+        let at = |seconds| now + TimeDelta::seconds(seconds);
+        let (first, second, third) = (JobId::generate(), JobId::generate(), JobId::generate());
+        keys.take(SWEEP, key, first, now, at(10))
+            .await
+            .expect("take");
+
+        keys.refresh(SWEEP, key, first, at(60))
+            .await
+            .expect("refresh");
+        keys.refresh(SWEEP, key, first, at(30))
+            .await
+            .expect("refresh");
+        keys.refresh(SWEEP, key, second, at(600))
+            .await
+            .expect("refresh");
+
+        assert_eq!(
+            keys.take(SWEEP, key, second, at(59), at(100))
+                .await
+                .expect("take"),
+            first,
+            "kept until 60, never earlier, and only by its job"
+        );
+        assert_eq!(
+            keys.take(SWEEP, key, second, at(60), at(100))
+                .await
+                .expect("take"),
+            second,
+            "free once it expires"
+        );
+        keys.refresh(SWEEP, key, first, at(1_000))
+            .await
+            .expect("refresh");
+        assert_eq!(
+            keys.take(SWEEP, key, third, at(100), at(200))
+                .await
+                .expect("take"),
+            third,
+            "the job that lost it keeps nothing"
+        );
+        keys.refresh(SWEEP, key, third, at(300))
+            .await
+            .expect("refresh");
+        assert_eq!(
+            keys.take(SWEEP, key, first, at(250), at(400))
+                .await
+                .expect("take"),
+            third,
+            "an expired key that no other job took is its job's to keep"
+        );
+    }
+
+    async fn only_the_job_that_holds_a_key_releases_it(keys: &dyn UniqueKeys) {
+        let (now, key) = (now(), UniqueKey::of("reports/1"));
+        let until = now + TimeDelta::hours(1);
+        let (first, second) = (JobId::generate(), JobId::generate());
+        keys.take(SWEEP, key, first, now, until)
+            .await
+            .expect("take");
+
+        keys.release(SWEEP, key, second).await.expect("release");
+        keys.release("reports:Build", key, first)
+            .await
+            .expect("release");
+        assert_eq!(
+            keys.take(SWEEP, key, second, now, until)
+                .await
+                .expect("take"),
+            first
+        );
+        keys.release(SWEEP, key, first).await.expect("release");
+        assert_eq!(
+            keys.take(SWEEP, key, second, now, until)
+                .await
+                .expect("take"),
+            second,
+            "free"
+        );
+        keys.release(SWEEP, key, first)
+            .await
+            .expect("released already");
+    }
+
+    async fn takes_made_at_once_give_the_key_to_one_job(keys: &dyn UniqueKeys) {
+        let (now, key) = (now(), UniqueKey::of("reports/1"));
+        let until = now + TimeDelta::hours(1);
+        let jobs: Vec<JobId> = (0..4).map(|_| JobId::generate()).collect();
+        // Each finds the key expired, as a key that nothing released.
+        let stale = JobId::generate();
+        keys.take(
+            SWEEP,
+            key,
+            stale,
+            now - TimeDelta::hours(2),
+            now - TimeDelta::hours(1),
+        )
+        .await
+        .expect("take");
+
+        let (a, b, c, d) = tokio::join!(
+            keys.take(SWEEP, key, jobs[0], now, until),
+            keys.take(SWEEP, key, jobs[1], now, until),
+            keys.take(SWEEP, key, jobs[2], now, until),
+            keys.take(SWEEP, key, jobs[3], now, until),
+        );
+
+        let holders: HashSet<JobId> = [a, b, c, d]
+            .into_iter()
+            .map(|held| held.expect("take"))
+            .collect();
+        assert_eq!(holders.len(), 1, "one holder: {holders:?}");
+        assert!(holders.is_subset(&jobs.iter().copied().collect()));
+    }
+}
+
+/// Jobs unique by a key, over each queue: the use cases that queue, claim
+/// and end them, with the queue under test and a store of keys. The broker
+/// checks keep the keys in memory: Postgres keeps them whatever the queue,
+/// and its own checks, `keys::postgres`, cover it.
+mod unique {
+    use std::sync::{Arc, Mutex};
+
+    use jobs_application::{Claim, JobsUseCases, Outcome};
+    use jobs_domain::{JobCatalog, KEY_HOLD};
+    use kernel::{JobKind, NewJob, testing::FakeAuthorizer};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::support::{self, Scratch};
+
+    kernel::contract_tests! {
+        checks: [
+            a_second_dispatch_while_the_first_waits_queues_nothing,
+            a_second_dispatch_while_the_first_runs_queues_nothing,
+            a_key_is_free_again_once_its_job_succeeds,
+            a_key_is_free_again_once_its_job_fails_for_good,
+            a_key_is_free_again_once_its_job_dies_out_of_tries,
+            a_job_given_back_keeps_its_key,
+            an_expired_key_is_free,
+            dispatches_made_at_once_queue_one_job,
+        ];
+
+        #[tokio::test]
+        in_memory() => Unique::told(InMemoryJobQueue::default(), InMemoryUniqueKeys::default());
+
+        #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => Unique::told(
+            PgJobQueue::new(with_read_only_reader(pool.clone())),
+            PgUniqueKeys::new(with_read_only_reader(pool)),
+        );
+
+        #[tokio::test]
+        #[ignore = "needs ElasticMQ on localhost:9324 (docker compose up -d); run with --include-ignored"]
+        sqs() => Unique::live(crate::queue::sqs_queue().await, None);
+
+        #[tokio::test]
+        #[ignore = "needs RabbitMQ on localhost:5672 (docker compose up -d); run with --include-ignored"]
+        rabbitmq() => rabbitmq_unique().await;
+    }
+
+    /// Tried ten times.
+    const SWEEP: JobKind = JobKind::new("reports:Sweep");
+    /// Tried once.
+    const BUILD: JobKind = JobKind::new("reports:Build").with_max_attempts(1);
+
+    /// The time the use cases read, `ahead` of the queue's: the time told,
+    /// for Postgres and memory, or the system's, for a broker.
+    struct Now {
+        told: Option<Arc<Mutex<Timestamp>>>,
+        ahead: TimeDelta,
+    }
+
+    impl Clock for Now {
+        fn now(&self) -> Timestamp {
+            let now = match &self.told {
+                Some(told) => *told.lock().expect("the time"),
+                None => SystemClock.now(),
+            };
+            now + self.ahead
+        }
+    }
+
+    /// A queue under test, a store of keys, and the use cases over them.
+    struct Unique {
+        queue: Arc<dyn JobQueue>,
+        keys: Arc<dyn UniqueKeys>,
+        dead: Arc<InMemoryDeadJobRepository>,
+        told: Option<Arc<Mutex<Timestamp>>>,
+        /// The queue that the check made on a broker, deleted when it ends.
+        _scratch: Option<Scratch>,
+    }
+
+    impl Unique {
+        fn told(queue: impl JobQueue + 'static, keys: impl UniqueKeys + 'static) -> Self {
+            Self {
+                queue: Arc::new(queue),
+                keys: Arc::new(keys),
+                dead: Arc::default(),
+                told: Some(Arc::new(Mutex::new(SystemClock.now()))),
+                _scratch: None,
+            }
+        }
+
+        fn live(queue: impl JobQueue + 'static, scratch: Option<Scratch>) -> Self {
+            Self {
+                queue: Arc::new(queue),
+                keys: Arc::new(InMemoryUniqueKeys::default()),
+                dead: Arc::default(),
+                told: None,
+                _scratch: scratch,
+            }
+        }
+
+        /// The jobs module's use cases, with the clock `ahead` of the
+        /// queue's.
+        fn at(&self, ahead: TimeDelta) -> JobsUseCases {
+            JobsUseCases::new(
+                Arc::new(FakeAuthorizer::allow_all()),
+                self.queue.clone(),
+                self.dead.clone(),
+                self.dead.clone(),
+                self.keys.clone(),
+                JobCatalog::new([SWEEP, BUILD]).expect("a catalog"),
+                Arc::new(Now {
+                    told: self.told.clone(),
+                    ahead,
+                }),
+                TimeDelta::days(90),
+            )
+        }
+
+        fn now(&self) -> JobsUseCases {
+            self.at(TimeDelta::zero())
+        }
+
+        /// Queues a job of `kind` unique by `key`, and returns the id that
+        /// queuing it gives.
+        async fn dispatch(&self, kind: JobKind, key: &str) -> Uuid {
+            dispatch(&self.now(), kind, key).await
+        }
+
+        /// The jobs that one claim takes. A broker hands out a job a moment
+        /// after it is sent, so a live queue is asked again until a claim
+        /// takes some, or two seconds have passed.
+        async fn claim(&self) -> Vec<Claim> {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let claims = self.now().claim_jobs.execute(10).await.expect("claim");
+                if !claims.is_empty()
+                    || self.told.is_some()
+                    || tokio::time::Instant::now() >= deadline
+                {
+                    return claims;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+
+        /// The one job due, claimed.
+        async fn claim_one(&self) -> Claim {
+            let mut claims = self.claim().await;
+            assert_eq!(claims.len(), 1, "one job is due");
+            claims.remove(0)
+        }
+
+        async fn finish(&self, claim: &Claim, outcome: Result<(), AppError>) -> Outcome {
+            self.now()
+                .finish_job
+                .execute(claim, outcome)
+                .await
+                .expect("finish")
+        }
+
+        /// That no other job is due: one claim more takes nothing.
+        async fn nothing_else_due(&self) {
+            let claims = self.now().claim_jobs.execute(10).await.expect("claim");
+            let ids: Vec<Uuid> = claims.iter().map(|claim| claim.job().id()).collect();
+            assert!(ids.is_empty(), "queued as well: {ids:?}");
+        }
+    }
+
+    async fn dispatch(jobs: &JobsUseCases, kind: JobKind, key: &str) -> Uuid {
+        let job = NewJob::new(kind, &key).expect("a job").unique_by(key);
+        jobs.enqueue_job.execute(job, None).await.expect("enqueue")
+    }
+
+    /// A queue of its own on the RabbitMQ of `docker-compose.yml`.
+    async fn rabbitmq_unique() -> Unique {
+        let (queue, scratch) = support::rabbitmq_queue("unique", Arc::new(SystemClock)).await;
+        Unique::live(queue, Some(scratch))
+    }
+
+    async fn a_second_dispatch_while_the_first_waits_queues_nothing(jobs: &Unique) {
+        let first = jobs.dispatch(SWEEP, "reports/1").await;
+
+        let second = jobs.dispatch(SWEEP, "reports/1").await;
+
+        assert_eq!(second, first, "the id of the job that waits");
+        assert_eq!(jobs.claim_one().await.job().id(), first);
+        jobs.nothing_else_due().await;
+    }
+
+    async fn a_second_dispatch_while_the_first_runs_queues_nothing(jobs: &Unique) {
+        let first = jobs.dispatch(SWEEP, "reports/1").await;
+        let running = jobs.claim_one().await;
+
+        let second = jobs.dispatch(SWEEP, "reports/1").await;
+
+        assert_eq!(second, first, "the id of the job that runs");
+        jobs.nothing_else_due().await;
+        assert_eq!(jobs.finish(&running, Ok(())).await, Outcome::Done);
+    }
+
+    async fn a_key_is_free_again_once_its_job_succeeds(jobs: &Unique) {
+        let first = jobs.dispatch(SWEEP, "reports/1").await;
+        let running = jobs.claim_one().await;
+        assert_eq!(jobs.finish(&running, Ok(())).await, Outcome::Done);
+
+        let next = jobs.dispatch(SWEEP, "reports/1").await;
+
+        assert_ne!(next, first);
+        assert_eq!(jobs.claim_one().await.job().id(), next, "queued");
+    }
+
+    async fn a_key_is_free_again_once_its_job_fails_for_good(jobs: &Unique) {
+        let first = jobs.dispatch(SWEEP, "reports/1").await;
+        let running = jobs.claim_one().await;
+        let gone = AppError::not_found("reports.not_found", "no report has that id");
+        assert_eq!(jobs.finish(&running, Err(gone)).await, Outcome::Dead);
+
+        let next = jobs.dispatch(SWEEP, "reports/1").await;
+
+        assert_ne!(next, first);
+        assert_eq!(jobs.claim_one().await.job().id(), next, "queued");
+    }
+
+    async fn a_key_is_free_again_once_its_job_dies_out_of_tries(jobs: &Unique) {
+        let first = jobs.dispatch(BUILD, "reports/1").await;
+        let running = jobs.claim_one().await;
+        let down = AppError::internal("the store did not answer".to_owned());
+        assert_eq!(jobs.finish(&running, Err(down)).await, Outcome::Dead);
+
+        let next = jobs.dispatch(BUILD, "reports/1").await;
+
+        assert_ne!(next, first);
+        assert_eq!(jobs.claim_one().await.job().id(), next, "queued");
+    }
+
+    async fn a_job_given_back_keeps_its_key(jobs: &Unique) {
+        let first = jobs.dispatch(SWEEP, "reports/1").await;
+        let running = jobs.claim_one().await;
+        let down = AppError::internal("the store did not answer".to_owned());
+        let Outcome::Retried { .. } = jobs.finish(&running, Err(down)).await else {
+            panic!("tried again")
+        };
+
+        let second = jobs.dispatch(SWEEP, "reports/1").await;
+
+        assert_eq!(
+            second, first,
+            "the id of the job that waits to be tried again"
+        );
+        jobs.nothing_else_due().await;
+    }
+
+    async fn an_expired_key_is_free(jobs: &Unique) {
+        let first = jobs.dispatch(SWEEP, "reports/1").await;
+        let later = jobs.at(KEY_HOLD);
+
+        let next = dispatch(&later, SWEEP, "reports/1").await;
+
+        assert_ne!(next, first, "due an hour before, and never claimed");
+        assert_eq!(dispatch(&later, SWEEP, "reports/1").await, next, "taken");
+        assert_eq!(jobs.claim_one().await.job().id(), first, "still queued");
+    }
+
+    async fn dispatches_made_at_once_queue_one_job(jobs: &Unique) {
+        let use_cases = jobs.now();
+
+        let (a, b, c, d) = tokio::join!(
+            dispatch(&use_cases, SWEEP, "reports/1"),
+            dispatch(&use_cases, SWEEP, "reports/1"),
+            dispatch(&use_cases, SWEEP, "reports/1"),
+            dispatch(&use_cases, SWEEP, "reports/1"),
+        );
+
+        assert!([b, c, d].iter().all(|id| *id == a), "{:?}", [a, b, c, d]);
+        assert_eq!(jobs.claim_one().await.job().id(), a);
+        jobs.nothing_else_due().await;
     }
 }
 

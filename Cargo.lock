@@ -2802,6 +2802,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "kernel",
+ "sha2 0.11.3",
  "thiserror",
  "uuid",
 ]
@@ -2813,6 +2814,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-sdk-sqs",
+ "jobs-application",
  "jobs-domain",
  "kernel",
  "lapin",

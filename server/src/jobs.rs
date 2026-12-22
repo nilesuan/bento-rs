@@ -357,7 +357,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use jobs_domain::{ClaimedJob, JobQueue, QueuedJob};
-    use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue};
+    use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys};
     use kernel::{
         Actor, Clock, FixedClock, PageRequest, SystemClock, TimeDelta, Timestamp,
         testing::{ErrorEvent, FakeAuthorizer, TracedErrors},
@@ -463,6 +463,7 @@ mod tests {
             queue,
             dead.clone(),
             dead,
+            Arc::new(InMemoryUniqueKeys::default()),
             JobCatalog::new([WORKS, SLOW, PANICS]).unwrap(),
             Arc::new(SystemClock),
             TimeDelta::days(90),
@@ -554,6 +555,7 @@ mod tests {
                 queue.clone(),
                 dead.clone(),
                 dead.clone(),
+                Arc::new(InMemoryUniqueKeys::default()),
                 JobCatalog::new(kinds.iter().copied()).unwrap(),
                 Arc::new(FixedClock(at)),
                 TimeDelta::days(90),

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 
-use crate::{ClaimedJob, DeadJob, JobId, QueuedJob};
+use crate::{ClaimedJob, DeadJob, JobId, QueuedJob, UniqueKey};
 
 /// Where jobs wait until a worker runs them. Implemented in
 /// `jobs-infrastructure`: Postgres, SQS and in memory. Every implementation
@@ -78,6 +78,41 @@ pub trait JobQueue: Send + Sync {
         run_at: Timestamp,
         since: Timestamp,
     ) -> Result<(), AppError>;
+}
+
+/// Where the keys of unique jobs are kept, whatever queue the jobs wait in:
+/// a key of a kind is held by one job at a time, until it is released or
+/// expires. Implemented in `jobs-infrastructure` (Postgres and in-memory).
+/// Keys are kept as hashes ([`UniqueKey`]).
+#[async_trait]
+pub trait UniqueKeys: Send + Sync {
+    /// Takes `key` of `kind` for `job`, to expire at `until`, unless another
+    /// job holds it at `now`: one whose key expires after `now`. An expired
+    /// key is free. Returns the job that holds the key once this is done:
+    /// `job` if it took it, the other job if not. Calls made at once, from
+    /// any number of instances, give the key to one job.
+    async fn take(
+        &self,
+        kind: &str,
+        key: UniqueKey,
+        job: JobId,
+        now: Timestamp,
+        until: Timestamp,
+    ) -> Result<JobId, AppError>;
+
+    /// Has `key` of `kind` expire no earlier than `until`, if `job` holds
+    /// it, as it does after its key expired while no other job took it.
+    /// Changes nothing otherwise.
+    async fn refresh(
+        &self,
+        kind: &str,
+        key: UniqueKey,
+        job: JobId,
+        until: Timestamp,
+    ) -> Result<(), AppError>;
+
+    /// Frees `key` of `kind`, if `job` holds it. Changes nothing otherwise.
+    async fn release(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError>;
 }
 
 /// Where dead jobs are kept until an admin retries or deletes them.
