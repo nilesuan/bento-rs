@@ -341,7 +341,12 @@ fn install_verus(pin: &Pin, target: &Path) -> Result<PathBuf, String> {
     let Pin { verus, sha256, .. } = pin;
     let releases = target.join("verus");
     let installed = releases.join(verus);
-    if installed.exists() {
+    // What `prove` runs, not the folder: CI's cache of the target folder
+    // keeps the folders that it does not know, and none of their files.
+    if ["cargo-verus", "z3"]
+        .iter()
+        .all(|program| installed.join(program).is_file())
+    {
         return Ok(installed);
     }
     let platform = platform(env::consts::OS, env::consts::ARCH).ok_or(
@@ -361,6 +366,8 @@ fn install_verus(pin: &Pin, target: &Path) -> Result<PathBuf, String> {
         "https://github.com/verus-lang/verus/releases/download/release%2F{verus}/verus-{verus}-{platform}.zip"
     );
     let fetched = fetch(&url, expected, &own).and_then(|()| {
+        // What is left of an earlier one, which would be in the way.
+        let _ = fs::remove_dir_all(&installed);
         fs::rename(own.join(format!("verus-{platform}")), &installed)
             .map_err(|err| format!("could not move Verus to {}: {err}", installed.display()))
     });
@@ -685,6 +692,26 @@ mod tests {
         );
         // Cargo did not run Verus: the crate has not changed.
         assert_eq!(verified(""), None);
+    }
+
+    #[test]
+    fn a_release_whose_files_are_gone_is_not_installed() {
+        let fixture = Fixture::new();
+        fixture.write("verus/1.2.3/cargo-verus", "");
+        fixture.write("verus/1.2.3/z3", "");
+        // Without a hash, a release that has to be fetched is an error.
+        let pin = Pin {
+            verus: "1.2.3".to_owned(),
+            rust: "1.100.1".to_owned(),
+            sha256: BTreeMap::new(),
+        };
+        let installed = fixture.0.join("verus/1.2.3");
+        assert_eq!(install_verus(&pin, &fixture.0), Ok(installed.clone()));
+
+        fs::remove_file(installed.join("cargo-verus")).expect("a file of the fixture");
+        fs::remove_file(installed.join("z3")).expect("a file of the fixture");
+        assert!(installed.is_dir());
+        assert!(install_verus(&pin, &fixture.0).is_err());
     }
 
     #[test]

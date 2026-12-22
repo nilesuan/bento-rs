@@ -151,8 +151,9 @@ jobs:
   # Tests try some inputs; a proof covers them all. Verus proves the
   # contracts that the affected packages state in `verus!` blocks. `cargo
   # xtask prove` fetches the release that Cargo.toml names, checks it
-  # against its SHA-256, and refuses a proof that skips a step. It fetches
-  # nothing when none of the packages has a contract (ADR 0091).
+  # against its SHA-256, and refuses a proof that skips a step. The cache
+  # keeps none of the release's files, so each run fetches and checks it. It
+  # fetches nothing when none of the packages has a contract (ADR 0091).
   proofs:
     name: Proofs
     needs: changes
