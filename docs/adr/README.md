@@ -43,7 +43,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0020](0020-jobs-on-sqs.md) | Let jobs wait in SQS, and have every queue promise only what all of them keep | accepted; amended by 0040 |
 | [0021](0021-jobs-on-rabbitmq.md) | Let jobs wait in RabbitMQ 4.4 or later, in a quorum queue | accepted |
 | [0022](0022-check-what-a-change-affects.md) | Check only what a change can affect | accepted; amended by 0045 |
-| [0023](0023-minimum-rust-1-94-1.md) | Raise the minimum Rust version to 1.94.1, and check exactly that | accepted |
+| [0023](0023-minimum-rust-1-94-1.md) | Raise the minimum Rust version to 1.94.1, and check exactly that | superseded by 0079 |
 | [0024](0024-groups-and-policies-on-users.md) | Let groups hold users, and attach policies to groups and to users | accepted; widened by 0025, amended by 0028 |
 | [0025](0025-service-accounts.md) | Let programs sign in as service accounts, with client secrets that expire, over OAuth's client credentials grant | accepted; amended by 0026, 0028, 0038 and 0039 |
 | [0026](0026-revoke-access-tokens.md) | Refuse revoked access tokens through a list in Redis that keeps each entry until the tokens it stops expire | accepted; amended by 0042 |
@@ -96,3 +96,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0073](0073-pin-dtolnay-rust-toolchain-by-commit-in-every-job.md) | Pin `dtolnay/rust-toolchain` by a commit of its master branch, in every job | accepted |
 | [0075](0075-check-that-workflows-pin-what-they-run.md) | Check in `cargo test` that the workflows pin what they run | accepted |
 | [0076](0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md) | Leave GraphiQL and introspection off unless set, and pin GraphiQL's scripts | accepted |
+| [0079](0079-minimum-rust-1-95-0.md) | Raise the minimum Rust version to 1.95.0, for object_store 0.14.3 | accepted |

@@ -1,6 +1,6 @@
 # 0023. Raise the minimum Rust version to 1.94.1, and check exactly that
 
-- Status: accepted
+- Status: superseded by [0079](0079-minimum-rust-1-95-0.md): the floor is 1.95.0, for object_store 0.14.3, and the rest of this decision is restated there
 - Date: 2026-12-05
 
 ## Context
