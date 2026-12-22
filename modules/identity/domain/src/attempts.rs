@@ -29,19 +29,25 @@ pub enum AttemptFlow {
     EmailVerification,
     /// Exchanging a client secret for an access token: a database read.
     ClientCredentials,
+    /// Any request to the API, which `server` counts against its limits on
+    /// requests, with keys of its own ([`AttemptKeys::requests_by`] and
+    /// [`AttemptKeys::requests_from`]), not identity's use cases (ADR 0084).
+    Request,
 }
 
 impl AttemptFlow {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::SignIn,
         Self::SignUp,
         Self::PasswordReset,
         Self::EmailVerification,
         Self::ClientCredentials,
+        Self::Request,
     ];
 
     /// Its name in logs and metrics: `sign_in`, `sign_up`,
-    /// `password_reset`, `email_verification` or `client_credentials`.
+    /// `password_reset`, `email_verification`, `client_credentials` or
+    /// `request`.
     pub const fn name(self) -> &'static str {
         match self {
             Self::SignIn => "sign_in",
@@ -49,6 +55,7 @@ impl AttemptFlow {
             Self::PasswordReset => "password_reset",
             Self::EmailVerification => "email_verification",
             Self::ClientCredentials => "client_credentials",
+            Self::Request => "request",
         }
     }
 }
@@ -107,6 +114,16 @@ impl AttemptKeys {
         }
     }
 
+    /// Keys of this process alone, from a secret drawn at random: for a
+    /// server that has no secret to share, such as one whose accounts an
+    /// identity provider keeps. Another instance, or this one once
+    /// restarted, makes other keys, and so counts apart.
+    pub fn random() -> Self {
+        let mut secret = [0_u8; 32];
+        getrandom::fill(&mut secret).expect("the system has randomness");
+        Self::derived_from(&secret)
+    }
+
     /// Attempts at `flow` from `ip`: an IPv4 address alone, an IPv6
     /// address by its /64, the least a provider gives one subscriber.
     pub fn address(&self, flow: AttemptFlow, ip: IpAddr) -> AttemptKey {
@@ -127,6 +144,44 @@ impl AttemptKeys {
     /// Attempts at `flow` aimed at the user or service account `id`.
     pub fn principal(&self, flow: AttemptFlow, id: Uuid) -> AttemptKey {
         self.key(flow, b"principal", id.as_bytes())
+    }
+
+    /// Requests in `bucket` by the user or service account `id`: the
+    /// server's count of a signed-in caller's requests to the API, or to a
+    /// route that counts apart, which `bucket` names (ADR 0084). Apart from
+    /// every flow's own attempts, and from every other bucket's.
+    pub fn requests_by(&self, bucket: &str, id: Uuid) -> AttemptKey {
+        self.request_key(b"principal", bucket, id.as_bytes())
+    }
+
+    /// Requests in `bucket` from `ip`, as [`Self::address`] counts it: an
+    /// IPv4 address alone, an IPv6 address by its /64. The server counts an
+    /// anonymous caller so (ADR 0084).
+    pub fn requests_from(&self, bucket: &str, ip: IpAddr) -> AttemptKey {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => self.request_key(b"ipv4", bucket, &v4.octets()),
+            IpAddr::V6(v6) => self.request_key(b"ipv6/64", bucket, &v6.octets()[..8]),
+        }
+    }
+
+    /// The bucket's name goes first, after its length, so that no name and
+    /// value can be read as another's.
+    fn request_key(&self, kind: &[u8], bucket: &str, value: &[u8]) -> AttemptKey {
+        let length = u64::try_from(bucket.len())
+            .unwrap_or(u64::MAX)
+            .to_be_bytes();
+        AttemptKey(hmac(
+            &self.key,
+            &[
+                AttemptFlow::Request.name().as_bytes(),
+                b"\0",
+                kind,
+                b"\0",
+                &length,
+                bucket.as_bytes(),
+                value,
+            ],
+        ))
     }
 
     fn key(&self, flow: AttemptFlow, kind: &[u8], value: &[u8]) -> AttemptKey {
@@ -280,6 +335,48 @@ mod tests {
         assert_eq!(key.to_hex().len(), 64);
         assert!(!format!("{key:?}").contains("ada"));
         assert_eq!(format!("{keys:?}"), "AttemptKeys(<redacted>)");
+    }
+
+    #[test]
+    fn requests_count_by_bucket_and_caller_apart_from_every_flow() {
+        let keys = keys();
+        let id = Uuid::now_v7();
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+
+        assert_eq!(
+            keys.requests_by("default", id),
+            keys.requests_by("default", id)
+        );
+        assert_ne!(
+            keys.requests_by("default", id),
+            keys.requests_by("POST /api/v1/files", id)
+        );
+        assert_ne!(
+            keys.requests_by("default", id),
+            keys.requests_by("default", Uuid::now_v7())
+        );
+        assert_ne!(
+            keys.requests_from("default", ip),
+            keys.requests_from("default", "203.0.113.8".parse().unwrap())
+        );
+        assert_eq!(
+            keys.requests_from("default", "2001:db8:1:2::1".parse().unwrap()),
+            keys.requests_from("default", "2001:db8:1:2:ffff::9".parse().unwrap()),
+            "an IPv6 address counts as its /64"
+        );
+        for flow in AttemptFlow::ALL {
+            assert_ne!(keys.requests_by("default", id), keys.principal(flow, id));
+            assert_ne!(keys.requests_from("default", ip), keys.address(flow, ip));
+        }
+        assert_ne!(
+            keys.requests_by("default", id),
+            AttemptKeys::derived_from(b"secret").requests_by("default", id)
+        );
+        assert_ne!(
+            AttemptKeys::random().requests_by("default", id),
+            AttemptKeys::random().requests_by("default", id),
+            "random keys are each process's own"
+        );
     }
 
     #[test]

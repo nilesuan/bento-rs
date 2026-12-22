@@ -1208,6 +1208,72 @@ mod attempts {
             assert_eq!(attempt(limiter, &[]).await, Attempt::Allowed);
         }
     }
+
+    /// Two instances of the server, each with a limiter of its own on one
+    /// store: a clone of the one in memory, as the tasks of one process
+    /// share it, or another client of the same Redis, as instances share a
+    /// cache server. The server's limits on requests count so (ADR 0084).
+    mod shared {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [two_instances_share_one_count];
+
+            #[tokio::test]
+            in_memory() => {
+                let limiter = InMemoryAttemptLimiter::default();
+                (limiter.clone(), limiter)
+            };
+
+            #[tokio::test]
+            #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+            redis() => {
+                let prefix = format!("test:requests:{}", Uuid::now_v7());
+                let client = |prefix: &str| {
+                    let connection =
+                        redis_connection("redis://localhost:6379").expect("a valid URL");
+                    RedisAttemptLimiter::with_prefix(
+                        RedisCache::new(
+                            "the Valkey of docker-compose.yml",
+                            connection.clone(),
+                            connection,
+                        ),
+                        prefix,
+                    )
+                };
+                (client(&prefix), client(&prefix))
+            };
+        }
+
+        async fn two_instances_share_one_count<L: AttemptLimiter>((one, other): &(L, L)) {
+            let keys = AttemptKeys::derived_from(Uuid::now_v7().as_bytes());
+            let address = "203.0.113.7".parse().expect("an address");
+            let three = [limit(keys.requests_from("default", address), 3, MINUTE)];
+
+            assert_eq!(request(one, &three).await, Attempt::Allowed);
+            assert_eq!(request(other, &three).await, Attempt::Allowed);
+            assert_eq!(request(one, &three).await, Attempt::Allowed);
+
+            assert!(
+                matches!(
+                    request(other, &three).await,
+                    Attempt::Refused { retry_after } if retry_after <= MINUTE
+                ),
+                "the fourth request is refused, wherever it is counted"
+            );
+            assert!(matches!(
+                request(one, &three).await,
+                Attempt::Refused { .. }
+            ));
+        }
+
+        async fn request(limiter: &dyn AttemptLimiter, limits: &[AttemptLimit]) -> Attempt {
+            limiter
+                .attempt(AttemptFlow::Request, limits)
+                .await
+                .expect("count")
+        }
+    }
 }
 
 // The tests are in a module named after the integration whose service
