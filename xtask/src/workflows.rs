@@ -28,11 +28,13 @@
 //! it refuses what it does not read, such as flow style, `- {uses: …}`,
 //! rather than guess. A job or a step written as an alias, `*name`, passes
 //! when the node that the last `&name` before it marks is one that the check
-//! read, and holds no `uses:`. On a line that the check reads as a key and
-//! its value, an anchor is only where YAML reads one, in a node's properties
-//! before the key or the value, and a block scalar there holds none. On any
-//! other line, every word that starts with `&` may be one, so that an alias
-//! that may reuse what the check does not read is refused.
+//! read, and holds no `uses:`. The lines of a block scalar that is the value
+//! of a key the check reads, such as a `run: |` script, hold no anchor. On
+//! the line of such a key, an anchor is only where YAML reads one, in a
+//! node's properties before the key or the value, unless the line holds,
+//! outside quotes, what YAML may read as flow style. On that line then, and
+//! on every other line, any word that starts with `&` may be one, so that an
+//! alias that may reuse what the check does not read is refused.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -527,11 +529,12 @@ impl<'a> Reader<'a> {
     }
 
     /// Whether line `number` of `raw`, the file's lines, may hold an anchor
-    /// called `name`. On a line that the check read as a key and its value,
-    /// one may be only where YAML reads one, and a block scalar there holds
-    /// none. Any other line may hold one wherever a word starts with `&`:
-    /// the check does not know what YAML reads there, and the alias is
-    /// refused unless the anchor is one that the check read.
+    /// called `name`. The lines of a block scalar that is the value of a key
+    /// the check read hold none. On a line whose anchors the check knows
+    /// (`anchors_on`), one may be only in a node's properties. Any other
+    /// line may hold one wherever a word starts with `&`: the check does not
+    /// know what YAML reads there, and the alias is refused unless the
+    /// anchor is one that the check read.
     fn may_mark(&self, raw: &[&str], number: usize, name: &str) -> bool {
         if self.scalars.contains(&number) {
             return false;
@@ -717,10 +720,12 @@ fn is_flow(text: &str) -> bool {
 /// The names of the anchors on a line that the check read as a key and its
 /// value, `text`, without its comment: those in the properties of the key
 /// and of the value, where YAML reads them, and none in a scalar. `None`
-/// when the line may hold more: when its key, or its value but in quotes,
-/// holds what YAML may read as flow style. Some YAML readers take a flow
-/// collection to go on over lines at any indentation, so the line may be
-/// one of its lines, where a node, and its anchor, may start after a comma.
+/// when the line may hold more, or the check cannot tell: when its key, or
+/// its value out of quotes, holds what YAML may read as flow style, or what
+/// follows the value's properties is no scalar that the check reads to its
+/// end. Some YAML readers take a flow collection to go on over lines at any
+/// indentation, so the line may be one of its lines, where a node, and its
+/// anchor, may start after a comma.
 fn anchors_on(text: &str) -> Option<Vec<&str>> {
     let (before, key) = properties(text);
     let rest = match key.chars().next()? {
