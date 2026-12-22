@@ -1406,6 +1406,8 @@ jobs:
                 "run: 'echo &lint'",
                 "run: \"echo &lint\"",
                 "name: Lint &lint",
+                "name: \"Lint, &lint\"",
+                "\"name, &lint\": Lint",
                 "run: &script echo &lint",
                 // A block scalar, whose lines are text whatever they hold.
                 "run: |\n          echo &lint\n          &lint\n          - &lint\n          # &lint",
@@ -1454,6 +1456,13 @@ jobs:
             ),
             (
                 "run: echo\n        with: [a, &lint {uses: actions/checkout@v7.0.1}]",
+                7,
+            ),
+            // A key, or what follows a value in quotes, that YAML may read
+            // as flow style.
+            ("run: echo\n        a, &lint b: c", 7),
+            (
+                "run: echo\n        name: \"Lint\", &lint {uses: actions/checkout@v7.0.1}",
                 7,
             ),
         ] {
