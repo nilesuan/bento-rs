@@ -1,13 +1,13 @@
 use axum::{
-    Router,
     extract::State,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
 };
 use identity_application::{IdentityUseCases, Session};
 use kernel::PageRequest;
 use serde::Deserialize;
+use utoipa::IntoParams;
+use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 use web::{ApiResult, ChangeDto, ChangeQuery, CurrentActor, Json, PageDto, Path, Query};
 
@@ -63,40 +63,27 @@ use crate::{
 /// - `GET    /api/v1/identity/changes?actor&principal&resource&limit&after&before` who created
 ///   and deleted service accounts, and created and revoked their secrets, and when, the newest
 ///   first (`identity:ListChanges`)
-pub fn router(use_cases: IdentityUseCases) -> Router {
-    Router::new()
-        .route("/api/v1/auth/token", post(oauth::token))
-        .route(
-            "/api/v1/service-accounts",
-            get(list_service_accounts).post(create_service_account),
-        )
-        .route(
-            "/api/v1/service-accounts/{id}",
-            get(get_service_account).delete(delete_service_account),
-        )
-        .route(
-            "/api/v1/service-accounts/{id}/secrets",
-            get(list_client_secrets).post(create_client_secret),
-        )
-        .route(
-            "/api/v1/service-accounts/{id}/secrets/{secret}",
-            delete(revoke_client_secret),
-        )
-        .route("/api/v1/identity/changes", get(list_changes))
-        .route("/api/v1/auth/sign-up", post(sign_up))
-        .route("/api/v1/auth/sign-in", post(sign_in))
-        .route("/api/v1/auth/refresh", post(refresh))
-        .route("/api/v1/auth/sign-out", post(sign_out))
-        .route("/api/v1/auth/verify-email", post(verify_email))
-        .route(
-            "/api/v1/auth/resend-verification",
-            post(resend_verification),
-        )
-        .route(
-            "/api/v1/auth/request-password-reset",
-            post(request_password_reset),
-        )
-        .route("/api/v1/auth/reset-password", post(reset_password))
+///
+/// Each route is registered with its entry in the OpenAPI document
+/// (`routes!`), from its `#[utoipa::path]` (ADR 0078). The token
+/// endpoint's form, credentials and errors are described by hand, with
+/// OAuth's client credentials scheme ([`oauth::schemes`]).
+pub fn router(use_cases: IdentityUseCases) -> OpenApiRouter {
+    OpenApiRouter::with_openapi(oauth::schemes())
+        .routes(routes!(oauth::token))
+        .routes(routes!(list_service_accounts, create_service_account))
+        .routes(routes!(get_service_account, delete_service_account))
+        .routes(routes!(list_client_secrets, create_client_secret))
+        .routes(routes!(revoke_client_secret))
+        .routes(routes!(list_changes))
+        .routes(routes!(sign_up))
+        .routes(routes!(sign_in))
+        .routes(routes!(refresh))
+        .routes(routes!(sign_out))
+        .routes(routes!(verify_email))
+        .routes(routes!(resend_verification))
+        .routes(routes!(request_password_reset))
+        .routes(routes!(reset_password))
         .with_state(use_cases)
 }
 
@@ -110,6 +97,16 @@ fn tokens(status: StatusCode, session: Session) -> Response {
         .into_response()
 }
 
+/// Creates an account and signs in.
+///
+/// Counts its attempts, and answers 429 `identity.too_many_attempts` with
+/// `Retry-After` past its limit (ADR 0038).
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/sign-up",
+    tag = "identity",
+    responses((status = CREATED, description = "The new session.", body = SessionDto, headers(("Cache-Control" = String, description = "`no-store`: the tokens must not be cached."))))
+)]
 async fn sign_up(
     State(use_cases): State<IdentityUseCases>,
     CurrentActor(actor): CurrentActor,
@@ -123,6 +120,16 @@ async fn sign_up(
     Ok(tokens(StatusCode::CREATED, session))
 }
 
+/// Starts a session.
+///
+/// Counts its attempts, and answers 429 `identity.too_many_attempts` with
+/// `Retry-After` past its limit (ADR 0038).
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/sign-in",
+    tag = "identity",
+    responses((status = OK, description = "The new session.", body = SessionDto, headers(("Cache-Control" = String, description = "`no-store`: the tokens must not be cached."))))
+)]
 async fn sign_in(
     State(use_cases): State<IdentityUseCases>,
     CurrentActor(actor): CurrentActor,
@@ -136,6 +143,15 @@ async fn sign_in(
     Ok(tokens(StatusCode::OK, session))
 }
 
+/// Exchanges a refresh token for new tokens.
+///
+/// A refresh token works once: reused, it ends its session.
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/refresh",
+    tag = "identity",
+    responses((status = OK, description = "The session, with new tokens.", body = SessionDto, headers(("Cache-Control" = String, description = "`no-store`: the tokens must not be cached."))))
+)]
 async fn refresh(
     State(use_cases): State<IdentityUseCases>,
     Json(request): Json<RefreshTokenRequest>,
@@ -148,6 +164,16 @@ async fn refresh(
     Ok(tokens(StatusCode::OK, session))
 }
 
+/// Ends the session.
+///
+/// Its access tokens included, on every instance that shares the list of
+/// revoked tokens; ADR 0026 gives the exceptions.
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/sign-out",
+    tag = "identity",
+    responses((status = NO_CONTENT, description = "Signed out."))
+)]
 async fn sign_out(
     State(use_cases): State<IdentityUseCases>,
     Json(request): Json<RefreshTokenRequest>,
@@ -160,6 +186,15 @@ async fn sign_out(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Confirms the email address.
+///
+/// With the token that the emailed link carries.
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/verify-email",
+    tag = "identity",
+    responses((status = NO_CONTENT, description = "Confirmed."))
+)]
 async fn verify_email(
     State(use_cases): State<IdentityUseCases>,
     Json(request): Json<LinkTokenRequest>,
@@ -172,6 +207,16 @@ async fn verify_email(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Emails a new link to confirm the address.
+///
+/// To the signed-in user. Counts its attempts, and answers 429
+/// `identity.too_many_attempts` with `Retry-After` past its limit.
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/resend-verification",
+    tag = "identity",
+    responses((status = NO_CONTENT, description = "Sent, or nothing to confirm."))
+)]
 async fn resend_verification(
     State(use_cases): State<IdentityUseCases>,
     CurrentActor(actor): CurrentActor,
@@ -184,6 +229,17 @@ async fn resend_verification(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Emails a link to reset the password.
+///
+/// Answers the same whether or not the address has an account. Counts its
+/// attempts, and answers 429 `identity.too_many_attempts` with
+/// `Retry-After` past its limit.
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/request-password-reset",
+    tag = "identity",
+    responses((status = ACCEPTED, description = "A link is on its way, if the address has an account."))
+)]
 async fn request_password_reset(
     State(use_cases): State<IdentityUseCases>,
     CurrentActor(actor): CurrentActor,
@@ -197,6 +253,15 @@ async fn request_password_reset(
     Ok(StatusCode::ACCEPTED)
 }
 
+/// Sets a new password.
+///
+/// With the token that the emailed link carries.
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/reset-password",
+    tag = "identity",
+    responses((status = NO_CONTENT, description = "The password is set."))
+)]
 async fn reset_password(
     State(use_cases): State<IdentityUseCases>,
     Json(request): Json<ResetPasswordRequest>,
@@ -209,14 +274,28 @@ async fn reset_password(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, IntoParams)]
 struct ListParams {
-    /// As sent, so that any value out of range is `page.invalid_limit`.
+    /// How many service accounts a page holds.
+    // As sent, so that any value out of range is `page.invalid_limit`.
+    #[param(value_type = u32, required = false, minimum = 1, maximum = 100, default = 20)]
     limit: Option<String>,
+    /// The `nextCursor` of the page before the one wanted.
     after: Option<String>,
+    /// The `previousCursor` of the page after the one wanted.
     before: Option<String>,
 }
 
+/// A page of service accounts.
+///
+/// The newest first (`identity:ListServiceAccounts`).
+#[utoipa::path(
+    get,
+    path = "/api/v1/service-accounts",
+    tag = "identity",
+    params(ListParams),
+    responses((status = OK, description = "A page of service accounts.", body = PageDto<ServiceAccountDto>))
+)]
 async fn list_service_accounts(
     State(use_cases): State<IdentityUseCases>,
     CurrentActor(actor): CurrentActor,
@@ -235,6 +314,18 @@ async fn list_service_accounts(
     Ok(Json(PageDto::new(accounts)))
 }
 
+/// A page of the changes to service accounts.
+///
+/// Who created and deleted service accounts, and created and revoked
+/// their secrets, and when, the newest first (`identity:ListChanges`).
+#[utoipa::path(
+    get,
+    path = "/api/v1/identity/changes",
+    tag = "identity",
+    operation_id = "list_identity_changes",
+    params(ChangeQuery),
+    responses((status = OK, description = "A page of changes.", body = PageDto<ChangeDto>))
+)]
 async fn list_changes(
     State(use_cases): State<IdentityUseCases>,
     CurrentActor(actor): CurrentActor,
@@ -248,6 +339,15 @@ async fn list_changes(
     Ok(Json(PageDto::new(changes)))
 }
 
+/// Creates a service account.
+///
+/// `identity:CreateServiceAccount`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/service-accounts",
+    tag = "identity",
+    responses((status = CREATED, description = "The new service account.", body = ServiceAccountDto))
+)]
 async fn create_service_account(
     State(use_cases): State<IdentityUseCases>,
     CurrentActor(actor): CurrentActor,
@@ -261,6 +361,17 @@ async fn create_service_account(
     Ok((StatusCode::CREATED, Json(account.into())))
 }
 
+/// One service account.
+///
+/// `identity:GetServiceAccount`; a service account may read its own
+/// through `IdentitySelfService`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/service-accounts/{id}",
+    tag = "identity",
+    params(("id" = Uuid, Path, description = "The service account's id.")),
+    responses((status = OK, description = "The service account.", body = ServiceAccountDto))
+)]
 async fn get_service_account(
     State(use_cases): State<IdentityUseCases>,
     CurrentActor(actor): CurrentActor,
@@ -274,6 +385,16 @@ async fn get_service_account(
     Ok(Json(account.into()))
 }
 
+/// Deletes a service account.
+///
+/// Its secrets and its grants too (`identity:DeleteServiceAccount`).
+#[utoipa::path(
+    delete,
+    path = "/api/v1/service-accounts/{id}",
+    tag = "identity",
+    params(("id" = Uuid, Path, description = "The service account's id.")),
+    responses((status = NO_CONTENT, description = "Deleted."))
+)]
 async fn delete_service_account(
     State(use_cases): State<IdentityUseCases>,
     CurrentActor(actor): CurrentActor,
@@ -287,6 +408,16 @@ async fn delete_service_account(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// A service account's client secrets that work.
+///
+/// Without the secrets themselves (`identity:ListClientSecrets`).
+#[utoipa::path(
+    get,
+    path = "/api/v1/service-accounts/{id}/secrets",
+    tag = "identity",
+    params(("id" = Uuid, Path, description = "The service account's id.")),
+    responses((status = OK, description = "Its secrets that work.", body = Vec<ClientSecretDto>))
+)]
 async fn list_client_secrets(
     State(use_cases): State<IdentityUseCases>,
     CurrentActor(actor): CurrentActor,
@@ -302,6 +433,16 @@ async fn list_client_secrets(
     ))
 }
 
+/// Creates a client secret.
+///
+/// Returned this once, and never again (`identity:CreateClientSecret`).
+#[utoipa::path(
+    post,
+    path = "/api/v1/service-accounts/{id}/secrets",
+    tag = "identity",
+    params(("id" = Uuid, Path, description = "The service account's id.")),
+    responses((status = CREATED, description = "The new secret.", body = NewClientSecretDto, headers(("Cache-Control" = String, description = "`no-store`: the secret must not be cached."))))
+)]
 async fn create_client_secret(
     State(use_cases): State<IdentityUseCases>,
     CurrentActor(actor): CurrentActor,
@@ -322,6 +463,16 @@ async fn create_client_secret(
         .into_response())
 }
 
+/// Revokes a client secret.
+///
+/// `identity:RevokeClientSecret`.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/service-accounts/{id}/secrets/{secret}",
+    tag = "identity",
+    params(("id" = Uuid, Path, description = "The service account's id."), ("secret" = Uuid, Path, description = "The secret's id.")),
+    responses((status = NO_CONTENT, description = "Revoked."))
+)]
 async fn revoke_client_secret(
     State(use_cases): State<IdentityUseCases>,
     CurrentActor(actor): CurrentActor,

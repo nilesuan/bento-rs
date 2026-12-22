@@ -4,6 +4,10 @@
 use async_graphql::{InputValueError, InputValueResult, Scalar, ScalarType, Value};
 use kernel::{SecondsFormat, Timestamp};
 use serde::{Deserialize, Serialize};
+use utoipa::{
+    PartialSchema, ToSchema,
+    openapi::{KnownFormat, ObjectBuilder, RefOr, Schema, SchemaFormat, Type},
+};
 
 /// A time in a DTO. REST writes RFC 3339 with `Z`, and GraphQL with
 /// `+00:00`, each with the fewest of 0, 3, 6 or 9 fractional digits that
@@ -12,6 +16,23 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct DateTime(pub Timestamp);
+
+/// In the OpenAPI document, a string in RFC 3339's `date-time` format, as
+/// REST writes it.
+impl PartialSchema for DateTime {
+    fn schema() -> RefOr<Schema> {
+        ObjectBuilder::new()
+            .schema_type(Type::String)
+            .format(Some(SchemaFormat::KnownFormat(KnownFormat::DateTime)))
+            .description(Some(
+                "A time in UTC, in RFC 3339 with `Z`, with 0, 3, 6 or 9 fractional digits: \
+                 `2026-12-09T09:48:11.120Z`.",
+            ))
+            .into()
+    }
+}
+
+impl ToSchema for DateTime {}
 
 impl From<Timestamp> for DateTime {
     fn from(at: Timestamp) -> Self {

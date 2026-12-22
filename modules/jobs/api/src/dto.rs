@@ -4,12 +4,13 @@ use async_graphql::{Json as JsonScalar, SimpleObject};
 use jobs_application::DeadJobView;
 use serde::Serialize;
 use serde_json::Value;
+use utoipa::ToSchema;
 use uuid::Uuid;
 use web::DateTime;
 
 /// A job that died: it could never succeed, or it ran out of tries. Retry
 /// it once what killed it is fixed, or delete it.
-#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "DeadJob")]
 pub struct DeadJobDto {
@@ -17,6 +18,8 @@ pub struct DeadJobDto {
     /// Its kind, such as `files:DeleteContent`.
     pub kind: String,
     /// What it carried, as its module wrote it.
+    // Any JSON, in the OpenAPI document.
+    #[schema(value_type = Value)]
     pub payload: JsonScalar<Value>,
     /// How many times it was tried.
     pub attempts: u32,

@@ -23,6 +23,9 @@
 //!   Relay connection over GraphQL.
 //! - [`ChangeDto`] and [`ChangeQuery`] return and read the records of
 //!   changes to who may do what, which each module that keeps them lists.
+//! - [`ApiConventions`] adds to the REST API's OpenAPI document what every
+//!   route shares: the optional bearer scheme, and the [`Problem`] that
+//!   each answers an error with.
 
 mod actor;
 mod change;
@@ -31,6 +34,7 @@ mod date_time;
 mod error;
 mod extract;
 mod nullable_int_object;
+mod openapi;
 mod page;
 
 pub use actor::{CurrentActor, graphql_actor};
@@ -38,8 +42,10 @@ pub use change::{ActorKindDto, ChangeDto, ChangeQuery};
 pub use costly::{Costly, CostlyCalls};
 pub use date_time::DateTime;
 pub use error::{
-    ApiError, ApiResult, graphql_error, graphql_int, log_if_internal, problem, retry_after_secs,
+    ApiError, ApiResult, Problem, graphql_error, graphql_int, log_if_internal, problem,
+    retry_after_secs,
 };
 pub use extract::{Bytes, Json, Path, Query};
 pub use nullable_int_object::{NullableIntConnection, NullableIntObject, NullableIntPropagation};
+pub use openapi::{ApiConventions, BEARER};
 pub use page::{PageDto, connection, graphql_page};

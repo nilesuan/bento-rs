@@ -20,22 +20,41 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use identity_application::IdentityUseCases;
 use kernel::{AppError, ErrorKind};
 use serde::{Deserialize, Serialize};
+use utoipa::{
+    ToSchema,
+    openapi::{
+        ComponentsBuilder, OpenApi, OpenApiBuilder, SecurityRequirement,
+        security::{
+            ClientCredentials, Flow, HttpAuthScheme, HttpBuilder, OAuth2, Scopes, SecurityScheme,
+        },
+    },
+};
 use web::{ApiError, Bytes, CurrentActor, Json, log_if_internal, retry_after_secs};
 
+/// Where the token endpoint is.
+pub const TOKEN_PATH: &str = "/api/v1/auth/token";
+
 /// The form a client posts. Not `Debug`: it holds the secret.
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, ToSchema)]
 struct TokenForm {
+    /// `client_credentials`, the only grant there is.
     grant_type: Option<String>,
+    /// The service account's client id, unless HTTP Basic sends it.
     client_id: Option<String>,
+    /// One of its client secrets, unless HTTP Basic sends it.
     client_secret: Option<String>,
+    /// Ignored: a token carries no scope, and policies decide what it may do.
     scope: Option<String>,
 }
 
 /// A successful response (section 5.1). Not `Debug`: it holds the token.
-#[derive(Serialize)]
+#[derive(Serialize, ToSchema)]
 struct TokenResponse {
+    /// Send it with every request: `Authorization: Bearer <access_token>`.
     access_token: String,
+    /// Always `Bearer`.
     token_type: &'static str,
+    /// Seconds until the access token expires.
     expires_in: i64,
 }
 
@@ -81,9 +100,14 @@ impl OAuthError {
     }
 }
 
-#[derive(Serialize)]
+/// An error, in OAuth's form (section 5.2).
+#[derive(Serialize, ToSchema)]
+#[schema(as = TokenError)]
 struct ErrorBody {
+    /// OAuth's code: `invalid_request`, `invalid_client`,
+    /// `unsupported_grant_type`, `temporarily_unavailable` or `server_error`.
     error: &'static str,
+    /// What went wrong, for a person to read.
     error_description: &'static str,
 }
 
@@ -135,6 +159,70 @@ fn too_many_attempts(wait: Option<Duration>) -> Response {
     response
 }
 
+/// The OAuth schemes, for the OpenAPI document: OAuth 2.0's client
+/// credentials grant at [`TOKEN_PATH`], whose token any route takes, and
+/// HTTP Basic, which the token endpoint reads the credentials from.
+pub(crate) fn schemes() -> OpenApi {
+    OpenApiBuilder::new()
+        .components(Some(
+            ComponentsBuilder::new()
+                .security_scheme(
+                    "oauth2",
+                    SecurityScheme::OAuth2(OAuth2::with_description(
+                        [Flow::ClientCredentials(ClientCredentials::new(
+                            TOKEN_PATH,
+                            Scopes::new(),
+                        ))],
+                        "A service account's client id and secret, exchanged for an access \
+                         token. A token carries no scope: policies decide what it may do.",
+                    )),
+                )
+                .security_scheme(
+                    "basic",
+                    SecurityScheme::Http(
+                        HttpBuilder::new()
+                            .scheme(HttpAuthScheme::Basic)
+                            .description(Some(
+                                "The client id and secret, at the token endpoint only.",
+                            ))
+                            .build(),
+                    ),
+                )
+                .build(),
+        ))
+        .security(Some([SecurityRequirement::new(
+            "oauth2",
+            Vec::<String>::new(),
+        )]))
+        .build()
+}
+
+/// Exchanges a service account's client id and secret for an access token.
+///
+/// OAuth 2.0's client credentials grant (RFC 6749, section 4.4), in OAuth's
+/// form rather than this API's: a form-encoded request, the credentials in
+/// it or in HTTP Basic, and OAuth's field names and errors, each with
+/// `Cache-Control: no-store`. It counts its attempts per address, and past
+/// its limit answers 429 with `Retry-After`. Behind an identity provider it
+/// answers 404 `identity.provider_managed`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/token",
+    tag = "identity",
+    request_body(
+        content = TokenForm,
+        content_type = "application/x-www-form-urlencoded",
+        description = "The grant, and the credentials unless HTTP Basic sends them."
+    ),
+    security((), ("basic" = [])),
+    responses(
+        (status = OK, description = "An access token.", body = TokenResponse),
+        (status = BAD_REQUEST, description = "The request is not a client credentials grant: `invalid_request` or `unsupported_grant_type`.", body = ErrorBody),
+        (status = UNAUTHORIZED, description = "`invalid_client`: the client id or the secret is wrong, or the secret has expired or was revoked. `WWW-Authenticate` names Basic.", body = ErrorBody),
+        (status = TOO_MANY_REQUESTS, description = "`temporarily_unavailable`: too many token requests from this address. `Retry-After` says how long to wait.", body = ErrorBody),
+        (status = INTERNAL_SERVER_ERROR, description = "`server_error`: something failed that the client cannot fix.", body = ErrorBody),
+    )
+)]
 pub(crate) async fn token(
     State(use_cases): State<IdentityUseCases>,
     CurrentActor(actor): CurrentActor,
