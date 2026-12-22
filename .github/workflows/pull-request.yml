@@ -361,8 +361,8 @@ jobs:
           git show "$base:server/openapi.json" > "$RUNNER_TEMP/base.json"
           # From a folder that the change does not hold: oasdiff reads its
           # settings from a .oasdiff.* or oasdiff.* file in the folder it
-          # runs in, and one could hide every path from it, or upload the
-          # documents. No document here refers to another file or address.
+          # runs in, and one could hide every path from it. No document here
+          # refers to another file or address.
           # server/openapi-levels.txt raises the levels that ADR 0037 calls
           # breaking and oasdiff does not: an optional property taken out of
           # a response, as every field that may be null is described, and a

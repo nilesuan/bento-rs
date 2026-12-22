@@ -5,11 +5,11 @@ The REST compatibility job ([`pull-request.yml`](../.github/workflows/pull-reque
 Each line holds, in any order, but with the method and the path together and a space after the path:
 
 - the date, in UTC;
-- the method and the path that oasdiff prints after `in API`;
+- the method and the path that oasdiff prints after `in API`, or, for a finding that names no operation, what it prints in their place, such as `in components/securitySchemes`;
 - the finding's text, as oasdiff prints it, backticks included;
 - what replaces what it breaks, or why no client that worked can fail.
 
-oasdiff 1.46.0 ignores a finding of level ERR when one line of this file holds both its method, a space and its path, and its text, in any case. It takes the line's path to be the line's first word that starts with a slash, so that word must be the path alone, with no backtick or colon after it. A line that holds no finding's text, as each above does, declares nothing. To see your change's findings, run the job's command from [`.github/AGENTS.md`](../.github/AGENTS.md#commands).
+oasdiff 1.46.0 ignores a finding of level ERR when one line of this file holds both its method, a space and its path, and its text, in any case. It takes the line's path to be the line's first word that starts with a slash, so that word must be the path alone, with no backtick or colon after it. A finding that names no operation, in `components` or `security`, is ignored by a line that holds its text and the word `components` or `security`. A line that holds no finding's text, as each above does, declares nothing. To see your change's findings, run the job's command from [`.github/AGENTS.md`](../.github/AGENTS.md#commands).
 
 The file is emptied at each release, once the changelog's section for the release lists the breaking changes it held.
 
