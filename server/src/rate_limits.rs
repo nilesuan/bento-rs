@@ -455,6 +455,16 @@ mod tests {
             ))
     }
 
+    /// The token endpoint behind the limits, which answers in OAuth's form.
+    fn token_router(limits: RequestLimits) -> Router {
+        Router::new()
+            .route(TOKEN_ENDPOINT, axum::routing::post(|| async { "{}" }))
+            .route_layer(middleware::from_fn_with_state(
+                Arc::new(limits),
+                limit_requests,
+            ))
+    }
+
     async fn send(router: &Router, method: Method, path: &str, actor: Actor) -> Response {
         let mut request = Request::builder()
             .method(method)
@@ -530,13 +540,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_token_endpoint_is_refused_in_oauths_form() {
-        let limits = limits(&config(0, 1), Arc::default());
-        let router = Router::new()
-            .route(TOKEN_ENDPOINT, axum::routing::post(|| async { "{}" }))
-            .route_layer(middleware::from_fn_with_state(
-                Arc::new(limits),
-                limit_requests,
-            ));
+        let router = token_router(limits(&config(0, 1), Arc::default()));
         let anonymous = || Actor::anonymous().with_source_ip(IP);
         let first = send(&router, Method::POST, TOKEN_ENDPOINT, anonymous()).await;
         assert_eq!(first.status(), StatusCode::OK);
@@ -613,6 +617,22 @@ mod tests {
 
         assert!(limiter.asked.lock().unwrap().is_empty());
         assert!(!RequestLimits::off().is_on());
+    }
+
+    #[tokio::test]
+    async fn with_both_limits_off_no_request_reaches_the_store() {
+        let limiter = Arc::new(Recording::default());
+        let router = router(limits(&config(0, 0), limiter.clone()));
+
+        for actor in [
+            Actor::anonymous().with_source_ip(IP),
+            Actor::user(Uuid::now_v7()).with_source_ip(IP),
+        ] {
+            let response = send(&router, Method::GET, "/things", actor).await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        assert!(limiter.asked.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -706,20 +726,22 @@ mod tests {
         );
     }
 
+    /// A store that cannot count, as Redis while it is down.
+    struct Down;
+
+    #[async_trait]
+    impl AttemptLimiter for Down {
+        async fn attempt(
+            &self,
+            _flow: AttemptFlow,
+            _limits: &[AttemptLimit],
+        ) -> Result<Attempt, AppError> {
+            Err(AppError::internal("the store is down"))
+        }
+    }
+
     #[tokio::test]
     async fn a_store_that_cannot_count_fails_the_request() {
-        struct Down;
-
-        #[async_trait]
-        impl AttemptLimiter for Down {
-            async fn attempt(
-                &self,
-                _flow: AttemptFlow,
-                _limits: &[AttemptLimit],
-            ) -> Result<Attempt, AppError> {
-                Err(AppError::internal("the store is down"))
-            }
-        }
         let limits = RequestLimits::new(&config(0, 5), keys(), Arc::new(Down)).unwrap();
         let router = router(limits);
 
@@ -732,6 +754,33 @@ mod tests {
         .await;
 
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let problem = json(response).await;
+        assert_eq!(problem["code"], "internal");
+        assert!(
+            !problem.to_string().contains("the store is down"),
+            "{problem}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_token_endpoint_fails_in_oauths_form_when_the_store_cannot_count() {
+        let limits = RequestLimits::new(&config(0, 5), keys(), Arc::new(Down)).unwrap();
+        let router = token_router(limits);
+
+        let response = send(
+            &router,
+            Method::POST,
+            TOKEN_ENDPOINT,
+            Actor::anonymous().with_source_ip(IP),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(!response.headers().contains_key(header::RETRY_AFTER));
+        let body = json(response).await;
+        assert_eq!(body["error"], "server_error");
+        assert_eq!(body["error_description"], "internal error");
     }
 
     #[test]
