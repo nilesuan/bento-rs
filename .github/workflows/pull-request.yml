@@ -5,9 +5,10 @@ name: Pull request
 # their services alone; the build on the minimum Rust version, when it
 # changes a manifest, the lockfile or the toolchain; the Docker image, for
 # those, for the Dockerfile or .dockerignore, and for the scan's settings,
-# grype.yaml; and five minutes of fuzzing, when it changes a package or
-# .clusterfuzzlite/, and not only agents' instructions. A push to main runs
-# all of them, on everything (ci.yml). ADRs 0045 and 0062.
+# grype.yaml; five minutes of fuzzing, when it changes a package or
+# .clusterfuzzlite/, and not only agents' instructions; and whether it
+# breaks a REST client, always. A push to main runs all of them, on
+# everything (ci.yml). ADRs 0045, 0062 and 0090.
 on:
   pull_request:
   workflow_call:
@@ -280,3 +281,90 @@ jobs:
           MODE: code-change
           GIT_STORE_BRANCH: main
           GIT_STORE_BRANCH_COVERAGE: gh-pages
+
+  # Whether the change breaks a REST client (ADR 0037): oasdiff compares the
+  # base's server/openapi.json with the change's, and fails on a breaking
+  # change, of oasdiff's level ERR, that server/openapi-breaking.md does not
+  # declare (ADRs 0078 and 0090). A pull request is compared with the base
+  # it merges into, the first parent of its merge commit; a push to main,
+  # from ci.yml, with the commit before the push; never a branch with its
+  # own previous commit, which would let a break made in an earlier commit
+  # pass. It passes when the base has no document. It needs no build, so it
+  # waits for no other job, and runs whatever changed.
+  rest-compatibility:
+    name: REST compatibility
+    runs-on: ubuntu-latest
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Every branch and its history: the commit before a push to main,
+          # and, started by hand, where the branch left the default branch.
+          fetch-depth: 0
+          persist-credentials: false
+      # oasdiff's release, checked against the SHA-256 that the release's
+      # checksums.txt gives for it (ADR 0030); not oasdiff-action, whose
+      # image is built from a tag, and which uploads the documents unless
+      # told not to. Dependabot does not read it: move both by hand.
+      - name: Install oasdiff
+        env:
+          VERSION: 1.46.0
+          SHA256: f426537c8798109d096d2b72e63b02bfcc1de03f3b732c215032b872f76b39c9
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --output "$RUNNER_TEMP/oasdiff.tar.gz" \
+            "https://github.com/oasdiff/oasdiff/releases/download/v$VERSION/oasdiff_${VERSION}_linux_amd64.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/oasdiff.tar.gz" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/oasdiff"
+          tar -xzf "$RUNNER_TEMP/oasdiff.tar.gz" -C "$RUNNER_TEMP/oasdiff" oasdiff
+          echo "$RUNNER_TEMP/oasdiff" >> "$GITHUB_PATH"
+      - name: Compare the REST API with the base's
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          case "$EVENT" in
+            pull_request)
+              base=HEAD^1
+              ;;
+            push)
+              # The push that creates the branch, as a repository made from
+              # this template does, has nothing before it.
+              if ! [[ "$BEFORE" =~ [^0] ]]; then
+                echo "This push created the branch: no document before it."
+                exit 0
+              fi
+              base=$BEFORE
+              ;;
+            *)
+              # Started by hand: a branch is compared with where it left the
+              # default branch; the default branch or a tag has no change.
+              if [ "$GITHUB_REF_TYPE" != branch ] || [ "$GITHUB_REF_NAME" = "$DEFAULT_BRANCH" ]; then
+                echo "Started by hand on $GITHUB_REF_NAME: no change to compare."
+                exit 0
+              fi
+              base=$(git merge-base "origin/$DEFAULT_BRANCH" HEAD)
+              ;;
+          esac
+          # A base the clone does not hold, after a rewrite, fails.
+          if ! git rev-parse --verify --quiet "$base^{commit}" > /dev/null; then
+            echo "::error::The base, $base, is not in the clone."
+            exit 1
+          fi
+          if ! git cat-file -e "$base:server/openapi.json" 2> /dev/null; then
+            echo "The base, $(git rev-parse --short "$base"), has no server/openapi.json: nothing to compare."
+            exit 0
+          fi
+          git show "$base:server/openapi.json" > "$RUNNER_TEMP/base.json"
+          # From a folder that the change does not hold: oasdiff reads its
+          # settings from a .oasdiff.* or oasdiff.* file in the folder it
+          # runs in, and one could hide every path from it, or upload the
+          # documents. No document here refers to another file or address.
+          cd "$RUNNER_TEMP"
+          oasdiff breaking base.json "$GITHUB_WORKSPACE/server/openapi.json" \
+            --fail-on ERR \
+            --err-ignore "$GITHUB_WORKSPACE/server/openapi-breaking.md" \
+            --allow-external-refs=false
