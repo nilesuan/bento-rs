@@ -488,6 +488,10 @@ mod postgres {
         // keys that `pg_locks` shows in the same columns, which blocks no
         // one that migrates.
         let mut holder = pool.acquire().await.unwrap();
+        sqlx::raw_sql("SET application_name = 'bento migrate'")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
         hold_migration_lock(&mut holder).await;
         let mut lookalike = pool.acquire().await.unwrap();
         sqlx::query("SELECT pg_advisory_lock($1, $2)")
@@ -507,7 +511,22 @@ mod postgres {
             "it gave up after {waited:?}: {error}"
         );
         assert!(error.contains("lock_timeout"), "{error}");
-        assert_eq!(pids_named(&error), [pid(&mut holder).await], "{error}");
+        let holder_pid = pid(&mut holder).await;
+        assert_eq!(pids_named(&error), [holder_pid], "{error}");
+        // It names the holder as `pg_stat_activity` shows it: its pid,
+        // `application_name` and `backend_start`.
+        let started: PgTimestamp =
+            sqlx::query_scalar("SELECT backend_start FROM pg_stat_activity WHERE pid = $1")
+                .bind(holder_pid)
+                .fetch_one(&mut *holder)
+                .await
+                .unwrap();
+        let named = format!(
+            "pid {holder_pid} (application_name \"bento migrate\", backend_start {}) holds the \
+             migrations' lock",
+            Timestamp::from(started)
+        );
+        assert!(error.ends_with(&named), "{error}");
         // It closed its connection, as on any other error, and migrated
         // nothing.
         assert_eq!(waiting.size(), 0, "its connection is still open");
