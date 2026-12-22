@@ -1016,22 +1016,15 @@ impl File<'_> {
 
     /// No statement may name another module's schema, and neither may the
     /// body of a function, a procedure or a `DO` block, which Postgres runs
-    /// as SQL. A body is read as statements are, for its words: its comments
-    /// and strings are text, and a name built at run time goes unseen. Its
-    /// lines count from its own start, so a finding names the statement's.
-    /// A body in SQL's own form, `BEGIN ATOMIC … END`, is the statement's
-    /// words already, so no string of that statement is read as a body.
+    /// as SQL ([`bodies`]). A body is read as statements are, for its words:
+    /// its comments and strings are text, and a name built at run time goes
+    /// unseen. Its lines count from its own start, so a finding names the
+    /// statement's.
     fn check_schemas(&mut self, statement: &Statement, words: &Words) {
-        let has_body = words.starts_with(&["DO"]) || (words.creates_routine() && !statement.atomic);
-        let bodies: Vec<Statement> = if has_body {
-            statement
-                .literals
-                .iter()
-                .flat_map(|literal| statements(literal))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let bodies: Vec<Statement> = bodies(statement, words)
+            .into_iter()
+            .flat_map(statements)
+            .collect();
         let other = std::iter::once(statement)
             .chain(&bodies)
             .flat_map(|statement| &statement.tokens)
@@ -1338,6 +1331,44 @@ impl Body {
             _ => {}
         }
     }
+}
+
+/// The quoted strings of `statement` that Postgres runs as SQL: the body of
+/// a function or a procedure, the string after `AS`, wherever `AS` stands,
+/// and a `DO` block's, the one that names no language. A default, a setting
+/// or a language in quotes is a value. A body in SQL's own form, `RETURN …`
+/// or `BEGIN ATOMIC … END`, is the statement's words already, and its
+/// strings are text.
+fn bodies<'s>(statement: &'s Statement, words: &Words) -> Vec<&'s str> {
+    let routine = words.creates_routine() && !statement.atomic;
+    if !routine && !words.starts_with(&["DO"]) {
+        return Vec::new();
+    }
+    // Each quoted string is a `'` among the tokens, in the same order.
+    let quotes = (0..words.tokens.len()).filter(|&at| words.is(at, "'"));
+    statement
+        .literals
+        .iter()
+        .zip(quotes)
+        .filter(|&(_, at)| {
+            // A string with Unicode escapes, `U&'…'`, starts at its `U`.
+            let start = match at.checked_sub(2) {
+                Some(u) if words.is(u, "U") && words.is(at - 1, "&") => u,
+                _ => at,
+            };
+            let after = |keyword: &str| {
+                start
+                    .checked_sub(1)
+                    .is_some_and(|before| words.is(before, keyword))
+            };
+            if routine {
+                after("AS")
+            } else {
+                !after("LANGUAGE")
+            }
+        })
+        .map(|(literal, _)| literal.as_str())
+        .collect()
 }
 
 /// Joins `schema . name`, with spaces around the dot, into `schema.name`,
@@ -2135,6 +2166,36 @@ mod tests {
              RAISE NOTICE 'orders.orders is not ours';\n  RETURN NEW;\nEND;\n$$;\n\
              COMMENT ON FUNCTION users.touch() IS 'Unlike orders.orders, it is ours.';",
         );
+    }
+
+    /// Only a body is read as SQL: the string after `AS` in `CREATE
+    /// FUNCTION` or `CREATE PROCEDURE`, wherever `AS` stands, and a `DO`
+    /// block's. A default, a setting or a language in quotes is a value, and
+    /// so is a string in a body in SQL's own form, `RETURN …`, as one in a
+    /// quoted body is.
+    #[test]
+    fn a_value_in_quotes_is_no_body() {
+        for sql in [
+            "CREATE FUNCTION users.archive(name TEXT DEFAULT 'orders.csv') RETURNS TEXT \
+             LANGUAGE sql AS $$ SELECT name $$;",
+            "CREATE OR REPLACE PROCEDURE users.archive(name TEXT = 'files.zip') \
+             LANGUAGE sql AS $$ SELECT name $$;",
+            "CREATE FUNCTION users.archive() RETURNS TEXT LANGUAGE sql \
+             SET application_name = 'orders.export' AS $$ SELECT 'done' $$;",
+            "CREATE FUNCTION users.archive() RETURNS TEXT LANGUAGE sql RETURN 'orders.csv';",
+        ] {
+            passes(sql);
+        }
+        for sql in [
+            "CREATE FUNCTION users.order_count() RETURNS BIGINT \
+             AS $$ SELECT count(*) FROM orders.orders $$ LANGUAGE sql;",
+            "CREATE FUNCTION users.order_count(status TEXT DEFAULT 'open') RETURNS BIGINT \
+             LANGUAGE sql AS U&'SELECT count(*) FROM orders.orders';",
+            "DO $$ BEGIN DELETE FROM orders.orders; END $$ LANGUAGE plpgsql;",
+            "DO LANGUAGE 'plpgsql' $$ BEGIN DELETE FROM orders.orders; END $$;",
+        ] {
+            fails(sql, "`orders` is the orders module's schema");
+        }
     }
 
     /// A function whose body is in SQL's own form, `BEGIN ATOMIC … END`,
