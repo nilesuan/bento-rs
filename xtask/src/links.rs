@@ -45,16 +45,31 @@ pub struct Markdown {
     pub text: String,
 }
 
-/// Checks the links of the Markdown files under `root`. Returns one message
-/// per problem; each names the file, the line and the link, and says how to
-/// fix it. A file that it cannot read is one more problem, and the others
-/// are still reported.
+/// Checks the links of the Markdown files under `root`, against the files
+/// of its repository, which may hold it in a folder. Returns one message
+/// per problem; each names the file, from the repository's root, the line
+/// and the link, and says how to fix it. A file that it cannot read is one
+/// more problem, and the others are still reported.
 pub fn check(root: &Path) -> Vec<String> {
     let mut found = Vec::new();
-    let files = files(root, &mut found);
+    // The workspace may be in a folder of its repository, as `cargo xtask
+    // affected` allows. GitHub reads a link from the repository's root, so
+    // the check names its files from there, and reads the workspace's own
+    // Markdown files.
+    let (top, prefix) = match (
+        crate::affected::git(root, &["rev-parse", "--show-cdup"]),
+        crate::affected::git(root, &["rev-parse", "--show-prefix"]),
+    ) {
+        (Ok(up), Ok(prefix)) => (root.join(up.trim_end()), prefix.trim_end().to_owned()),
+        _ => (root.to_path_buf(), String::new()),
+    };
+    let files = files(&top, &mut found);
     let mut markdown = Vec::new();
-    for path in files.iter().filter(|path| is_markdown(path)) {
-        let full = root.join(path);
+    for path in files
+        .iter()
+        .filter(|path| path.starts_with(&prefix) && is_markdown(path))
+    {
+        let full = top.join(path);
         match fs::read_to_string(&full) {
             Ok(text) => markdown.push(Markdown {
                 path: path.clone(),
@@ -191,7 +206,13 @@ impl Repository<'_> {
             Some((path, anchor)) => (path, Some(anchor)),
             None => (target, None),
         };
-        let path = decoded(path.split_once('?').map_or(path, |(path, _)| path));
+        // A query asks for another view of the file, such as its source,
+        // `?plain=1`, whose anchors are its lines.
+        let (path, query) = match path.split_once('?') {
+            Some((path, _)) => (path, true),
+            None => (path, false),
+        };
+        let path = decoded(path);
         let folder = folder(from);
         let start = if folder.is_empty() {
             format!("from the root, where {from} is")
@@ -218,7 +239,7 @@ impl Repository<'_> {
             ));
         }
         let anchor = decoded(anchor?);
-        if anchor.is_empty() || !is_markdown(&named) || !self.files.contains(&named) {
+        if anchor.is_empty() || query || !is_markdown(&named) || !self.files.contains(&named) {
             return None;
         }
         // A file that could not be read is a problem of its own.
@@ -421,11 +442,18 @@ fn definition(line: &str) -> Option<String> {
         return None;
     }
     let rest = label.get(at + 1..)?.strip_prefix(':')?.trim_start();
-    let target = match rest.strip_prefix('<') {
-        Some(inside) => inside.split_once('>')?.0,
-        None => rest.split_whitespace().next()?,
+    let (target, after) = match rest.strip_prefix('<') {
+        Some(inside) => inside.split_once('>')?,
+        None => match rest.find(char::is_whitespace).unwrap_or(rest.len()) {
+            0 => return None,
+            end => rest.split_at(end),
+        },
     };
-    Some(unescaped(target))
+    // A title may follow, after white space. Other text makes the line
+    // text, as a citation, `[1]: RFC 6749`, is.
+    let title = after.trim_start();
+    let titled = title.len() < after.len() && title.starts_with(['"', '\'', '(']);
+    (title.is_empty() || titled).then(|| unescaped(target))
 }
 
 /// `text` with each fenced code block, its fences included, made spaces,
@@ -1189,6 +1217,45 @@ See [the guide][guide] and the note.[^1]
             found.starts_with("README.md:3: `docs/gone.md` names docs/gone.md"),
             "{found}"
         );
+
+        // Text after the target that is no title makes the line text, as
+        // a citation is: GitHub shows it as it is, and links nothing.
+        let citations = "\
+See the grant [1] and the guide [2].
+
+[1]: RFC 6749, section 4.4
+[2]: docs/gone.md 'The guide'
+";
+        let found = one(checked(&[("README.md", citations)], &[]));
+        assert!(
+            found.starts_with("README.md:4: `docs/gone.md` names docs/gone.md"),
+            "{found}"
+        );
+    }
+
+    #[test]
+    fn a_link_with_a_query_needs_only_the_file() {
+        // `?plain=1` shows the file's source, whose anchors are its lines.
+        let source = "# Read me\n\n[Line 3](README.md?plain=1#L3)\n";
+        assert_eq!(checked(&[("README.md", source)], &[]), Vec::<String>::new());
+
+        let gone = one(checked(
+            &[("README.md", "[Line 3](docs/gone.md?plain=1#L3)\n")],
+            &[],
+        ));
+        assert!(
+            gone.starts_with("README.md:1: `docs/gone.md?plain=1#L3` names docs/gone.md"),
+            "{gone}"
+        );
+    }
+
+    #[test]
+    fn a_link_must_match_the_case_of_its_file_and_its_anchor() {
+        let readme = "# Read me\n\n[x](readme.md), [y](#Read-Me)\n";
+        let found = checked(&[("README.md", readme)], &[]);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(found[0].contains("`readme.md` names readme.md, which is not in the repository"));
+        assert!(found[1].contains("`#Read-Me` names the anchor #Read-Me"));
     }
 
     #[test]
@@ -1284,6 +1351,35 @@ See [the guide][guide] and the note.[^1]
         assert!(
             removed[0].starts_with("README.md:3: `docs/guide.md#guide` names docs/guide.md, which is not in the repository"),
             "{removed:#?}"
+        );
+    }
+
+    #[test]
+    fn a_workspace_in_a_folder_of_its_repository_links_to_the_rest_of_it() {
+        let fixture = crate::Fixture::new();
+        fixture.write("README.md", "# Monorepo\n");
+        fixture.write("web/README.md", "# Web\n\n[The API](../api/README.md)\n");
+        fixture.write(
+            "api/README.md",
+            "# API\n\n[The web](../web/README.md#web), [from the top](/web/README.md) and \
+             [gone](../gone.md)\n",
+        );
+        let output = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&fixture.0)
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "{output:?}");
+
+        // As GitHub reads them: from the repository's root, and only the
+        // workspace's own files.
+        let found = check(&fixture.0.join("api"));
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(
+            found[0].starts_with(
+                "api/README.md:3: `../gone.md` names gone.md, which is not in the repository"
+            ),
+            "{found:#?}"
         );
     }
 }
