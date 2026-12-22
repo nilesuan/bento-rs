@@ -1479,6 +1479,16 @@ jobs:
                 "run: echo\n        with: [a, &lint {uses: actions/checkout@v7.0.1}]",
                 7,
             ),
+            // A bracket or a brace alone, where `&lint` marks the mapping on
+            // the line below, as libyaml and go-yaml read it.
+            (
+                "run: echo\n        with: [&lint\n          {uses: actions/checkout@v7.0.1}]",
+                7,
+            ),
+            (
+                "run: echo\n        with: {? &lint\n          {uses: actions/checkout@v7.0.1} : x}",
+                7,
+            ),
             // A key, or what follows a value in quotes, that YAML may read
             // as flow style.
             ("run: echo\n        a, &lint b: c", 7),
@@ -1486,11 +1496,20 @@ jobs:
                 "run: echo\n        name: \"Lint\", &lint {uses: actions/checkout@v7.0.1}",
                 7,
             ),
+            // A plain value that holds any other character of flow style,
+            // which a line of a flow collection may hold.
+            ("run: echo\n        name: Lint] &lint", 7),
+            ("run: echo\n        name: Lint} &lint", 7),
+            ("run: echo\n        name: Lint:x &lint", 7),
             // A value that YAML may read as more than a scalar: an item, an
             // explicit key, or an alias with more after it.
             ("run: echo\n        with: - &lint", 7),
             ("run: echo\n        with: ? &lint", 7),
             ("run: echo\n        with: *inputs &lint", 7),
+            // A value that starts with a character that YAML reserves, or
+            // with `|` or `>` but no block scalar's header.
+            ("run: echo\n        with: @inputs &lint", 7),
+            ("run: echo\n        with: |x &lint", 7),
         ] {
             let workflow = format!(
                 "jobs:\n  lint:\n    steps:\n      - &lint\n        run: echo\n      - {text}\n      \
@@ -1557,6 +1576,40 @@ jobs:
                 "{workflow}"
             );
         }
+    }
+
+    /// What no `uses:` names is left to review (ADR 0075, ADR 0081): the
+    /// images that a job's `container:` and `services:` start, and those
+    /// that a script starts; what a step's local action runs, after a
+    /// checkout of another repository too; and the steps of a composite
+    /// action, whose file is not a workflow.
+    #[test]
+    fn what_the_check_leaves_to_review_passes() {
+        let workflow = "\
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: node:22
+    services:
+      cache:
+        image: redis:7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: octo-org/other
+          persist-credentials: false
+      - uses: ./.github/actions/build
+      - run: docker run --rm alpine:3.20 true
+";
+        assert_eq!(problems(PATH, workflow), Vec::<String>::new());
+
+        let fixture = crate::Fixture::new();
+        fixture.write(".github/workflows/ci.yml", workflow);
+        fixture.write(
+            ".github/actions/build/action.yml",
+            "runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@v7.0.1\n",
+        );
+        assert_eq!(check(&fixture.0), Vec::<String>::new());
     }
 
     #[test]
