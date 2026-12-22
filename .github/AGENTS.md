@@ -4,7 +4,7 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 
 | File | When it runs | What it does |
 | --- | --- | --- |
-| `workflows/commit.yml` | On each push to a branch other than `main`, and from `ci.yml` | Checks, without services, what `cargo xtask affected` says the branch can affect since it left `main`: format, lint, tests, migrations, dependencies (with the root's `deny.toml`), workflows, code patterns (with the root's `sgconfig.yml`) and docs |
+| `workflows/commit.yml` | On each push to a branch other than `main`, and from `ci.yml` | Checks, without services, what `cargo xtask affected` says the branch can affect since it left `main`: format, lint, tests, proofs, migrations, dependencies (with the root's `deny.toml`), workflows, code patterns (with the root's `sgconfig.yml`) and docs |
 | `workflows/secrets.yml` | As `commit.yml` | Scans every commit of the history for secrets, with Betterleaks, in runs that no push stops |
 | `workflows/pull-request.yml` | On each pull request, and from `ci.yml` | Runs what the change calls for: its integration tests, with only their services, the minimum Rust version, the image's build and scan, and five minutes of fuzzing; and REST compatibility, where oasdiff fails a break of the base's `server/openapi.json` that `server/openapi-breaking.md` does not declare ([ADR 0090](../docs/adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)) |
 | `workflows/ci.yml` | On each push to `main`, and from Run workflow | Calls the three above, on everything ([ADR 0045](../docs/adr/0045-test-in-tiers.md)) |

@@ -587,6 +587,7 @@ mod tests {
         let metadata: Metadata = serde_json::from_str(
             r#"{
                 "workspace_root": "/work",
+                "target_directory": "/work/target",
                 "packages": [
                     {"name": "app", "manifest_path": "/work/app/Cargo.toml", "dependencies": [
                         {"name": "lib", "kind": null},
