@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-06
+- Amended by [0078](0078-describe-the-rest-api-with-a-generated-openapi-document.md): the REST API is described by an OpenAPI document generated from the code, committed as `server/openapi.json`, whose diff shows each REST change in review, and a deprecated route shows there as `deprecated: true` beside its `Deprecation` header
 
 ## Context
 
