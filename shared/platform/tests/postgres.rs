@@ -3,10 +3,11 @@
 //! binary form of a prepared query and in the text form of the simple query
 //! protocol, in any session time zone. About `migrate`: a process that waits
 //! for its turn to migrate lets the process that migrates build an index
-//! concurrently, and one whose migration fails leaves no lock held; and one
+//! concurrently, and one whose migration fails leaves no lock held; one
 //! whose session sets `lock_timeout` or `statement_timeout` gives up once
-//! the smaller has passed, naming the session that holds the lock. Ignored
-//! by default, like the contracts' Postgres runs.
+//! the smaller has passed, naming the session that holds the lock; and the
+//! runbook's query names only a session that holds it. Ignored by default,
+//! like the contracts' Postgres runs.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -585,5 +586,80 @@ mod postgres {
                 "{settings:?}: {error}"
             );
         }
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn rb_01s_query_names_the_session_that_holds_the_migration_lock_and_no_other(
+        pool: PgPool,
+    ) {
+        // RB-01 step 3, as the runbook gives it.
+        let runbook = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/product/runbook.md"
+        ))
+        .expect("the runbook can be read");
+        let query = runbook
+            .split('`')
+            .find(|code| code.starts_with("SELECT a.pid") && code.contains("pg_locks"))
+            .expect("RB-01 gives the query that names the process a migration waits for");
+        assert_eq!(
+            (i64::from(CLASSID) << 32) | i64::from(OBJID),
+            MIGRATION_LOCK
+        );
+
+        // One session holds the lock. Another holds the lock on the two
+        // `int4` keys that `pg_locks` shows in the same columns, which
+        // blocks no one that migrates; a third waits for the lock within a
+        // statement, as sqlx would.
+        let mut holder = pool.acquire().await.unwrap();
+        hold_migration_lock(&mut holder).await;
+        let mut lookalike = pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock($1, $2)")
+            .bind(CLASSID)
+            .bind(OBJID)
+            .execute(&mut *lookalike)
+            .await
+            .unwrap();
+        let mut waiter = pool.acquire().await.unwrap();
+        let waiter_pid = pid(&mut waiter).await;
+        let mut operator = pool.acquire().await.unwrap();
+
+        let waiting = sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(MIGRATION_LOCK)
+            .execute(&mut *waiter);
+        let asking = async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE pid = $1 AND NOT granted)",
+            )
+            .bind(waiter_pid)
+            .fetch_one(&mut *operator)
+            .await
+            .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let named: Vec<i32> = sqlx::query(sqlx::AssertSqlSafe(query))
+                .fetch_all(&mut *operator)
+                .await
+                .expect("RB-01's query runs")
+                .iter()
+                .map(|row| row.get("pid"))
+                .collect();
+            // The holder is done: the waiter takes its turn.
+            sqlx::query("SELECT pg_advisory_unlock_all()")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            named
+        };
+        let (waited, named) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(waiting, asking)
+        })
+        .await
+        .expect("the waiter takes the lock once it is free");
+        waited.unwrap();
+
+        assert_eq!(named, [pid(&mut holder).await], "{query}");
     }
 }
