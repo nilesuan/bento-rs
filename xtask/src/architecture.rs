@@ -207,8 +207,8 @@ fn rule(role: &Role) -> &'static str {
 /// a crate vouches for what it brings. A crate that meets that condition
 /// joins the list in the pull request that needs it; one on
 /// [`FRAMEWORK_CRATES`] never does. getrandom and uuid read the operating
-/// system's generator and clock, as std can, with no service, setting or
-/// runtime behind them: the domains make UUIDv7 IDs (ADR 0028), which read
+/// system's generator and clock, which reaches no service and needs no
+/// setting or runtime: the domains make UUIDv7 IDs (ADR 0028), which read
 /// both, and uuid's `v7` brings getrandom anyway.
 pub const INNER_CRATES: &[(&str, &str)] = &[
     (
