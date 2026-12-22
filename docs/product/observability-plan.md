@@ -61,6 +61,7 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | INFO | `an account was made for a new user of …` | `user_id`, `issuer` | [provider.rs] |
 | WARN | `refused a new user of the identity provider, whose token does not say whether their address is confirmed: …` | `issuer` | [provider.rs] |
 | INFO | `too many attempts: refused` | `flow` | [attempts.rs][identity attempts] |
+| INFO | `too many requests: refused`, past a limit on requests, once `APP_RATE_LIMIT_*` set one ([ADR 0084](../adr/0084-limit-requests-to-every-route.md)) | `bucket`: `default`, or the route that counts apart, such as `POST /api/v1/files`; never the caller | [rate_limits.rs] |
 | INFO | `change recorded`: a copy of each record of a change to who may do what, once it is saved | `change.id`, `actor.kind`, `actor.id`, `action`, `resource`, `related`, `principal.id` | [audit.rs] |
 | WARN | `could not fetch the identity provider's keys; …` | `url`, `reason` | [oidc.rs] |
 | WARN | `the identity provider published no keys; …` | `url` | [oidc.rs] |
@@ -235,6 +236,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [worker.rs]: ../../server/src/worker.rs
 [health.rs]: ../../server/src/health.rs
 [attempts.rs]: ../../server/src/attempts.rs
+[rate_limits.rs]: ../../server/src/rate_limits.rs
 [app.rs]: ../../server/src/app.rs
 [auth.rs]: ../../server/src/auth.rs
 [main.rs]: ../../server/src/main.rs
