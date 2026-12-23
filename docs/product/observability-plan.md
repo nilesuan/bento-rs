@@ -52,7 +52,7 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 
 | Level | Message | Fields | Source |
 |---|---|---|---|
-| ERROR | `internal error` | `error`, `details` (the cause's full `Debug`) | [error.rs] |
+| ERROR | `internal error` | `error` (the cause), `details` (the error's `Debug`: its kind, code and message, and each cause's message, never a cause's `Debug`) | [error.rs] |
 | WARN | `the request failed` (a 5xx) | `status`, `latency_ms` | [observability.rs] |
 | WARN | `readiness check failed` | `error`: a database, or a worker that has not reached its queue yet or could not the last time it tried | [health.rs] |
 | WARN | `liveness check failed` (`bento work`) | `problem`: the worker that has stopped or is stuck | [health.rs] |
@@ -69,16 +69,16 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | ERROR | `a notification was given up on; its reason is in last_error` | `notification`, `attempts` | [deliver_due.rs] |
 | INFO | `told to stop: the rest of the batch is given back, due at once` | `given_back` | [deliver_due.rs] |
 | ERROR | `an outbox row cannot be read; it is marked failed` | `notification`, `error` (the field) | [outbox][outbox.rs] |
-| ERROR | `delivering notifications failed` | `error` (an internal error's cause, else the error), `details` (the error's full `Debug`) | [worker.rs] |
+| ERROR | `delivering notifications failed` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [worker.rs] |
 | INFO | `email (not sent: MAIL_TRANSPORT=log)` | `to`, `subject`; never exported | [senders.rs] |
 | WARN | `no email is sent (MAIL_TRANSPORT=log): …`, once at each start that uses it | none | [main.rs] |
 | WARN | `the job failed; it will be tried again` | `error`, `retry_at` | [finish_job.rs] |
 | ERROR | `the job died; an admin can retry it` | after a try, `error` (an internal error's cause, else the error) and `details` (the text admins read, with its code and causes); at claim time, `error` (the reason), `job.id` and `job.kind` | [finish_job.rs], [claim_jobs.rs] |
-| ERROR | `could not keep a dead job; …` | `error` (an internal error's cause, else the error), `details` (the error's full `Debug`), `job.id` | [claim_jobs.rs] |
+| ERROR | `could not keep a dead job; …` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message), `job.id` | [claim_jobs.rs] |
 | WARN | `this release does not know the job's kind, and leaves it for one that does. …`, the first time a worker passes the job over | `job.id`, `job.kind`, `due_at` | [claim_jobs.rs] |
 | WARN | `could not pass over a job of a kind this release does not know; …` | `error`, `job.id`, `job.kind` | [claim_jobs.rs] |
-| ERROR | `claiming jobs failed` | `error` (an internal error's cause, else the error), `details` (the error's full `Debug`) | [jobs.rs] |
-| ERROR | `ending the try failed; …` | `error` (an internal error's cause, else the error), `details` (the error's full `Debug`) | [jobs.rs] |
+| ERROR | `claiming jobs failed` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |
+| ERROR | `ending the try failed; …` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |
 | ERROR | `a message on the job queue holds no job; …` | `message.id` | [sqs.rs], [rabbitmq.rs] |
 | WARN | `the channel to RabbitMQ closed; opening another` | `queue` | [rabbitmq.rs] |
 | WARN | `RabbitMQ handed out a job before its time: …` | `early_ms` | [rabbitmq.rs] |
@@ -89,10 +89,15 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | INFO | `user deleted; their data is being erased` | `user.id`, `by` | [delete_user.rs] |
 | WARN | `could not delete the account of a user being erased; …` | `user.id`, `error` | [erase_user_data.rs] |
 | WARN | `could not erase a deleted user's data in a module; …` | `user.id`, `module`, `error` | [erase_user_data.rs] |
+| WARN | `could not erase part of what identity kept about a deleted user; …`, for each step of identity's that failed, such as `listing their tokens as revoked` while the list refuses its script | `user.id`, `step`, `error` | [identity erase_user.rs] |
 | INFO | `a deleted user's data is erased in every module`, at each pass; after the first, `…; a last pass erases what is still being written` | `user.id`; after the first pass, `last_pass_at` | [erase_user_data.rs] |
+| INFO | `a last pass of a deleted user's erasure is queued, though a step failed; …`, on the first pass's first try | `user.id`, `last_pass_at` | [erase_user_data.rs] |
+| WARN | `could not queue the last pass of a deleted user's erasure; …`, on the first pass's first try, when a step failed too | `user.id`, `error` | [erase_user_data.rs] |
 | INFO | `deleted rows kept past their retention period`, when a sweep deleted any | how many, for each table: `identity.refresh_tokens`, `identity.one_time_tokens`, `identity.client_secrets`, `notifications.notifications`, `jobs.dead_jobs` | [retention.rs] |
-| ERROR | `deleting rows past their retention period failed` | `module`, `error` (an internal error's cause, else the error), `details` (the error's full `Debug`) | [retention.rs] |
+| ERROR | `deleting rows past their retention period failed` | `module`, `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [retention.rs] |
 | WARN | `the cache failed; …`, until INFO `the cache answers again` | `cache` (its variable), `error` | [cache.rs] |
+| WARN | `the identity module's cache server may evict keys when it runs out of memory, …`, once as `serve` and `work` start, when the server names a `maxmemory-policy` other than `noeviction` | `policy` | [modules.rs] |
+| WARN | `the eviction policy of the identity module's cache server could not be read: …`, once as `serve` and `work` start, when the server refuses `CONFIG`, as ElastiCache and MemoryDB do, or does not answer | none | [modules.rs] |
 | WARN | `the feature's rollout cannot be read, …` | `feature`, `error` | [flags.rs] |
 | INFO | `feature rollout set` | `feature`, `everyone`, `percent`, `users` (a count), `by` | [update_feature.rs] |
 | WARN | `slow statement: …` (sqlx, 1 second or more) | `summary`, `db.statement`, `elapsed_secs`, `slow_threshold` and others | sqlx defaults |
@@ -139,10 +144,10 @@ The [settings](../guides/observability.md#settings) are checked at startup by [c
 | Email bodies, with their links | No | Email types leave the body out of `Debug`, and since #32 the `log` transport logs `to` and `subject` only. The AWS SDK, which would log each email sent through SES at `TRACE`, records nothing past `DEBUG` (#78) |
 | Connection strings and keys | No | `Endpoint`, `BuiltinAuthConfig`, `MailTransport`, `MailApiConfig`, `EmailApiSettings` and `SentryConfig` redact them in `Debug`. A bad OTLP header, `SENTRY_DSN` or `JOBS_RABBITMQ_URL` is reported by name only |
 | User ids | Yes | `url.path` (`/api/v1/users/{id}`); `user_id` and `by` in two `INFO` events, `actor.id` and `principal.id` in `change recorded`, and `user.id` and `by` in the erasure's events; not the query filters (`ownerId`, `customerId`). Sentry gets event fields, not span fields |
-| Email addresses | Rarely | `to` with `MAIL_TRANSPORT=log`; error `details`. `bento grant-role` prints its address to stdout |
+| Email addresses | Rarely | `to` with `MAIL_TRANSPORT=log`; in error `details`, a cause's message that quotes an input, and before #206, a database error's detail. `bento grant-role` prints its address to stdout |
 | The caller's address and headers | No | Not recorded; Sentry's `send_default_pii` is off |
 | File names and contents; job payloads | No | Names travel in the query string. Payloads stay in the queue and `jobs.dead_jobs`; a `job.invalid_payload` error can quote a value. The AWS SDK, which would log the jobs on SQS at `TRACE`, records nothing past `DEBUG` (#78) |
-| Error details | Yes | `details` is the cause's full `Debug`; a Postgres constraint error can quote row values |
+| Error details | Yes | `details` is the error's `Debug`: its kind, code and message, and each cause's message, never a cause's `Debug`, so not Postgres's detail, which quotes the row in a constraint error (#206). A message that quotes an input stays, such as Postgres's `invalid input syntax for type uuid: "…"` ([KI-18](known-issues.md)) |
 | SQL | Slow statements | `db.statement`, with placeholders, without bound values |
 | A caller's `baggage` | Stored with jobs | While traces are exported, unless `OTEL_PROPAGATORS=tracecontext` |
 | The host's name | In Sentry | `server_name` |
@@ -260,3 +265,4 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [retention.rs]: ../../server/src/retention.rs
 [delete_user.rs]: ../../modules/users/application/src/delete_user.rs
 [erase_user_data.rs]: ../../modules/users/application/src/erase_user_data.rs
+[identity erase_user.rs]: ../../modules/identity/application/src/erase_user.rs

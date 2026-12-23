@@ -5,9 +5,10 @@ name: Pull request
 # their services alone; the build on the minimum Rust version, when it
 # changes a manifest, the lockfile or the toolchain; the Docker image, for
 # those, for the Dockerfile or .dockerignore, and for the scan's settings,
-# grype.yaml; and five minutes of fuzzing, when it changes a package or
-# .clusterfuzzlite/, and not only agents' instructions. A push to main runs
-# all of them, on everything (ci.yml). ADRs 0045 and 0062.
+# grype.yaml; five minutes of fuzzing, when it changes a package or
+# .clusterfuzzlite/, and not only agents' instructions; and whether it
+# breaks a REST client, always. A push to main runs all of them, on
+# everything (ci.yml). ADRs 0045, 0062 and 0090.
 on:
   pull_request:
   workflow_call:
@@ -147,7 +148,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The `rust-version` of Cargo.toml, exactly (ADR 0023). A minor version
+      # The `rust-version` of Cargo.toml, exactly (ADR 0079). A minor version
       # alone, such as `1.94`, would install its newest patch release.
       - id: msrv
         run: |
@@ -239,10 +240,11 @@ jobs:
   # The parsers of what clients send, fed random input for five minutes,
   # shared by the targets (ADR 0062). ClusterFuzzLite builds each crate's
   # fuzz/ targets with AddressSanitizer, from .clusterfuzzlite/, and runs
-  # them in code-change mode: from the corpus that the nightly run keeps
+  # them all in code-change mode: from the corpus that the nightly run keeps
   # (fuzz.yml), to the first crash, whose input becomes an artifact. On a
   # pull request, it runs when a package or .clusterfuzzlite/ changes, and
-  # not only agents' instructions.
+  # not only agents' instructions. Its listing of the artifacts ends at the
+  # last page (ADR 0095).
   fuzzing:
     name: Fuzzing
     needs: changes
@@ -265,18 +267,149 @@ jobs:
       LANGUAGE: rust
       SANITIZER: address
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Ends ClusterFuzzLite's listing of the repository's artifacts at its
+      # last page, before each step runs the image's own entrypoint: why, in
+      # fuzz.yml, which holds the same script.
+      STOP_AT_THE_LAST_PAGE: |
+        import os
+        import sys
+
+        path = "/opt/oss-fuzz/infra/cifuzz/filestore/github_actions/github_api.py"
+        loop = "    for item in response_json[items_key]:\n"
+        with open(path) as file:
+            code = file.read()
+        if code.count(loop) != 1:
+            sys.exit(
+                f"{path} is not the code that STOP_AT_THE_LAST_PAGE patches: check "
+                "whether its _get_items still asks for pages past the last (ADR 0095), "
+                "then update or drop STOP_AT_THE_LAST_PAGE"
+            )
+        with open(path, "w") as file:
+            file.write(code.replace(loop, "    if not response_json[items_key]:\n      break\n" + loop))
+        print(f"{path}: the listing of artifacts ends at its last page (ADR 0095)", flush=True)
+        os.execvp("python3", ["python3", sys.argv[1]])
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - name: Build the fuzz targets
         uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-build-fuzzers:v1@sha256:c71f997e0399ad3cb205bcfbb112751cb3fba588567c3dceccc68fd697d6c2da
+        with:
+          # The image's own entrypoint, after STOP_AT_THE_LAST_PAGE.
+          entrypoint: python3
+          args: >-
+            -c "import os; exec(os.environ['STOP_AT_THE_LAST_PAGE'])"
+            /opt/oss-fuzz/infra/cifuzz/build_fuzzers_entrypoint.py
         env:
           BAD_BUILD_CHECK: 'true'
+          # Keep every target, without looking for the coverage report that
+          # would say which ones the change can reach: no run here makes one,
+          # so ClusterFuzzLite kept them all anyway, after listing every
+          # artifact of the repository to look for it (ADR 0095).
+          KEEP_UNAFFECTED_FUZZ_TARGETS: 'true'
       - name: Run the fuzz targets
         uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-run-fuzzers:v1@sha256:431e9064aaa4681bdb85d8cb940646fddde0aa562d8a174f060c3b3cede5885b
+        with:
+          # The image's own entrypoint, after STOP_AT_THE_LAST_PAGE.
+          entrypoint: python3
+          args: >-
+            -c "import os; exec(os.environ['STOP_AT_THE_LAST_PAGE'])"
+            /opt/oss-fuzz/infra/cifuzz/run_fuzzers_entrypoint.py
         env:
           FUZZ_SECONDS: '300'
           MODE: code-change
           GIT_STORE_BRANCH: main
           GIT_STORE_BRANCH_COVERAGE: gh-pages
+
+  # Whether the change breaks a REST client (ADR 0037): oasdiff compares the
+  # base's server/openapi.json with the change's, and fails on a breaking
+  # change, of oasdiff's level ERR, that server/openapi-breaking.md does not
+  # declare (ADRs 0078 and 0090). A pull request is compared with the base
+  # it merges into, the first parent of its merge commit; a push to main,
+  # from ci.yml, with the commit before the push; never a branch with its
+  # own previous commit, which would let a break made in an earlier commit
+  # pass. It passes when the base has no document. It needs no build, so it
+  # waits for no other job, and runs whatever changed.
+  rest-compatibility:
+    name: REST compatibility
+    runs-on: ubuntu-latest
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Every branch and its history: the commit before a push to main,
+          # and, started by hand, where the branch left the default branch.
+          fetch-depth: 0
+          persist-credentials: false
+      # oasdiff's release, checked against the SHA-256 that the release's
+      # checksums.txt gives for it (ADR 0030); not oasdiff-action, whose
+      # image is built from a tag, and which uploads the documents unless
+      # told not to. Dependabot does not read it: move both by hand.
+      - name: Install oasdiff
+        env:
+          VERSION: 1.46.0
+          SHA256: f426537c8798109d096d2b72e63b02bfcc1de03f3b732c215032b872f76b39c9
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --output "$RUNNER_TEMP/oasdiff.tar.gz" \
+            "https://github.com/oasdiff/oasdiff/releases/download/v$VERSION/oasdiff_${VERSION}_linux_amd64.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/oasdiff.tar.gz" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/oasdiff"
+          tar -xzf "$RUNNER_TEMP/oasdiff.tar.gz" -C "$RUNNER_TEMP/oasdiff" oasdiff
+          echo "$RUNNER_TEMP/oasdiff" >> "$GITHUB_PATH"
+      - name: Compare the REST API with the base's
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          case "$EVENT" in
+            pull_request)
+              base=HEAD^1
+              ;;
+            push)
+              # The push that creates the branch, as a repository made from
+              # this template does, has nothing before it.
+              if ! [[ "$BEFORE" =~ [^0] ]]; then
+                echo "This push created the branch: no document before it."
+                exit 0
+              fi
+              base=$BEFORE
+              ;;
+            *)
+              # Started by hand: a branch is compared with where it left the
+              # default branch; the default branch or a tag has no change.
+              if [ "$GITHUB_REF_TYPE" != branch ] || [ "$GITHUB_REF_NAME" = "$DEFAULT_BRANCH" ]; then
+                echo "Started by hand on $GITHUB_REF_NAME: no change to compare."
+                exit 0
+              fi
+              base=$(git merge-base "origin/$DEFAULT_BRANCH" HEAD)
+              ;;
+          esac
+          # A base the clone does not hold, after a rewrite, fails.
+          if ! git rev-parse --verify --quiet "$base^{commit}" > /dev/null; then
+            echo "::error::The base, $base, is not in the clone."
+            exit 1
+          fi
+          if ! git cat-file -e "$base:server/openapi.json" 2> /dev/null; then
+            echo "The base, $(git rev-parse --short "$base"), has no server/openapi.json: nothing to compare."
+            exit 0
+          fi
+          git show "$base:server/openapi.json" > "$RUNNER_TEMP/base.json"
+          # From a folder that the change does not hold: oasdiff reads its
+          # settings from a .oasdiff.* or oasdiff.* file in the folder it
+          # runs in, and one could hide every path from it. No document here
+          # refers to another file or address.
+          # server/openapi-levels.txt raises the levels that ADR 0037 calls
+          # breaking and oasdiff does not: an optional property taken out of
+          # a response, as every field that may be null is described, and a
+          # request's parameter or property taken out without deprecation,
+          # which a client may still send.
+          cd "$RUNNER_TEMP"
+          oasdiff breaking base.json "$GITHUB_WORKSPACE/server/openapi.json" \
+            --fail-on ERR \
+            --severity-levels "$GITHUB_WORKSPACE/server/openapi-levels.txt" \
+            --err-ignore "$GITHUB_WORKSPACE/server/openapi-breaking.md" \
+            --allow-external-refs=false

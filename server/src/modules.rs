@@ -12,12 +12,12 @@ use features_application::FeaturesUseCases;
 use features_domain::{ChangeLog as FeatureChangeLog, FeatureCatalog, FeatureStore};
 use features_infrastructure::{InMemoryFeatureStore, PgFeatureStore};
 use files_application::FilesUseCases;
-use files_domain::{BlobStore, FileRepository};
+use files_domain::{BlobStore, ChangeLog as FileChangeLog, FileRepository};
 use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepository};
 use identity_application::{
     AttemptLimits, EraseUserIdentity, IdentityPorts, IdentityStores, IdentityUseCases,
     MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, ProviderPorts, ProviderSettings,
-    ServiceAccountDirectoryService, SessionSettings,
+    ServiceAccountDirectoryService, SessionSettings, TokenRevocationService,
 };
 use identity_domain::{
     AttemptLimiter, ChangeLog as IdentityChangeLog, ClientSecretRepository, CredentialRepository,
@@ -41,10 +41,10 @@ use notifications_contracts::Notifier;
 use notifications_domain::{EmailSender, NotificationRepository};
 use notifications_infrastructure::{InMemoryNotificationRepository, PgNotificationRepository};
 use orders_application::OrdersUseCases;
-use orders_domain::{CustomerDirectory, OrderRepository};
+use orders_domain::{ChangeLog as OrderChangeLog, CustomerDirectory, OrderRepository};
 use orders_infrastructure::{CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository};
 use platform::{
-    cache::{Cache, MemoryCache, RedisCache},
+    cache::{Cache, MemoryCache, RedisCache, Unchecked},
     config::{AttemptLimitsConfig, AuthConfig, Config},
     database::Database,
     resources::Resources,
@@ -61,6 +61,7 @@ use crate::{
         access::UsersAndServiceAccounts,
         identity::{AccessPrincipalGrants, NotificationsEmailOutbox, UsersAccounts},
         orders::UsersCustomerDirectory,
+        users::IdentityUserSessions,
     },
     jobs::{Handlers, TracedJobs},
 };
@@ -379,8 +380,10 @@ struct Adapters {
     users: Arc<dyn UserRepository>,
     user_changes: Arc<dyn UserChangeLog>,
     orders: Arc<dyn OrderRepository>,
+    order_changes: Arc<dyn OrderChangeLog>,
     orders_cache: Arc<dyn Cache>,
     files: Arc<dyn FileRepository>,
+    file_changes: Arc<dyn FileChangeLog>,
     blobs: Arc<dyn BlobStore>,
     features: Arc<dyn FeatureStore>,
     feature_changes: Arc<dyn FeatureChangeLog>,
@@ -429,6 +432,8 @@ impl Modules {
         let access = PgAccessStore::new(database("access")?);
         let features = PgFeatureStore::new(database("features")?);
         let users = PgUserRepository::new(database("users")?);
+        let orders = PgOrderRepository::new(database("orders")?);
+        let files = PgFileRepository::new(database("files")?);
         let dead_jobs = PgDeadJobRepository::new(database("jobs")?);
         let identity = database("identity")?;
         let identity_cache = resources.module("identity")?.cache_server;
@@ -436,9 +441,11 @@ impl Modules {
         let adapters = Adapters {
             users: Arc::new(users.clone()),
             user_changes: Arc::new(users),
-            orders: Arc::new(PgOrderRepository::new(database("orders")?)),
+            orders: Arc::new(orders.clone()),
+            order_changes: Arc::new(orders),
             orders_cache: resources.module("orders")?.cache,
-            files: Arc::new(PgFileRepository::new(database("files")?)),
+            files: Arc::new(files.clone()),
+            file_changes: Arc::new(files),
             blobs,
             features: Arc::new(features.clone()),
             feature_changes: Arc::new(features),
@@ -459,7 +466,7 @@ impl Modules {
             identity_changes: Arc::new(service_accounts.clone()),
             client_secrets: Arc::new(service_accounts),
             attempts: attempt_limiter(identity_cache.clone()),
-            revoked_tokens: revoked_tokens(identity_cache, &*clock).await,
+            revoked_tokens: revoked_tokens(identity_cache, &*clock),
             job_queue,
             dead_jobs: Arc::new(dead_jobs.clone()),
             job_changes: Arc::new(dead_jobs),
@@ -502,17 +509,20 @@ impl Modules {
         .await
     }
 
-    /// In-memory wiring with a caller-owned order repository for seeded tests.
+    /// In-memory wiring with a caller-owned order repository for seeded
+    /// tests. It keeps the records of the orders cancelled by someone other
+    /// than their customer too, as the module's change log.
     pub async fn in_memory_with_orders(
         settings: &Settings,
         email: Arc<dyn EmailSender>,
         blobs: Arc<dyn BlobStore>,
         clock: Arc<dyn Clock>,
-        orders: Arc<dyn OrderRepository>,
+        orders: Arc<InMemoryOrderRepository>,
     ) -> anyhow::Result<Self> {
         let access = InMemoryAccessStore::default();
         let features = InMemoryFeatureStore::default();
         let users = InMemoryUserRepository::default();
+        let files = InMemoryFileRepository::default();
         let dead_jobs = InMemoryDeadJobRepository::default();
         let service_accounts = InMemoryServiceAccountStore::default();
         let credentials = InMemoryCredentialRepository::default();
@@ -520,9 +530,11 @@ impl Modules {
         let adapters = Adapters {
             users: Arc::new(users.clone()),
             user_changes: Arc::new(users),
-            orders,
+            orders: orders.clone(),
+            order_changes: orders,
             orders_cache: Arc::new(MemoryCache::default()),
-            files: Arc::new(InMemoryFileRepository::default()),
+            files: Arc::new(files.clone()),
+            file_changes: Arc::new(files),
             blobs,
             features: Arc::new(features.clone()),
             feature_changes: Arc::new(features),
@@ -660,11 +672,18 @@ impl Modules {
         let flags: Arc<dyn FeatureFlags> = features.flags.clone();
 
         // users: deleting one queues a job that erases their data in every
-        // module, through the erasers collected below.
+        // module, through the erasers collected below, and ends their
+        // sessions at once, through a bridge to the identity module, which
+        // lists them as its eraser does (ADR 0074).
+        let token_revocation = Arc::new(TokenRevocationService::new(
+            adapters.revoked_tokens.clone(),
+            settings.request_timeout,
+        ));
         let users = UsersUseCases::new(
             authorizer.clone(),
             adapters.users,
             adapters.user_changes,
+            Arc::new(IdentityUserSessions::new(token_revocation)),
             queue.clone(),
             clock.clone(),
         );
@@ -681,6 +700,7 @@ impl Modules {
             authorizer.clone(),
             flags,
             adapters.orders,
+            adapters.order_changes,
             customers,
             clock.clone(),
         );
@@ -690,6 +710,7 @@ impl Modules {
         let files = FilesUseCases::new(
             authorizer.clone(),
             adapters.files,
+            adapters.file_changes,
             adapters.blobs,
             queue,
             clock.clone(),
@@ -788,8 +809,9 @@ impl Modules {
 
         // A deleted user's data is erased by every module that holds some,
         // in this order: identity first, so that their tokens stop before
-        // the rest is erased (ADR 0042). Adding a module that keeps data
-        // about users: add its user_eraser() here.
+        // the rest is erased, even where the deletion could not stop them
+        // (ADR 0042, ADR 0074). Adding a module that keeps data about
+        // users: add its user_eraser() here.
         let erasers: UserErasers = vec![
             ("identity", identity_eraser),
             ("access", access_grants),
@@ -820,6 +842,8 @@ impl Modules {
             ("features", features.change_records()),
             ("users", users.change_records()),
             ("jobs", jobs.change_records()),
+            ("orders", orders.change_records()),
+            ("files", files.change_records()),
         ];
         changes.extend(
             identity
@@ -846,12 +870,10 @@ impl Modules {
 
 /// The list of revoked access tokens (ADR 0026): on the identity module's
 /// cache server, which every instance shares, or in this process's memory
-/// when there is none, which begins as the process starts. Warns when the
-/// server may evict entries, which would let revoked tokens back in.
-async fn revoked_tokens(
-    cache_server: Option<RedisCache>,
-    clock: &dyn Clock,
-) -> Arc<dyn RevokedTokens> {
+/// when there is none, which begins as the process starts. Whether that
+/// server may evict the list's entries, [`check_eviction_policy`] asks, and
+/// whether it runs the list's script, [`check_revocation_script`].
+fn revoked_tokens(cache_server: Option<RedisCache>, clock: &dyn Clock) -> Arc<dyn RevokedTokens> {
     let Some(server) = cache_server else {
         tracing::info!(
             "revoked access tokens are kept in this process: with more than one instance, \
@@ -859,8 +881,24 @@ async fn revoked_tokens(
         );
         return Arc::new(InMemoryRevokedTokens::starting_at(clock.now()));
     };
+    Arc::new(RedisRevokedTokens::new(server))
+}
+
+/// Warns when the identity module's cache server may evict an entry of the
+/// list of revoked access tokens (ADR 0026), which would let the token it
+/// refuses back in until it expires: when the server says that its
+/// `maxmemory-policy` is not `noeviction`, and when it does not say, as
+/// ElastiCache and MemoryDB, which refuse `CONFIG`, do not. Without a
+/// cache server, the list is in this process's memory, and nothing is
+/// asked. `serve` and `work`, which use the list, call it once as they
+/// start; the other commands send the server no `CONFIG`. Neither warning
+/// names the server's URL, which may hold a password.
+pub async fn check_eviction_policy(cache_server: Option<&RedisCache>) {
+    let Some(server) = cache_server else {
+        return;
+    };
     match server.eviction_policy().await.as_deref() {
-        None | Some("noeviction") => {}
+        Some("noeviction") => {}
         Some(policy) => tracing::warn!(
             policy,
             "the identity module's cache server may evict keys when it runs out of memory, \
@@ -868,8 +906,51 @@ async fn revoked_tokens(
              set maxmemory-policy to noeviction, or give the module a server of its own \
              (IDENTITY_CACHE_URL)"
         ),
+        None => tracing::warn!(
+            "the eviction policy of the identity module's cache server could not be read: it \
+             refused CONFIG, as ElastiCache and MemoryDB do, or did not answer. A server that \
+             evicts keys when it runs out of memory lets a revoked access token whose entry it \
+             evicts work again until it expires: set maxmemory-policy to noeviction, and check \
+             it where the server is configured, such as its parameter group, or give the \
+             module a server of its own (IDENTITY_CACHE_URL)"
+        ),
     }
-    Arc::new(RedisRevokedTokens::new(server))
+}
+
+/// Runs the script of the list of revoked access tokens on the identity
+/// module's cache server, through [`RedisRevokedTokens::check`], on one key
+/// of each kind that the list writes, `identity:revoked:session:<id>` and
+/// `identity:revoked:principal:<id>`, each for a fresh id that no token
+/// carries and for a second (ADR 0074). A server that refuses it on either,
+/// as one whose ACL does not allow `EVAL`, or `PTTL` and `SET` on that kind
+/// of key, does, would fail each sign-out, password reset, reuse of a
+/// refresh token, revocation of a client secret, deletion of a user or of a
+/// service account, and erasure until it is changed, and the tokens they
+/// revoke would keep working: `serve` and `work`, which use the list, call
+/// it once as they start, and stop on the error it returns, which names the
+/// variable that set the server's URL, never the URL, and what the server
+/// answered. It checks nothing else: not `MGET`, which reads the list, nor
+/// `GET` and `SET` on `identity:revoked:began`, which the list ran before it
+/// had a script. A server that does not answer is no refusal: it warns, and
+/// the command starts. Without a cache server, the list is in this
+/// process's memory, and nothing is run.
+pub async fn check_revocation_script(cache_server: Option<&RedisCache>) -> Result<(), Unchecked> {
+    let Some(server) = cache_server else {
+        return Ok(());
+    };
+    match RedisRevokedTokens::new(server.clone()).check().await {
+        Err(Unchecked::NoAnswer { cache, error }) => {
+            tracing::warn!(
+                cache = %cache,
+                error,
+                "the identity module's cache server did not answer as this process started, so \
+                 whether it runs the script that lists revoked access tokens was not checked: \
+                 each sign-out and deletion of a user fails while it does not answer"
+            );
+            Ok(())
+        }
+        outcome => outcome,
+    }
 }
 
 /// Every module, by name, with its migrations, in the order they run.

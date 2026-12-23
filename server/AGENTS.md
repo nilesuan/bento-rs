@@ -10,7 +10,8 @@ src/modules.rs         which adapter implements each port (Modules::postgres, Mo
                        and the modules' UserErasers, in the order a deleted user's data is erased (erasers in wire),
                        and the ChangeSources of the audit module's one list of changes (changes in wire)
 src/bridges/           one module's port, answered with another module's contract
-src/app.rs             HTTP router, middleware
+src/app.rs             HTTP router, middleware, and GET /api/openapi.json
+src/openapi.rs         the REST API's OpenAPI document, from every module's routes (ADR 0078)
 src/graphiql.rs        GraphiQL's page, at GET /graphql only with APP_GRAPHIQL=true, and its Content Security Policy
 src/graphiql.html      the page: React, React DOM and GraphiQL by exact version and integrity hash (ADR 0076)
 src/health.rs          the health probes, for serve and for work (APP_HEALTH_PORT), and the Heartbeat of the job and notification workers
@@ -23,10 +24,13 @@ src/jobs.rs            the Worker that runs every module's background jobs, and 
 src/worker.rs          background delivery of queued notifications
 src/retention.rs       the Sweeper: every hour, runs each module's use case that deletes what it keeps past its retention period
 schema.graphql         GraphQL schema snapshot (generated, committed)
+openapi.json           the REST API's OpenAPI document (generated, committed)
 built-ins.json         the built-in roles and policies, and their revision, BUILT_INS_REVISION (generated, committed)
 tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
 tests/commands.rs      serve and work stop at start where they cannot store files, reach a service they use, or find the SES region they send with; the other commands still run;
+                       serve and work warn once at start when the identity module's cache server may evict keys or does not say, and stop when it refuses
+                       the revocation script; the others neither ask it nor run the script;
                        serve stops at once with APP_GRAPHIQL=true but not APP_GRAPHQL_INTROSPECTION;
                        processes that migrate at once take turns
 tests/mail_transport.rs  each start that uses MAIL_TRANSPORT=log warns, once, that no email is sent, and each but migrate
@@ -42,6 +46,7 @@ tests/support/         what the tests that run the binary share: a database of t
 | Run only the background workers (jobs, email, the sweep of old rows) | `cargo run -p server -- work` |
 | Give a user a role (the first admin) | `cargo run -p server -- grant-role ada@example.com admin` |
 | Repair access after a lockout | `cargo run -p server -- attach-policy admin AdministratorAccess`, or `detach-policy <role> <policy>` |
+| Update `openapi.json`, once a REST route or wire type changes | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi` |
 | Update `built-ins.json`, once `BUILT_INS_REVISION` is raised | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api built_ins` |
 | Read the emails the server sent | <http://localhost:8025> (Mailpit, started by `docker compose up -d`) |
 | See the traces, metrics and logs | `docker compose --profile observability up -d`, run the server with `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`, then open Grafana at <http://localhost:3001> |
@@ -55,15 +60,16 @@ tests/support/         what the tests that run the binary share: a database of t
 - **Every module that records changes has its `change_records()` in `changes`**, the audit module's `ChangeSources`, so that its records are in admins' one list ([ADR 0047](../docs/adr/0047-one-list-of-every-modules-changes.md)). A module with a list of its own names what that list asks in its records' `own_list()`, so that a deny of it holds in the one list too. `tests/api/changes.rs` reads that list: add the module's records to it.
 - **An adapter that configuration chooses** is built in `main.rs`, from a setting in `platform::config` ([shared/AGENTS.md](../shared/AGENTS.md)).
 - **`serve` and `work` check at start what they cannot work without**, such as writing in `FILES_LOCAL_DIR` (`check_file_storage`), and stop with an error that says how to fix it, rather than fail at each request. The one-off commands (`migrate`, `grant-role` and the policy commands) also run in a read-only container without a volume: never make them check, create or write what they do not use, and keep constructors such as `LocalBlobStore::new` from touching it.
-- **A command reaches, as it starts, only the services it uses**, so that access can be repaired, and jobs run, through an outage of the rest. `serve` checks tokens and queues jobs: it reaches the identity provider and RabbitMQ as it starts, and does not start without them. `work` reaches RabbitMQ, not the provider. Both send email, `serve` only while it runs the workers (`APP_RUN_WORKERS`): with `MAIL_TRANSPORT=ses`, they read the AWS settings as they start, which may reach the instance's metadata. `grant-role` and the policy commands reach none of these. `Command::checks_tokens`, `Command::uses_job_queue` and `Command::sends_email` in `main.rs` say which; an adapter that reaches its service when it is made has a constructor that does not, for the others (`OidcTokens::new`, `RabbitJobQueue::new`, `SesEmailSender::lazy`). A new command says what it uses, and a new adapter that reaches a service as it is made gets such a constructor.
+- **A command reaches, as it starts, only the services it uses**, so that access can be repaired, and jobs run, through an outage of the rest. `serve` checks tokens and queues jobs: it reaches the identity provider and RabbitMQ as it starts, and does not start without them. `work` reaches RabbitMQ, not the provider. Both send email, `serve` only while it runs the workers (`APP_RUN_WORKERS`): with `MAIL_TRANSPORT=ses`, they read the AWS settings as they start, which may reach the instance's metadata. Both use the list of revoked tokens, and ask the identity module's cache server, once, whether it may evict the list's entries (`CONFIG GET maxmemory-policy`). `grant-role` and the policy commands reach none of these. `Command::checks_tokens`, `Command::uses_job_queue`, `Command::sends_email` and `Command::uses_revoked_tokens` in `main.rs` say which; an adapter that reaches its service when it is made has a constructor that does not, for the others (`OidcTokens::new`, `RabbitJobQueue::new`, `SesEmailSender::lazy`). A new command says what it uses, and a new adapter that reaches a service as it is made gets such a constructor.
 - **The job and notification worker loops** each hold `Heartbeat::running()`'s guard, and beat each time round, within the bound its heartbeat was made with: liveness fails otherwise. The retention sweeper has no heartbeat. A change that makes a round take longer moves that bound with it ([ADR 0044](../docs/adr/0044-drain-probe-workers-and-name-the-commit.md)).
 - **End-to-end tests** run the whole application with in-memory adapters:
   - start with `TestApp::in_memory()`;
   - then use `sign_up`, `admin`, `grant`, `get_as`, `post_as`, `graphql_as`, `run_jobs` and `emails`;
-  - `advance(by)` moves the app's clock on, and `sweep()` deletes what is past its retention period, as the `Sweeper` does;
+  - `advance(by)` moves the app's clock on, `now()` reads it, and `sweep()` deletes what is past its retention period, as the `Sweeper` does;
   - GraphiQL and introspection are off, as in a deployment that sets neither: `TestApp::with_graphql(graphiql, introspection)` turns them on.
 
   A new route or GraphQL field gets a test there, for REST and for GraphQL.
 - **GraphiQL's page loads only the files it names by exact version and `integrity` hash**, which `POLICY`, in `src/graphiql.rs`, names too, with the hash of the page's own script. A change to the page, a version or a hash changes both, as [ADR 0076](../docs/adr/0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md) says; `tests/api/graphiql.rs` checks that they agree.
 - **`schema.graphql`** is rewritten by `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` when the GraphQL schema changes. Never edit it by hand.
+- **Every REST route is in the OpenAPI document** ([ADR 0078](../docs/adr/0078-describe-the-rest-api-with-a-generated-openapi-document.md)). A module's `router` returns an `OpenApiRouter`, and registers each route with `.routes(routes!(handler, …))`, from the handler's `#[utoipa::path]`, never with `.route(…)`, which serves a route the document lacks; its wire types derive `ToSchema`, its query structs `IntoParams`. `openapi()` builds the document from the routers that `App::router` serves, with `web::ApiConventions`. `openapi.json` is rewritten by `UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi`; never edit it by hand. `tests/api/openapi.rs` sends every operation, and counts the paths, operations and paged lists: change `PATHS`, `OPERATIONS` and `LISTS` with a route.
 - **`BUILT_INS_REVISION`** (`src/modules.rs`) goes up by one in any pull request that changes a built-in role or policy, in any module: an older build leaves what a later revision wrote ([ADR 0040](../docs/adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)). The test `built_ins` refuses built-ins that changed under the same revision, and then writes `built-ins.json` with `UPDATE_SNAPSHOTS=1`. Never edit that file by hand.
