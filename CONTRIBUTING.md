@@ -33,7 +33,7 @@ cargo xtask copy-dependencies ../my-change
 
 It then compiles only the workspace's own crates: its first `cargo build` takes 50 seconds with the copy, instead of 173 on 4 cores. A second project made from the template can take them the same way.
 
-Copy before you build anything there, `cargo xtask` included, and from a checkout whose tests are built too, which need more dependencies. The command refuses a checkout where something is compiled, since the two builds may not fit together: run `cargo clean` in it first.
+Copy before you build anything there, `cargo xtask` included, and from a checkout whose tests are built too, which need more dependencies. The command refuses a checkout where something is compiled, since the two builds may not fit together: run `cargo clean` in it first. If a dependency misses a file there, `cargo clean -p <crate>` has Cargo compile it again.
 
 Never let two checkouts build in one folder, as `CARGO_TARGET_DIR`, or a `target-dir` or `build-dir` in Cargo's configuration, can make them. Cargo then takes what it compiled of one's code for the other's, and a test passes on code that it never read ([ADR 0114](docs/adr/0114-give-each-checkout-its-own-build-folder.md)).
 
