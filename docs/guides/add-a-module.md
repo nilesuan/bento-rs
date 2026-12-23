@@ -10,7 +10,7 @@ First settle, in its issue, [what to decide before you build](../decide-first.md
 cp -R modules/orders modules/billing
 ```
 
-In the copied `Cargo.toml` files, rename each package (`orders-domain` → `billing-domain`, and so on) and each internal dependency (`orders-domain.workspace = true` → `billing-domain.workspace = true`). In the Rust code, rename the crate paths (`orders_domain` → `billing_domain`), the types, routes and GraphQL names, the `path` and `tag` of each `#[utoipa::path]` in `api/src/rest.rs`, and what `domain/src/authorization.rs` declares: the module name in `MODULE_ACCESS`, the actions (`orders:GetOrder` → `billing:GetInvoice`), the resource type (`order` → `invoice`), the condition keys, and the built-in policies in `domain/policies/` (`OrdersSelfService` → `BillingSelfService`). Then replace the example's behaviour with yours.
+In the copied `Cargo.toml` files, rename each package (`orders-domain` → `billing-domain`, and so on) and each internal dependency (`orders-domain.workspace = true` → `billing-domain.workspace = true`). In the Rust code, rename the crate paths (`orders_domain` → `billing_domain`), the types, routes and GraphQL names, the `path` and `tag` of each `#[utoipa::path]` in `api/src/rest.rs`, the error codes in `domain/src/error.rs` (`orders.not_found` → `billing.not_found`), and what `domain/src/authorization.rs` declares: the module name in `MODULE_ACCESS`, the actions (`orders:GetOrder` → `billing:GetInvoice`), the resource type (`order` → `invoice`), the condition keys, and the built-in policies in `domain/policies/` (`OrdersSelfService` → `BillingSelfService`). Then replace the example's behaviour with yours.
 
 The copy brings `orders:Reorder` and the use case behind it. If billing has no feature to release:
 
@@ -103,7 +103,7 @@ Admins may do everything already, through `AdministratorAccess`. Everyone else m
     {
       "Sid": "YourOwnInvoices",
       "Effect": "Allow",
-      "Action": ["billing:GetInvoice", "billing:ListInvoices"],
+      "Action": ["billing:GetInvoice", "billing:ListInvoices", "billing:CancelInvoice"],
       "Resource": "urn:bento::billing:invoice/*",
       "Condition": {
         "StringEquals": { "billing:CustomerId": "${principal:Id}" }
@@ -145,7 +145,7 @@ When an admin deletes a user (`DELETE /api/v1/users/{id}`), a `users:EraseUserDa
 Admins read, in one list, who did what to whom. A use case that succeeds leaves a record there, kept for good, in two cases:
 
 - **It changes something that only admins may change until a policy says otherwise**, or who may do what: each time, whoever the caller is ([ADR 0049](../adr/0049-record-every-admin-action.md), [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). `UpdateFeature` does, in the features module.
-- **It changes a user's data, and policies let users do that to their own**: only when someone else does it ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)). `CancelOrder` does, and the copy brings it.
+- **It changes a user's data in any other way**: only when someone else does it ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)). `CancelOrder` does, and the copy brings it.
 
 If billing has a use case of either kind:
 
@@ -153,11 +153,11 @@ If billing has a use case of either kind:
 
   ```sh
   sed 's/orders/billing/g' modules/orders/infrastructure/migrations/*_create_changes.sql \
-    > "modules/billing/infrastructure/migrations/$(date -u +%Y%m%d%H%M%S)_create_changes.sql"
+    > "$(cargo xtask new-migration billing create_changes)"
   ```
 
   Then correct its comments, which tell of cancelled orders. In `infrastructure/tests/postgres.rs`, `platform::testing::changes_refuse_edits(&pool, "billing.changes")` checks the trigger.
-- **Make the record in the use case**: the caller, the action and the resource as it named them to the authorizer, the time from its `Clock`, and, where it is about someone, their id as its principal, such as the user whose data it is. A resource that the change creates goes by its own URN, not by its collection's, which is what the use case asked on (`billing:invoice/*`):
+- **Make the record in the use case**: the caller, the action and the resource as it named them to the authorizer, the time from its `Clock`, and, where it is about someone, their id as its principal, such as the user whose data it is. A resource that the change creates goes by its own URN, not by its collection's, which is what the use case asked on (`urn:bento::billing:invoice/*`):
 
   ```rust
   let customer = invoice.customer_id().as_uuid();
@@ -208,7 +208,8 @@ DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace 
 
 Then update what describes the modules:
 
-- [architecture.md](../architecture.md): its tables of [modules](../architecture.md#modules), of [actions, condition keys and built-in policies](../architecture.md#what-they-may-do) and of [what each module erases](../architecture.md#erasing-a-user), and the [HTTP surface](../architecture.md#http-surface);
-- the root's `AGENTS.md`: "What this is" and "Where things are";
-- `docs/product/privacy.md`: the [data inventory](../product/privacy.md#data-inventory), for what billing keeps about users and what it records;
+- [architecture.md](../architecture.md): its tables of [modules](../architecture.md#modules), of [actions, condition keys and built-in policies](../architecture.md#what-they-may-do), of [bridges](../architecture.md#talking-to-another-module), if billing has one, and of [what each module erases](../architecture.md#erasing-a-user), and the [HTTP surface](../architecture.md#http-surface);
+- `README.md`: its diagram, its list and its count of modules;
+- the root's `AGENTS.md`: "What this is" and "Where things are". Keep it short, and run `cargo xtask architecture` again, which holds it and each folder's, together, to 32,768 bytes;
+- `docs/product/`, if your project keeps it: the [data inventory](../product/privacy.md#data-inventory), for what billing keeps about users and what it records, the [data model](../product/data-model.md), the [API contract](../product/api-contract.md), the [C4 views](../product/c4.md) and the [threat model](../product/threat-model.md);
 - `CHANGELOG.md`: an entry in its Unreleased section.
