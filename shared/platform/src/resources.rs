@@ -33,9 +33,14 @@ pub struct ModuleResources {
 /// Every module's database and cache, as [`Config::modules`] says. There
 /// is one pool for each distinct database URL and one connection for each
 /// distinct cache URL, however many modules use it, so by default every
-/// module shares one pool of the central database.
+/// module shares one pool of the central database. What must not share the
+/// cache's connection asks for one apart:
+/// [`cache_server_apart`](Self::cache_server_apart).
 pub struct Resources {
     modules: BTreeMap<String, ModuleResources>,
+    /// The writer of each module's cache server, for the modules that have
+    /// one.
+    cache_servers: BTreeMap<String, Endpoint>,
     /// Each distinct pool, with the variable that first named its URL.
     pools: Vec<(String, PgPool)>,
     /// Each distinct cache connection, likewise.
@@ -80,6 +85,7 @@ impl Resources {
             caches: HashMap::new(),
             resources: Self {
                 modules: BTreeMap::new(),
+                cache_servers: BTreeMap::new(),
                 pools: Vec::new(),
                 caches: Vec::new(),
             },
@@ -100,6 +106,10 @@ impl Resources {
                     );
                     let server =
                         RedisCache::new(&endpoints.writer.variable, writer.clone(), writer);
+                    connections
+                        .resources
+                        .cache_servers
+                        .insert(name.clone(), endpoints.writer.clone());
                     (
                         Arc::new(Namespaced::new(Arc::new(redis), name)),
                         Some(server),
@@ -124,6 +134,33 @@ impl Resources {
             .get(name)
             .cloned()
             .ok_or_else(|| ResourceError::UnknownModule(name.to_owned()))
+    }
+
+    /// The cache server of the module called `name`, on its writer alone,
+    /// as [`ModuleResources::cache_server`] is, but over a connection of its
+    /// own, made on first use, and with a [`RedisCache::PAUSE`] of its own.
+    /// Each call makes another. `None` without a cache server.
+    ///
+    /// For what may send the server far more commands than the modules do,
+    /// such as the counts of requests: on the connection they share, a
+    /// module's commands would wait behind all of those, and one of those
+    /// that got no answer in time would fail the module's commands too, for
+    /// a pause.
+    pub fn cache_server_apart(&self, name: &str) -> Result<Option<RedisCache>, ResourceError> {
+        if !self.modules.contains_key(name) {
+            return Err(ResourceError::UnknownModule(name.to_owned()));
+        }
+        self.cache_servers
+            .get(name)
+            .map(|writer| {
+                let connection = cache_connection(writer)?;
+                Ok(RedisCache::new(
+                    &writer.variable,
+                    connection.clone(),
+                    connection,
+                ))
+            })
+            .transpose()
     }
 
     /// Checks that every database answers, writers and readers, each
@@ -181,17 +218,21 @@ impl Connections {
         if let Some(connection) = self.caches.get(&endpoint.url) {
             return Ok(connection.clone());
         }
-        let connection =
-            cache::redis_connection(&endpoint.url).map_err(|err| ResourceError::InvalidUrl {
-                variable: endpoint.variable.clone(),
-                cause: err.into(),
-            })?;
+        let connection = cache_connection(endpoint)?;
         self.caches.insert(endpoint.url.clone(), connection.clone());
         self.resources
             .caches
             .push((endpoint.variable.clone(), connection.clone()));
         Ok(connection)
     }
+}
+
+/// A new connection to the cache server at `endpoint`, made on first use.
+fn cache_connection(endpoint: &Endpoint) -> Result<ConnectionManager, ResourceError> {
+    cache::redis_connection(&endpoint.url).map_err(|err| ResourceError::InvalidUrl {
+        variable: endpoint.variable.clone(),
+        cause: err.into(),
+    })
 }
 
 fn unavailable(variable: &str, err: impl StdError + Send + Sync + 'static) -> ResourceError {
@@ -263,6 +304,46 @@ mod tests {
         );
         let cache_server = |module| resources.module(module).unwrap().cache_server;
         assert!(cache_server("orders").is_some() && cache_server("files").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_cache_server_apart_shares_neither_a_connection_nor_a_pause() {
+        // Nothing listens on port 1.
+        let resources = resources(&[
+            ("DATABASE_URL", "postgres://central/app"),
+            ("CACHE_URL", "redis://127.0.0.1:1"),
+        ])
+        .unwrap();
+        let ping = async |server: &RedisCache| {
+            let failure = server
+                .command::<String>(redis::cmd("PING"))
+                .await
+                .expect_err("nothing answers");
+            let cause = failure.source().expect("an internal error has a cause");
+            cause.to_string()
+        };
+        let apart = || resources.cache_server_apart("orders").unwrap().unwrap();
+        let (one, other) = (apart(), apart());
+
+        // What fails apart pauses only itself.
+        assert!(ping(&one).await.contains("CACHE_URL failed"));
+        assert!(ping(&one).await.contains("is paused after a failure"));
+        let shared = resources.module("orders").unwrap().cache_server.unwrap();
+        assert!(ping(&shared).await.contains("CACHE_URL failed"));
+        assert!(ping(&other).await.contains("CACHE_URL failed"));
+
+        assert_eq!(variables(&resources.caches), ["CACHE_URL"], "not kept here");
+        assert!(matches!(
+            resources.cache_server_apart("billing"),
+            Err(ResourceError::UnknownModule(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn without_a_cache_server_there_is_none_apart() {
+        let resources = resources(&[("DATABASE_URL", "postgres://central/app")]).unwrap();
+
+        assert!(resources.cache_server_apart("orders").unwrap().is_none());
     }
 
     #[tokio::test]

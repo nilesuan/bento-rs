@@ -1245,6 +1245,9 @@ mod attempts {
         in_memory() => InMemoryAttemptLimiter::default();
 
         #[tokio::test]
+        in_memory_with_a_most() => InMemoryAttemptLimiter::holding_at_most(1_000);
+
+        #[tokio::test]
         #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
         redis() => redis();
     }

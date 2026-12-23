@@ -13,8 +13,8 @@ use axum::{
 use files_infrastructure::InMemoryBlobStore;
 use http_body_util::BodyExt;
 use identity_application::{AttemptLimits, ProviderSettings};
-use identity_domain::{AttemptKeys, AttemptLimiter};
-use identity_infrastructure::{InMemoryAttemptLimiter, testing::FakeProvider};
+use identity_domain::AttemptKeys;
+use identity_infrastructure::testing::FakeProvider;
 use kernel::{Actor, Clock, NewJob, SystemClock, TimeDelta, Timestamp};
 use notifications_domain::Email;
 use notifications_infrastructure::InMemoryMailbox;
@@ -23,8 +23,8 @@ use orders_infrastructure::InMemoryOrderRepository;
 use platform::config::RequestLimitsConfig;
 use serde_json::{Value, json};
 use server::{
-    App, Authentication, ClientIp, Health, Modules, RequestLimits, RouteLimit, Settings, Sweeper,
-    Swept, Worker,
+    App, Authentication, ClientIp, Health, Modules, RequestCounters, RequestLimits, RouteLimit,
+    Settings, Sweeper, Swept, Worker,
 };
 use tokio::sync::watch;
 use tower::ServiceExt;
@@ -241,12 +241,7 @@ impl TestApp {
     /// (`APP_RATE_LIMIT_*`), counted in memory, besides the routes' own
     /// that `server::route_limits` declares, and `routes`.
     pub async fn with_request_limits(limits: RequestLimitsConfig, routes: Vec<RouteLimit>) -> Self {
-        Self::with_request_limits_counted_by(
-            limits,
-            routes,
-            Arc::new(InMemoryAttemptLimiter::default()),
-        )
-        .await
+        Self::with_request_limits_counted_by(limits, routes, RequestCounters::in_memory()).await
     }
 
     /// The app, with `provider` keeping the accounts, and the limits on
@@ -256,12 +251,9 @@ impl TestApp {
         provider: &FakeProvider,
         limits: RequestLimitsConfig,
     ) -> Self {
-        let request_limits = RequestLimits::new(
-            &limits,
-            AttemptKeys::random(),
-            Arc::new(InMemoryAttemptLimiter::default()),
-        )
-        .expect("valid limits");
+        let request_limits =
+            RequestLimits::new(&limits, AttemptKeys::random(), RequestCounters::in_memory())
+                .expect("valid limits");
         let http = Http {
             request_limits: Some(request_limits),
             ..Http::default()
@@ -270,19 +262,19 @@ impl TestApp {
         Self::build(&settings, http).await
     }
 
-    /// The same as [`Self::with_request_limits`], counted by `limiter`,
+    /// The same as [`Self::with_request_limits`], counted by `counters`,
     /// which another app may share, as instances share a cache server.
     pub async fn with_request_limits_counted_by(
         limits: RequestLimitsConfig,
         routes: Vec<RouteLimit>,
-        limiter: Arc<dyn AttemptLimiter>,
+        counters: RequestCounters,
     ) -> Self {
         let settings = Settings::for_tests();
         let keys = settings
             .attempt_keys()
             .expect("the test settings keep the accounts")
             .clone();
-        let request_limits = RequestLimits::new(&limits, keys, limiter)
+        let request_limits = RequestLimits::new(&limits, keys, counters)
             .and_then(|limits| limits.with_routes(server::route_limits()))
             .and_then(|limits| limits.with_routes(routes))
             .expect("valid limits");

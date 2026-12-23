@@ -39,8 +39,8 @@ pub use modules::{
 };
 pub use openapi::{OPENAPI_PATH, openapi, openapi_json};
 pub use rate_limits::{
-    DEFAULT_BUCKET, RequestLimits, RouteLimit, TOO_MANY_REQUESTS, check_request_script,
-    request_limiter,
+    DEFAULT_BUCKET, RequestCounters, RequestLimits, RouteLimit, TOO_MANY_REQUESTS,
+    check_request_script,
 };
 pub use retention::{SWEEP_INTERVAL, Sweeper, Swept};
 pub use serve::{ConnectionLimits, serve};

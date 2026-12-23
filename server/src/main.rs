@@ -42,10 +42,10 @@ use platform::{
     telemetry::{self, Service},
 };
 use server::{
-    App, ClientIp, ConnectionLimits, Health, Heartbeat, Modules, RequestLimits, Settings, Sweeper,
-    Worker, check_attempt_script, check_eviction_policy, check_request_script,
+    App, ClientIp, ConnectionLimits, Health, Heartbeat, Modules, RequestCounters, RequestLimits,
+    Settings, Sweeper, Worker, check_attempt_script, check_eviction_policy, check_request_script,
     check_revocation_script, deliver_notifications, migrations, module_names,
-    notification_heartbeat, request_limiter, route_limits,
+    notification_heartbeat, route_limits,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
@@ -519,29 +519,38 @@ async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyho
 /// Their keys are the attempts': derived from `AUTH_ATTEMPTS_KEY`, or from
 /// `AUTH_JWT_SECRET` while it is unset, which every instance shares. Behind
 /// an identity provider there is no such secret, so no two instances could
-/// share a count: each draws keys of its
-/// own and counts in its memory, whatever cache server is set, whose outage
-/// would fail every request counted there and which no provider's token
-/// needs. With a limit on, the server that keeps the counts runs the script
-/// that counts requests once, and one that refuses it is an error: every
-/// request counted would fail there.
+/// share a count: each draws keys of its own and counts in its memory,
+/// whatever cache server is set, whose outage would fail every request
+/// counted there and which no provider's token needs. With a limit on, the
+/// server that keeps the counts runs the script that counts requests once,
+/// and one that refuses it is an error: every request counted would fail
+/// there.
 async fn request_limits(config: &Config, resources: &Resources) -> anyhow::Result<RequestLimits> {
     let shared_keys = Settings::from_config(config)?.attempt_keys().cloned();
-    let cache_server = match &shared_keys {
-        Some(_) => resources.module("identity")?.cache_server,
-        None => None,
+    let cache_server = || match &shared_keys {
+        Some(_) => resources.cache_server_apart("identity"),
+        None => Ok(None),
+    };
+    // One for each kind of caller: see `RequestCounters`.
+    let cache_servers = cache_server()?.zip(cache_server()?);
+    let counters = match cache_servers.clone() {
+        Some((principals, addresses)) => {
+            RequestCounters::on_the_cache_server(principals, addresses)
+        }
+        None => RequestCounters::in_memory(),
     };
     let limits = RequestLimits::new(
         &config.http.request_limits,
         shared_keys.clone().unwrap_or_else(AttemptKeys::random),
-        request_limiter(cache_server.clone()),
+        counters,
     )?
     .with_routes(route_limits())?;
     if !limits.is_on() {
         return Ok(limits);
     }
 
-    check_request_script(cache_server.as_ref()).await.context(
+    let either = cache_servers.as_ref().map(|(_, addresses)| addresses);
+    check_request_script(either).await.context(
         "the identity module's cache server must run the script that counts requests: allow \
          EVAL, and GET, INCR, PTTL and PEXPIRE on server:requests:*, to the user that its URL \
          signs in as (docs/guides/run-the-image.md)",
@@ -553,7 +562,7 @@ async fn request_limits(config: &Config, resources: &Resources) -> anyhow::Resul
              and instances share no secret to count under: with more than one instance, each \
              counts its own"
         );
-    } else if cache_server.is_none() {
+    } else if cache_servers.is_none() {
         tracing::info!(
             "requests are counted in this process: with more than one instance, each counts its \
              own, so set CACHE_URL or IDENTITY_CACHE_URL"

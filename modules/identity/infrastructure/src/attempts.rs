@@ -43,6 +43,8 @@ struct Windows {
     open: HashMap<AttemptKey, Window>,
     /// How many keys there may be before the closed windows are dropped.
     prune_at: usize,
+    /// How many keys there may be at all, when there is a most.
+    most: Option<usize>,
 }
 
 impl Windows {
@@ -58,13 +60,19 @@ impl Windows {
     }
 
     /// Drops the closed windows once there are twice as many keys as after
-    /// the last time: a scan costs, spread over the attempts that grew the
-    /// map, a constant amount each.
+    /// the last time, or the most there may be: a scan costs, spread over
+    /// the attempts that grew the map, a constant amount each. So when more
+    /// than half of the most are open, the scan drops them all, or the next
+    /// one would come too soon.
     fn prune(&mut self, now: Instant) {
-        if self.open.len() < self.prune_at.max(Self::MIN_PRUNE) {
+        let most = self.most.unwrap_or(usize::MAX);
+        if self.open.len() < self.prune_at.max(Self::MIN_PRUNE).min(most) {
             return;
         }
         self.open.retain(|_, window| window.ends > now);
+        if self.open.len() > most / 2 {
+            self.open.clear();
+        }
         self.prune_at = self.open.len() * 2;
     }
 }
@@ -74,10 +82,31 @@ impl Windows {
 /// than one, a caller gets each limit once per instance.
 ///
 /// A restart forgets every count. Windows that have closed are forgotten
-/// as the map grows.
+/// as the map grows. By default, nothing else is, so the counts take as
+/// much memory as there are keys tried in a window; see
+/// [`holding_at_most`](Self::holding_at_most).
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryAttemptLimiter {
     windows: Arc<Mutex<Windows>>,
+}
+
+impl InMemoryAttemptLimiter {
+    /// The same, in a bounded amount of memory: it holds `most` counts, of
+    /// 65 to 130 bytes each, and no more than the last attempt adds to
+    /// them. When it is full, and more than half of its counts are of
+    /// windows still open, it forgets them all, and each key starts again.
+    ///
+    /// For counts that anyone can add at little cost, such as those of
+    /// requests by address. Whoever fills it has as many addresses, and may
+    /// try as often as all of them together anyway.
+    pub fn holding_at_most(most: usize) -> Self {
+        Self {
+            windows: Arc::new(Mutex::new(Windows {
+                most: Some(most),
+                ..Windows::default()
+            })),
+        }
+    }
 }
 
 #[async_trait]
@@ -406,5 +435,50 @@ end }}
         let windows = limiter.windows.lock().unwrap();
         assert_eq!(windows.open.len(), 1);
         assert_eq!(windows.prune_at, 0, "the next scan waits for 1024 keys");
+    }
+
+    #[tokio::test]
+    async fn a_store_with_a_most_never_holds_more_and_starts_again_when_full_of_open_windows() {
+        let limiter = InMemoryAttemptLimiter::holding_at_most(100);
+        let keys = AttemptKeys::derived_from(b"a secret");
+        let limit = |n: u128, window| AttemptLimit {
+            key: keys.principal(AttemptFlow::SignIn, Uuid::from_u128(n)),
+            limit: Limit {
+                max: NonZeroU32::MIN,
+                window,
+            },
+        };
+        let attempt = async |n, window| {
+            limiter
+                .attempt(AttemptFlow::SignIn, &[limit(n, window)])
+                .await
+                .unwrap()
+        };
+        let held = || limiter.windows.lock().unwrap().open.len();
+        let (brief, long) = (TimeDelta::milliseconds(1), TimeDelta::hours(1));
+
+        // Half of them open and half closed: the open ones stay.
+        for n in 0..50 {
+            attempt(n, long).await;
+        }
+        for n in 50..100 {
+            attempt(n, brief).await;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(attempt(100, long).await, Attempt::Allowed);
+        assert_eq!(held(), 51, "the closed windows made room");
+        assert!(matches!(attempt(0, long).await, Attempt::Refused { .. }));
+
+        // More than half of them open: they all go, and are counted anew.
+        for n in 101..150 {
+            attempt(n, long).await;
+        }
+        assert_eq!(held(), 100);
+        assert_eq!(attempt(0, long).await, Attempt::Allowed);
+        assert_eq!(held(), 1);
+        for n in 0..1000 {
+            attempt(n, long).await;
+            assert!(held() <= 100);
+        }
     }
 }

@@ -3,18 +3,18 @@
 //! and the `RateLimit` headers over REST, and the same status with a
 //! `TOO_MANY_REQUESTS` error that carries `retryAfter` over GraphQL. A
 //! signed-in caller counts by its id, an anonymous one, or one whose token
-//! is refused or gives no account, by its address; a route may count apart, and each limit of
-//! a route's own names a route there is; the probes, an unknown path and a
-//! method that a route does not take are never counted; and the limits on
-//! attempts (`attempts.rs`) count as before.
+//! is refused or gives no account, by its address; a route may count apart,
+//! and each limit of a route's own names a route there is; the probes, an
+//! unknown path and a method that a route does not take are never counted;
+//! and the limits on attempts (`attempts.rs`) count as before.
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use axum::http::{HeaderName, Method, StatusCode, header};
-use identity_infrastructure::{InMemoryAttemptLimiter, testing::FakeProvider};
+use identity_infrastructure::testing::FakeProvider;
 use platform::config::RequestLimitsConfig;
 use serde_json::{Value, json};
-use server::{OPENAPI_PATH, RouteLimit, TOO_MANY_REQUESTS, route_limits};
+use server::{OPENAPI_PATH, RequestCounters, RouteLimit, TOO_MANY_REQUESTS, route_limits};
 
 use crate::{
     openapi,
@@ -401,7 +401,7 @@ async fn a_caller_whose_good_token_gives_no_account_counts_against_its_address()
 
 #[tokio::test]
 async fn apps_that_share_a_store_share_one_count() {
-    let store = Arc::new(InMemoryAttemptLimiter::default());
+    let store = RequestCounters::in_memory();
     let one =
         TestApp::with_request_limits_counted_by(limits(0, 2), Vec::new(), store.clone()).await;
     let other = TestApp::with_request_limits_counted_by(limits(0, 2), Vec::new(), store).await;

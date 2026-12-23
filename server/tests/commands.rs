@@ -9,28 +9,30 @@
 //! which send email, refuse to start, while `serve` without them, and the
 //! other commands, which read none of those settings, still run. A pool of
 //! no connections is refused as every command starts, with an error rather
-//! than a panic. While `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each start
-//! but `migrate`'s warns so, once. With a cache server for the identity module, `serve` and
-//! `work`, which use its list of revoked tokens, warn once as they start
-//! when the server may evict keys, or does not say whether it does, as
-//! ElastiCache and MemoryDB, which refuse `CONFIG`, do not, and stop when
-//! it refuses the list's script, as a server whose ACL does not let its
-//! user run scripts does, or the script that counts attempts, as one whose
-//! ACL does not let its user reach the counts' keys does, naming the
-//! variable and never its password. Behind an identity provider, which
-//! keeps the accounts, or with every `AUTH_LIMIT_*` count at 0, nothing
-//! counts attempts, and they do not run that script; the other commands
-//! neither ask it nor run either script, and still run where it refuses
-//! both. GraphiQL without introspection stops `serve`,
-//! the one command that serves GraphQL, before it reaches anything, while
-//! `migrate` still runs. With a limit on requests set, `serve`, the one
-//! command that counts them, stops before its workers start when the window
-//! is out of range, and when that cache server refuses the script on the
-//! requests' keys, with every limit on attempts off too; `work`, `serve`
-//! without a limit, and `serve` behind an identity provider, which counts
-//! requests in its memory, do not run it there. Processes that migrate a database
-//! at once take turns: three `migrate` started together all succeed and
-//! leave no index invalid, and one that waits for its turn says so once.
+//! than a panic. While `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each
+//! start but `migrate`'s warns so, once. With a cache server for the
+//! identity module, `serve` and `work`, which use its list of revoked
+//! tokens, warn once as they start when the server may evict keys, or does
+//! not say whether it does, as ElastiCache and MemoryDB, which refuse
+//! `CONFIG`, do not, and stop when it refuses the list's script, as a server
+//! whose ACL does not let its user run scripts does, or the script that
+//! counts attempts, as one whose ACL does not let its user reach the counts'
+//! keys does, naming the variable and never its password. Behind an identity
+//! provider, which keeps the accounts, or with every `AUTH_LIMIT_*` count at
+//! 0, nothing counts attempts, and they do not run that script; the other
+//! commands neither ask it nor run either script, and still run where it
+//! refuses both. GraphiQL without introspection stops `serve`, the one
+//! command that serves GraphQL, before it reaches anything, while `migrate`
+//! still runs. With a limit on requests set, `serve`, the one command that
+//! counts them, stops before its workers start when the window is out of
+//! range, and when that cache server refuses the script on the requests'
+//! keys, with every limit on attempts off too; `work`, `serve` without a
+//! limit, and `serve` behind an identity provider, which counts requests in
+//! its memory, do not run it there. `serve` counts the requests of each kind
+//! of caller over a connection to that server that nothing else uses.
+//! Processes that migrate a database at once take turns: three `migrate`
+//! started together all succeed and leave no index invalid, and one that
+//! waits for its turn says so once.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -39,8 +41,11 @@
 
 #[path = "support/database.rs"]
 mod database;
+#[path = "support/http.rs"]
+mod http;
 
 use std::{
+    collections::BTreeSet,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
@@ -53,8 +58,12 @@ use std::{
 };
 
 use database::Database;
+use identity_domain::{AccessClaims, AccessTokens as _, Subject};
+use identity_infrastructure::JwtAccessTokens;
+use kernel::{TimeDelta, Timestamp};
 use platform::database::MIGRATION_LOCK;
 use sqlx::{Connection as _, PgConnection};
+use uuid::Uuid;
 
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
@@ -475,7 +484,17 @@ mod binary {
     /// then stops it with SIGTERM, and checks that it stops cleanly. It must
     /// listen for SIGTERM by the time it logs that. Returns the lines it
     /// logged until then, that one included.
-    fn runs_until_told_to_stop(mut command: Command, said: &str) -> Vec<String> {
+    fn runs_until_told_to_stop(command: Command, said: &str) -> Vec<String> {
+        runs_until_told_to_stop_after(command, said, || ())
+    }
+
+    /// As [`runs_until_told_to_stop`], but once it has logged that, `act`
+    /// runs before it is stopped.
+    fn runs_until_told_to_stop_after(
+        mut command: Command,
+        said: &str,
+        act: impl FnOnce(),
+    ) -> Vec<String> {
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -506,6 +525,7 @@ mod binary {
                 }
             }
         }
+        act();
         let killed = Command::new("kill")
             .args(["-TERM", &child.id().to_string()])
             .status()
@@ -692,14 +712,26 @@ mod binary {
     /// A cache server on this machine, for the identity module
     /// (`IDENTITY_CACHE_URL`). It answers `PING`, and `AUTH` whatever the
     /// password; `CONFIG` with its `maxmemory-policy`, or, without one, with
-    /// an error, as ElastiCache and MemoryDB do; `EVAL` as a script that
+    /// an error, as ElastiCache and MemoryDB do; `MGET` as a list of revoked
+    /// tokens that began long ago and holds none; `EVAL` as a script that
     /// returns 1 does, or with the error it is given, for every script or
     /// for those whose first key starts as it is told; and anything else
-    /// with an error, which the client ignores as it connects. It keeps the
-    /// name of each command it is sent.
+    /// with an error, which the client ignores as it connects. It keeps each
+    /// command it is sent.
     struct FakeCache {
         url: String,
-        names: Arc<Mutex<Vec<String>>>,
+        commands: Arc<Mutex<Vec<Sent>>>,
+    }
+
+    /// A command that a [`FakeCache`] was sent.
+    #[derive(Clone)]
+    struct Sent {
+        /// Which of its connections it came over.
+        connection: usize,
+        /// Its name, in capitals.
+        name: String,
+        /// The first key it names, or its first argument when it has none.
+        key: String,
     }
 
     impl FakeCache {
@@ -723,30 +755,48 @@ mod binary {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
             let address = listener.local_addr().expect("a bound address");
             let url = format!("redis://{address}");
-            let names = Arc::new(Mutex::new(Vec::new()));
-            let kept = Arc::clone(&names);
+            let commands = Arc::new(Mutex::new(Vec::new()));
+            let kept = Arc::clone(&commands);
             thread::spawn(move || {
-                for client in listener.incoming().map_while(Result::ok) {
+                let clients = listener.incoming().map_while(Result::ok);
+                for (connection, client) in clients.enumerate() {
                     let kept = Arc::clone(&kept);
-                    thread::spawn(move || answer(client, policy, refusal, keys, &kept));
+                    let keep = move |name: String, key: String| {
+                        kept.lock().expect("the commands").push(Sent {
+                            connection,
+                            name,
+                            key,
+                        });
+                    };
+                    thread::spawn(move || answer(client, policy, refusal, keys, keep));
                 }
             });
-            Self { url, names }
+            Self { url, commands }
         }
 
         /// The name of each command it was sent, in capitals.
         fn names(&self) -> Vec<String> {
-            self.names.lock().expect("the names").clone()
+            let commands = self.commands.lock().expect("the commands");
+            commands.iter().map(|sent| sent.name.clone()).collect()
+        }
+
+        /// The connections that commands on keys that start with `keys`
+        /// came over.
+        fn connections_of(&self, keys: &str) -> BTreeSet<usize> {
+            let commands = self.commands.lock().expect("the commands");
+            let on_them = commands.iter().filter(|sent| sent.key.starts_with(keys));
+            on_them.map(|sent| sent.connection).collect()
         }
     }
 
-    /// Answers `client`, for a [`FakeCache`], until it goes.
+    /// Answers `client`, for a [`FakeCache`], until it goes, and gives
+    /// `keep` the name and the first key of each command.
     fn answer(
         client: TcpStream,
         policy: Option<&str>,
         refusal: Option<&str>,
         keys: &str,
-        names: &Mutex<Vec<String>>,
+        keep: impl Fn(String, String),
     ) {
         let _ = client.set_nodelay(true);
         let Ok(mut replies) = client.try_clone() else {
@@ -755,23 +805,31 @@ mod binary {
         let mut commands = BufReader::new(client);
         while let Some((name, arguments)) = next_command(&mut commands) {
             // `EVAL <script> <number of keys> <first key> …`.
-            let refusal = refusal.filter(|_| {
-                keys.is_empty()
-                    || arguments
-                        .get(2)
-                        .is_some_and(|first_key| first_key.starts_with(keys))
-            });
+            let first_key = arguments.get(if name == "EVAL" { 2 } else { 0 });
+            let first_key = first_key.cloned().unwrap_or_default();
+            let refusal = refusal.filter(|_| first_key.starts_with(keys));
             let reply = match (name.as_str(), policy, refusal) {
                 ("PING", _, _) => "+PONG\r\n".to_owned(),
                 ("AUTH", _, _) => "+OK\r\n".to_owned(),
                 ("CONFIG", Some(policy), _) => {
                     format!("*2\r\n{}{}", bulk("maxmemory-policy"), bulk(policy))
                 }
+                // When the list began, in seconds, then an entry it lacks
+                // for each other key.
+                ("MGET", _, _) => {
+                    let entries = arguments.len() - 1;
+                    format!(
+                        "*{}\r\n{}{}",
+                        entries + 1,
+                        bulk("0"),
+                        "$-1\r\n".repeat(entries)
+                    )
+                }
                 ("EVAL", _, None) => ":1\r\n".to_owned(),
                 ("EVAL", _, Some(refusal)) => format!("-{refusal}\r\n"),
                 _ => format!("-ERR unknown command '{name}'\r\n"),
             };
-            names.lock().expect("the names").push(name);
+            keep(name, first_key);
             if replies.write_all(reply.as_bytes()).is_err() {
                 return;
             }
@@ -1168,6 +1226,62 @@ mod binary {
             "listening",
         );
         assert_eq!(scripts(&cache), 4 + 3 + 3);
+    }
+
+    /// Over one connection, a flood of anonymous requests would hold up
+    /// what every signed-in one asks the cache server first, whether its
+    /// token is revoked, and its count (ADR 0084).
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn serve_counts_each_kind_of_callers_requests_over_a_connection_of_its_own() {
+        let database = Database::create(
+            "request_connections",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let cache = FakeCache::new(Some("noeviction"));
+        let port = http::free_port();
+        let env = [
+            JWT_SECRET,
+            ("APP_HOST", "127.0.0.1"),
+            ("APP_PORT", &port.to_string()),
+            ("IDENTITY_CACHE_URL", cache.url.as_str()),
+            ("APP_RATE_LIMIT_PER_PRINCIPAL", "100"),
+            ("APP_RATE_LIMIT_PER_ADDRESS", "100"),
+        ];
+        let now = Timestamp::now();
+        let ada = JwtAccessTokens::new(JWT_SECRET.1.as_bytes(), "bento")
+            .expect("the server takes it")
+            .sign(&AccessClaims {
+                subject: Subject::User(Uuid::now_v7()),
+                session: None,
+                issued_at: now,
+                expires_at: now + TimeDelta::minutes(15),
+            })
+            .expect("a token");
+        let signed_in = format!("authorization: Bearer {ada}\r\n");
+
+        runs_until_told_to_stop_after(
+            command(&["serve"], &database.url, dir.path(), &files, &env),
+            "listening",
+            || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                // Each is counted, and told to wait: the stand-in answers
+                // the script that counts with a wait.
+                let me = "/api/v1/users/me";
+                assert_eq!(http::get(port, me, deadline), Some(429));
+                let ada = http::get_with(port, me, &signed_in, deadline);
+                assert_eq!(ada, Some(429));
+            },
+        );
+
+        // The list's, with the attempts' beside it, and the requests'.
+        let identity = cache.connections_of("identity:");
+        let requests = cache.connections_of("server:requests:");
+        assert_eq!(identity.len(), 1, "{identity:?}");
+        assert_eq!(requests.len(), 2, "one for each kind: {requests:?}");
+        assert!(identity.is_disjoint(&requests), "{identity:?} {requests:?}");
     }
 
     #[test]

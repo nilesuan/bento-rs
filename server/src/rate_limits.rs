@@ -49,9 +49,16 @@ const MAX_WINDOW: TimeDelta = TimeDelta::days(1);
 /// `identity:attempts:<hex>`.
 const KEY_PREFIX: &str = "server:requests";
 
-/// How often a bucket's refusals are logged, at most. The refused caller
-/// decides how often it is refused, so it must not decide how much is
-/// logged: `http.server.request.duration` counts every 429.
+/// The most callers of each kind counted at once in this process's memory,
+/// in about 15 MB: a flood from ever new addresses must not take all there
+/// is. Past it, every count of that kind starts again
+/// ([`InMemoryAttemptLimiter::holding_at_most`]).
+const MOST_IN_MEMORY: usize = 200_000;
+
+/// How often a bucket's refusals are logged, at most, and requests that no
+/// limit can count. The caller decides how often there is one, so it must
+/// not decide how much is logged: `http.server.request.duration` counts
+/// every 429.
 const LOG_EVERY: Duration = Duration::from_secs(5);
 
 /// The draft standard's headers, as its version 12 writes them
@@ -139,12 +146,12 @@ impl Quota {
     }
 }
 
-/// When a bucket's refusal was last logged, if one was: see [`LOG_EVERY`].
+/// When an event was last logged, if it was: see [`LOG_EVERY`].
 #[derive(Debug, Default)]
 struct LastLogged(Mutex<Option<Instant>>);
 
 impl LastLogged {
-    /// Whether to log a refusal made at `now`: unless one was logged less
+    /// Whether to log one that happens at `now`: unless one was logged less
     /// than [`LOG_EVERY`] before.
     fn is_due(&self, now: Instant) -> bool {
         let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -156,26 +163,79 @@ impl LastLogged {
     }
 }
 
+/// Where requests are counted, apart for each kind of caller. Anyone can
+/// send anonymous requests, as many as they like, so nothing that those do
+/// to their counter may reach the signed-in callers.
+#[derive(Clone)]
+pub struct RequestCounters {
+    /// Counts the requests of signed-in users and service accounts.
+    pub principals: Arc<dyn AttemptLimiter>,
+    /// Counts the requests of anonymous callers.
+    pub addresses: Arc<dyn AttemptLimiter>,
+}
+
+impl RequestCounters {
+    /// On the identity module's cache server, beside the attempts, which
+    /// every instance shares. `principals` and `addresses` are two clients
+    /// of it, each with a connection and a pause of its own
+    /// (`Resources::cache_server_apart`): each counted request is a command
+    /// there, and in a flood, every other command on the same connection
+    /// would wait behind the flood's, or fail with them. So the counts
+    /// hold up neither the list of revoked tokens, which each signed-in
+    /// request asks, nor each other.
+    pub fn on_the_cache_server(principals: RedisCache, addresses: RedisCache) -> Self {
+        let counter = |server| Arc::new(RedisAttemptLimiter::with_prefix(server, KEY_PREFIX));
+        Self {
+            principals: counter(principals),
+            addresses: counter(addresses),
+        }
+    }
+
+    /// In this process's memory, without a cache server or behind an
+    /// identity provider: each kind of caller in a store of its own, which
+    /// holds [`MOST_IN_MEMORY`] counts at most.
+    pub fn in_memory() -> Self {
+        Self::holding_at_most(MOST_IN_MEMORY)
+    }
+
+    fn holding_at_most(most: usize) -> Self {
+        let counter = || Arc::new(InMemoryAttemptLimiter::holding_at_most(most));
+        Self {
+            principals: counter(),
+            addresses: counter(),
+        }
+    }
+}
+
 /// How many requests a caller may make, by route, and where they are
 /// counted. [`limit_requests`] holds each request to them.
 #[derive(Clone)]
 pub struct RequestLimits {
-    limiter: Arc<dyn AttemptLimiter>,
+    counters: RequestCounters,
     keys: AttemptKeys,
     default: Quota,
     /// The routes with limits of their own, by method and route.
     routes: Vec<(Method, &'static str, Quota)>,
+    /// When an anonymous request that a limit could not count, for want of
+    /// an address, was last logged.
+    without_address: Arc<LastLogged>,
+}
+
+/// What a request counts against, and who counts it.
+struct Counted<'a> {
+    counter: &'a dyn AttemptLimiter,
+    against: AttemptLimit,
 }
 
 impl RequestLimits {
     /// The default limits that `config` sets for every route, counted by
-    /// `limiter` under keys made by `keys`, which every instance that
-    /// shares the limiter must share. Fails when the window is not a
+    /// `counters` under keys made by `keys`, which every instance that
+    /// shares the counters must share. Fails when the window is not a
     /// second to a day.
     pub fn new(
         config: &RequestLimitsConfig,
         keys: AttemptKeys,
-        limiter: Arc<dyn AttemptLimiter>,
+        counters: RequestCounters,
     ) -> anyhow::Result<Self> {
         let default = Quota::new(
             DEFAULT_BUCKET.to_owned(),
@@ -185,10 +245,11 @@ impl RequestLimits {
         )
         .context("APP_RATE_LIMIT_WINDOW_SECS")?;
         Ok(Self {
-            limiter,
+            counters,
             keys,
             default,
             routes: Vec::new(),
+            without_address: Arc::default(),
         })
     }
 
@@ -198,7 +259,7 @@ impl RequestLimits {
         Self::new(
             &RequestLimitsConfig::default(),
             AttemptKeys::random(),
-            Arc::new(InMemoryAttemptLimiter::default()),
+            RequestCounters::in_memory(),
         )
         .expect("the default window, a minute, is valid")
     }
@@ -250,31 +311,36 @@ impl RequestLimits {
     /// What `actor`'s request counts against in `quota`: its principal's
     /// count when it is signed in, its address's when it is anonymous.
     /// Nothing when that limit is off, or the anonymous caller's address
-    /// is unknown, as the limits on attempts skip it (ADR 0038).
-    fn counted(&self, quota: &Quota, actor: &Actor) -> Option<AttemptLimit> {
-        match actor.principal_id() {
-            Some(id) => quota.per_principal.map(|limit| AttemptLimit {
-                key: self.keys.requests_by(&quota.count, id),
-                limit,
-            }),
-            None => quota
-                .per_address
-                .zip(actor.source_ip())
-                .map(|(limit, ip)| AttemptLimit {
-                    key: self.keys.requests_from(&quota.count, ip),
+    /// is unknown, as the limits on attempts skip it (ADR 0038): then the
+    /// limit holds nobody, so a WARN says so.
+    fn counted(&self, quota: &Quota, actor: &Actor) -> Option<Counted<'_>> {
+        if let Some(id) = actor.principal_id() {
+            return quota.per_principal.map(|limit| Counted {
+                counter: &*self.counters.principals,
+                against: AttemptLimit {
+                    key: self.keys.requests_by(&quota.count, id),
                     limit,
-                }),
+                },
+            });
         }
-    }
-}
-
-/// Where requests are counted: on the identity module's cache server,
-/// beside the attempts, which every instance shares, or in this process's
-/// memory without one, as behind an identity provider, whatever that server.
-pub fn request_limiter(cache_server: Option<RedisCache>) -> Arc<dyn AttemptLimiter> {
-    match cache_server {
-        Some(server) => Arc::new(RedisAttemptLimiter::with_prefix(server, KEY_PREFIX)),
-        None => Arc::new(InMemoryAttemptLimiter::default()),
+        let limit = quota.per_address?;
+        let Some(ip) = actor.source_ip() else {
+            if self.without_address.is_due(Instant::now()) {
+                tracing::warn!(
+                    "an anonymous request came without its caller's address, so no limit on \
+                     requests holds it: check that APP_CLIENT_IP_HEADER names the header that \
+                     the proxy always sets; such requests in the next {LOG_EVERY:?} are not logged"
+                );
+            }
+            return None;
+        };
+        Some(Counted {
+            counter: &*self.counters.addresses,
+            against: AttemptLimit {
+                key: self.keys.requests_from(&quota.count, ip),
+                limit,
+            },
+        })
     }
 }
 
@@ -346,9 +412,9 @@ pub async fn limit_requests(
         return next.run(request).await;
     };
     let form = Form::of(request.method(), route);
-    match limits
-        .limiter
-        .attempt(AttemptFlow::Request, &[counted])
+    match counted
+        .counter
+        .attempt(AttemptFlow::Request, &[counted.against])
         .await
     {
         Ok(Attempt::Allowed) => next.run(request).await,
@@ -357,10 +423,11 @@ pub async fn limit_requests(
                 // The bucket only, which names a route: never the caller.
                 tracing::info!(
                     bucket = %quota.name,
-                    "too many requests: refused; refusals in this bucket in the next {LOG_EVERY:?} are not logged"
+                    "too many requests: refused; refusals in this bucket in the next \
+                     {LOG_EVERY:?} are not logged"
                 );
             }
-            refusal(quota, counted.limit, retry_after, form)
+            refusal(quota, counted.against.limit, retry_after, form)
         }
         Err(err) if form == Form::OAuth => {
             log_if_internal(&err);
@@ -520,8 +587,16 @@ mod tests {
         }
     }
 
-    fn limits(config: &RequestLimitsConfig, limiter: Arc<Recording>) -> RequestLimits {
-        RequestLimits::new(config, keys(), limiter).unwrap()
+    /// One counter for both kinds of callers.
+    fn both(counter: Arc<dyn AttemptLimiter>) -> RequestCounters {
+        RequestCounters {
+            principals: counter.clone(),
+            addresses: counter,
+        }
+    }
+
+    fn limits(config: &RequestLimitsConfig, counter: Arc<Recording>) -> RequestLimits {
+        RequestLimits::new(config, keys(), both(counter)).unwrap()
     }
 
     /// Two routes behind the limits, as the router has them, with the
@@ -664,6 +739,24 @@ mod tests {
         }
     }
 
+    /// The events of this module that `act` logs.
+    async fn events_of(act: impl AsyncFn()) -> Vec<String> {
+        let events = Events::default();
+        async {
+            // `tracing` asks whether anyone listens at a call site as a
+            // thread first reaches it, and keeps that thread's answer for
+            // all of them. Another test, which listens to nothing, may be
+            // first: so reach it here, then have it ask again.
+            act().await;
+            tracing::callsite::rebuild_interest_cache();
+            events.0.lock().unwrap().clear();
+            act().await;
+        }
+        .with_subscriber(tracing_subscriber::registry().with(events.clone()))
+        .await;
+        std::mem::take(&mut *events.0.lock().unwrap())
+    }
+
     #[tokio::test]
     async fn a_flood_of_refusals_is_logged_once_for_each_bucket_and_never_names_the_caller() {
         let uploads = RouteLimit {
@@ -685,21 +778,9 @@ mod tests {
                 }
             }
         };
-        let events = Events::default();
-        async {
-            // `tracing` asks whether anyone listens at a call site as a
-            // thread first reaches it, and keeps that thread's answer for
-            // all of them. Another test, which listens to nothing, may be
-            // first: so reach it here, then have it ask again.
-            flood().await;
-            tracing::callsite::rebuild_interest_cache();
-            events.0.lock().unwrap().clear();
-            flood().await;
-        }
-        .with_subscriber(tracing_subscriber::registry().with(events.clone()))
-        .await;
 
-        let events = events.0.lock().unwrap().clone();
+        let events = events_of(flood).await;
+
         let [default, own] = events.as_slice() else {
             panic!("one event for each bucket: {events:#?}");
         };
@@ -825,6 +906,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn requests_without_an_address_to_count_by_are_warned_of_once_in_a_while() {
+        let send_some = async |per_address, actor: fn() -> Actor| {
+            let router = router(limits(&config(0, per_address), Arc::default()));
+            for _ in 0..20 {
+                let response = send(&router, Method::GET, "/things", actor()).await;
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+        };
+
+        let without_address = events_of(async || send_some(20, Actor::anonymous).await).await;
+        let limit_off = events_of(async || send_some(0, Actor::anonymous).await).await;
+        let signed_in =
+            events_of(async || send_some(20, || Actor::user(Uuid::now_v7())).await).await;
+
+        let [event] = without_address.as_slice() else {
+            panic!("one event: {without_address:#?}");
+        };
+        assert!(
+            event.starts_with("WARN") && event.contains("APP_CLIENT_IP_HEADER"),
+            "{event}"
+        );
+        assert!(limit_off.is_empty(), "no limit to hold them: {limit_off:?}");
+        assert!(signed_in.is_empty(), "counted by its id: {signed_in:?}");
+    }
+
+    #[tokio::test]
+    async fn a_counter_that_fails_for_one_kind_of_caller_fails_no_other() {
+        let working = || Arc::new(Recording::default());
+        let status = async |counters: RequestCounters, actor: Actor| {
+            let limits = RequestLimits::new(&config(5, 5), keys(), counters).unwrap();
+            send(&router(limits), Method::GET, "/things", actor)
+                .await
+                .status()
+        };
+        let anonymous = || Actor::anonymous().with_source_ip(IP);
+        let signed_in = || Actor::user(Uuid::now_v7()).with_source_ip(IP);
+
+        // As while a flood of anonymous requests has its counts paused.
+        let addresses_down = RequestCounters {
+            principals: working(),
+            addresses: Arc::new(Down),
+        };
+        assert_eq!(
+            status(addresses_down.clone(), signed_in()).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(addresses_down, anonymous()).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let principals_down = RequestCounters {
+            principals: Arc::new(Down),
+            addresses: working(),
+        };
+        assert_eq!(
+            status(principals_down.clone(), anonymous()).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(principals_down, signed_in()).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_addresses_makes_no_signed_in_caller_start_again() {
+        let counters = RequestCounters::holding_at_most(10);
+        let limits = RequestLimits::new(&config(1, 1), keys(), counters).unwrap();
+        let router = router(limits);
+        let ada = Uuid::now_v7();
+        let status = async |actor| send(&router, Method::GET, "/things", actor).await.status();
+        let from = |n: u8| Actor::anonymous().with_source_ip(Ipv4Addr::new(203, 0, 113, n).into());
+        assert_eq!(status(Actor::user(ada)).await, StatusCode::OK);
+        assert_eq!(status(from(0)).await, StatusCode::OK);
+        assert_eq!(status(from(0)).await, StatusCode::TOO_MANY_REQUESTS);
+
+        for n in 1..=10 {
+            assert_eq!(status(from(n)).await, StatusCode::OK);
+        }
+
+        assert_eq!(status(from(0)).await, StatusCode::OK, "it started again");
+        assert_eq!(
+            status(Actor::user(ada)).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[tokio::test]
     async fn with_both_limits_off_no_request_reaches_the_store() {
         let limiter = Arc::new(Recording::default());
         let router = router(limits(&config(0, 0), limiter.clone()));
@@ -947,7 +1116,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_store_that_cannot_count_fails_the_request() {
-        let limits = RequestLimits::new(&config(0, 5), keys(), Arc::new(Down)).unwrap();
+        let limits = RequestLimits::new(&config(0, 5), keys(), both(Arc::new(Down))).unwrap();
         let router = router(limits);
 
         let response = send(
@@ -969,7 +1138,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_token_endpoint_fails_in_oauths_form_when_the_store_cannot_count() {
-        let limits = RequestLimits::new(&config(0, 5), keys(), Arc::new(Down)).unwrap();
+        let limits = RequestLimits::new(&config(0, 5), keys(), both(Arc::new(Down))).unwrap();
         let router = token_router(limits);
 
         let response = send(
@@ -1009,7 +1178,7 @@ mod tests {
                 window: Duration::from_secs(secs),
                 ..config(1, 1)
             };
-            let err = RequestLimits::new(&config, keys(), Arc::new(Recording::default()))
+            let err = RequestLimits::new(&config, keys(), RequestCounters::in_memory())
                 .err()
                 .expect("refused");
             assert!(
