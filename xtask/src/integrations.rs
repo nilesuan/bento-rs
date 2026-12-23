@@ -710,18 +710,45 @@ pub(crate) fn one_always<'a>(each: impl IntoIterator<Item = &'a Condition>) -> b
     })
 }
 
+/// Whether `path`, an attribute's, is `name`, as rustc reads it: `cfg` is
+/// `#[r#cfg(…)]` too. `cfg`, `cfg_attr`, `ignore` and `path` are named by
+/// their name alone, never by a path to them.
+fn is_named(path: &syn::Path, name: &str) -> bool {
+    path.get_ident().is_some_and(|ident| ident.unraw() == name)
+}
+
+/// Whether `path`, an attribute's, marks a test: `#[test]`, however a path
+/// names it, as `#[r#test]` or `#[core::prelude::v1::test]` do, or another
+/// crate's attribute of that name, such as `#[tokio::test]`, which puts
+/// `#[test]` on the function it writes. rustc compiles a test only in a
+/// build with `test`, as if `#[cfg(test)]` were on it.
+fn marks_a_test(path: &syn::Path) -> bool {
+    path.segments
+        .last()
+        .is_some_and(|segment| segment.ident.unraw() == "test")
+}
+
+/// What a `cfg` on an item that `#[test]` marks would test.
+fn test() -> Predicate {
+    Predicate::Option("test".to_owned(), None)
+}
+
 /// Where `meta`, an attribute, keeps its item: everywhere, but for a `cfg`
-/// or a `cfg_attr` that may give one, and nowhere for one that does not
-/// parse, which rustc refuses.
+/// or a `cfg_attr` that may give one, and a test's, which keeps it where
+/// `test` holds, and nowhere for one that does not parse, which rustc
+/// refuses.
 fn keeps(meta: &syn::Meta) -> Predicate {
     let path = meta.path();
-    if !path.is_ident("cfg") && !path.is_ident("cfg_attr") {
+    if marks_a_test(path) {
+        return test();
+    }
+    if !is_named(path, "cfg") && !is_named(path, "cfg_attr") {
         return Predicate::Literal(true);
     }
     let syn::Meta::List(list) = meta else {
         return Predicate::Literal(false);
     };
-    if path.is_ident("cfg") {
+    if is_named(path, "cfg") {
         return list
             .parse_args::<Predicate>()
             .unwrap_or(Predicate::Literal(false));
@@ -736,16 +763,19 @@ fn keeps(meta: &syn::Meta) -> Predicate {
 }
 
 /// Whether `meta`, an attribute, leaves its item in every build without
-/// `test`.
+/// `test`: not a test's.
 fn kept_outside_tests(meta: &syn::Meta) -> bool {
     let path = meta.path();
-    if !path.is_ident("cfg") && !path.is_ident("cfg_attr") {
+    if marks_a_test(path) {
+        return false;
+    }
+    if !is_named(path, "cfg") && !is_named(path, "cfg_attr") {
         return true;
     }
     let syn::Meta::List(list) = meta else {
         return false;
     };
-    if path.is_ident("cfg") {
+    if is_named(path, "cfg") {
         return list
             .parse_args::<Predicate>()
             .is_ok_and(|predicate| predicate.outside_tests() == Some(true));
@@ -769,16 +799,20 @@ fn attributes_in(attrs: &[syn::Attribute], build: Build<'_>) -> Option<Vec<Given
 
 /// Adds to `given` what `meta` gives in `build`: itself, or for a
 /// `cfg_attr`, the attributes it gives there. False for a `cfg` that does
-/// not hold there. One that does not parse, which rustc refuses, holds.
+/// not hold there, and for a test's where `test` does not. One that does not
+/// parse, which rustc refuses, holds.
 fn give(meta: &syn::Meta, build: Build<'_>, given: &mut Vec<Given>) -> bool {
+    if marks_a_test(meta.path()) {
+        return build.holds(&test());
+    }
     if let syn::Meta::List(list) = meta {
-        if list.path.is_ident("cfg") {
+        if is_named(&list.path, "cfg") {
             return match list.parse_args::<Predicate>() {
                 Ok(predicate) => build.holds(&predicate),
                 Err(_) => true,
             };
         }
-        if list.path.is_ident("cfg_attr") {
+        if is_named(&list.path, "cfg_attr") {
             return match list.parse_args::<CfgAttr>() {
                 Ok(cfg_attr) if build.holds(&cfg_attr.predicate) => {
                     let kept = cfg_attr
@@ -794,9 +828,9 @@ fn give(meta: &syn::Meta, build: Build<'_>, given: &mut Vec<Given>) -> bool {
             };
         }
     }
-    if meta.path().is_ident("ignore") {
+    if is_named(meta.path(), "ignore") {
         given.push(Given::Ignore(string_of(meta)));
-    } else if meta.path().is_ident("path")
+    } else if is_named(meta.path(), "path")
         && let Some(path) = string_of(meta)
     {
         given.push(Given::Path(path));
@@ -886,7 +920,10 @@ fn collect(
                 let (paths, conventional) = match build {
                     Build::Any | Build::OutsideTests => (
                         named,
-                        !module.attrs.iter().any(|attr| attr.path().is_ident("path")),
+                        !module
+                            .attrs
+                            .iter()
+                            .any(|attr| is_named(attr.path(), "path")),
                     ),
                     Build::Of(_) => {
                         let first: Vec<String> = named.into_iter().take(1).collect();
@@ -2801,15 +2838,16 @@ cargo() {{
             ],
             "any build reads all of it"
         );
+        // rustc compiles no test in a build without `test`, but reads each
+        // file that some option may give it.
+        assert!(names(Build::OutsideTests).is_empty());
         assert_eq!(
-            names(Build::OutsideTests),
+            declared(root, Build::OutsideTests, read).files,
             [
-                "cases::postgres::stores",
-                "rabbitmq::claims",
-                "sqs::claims",
-                "checks::redis::counts",
-                "checks::s3::stores",
-                "windows_only::postgres::windows",
+                PathBuf::from("tests/configured.rs"),
+                PathBuf::from("tests/support/split.rs"),
+                PathBuf::from("tests/checks.rs"),
+                PathBuf::from("tests/windows_only.rs"),
             ],
             "a build without `test` may set any other option"
         );
@@ -2934,6 +2972,170 @@ cargo() {{
         ] {
             assert!(given(attributes).is_none(), "{attributes}");
         }
+    }
+
+    #[test]
+    fn an_attribute_named_by_a_raw_identifier_is_that_attribute() {
+        // The review of 0cbdeb2: rustc 1.97.0 reads `#[r#cfg(…)]`,
+        // `#[r#cfg_attr(…)]`, `#[r#path = …]` and `#[r#ignore]` as the
+        // attributes without `r#`, in a build with `test` and in one
+        // without.
+        let configuration = Configuration::from_lines(["unix", "test"]);
+        let attributes = |written: &str| -> Vec<syn::Attribute> {
+            syn::parse_str::<syn::ItemFn>(&format!("{written}\nfn f() {{}}"))
+                .expect("the attributes are a function's")
+                .attrs
+        };
+        for raw in [
+            "#[r#cfg(test)]",
+            "#[r#cfg(not(test))]",
+            "#[r#cfg(windows)]",
+            "#[r#cfg_attr(unix, r#cfg(test))]",
+            "#[r#cfg_attr(not(test), r#cfg(test))]",
+            "#[r#cfg_attr(feature = \"live\", cfg(any()))]",
+            "#[r#ignore]",
+            "#[r#ignore = \"needs DATABASE_URL\"]",
+            "#[r#cfg_attr(unix, r#ignore = \"needs DATABASE_URL\")]",
+            "#[r#cfg_attr(windows, r#path = \"windows.rs\")]\n#[r#path = \"unix.rs\"]",
+        ] {
+            let written = attributes(raw);
+            let plain = attributes(&raw.replace("r#", ""));
+            for build in [Build::Any, Build::Of(&configuration), Build::OutsideTests] {
+                assert_eq!(
+                    attributes_in(&written, build),
+                    attributes_in(&plain, build),
+                    "{raw} in {build:?}"
+                );
+            }
+            assert_eq!(always_compiled(&written), always_compiled(&plain), "{raw}");
+            assert_eq!(Condition::of(&written), Condition::of(&plain), "{raw}");
+        }
+        let test_only = attributes("#[r#cfg(test)]");
+        assert!(attributes_in(&test_only, Build::OutsideTests).is_none());
+        assert!(!always_compiled(&test_only));
+        assert!(!Condition::of(&test_only).always());
+        assert_eq!(
+            attributes_in(
+                &attributes(
+                    "#[r#cfg_attr(unix, r#ignore = \"needs DATABASE_URL\")]\n#[r#path = \"unix.rs\"]"
+                ),
+                Build::Of(&configuration)
+            ),
+            Some(vec![
+                Given::Ignore(Some("needs DATABASE_URL".to_owned())),
+                Given::Path("unix.rs".to_owned()),
+            ])
+        );
+        // A module is read from the file that its `#[r#path]` names, and from
+        // no other.
+        let files: BTreeMap<PathBuf, String> = [
+            ("src/lib.rs", "#[r#path = \"moved.rs\"]\nmod queue;\n"),
+            (
+                "src/moved.rs",
+                "mod postgres {\n    #[test]\n    #[r#ignore = \"needs DATABASE_URL\"]\n    fn \
+                 claims() {}\n}\n",
+            ),
+            (
+                "src/queue.rs",
+                "mod postgres {\n    #[test]\n    #[ignore = \"needs DATABASE_URL\"]\n    fn \
+                 stray() {}\n}\n",
+            ),
+        ]
+        .into_iter()
+        .map(|(path, contents)| (PathBuf::from(path), contents.to_owned()))
+        .collect();
+        let read = |path: &Path| files.get(path).cloned();
+        for build in [Build::Any, Build::Of(&configuration), Build::OutsideTests] {
+            assert_eq!(
+                declared(Path::new("src/lib.rs"), build, read).files,
+                [PathBuf::from("src/lib.rs"), PathBuf::from("src/moved.rs")],
+                "{build:?}"
+            );
+        }
+        let found = declared(Path::new("src/lib.rs"), Build::Of(&configuration), read);
+        let tests: Vec<(String, Option<String>)> = found
+            .tests
+            .iter()
+            .map(|test| (test.name(), test.reason.clone()))
+            .collect();
+        assert_eq!(
+            tests,
+            [(
+                "queue::postgres::claims".to_owned(),
+                Some("needs DATABASE_URL".to_owned())
+            )]
+        );
+    }
+
+    #[test]
+    fn a_test_is_compiled_only_where_test_holds() {
+        // The review of 0cbdeb2: rustc compiles a function marked as a test
+        // only in a build with `test`, however the attribute is written, as
+        // if `#[cfg(test)]` were on it: rustc 1.97.0 left each of these but
+        // tokio's out of a build without `test`.
+        let configuration = Configuration::from_lines(["unix", "test"]);
+        let attributes = |written: &str| -> Vec<syn::Attribute> {
+            syn::parse_str::<syn::ItemFn>(&format!("{written}\nfn f() {{}}"))
+                .expect("the attributes are a function's")
+                .attrs
+        };
+        for written in [
+            "#[test]",
+            "#[r#test]",
+            "#[core::prelude::v1::test]",
+            "#[::core::prelude::v1::test]",
+            "#[std::prelude::rust_2024::test]",
+            "#[cfg_attr(all(), test)]",
+            "#[cfg_attr(not(test), test)]",
+            "#[r#cfg_attr(not(test), r#test)]",
+            "#[cfg_attr(all(), core::prelude::v1::test)]",
+            // Another crate's, which puts `#[::core::prelude::v1::test]` on
+            // the function it writes.
+            "#[tokio::test]",
+            "#[tokio::test(flavor = \"multi_thread\")]",
+        ] {
+            let attrs = attributes(written);
+            assert!(
+                attributes_in(&attrs, Build::OutsideTests).is_none(),
+                "{written}"
+            );
+            assert!(!always_compiled(&attrs), "{written}");
+            assert!(!Condition::of(&attrs).always(), "{written}");
+            for build in [Build::Any, Build::Of(&configuration)] {
+                assert!(
+                    attributes_in(&attrs, build).is_some(),
+                    "{written} in {build:?}"
+                );
+            }
+        }
+        // Some builds without `test` compile one that a `cfg_attr` on
+        // another option marks, and others do not.
+        let unix = attributes("#[cfg_attr(unix, test)]");
+        assert!(attributes_in(&unix, Build::OutsideTests).is_some());
+        assert!(!always_compiled(&unix));
+        assert!(!Condition::of(&unix).always());
+        // One that only a build with `test` marks is in every build without
+        // it.
+        for written in [
+            "#[cfg_attr(test, test)]",
+            "#[cfg_attr(all(test, unix), tokio::test)]",
+        ] {
+            let attrs = attributes(written);
+            assert!(
+                attributes_in(&attrs, Build::OutsideTests).is_some(),
+                "{written}"
+            );
+            assert!(always_compiled(&attrs), "{written}");
+            assert!(Condition::of(&attrs).always(), "{written}");
+        }
+        // A test binary still reads why a test is ignored.
+        assert_eq!(
+            attributes_in(
+                &attributes("#[tokio::test]\n#[ignore = \"needs DATABASE_URL\"]"),
+                Build::Of(&configuration)
+            ),
+            Some(vec![Given::Ignore(Some("needs DATABASE_URL".to_owned()))])
+        );
     }
 
     #[test]

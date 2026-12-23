@@ -4632,6 +4632,127 @@ impl Stub {{
     }
 
     #[test]
+    fn an_attribute_named_by_a_raw_identifier_is_that_attribute() {
+        // The review of 0cbdeb2: rustc 1.97.0 reads `#[r#cfg(test)]`,
+        // `#[r#cfg_attr(…)]` and `#[r#path = …]` as the attributes without
+        // `r#`, so the issue's first case was open again through them.
+        for body in [
+            format!("#[r#cfg(test)]\n        {{\n            {ASK}?;\n        }}\n        {LOAD}"),
+            format!("#[r#cfg(test)]\n        {ASK}?;\n        {LOAD}"),
+            format!(
+                "{{\n            #![r#cfg(test)]\n            {ASK}?;\n        }}\n        {LOAD}"
+            ),
+            format!("#[r#cfg_attr(unix, r#cfg(test))]\n        {ASK}?;\n        {LOAD}"),
+            format!(
+                "match id {{\n            #[r#cfg(test)]\n            0 => {ASK},\n            _ => \
+                 {LOAD},\n        }}"
+            ),
+        ] {
+            let text = use_case(&body, LOAD);
+            assert_eq!(problems(&[("get_invoice", &text)]).len(), 1, "{text}");
+        }
+        // An item that only a build with `test` compiles answers no call:
+        // without it, a glob may.
+        let own = |attribute: &str| {
+            format!(
+                "{attribute}\nasync fn readable(authorizer: &dyn Authorizer, actor: &Actor, id: \
+                 u64) -> Result<(), AppError> {{\n    \
+                 authorizer.authorize(actor, &GET_INVOICE.on(invoice(id))).await\n}}\n\
+                 use invoices_domain::*;\n"
+            )
+        };
+        let call = "readable(self.authorizer.as_ref(), actor, id).await";
+        for (attribute, refused) in [
+            ("#[r#cfg(test)]", true),
+            ("#[r#cfg_attr(not(test), r#cfg(any()))]", true),
+            ("#[r#cfg(not(test))]", false),
+        ] {
+            let imports = own(attribute);
+            assert_eq!(
+                with_lookup(&imports, call).len(),
+                usize::from(refused),
+                "{imports}"
+            );
+        }
+        // A module that only a build with `test` compiles is not checked,
+        // and a module is read from the file that its `#[r#path]` names.
+        let fixture = crate::Fixture::new();
+        let never = use_case(LOAD, LOAD);
+        fixture.write(
+            &format!("{SRC}/lib.rs"),
+            "#[r#cfg(test)]\nmod testing;\n\n#[r#path = \"live.rs\"]\nmod get_invoice;\n",
+        );
+        fixture.write(&format!("{SRC}/testing.rs"), &never);
+        fixture.write(&format!("{SRC}/get_invoice.rs"), &never);
+        fixture.write(&format!("{SRC}/live.rs"), &use_case(ASK, LOAD));
+        assert_eq!(check(&fixture.0), Ok(Vec::new()));
+        fixture.write(&format!("{SRC}/live.rs"), &never);
+        let found = check(&fixture.0).expect("the fixture can be read");
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(
+            found[0].starts_with(&format!("{SRC}/live.rs:")),
+            "{}",
+            found[0]
+        );
+    }
+
+    #[test]
+    fn a_test_is_in_no_build_without_tests() {
+        // The review of 0cbdeb2: rustc compiles a function marked as a
+        // test only where `test` holds, however the attribute is written,
+        // so that in every other build a call of its name goes to what a
+        // glob brings in. rustc 1.97.0 ran the glob's function, which asks
+        // nothing, for each of the first nine of these.
+        let own = |attribute: &str| {
+            format!(
+                "{attribute}\nasync fn readable(authorizer: &dyn Authorizer, actor: &Actor, id: \
+                 u64) -> Result<(), AppError> {{\n    \
+                 authorizer.authorize(actor, &GET_INVOICE.on(invoice(id))).await\n}}\n\
+                 use invoices_domain::*;\n"
+            )
+        };
+        let call = "readable(self.authorizer.as_ref(), actor, id).await";
+        for attribute in [
+            "#[test]",
+            "#[r#test]",
+            "#[core::prelude::v1::test]",
+            "#[::core::prelude::v1::test]",
+            "#[std::prelude::rust_2024::test]",
+            "#[cfg_attr(all(), test)]",
+            "#[cfg_attr(not(test), test)]",
+            "#[r#cfg_attr(not(test), r#test)]",
+            "#[cfg_attr(all(), core::prelude::v1::test)]",
+            // Another crate's, which puts `#[::core::prelude::v1::test]` on
+            // the function it writes.
+            "#[tokio::test]",
+            "#[tokio::test(flavor = \"multi_thread\")]",
+            // Some build without `test` has it, and another not.
+            "#[cfg_attr(unix, test)]",
+        ] {
+            let imports = own(attribute);
+            assert_eq!(with_lookup(&imports, call).len(), 1, "{imports}");
+        }
+        // A `cfg_attr` that marks it only where `test` holds leaves it in
+        // every build without `test`.
+        for attribute in [
+            "#[cfg_attr(test, test)]",
+            "#[cfg_attr(all(test, unix), tokio::test)]",
+        ] {
+            let imports = own(attribute);
+            assert_eq!(
+                with_lookup(&imports, call),
+                Vec::<String>::new(),
+                "{imports}"
+            );
+        }
+        // An entry point marked as a test is in no build without `test`, so
+        // it is not checked.
+        let marked = "#[test]\npub async fn execute(actor: &Actor) -> Result<(), AppError> {\n    \
+                      Ok(())\n}\n";
+        assert_eq!(problems(&[("marked", marked)]), Vec::<String>::new());
+    }
+
+    #[test]
     fn a_file_that_does_not_parse_is_reported() {
         let found = problems(&[("broken", "pub async fn execute(&self, actor: &Actor {")]);
         assert_eq!(
