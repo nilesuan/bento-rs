@@ -88,4 +88,4 @@ Follow [the guide](../docs/guides/add-a-module.md): copy `modules/orders`, give 
 
 ## Record what happens
 
-Record with `tracing`, in any layer: events, and spans with `#[tracing::instrument(skip_all, fields(…))]`. Metrics use OpenTelemetry's API, in adapters and `server` only, with attributes that take few values. Whatever is recorded reaches every backend, so never record a secret or personal data ([observability](../docs/guides/observability.md)).
+Record with `tracing`, in any layer: events, and spans with `#[tracing::instrument(name = "…", skip_all, fields(…))]`. Metrics use OpenTelemetry's API, in adapters and `server` only, with attributes of few values. Never record a secret or personal data. Span and metric names are promised: [list new ones](../docs/guides/observability.md#record-your-own).

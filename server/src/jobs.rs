@@ -433,6 +433,8 @@ impl Worker {
         let kind = claim.kind();
         let job = claim.job();
         let name = format!("job {kind}");
+        // The try's number is signed, since `tracing-opentelemetry` exports
+        // an unsigned one as text.
         let span = tracing::info_span!(
             "job",
             otel.name = %name,
@@ -440,7 +442,7 @@ impl Worker {
             otel.status_code = Empty,
             job.id = %job.id(),
             job.kind = kind.name(),
-            job.attempt = job.attempt(),
+            job.attempt = i64::from(job.attempt()),
             job.outcome = Empty,
             error.type = Empty,
             trace_id = Empty,

@@ -12,7 +12,7 @@
 | Review trigger | When journeys, dependencies, failure modes, telemetry, or operating costs change, or a project takes this plan over |
 | Related work | [Architecture: Telemetry](../architecture.md#telemetry), [observability guide][guide], [ADR 0017](../adr/0017-observability.md) |
 
-This plan lists what the template's code records at 0.1.0, where it can send it, and what it leaves out; the [guide] covers configuration and [ADR 0017](../adr/0017-observability.md) the reasons. No backend, dashboard, alert or target ships: a project made from the template chooses them and takes this plan over.
+This plan lists what the template's code records, where it can send it, and what it leaves out; the [guide] covers configuration and [ADR 0017](../adr/0017-observability.md) the reasons. No backend, dashboard, alert or target ships: a project made from the template chooses them and takes this plan over.
 
 ## Operational questions
 
@@ -30,22 +30,58 @@ Requirements: [PRD](prd.md), [non-functional requirements](nonfunctional-require
 
 The maintainer owns every signal below; in a project made from the template, the project does. No business metric ships.
 
-### Spans
+### Stable names
 
-| Span, as exported | Kind | Attributes | Source |
-|---|---|---|---|
-| `{method} {route}`; the method alone if no route matched; `HTTP {route}` for a non-standard method | server | `http.request.method` (`_OTHER` if non-standard), `http.route`, `http.response.status_code`, `url.path` (no query), `url.scheme`, `request_id`, `trace_id`; `error.type` and status `ERROR` on a 5xx | [observability.rs] |
-| `job <kind>`, one per try | consumer | `job.id`, `job.kind`, `job.attempt`, `job.outcome` (`done`, `retried`, `dead`, or `put_off` when the job could not run yet, which is no failure and counts no try), `trace_id`; `error.type` (the error's code) and status `ERROR` when the try failed | [jobs.rs] |
+Dashboards, alerts and queries find a signal by its name, so the names in the four tables below are promised: a release changes or drops one only as [ADR 0110](../adr/0110-promise-the-names-of-spans-metrics-and-attributes.md) says, and the [changelog](../../CHANGELOG.md) names the old and the new. So are each span's kind, each metric's instrument and unit, the values that an attribute's row lists, and each attribute's type: text, unless its row says that it is a whole number. [telemetry_names.rs] has the server answer requests and run jobs, and fails when a span, a metric, an attribute or a value that comes out is not here, or one that is here does not come out; a test in [telemetry.rs] does so for the resource. Neither sees a new signal that nothing in the test causes: the review of the change that adds it does.
+
+Nothing else is promised: not log messages and their fields, buckets or what Sentry gets, nor what a library adds by itself, such as `code.*`, `thread.*`, `target`, `busy_ns` and `exception.*` to spans, and `telemetry.sdk.*` to the resource.
+
+**Follows** names the OpenTelemetry semantic convention that a name comes from, with its status there, as of version 1.46.0 on 2026-12-23. "None" is a name of Bento's own.
+
+#### Spans
+
+| Span | Kind | Attributes | Recorded | Follows | Source |
+|---|---|---|---|---|---|
+| `{http.request.method} {http.route}` | server | `http.request.method`, `http.route`, `http.response.status_code`, `url.path`, `url.scheme`, `error.type`, `request_id`, `trace_id` | each request, but for the probes that `bento work` answers, with status `ERROR` on a 5xx. Its name is the method alone if no route matched, and `HTTP {http.route}` for a non-standard method | [HTTP server spans]: Stable | [observability.rs] |
+| `job {job.kind}` | consumer | `job.id`, `job.kind`, `job.attempt`, `job.outcome`, `error.type`, `trace_id` | each try of a job, with status `ERROR` when it failed | None | [jobs.rs] |
 
 On stdout the spans are `request` and `job`; `trace_id` is set only while traces are exported. No module uses `#[instrument]`; with `JOBS_QUEUE=rabbitmq`, lapin adds an `INFO` root span, `io_loop`, per connection.
 
-### Metrics
+#### Metrics
 
-| Metric | Instrument, unit | Attributes | Recorded | Source |
-|---|---|---|---|---|
-| `http.server.request.duration` | histogram, `s`, buckets 0.005 to 10 | `http.request.method`, `url.scheme`, `http.response.status_code`, `http.route`, `error.type` | each request that returns, the timeout's 503s included; not one whose handler panics | [observability.rs] |
-| `jobs.try.duration` | histogram, `s`, buckets 0.005 to 300 | `job.kind`, `outcome` (`done`, `retried`, `dead`, `put_off`) | each try whose end is recorded; not a job that dies when claimed | [jobs.rs] |
-| `identity.attempts.refused` | counter, `{attempt}` | `flow` (`sign_in`, `sign_up`, `password_reset`, `email_verification`, `client_credentials`) | each attempt refused past a limit; not one that failed because the counts could not be had, which is a 500 | [attempts.rs] |
+| Metric | Instrument, unit | Attributes | Recorded | Follows | Source |
+|---|---|---|---|---|---|
+| `http.server.request.duration` | histogram, `s` | `http.request.method`, `url.scheme`, `http.response.status_code`, `http.route`, `error.type` | each request that returns, the timeout's 503s included; not one whose handler panics, nor the probes that `bento work` answers. Buckets from 0.005 to 10 | [HTTP server metrics]: Stable | [observability.rs] |
+| `jobs.try.duration` | histogram, `s` | `job.kind`, `outcome` | each try whose end is recorded; not a job that dies when claimed. Buckets from 0.005 to 300 | None | [jobs.rs] |
+| `identity.attempts.refused` | counter, `{attempt}` | `flow` | each attempt refused past a limit; not one that failed because the counts could not be had, which is a 500 | None | [attempts.rs] |
+
+#### Attributes
+
+| Attribute | Holds | Values | Follows |
+|---|---|---|---|
+| `http.request.method` | the method, or `_OTHER` for a non-standard one | | [HTTP attributes]: Stable |
+| `http.route` | the route, such as `/api/v1/orders/{id}`; left out if none matched | | [HTTP attributes]: Stable |
+| `http.response.status_code` | the status, a whole number | | [HTTP attributes]: Stable |
+| `url.path` | the path, without the query | | [URL attributes]: Stable |
+| `url.scheme` | the scheme that the server speaks: TLS ends before it | `http` | [URL attributes]: Stable |
+| `error.type` | why it failed, and only then: a request's 5xx status, such as `503`, or the code of a try's error, such as `internal` | | [error attributes]: Stable |
+| `request_id` | the request's `x-request-id` | | None |
+| `trace_id` | the span's trace, for the lines on stdout | | None |
+| `job.id` | the job, the same in each of its tries | | None |
+| `job.kind` | the kind, such as `files:DeleteContent` | | None |
+| `job.attempt` | which try this is, a whole number from 1 | | None |
+| `job.outcome` | how the try ended; `put_off` when the job could not run yet, which is no failure and counts no try | `done`, `retried`, `dead`, `put_off` | None |
+| `outcome` | the same, on `jobs.try.duration` | `done`, `retried`, `dead`, `put_off` | None |
+| `flow` | the flow whose limit refused the attempt | `sign_in`, `sign_up`, `password_reset`, `email_verification`, `client_credentials` | None |
+
+#### Resource attributes
+
+| Attribute | Holds | Follows |
+|---|---|---|
+| `service.name` | `bento`, or what `OTEL_SERVICE_NAME` or `OTEL_RESOURCE_ATTRIBUTES` says | [service attributes]: Stable |
+| `service.version` | the binary's version, or what `OTEL_RESOURCE_ATTRIBUTES` says | [service attributes]: Stable |
+| `service.instance.id` | the process: a random UUID made as it starts, or what `OTEL_RESOURCE_ATTRIBUTES` says | [service attributes]: Stable |
+| `vcs.ref.head.revision` | the commit that the binary was built from, when the build named it (`GIT_COMMIT`) | [VCS attributes]: Release Candidate |
 
 ### Log events
 
@@ -132,14 +168,14 @@ Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: amon
 - **The outbox:** no backlog, age or delivery time. A failed email shows as its dead job.
 - **The job queue:** no depth, wait, lag or dead-job count. A job that dies when claimed has no `jobs.try.duration` point; one that runs twice counts twice.
 - **Panics:** no data point for the request; Sentry, when on, gets the panic.
-- **Resources and instances:** no process, runtime, in-flight or size metrics, no profiling ([not included yet](../architecture.md#not-included-yet)), and the resource does not name the instance.
+- **Resources and instances:** no process, runtime, in-flight or size metrics, and no profiling ([not included yet](../architecture.md#not-included-yet)).
 - **Data correctness:** a record without content, or content without a record, shows only as a failed download or a warning.
 
 ## Instrumentation contract
 
-- **Naming, units, labels, and schema ownership:** HTTP signals follow OpenTelemetry's conventions; durations are in seconds; metric attributes take few values, never ids or paths ([conventions](../conventions.md)). The maintainer owns the names; unit tests catch a change.
+- **Naming, units, labels, and schema ownership:** HTTP signals follow OpenTelemetry's conventions; durations are in seconds; metric attributes take few values, never ids or paths ([conventions](../conventions.md)). The maintainer owns the names, which are [promised](#stable-names).
 - **Request, job, and trace correlation:** `request_id` on the span, its stdout lines and the Sentry tag; trace and span IDs on OTLP log records; callers' traces continued; job tries linked to the trace that queued them. Emails and outgoing calls carry no trace.
-- **Environment, release, and deployment identifiers:** `service.name`, `service.version`, the build's commit as `vcs.ref.head.revision` when the build named it (`GIT_COMMIT`, as the image's does), and `OTEL_RESOURCE_ATTRIBUTES`; `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` (`bento@<version>+<commit>` by default from such a build) and the host's name; the log's `starting` line, with `version` and `commit`. The project adds the environment and, with several instances, an instance identifier.
+- **Environment, release, and deployment identifiers:** the [resource's attributes](#resource-attributes), where the image's build names its commit, and `OTEL_RESOURCE_ATTRIBUTES`; `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` (`bento@<version>+<commit>` by default from such a build) and the host's name; the log's `starting` line, with `version` and `commit`. The project adds the environment.
 - **Sampling and high-cardinality limits:** all traces kept by default (`parentbased_always_on`), job tries sampled apart from their requests; logs filtered, not sampled ([limits](../guides/observability.md#limits)).
 - **Sensitive fields and redaction:** the [data policy](#telemetry-data-policy), under rule 14 of [AGENTS.md](../../AGENTS.md#rules).
 - **Collection, transport, storage, access, and retention:** the [export paths](#export-paths). Storage, access and retention are the project's; telemetry with user ids is personal data ([privacy](privacy.md)).
@@ -201,14 +237,14 @@ The CI run is GitHub Actions run 47364609118 (2026-12-04, commit `c615b15`, this
 
 ## Ownership and improvement
 
-The maintainer owns the instrumentation, the guide and this plan ([definition of done](../../AGENTS.md#definition-of-done)). The project owns collectors, backends, dashboards, alerts, routing, retention, access and cost, and sets the endpoint and key, names, instance identifier, sampler, `RUST_LOG`, `LOG_FORMAT`, `SENTRY_*` values, cost budget, SLO targets and a check that telemetry arrives. Reviews follow the trigger above, the [changelog](../../CHANGELOG.md) and the [maintenance plan](maintenance-plan.md).
+The maintainer owns the instrumentation, the guide and this plan ([definition of done](../../AGENTS.md#definition-of-done)). The project owns collectors, backends, dashboards, alerts, routing, retention, access and cost, and sets the endpoint and key, names, sampler, `RUST_LOG`, `LOG_FORMAT`, `SENTRY_*` values, cost budget, SLO targets and a check that telemetry arrives. Reviews follow the trigger above, the [changelog](../../CHANGELOG.md) and the [maintenance plan](maintenance-plan.md).
 
 Findings, each checked against the code:
 
 - Three statements had fallen behind the code, and #16 corrects them. [conventions.md](../conventions.md) named `DatabaseConfig` among the types that write a redacting `Debug`; it derives `Debug`, and `Endpoint` redacts ([config.rs]). The [guide] said stdout lines carry `trace_id`, which they do only while traces are exported, and that a dropped batch logs a warning, where the SDK also logs an `ERROR`.
 - A job that dies when claimed ([claim_jobs.rs] line 74) gets no `jobs.try.duration` point ([what is not measured](#what-is-not-measured)).
 
-Open questions for the maintainer, in the [PRD](prd.md#open-questions-and-decision): stable telemetry names; GraphQL operation names and error counts; outbox, queue and dead-job metrics; security events; an instance identifier by default; and `baggage` as a default propagator, given that jobs store it.
+Open questions for the maintainer, in the [PRD](prd.md#open-questions-and-decision): GraphQL operation names and error counts; metrics of the job queue, which holds the emails' jobs too, and of dead jobs; security events; and `baggage` as a default propagator, given that jobs store it.
 
 ## Observing delivery agents
 
@@ -251,6 +287,13 @@ Probes and `GET /graphql` are left out; a failed GraphQL operation answers 200 a
 
 None is met: the gaps above remain, retention, volume and cost are Unknown, and missing data and alert delivery are NOT RUN.
 
+[HTTP server spans]: https://opentelemetry.io/docs/specs/semconv/http/http-spans/
+[HTTP server metrics]: https://opentelemetry.io/docs/specs/semconv/http/http-metrics/
+[HTTP attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/http/
+[URL attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/url/
+[error attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/error/
+[service attributes]: https://opentelemetry.io/docs/specs/semconv/resource/service/
+[VCS attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/vcs/
 [guide]: ../guides/observability.md
 [observability.rs]: ../../server/src/observability.rs
 [jobs.rs]: ../../server/src/jobs.rs
@@ -261,6 +304,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [main.rs]: ../../server/src/main.rs
 [modules.rs]: ../../server/src/modules.rs
 [telemetry.rs]: ../../shared/platform/src/telemetry.rs
+[telemetry_names.rs]: ../../server/tests/telemetry_names.rs
 [config.rs]: ../../shared/platform/src/config.rs
 [cache.rs]: ../../shared/platform/src/cache.rs
 [error.rs]: ../../shared/web/src/error.rs
