@@ -291,6 +291,43 @@ async fn claiming_a_reset_link_spends_it(store: &dyn OneTimeTokenRepository) {
     );
 }
 
+async fn completing_a_reset_spends_the_users_reset_links(store: &dyn OneTimeTokenRepository) {
+    let now = SystemClock.now();
+    let user_id = Uuid::now_v7();
+    let issue =
+        |purpose| OneTimeToken::issue(SecretToken::generate().hash(), user_id, purpose, now);
+    let claimed = issue(TokenPurpose::ResetPassword);
+    let other = issue(TokenPurpose::ResetPassword);
+    for token in [&claimed, &other] {
+        store.insert(token).await.expect("insert");
+    }
+
+    assert_eq!(
+        store
+            .claim_for_reset(claimed.hash(), now)
+            .await
+            .expect("claim"),
+        Some(user_id)
+    );
+    store
+        .complete_reset(user_id, PasswordHash::from_phc("$argon2id$done"), now)
+        .await
+        .expect("complete");
+
+    // Completing a reset spends the user's reset links — the claimed one and
+    // any other still unused — so none can start another hash.
+    for link in [&claimed, &other] {
+        assert!(
+            !store
+                .find(link.hash())
+                .await
+                .expect("find")
+                .expect("stored")
+                .is_usable_for(TokenPurpose::ResetPassword, now)
+        );
+    }
+}
+
 async fn expired_one_time_tokens_are_deleted_a_batch_at_a_time(store: &dyn OneTimeTokenRepository) {
     let now = SystemClock.now();
     let user_id = Uuid::now_v7();
@@ -918,6 +955,7 @@ mod one_time_tokens {
         checks: [
             one_time_tokens_work_once,
             claiming_a_reset_link_spends_it,
+            completing_a_reset_spends_the_users_reset_links,
             deleting_a_users_one_time_tokens_leaves_the_others,
             expired_one_time_tokens_are_deleted_a_batch_at_a_time,
         ];
