@@ -607,7 +607,7 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
-    use crate::observability::propagate_by_default;
+    use crate::{DeadJobs, observability::propagate_by_default};
 
     /// A caller's trace, as W3C Trace Context writes it.
     const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
@@ -1400,6 +1400,35 @@ mod tests {
             details.contains("Internal") && details.contains("the queue did not answer"),
             "{details}"
         );
+    }
+
+    /// As when RabbitMQ is short of memory or disk: no request times out
+    /// what a shell runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_from_a_shell_gives_up_when_a_request_would_and_leaves_the_job_dead() {
+        let _traced = traced();
+        let queue = Failing::holding_pushes();
+        let setup = setup_with(queue.clone());
+        queue.pushes.add_permits(1);
+        let job = NewJob::new(SLOW, &()).unwrap();
+        let id = setup.port().enqueue(job).await.unwrap();
+        setup.worker(1).run_due().await;
+        let retry = DeadJobs::Retry(id);
+        let started = tokio::time::Instant::now();
+
+        let run = retry.run(&setup.jobs, REQUEST_TIMEOUT);
+        let failed = tokio::time::timeout(REQUEST_TIMEOUT * 2, run)
+            .await
+            .expect("it gives up")
+            .unwrap_err();
+
+        assert_eq!(started.elapsed(), REQUEST_TIMEOUT);
+        assert_eq!(failed.code(), "request.timeout");
+        assert_eq!(setup.dead().await.len(), 1, "it can be retried again");
+
+        queue.pushes.add_permits(1);
+        retry.run(&setup.jobs, REQUEST_TIMEOUT).await.unwrap();
+        assert!(setup.dead().await.is_empty(), "the queue took it");
     }
 
     #[tokio::test(start_paused = true)]
