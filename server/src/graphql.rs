@@ -17,10 +17,14 @@ use files_api::{FilesMutation, FilesQuery};
 use identity_api::{IdentityMutation, IdentityQuery};
 use jobs_api::{JobsMutation, JobsQuery};
 use kernel::AppError;
+use opentelemetry::{global, metrics::Meter};
 use orders_api::{OrdersMutation, OrdersQuery};
 use users_api::{UsersMutation, UsersQuery};
 
-use crate::Modules;
+use crate::{
+    Modules,
+    graphql_telemetry::{DoesNotParse, ObservedOperations},
+};
 
 /// The GraphQL `Query` root: each module contributes its own fields.
 #[derive(MergedObject)]
@@ -128,6 +132,7 @@ pub async fn read_operations(body: &[u8]) -> Result<BatchRequest, AppError> {
         // A query that does not parse is left to async-graphql, which says
         // why. One that does is handed over, so it is not parsed again.
         let Ok(document) = parse_query(&request.query) else {
+            request.data.insert(DoesNotParse);
             continue;
         };
         let size = measure(
@@ -636,9 +641,25 @@ fn text_size(len: usize) -> u64 {
 /// the schema from the API. The types are the same either way, and so is
 /// [`Schema::sdl`].
 ///
+/// Each operation gets a span, and a point in
+/// `api.graphql.operation.duration` ([`ObservedOperations`]).
+///
 /// `server/schema.graphql` is a snapshot of the result. A test fails when
 /// they differ; see `server/tests/api/schema.rs`.
 pub fn build_schema(modules: &Modules, introspection: bool) -> AppSchema {
+    build_schema_with(
+        modules,
+        introspection,
+        &global::meter(env!("CARGO_PKG_NAME")),
+    )
+}
+
+/// [`build_schema`], which measures its operations with `meter`.
+pub(crate) fn build_schema_with(
+    modules: &Modules,
+    introspection: bool,
+    meter: &Meter,
+) -> AppSchema {
     let schema = Schema::build(
         Query(
             UsersQuery::new(modules.users.clone()),
@@ -665,6 +686,7 @@ pub fn build_schema(modules: &Modules, introspection: bool) -> AppSchema {
     // when a real client needs more.
     .limit_depth(10)
     .limit_complexity(1_000)
+    .extension(ObservedOperations::new(meter))
     .extension(web::NullableIntPropagation);
     if introspection {
         schema.finish()
@@ -678,9 +700,24 @@ pub fn build_schema(modules: &Modules, introspection: bool) -> AppSchema {
 
 #[cfg(test)]
 mod tests {
+    use std::any::TypeId;
+
     use serde_json::json;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_query_that_does_not_parse_is_said_to_be_one() {
+        for (query, parses) in [("{ __typename }", true), ("{ __typename", false)] {
+            let body = json!({ "query": query }).to_string();
+
+            let mut operations = read_operations(body.as_bytes()).await.unwrap();
+
+            let request = operations.iter_mut().next().unwrap();
+            let marked = request.data.contains_key(&TypeId::of::<DoesNotParse>());
+            assert_eq!(marked, !parses, "{query}");
+        }
+    }
 
     fn size(query: &str) -> Option<Size> {
         size_with(query, Variables::default(), None)
