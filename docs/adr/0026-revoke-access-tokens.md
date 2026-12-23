@@ -5,6 +5,7 @@
 - Amends [0008](0008-identity-module.md) and [0025](0025-service-accounts.md)
 - Amended by [0042](0042-erase-a-user-in-every-module.md): a deleted user's entry lives `APP_REQUEST_TIMEOUT_SECS` longer, since a refresh that was past its check of the account issues its token within the request timeout, not within a minute
 - Amended by [0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md): deleting a user lists them in the request too, through a contract of the identity module, as deleting a service account does; an entry listed again keeps the later of its two ends, where it was written over
+- Amended by [0093](0093-list-revoked-tokens-later-when-the-list-cannot.md): a sign-out, a reused refresh token, a password reset or the revocation of a client secret that cannot list its sessions queues a job that lists them once the list answers, rather than counting on the client to repeat it
 
 ## Context
 

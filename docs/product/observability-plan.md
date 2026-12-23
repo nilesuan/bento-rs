@@ -90,6 +90,10 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | WARN | `could not delete the account of a user being erased; …` | `user.id`, `error` | [erase_user_data.rs] |
 | WARN | `could not erase a deleted user's data in a module; …` | `user.id`, `module`, `error` | [erase_user_data.rs] |
 | WARN | `could not erase part of what identity kept about a deleted user; …`, for each step of identity's that failed, such as `listing their tokens as revoked` while the list refuses its script | `user.id`, `step`, `error` | [identity erase_user.rs] |
+| WARN | `a revocation could not be listed; its access tokens work until a job lists it`, when a sign-out, a password reset, a reuse of a refresh token or a revocation of a client secret could not write the list of revoked access tokens, as while it refuses its script, and queued an `identity:ListRevokedTokens` job to write it ([ADR 0093](../adr/0093-list-revoked-tokens-later-when-the-list-cannot.md)); the request answers 500 | `flow` (`sign_out`, `password_reset`, `refresh_token_reuse` or `client_secret_revocation`), `principal` (the user's or service account's id), `sessions` (a count), `job.id`, `until` (when the entries would have ended) | [revocations.rs] |
+| ERROR | `a revocation could not be listed, nor a job queued to list it: …`: its access tokens work until they expire, unless it is done again | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message), `flow`, `principal`, `sessions` | [revocations.rs] |
+| INFO | `a revocation that could not be listed is listed: its access tokens are refused`, when an `identity:ListRevokedTokens` job wrote it | `job.id`, `flow`, `principal`, `sessions` | [list_revoked_tokens.rs] |
+| WARN | `a revocation could not be listed before its access tokens expired; nothing is left to list`, when an `identity:ListRevokedTokens` job ran past `until` and ended without writing | `job.id`, `flow`, `principal` | [list_revoked_tokens.rs] |
 | INFO | `a deleted user's data is erased in every module`, at each pass; after the first, `…; a last pass erases what is still being written` | `user.id`; after the first pass, `last_pass_at` | [erase_user_data.rs] |
 | INFO | `a last pass of a deleted user's erasure is queued, though a step failed; …`, on the first pass's first try | `user.id`, `last_pass_at` | [erase_user_data.rs] |
 | WARN | `could not queue the last pass of a deleted user's erasure; …`, on the first pass's first try, when a step failed too | `user.id`, `error` | [erase_user_data.rs] |
@@ -154,7 +158,7 @@ The [settings](../guides/observability.md#settings) are checked at startup by [c
 
 ## Dashboards and alerting
 
-None ships, there is no catalogue, and the template provisions nothing in the local Grafana. Worth an alert, with conditions, thresholds and [runbook](runbook.md) procedures set by the project: dead jobs (`outcome` `dead`, or new `jobs.dead_jobs` rows, which include deaths at claim time); retries; `claiming jobs failed`; failed or retrying emails; 5xx and timeouts by route; readiness failures; a cache that stays out; unreadable rollouts; key fetch failures; slow SQL; bad queue messages; and no data from an instance that answers probes. Traces, logs, breadcrumbs, a dead job's details and an email's `last_error` support investigation. A series exists only after its first measurement, so alerting on absence needs a source that always reports.
+None ships, there is no catalogue, and the template provisions nothing in the local Grafana. Worth an alert, with conditions, thresholds and [runbook](runbook.md) procedures set by the project: dead jobs (`outcome` `dead`, or new `jobs.dead_jobs` rows, which include deaths at claim time); retries; `claiming jobs failed`; failed or retrying emails; 5xx and timeouts by route; readiness failures; a cache that stays out; a revocation that could not be listed, nor a job queued to list it; unreadable rollouts; key fetch failures; slow SQL; bad queue messages; and no data from an instance that answers probes. Traces, logs, breadcrumbs, a dead job's details and an email's `last_error` support investigation. A series exists only after its first measurement, so alerting on absence needs a source that always reports.
 
 ## Monitoring the telemetry system
 
@@ -266,3 +270,5 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [delete_user.rs]: ../../modules/users/application/src/delete_user.rs
 [erase_user_data.rs]: ../../modules/users/application/src/erase_user_data.rs
 [identity erase_user.rs]: ../../modules/identity/application/src/erase_user.rs
+[revocations.rs]: ../../modules/identity/application/src/revocations.rs
+[list_revoked_tokens.rs]: ../../modules/identity/application/src/list_revoked_tokens.rs

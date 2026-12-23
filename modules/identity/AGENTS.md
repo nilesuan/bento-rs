@@ -7,6 +7,7 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
   - `RevokedTokens` is not a cache: it must not lose an entry. It runs commands on the module's `cache_server`, never through the `Cache` port, and an error from it is an error.
   - `Authenticate` fails closed: when the list cannot answer, the request fails with 500.
   - Where you can, write to the list before you change the database.
+  - A flow that ends sessions lists them through `SessionRevocations` (`application/src/revocations.rs`), which, when the list fails, queues an `identity:ListRevokedTokens` job to list them later, and still returns the error ([ADR 0093](../../docs/adr/0093-list-revoked-tokens-later-when-the-list-cannot.md)). Its payload holds ids and times only, never a token, a secret, a hash of one or an email address.
 - **Flows that check a password or client secret, or send an email, are limited** ([ADR 0038](../../docs/adr/0038-limit-attempts.md)): each calls `self.attempts.count` before all but cheap parsing, and has a test that it is refused before the costly work.
   - Count by keyed hash, never a raw address or email; record only the flow. `AttemptLimiter` is not a cache: it runs on `cache_server`, and flows fail closed when it cannot answer.
 - **Tokens that stopped working are deleted** `AUTH_TOKEN_RETENTION_DAYS` later, by `DeleteExpiredTokens` ([ADR 0039](../../docs/adr/0039-delete-rows-past-their-retention-period.md)). Until then, a reused refresh token still ends its session.

@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-16
 - Amends [0026](0026-revoke-access-tokens.md) and [0042](0042-erase-a-user-in-every-module.md)
+- Amended by [0093](0093-list-revoked-tokens-later-when-the-list-cannot.md): while the list refuses its script, the tokens of a sign-out, a reused refresh token, a password reset or a revoked client secret are listed by a job once it answers, rather than working until they expire
 
 ## Context
 
