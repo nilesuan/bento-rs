@@ -240,10 +240,11 @@ jobs:
   # The parsers of what clients send, fed random input for five minutes,
   # shared by the targets (ADR 0062). ClusterFuzzLite builds each crate's
   # fuzz/ targets with AddressSanitizer, from .clusterfuzzlite/, and runs
-  # them in code-change mode: from the corpus that the nightly run keeps
+  # them all in code-change mode: from the corpus that the nightly run keeps
   # (fuzz.yml), to the first crash, whose input becomes an artifact. On a
   # pull request, it runs when a package or .clusterfuzzlite/ changes, and
-  # not only agents' instructions.
+  # not only agents' instructions. Its listing of the artifacts ends at the
+  # last page (ADR 0095).
   fuzzing:
     name: Fuzzing
     needs: changes
@@ -266,16 +267,54 @@ jobs:
       LANGUAGE: rust
       SANITIZER: address
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Ends ClusterFuzzLite's listing of the repository's artifacts at its
+      # last page, before each step runs the image's own entrypoint: why, in
+      # fuzz.yml, which holds the same script.
+      STOP_AT_THE_LAST_PAGE: |
+        import os
+        import sys
+
+        path = "/opt/oss-fuzz/infra/cifuzz/filestore/github_actions/github_api.py"
+        loop = "    for item in response_json[items_key]:\n"
+        with open(path) as file:
+            code = file.read()
+        if code.count(loop) != 1:
+            sys.exit(
+                f"{path} is not the code that STOP_AT_THE_LAST_PAGE patches: check "
+                "whether its _get_items still asks for pages past the last (ADR 0095), "
+                "then update or drop STOP_AT_THE_LAST_PAGE"
+            )
+        with open(path, "w") as file:
+            file.write(code.replace(loop, "    if not response_json[items_key]:\n      break\n" + loop))
+        print(f"{path}: the listing of artifacts ends at its last page (ADR 0095)", flush=True)
+        os.execvp("python3", ["python3", sys.argv[1]])
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - name: Build the fuzz targets
         uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-build-fuzzers:v1@sha256:c71f997e0399ad3cb205bcfbb112751cb3fba588567c3dceccc68fd697d6c2da
+        with:
+          # The image's own entrypoint, after STOP_AT_THE_LAST_PAGE.
+          entrypoint: python3
+          args: >-
+            -c "import os; exec(os.environ['STOP_AT_THE_LAST_PAGE'])"
+            /opt/oss-fuzz/infra/cifuzz/build_fuzzers_entrypoint.py
         env:
           BAD_BUILD_CHECK: 'true'
+          # Keep every target, without looking for the coverage report that
+          # would say which ones the change can reach: no run here makes one,
+          # so ClusterFuzzLite kept them all anyway, after listing every
+          # artifact of the repository to look for it (ADR 0095).
+          KEEP_UNAFFECTED_FUZZ_TARGETS: 'true'
       - name: Run the fuzz targets
         uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-run-fuzzers:v1@sha256:431e9064aaa4681bdb85d8cb940646fddde0aa562d8a174f060c3b3cede5885b
+        with:
+          # The image's own entrypoint, after STOP_AT_THE_LAST_PAGE.
+          entrypoint: python3
+          args: >-
+            -c "import os; exec(os.environ['STOP_AT_THE_LAST_PAGE'])"
+            /opt/oss-fuzz/infra/cifuzz/run_fuzzers_entrypoint.py
         env:
           FUZZ_SECONDS: '300'
           MODE: code-change
