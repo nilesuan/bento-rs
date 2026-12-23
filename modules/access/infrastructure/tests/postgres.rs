@@ -1,6 +1,6 @@
 //! What only Postgres can show: its table of changes refuses to have a
-//! record edited or removed (ADR 0046), and an install waits for the
-//! transaction of another server that creates the same built-in (ADR 0122).
+//! record edited or removed (ADR 0046), and what a start writes waits for
+//! the transactions of others that write the same built-in (ADR 0122).
 //! Ignored by default, like the contract's Postgres run.
 
 use std::time::Duration;
@@ -70,7 +70,25 @@ mod postgres {
             other.rollback().await
         };
         ended.expect("it ends");
-        assert_eq!(waiting, 1, "the install waits");
+        assert_eq!(waiting, 1, "the store's statement waits");
+    }
+
+    fn change(name: &str) -> Change {
+        Change::new(
+            &Actor::system(),
+            Action::new("access:Test"),
+            name,
+            SystemClock.now(),
+        )
+    }
+
+    fn built_in_policy(name: &str) -> Policy {
+        let document = PolicyDocument::from_value(&json!({
+            "Statement": { "Effect": "Allow", "Action": "orders:GetOrder", "Resource": "*" }
+        }))
+        .expect("a document");
+        let name = PolicyName::parse(name).expect("a name");
+        Policy::built_in(name, "", document, 1, SystemClock.now()).expect("a policy")
     }
 
     /// Two servers that start at once create the same built-in. The second
@@ -84,18 +102,6 @@ mod postgres {
         pool: PgPool,
     ) {
         let store = PgAccessStore::new(pool.clone());
-        let change = |name: &str| {
-            Change::new(
-                &Actor::system(),
-                Action::new("access:Test"),
-                name,
-                SystemClock.now(),
-            )
-        };
-        let document = PolicyDocument::from_value(&json!({
-            "Statement": { "Effect": "Allow", "Action": "orders:GetOrder", "Resource": "*" }
-        }))
-        .expect("a document");
 
         for (name, same_id, same_name, commits) in [
             ("auditor", true, true, true),
@@ -121,14 +127,7 @@ mod postgres {
             let refused = installed.as_ref().err().map(AppError::code);
             assert_eq!(refused, refusal, "the role {name}");
 
-            let policy = Policy::built_in(
-                PolicyName::parse(name).expect("a name"),
-                "",
-                document.clone(),
-                1,
-                SystemClock.now(),
-            )
-            .expect("a policy");
+            let policy = built_in_policy(name);
             let other = begun(&pool, CREATES_A_POLICY, held(policy.id().as_uuid())).await;
             let recorded = change(name);
             let (installed, ()) = tokio::join!(
@@ -138,5 +137,71 @@ mod postgres {
             let refused = installed.as_ref().err().map(AppError::code);
             assert_eq!(refused, refusal, "the policy {name}");
         }
+    }
+
+    /// An older release's server brings a policy in step just as a later
+    /// one's retires it. It waits for that transaction, and creates nothing
+    /// once the policy is gone: it would come back without its attachments.
+    #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_sync_waits_for_another_servers_retirement_and_brings_nothing_back(pool: PgPool) {
+        let store = PgAccessStore::new(pool.clone());
+        for commits in [false, true] {
+            let policy = built_in_policy("Reports");
+            if !commits {
+                PolicyRepository::install(&store, &policy, &[], &change("Reports"))
+                    .await
+                    .expect("install");
+            }
+            let other = begun(
+                &pool,
+                "DELETE FROM access.policies WHERE id = $1 AND name = $2",
+                (policy.id().as_uuid(), "Reports"),
+            )
+            .await;
+            let recorded = change("Reports");
+            let (synced, ()) = tokio::join!(
+                PolicyRepository::sync(&store, &policy, &recorded),
+                end_once_waited_for(&pool, other, commits)
+            );
+            let refused = synced.as_ref().err().map(AppError::code);
+            assert_eq!(refused, commits.then_some("access.changed_concurrently"));
+            let left = PolicyRepository::find(&store, policy.name()).await;
+            assert_eq!(left.expect("find").is_some(), !commits);
+        }
+    }
+
+    /// An admin attaches a policy just as a start retires it. The start waits
+    /// for that, and takes the new attachment away with the others, where it
+    /// would stop its start.
+    #[sqlx::test(migrator = "access_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_retirement_takes_an_attachment_that_is_being_made_along(pool: PgPool) {
+        let store = PgAccessStore::new(pool.clone());
+        let policy = built_in_policy("Reports");
+        PolicyRepository::install(&store, &policy, &[], &change("Reports"))
+            .await
+            .expect("install");
+        let auditor = Role::built_in(RoleName::parse("auditor").expect("a name"), "", 1);
+        RoleRepository::install(&store, &auditor, &[], &change("auditor"))
+            .await
+            .expect("install");
+        let other = begun(
+            &pool,
+            "INSERT INTO access.role_policies (role_id, policy_id, attached_at) \
+             SELECT $1, id, now() FROM access.policies WHERE name = $2",
+            (auditor.id().as_uuid(), "Reports"),
+        )
+        .await;
+
+        let recorded = change("Reports");
+        let (retired, ()) = tokio::join!(
+            store.retire(policy.name(), 1, &recorded),
+            end_once_waited_for(&pool, other, true)
+        );
+
+        assert!(retired.expect("it retires"), "it was there");
+        let left = RoleRepository::find(&store, auditor.name()).await;
+        assert_eq!(left.expect("find"), Some(auditor), "with no policy");
     }
 }

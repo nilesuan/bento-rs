@@ -22,8 +22,7 @@ pub trait PolicyRepository: Send + Sync {
     /// Inserts the policy, or replaces the one with its name. Fails with
     /// `access.changed_concurrently`, and changes and records nothing, when
     /// another id holds the name, or when the stored one records a later
-    /// revision of the built-ins than `policy` does: an older build never
-    /// overwrites what a newer one wrote, even when both start at once.
+    /// revision of the built-ins than `policy` does.
     async fn save(&self, policy: &Policy, change: &Change) -> Result<(), AppError>;
 
     /// Creates a new policy and its initial attachments atomically, with one
@@ -38,15 +37,32 @@ pub trait PolicyRepository: Send + Sync {
         change: &Change,
     ) -> Result<(), AppError>;
 
+    /// Brings a stored built-in policy in step with `policy`, which is what
+    /// was read and then changed. When it was created, and its attachments,
+    /// stay as they are. Fails with `access.changed_concurrently`, and
+    /// changes and records nothing, once what was read is gone or no longer
+    /// built in, or records a later revision of the built-ins than `policy`
+    /// does: an older build never overwrites what a newer one wrote, nor
+    /// brings back what it retired, even when both start at once (ADR 0122).
+    async fn sync(&self, policy: &Policy, change: &Change) -> Result<(), AppError>;
+
     /// Deletes the policy; a missing one changes nothing. Fails with
     /// `access.policy_in_use` while the policy is attached to a role, a
     /// group or a principal.
     async fn delete(&self, name: &PolicyName, change: &Change) -> Result<bool, AppError>;
 
-    /// Deletes the policy with every attachment, to roles, groups and
-    /// principals, with one record for the whole: for a built-in policy that
-    /// left the code.
-    async fn retire(&self, name: &PolicyName, change: &Change) -> Result<bool, AppError>;
+    /// Deletes a built-in policy that left the code, with every attachment,
+    /// to roles, groups and principals, and one record for the whole. An
+    /// attachment that is made at the same moment goes with it, or fails.
+    /// Changes nothing when the policy is gone, when the one of that name is
+    /// not built in, as an admin's is not, or when it records a later
+    /// revision of the built-ins than `revision`.
+    async fn retire(
+        &self,
+        name: &PolicyName,
+        revision: u32,
+        change: &Change,
+    ) -> Result<bool, AppError>;
 
     /// The policies attached to the principal itself, by name: not those
     /// of its roles or groups.
@@ -93,13 +109,21 @@ pub trait RoleRepository: Send + Sync {
     /// with one record for the whole: a new built-in role never stays without
     /// the policies it ships with. Fails with `access.changed_concurrently`,
     /// and changes and records nothing, when its name or its id is taken, as
-    /// [`PolicyRepository::install`] does.
+    /// [`PolicyRepository::install`] does, and with `access.unknown_policy`
+    /// when one of the policies is gone.
     async fn install(
         &self,
         role: &Role,
         policies: &[PolicyName],
         change: &Change,
     ) -> Result<(), AppError>;
+
+    /// Brings a stored built-in role in step with `role`, which is what was
+    /// read and then changed: into an ordinary role, when the code retires
+    /// it. Its policies and members are untouched. Fails with
+    /// `access.changed_concurrently`, and changes and records nothing, when
+    /// [`PolicyRepository::sync`] would.
+    async fn sync(&self, role: &Role, change: &Change) -> Result<(), AppError>;
 
     /// Deletes the role with its attachments, and takes it from the
     /// principals and groups that hold it; a missing one changes nothing.

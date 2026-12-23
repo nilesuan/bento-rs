@@ -311,11 +311,12 @@ fn unknown(err: sqlx::Error) -> AppError {
     }
 }
 
-/// What saving or installing a role, a policy or a group did. A name is
-/// unique: when another id holds it, the upsert updates nothing, as for a
-/// request that lost a race to create it. Nor does it overwrite a role or
-/// policy that a later revision of the built-ins wrote. An install inserts
-/// nothing when the name or the id is taken.
+/// What saving, installing or syncing a role, a policy or a group did. A
+/// name is unique: when another id holds it, the upsert updates nothing, as
+/// for a request that lost a race to create it. Nor does it overwrite a role
+/// or policy that a later revision of the built-ins wrote. An install inserts
+/// nothing when the name or the id is taken, and a sync updates nothing once
+/// the built-in that was read is gone, ordinary or a later revision's.
 fn saved(rows: u64) -> Result<(), AppError> {
     if rows == 0 {
         Err(AccessError::ChangedConcurrently.into())
@@ -437,6 +438,33 @@ impl PolicyRepository for PgAccessStore {
         commit(tx, change, true).await.map(drop)
     }
 
+    async fn sync(&self, policy: &Policy, change: &Change) -> Result<(), AppError> {
+        // An update, not an upsert: another server may have retired the
+        // policy since it was read, and an insert would bring it back
+        // without its attachments.
+        let mut tx = self.begin().await?;
+        let synced_rows = sqlx::query(
+            "UPDATE access.policies \
+             SET description = $3, document = $4::json, built_in = $5, built_in_revision = $6, \
+                 updated_at = $7 \
+             WHERE name = $1 AND id = $2 AND built_in \
+                 AND COALESCE(built_in_revision, -1) <= COALESCE($6, -1)",
+        )
+        .bind(policy.name().as_str())
+        .bind(policy.id().as_uuid())
+        .bind(policy.description())
+        .bind(policy.document().to_value().to_string())
+        .bind(policy.is_built_in())
+        .bind(revision_column(policy.built_in_revision())?)
+        .bind(PgTimestamp::from(policy.updated_at()))
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::internal)?
+        .rows_affected();
+        saved(synced_rows)?;
+        commit(tx, change, true).await.map(drop)
+    }
+
     async fn delete(&self, name: &PolicyName, change: &Change) -> Result<bool, AppError> {
         let mut tx = self.begin().await?;
         let deleted = sqlx::query("DELETE FROM access.policies WHERE name = $1")
@@ -457,34 +485,42 @@ impl PolicyRepository for PgAccessStore {
         commit(tx, change, deleted.rows_affected() > 0).await
     }
 
-    async fn retire(&self, name: &PolicyName, change: &Change) -> Result<bool, AppError> {
+    async fn retire(
+        &self,
+        name: &PolicyName,
+        revision: u32,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        // The policy is locked before its attachments go: one that is being
+        // made is waited for, and goes too, and a later one waits, and then
+        // finds no policy. Were the policy found last, an attachment made
+        // since would stop its deletion.
         let mut tx = self.begin().await?;
-        let mut retired = false;
-        for statement in [
-            concat!(
-                "DELETE FROM access.role_policies WHERE policy_id = ",
-                policy_id!(1)
-            ),
-            concat!(
-                "DELETE FROM access.group_policies WHERE policy_id = ",
-                policy_id!(1)
-            ),
-            concat!(
-                "DELETE FROM access.principal_policies WHERE policy_id = ",
-                policy_id!(1)
-            ),
-            "DELETE FROM access.policies WHERE name = $1",
-        ] {
-            // The last statement's count says whether the policy was there.
-            retired = sqlx::query(statement)
-                .bind(name.as_str())
-                .execute(&mut *tx)
-                .await
-                .map_err(AppError::internal)?
-                .rows_affected()
-                > 0;
+        let id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM access.policies \
+             WHERE name = $1 AND built_in AND COALESCE(built_in_revision, -1) <= $2 \
+             FOR UPDATE",
+        )
+        .bind(name.as_str())
+        .bind(revision_column(Some(revision))?)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
+        if let Some(id) = id {
+            for statement in [
+                "DELETE FROM access.role_policies WHERE policy_id = $1",
+                "DELETE FROM access.group_policies WHERE policy_id = $1",
+                "DELETE FROM access.principal_policies WHERE policy_id = $1",
+                "DELETE FROM access.policies WHERE id = $1",
+            ] {
+                sqlx::query(statement)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(AppError::internal)?;
+            }
         }
-        commit(tx, change, retired).await
+        commit(tx, change, id.is_some()).await
     }
 
     async fn policies_of(&self, principal_id: Uuid) -> Result<Vec<Policy>, AppError> {
@@ -638,6 +674,29 @@ impl RoleRepository for PgAccessStore {
             .await
             .map_err(unknown)?;
         }
+        commit(tx, change, true).await.map(drop)
+    }
+
+    async fn sync(&self, role: &Role, change: &Change) -> Result<(), AppError> {
+        // As for a policy: an update, which brings nothing back. An admin may
+        // have deleted a role once another server had retired it.
+        let mut tx = self.begin().await?;
+        let synced_rows = sqlx::query(
+            "UPDATE access.roles \
+             SET description = $3, built_in = $4, built_in_revision = $5 \
+             WHERE name = $1 AND id = $2 AND built_in \
+                 AND COALESCE(built_in_revision, -1) <= COALESCE($5, -1)",
+        )
+        .bind(role.name().as_str())
+        .bind(role.id().as_uuid())
+        .bind(role.description())
+        .bind(role.is_built_in())
+        .bind(revision_column(role.built_in_revision())?)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::internal)?
+        .rows_affected();
+        saved(synced_rows)?;
         commit(tx, change, true).await.map(drop)
     }
 

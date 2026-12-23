@@ -50,13 +50,15 @@ pub enum AccessError {
 }
 
 const CHANGED_CONCURRENTLY: &str = "access.changed_concurrently";
+const UNKNOWN_POLICY: &str = "access.unknown_policy";
 
 impl AccessError {
-    /// Whether `error`, from a write of a role or a policy, says that
-    /// another writer came first: what the write was decided on may no
-    /// longer hold.
-    pub fn is_changed_concurrently(error: &AppError) -> bool {
-        error.code() == CHANGED_CONCURRENTLY
+    /// Whether `error`, from the write of a role or a policy that was read
+    /// just before it, says that another writer came first, so that what the
+    /// write was decided on no longer holds: its name or its id is taken, or
+    /// it has changed, or a policy to attach to it is gone.
+    pub fn another_came_first(error: &AppError) -> bool {
+        [CHANGED_CONCURRENTLY, UNKNOWN_POLICY].contains(&error.code())
     }
 }
 
@@ -80,7 +82,7 @@ impl From<AccessError> for AppError {
                 AppError::validation("access.invalid_description", message)
             }
             AccessError::UnknownRole => AppError::not_found("access.unknown_role", message),
-            AccessError::UnknownPolicy => AppError::not_found("access.unknown_policy", message),
+            AccessError::UnknownPolicy => AppError::not_found(UNKNOWN_POLICY, message),
             AccessError::UnknownUser => AppError::not_found("access.unknown_user", message),
             AccessError::UnknownServiceAccount => {
                 AppError::not_found("access.unknown_service_account", message)

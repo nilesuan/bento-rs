@@ -36,6 +36,8 @@ kernel::contract_tests! {
         a_retired_policy_leaves_every_attachment,
         a_role_is_installed_with_its_policies_or_not_at_all,
         an_install_is_refused_once_its_name_or_its_id_is_taken,
+        a_sync_changes_only_the_built_in_that_was_read,
+        a_retirement_deletes_only_what_is_still_built_in,
         what_a_later_revision_of_the_built_ins_wrote_stays,
         what_groups_and_principal_policies_give_a_caller,
         forgetting_a_principal_takes_away_what_it_was_given,
@@ -146,6 +148,27 @@ fn policy(name: &str, action: &str) -> Policy {
         policy_name(name),
         "Test policy.",
         document,
+        SystemClock.now(),
+    )
+    .expect("a valid policy")
+}
+
+/// Policies that ship with the code, as revision 1 of the built-ins has them.
+async fn install_policies(store: &dyn PolicyRepository, names: &[&str]) {
+    for name in names {
+        PolicyRepository::install(store, &built_in_policy(name, 1), &[], &change())
+            .await
+            .expect("install the policy");
+    }
+}
+
+fn built_in_policy(name: &str, revision: u32) -> Policy {
+    let document = policy(name, "orders:GetOrder").document().clone();
+    Policy::built_in(
+        policy_name(name),
+        "Built in.",
+        document,
+        revision,
         SystemClock.now(),
     )
     .expect("a valid policy")
@@ -904,7 +927,7 @@ async fn policies_attached_to_a_principal(store: &dyn AccessStore) {
 async fn a_retired_policy_leaves_every_attachment(store: &dyn AccessStore) {
     save_roles(store, &["support"]).await;
     save_groups(store, &["ops"]).await;
-    save_policies(store, &["Old", "Kept"]).await;
+    install_policies(store, &["Old", "Kept"]).await;
     let (ada, now) = (Uuid::now_v7(), SystemClock.now());
     for policy in ["Old", "Kept"] {
         let policy = policy_name(policy);
@@ -921,14 +944,13 @@ async fn a_retired_policy_leaves_every_attachment(store: &dyn AccessStore) {
             .expect("attach to ada");
     }
 
-    store
-        .retire(&policy_name("Old"), &change())
-        .await
-        .expect("retire");
-    store
-        .retire(&policy_name("Old"), &change())
-        .await
-        .expect("retiring a missing policy changes nothing");
+    for retires in [true, false] {
+        let retired = store
+            .retire(&policy_name("Old"), 1, &change())
+            .await
+            .expect("retire");
+        assert_eq!(retired, retires, "retiring it again changes nothing");
+    }
 
     assert_eq!(
         PolicyRepository::find(store, &policy_name("Old"))
@@ -1237,6 +1259,209 @@ async fn an_install_is_refused_once_its_name_or_its_id_is_taken(store: &dyn Acce
     assert_eq!(stored().await, before);
 }
 
+/// A sync changes the built-in that was read, and creates nothing (ADR
+/// 0122): another server may have retired it since, and an admin may have
+/// made one of its name after that. Each time it is refused, and leaves what
+/// is stored as it was, with no record.
+async fn a_sync_changes_only_the_built_in_that_was_read(store: &dyn AccessStore) {
+    let reports = built_in_policy("Reports", 1);
+    let auditor = Role::built_in(role_name("auditor"), "Built in.", 1);
+    // As a start that read them at revision 1 would write them.
+    let later = reports.created_at() + TimeDelta::seconds(5);
+    let mut synced_policy = reports.clone();
+    let document = policy("Any", "orders:*").document().clone();
+    synced_policy.sync_built_in("Synced.", document, 2, later);
+    let mut synced_role = auditor.clone();
+    synced_role.sync_built_in(Some("Synced."), 2);
+    let everything = ChangeFilter::default();
+    let stored = || async {
+        (
+            RoleRepository::list(store).await.expect("list"),
+            PolicyRepository::list(store).await.expect("list"),
+            recorded(store, &everything).await,
+        )
+    };
+    let check_that_both_are_refused = |why: &'static str| {
+        let (synced_policy, synced_role) = (&synced_policy, &synced_role);
+        async move {
+            let before = stored().await;
+            for refused in [
+                PolicyRepository::sync(store, synced_policy, &change()).await,
+                RoleRepository::sync(store, synced_role, &change()).await,
+            ] {
+                let err = refused.expect_err(why);
+                assert_eq!(err.code(), "access.changed_concurrently", "{why}: {err:?}");
+            }
+            assert_eq!(stored().await, before, "{why}");
+        }
+    };
+
+    check_that_both_are_refused("it is gone").await;
+
+    // As it was read: it changes, and keeps its attachments and the time of
+    // its creation, whatever the caller says that was.
+    PolicyRepository::install(store, &reports, &[], &change())
+        .await
+        .expect("install");
+    let attached = [reports.name().clone()];
+    RoleRepository::install(store, &auditor, &attached, &change())
+        .await
+        .expect("install");
+    let of_policy = change_at(later);
+    let of_role = change_at(later + TimeDelta::seconds(1));
+    let mistaken = Policy::restore(
+        synced_policy.id(),
+        synced_policy.name().clone(),
+        synced_policy.description().to_owned(),
+        synced_policy.document().clone(),
+        true,
+        synced_policy.built_in_revision(),
+        later,
+        later,
+    );
+    PolicyRepository::sync(store, &mistaken, &of_policy)
+        .await
+        .expect("sync");
+    RoleRepository::sync(store, &synced_role, &of_role)
+        .await
+        .expect("sync");
+    let (roles, policies, records) = stored().await;
+    assert_eq!(policies, [synced_policy.clone()]);
+    let [role] = &roles[..] else {
+        panic!("one role: {roles:?}");
+    };
+    assert_eq!(
+        (role.description(), role.built_in_revision()),
+        ("Synced.", Some(2))
+    );
+    assert_eq!(role.policies(), attached);
+    assert_eq!(records[..2], [of_role, of_policy], "one record for each");
+
+    // Retired since, and made again under another id: only SQL can do that.
+    assert!(
+        store
+            .retire(reports.name(), 2, &change())
+            .await
+            .expect("retire")
+    );
+    RoleRepository::delete(store, auditor.name(), &change())
+        .await
+        .expect("delete");
+    let other_policy = Policy::restore(
+        policy("Any", "orders:*").id(),
+        reports.name().clone(),
+        String::new(),
+        reports.document().clone(),
+        true,
+        Some(1),
+        later,
+        later,
+    );
+    let other_role = Role::restore(
+        Role::create(role_name("any"), "").expect("a role").id(),
+        auditor.name().clone(),
+        String::new(),
+        true,
+        Some(1),
+        Vec::new(),
+    );
+    PolicyRepository::install(store, &other_policy, &[], &change())
+        .await
+        .expect("install");
+    RoleRepository::install(store, &other_role, &[], &change())
+        .await
+        .expect("install");
+    check_that_both_are_refused("another id holds the name").await;
+
+    // Retired, which leaves an ordinary role with the id that was read.
+    PolicyRepository::delete(store, reports.name(), &change())
+        .await
+        .expect("delete");
+    RoleRepository::delete(store, auditor.name(), &change())
+        .await
+        .expect("delete");
+    let ordinary = |policy: &Policy| {
+        Policy::restore(
+            policy.id(),
+            policy.name().clone(),
+            "Ours.".to_owned(),
+            policy.document().clone(),
+            false,
+            Some(1),
+            later,
+            later,
+        )
+    };
+    PolicyRepository::save(store, &ordinary(&reports), &change())
+        .await
+        .expect("save");
+    let mut retired = auditor.clone();
+    retired.sync_built_in(None, 1);
+    RoleRepository::save(store, &retired, &change())
+        .await
+        .expect("save");
+    check_that_both_are_refused("it is ordinary now").await;
+}
+
+/// A retirement deletes the built-in that the code retires (ADR 0122), and
+/// neither an admin's policy of that name, made once another server had
+/// retired the built-in, nor one that a later release ships again.
+async fn a_retirement_deletes_only_what_is_still_built_in(store: &dyn AccessStore) {
+    save_roles(store, &["support"]).await;
+    save_policies(store, &["Ours"]).await;
+    let before_revisions = built_in_policy("BeforeRevisions", 1);
+    let before_revisions = Policy::restore(
+        before_revisions.id(),
+        before_revisions.name().clone(),
+        String::new(),
+        before_revisions.document().clone(),
+        true,
+        None,
+        before_revisions.created_at(),
+        before_revisions.updated_at(),
+    );
+    let support = role_name("support");
+    for policy in [built_in_policy("Again", 3), before_revisions] {
+        PolicyRepository::install(store, &policy, &[], &change())
+            .await
+            .expect("install");
+    }
+    for name in ["Again", "BeforeRevisions", "Ours"] {
+        store
+            .attach(&support, &policy_name(name), &change())
+            .await
+            .expect("attach");
+    }
+    let everything = ChangeFilter::default();
+    let stored = || async {
+        (
+            RoleRepository::list(store).await.expect("list"),
+            PolicyRepository::list(store).await.expect("list"),
+            recorded(store, &everything).await,
+        )
+    };
+    let retire = |name: &'static str, revision| async move {
+        store
+            .retire(&policy_name(name), revision, &change())
+            .await
+            .expect("retire")
+    };
+    let before = stored().await;
+
+    for (name, revision) in [("Ours", 3), ("Again", 2), ("Missing", 3)] {
+        assert!(!retire(name, revision).await, "{name}");
+    }
+    assert_eq!(stored().await, before, "with their attachments, unrecorded");
+
+    for name in ["Again", "BeforeRevisions"] {
+        assert!(retire(name, 3).await, "{name}");
+    }
+    let (roles, policies, records) = stored().await;
+    assert_eq!(roles[0].policies(), [policy_name("Ours")]);
+    assert_eq!(policies.len(), 1);
+    assert_eq!(records.len(), before.2.len() + 2, "one record for each");
+}
+
 /// Each built-in records the revision of the built-ins that wrote it, read
 /// back wherever it is read from. What a later revision wrote, an earlier
 /// one cannot overwrite, even when both builds read it before either
@@ -1285,10 +1510,10 @@ async fn what_a_later_revision_of_the_built_ins_wrote_stays(store: &dyn AccessSt
     );
 
     let newer = built_in(3, "orders:*");
-    PolicyRepository::save(store, &newer, &change())
+    PolicyRepository::sync(store, &newer, &change())
         .await
         .expect("a later revision writes");
-    RoleRepository::save(store, &support(3), &change())
+    RoleRepository::sync(store, &support(3), &change())
         .await
         .expect("a later revision writes");
     let synced = older_policy.sync_built_in("Revision 2.", document("*"), 2, now);
@@ -1300,7 +1525,10 @@ async fn what_a_later_revision_of_the_built_ins_wrote_stays(store: &dyn AccessSt
     let everything = ChangeFilter::default();
     let before = recorded(store, &everything).await;
     for refused in [
+        PolicyRepository::sync(store, &older_policy, &change()).await,
         PolicyRepository::save(store, &older_policy, &change()).await,
+        RoleRepository::sync(store, &older_role, &change()).await,
+        RoleRepository::sync(store, &retired, &change()).await,
         RoleRepository::save(store, &older_role, &change()).await,
         RoleRepository::save(store, &retired, &change()).await,
         RoleRepository::install(store, &older_role, &[], &change_at(now)).await,
@@ -1345,12 +1573,12 @@ async fn what_a_later_revision_of_the_built_ins_wrote_stays(store: &dyn AccessSt
 
     // The same revision, or a later one, writes; and so does an admin, over
     // what admins made.
-    PolicyRepository::save(store, &built_in(3, "orders:*"), &change())
+    PolicyRepository::sync(store, &built_in(3, "orders:*"), &change())
         .await
         .expect("the same revision");
     let mut later = role.clone();
     later.sync_built_in(None, 4);
-    RoleRepository::save(store, &later, &change())
+    RoleRepository::sync(store, &later, &change())
         .await
         .expect("a later revision retires it");
     let kept = RoleRepository::find(store, &role_name("support"))
