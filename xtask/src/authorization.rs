@@ -63,10 +63,20 @@
 //! field, a trait's method in scope that takes it by value comes first even
 //! so: each such method of the crate's traits that any type may have, of
 //! those that the check reads, must ask too, and other crates' traits the
-//! check does not read. An `impl` whose type no path of the crate names, as
-//! `<T as Trait>::Type` does, has entry points, but no call through its type
-//! asks. An exception is named only by a comment, never by text in a
-//! string.
+//! check does not read. The check compares only the receivers `self`,
+//! `&self` and `&mut self`: in a method that takes `self: Arc<Self>`,
+//! `self: Box<Self>` or another type, no method call on `self` counts, even
+//! to a method of the type's own that takes `self` so too, which Rust runs
+//! first; `Self::check(self, …)` does. In an `impl` for a reference or a
+//! pointer to the type, as `impl Queries for Arc<GetOrder>`, `Self` is the
+//! pointer, which has none of the type's methods, and a trait's method that
+//! the pointer has, as `impl<T> Check for T` gives one, answers
+//! `self.check(…)` before the type's own: no call through `self` or `Self`
+//! there counts, though `self.field` is still the type's field, and
+//! `GetOrder::check(self, …)` takes the type's own first. An `impl` whose
+//! type no path of the crate names, as `<T as Trait>::Type` does, has entry
+//! points, but no call through its type asks. An exception is named only by
+//! a comment, never by text in a string.
 //!
 //! It reads the items of each module that a build without `test` compiles,
 //! at the module's top level and in the modules declared inline there:
