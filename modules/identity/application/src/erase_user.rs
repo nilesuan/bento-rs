@@ -676,14 +676,21 @@ mod tests {
             self.inner.mark_used(hash, at).await
         }
 
-        async fn reset_password(
+        async fn claim_for_reset(
+            &self,
+            hash: &TokenHash,
+            at: Timestamp,
+        ) -> Result<Option<Uuid>, AppError> {
+            self.inner.claim_for_reset(hash, at).await
+        }
+
+        async fn complete_reset(
             &self,
             user_id: Uuid,
-            hash: &TokenHash,
             password: PasswordHash,
             at: Timestamp,
         ) -> Result<(), AppError> {
-            self.inner.reset_password(user_id, hash, password, at).await
+            self.inner.complete_reset(user_id, password, at).await
         }
 
         async fn invalidate_all(
