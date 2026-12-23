@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-04
 - Amended by [0103](0103-send-email-through-jobs.md): `jobs.try.duration`, by `job.kind`, replaces `notifications.deliveries`, and no worker of the notifications module counts deliveries any more
+- Amended by [0110](0110-promise-the-names-of-spans-metrics-and-attributes.md): the names of spans, metrics, attributes and resource attributes are promised across releases, and each process exports a `service.instance.id` of its own
 
 ## Context
 
