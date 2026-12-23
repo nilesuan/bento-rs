@@ -232,12 +232,18 @@ impl RedisCache {
     /// measures the server, and not the line in front of it. This many at
     /// once, to a server a millisecond away, can still be 256,000 a second.
     ///
-    /// What the [`Cache`] port sends waits there for a `TIMEOUT` at most,
-    /// since its adapters take giving up for a miss. A
-    /// [`command`](Self::command) waits for up to a [`PAUSE`](Self::PAUSE):
-    /// to its adapter, giving up is an error. One that gets no place is not
-    /// sent, and fails alone.
+    /// A [`command`](Self::command) waits there for up to a
+    /// [`PAUSE`](Self::PAUSE): to its adapter, giving up is an error. What
+    /// the [`Cache`] port sends waits for a [`PATIENCE`](Self::PATIENCE) at
+    /// most. One that gets no place is not sent, and fails alone.
     const MOST_AT_ONCE: usize = 256;
+
+    /// How long what the [`Cache`] port sends waits for its place. Long
+    /// enough for a thousand at once to have theirs, on a server a few
+    /// milliseconds away; short enough that one which cannot keep up costs a
+    /// request little, since its adapters take giving up for a miss, and
+    /// find the value where it comes from.
+    const PATIENCE: Duration = Duration::from_millis(50);
 
     /// `name` says which server it is in logs, such as `CACHE_URL`.
     pub fn new(name: &str, writer: RedisConnection, reader: RedisConnection) -> Self {
@@ -258,7 +264,7 @@ impl RedisCache {
     /// within [`TIMEOUT`](Self::TIMEOUT), again on a new connection when its
     /// own was lost, and failing at once during a [`PAUSE`](Self::PAUSE). So
     /// `command` must do no harm when it runs twice. Behind other commands,
-    /// it waits for up to a pause, where those wait for a timeout.
+    /// it waits for up to a pause, where those wait for 50 ms.
     ///
     /// For what an adapter keeps in the cache server that is not a cache,
     /// such as the identity module's revoked tokens: such an adapter treats
@@ -1064,7 +1070,7 @@ impl Cache for RedisCache {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, AppError> {
         let mut command = redis::cmd("GET");
         command.arg(key);
-        self.run(&self.reader, command, Self::TIMEOUT).await
+        self.run(&self.reader, command, Self::PATIENCE).await
     }
 
     async fn set(&self, key: &str, value: &[u8], ttl: Duration) -> Result<(), AppError> {
@@ -1072,13 +1078,13 @@ impl Cache for RedisCache {
         let millis = u64::try_from(clamp(ttl).as_millis()).unwrap_or(u64::MAX);
         let mut command = redis::cmd("SET");
         command.arg(key).arg(value).arg("PX").arg(millis);
-        self.run(&self.writer, command, Self::TIMEOUT).await
+        self.run(&self.writer, command, Self::PATIENCE).await
     }
 
     async fn delete(&self, key: &str) -> Result<(), AppError> {
         let mut command = redis::cmd("DEL");
         command.arg(key);
-        self.run::<()>(&self.writer, command, Self::TIMEOUT).await
+        self.run::<()>(&self.writer, command, Self::PATIENCE).await
     }
 }
 
@@ -1865,31 +1871,38 @@ mod tests {
     }
 
     /// A command that gets no place waits for one for a while only: a cached
-    /// value, whose adapter takes giving up for a miss, for less long than a
-    /// command, to whose adapter it is an error. Then it fails alone, which
-    /// is logged once a pause.
+    /// value, whose adapter takes giving up for a miss, for far less long
+    /// than a command, to whose adapter it is an error. Then it fails alone,
+    /// which is logged once a pause.
     #[tokio::test(start_paused = true)]
     async fn a_command_gives_up_when_it_gets_no_place() {
+        /// What `asked` failed with, and after how many milliseconds.
+        async fn timed<T: fmt::Debug>(
+            asked: impl Future<Output = Result<T, AppError>>,
+        ) -> (String, u128) {
+            let since = tokio::time::Instant::now();
+            let error = asked.await.expect_err("no place is free");
+            (format!("{error:?}"), since.elapsed().as_millis())
+        }
         let cache = FakeServer::answering(as_a_primary).cache();
         let _taken = take_every_place(&cache);
         let warnings = Warnings::default();
-        let started = tokio::time::Instant::now();
-        let seconds_after = |since| started.elapsed().saturating_sub(since).as_secs_f32();
 
-        let (value, value_in, command, command_in) = async {
-            let value = cache.get(KEY).await;
-            let value_in = seconds_after(Duration::ZERO);
-            let began = started.elapsed();
-            let command = cache.command::<()>(::redis::cmd("PING")).await;
-            (value, value_in, command, seconds_after(began))
+        let gave_up = async {
+            [
+                timed(cache.get(KEY)).await,
+                timed(cache.set(KEY, b"1", MAX_TTL)).await,
+                timed(cache.delete(KEY)).await,
+                timed(cache.command::<()>(::redis::cmd("PING"))).await,
+            ]
         }
         .with_subscriber(warnings.subscriber())
         .await;
 
-        assert!((value_in - 0.5).abs() < 0.01, "a TIMEOUT: {value_in}");
-        assert!((command_in - 5.0).abs() < 0.01, "a PAUSE: {command_in}");
-        for error in [value.unwrap_err(), command.unwrap_err()] {
-            assert!(format!("{error:?}").contains("no place"), "{error:?}");
+        let after = gave_up.each_ref().map(|(_, after)| *after);
+        assert_eq!(after, [50, 50, 50, 5_000], "a PATIENCE, and a PAUSE");
+        for (error, _) in &gave_up {
+            assert!(error.contains("no place"), "{error}");
         }
         assert_eq!(cache.breaker.admit(cache.now()), Admission::Run, "no pause");
         let logged = warnings.logged();
