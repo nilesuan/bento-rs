@@ -19,12 +19,18 @@ pub mod prove;
 pub mod rename;
 pub mod workflows;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The workspace root: the parent of this crate's directory.
+///
+/// Cargo names that directory to what `cargo run` and `cargo test` start.
+/// The one that xtask was compiled in may be another checkout's: where
+/// several share a build folder, Cargo runs the xtask that one of them built
+/// for them all. So it only serves an xtask that Cargo did not start.
 pub fn workspace_root() -> PathBuf {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir.parent().unwrap_or(manifest_dir).to_path_buf()
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
+    manifest_dir.parent().unwrap_or(&manifest_dir).to_path_buf()
 }
 
 /// A folder of a test's own, made afresh so that nothing else's is touched,

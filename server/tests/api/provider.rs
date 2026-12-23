@@ -172,6 +172,23 @@ async fn an_account_needs_a_confirmed_email_address() {
 
         assert_eq!(me.status, StatusCode::FORBIDDEN, "{me:?}");
         assert_eq!(me.body["code"], code, "{}", caller.email);
+
+        // Whatever the route: over GraphQL, and where anyone may call. The
+        // probes alone answer them as they answer anyone.
+        let graphql = app
+            .post_as(
+                &caller,
+                "/graphql",
+                json!({ "query": "{ enabledFeatures }" }),
+            )
+            .await;
+        let public = app.get_as(&caller, "/api/v1/features/enabled").await;
+        for refused in [graphql, public] {
+            assert_eq!(refused.status, StatusCode::FORBIDDEN, "{refused:?}");
+            assert_eq!(refused.body["code"], code, "{}", caller.email);
+        }
+        let probe = app.get_as(&caller, "/health/live").await;
+        assert_eq!(probe.status, StatusCode::OK, "{probe:?}");
     }
 }
 
