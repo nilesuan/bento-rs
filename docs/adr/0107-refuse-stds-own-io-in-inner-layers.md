@@ -28,7 +28,7 @@ Alternatives, the first three from #270:
   | std's macros | `print!`, `println!`, `eprint!` and `eprintln!` | `env!`, which reads a variable as the crate compiles |
 
 - **It reads names, not what they stand for**, as each rule of ADR 0067 does, in a macro's arguments and in a `verus!` block too. It misses std, one of these modules or `Path` under another name (`use std as other;`), a module brought in whole (`use std::*;`), and a method of `Path` in a file that does not name `std::path`. Reviews look for those.
-- **Tests may do I/O**: what `#[cfg(test)]` marks, such as a `mod tests`; a file named `tests.rs` or `testing.rs`, since the file that declares such a module holds its `#[cfg(test)]`; and what is outside `src/`, such as a crate's `tests/` and its fuzz targets. A build script is outside it too: it tells Cargo what to do on standard output.
+- **Tests may do I/O**: what `#[cfg(test)]` marks, such as a `mod tests`, or `#![cfg(test)]` at the top of a file; a file or folder named `tests` or `testing`, since the `#[cfg(test)]` of a module in a file of its own is in the file that declares it; and what is outside `src/`, such as a crate's `tests/` and its fuzz targets. A build script is outside it too: it tells Cargo what to do on standard output.
 - **The clock and threads are left to review**, since neither is I/O with a file, a process, a socket, the environment or a stream. clippy already refuses `dbg!`, in every crate.
 
 #270 proposed the second option, and the maintainer had asked for each such choice to take the proposed option.

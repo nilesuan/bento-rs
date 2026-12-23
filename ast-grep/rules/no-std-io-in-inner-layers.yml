@@ -15,11 +15,13 @@ files:
   - modules/*/contracts/src/**/*.rs
   - modules/*/domain/src/**/*.rs
   - modules/*/application/src/**/*.rs
-# A module of test code in a file of its own: its `#[cfg(test)]` is in the
-# file that declares it, which this one does not show.
+# Modules of test code in files of their own, whose `#[cfg(test)]` is in the
+# file that declares them. One of another name starts with `#![cfg(test)]`.
 ignores:
   - "**/testing.rs"
+  - "**/testing/**"
   - "**/tests.rs"
+  - "**/tests/**"
 utils:
   # What a path names right after `std::`: `fs` in `std::fs::read`, and
   # `fs::File` in `use std::{fmt, fs::File}`. A macro's arguments are tokens,
@@ -81,20 +83,25 @@ utils:
       regex: ^::$
       follows:
         regex: (^|::\s*)Path$
-  # Test code: what `#[cfg(test)]` marks, such as a `mod tests`.
+  # Test code: what `#[cfg(test)]` marks, such as a `mod tests`, and what is
+  # in a file or a module that starts with `#![cfg(test)]`.
   in-tests:
     inside:
       stopBy: end
-      follows:
-        kind: attribute_item
-        regex: ^#\[cfg\((all\()?test\b
-        # Other attributes and comments may stand between the two.
-        stopBy:
-          not:
-            any:
-              - kind: attribute_item
-              - kind: line_comment
-              - kind: block_comment
+      any:
+        - follows:
+            kind: attribute_item
+            regex: ^#\[cfg\((all\()?test\b
+            # Other attributes and comments may stand between the two.
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+        - has:
+            kind: inner_attribute_item
+            regex: ^#!\[cfg\((all\()?test\b
 rule:
   all:
     - any:

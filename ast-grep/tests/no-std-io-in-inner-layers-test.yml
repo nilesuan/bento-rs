@@ -1,7 +1,7 @@
 id: no-std-io-in-inner-layers
-# What the rule reports in a file that it reads. `ast-grep test` reads no
-# `files`: that the outer layers may do I/O shows in `ast-grep scan`, which
-# passes them.
+# What the rule reports in a file that it reads. `ast-grep test` reads
+# neither `files` nor `ignores`: that the outer layers may do I/O shows in
+# `ast-grep scan`, which passes them.
 valid:
   # Addresses are plain data, by whichever path.
   - use std::net::IpAddr;
@@ -72,6 +72,13 @@ valid:
     }
   - |
     #[cfg(all(test, unix))]
+    use std::os::unix::net::UnixStream;
+  - |
+    //! What the use cases' tests share.
+    #![cfg(test)]
+    use std::fs;
+  - |
+    #![cfg(all(test, unix))]
     use std::os::unix::net::UnixStream;
 invalid:
   # Files.
@@ -172,6 +179,9 @@ invalid:
     use std::fs;
   - |
     #[cfg(any(test, feature = "demo"))]
+    use std::fs;
+  - |
+    #![cfg(any(test, feature = "demo"))]
     use std::fs;
   - |
     mod tests {
