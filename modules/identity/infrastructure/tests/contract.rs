@@ -1022,6 +1022,7 @@ mod revoked_tokens {
             an_entry_listed_again_keeps_the_later_end,
             several_sessions_or_none_can_be_revoked_at_once,
             a_token_issued_before_the_list_began_is_refused,
+            a_client_that_refreshes_at_once_is_refused_once,
         ];
 
         #[tokio::test]
@@ -1078,6 +1079,22 @@ mod revoked_tokens {
                 "the list began once"
             );
         }
+    }
+
+    /// A client takes a second 401, with the token it has just been given,
+    /// for the end of its session: that token must work, though the list
+    /// began in the second before it was issued, and `iat` has no more than
+    /// the second.
+    async fn a_client_that_refreshes_at_once_is_refused_once(list: &dyn RevokedTokens) {
+        let (user, session) = (Uuid::now_v7(), SessionId::new());
+        let before = Timestamp::now() - MINUTE;
+        let old = list.is_revoked(user, Some(session), before).await;
+
+        let refreshed = Timestamp::now();
+        let new = list.is_revoked(user, Some(session), refreshed).await;
+
+        assert!(old.expect("ask"));
+        assert!(!new.expect("ask"), "its new token is refused too");
     }
 
     async fn a_revoked_session_is_refused_and_no_other(list: &dyn RevokedTokens) {
@@ -1508,13 +1525,15 @@ mod redis {
     /// `rules` limit, as an ACL may, and returns its name.
     async fn limited_user(rules: &[&str]) -> String {
         let name = format!("check-{}", Uuid::now_v7());
-        let mut command = ::redis::cmd("ACL");
-        command.arg("SETUSER").arg(&name).arg("on").arg(">secret");
-        for rule in rules {
-            command.arg(*rule);
-        }
-        let () = admin().command(command).await.expect("add the user");
+        set_user(&name, &[&["on", ">secret"], rules].concat()).await;
         name
+    }
+
+    /// Changes what a user may do, on the connections it has too.
+    async fn set_user(name: &str, rules: &[&str]) {
+        let mut command = ::redis::cmd("ACL");
+        command.arg("SETUSER").arg(name).arg(rules);
+        let () = admin().command(command).await.expect("set the user");
     }
 
     async fn remove_user(name: &str) {
@@ -1787,22 +1806,128 @@ mod redis {
     }
 
     /// An instance whose clock is behind may be the one that begins the
-    /// list again: it must not let in a token that the list refused.
+    /// list again, on its server or for itself: it must not let in a token
+    /// that the list refused.
     #[tokio::test]
     #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
     async fn a_list_that_begins_again_never_begins_earlier() {
         let in_an_hour = Timestamp::now() + TimeDelta::hours(1);
-        let restored = Restored::new(in_an_hour, Some(ANOTHER_RUN)).await;
-
         let before = in_an_hour - TimeDelta::minutes(30);
-        let refused = restored.refuses(restored.lost, before).await;
-        let new = restored.refuses(restored.lost, later()).await;
-        let (began, _) = restored.start().await;
+        for writes in ["+set", "-set"] {
+            let restored = Restored::new(in_an_hour, Some(ANOTHER_RUN)).await;
+            let user = limited_user(&["~*", "+@all", writes]).await;
+            let server = server(&format!("redis://{user}:secret@localhost:6379"));
+            let list = RedisRevokedTokens::with_prefix(server, restored.prefix.clone());
+            let (owner, session) = (restored.user, Some(restored.lost));
+
+            let refused = list.is_revoked(owner, session, before).await;
+            let new = list.is_revoked(owner, session, later()).await;
+            let (began, _) = restored.start().await;
+            remove_user(&user).await;
+            restored.forget_its_start().await;
+
+            assert!(refused.expect("ask"), "{writes}: it was refused before");
+            assert!(!new.expect("ask"), "{writes}");
+            assert_eq!(began, Some(in_an_hour.timestamp()), "{writes}");
+        }
+    }
+
+    /// A list whose server refuses to write, as one that has just taken over
+    /// does while it has too few replicas, or no memory left: here an ACL
+    /// makes it. It begins again on another run, but nothing can say so
+    /// there.
+    async fn on_a_server_that_refuses_to_write() -> (Restored, RedisRevokedTokens, String) {
+        let restored = Restored::an_hour_old(Some(ANOTHER_RUN)).await;
+        let user = limited_user(&["~*", "+@all", "-set"]).await;
+        let server = server(&format!("redis://{user}:secret@localhost:6379"));
+        let list = RedisRevokedTokens::with_prefix(server, restored.prefix.clone());
+        (restored, list, user)
+    }
+
+    /// The tokens issued since keep working, though every token of before is
+    /// refused, the one whose entry was lost among them, and an entry that
+    /// the server has still counts. Once the server writes, the list begins
+    /// there in the second that this instance counted it from, so nobody
+    /// refreshes again.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn a_list_that_its_server_refuses_to_begin_begins_in_the_instance() {
+        let (restored, list, user) = on_a_server_that_refuses_to_write().await;
+        let ask = async |session, issued_at| {
+            list.is_revoked(restored.user, Some(session), issued_at)
+                .await
+        };
+
+        let lost = ask(restored.lost, half_an_hour_ago()).await;
+        let refreshed = Timestamp::now();
+        let new = ask(restored.lost, refreshed).await;
+        let listed = ask(restored.listed, refreshed).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+        let new_later = ask(restored.lost, refreshed).await;
+        let unwritten = restored.start().await;
+        set_user(&user, &["+set"]).await;
+        let new_once_written = ask(restored.lost, refreshed).await;
+        let (began, run_id) = restored.start().await;
+        remove_user(&user).await;
         restored.forget_its_start().await;
 
-        assert!(refused.expect("ask"), "it was refused before");
-        assert!(!new.expect("ask"));
-        assert_eq!(began, Some(in_an_hour.timestamp()));
+        assert!(
+            lost.expect("ask"),
+            "a token whose entry was lost works again"
+        );
+        assert!(!new.expect("ask"), "a new token is refused");
+        assert!(listed.expect("ask"), "an entry that it has is passed over");
+        assert!(
+            !new_later.expect("ask"),
+            "the list began again at the next check"
+        );
+        assert_eq!(unwritten, (Some(restored.began), Some(ANOTHER_RUN.into())));
+        assert!(!new_once_written.expect("ask"), "it refreshes again");
+        assert_eq!(run_id, Some(this_run().await));
+        assert!(
+            began.is_some_and(|began| restored.began < began && began < refreshed.timestamp()),
+            "it began at {began:?}"
+        );
+    }
+
+    /// Once the list has begun on its server, through this instance or
+    /// another, an instance no longer counts it from the second that it
+    /// kept: a list that an operator then has begin again (RB-07) begins
+    /// anew.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn a_list_that_began_on_its_server_forgets_where_the_instance_began_it() {
+        for through_another_instance in [false, true] {
+            let (restored, list, user) = on_a_server_that_refuses_to_write().await;
+            let ask = async |issued_at| {
+                list.is_revoked(restored.user, Some(restored.lost), issued_at)
+                    .await
+                    .expect("ask")
+            };
+            let alone = ask(half_an_hour_ago()).await;
+            let refreshed = Timestamp::now();
+            if through_another_instance {
+                let other = restored.refuses(restored.lost, half_an_hour_ago()).await;
+                assert!(other.expect("ask"));
+            } else {
+                set_user(&user, &["+set"]).await;
+            }
+            // Reads a list that has begun, or begins it.
+            let begun = ask(later()).await;
+
+            restored.forget_its_start().await;
+            let deleted = Timestamp::now().timestamp();
+            let after = ask(refreshed).await;
+            remove_user(&user).await;
+            restored.forget_its_start().await;
+
+            assert!(alone && !begun);
+            assert!(
+                after || deleted < refreshed.timestamp(),
+                "through another instance: {through_another_instance}: a token issued before \
+                 the operator had the list begin again still works"
+            );
+        }
     }
 
     /// `serve` and `work` make this check as they start: a list that began

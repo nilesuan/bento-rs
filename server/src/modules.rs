@@ -960,17 +960,19 @@ pub async fn check_revocation_script(cache_server: Option<&RedisCache>) -> Resul
 /// the entries of a session and a principal that no token carries. Then it
 /// runs the script that begins the list on the run that answers, which
 /// changes nothing where it began there already (ADR 0099). A server that
-/// refuses one of them, as one whose ACL does not allow `INFO`, one of the
+/// refuses to be read, as one whose ACL does not allow `INFO`, one of the
 /// `@dangerous` commands, or one in cluster mode, does, or whose `INFO`
-/// names no `run_id`, would fail every request with an access token, at once
-/// or from the next time the list must begin: `serve` and `work` call it
-/// once as they start, after [`check_revocation_script`], and stop on the
-/// error it returns, as they do on that one's. `work` reads no token, but
-/// shares the server, and its user, with `serve`. They call it only where
-/// this server keeps the accounts: behind an identity provider, which
-/// revokes its own tokens, nothing reads the list. A server that does not
-/// answer is no refusal: it warns, and the command starts. Without a cache
-/// server, the list is in this process's memory, and nothing is run.
+/// names no `run_id`, would fail every request with an access token. One
+/// that refuses the script would leave each instance to begin the list for
+/// itself, so each start of one would refuse every token issued before.
+/// `serve` and `work` call it once as they start, after
+/// [`check_revocation_script`], and stop on the error it returns, as they do
+/// on that one's. `work` reads no token, but shares the server, and its
+/// user, with `serve`. They call it only where this server keeps the
+/// accounts: behind an identity provider, which revokes its own tokens,
+/// nothing reads the list. A server that does not answer, or is a replica,
+/// is no refusal: it warns, and the command starts. Without a cache server,
+/// the list is in this process's memory, and nothing is run.
 pub async fn check_revocation_reads(cache_server: Option<&RedisCache>) -> Result<(), Unchecked> {
     let Some(server) = cache_server else {
         return Ok(());

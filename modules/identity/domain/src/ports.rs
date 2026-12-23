@@ -197,7 +197,8 @@ pub trait AccessTokens: Send + Sync {
 /// since it cannot tell which of them were revoked: a list in memory begins
 /// when its process starts, and a list in Redis when it finds that its
 /// server is new, restarted, was replaced or lost its data, any of which may
-/// have lost entries (ADR 0099). The client gets a 401, and refreshes.
+/// have lost entries (ADR 0099). The client gets a 401, and refreshes: once,
+/// since a list says so only when a token issued from then on is accepted.
 #[async_trait]
 pub trait RevokedTokens: Send + Sync {
     /// Refuses the access tokens of each of `sessions` for `ttl`, or for
@@ -212,8 +213,9 @@ pub trait RevokedTokens: Send + Sync {
     /// Whether a token that names `principal`, of `session`, issued at
     /// `issued_at`, is refused: it is listed, or it was issued before the
     /// list began. `issued_at` has whole seconds, as `iat` does, so a token
-    /// of the second the list began is refused too. Fails when the answer
-    /// cannot be had, and the token must then be refused too.
+    /// of the second the list began is refused too, and the answer waits
+    /// for that second to end. Fails when the answer cannot be had, and the
+    /// token must then be refused too.
     async fn is_revoked(
         &self,
         principal: Uuid,

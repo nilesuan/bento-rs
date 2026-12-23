@@ -594,8 +594,8 @@ mod binary {
     /// A cache server on this machine, for the identity module
     /// (`IDENTITY_CACHE_URL`). It answers `PING`, and `AUTH` whatever the
     /// password; `CONFIG` with its `maxmemory-policy`, or, without one, with
-    /// an error, as ElastiCache and MemoryDB do; `EVAL` as a script that
-    /// returns 1 does, or with the error it is given, for every script or
+    /// an error, as ElastiCache and MemoryDB do; `EVAL` as the scripts that
+    /// the module runs do, or with the error it is given, for every script or
     /// for those whose first key starts as it is told; `MGET` as one that
     /// has none of the keys does; `INFO` with its `run_id`, or as it is
     /// told; and anything else with an error, which the client ignores as it
@@ -699,6 +699,11 @@ mod binary {
                 ("AUTH", _, _) => "+OK\r\n".to_owned(),
                 ("CONFIG", Some(policy), _) => {
                     format!("*2\r\n{}{}", bulk("maxmemory-policy"), bulk(policy))
+                }
+                // The script that begins the list of revoked tokens has two
+                // keys, and returns when it began, and that it did.
+                ("EVAL", _, None) if arguments.get(1).is_some_and(|keys| keys == "2") => {
+                    "*2\r\n:1766448000\r\n:1\r\n".to_owned()
                 }
                 ("EVAL", _, None) => ":1\r\n".to_owned(),
                 ("EVAL", _, Some(refusal)) => format!("-{refusal}\r\n"),
@@ -949,8 +954,9 @@ mod binary {
                 );
             }
             // Each ran the list's script on its two kinds of key, then read
-            // the list, and did not begin it.
-            assert_eq!(cache.count("INFO"), 2, "{:?}", cache.names());
+            // the list, with the server's role and its run, and did not
+            // begin it.
+            assert_eq!(cache.count("INFO"), 4, "{:?}", cache.names());
             assert_eq!(cache.count("EVAL"), 4, "{:?}", cache.names());
         }
     }
