@@ -296,6 +296,17 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
                  module outside the inline modules.",
                 places = integrations::PLACES,
             )
+        } else if missing.unread {
+            format!(
+                "{file}:{line}: the check that use cases ask their Authorizer cannot read a `cfg` or \
+                 a `cfg_attr` of the module `{module}`, of an inline module around it or of its \
+                 file, so it cannot tell whether a build without `test` compiles the module, nor \
+                 which file rustc reads it from, and it does not read the use cases in it. rustc \
+                 1.97.0 reads a `cfg` as one predicate, with a comma after it or none: an option, \
+                 such as `test` or `feature = \"x\"`, `true`, `false`, or `all`, `any` or `not` of \
+                 others, and a `cfg_attr` as a predicate, a comma and the attributes that it gives, \
+                 and it refuses any other, as `cfg()` or `cfg(a, b)`: write it so."
+            )
         } else if missing.looked.is_empty() {
             format!(
                 "{file}:{line}: the check that use cases ask their Authorizer cannot tell which \
@@ -5162,6 +5173,153 @@ let f = br##\"\"#
             "{}",
             found[0]
         );
+    }
+
+    #[test]
+    fn a_module_under_a_cfg_with_a_comma_after_it_is_checked_as_rustc_compiles_it() {
+        // The review of 8cbc343: rustc 1.97.0 and 1.100.1 compile
+        // `#[cfg(not(test),)]` as `#[cfg(not(test))]`, but the check took the
+        // comma for a `cfg` that does not parse, kept in no build: it skipped
+        // the module, and passed a use case in it that never asks, which
+        // `main` refused.
+        let leak = use_case(LOAD, LOAD);
+        let asks = use_case(ASK, LOAD);
+        // A `mod`, a `mod` in an inline module, and a file's own `#![cfg]`,
+        // with what `attribute` gives each.
+        let each = |attribute: &str| -> [Vec<String>; 3] {
+            [
+                crate_of(&[
+                    ("lib.rs", &format!("#[{attribute}]\nmod live;\n")),
+                    ("live.rs", &leak),
+                    ("x.rs", &asks),
+                ]),
+                crate_of(&[
+                    (
+                        "lib.rs",
+                        &format!("#[{attribute}]\nmod outer {{\n    pub mod live;\n}}\n"),
+                    ),
+                    ("outer/live.rs", &leak),
+                    ("x/live.rs", &asks),
+                ]),
+                crate_of(&[
+                    ("lib.rs", "mod outer;\n"),
+                    ("outer.rs", &format!("#![{attribute}]\npub mod live;\n")),
+                    ("outer/live.rs", &leak),
+                ]),
+            ]
+        };
+        for (attribute, refused) in [
+            ("cfg(not(test),)", true),
+            ("cfg(feature = \"p\",)", true),
+            ("cfg(not(feature = \"p\",))", true),
+            ("cfg(all(feature = \"a\", feature = \"b\",),)", true),
+            ("cfg(all(),)", true),
+            ("cfg(any(),)", false),
+            ("cfg(test,)", false),
+            ("cfg_attr(feature = \"p\",)", true),
+            ("cfg_attr(feature = \"p\", allow(unused),)", true),
+        ] {
+            for found in each(attribute) {
+                assert_eq!(found.len(), usize::from(refused), "{attribute}: {found:#?}");
+                assert!(
+                    found.iter().all(|problem| problem.contains("live.rs:")
+                        && problem.contains("`GetInvoice::execute` takes")),
+                    "{attribute}: {found:#?}"
+                );
+            }
+        }
+        // A `cfg_attr` with a comma after the `#[path]` that it gives: where
+        // it holds, rustc reads the module from x.rs, or for an inline
+        // module, from the directory x, which hold a use case that asks, and
+        // where it does not, from live.rs or outer/live.rs.
+        let [declared, ..] = each("cfg_attr(feature = \"p\", path = \"x.rs\",)");
+        let [_, inline, _] = each("cfg_attr(feature = \"p\", path = \"x\",)");
+        for (found, file) in [(declared, "live.rs"), (inline, "outer/live.rs")] {
+            assert_eq!(found.len(), 1, "{found:#?}");
+            assert!(
+                found[0].starts_with(&format!("{SRC}/{file}:")),
+                "{found:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_module_under_a_cfg_that_the_check_cannot_read_is_refused() {
+        // A `cfg` that rustc refuses, as one of no predicate or two, the
+        // check cannot read: it cannot tell whether a build without `test`
+        // compiles the module, nor which file rustc reads it from. It refuses
+        // the module, as one it cannot tell about, and never skips it.
+        let leak = use_case(LOAD, LOAD);
+        for attribute in [
+            "cfg()",
+            "cfg(feature = \"a\", feature = \"b\")",
+            "cfg(not(test),,)",
+            "cfg_attr(feature = \"p\")",
+            "cfg_attr(feature = \"p\", cfg(feature = \"a\", feature = \"b\"))",
+        ] {
+            for (files, file, line, module) in [
+                (
+                    vec![
+                        ("lib.rs".to_owned(), format!("#[{attribute}]\nmod live;\n")),
+                        ("live.rs".to_owned(), leak.clone()),
+                    ],
+                    "lib.rs",
+                    2,
+                    "live",
+                ),
+                (
+                    vec![
+                        (
+                            "lib.rs".to_owned(),
+                            format!("#[{attribute}]\nmod outer {{\n    pub mod live;\n}}\n"),
+                        ),
+                        ("outer/live.rs".to_owned(), leak.clone()),
+                    ],
+                    "lib.rs",
+                    3,
+                    "outer::live",
+                ),
+                (
+                    vec![
+                        ("lib.rs".to_owned(), "mod outer;\n".to_owned()),
+                        (
+                            "outer.rs".to_owned(),
+                            format!("#![{attribute}]\npub mod live;\n"),
+                        ),
+                        ("outer/live.rs".to_owned(), leak.clone()),
+                    ],
+                    "outer.rs",
+                    1,
+                    "outer",
+                ),
+            ] {
+                let files: Vec<(&str, &str)> = files
+                    .iter()
+                    .map(|(path, text)| (path.as_str(), text.as_str()))
+                    .collect();
+                let found = crate_of(&files);
+                assert_eq!(found.len(), 1, "{attribute}: {found:#?}");
+                for told in [
+                    format!(
+                        "{SRC}/{file}:{line}: the check that use cases ask their Authorizer \
+                         cannot read a `cfg` or a `cfg_attr` of the module `{module}`"
+                    ),
+                    "so it cannot tell whether a build without `test` compiles the module"
+                        .to_owned(),
+                    "with a comma after it or none".to_owned(),
+                ] {
+                    assert!(found[0].contains(&told), "{told}: {}", found[0]);
+                }
+            }
+        }
+        // Where a `cfg` that the check reads leaves the module out of every
+        // build without `test`, rustc does not read the other: neither does
+        // the check.
+        let found = crate_of(&[
+            ("lib.rs", "#[cfg(any())]\n#[cfg()]\nmod live;\n"),
+            ("live.rs", &leak),
+        ]);
+        assert_eq!(found, Vec::<String>::new());
     }
 
     #[test]
