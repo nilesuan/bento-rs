@@ -803,6 +803,15 @@ impl Default for Condition {
 /// of. Past them it does not tell.
 const OPTIONS: usize = 10;
 
+/// How many places [`Walk::places`] tries for a module: those that its own
+/// attributes may give it, in each directory that the inline modules around
+/// its `mod` may be in, which each multiplies by those that its own
+/// attributes may give it. Past them it tries none, and does not tell where
+/// rustc reads the module from ([`Missing::many`]), as [`one_always`] does
+/// not tell past [`OPTIONS`] options: as many as ten `cfg_attr`s on their
+/// own options give.
+pub(crate) const PLACES: usize = 1 << OPTIONS;
+
 /// Whether every build without `test` keeps one of the items whose
 /// conditions are `each`, whatever else it sets: as for `#[cfg(unix)]` and
 /// `#[cfg(not(unix))]`. It tries each value of each option that they test,
@@ -1407,16 +1416,16 @@ pub struct Declarations {
     /// a `#[path]` can, is each of them, in the order they are read.
     pub modules: BTreeMap<PathBuf, Vec<Vec<String>>>,
     /// The modules that the build compiles, where rustc reads them from a
-    /// file that is not there, or from one that the walk cannot name. In
-    /// any build, none: each place it looks in is one that a build may
-    /// give.
-    pub missing: Vec<Missing>,
+    /// file that is not there, or from one that the walk cannot name, or
+    /// does not try ([`Missing::many`]). In any build, only the last: each
+    /// place it looks in is one that a build may give.
+    pub missing: BTreeSet<Missing>,
 }
 
 /// A module that a build compiles, as [`declared`] reads it, whose file is
 /// not where rustc reads it from, which fails the build (E0583), or whose
-/// file the walk cannot name.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// file the walk cannot name, or does not try to.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Missing {
     /// The file that declares it.
     pub file: PathBuf,
@@ -1429,8 +1438,14 @@ pub struct Missing {
     /// build that compiles it. Empty where its name, or that of an inline
     /// module around it that names the directory it is in, is not all
     /// ASCII: rustc names the file after the name's normalization, NFC,
-    /// which the walk does not do, so it cannot tell which file that is.
+    /// which the walk does not do, so it cannot tell which file that is;
+    /// and where it is [`Self::many`].
     pub looked: Vec<PathBuf>,
+    /// Whether the walk tries none of the places that rustc may read it
+    /// from, in some build, since there are more than [`PLACES`] of them:
+    /// it does not read the module, in any build, nor tell which file a
+    /// build reads it from.
+    pub many: bool,
 }
 
 /// The ignored tests of one test binary in `build`, as its files declare
@@ -1521,15 +1536,47 @@ impl Walk<'_> {
             let mut written_path = listed.clone();
             written_path.extend(written(&module.within));
             written_path.push(module.written.clone());
-            let each = self.places(file, &dir, &condition, &module);
+            let name = written(&module.within)
+                .into_iter()
+                .chain([module.written.clone()])
+                .collect::<Vec<_>>()
+                .join("::");
+            let Some(each) = self.places(file, &dir, &condition, &module) else {
+                // Past `PLACES`, the walk tries none, where a build may
+                // compile the module, as each build in `Build::Any` may.
+                let kept = module
+                    .within
+                    .iter()
+                    .fold(condition.and(&module.kept), |kept, inline| {
+                        kept.and(&inline.kept)
+                    });
+                let needed = match self.build {
+                    Build::Any | Build::Of(_) => true,
+                    Build::OutsideTests => kept.possible(),
+                };
+                if needed {
+                    self.found.missing.insert(Missing {
+                        file: file.to_path_buf(),
+                        line: module.line,
+                        module: name,
+                        looked: Vec::new(),
+                        many: true,
+                    });
+                }
+                continue;
+            };
             // A file is read once, as the module, in each build that reads
-            // it there.
+            // it there, in the order the walk first finds it.
             let mut reads: Vec<((PathBuf, PathBuf), Vec<Condition>)> = Vec::new();
+            let mut index: BTreeMap<(PathBuf, PathBuf), usize> = BTreeMap::new();
             for place in &each {
                 let key = (place.file.clone(), place.dir.clone());
-                match reads.iter_mut().find(|(read, _)| *read == key) {
+                match index.get(&key).and_then(|at| reads.get_mut(*at)) {
                     Some((_, conditions)) => conditions.push(place.condition.clone()),
-                    None => reads.push((key, vec![place.condition.clone()])),
+                    None => {
+                        index.insert(key.clone(), reads.len());
+                        reads.push((key, vec![place.condition.clone()]));
+                    }
                 }
             }
             let mut there = BTreeSet::new();
@@ -1548,23 +1595,17 @@ impl Walk<'_> {
                 if !needed || place.named && there.contains(&place.file) {
                     continue;
                 }
-                let missing = Missing {
+                self.found.missing.insert(Missing {
                     file: file.to_path_buf(),
                     line: module.line,
-                    module: written(&module.within)
-                        .into_iter()
-                        .chain([module.written.clone()])
-                        .collect::<Vec<_>>()
-                        .join("::"),
+                    module: name.clone(),
                     looked: if place.named {
                         place.looked
                     } else {
                         Vec::new()
                     },
-                };
-                if !self.found.missing.contains(&missing) {
-                    self.found.missing.push(missing);
-                }
+                    many: false,
+                });
             }
         }
         self.open.pop();
@@ -1574,14 +1615,24 @@ impl Walk<'_> {
     /// Where rustc may read `module`, which `file` declares, from: each file,
     /// in the order the walk reads them. `dir` holds the files of the
     /// modules that `file` declares outside inline modules, in the builds
-    /// where `condition` holds.
+    /// where `condition` holds. `None` past [`PLACES`] places, of which it
+    /// tries none: each inline module around the `mod` multiplies them.
     fn places(
         &self,
         file: &Path,
         dir: &Path,
         condition: &Condition,
         module: &Declaration,
-    ) -> Vec<Looked> {
+    ) -> Option<Vec<Looked>> {
+        let count = module
+            .within
+            .iter()
+            .try_fold(module.places.len(), |count, inline| {
+                count.checked_mul(inline.directories.len())
+            });
+        if count.is_none_or(|count| count > PLACES) {
+            return None;
+        }
         // Inside inline modules, a module's file is in their directories,
         // and so is a file that `#[path]` names. In any build, each of them
         // may be in several. Each with the builds that put it there, and
@@ -1650,7 +1701,7 @@ impl Walk<'_> {
                 }
             }
         }
-        each
+        Some(each)
     }
 }
 
@@ -1715,20 +1766,35 @@ pub fn test_roots(root: &Path) -> Result<Vec<PathBuf>, String> {
 /// the file holds. A helper of the binary's tests gives `binary`, wherever
 /// it is.
 pub fn built_from(root: &Path) -> Result<BTreeMap<PathBuf, BTreeSet<&'static str>>, String> {
-    Ok(built_from_roots(&test_roots(root)?, |path| {
+    built_from_roots(&test_roots(root)?, |path| {
         fs::read_to_string(root.join(path)).ok()
-    }))
+    })
 }
 
 /// What [`built_from`] gives for the test binaries whose modules start from
-/// `roots`, with `read` giving a file's contents.
+/// `roots`, with `read` giving a file's contents. An error where the walk
+/// does not tell which files a module may be read from ([`Missing::many`]),
+/// which a change to any of them may call for.
 fn built_from_roots(
     roots: &[PathBuf],
     read: impl Fn(&Path) -> Option<String>,
-) -> BTreeMap<PathBuf, BTreeSet<&'static str>> {
+) -> Result<BTreeMap<PathBuf, BTreeSet<&'static str>>, String> {
     let mut built: BTreeMap<PathBuf, BTreeSet<&'static str>> = BTreeMap::new();
     for root in roots {
         let declarations = declared(root, Build::Any, &read);
+        if let Some(many) = declarations.missing.iter().find(|missing| missing.many) {
+            return Err(format!(
+                "{file}:{line}: the `cfg_attr`s of the module `{module}` and of the inline \
+                 modules around it may give it more than {PLACES} places to be read from, of \
+                 which xtask tries none, so it cannot tell which files the tests of {root} are \
+                 built from, nor which integrations a change calls for. Give them fewer \
+                 `#[cfg_attr(…, path = …)]`s, or declare the module outside the inline modules.",
+                file = affected::printable(&many.file),
+                line = many.line,
+                module = many.module,
+                root = affected::printable(root),
+            ));
+        }
         let mut held: BTreeSet<&'static str> = declarations
             .tests
             .iter()
@@ -1747,7 +1813,7 @@ fn built_from_roots(
             built.entry(file).or_default().extend(held.iter().copied());
         }
     }
-    built
+    Ok(built)
 }
 
 /// A test binary that `cargo test` builds.
@@ -3354,6 +3420,7 @@ cargo() {{
             line,
             module: module.to_owned(),
             looked: looked.iter().map(PathBuf::from).collect(),
+            many: false,
         };
         let gone = missing("gone", 2, &["src/gone.rs", "src/gone/mod.rs"]);
         let optional = missing("optional", 4, &["src/optional.rs", "src/optional/mod.rs"]);
@@ -3372,17 +3439,91 @@ cargo() {{
             found.modules.get(Path::new("src/Kelvin.rs")),
             Some(&vec![vec!["Kelvin".to_owned()]])
         );
-        assert_eq!(found.missing, [gone.clone(), optional, inner.clone()]);
+        assert_eq!(
+            found.missing,
+            BTreeSet::from([gone.clone(), optional, inner.clone()])
+        );
         let built = Configuration::from_lines(["unix", "test"]);
         assert_eq!(
             declared(Path::new("src/lib.rs"), Build::Of(&built), read).missing,
-            [gone, tests, inner]
+            BTreeSet::from([gone, tests, inner])
         );
         assert_eq!(
             declared(Path::new("src/lib.rs"), Build::Any, read).missing,
-            [],
+            BTreeSet::new(),
             "any build reads what may be there"
         );
+    }
+
+    #[test]
+    fn past_the_places_it_tries_the_walk_tells_none_at_once() {
+        // The review of 6cbe054: `mod leaf;` in 14 inline modules, each of
+        // which a `cfg_attr` may give a `#[path]`, took the walk 112 s, in
+        // 2^14 places. Past `PLACES`, it tries none, and says so in every
+        // build that may compile it; in one build, there is one place.
+        let nested = |depth: usize| {
+            let mut lib = String::new();
+            for level in 0..depth {
+                lib.push_str(&format!(
+                    "#[cfg_attr(feature = \"f{level}\", path = \"d{level}\")]\nmod m{level} {{\n"
+                ));
+            }
+            lib.push_str("mod leaf;\n");
+            lib.push_str(&"}\n".repeat(depth));
+            lib
+        };
+        let leaf: PathBuf = (0..14)
+            .map(|level| format!("m{level}"))
+            .fold(PathBuf::from("tests"), |path, name| path.join(name))
+            .join("leaf.rs");
+        let files: BTreeMap<PathBuf, String> = [
+            (PathBuf::from("tests/contract.rs"), nested(14)),
+            (leaf.clone(), "#[test]\nfn reads() {}\n".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let read = |path: &Path| files.get(path).cloned();
+        let many = Missing {
+            file: PathBuf::from("tests/contract.rs"),
+            line: 29,
+            module: (0..14)
+                .map(|level| format!("m{level}"))
+                .chain(["leaf".to_owned()])
+                .collect::<Vec<_>>()
+                .join("::"),
+            looked: Vec::new(),
+            many: true,
+        };
+        assert_eq!(nested(14).lines().nth(many.line - 1), Some("mod leaf;"));
+        let started = std::time::Instant::now();
+        for build in [Build::Any, Build::OutsideTests] {
+            let found = declared(Path::new("tests/contract.rs"), build, read);
+            assert_eq!(found.missing, BTreeSet::from([many.clone()]), "{build:?}");
+            assert_eq!(found.files, [PathBuf::from("tests/contract.rs")]);
+        }
+        let error = built_from_roots(&[PathBuf::from("tests/contract.rs")], read)
+            .expect_err("the walk cannot tell what the tests are built from");
+        assert!(
+            error.starts_with("tests/contract.rs:29: the `cfg_attr`s of the module `m0::")
+                && error.contains(&format!("more than {PLACES} places")),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        // In one build, each inline module is in one directory.
+        let built = Configuration::from_lines(["unix"]);
+        let found = declared(Path::new("tests/contract.rs"), Build::Of(&built), read);
+        assert_eq!(found.missing, BTreeSet::new());
+        assert_eq!(found.files, [PathBuf::from("tests/contract.rs"), leaf]);
+        // At the bound, it tries each place, as before.
+        let found = declared(Path::new("tests/contract.rs"), Build::Any, |path: &Path| {
+            (path == Path::new("tests/contract.rs")).then(|| nested(10))
+        });
+        assert_eq!(1 << 10, PLACES);
+        assert_eq!(found.missing, BTreeSet::new());
     }
 
     #[test]
@@ -3906,7 +4047,8 @@ cargo() {{
         .into_iter()
         .map(PathBuf::from)
         .collect();
-        let built = built_from_roots(&roots, |path| files.get(path).cloned());
+        let built = built_from_roots(&roots, |path| files.get(path).cloned())
+            .expect("the walk tries each place");
         let into = |file: &str| -> Vec<&'static str> {
             built
                 .get(Path::new(file))

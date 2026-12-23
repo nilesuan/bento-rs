@@ -238,7 +238,17 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
     for missing in &declared.missing {
         let file = missing.file.display();
         let (line, module) = (missing.line, &missing.module);
-        problems.push(if missing.looked.is_empty() {
+        problems.push(if missing.many {
+            format!(
+                "{file}:{line}: the check that use cases ask their Authorizer cannot tell which \
+                 file rustc reads the module `{module}` from, so it cannot read the use cases in \
+                 it: the `cfg_attr`s of the module and of the inline modules around it may give \
+                 it more than {places} places, of which the check tries none, as each inline \
+                 module multiplies the places of those inside it. Give them fewer \
+                 `#[cfg_attr(…, path = …)]`s, or declare the module outside the inline modules.",
+                places = integrations::PLACES,
+            )
+        } else if missing.looked.is_empty() {
             format!(
                 "{file}:{line}: the check that use cases ask their Authorizer cannot tell which \
                  file rustc reads the module `{module}` from, so it cannot read the use cases in \
@@ -6149,6 +6159,83 @@ impl Other {
         );
         fixture.write(&format!("{SRC}/cafe/inner.rs"), &use_case(ASK, LOAD));
         assert_eq!(check(&fixture.0), Ok(Vec::new()));
+    }
+
+    /// A `lib.rs` whose `mod leaf;` is in `depth` inline modules, each of
+    /// which a `cfg_attr` on its own feature may give a `#[path]`: `2^depth`
+    /// places that rustc may read it from.
+    fn nested(depth: usize) -> String {
+        let mut lib = String::new();
+        for level in 0..depth {
+            let indent = "    ".repeat(level);
+            lib.push_str(&format!(
+                "{indent}#[cfg_attr(feature = \"f{level}\", path = \"d{level}\")]\n{indent}mod \
+                 m{level} {{\n"
+            ));
+        }
+        lib.push_str(&format!("{}mod leaf;\n", "    ".repeat(depth)));
+        for level in (0..depth).rev() {
+            lib.push_str(&format!("{}}}\n", "    ".repeat(level)));
+        }
+        lib
+    }
+
+    #[test]
+    fn a_module_with_more_places_than_the_check_tries_is_refused_at_once() {
+        // The review of 6cbe054: the check took 112 s on this `lib.rs` at
+        // depth 14, with or without the module's files, though rustc reads
+        // it at once, from one of 2^14 places.
+        let fixture = crate::Fixture::new();
+        fixture.write(&format!("{SRC}/lib.rs"), &nested(14));
+        let mut leaf = String::from(SRC);
+        for level in 0..14 {
+            leaf.push_str(&format!("/m{level}"));
+        }
+        fixture.write(&format!("{leaf}/leaf.rs"), &use_case(LOAD, LOAD));
+        let started = std::time::Instant::now();
+        let found = check(&fixture.0).expect("the fixture can be read");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(found.len(), 1, "{found:#?}");
+        let line = line_of(&nested(14), "mod leaf;");
+        for told in [
+            format!(
+                "{SRC}/lib.rs:{line}: the check that use cases ask their Authorizer cannot tell \
+                 which file rustc reads the module `m0::m1::m2::m3::m4::m5::m6::m7::m8::m9::m10::\
+                 m11::m12::m13::leaf` from"
+            ),
+            format!(
+                "may give it more than {} places, of which the check tries none",
+                integrations::PLACES
+            ),
+        ] {
+            assert!(found[0].contains(&told), "{told}: {}", found[0]);
+        }
+        // At the bound, it tries each, as rustc reads the one there.
+        fixture.write(&format!("{SRC}/lib.rs"), &nested(10));
+        let mut leaf = String::from(SRC);
+        for level in 0..10 {
+            leaf.push_str(&format!("/m{level}"));
+        }
+        fixture.write(&format!("{leaf}/leaf.rs"), &use_case(LOAD, LOAD));
+        assert_eq!(1 << 10, integrations::PLACES);
+        let found = check(&fixture.0).expect("the fixture can be read");
+        assert!(
+            !found.is_empty()
+                && found
+                    .iter()
+                    .all(|problem| problem.contains("E0583") || problem.contains("leaf.rs:")),
+            "{found:#?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|problem| problem.contains("`GetInvoice::execute` takes")),
+            "{found:#?}"
+        );
     }
 
     #[test]
