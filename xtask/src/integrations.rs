@@ -1576,8 +1576,8 @@ impl Walk<'_> {
             };
             // A file is read once, as the module, in each build that reads
             // it there, in the order the walk first finds it.
-            let mut reads: Vec<((PathBuf, Option<String>), Vec<Condition>)> = Vec::new();
-            let mut index: BTreeMap<(PathBuf, Option<String>), usize> = BTreeMap::new();
+            let mut reads: Vec<(Source, Vec<Condition>)> = Vec::new();
+            let mut index: BTreeMap<Source, usize> = BTreeMap::new();
             for place in &each {
                 let key = (place.file.clone(), place.own.clone());
                 match index.get(&key).and_then(|at| reads.get_mut(*at)) {
@@ -1755,6 +1755,10 @@ struct Looked {
     /// The files that rustc looks for there.
     looked: Vec<PathBuf>,
 }
+
+/// A file that the walk reads a module from, and the name of the module
+/// where the file is named after it: a [`Looked`]'s `file` and `own`.
+type Source = (PathBuf, Option<String>);
 
 /// The directory that holds `path`.
 fn parent(path: &Path) -> PathBuf {
