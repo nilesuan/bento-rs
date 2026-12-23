@@ -118,61 +118,61 @@ The template takes no backups. Applying a migration, deleting a dead job or a fi
 
 With `bento migrate` as a step of its own ([step 5](#deployment-procedure)), the step can connect as a database role that owns the schemas, and the instances as one that may only read and write rows. An instance, and whatever runs SQL through it, then cannot change the schema, nor disable the trigger that refuses edits to the records of changes: only the tables' owner, or a superuser, can ([ADR 0046](../adr/0046-refuse-edits-to-records-of-changes.md)). No migration grants anything, since the roles are each project's own. The template's Compose file and CI use one login, a superuser.
 
-- **`migrate`** connects as the migration role, `bento_migrate` below, in `DATABASE_URL` and in each `<MODULE>_DATABASE_URL`, which are all the settings it needs: keep them out of the instances' settings, or an instance could act as the owner. It needs `CREATE` on each database on every run, not only the first: each run asks to create each module's schema if it is missing, and Postgres checks the right before it looks.
-- **The instances, and the one-off commands run with their settings** (`grant-role`, `attach-policy` and `detach-policy`), connect as `bento_app` in every database URL, `DATABASE_READ_URL` and each `<MODULE>_DATABASE_READ_URL` included, with `DATABASE_RUN_MIGRATIONS=false`. With `true`, the default, each stops as it starts, with "permission denied for database", even once the schemas exist.
+- **`migrate`** connects as the migration role, `app_migrate` in the SQL below, in `DATABASE_URL` and in each `<MODULE>_DATABASE_URL`, which are all the settings it needs: keep them out of the instances' settings, or an instance could act as the owner. It needs `CREATE` on each database on every run, not only the first: each run asks to create each module's schema if it is missing, and Postgres checks the right before it looks.
+- **The instances, and the one-off commands run with their settings** (`grant-role`, `attach-policy` and `detach-policy`), connect as `app_instance` in every database URL, `DATABASE_READ_URL` and each `<MODULE>_DATABASE_READ_URL` included, with `DATABASE_RUN_MIGRATIONS=false`. With `true`, the default, each stops as it starts, with "permission denied for database", even once the schemas exist.
 
 Before the first `migrate`, run this SQL with psql. The roles are made once for each server, and the rest runs in each database: the central one, and each module's own.
 
 ```sql
 -- As an administrator, once for each server; psql asks for each password:
-CREATE ROLE bento_migrate LOGIN;
-CREATE ROLE bento_app LOGIN;
-\password bento_migrate
-\password bento_app
+CREATE ROLE app_migrate LOGIN;
+CREATE ROLE app_instance LOGIN;
+\password app_migrate
+\password app_instance
 -- Then, for each database, naming it:
-GRANT CREATE ON DATABASE <database> TO bento_migrate;
+GRANT CREATE ON DATABASE <database> TO app_migrate;
 
--- As bento_migrate, connected to each database:
-ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO bento_app;
-ALTER DEFAULT PRIVILEGES GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO bento_app;
-ALTER DEFAULT PRIVILEGES GRANT USAGE ON SEQUENCES TO bento_app;
+-- As app_migrate, connected to each database:
+ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO app_instance;
+ALTER DEFAULT PRIVILEGES GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_instance;
+ALTER DEFAULT PRIVILEGES GRANT USAGE ON SEQUENCES TO app_instance;
 ```
 
-`\password` sends each password hashed, so that it reaches neither the server's log nor psql's history. The defaults give `bento_app` what it needs on each schema and table that `bento_migrate` creates in that database from then on, a new module's included; set `IN SCHEMA`, they would miss a new schema. The template makes no sequence: the line for them is for a project that does, such as with a `serial` column.
+`\password` sends each password hashed, so that it reaches neither the server's log nor psql's history. The defaults give `app_instance` what it needs on each schema and table that `app_migrate` creates in that database from then on, a new module's included; set `IN SCHEMA`, they would miss a new schema. The template makes no sequence: the line for them is for a project that does, such as with a `serial` column. A database first made before PostgreSQL 15 also lets every role create in its `public` schema: there, an administrator connects to it and runs `REVOKE CREATE ON SCHEMA public FROM PUBLIC;` too.
 
-**Where the migrations already ran,** the login that ran them owns the schemas, so it stays the migration role: put its name in place of `bento_migrate`, here and in the check below, and create only `bento_app`. Connected as that login to each database, run the three defaults above, then grant what exists, naming the modules' schemas in that database, which `\dn` lists:
+**Where the migrations already ran,** the login that ran them owns the schemas, so it stays the migration role: put its name in place of `app_migrate`, here and in the check below, and create only `app_instance`. Connected as that login to each database, run the three defaults above, then grant what exists, naming the modules' schemas in that database, which `\dn` lists:
 
 ```sql
-GRANT USAGE ON SCHEMA <schemas> TO bento_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA <schemas> TO bento_app;
-GRANT USAGE ON ALL SEQUENCES IN SCHEMA <schemas> TO bento_app;
+GRANT USAGE ON SCHEMA <schemas> TO app_instance;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA <schemas> TO app_instance;
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA <schemas> TO app_instance;
 ```
 
-The instances' settings have held that login's password until now. Once every database URL of every instance names `bento_app`, change it with `\password`, and give the new one to `migrate` alone. Use that login for nothing else there: the defaults give `bento_app` rights to whatever it creates.
+The instances' settings have held that login's password until now. Once every database URL of every instance names `app_instance`, change it with `\password`, and give the new one to `migrate` alone. Use that login for nothing else there: the defaults give `app_instance` rights to whatever it creates.
 
-**Optionally,** `bento_migrate` takes back what the instances never use: `UPDATE` and `DELETE` on the records of changes, as [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md) suggests, and everything on the migration histories. Run each line in its module's database:
+**Optionally,** `app_migrate` takes back what the instances never use: `UPDATE` and `DELETE` on the records of changes, as [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md) suggests, and everything on the migration histories. Run each line in its module's database:
 
 ```sql
-REVOKE UPDATE, DELETE ON <module>.changes FROM bento_app;  -- access, features, files, identity, jobs, orders and users
-REVOKE ALL ON <module>._sqlx_migrations FROM bento_app;    -- every module
+REVOKE UPDATE, DELETE ON <module>.changes FROM app_instance;  -- access, features, files, identity, jobs, orders and users
+REVOKE ALL ON <module>._sqlx_migrations FROM app_instance;    -- every module
 ```
 
-The trigger already refuses those edits; the revoke keeps refusing them to `bento_app` even if the trigger is disabled. Without `DELETE`, though, the instances could not delete old records of changes either, as a retention period for them would, if #89 adds one: a project that sets such a period keeps `DELETE`. A table that a later migration adds, such as a new module's history, gets the defaults, so revoke on it too.
+The trigger already refuses those edits; the revoke keeps refusing them to `app_instance` even if the trigger is disabled. Without `DELETE`, though, the instances could not delete old records of changes either, as a retention period for them would, if #89 adds one: a project that sets such a period keeps `DELETE`. A table that a later migration adds, such as a new module's history, gets the defaults, so revoke on it too.
 
-**Check each database**, since `/health/ready` cannot see a missing grant: with a schema missed, an instance reports ready while that module's requests answer 500, logging "permission denied for schema" and its name. This query lists what `bento_app` may not do to each table that `bento_migrate` owns, leaving out what the revokes above take back, and Postgres's own tables, which the server's first superuser owns. It returns no rows when the tables' grants are whole, and does not look at sequences:
+**Check each database**, since `/health/ready` cannot see a missing grant: with a schema missed, an instance reports ready while that module's requests answer 500, logging "permission denied for schema" and its name. This query lists what `app_instance` may not do to each table that `app_migrate` owns, leaving out what the revokes above take back, and Postgres's own tables, which the server's first superuser owns. It returns no rows when the tables' grants are whole, and does not look at sequences:
 
 ```sql
 SELECT t.schemaname, t.tablename, p.privilege
 FROM pg_tables t
 CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE')) AS p(privilege)
-WHERE t.tableowner = 'bento_migrate' AND t.tablename <> '_sqlx_migrations'
+WHERE t.tableowner = 'app_migrate' AND t.tablename <> '_sqlx_migrations'
   AND t.schemaname NOT IN ('pg_catalog', 'information_schema')
   AND NOT (t.tablename = 'changes' AND p.privilege IN ('UPDATE', 'DELETE'))
-  AND NOT (has_schema_privilege('bento_app', t.schemaname, 'USAGE')
-       AND has_table_privilege('bento_app', format('%I.%I', t.schemaname, t.tablename), p.privilege));
+  AND NOT (has_schema_privilege('app_instance', t.schemaname, 'USAGE')
+       AND has_table_privilege('app_instance', format('%I.%I', t.schemaname, t.tablename), p.privilege));
 ```
 
-**Checked** by hand on 2026-12-23, on PostgreSQL 18.7 from `docker-compose.yml`, with `main` at `11bcb6b`, not in CI. In a central database and the files module's own (`FILES_DATABASE_URL`), with two roles that are not superusers, set up only by the SQL above, `migrate` exited 0, and the check returned no rows. As `bento_app`, with `DATABASE_RUN_MIGRATIONS=false`, `serve` and `work` answered 200 on `/health/ready`, `grant-role`, `attach-policy` and `detach-policy` exited 0, each of the 73 operations in [`openapi.json`](../../server/openapi.json) succeeded, `work` erased a deleted user from every module, and no log said "permission denied". After the revokes, on all seven tables of changes and every history, the check still returned no rows, the 73 operations succeeded again, with the lists read through `DATABASE_READ_URL` and `FILES_DATABASE_READ_URL`, and each of the seven tables gained records. `bento_app` could not disable the trigger ("must be owner of table changes"), drop it or replace its function, truncate the records, set `session_replication_role`, or create a schema, a table, an index or a trigger. With a schema missed, the check listed its tables, while `/health/ready` answered 200 and sign-up 500. Two databases migrated before any grant, one by a login that is no superuser and one by the server's first superuser, passed the check, and served, after the SQL for migrations that already ran.
+**Checked** by hand on 2026-12-23, on PostgreSQL 18.7 from `docker-compose.yml`, with `main` at `11bcb6b`, not in CI. In a central database and the files module's own (`FILES_DATABASE_URL`), with two roles that are not superusers, set up only by the SQL above, `migrate` exited 0, and the check returned no rows. As `app_instance`, with `DATABASE_RUN_MIGRATIONS=false`, `serve` and `work` answered 200 on `/health/ready`, `grant-role`, `attach-policy` and `detach-policy` exited 0, each of the 73 operations in [`openapi.json`](../../server/openapi.json) succeeded, `work` erased a deleted user from every module, and no log said "permission denied". After the revokes, on all seven tables of changes and every history, the check still returned no rows, the 73 operations succeeded again, with the lists read through `DATABASE_READ_URL` and `FILES_DATABASE_READ_URL`, and each of the seven tables gained records. `app_instance` could not disable the trigger ("must be owner of table changes"), drop it or replace its function, truncate the records, set `session_replication_role`, or create a schema, a table, an index or a trigger. With a schema missed, the check listed its tables, while `/health/ready` answered 200 and sign-up 500. Two databases migrated before any grant, one by a login that is no superuser and one by the server's first superuser, passed the check, and served, after the SQL for migrations that already ran.
 
 ## Verification and observation
 
