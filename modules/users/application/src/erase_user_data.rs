@@ -160,10 +160,12 @@ impl UserEraser for EraseAccount {
 /// succeeded, and on its first try, once the account is gone, even when a
 /// module failed: so that a last pass is set whatever a module does, such
 /// as identity's while the list of revoked tokens refuses its script, even
-/// if the first pass dies (ADR 0074). A later try that fails queues none,
-/// since it cannot tell whether the first did; one that succeeds queues
-/// one, due after whatever a step that failed until then, such as the
-/// listing of the user's tokens, let begin.
+/// if the first pass dies (ADR 0074). A later try that fails, once the
+/// account is gone, queues one only while the erasure's record, below,
+/// names no last pass, as when a worker of an earlier release ran the first
+/// try during the rollout; one that succeeds queues one, due after whatever
+/// a step that failed until then, such as the listing of the user's tokens,
+/// let begin.
 ///
 /// Each erasure has a record in [`Erasures`], which the request notes
 /// before it queues the first pass, and whose id the first pass carries
@@ -210,10 +212,17 @@ impl UserEraser for EraseAccount {
 /// A last pass that an earlier release queued carries no id either, and
 /// erases as it did. It ends the erasure only if no last pass is its
 /// latest, as when a worker of the earlier release ran the first pass of a
-/// deletion that this release noted, and the erasure began before that pass
-/// was due: a later erasure of the id, such as that of an account made
-/// since under it and deleted in turn, goes on, and its own passes erase
-/// what that account made, and end it.
+/// deletion that this release noted to success, and the erasure began
+/// before that pass was due: a later erasure of the id, such as that of an
+/// account made since under it and deleted in turn, goes on, and its own
+/// passes erase what that account made, and end it. Such a worker queues
+/// one at a first try that fails too, once the account is gone; a try of
+/// that first pass that fails here then sets a last pass, so that this one
+/// ends nothing. Run before any try here has found the account gone,
+/// though, it ends the erasure as after a first pass that succeeded, which
+/// the record cannot tell it from: the first pass's next try finds the
+/// erasure finished, erases nothing and queues no last pass, so what a
+/// request still running wrote after this one ran stays (ADR 0094).
 pub struct EraseUserData {
     account: Arc<dyn UserEraser>,
     erasures: Arc<dyn Erasures>,
@@ -327,6 +336,10 @@ impl JobHandler for EraseUserData {
         let mut erase: UserToErase = job.payload()?;
         let id = UserId::from_uuid(erase.user_id);
         let mut failed = Vec::new();
+        // Whether the record that a first pass of this release read names no
+        // last pass: a try of it that fails once the account is gone then
+        // queues one, whichever try it is (ADR 0094).
+        let mut names_no_last_pass = false;
         if let Some(pass) = erase.pass {
             let latest = self
                 .erasures
@@ -347,9 +360,11 @@ impl JobHandler for EraseUserData {
             }
         } else if erase.last_pass_at.is_none() {
             match erase.erasure {
-                Some(erasure) => {
-                    let noted = self.erasures.erasure(id).await?;
-                    if !noted.is_some_and(|noted| noted.id == erasure && !noted.ended) {
+                Some(erasure) => match self.erasures.erasure(id).await? {
+                    Some(noted) if noted.id == erasure && !noted.ended => {
+                        names_no_last_pass = noted.latest_pass.is_none();
+                    }
+                    _ => {
                         // Its erasure has finished, and an account made
                         // since under the id is not the one deleted; or
                         // another erasure, of such an account, has begun,
@@ -361,7 +376,7 @@ impl JobHandler for EraseUserData {
                         );
                         return Ok(());
                     }
-                }
+                },
                 // Queued by an earlier release, whose request noted
                 // nothing: it notes the erasure before the account goes,
                 // and is a pass of that erasure from then on. Each run
@@ -485,9 +500,15 @@ impl JobHandler for EraseUserData {
         }
         // The first try queues the last pass once the account is gone,
         // whatever the modules did, so that one is set even while a module
-        // keeps failing, and even if this job dies (ADR 0074). A later try
-        // that fails queues none: it cannot tell whether the first did.
-        if account_gone && job.attempt() <= 1 {
+        // keeps failing, and even if this job dies (ADR 0074). So does a
+        // later try that read a record naming no last pass, as when a worker
+        // of an earlier release ran the first try during the rollout: else
+        // the last pass that names none, which that try queued, would end
+        // the erasure though no first pass had succeeded, and this pass's
+        // next try would find it finished, erase nothing and queue no last
+        // pass (ADR 0094). A later try of a first pass that an earlier
+        // release queued queues none: noting its erasure set a last pass.
+        if account_gone && (job.attempt() <= 1 || names_no_last_pass) {
             match self.queue_last_pass(&erase, erasure, false).await {
                 Ok(Some(at)) => tracing::info!(
                     user.id = %user.id,
@@ -1829,6 +1850,117 @@ mod tests {
         );
         clock.advance(SETTLE);
         assert_eq!(enrol_again(&register, ada).await.unwrap(), ada);
+    }
+
+    /// During a rollout from 0.2.0: a first pass that this release queued
+    /// failed its first try on a worker of 0.2.0, which queued a last pass
+    /// that names no pass, then fails its second try here, once the account
+    /// is gone. The record names no last pass, so this try, though not the
+    /// first, queues one. The earlier last pass then erases as it did, but
+    /// ends nothing: what a request still running writes after it, the last
+    /// pass that the first queues as it succeeds erases, and that pass ends
+    /// the erasure. Ended by the earlier last pass, the erasure would have
+    /// been finished for that try, which would have erased nothing and
+    /// queued no last pass, and the write would have stayed (#279).
+    #[tokio::test]
+    async fn a_later_try_here_that_fails_once_the_account_is_gone_keeps_an_earlier_last_pass_from_ending_the_erasure()
+     {
+        let clock = Arc::new(ManualClock::at(SystemClock.now()));
+        let users = Arc::new(InMemoryUserRepository::with_clock(clock.clone()));
+        let ada = registered(&users).await;
+        let orders = Arc::new(ModuleData::default());
+        orders.write(ada);
+        let jobs = Arc::new(FakeJobs::new());
+        let down = handler(
+            users.clone(),
+            &jobs,
+            vec![("orders", Arc::new(FakeUserEraser::down()))],
+        );
+        let up = handler(users.clone(), &jobs, vec![("orders", orders.clone())]);
+        let register = RegisterUser::new(users.clone(), users.clone(), clock.clone(), LONGEST_RUN);
+        let erasure = begun(&users, ada).await;
+        let first = first_pass(ada, erasure);
+        // What its first try, on a worker of 0.2.0, queued.
+        let earlier = last_pass(ada, "2026-01-01T00:02:00Z");
+
+        down.handle(&try_of(&first, 2)).await.unwrap_err();
+        up.handle(&job(&earlier)).await.unwrap();
+
+        assert!(!orders.holds(ada), "the earlier last pass erases as it did");
+        assert_eq!(
+            erasure_of(&users, ada).await.map(|erasure| erasure.ended),
+            Some(false),
+            "it ends nothing: the second try queued a last pass of this release"
+        );
+        // A request still running writes for her after it.
+        orders.write(ada);
+        up.handle(&try_of(&first, 3)).await.unwrap();
+        let [queued, last] = jobs.enqueued().try_into().expect(
+            "the last pass that the second try queued, and the one that the first pass queues as it succeeds",
+        );
+        assert_eq!(erasure_in(&queued), erasure);
+        up.handle(&job(queued.payload())).await.unwrap();
+        assert_eq!(
+            erasure_of(&users, ada).await.map(|erasure| erasure.ended),
+            Some(false),
+            "superseded, it ends nothing"
+        );
+        up.handle(&job(last.payload())).await.unwrap();
+        assert!(
+            !orders.holds(ada),
+            "the latest last pass erases what was written after the earlier one"
+        );
+        assert_eq!(
+            erasure_of(&users, ada).await.map(|erasure| erasure.ended),
+            Some(true),
+            "and ends the erasure"
+        );
+        clock.advance(SETTLE);
+        assert_eq!(enrol_again(&register, ada).await.unwrap(), ada);
+    }
+
+    /// What still happens, during a rollout from 0.2.0, in the order that
+    /// this release cannot tell from a first pass that a worker of 0.2.0 ran
+    /// to success: a first pass that this release queued fails its first
+    /// try on a worker of 0.2.0, which queues a last pass that names no
+    /// pass, and that last pass succeeds here before any try of the first
+    /// pass has run here. The record names no last pass, as after a first
+    /// pass that 0.2.0 ran to success, so that last pass ends the erasure.
+    /// The first pass's next try then erases nothing and queues no last
+    /// pass: what a request still running wrote after the earlier last pass
+    /// ran stays, where on 0.2.0 that try would have queued a last pass to
+    /// erase it. A limit of the rollout (ADR 0094).
+    #[tokio::test]
+    async fn an_earlier_releases_last_pass_that_runs_before_any_try_here_ends_the_erasure() {
+        let users = Arc::new(InMemoryUserRepository::default());
+        let ada = registered(&users).await;
+        let orders = Arc::new(ModuleData::default());
+        orders.write(ada);
+        let jobs = Arc::new(FakeJobs::new());
+        let up = handler(users.clone(), &jobs, vec![("orders", orders.clone())]);
+        let erasure = begun(&users, ada).await;
+        // What the first try of the first pass, on a worker of 0.2.0,
+        // queued, though it failed.
+        let earlier = last_pass(ada, "2026-01-01T00:02:00Z");
+
+        up.handle(&job(&earlier)).await.unwrap();
+
+        assert!(!orders.holds(ada), "the earlier last pass erases as it did");
+        assert_eq!(
+            erasure_of(&users, ada).await.map(|erasure| erasure.ended),
+            Some(true),
+            "and ends the erasure, as after a first pass that succeeded"
+        );
+        // A request still running writes for her after it.
+        orders.write(ada);
+        up.handle(&try_of(&first_pass(ada, erasure), 2))
+            .await
+            .unwrap();
+        assert!(
+            jobs.enqueued().is_empty(),
+            "the first pass of an erasure that has ended queues no last pass"
+        );
+        assert!(orders.holds(ada), "so the write stays");
     }
 
     /// Two runs of a first pass that the earlier release queued, as a queue
