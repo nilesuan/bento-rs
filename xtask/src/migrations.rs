@@ -48,10 +48,14 @@ pub struct Changes {
     /// New migrations, which the rules apply to.
     pub added: Vec<Migration>,
     /// Migrations that the base already had where the change left it, and
-    /// that the change edits, deletes or renames: never allowed. The base is
-    /// the branch releases are built from, so a migration that only another
-    /// pull request adds can still change (ADR 0027).
+    /// that the change edits, deletes or renames while their module stays:
+    /// never allowed. The base is the branch releases are built from, so a
+    /// migration that only another pull request adds can still change (ADR
+    /// 0027).
     pub edited: Vec<PathBuf>,
+    /// Modules that the change removes whole, with the migrations that the
+    /// base had of them (ADR 0126).
+    pub removed: BTreeSet<String>,
 }
 
 /// The modules: the directories under `modules/`.
@@ -100,8 +104,12 @@ pub fn all(root: &Path) -> Result<Vec<Migration>, String> {
     Ok(migrations)
 }
 
-/// The migrations a change adds, and those it edits, compared with where
-/// it left `base`. Uncommitted and new files count.
+/// The migrations a change adds, those it edits, and the modules it removes
+/// with theirs, compared with where it left `base`. Uncommitted and new files
+/// count.
+///
+/// Nothing runs the migrations of a module that is gone, so no server refuses
+/// to start over them. While anything is left of its folder, the module stays.
 ///
 /// A migration that `base` has now, though it did not when the change left
 /// it, is merged too: a pull request below this one, squashed or rebased
@@ -119,7 +127,11 @@ pub fn changes(root: &Path, base: &str) -> Result<Changes, String> {
         };
         let at = |commit: &str| format!("{commit}:{prefix}{}", path.display());
         if git(root, &["cat-file", "-e", &at(fork)]).is_ok() {
-            changes.edited.push(path);
+            if is_gone(root, &module) {
+                changes.removed.insert(module);
+            } else {
+                changes.edited.push(path);
+            }
             continue;
         }
         if !root.join(&path).exists() {
@@ -139,8 +151,15 @@ pub fn changes(root: &Path, base: &str) -> Result<Changes, String> {
     Ok(changes)
 }
 
+/// Whether nothing is left of `module`, not even a file or a link in its
+/// place.
+fn is_gone(root: &Path, module: &str) -> bool {
+    fs::symlink_metadata(root.join("modules").join(module))
+        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// The module whose migration this is, if it is one.
-pub(crate) fn module_of(path: &Path) -> Option<String> {
+pub fn module_of(path: &Path) -> Option<String> {
     let parts: Vec<&str> = path.iter().filter_map(|part| part.to_str()).collect();
     match parts.as_slice() {
         ["modules", module, "infrastructure", "migrations", file] if file.ends_with(".sql") => {
@@ -3446,6 +3465,23 @@ mod tests {
         // The same copy as main's is no change.
         assert!(kept.edited.is_empty(), "{:?}", kept.edited);
         assert_eq!(added(&kept), vec![in_dir(second)]);
+    }
+
+    /// `release.yml` keeps the migrations of the same modules.
+    #[test]
+    fn a_module_is_gone_once_nothing_is_in_its_place() {
+        let fixture = crate::Fixture::new();
+        fixture.write("modules/users/README.md", "");
+        fixture.write("modules/file", "");
+        for (module, gone) in [("orders", true), ("users", false), ("file", false)] {
+            assert_eq!(is_gone(&fixture.0, module), gone, "{module}");
+        }
+        #[cfg(unix)]
+        {
+            let link = fixture.0.join("modules/link");
+            std::os::unix::fs::symlink("nowhere", link).unwrap();
+            assert!(!is_gone(&fixture.0, "link"), "a link that leads nowhere");
+        }
     }
 
     #[test]

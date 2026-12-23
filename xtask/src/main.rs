@@ -41,9 +41,9 @@ commands:
                     options select (default: --workspace) is in a module
                     named after its integration, and ignored for that
                     integration's reason, as CI selects it by both
-  migrations      check that merged migrations are unchanged, and that new
-                  ones keep the running release working
-                  (docs/guides/change-the-database-schema.md)
+  migrations      check that merged migrations are unchanged, or gone with
+                  their whole module, and that new ones keep the running
+                  release working (docs/guides/change-the-database-schema.md)
     --base <ref>    the branch releases are built from: a migration that
                     is on it is merged, and never changes; the others are
                     new (default: origin/main)
@@ -152,12 +152,12 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
     let checked = if all {
         xtask::migrations::all(root).map(|added| xtask::migrations::Changes {
             added,
-            edited: Vec::new(),
+            ..Default::default()
         })
     } else {
         xtask::migrations::changes(root, base)
     };
-    let (changes, modules) = match checked
+    let (changes, mut modules) = match checked
         .and_then(|changes| xtask::migrations::modules(root).map(|modules| (changes, modules)))
     {
         Ok(found) => found,
@@ -169,15 +169,35 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
         }
     };
 
+    // A module that goes leaves its schema, which no other module's migration
+    // may read or change, now as before.
+    modules.extend(changes.removed.iter().cloned());
+
     let mut problems = 0;
     for path in &changes.edited {
         problems += 1;
+        // A module's migrations go with the whole module alone (ADR 0126).
+        let removal = match xtask::migrations::module_of(path) {
+            Some(module) if !root.join(path).exists() => {
+                format!(" To remove the module, delete the rest of modules/{module} too.")
+            }
+            _ => String::new(),
+        };
         eprintln!(
             "- {}: this migration is merged already, on {base}, and merged migrations never \
              change: a server whose database ran the old one refuses to start, and one that \
              did not runs something else. Restore it from {base}, and make the change in a \
-             new migration.\n",
+             new migration.{removal}\n",
             path.display()
+        );
+    }
+    for module in &changes.removed {
+        println!(
+            "note: this change removes the module {module}, and its migrations with it. Its \
+             schema stays in each database that ran them. Drop it by hand once no instance runs \
+             a release that has the module, and you will not roll back to one. Give no other \
+             module that name while a database holds the schema, or once a release has held the \
+             module (ADR 0126)."
         );
     }
     for migration in &changes.added {

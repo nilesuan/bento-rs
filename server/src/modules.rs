@@ -171,7 +171,8 @@ pub const BUILT_INS_REVISION: u32 = 1;
 /// principal, and deletes it. A built-in policy that is in neither the
 /// modules nor this list is left as it is, since a newer release may have
 /// installed it. Removing a module, or a policy from one: list its built-in
-/// policies here.
+/// policies here. A module's wait for a release after the one that removes
+/// it, since the release before that still needs them (ADR 0126).
 pub const RETIRED_BUILT_IN_POLICIES: &[&str] = &[];
 
 /// Every feature that the modules are releasing, each off until an admin
