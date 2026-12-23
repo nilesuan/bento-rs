@@ -1125,6 +1125,18 @@ mod tests {
         fn logged(&self) -> Vec<Fields> {
             self.0.lock().expect("no test panicked holding it").clone()
         }
+
+        /// Hears the refusals logged from now on, in a future that has its
+        /// subscriber. The line that logs them asks only once in a process
+        /// whether anyone listens, when it is first reached, and that may
+        /// have been in a test where nobody does. So this has a command
+        /// refused, then has every such line ask again.
+        async fn hear_refusals(&self) {
+            let server = Refusing::start();
+            assert!(server.cache().get(KEY).await.is_err());
+            tracing::callsite::rebuild_interest_cache();
+            self.0.lock().expect("no test panicked holding it").clear();
+        }
     }
 
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
@@ -1194,6 +1206,7 @@ mod tests {
         let warnings = Warnings::default();
 
         async {
+            warnings.hear_refusals().await;
             assert!(cache.get(KEY).await.is_err());
             assert_eq!(warnings.logged().len(), 1, "the first refusal is logged");
             assert!(cache.set(KEY, b"1", MINUTE).await.is_err());
@@ -1222,6 +1235,7 @@ mod tests {
         let warnings = Warnings::default();
 
         async {
+            warnings.hear_refusals().await;
             assert!(cache.get(KEY).await.is_err(), "skipped during the pause");
             assert!(later.get(KEY).await.is_err(), "the probe, refused");
         }
@@ -1299,15 +1313,18 @@ mod tests {
         let timers: Vec<&str> = sockets
             .lines()
             .map(|line| line.split_whitespace().collect::<Vec<_>>())
-            .filter(|fields| fields.get(2) == Some(&remote.as_str()))
+            // Open, `01`: an earlier server on the same port may have left
+            // closed ones, which stay listed for a minute.
+            .filter(|fields| fields.get(2..4) == Some(&[remote.as_str(), "01"]))
             .filter_map(|fields| fields.get(5).copied())
             .collect();
-        let [timer] = timers.as_slice() else {
-            panic!("one connection: {timers:?}");
-        };
-        let left = timer.strip_prefix("02:").expect("a keepalive timer");
-        let left = u64::from_str_radix(left, 16).expect("hexadecimal");
-        assert!(left * 10 <= 60_000, "{left} hundredths of a second");
+        // Listed more than once when others come and go as this reads.
+        assert!(!timers.is_empty(), "the connection is open");
+        for timer in timers {
+            let left = timer.strip_prefix("02:").expect("a keepalive timer");
+            let left = u64::from_str_radix(left, 16).expect("hexadecimal");
+            assert!(left * 10 <= 60_000, "{left} hundredths of a second");
+        }
     }
 
     // The tests are in a module named after the integration whose service
