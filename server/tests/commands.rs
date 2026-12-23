@@ -214,7 +214,7 @@ mod binary {
             assert!(stderr.contains(says), "{stderr}");
             // Not what it refused, which a log may keep.
             assert!(!stderr.contains(refused), "{stderr}");
-            assert!(output.stdout.is_empty(), "{refused}");
+            assert!(output.stdout.is_empty(), "nothing is printed");
             assert!(!stderr.contains("connecting to the databases"), "{stderr}");
         }
     }
