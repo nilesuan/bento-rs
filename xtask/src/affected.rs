@@ -16,7 +16,7 @@
 //! checks every package's dependencies against. Files outside every package,
 //! such as the docs, affect none. Whenever a package is affected, so is
 //! `xtask`, whose architecture test reads every package's manifest and
-//! migrations.
+//! migrations, and the code of each module's application crate.
 //!
 //! The Docker image, and the build on the minimum Rust version, are checked
 //! again when the dependencies or the toolchain change: `Cargo.lock`, the
@@ -79,7 +79,8 @@ const FUZZ_FILES: &[&str] = &[".clusterfuzzlite/"];
 const AGENT_FILES: &[&str] = &[agents::AGENTS, agents::CLAUDE];
 
 /// Affected whenever any package is: its architecture test reads every
-/// package's manifest and migrations.
+/// package's manifest and migrations, and the code of each module's
+/// application crate.
 const TOOLING: &str = "xtask";
 
 /// A package's directories that only its own tests, benchmarks, examples
@@ -586,6 +587,7 @@ mod tests {
         let metadata: Metadata = serde_json::from_str(
             r#"{
                 "workspace_root": "/work",
+                "target_directory": "/work/target",
                 "packages": [
                     {"name": "app", "manifest_path": "/work/app/Cargo.toml", "dependencies": [
                         {"name": "lib", "kind": null},

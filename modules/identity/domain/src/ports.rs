@@ -79,11 +79,26 @@ pub trait OneTimeTokenRepository: Send + Sync {
     /// this call did.
     async fn mark_used(&self, hash: &TokenHash, at: Timestamp) -> Result<bool, AppError>;
 
-    /// Consumes a valid link, sets the verified credential, invalidates reset links and revokes sessions atomically.
-    async fn reset_password(
+    /// Spends a usable reset link (unused, unexpired, purpose
+    /// `ResetPassword`) by its hash, atomically, and returns its user.
+    /// `None` when there is no such link.
+    ///
+    /// The link is spent even when the caller never goes on to set a
+    /// password: a request that stops after this leaves the link used, so
+    /// one link starts at most one password hash, across every instance. A
+    /// reset that fails after this needs a fresh link.
+    async fn claim_for_reset(
+        &self,
+        hash: &TokenHash,
+        at: Timestamp,
+    ) -> Result<Option<Uuid>, AppError>;
+
+    /// Sets the verified credential, invalidates the user's reset links and
+    /// revokes their sessions atomically, for a link already spent with
+    /// [`OneTimeTokenRepository::claim_for_reset`].
+    async fn complete_reset(
         &self,
         user_id: Uuid,
-        hash: &TokenHash,
         password: PasswordHash,
         at: Timestamp,
     ) -> Result<(), AppError>;
@@ -166,8 +181,12 @@ pub trait AccessTokens: Send + Sync {
 
 /// The access tokens refused before they expire: those of a session that
 /// ended, of a client secret that was revoked, and of a service account
-/// that was deleted (ADR 0026). Each entry is kept for the time to live it
-/// is given: until every token it stops has expired.
+/// that was deleted (ADR 0026), and of a user who was deleted (ADR 0074).
+/// Each entry is kept for the time to live it is given: until every token
+/// it stops has expired. An entry listed again keeps the later of its two
+/// ends, never the earlier: instances whose `APP_REQUEST_TIMEOUT_SECS`
+/// differ list a deleted user for different times, and the last to write
+/// must not cut short what another needed (ADR 0074).
 ///
 /// Unlike a cache, it must never forget an entry early, and must fail
 /// rather than answer when it cannot tell: a forgotten entry lets a
@@ -180,11 +199,13 @@ pub trait AccessTokens: Send + Sync {
 /// server lost its data. The client gets a 401, and refreshes.
 #[async_trait]
 pub trait RevokedTokens: Send + Sync {
-    /// Refuses the access tokens of each of `sessions` for `ttl`.
+    /// Refuses the access tokens of each of `sessions` for `ttl`, or for
+    /// longer where a session is listed already until later.
     async fn revoke_sessions(&self, sessions: &[SessionId], ttl: TimeDelta)
     -> Result<(), AppError>;
 
-    /// Refuses every access token that names `principal` for `ttl`.
+    /// Refuses every access token that names `principal` for `ttl`, or for
+    /// longer when `principal` is listed already until later.
     async fn revoke_principal(&self, principal: Uuid, ttl: TimeDelta) -> Result<(), AppError>;
 
     /// Whether a token that names `principal`, of `session`, issued at

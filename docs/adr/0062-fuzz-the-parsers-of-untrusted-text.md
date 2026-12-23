@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-13
+- Amended by [0095](0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md): a pull request's Fuzzing job keeps every target without looking for a coverage report, and each step that runs ClusterFuzzLite's images ends its listing of artifacts at the last page
 
 ## Context
 

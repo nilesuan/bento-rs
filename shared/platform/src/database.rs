@@ -311,6 +311,12 @@ pub async fn ping(pool: &PgPool) -> Result<(), sqlx::Error> {
 ///   those that chrono could, such as one that saturated at chrono's latest
 ///   instant, reads as [`Timestamp::MAX`] or [`Timestamp::MIN`]. One past
 ///   those, `infinity` included, is refused, as chrono refused it.
+/// - Postgres holds no time before 4714-11-24T00:00:00Z BC, and refuses one
+///   bound to a query with "timestamp out of range", which the caller would
+///   answer as an internal error. A query that compares a column with a time
+///   that a request sent, which may be as early as [`Timestamp::MIN`], the
+///   year -9999, asks [`PgTimestamp::holds`] first: no row holds a time
+///   that it does not.
 /// - A prepared query reads it in binary. Over the simple query protocol
 ///   (`sqlx::raw_sql`), Postgres sends text, in the session's time zone,
 ///   which is UTC unless the session sets another. It writes a year before
@@ -325,7 +331,18 @@ pub struct PgTimestamp(pub Timestamp);
 /// 1970.
 const POSTGRES_EPOCH_MICROS: i128 = 946_684_800_000_000;
 
+/// The earliest instant that Postgres holds, 4714-11-24T00:00:00Z BC, in
+/// the microseconds since 2000-01-01 that it stores: its `MIN_TIMESTAMP`.
+const POSTGRES_EARLIEST: i64 = -211_813_488_000_000_000;
+
 impl PgTimestamp {
+    /// Whether Postgres holds `at`, as it is bound: every time from
+    /// 4714-11-24T00:00:00Z BC on. [`Timestamp`] holds earlier ones, back to
+    /// the year -9999, and Postgres refuses those.
+    pub fn holds(at: Timestamp) -> bool {
+        Self(at).to_postgres() >= POSTGRES_EARLIEST
+    }
+
     /// The microseconds since 2000-01-01 that Postgres stores, the rest of
     /// the fraction cut toward that date.
     fn to_postgres(self) -> i64 {
@@ -602,6 +619,20 @@ mod tests {
             assert!(matches!(bound, Ok(IsNull::No)), "{at:?}");
             assert_eq!(buffer.as_slice(), i64::to_be_bytes(micros), "{at:?}");
         }
+    }
+
+    #[test]
+    fn postgres_holds_every_time_from_4714_bc_on() {
+        // 4714-11-24T00:00:00Z BC, the year -4713.
+        let earliest = at(-210_866_803_200, 0);
+
+        assert!(PgTimestamp::holds(earliest));
+        assert!(PgTimestamp::holds(Timestamp::UNIX_EPOCH));
+        assert!(PgTimestamp::holds(Timestamp::MAX));
+        // Cut toward 2000-01-01 as it is bound, to the earliest.
+        assert!(PgTimestamp::holds(at(-210_866_803_201, 999_999_500)));
+        assert!(!PgTimestamp::holds(at(-210_866_803_201, 999_999_000)));
+        assert!(!PgTimestamp::holds(Timestamp::MIN));
     }
 
     #[test]
