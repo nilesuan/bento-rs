@@ -54,7 +54,7 @@ See [Configuration](../architecture.md#configuration) for every variable.
 
 ### Rotate `AUTH_JWT_SECRET`
 
-Replace the secret on a schedule, when someone who knew it leaves, or when it may have leaked ([ADR 0085](../adr/0085-rotate-the-jwt-secret-without-signing-anyone-out.md)). The server reads its settings only as it starts, so each step that changes one ends with a restart of every instance, `serve` and `work` alike.
+Replace the secret on a schedule, when someone who knew it leaves, or when it may have leaked ([ADR 0085](../adr/0085-rotate-the-jwt-secret-without-signing-anyone-out.md)). The server reads its settings only as it starts, so each step that changes one ends with a restart of every instance, `serve` and `work` alike. On Docker, that takes a new container, since `docker restart` keeps the settings that the old one was created with. Before you remove the old one, save its log, and see that its uploads are on a volume or in S3: both go with it.
 
 **Which way to take.** Whoever knows a secret that the server accepts can sign a token for any user, admins included, and a routine rotation accepts the old secret until its last step. So take it only on a schedule, while everyone who knows the old secret may still have it. When one of them leaves, or the secret may have leaked, make an emergency replacement, which costs each client one refresh.
 
@@ -65,16 +65,17 @@ Replace the secret on a schedule, when someone who knew it leaves, or when it ma
 3. Set `AUTH_JWT_SECRET` to the new secret, and `AUTH_JWT_PREVIOUS_SECRETS` to the old one, then restart every instance. Each signs with the new secret, and reads what either signed.
 4. Once the last instance has restarted, wait one access-token lifetime, `AUTH_ACCESS_TOKEN_TTL_SECS`, 15 minutes by default: by then, every token that the old secret signed has expired.
 5. Remove the old secret from `AUTH_JWT_PREVIOUS_SECRETS`, and restart every instance again. No token that it signed works from then on. Until you do, each start logs a WARN that the setting holds a secret.
+6. Check that every instance has the new settings, as step 6 of the runbook's [RB-08](../product/runbook.md#rb-08-rotate-a-secret) says. A token from before step 3 cannot show it: it has expired by now, and is refused whatever the instance accepts.
 
 While step 3's restart rolls through, an instance still on the old settings refuses the tokens that the restarted ones sign, and its clients refresh, again each time such a token reaches it, until it restarts: refresh tokens owe nothing to the secret, so no session ends. To spare them even that, first add the new secret to `AUTH_JWT_PREVIOUS_SECRETS` alone, and restart every instance; then do step 3.
 
-To go back before step 5, swap the two settings' values, and restart every instance: restoring the old `AUTH_JWT_SECRET` alone leaves it in both, and the server does not start.
+To go back before step 5, swap the two settings' values, and restart every instance: restoring the old `AUTH_JWT_SECRET` alone leaves it in both, and the server does not start. Then do steps 4 to 6 with the two secrets' parts exchanged: until step 5 removes it from the list, the new secret is still accepted.
 
 **An emergency replacement**, after a departure or a leak:
 
-1. Set `AUTH_JWT_SECRET` to a new secret, and leave the old one out of `AUTH_JWT_PREVIOUS_SECRETS`. If `AUTH_ATTEMPTS_KEY` is unset, holds the old secret or was exposed with it, give it a new value in the same step, and the counts start again; otherwise they go on.
+1. Set `AUTH_JWT_SECRET` to a new secret, and unset `AUTH_JWT_PREVIOUS_SECRETS`, so that no older one is accepted either. If `AUTH_ATTEMPTS_KEY` is unset, or holds a value that was exposed too, such as the old secret or an earlier one, give it a new value in the same step, and the counts start again; otherwise they go on.
 2. Restart every instance at once. Every token that the old secret signed is refused from then on, and its clients refresh, unless their session was ended meanwhile.
-3. After a leak, follow the runbook's [RB-08](../product/runbook.md#rb-08-rotate-a-secret).
+3. Check that every instance has the new settings, in the same way. After a leak, follow the rest of [RB-08](../product/runbook.md#rb-08-rotate-a-secret) too.
 
 **Without a cache server** for the identity module, neither `IDENTITY_CACHE_URL` nor `CACHE_URL`, the list of revoked tokens and the counts of attempts are in the server's memory, and begin again as it starts. Any restart, a rotation's included, then refuses the access tokens issued before it, whose clients refresh once, and starts every count again ([ADR 0026](../adr/0026-revoke-access-tokens.md), [ADR 0038](../adr/0038-limit-attempts.md)). With more than one instance, you need the cache server anyway.
 
