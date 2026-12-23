@@ -21,6 +21,7 @@ kernel::contract_tests! {
     checks: [
         claims_due_notifications_once_and_saves_outcomes,
         a_failed_attempt_is_retried_after_the_back_off,
+        a_try_counted_with_no_outcome_is_claimed_again_with_its_count,
         claims_the_longest_waiting_first_up_to_the_limit,
         does_not_claim_what_is_not_due,
         rejects_stale_results,
@@ -112,6 +113,8 @@ async fn one_given_back_is_due_at_once_with_no_try_counted(outbox: &dyn Notifica
     assert_eq!(again[0].message(), notification.message());
 }
 
+/// A worker's try: counted and saved, held through its send, then its
+/// outcome saved, all under one claim.
 async fn a_failed_attempt_is_retried_after_the_back_off(outbox: &dyn NotificationRepository) {
     outbox
         .insert(&email_to("ada@example.com"))
@@ -122,8 +125,26 @@ async fn a_failed_attempt_is_retried_after_the_back_off(outbox: &dyn Notificatio
     let mut claimed = outbox.claim_due(now, lease, 10).await.expect("claim");
 
     let mut attempt = claimed.remove(0);
+    assert!(attempt.start_try());
+    assert!(
+        outbox
+            .update(&attempt, lease, now)
+            .await
+            .expect("count the try")
+    );
+    let sending = outbox
+        .hold_claimed(attempt.id(), lease, now)
+        .await
+        .expect("hold")
+        .expect("still claimed once its try is counted");
+    drop(sending);
     attempt.record_failure(&DeliveryError::temporary("timeout"), now);
-    assert!(outbox.update(&attempt, lease, now).await.expect("update"));
+    assert!(
+        outbox
+            .update(&attempt, lease, now)
+            .await
+            .expect("save the outcome")
+    );
 
     let retry = outbox
         .claim_due(attempt.next_attempt_at(), now + TimeDelta::minutes(10), 10)
@@ -133,6 +154,52 @@ async fn a_failed_attempt_is_retried_after_the_back_off(outbox: &dyn Notificatio
     assert_eq!(retry[0].status(), NotificationStatus::Pending);
     assert_eq!(retry[0].attempts(), 1);
     assert_eq!(retry[0].last_error(), Some("timeout"));
+}
+
+/// A try whose outcome is never saved, as when its worker stops mid-send,
+/// leaves the notification claimed until its lease runs out, and then due,
+/// with that try counted.
+async fn a_try_counted_with_no_outcome_is_claimed_again_with_its_count(
+    outbox: &dyn NotificationRepository,
+) {
+    let notification = email_to("ada@example.com");
+    outbox.insert(&notification).await.expect("insert");
+    let now = SystemClock.now();
+    let lease = now + TimeDelta::minutes(5);
+    let mut claimed = outbox
+        .claim_due(now, lease, 10)
+        .await
+        .expect("claim")
+        .remove(0);
+
+    assert!(claimed.start_try());
+    assert!(
+        outbox
+            .update(&claimed, lease, now)
+            .await
+            .expect("count the try")
+    );
+
+    assert!(
+        outbox
+            .claim_due(now, lease, 10)
+            .await
+            .expect("claim again")
+            .is_empty(),
+        "still claimed until its lease runs out"
+    );
+    let again = outbox
+        .claim_due(lease, lease + TimeDelta::minutes(5), 10)
+        .await
+        .expect("claim after the lease");
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].status(), NotificationStatus::Pending);
+    assert_eq!(again[0].attempts(), 1, "the try counts");
+    assert_eq!(
+        again[0].message(),
+        notification.message(),
+        "with its body, to be sent again"
+    );
 }
 
 async fn claims_the_longest_waiting_first_up_to_the_limit(outbox: &dyn NotificationRepository) {
