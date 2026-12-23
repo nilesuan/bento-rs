@@ -19,13 +19,15 @@
 //! tokens, warn once as they start when the server may evict keys, or does
 //! not say whether it does, as ElastiCache and MemoryDB, which refuse
 //! `CONFIG`, do not, and stop when it refuses the list's script, as a server
-//! whose ACL does not let its user run scripts does, or the script that
-//! counts attempts, as one whose ACL does not let its user reach the counts'
-//! keys does, naming the variable and never its password. Behind an identity
-//! provider, which keeps the accounts, or with every `AUTH_LIMIT_*` count at
-//! 0, nothing counts attempts, and they do not run that script; the other
-//! commands neither ask it nor run either script, and still run where it
-//! refuses both. GraphiQL without introspection stops `serve`, the one
+//! whose ACL does not let its user run scripts does, or what reads the list,
+//! as one whose ACL does not let its user run `INFO`, or whose `INFO` names
+//! no `run_id`, does, or the script that counts attempts, as one whose ACL
+//! does not let its user reach the counts' keys does, naming the variable
+//! and never its password. Behind an identity provider, which keeps the
+//! accounts, nothing reads the list; there, or with every `AUTH_LIMIT_*`
+//! count at 0, nothing counts attempts, and they do not run that script; the
+//! other commands neither ask it nor run either script, and still run where
+//! it refuses both. GraphiQL without introspection stops `serve`, the one
 //! command that serves GraphQL, before it reaches anything, while `migrate`
 //! still runs. With a limit on requests set, `serve`, the one command that
 //! counts them, stops before its workers start when the window is out of
@@ -863,12 +865,14 @@ mod binary {
     /// A cache server on this machine, for the identity module
     /// (`IDENTITY_CACHE_URL`). It answers `PING`, and `AUTH` whatever the
     /// password; `CONFIG` with its `maxmemory-policy`, or, without one, with
-    /// an error, as ElastiCache and MemoryDB do; `MGET` as a list of revoked
-    /// tokens that began long ago and holds none; `EVAL` as a script that
-    /// returns 0 does, by which a count allows what it counts, or with the
+    /// an error, as ElastiCache and MemoryDB do; `INFO` with its `run_id`,
+    /// or as it is told; `MGET` as a list of revoked tokens that began long
+    /// ago, on that run, and holds none; `EVAL` as a script does, or with the
     /// error it is given, for every script or for those whose first key
     /// starts as it is told; and anything else with an error, which the
-    /// client ignores as it connects. It keeps each command it is sent.
+    /// client ignores as it connects. A script on the list's keys returns 1,
+    /// by which one says that it began the list, and any other 0, by which a
+    /// count allows what it counts. It keeps each command it is sent.
     struct FakeCache {
         url: String,
         commands: Arc<Mutex<Vec<Sent>>>,
@@ -883,6 +887,18 @@ mod binary {
         name: String,
         /// The first key it names, or its first argument when it has none.
         key: String,
+    }
+
+    /// How a [`FakeCache`] answers.
+    #[derive(Clone, Copy)]
+    struct Answers {
+        policy: Option<&'static str>,
+        /// The error that `EVAL` gets where the script's first key starts
+        /// with `keys`.
+        refusal: Option<&'static str>,
+        keys: &'static str,
+        /// What `INFO` gets, or the error.
+        info: Result<&'static str, &'static str>,
     }
 
     impl FakeCache {
@@ -903,6 +919,25 @@ mod binary {
             refusal: Option<&'static str>,
             keys: &'static str,
         ) -> Self {
+            Self::start(Answers {
+                policy,
+                refusal,
+                keys,
+                info: Ok(RUN),
+            })
+        }
+
+        /// One that runs scripts, and answers `INFO` with `info`.
+        fn informing(info: Result<&'static str, &'static str>) -> Self {
+            Self::start(Answers {
+                policy: Some("noeviction"),
+                refusal: None,
+                keys: "",
+                info,
+            })
+        }
+
+        fn start(answers: Answers) -> Self {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
             let address = listener.local_addr().expect("a bound address");
             let url = format!("redis://{address}");
@@ -919,7 +954,7 @@ mod binary {
                             key,
                         });
                     };
-                    thread::spawn(move || answer(client, policy, refusal, keys, keep));
+                    thread::spawn(move || answer(client, answers, keep));
                 }
             });
             Self { url, commands }
@@ -938,17 +973,16 @@ mod binary {
             let on_them = commands.iter().filter(|sent| sent.key.starts_with(keys));
             on_them.map(|sent| sent.connection).collect()
         }
+
+        /// How many of the commands it was sent are called `name`.
+        fn count(&self, name: &str) -> usize {
+            self.names().iter().filter(|sent| *sent == name).count()
+        }
     }
 
     /// Answers `client`, for a [`FakeCache`], until it goes, and gives
     /// `keep` the name and the first key of each command.
-    fn answer(
-        client: TcpStream,
-        policy: Option<&str>,
-        refusal: Option<&str>,
-        keys: &str,
-        keep: impl Fn(String, String),
-    ) {
+    fn answer(client: TcpStream, answers: Answers, keep: impl Fn(String, String)) {
         let _ = client.set_nodelay(true);
         let Ok(mut replies) = client.try_clone() else {
             return;
@@ -958,26 +992,37 @@ mod binary {
             // `EVAL <script> <number of keys> <first key> …`.
             let first_key = arguments.get(if name == "EVAL" { 2 } else { 0 });
             let first_key = first_key.cloned().unwrap_or_default();
-            let refusal = refusal.filter(|_| first_key.starts_with(keys));
-            let reply = match (name.as_str(), policy, refusal) {
+            let refusal = answers
+                .refusal
+                .filter(|_| first_key.starts_with(answers.keys));
+            let reply = match (name.as_str(), answers.policy, refusal) {
                 ("PING", _, _) => "+PONG\r\n".to_owned(),
                 ("AUTH", _, _) => "+OK\r\n".to_owned(),
                 ("CONFIG", Some(policy), _) => {
                     format!("*2\r\n{}{}", bulk("maxmemory-policy"), bulk(policy))
                 }
-                // When the list began, in seconds, then an entry it lacks
-                // for each other key.
+                // When the list began, in seconds, on which run, then an
+                // entry it lacks for each other key.
                 ("MGET", _, _) => {
-                    let entries = arguments.len() - 1;
+                    let info = answers.info.unwrap_or_default();
+                    let run_id = info.lines().find_map(|line| line.strip_prefix("run_id:"));
                     format!(
-                        "*{}\r\n{}{}",
-                        entries + 1,
+                        "*{}\r\n{}{}{}",
+                        arguments.len(),
                         bulk("0"),
-                        "$-1\r\n".repeat(entries)
+                        bulk(run_id.unwrap_or_default()),
+                        "$-1\r\n".repeat(arguments.len() - 2)
                     )
+                }
+                ("EVAL", _, None) if first_key.starts_with("identity:revoked:") => {
+                    ":1\r\n".to_owned()
                 }
                 ("EVAL", _, None) => ":0\r\n".to_owned(),
                 ("EVAL", _, Some(refusal)) => format!("-{refusal}\r\n"),
+                ("INFO", _, _) => match answers.info {
+                    Ok(info) => bulk(info),
+                    Err(refusal) => format!("-{refusal}\r\n"),
+                },
                 _ => format!("-ERR unknown command '{name}'\r\n"),
             };
             keep(name, first_key);
@@ -1030,6 +1075,19 @@ mod binary {
     /// The WARN that they log where it may evict keys.
     const EVICTS: &str =
         "the identity module's cache server may evict keys when it runs out of memory";
+
+    /// The WARN that they log where the list of revoked tokens is new there,
+    /// or began on another run of the server: the runbook reads it (RB-07).
+    const BEGINS: &str = "the list of revoked access tokens begins again: ";
+
+    /// What a server answers `INFO server` with, cut to its version and its
+    /// `run_id`.
+    const RUN: &str = "# Server\r\nredis_version:7.2.4\r\n\
+                       run_id:76d28e55bcf34d0f8a2b1c6e9d7f40a1b2c3d4e5\r\n";
+
+    /// What a server whose ACL does not let its user run `INFO` answers it
+    /// with: it is one of the `@dangerous` commands.
+    const NOPERM_INFO: &str = "NOPERM User bento has no permissions to run the 'info' command";
 
     /// What a server whose ACL does not let its user run scripts answers
     /// `EVAL` with.
@@ -1089,6 +1147,9 @@ mod binary {
             for (args, lines) in [("serve", serve), ("work", work)] {
                 let found = (warnings(&lines, UNREAD), warnings(&lines, EVICTS));
                 assert_eq!(found, (unread, evicts), "{args} {policy:?}: {lines:#?}");
+                // This server tells each start that it began the list, which logs it.
+                let begins = warnings(&lines, BEGINS);
+                assert_eq!(begins, 1, "{args} {policy:?}: {lines:#?}");
             }
         }
 
@@ -1104,8 +1165,8 @@ mod binary {
             command(&["serve"], &database.url, dir.path(), &files, &env),
             "listening",
         );
-        let found = (warnings(&lines, UNREAD), warnings(&lines, EVICTS));
-        assert_eq!(found, (0, 0), "{lines:#?}");
+        let found = [UNREAD, EVICTS, BEGINS].map(|warning| warnings(&lines, warning));
+        assert_eq!(found, [0, 0, 0], "{lines:#?}");
     }
 
     #[test]
@@ -1149,12 +1210,67 @@ mod binary {
                 "{args}: {stderr} {logged}"
             );
         }
-        let names = cache.names();
-        assert_eq!(
-            names.iter().filter(|name| *name == "EVAL").count(),
-            2,
-            "{names:?}"
+        assert_eq!(cache.count("EVAL"), 2, "{:?}", cache.names());
+    }
+
+    /// Where this server keeps the accounts, each request with a token asks
+    /// which run of the cache server answers, to tell a list that is
+    /// complete from one that a restart cut short (ADR 0099).
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn serve_and_work_stop_where_the_identity_cache_server_does_not_say_which_run_answers() {
+        let database = Database::create(
+            "revocation_reads",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
         );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        for (info, said) in [
+            (Err(NOPERM_INFO), "no permissions to run the 'info' command"),
+            (
+                Ok("# Server\r\nredis_version:7.2.4\r\n"),
+                "its INFO has no run_id",
+            ),
+        ] {
+            let cache = FakeCache::informing(info);
+            // With a password, which neither may print.
+            let url = cache.url.replace("redis://", "redis://bento:hunter2@");
+            let port = free_port();
+            let env = [
+                JWT_SECRET,
+                ("APP_PORT", port.as_str()),
+                ("LOG_FORMAT", "json"),
+                ("IDENTITY_CACHE_URL", url.as_str()),
+            ];
+            for args in ["serve", "work"] {
+                let log = dir.path().join(format!("{args}.log"));
+                let (started, stderr) = ended(
+                    command(&[args], &database.url, dir.path(), &files, &env)
+                        .stdout(fs::File::create(&log).expect("a log file"))
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .expect("the binary runs"),
+                );
+                let logged = fs::read_to_string(&log).expect("its log");
+                assert!(!started, "{args} started: {logged}");
+                // The variable, what to allow, and what the server said.
+                assert!(
+                    stderr.contains("IDENTITY_CACHE_URL")
+                        && stderr.contains("allow INFO")
+                        && stderr.contains(said),
+                    "{args}: {stderr}"
+                );
+                assert!(
+                    !stderr.contains("hunter2") && !logged.contains("hunter2"),
+                    "{args}: {stderr} {logged}"
+                );
+            }
+            // Each ran the list's script on its two kinds of key, then read
+            // the list, with the server's role and its run, and did not
+            // begin it.
+            assert_eq!(cache.count("INFO"), 4, "{:?}", cache.names());
+            assert_eq!(cache.count("EVAL"), 4, "{:?}", cache.names());
+        }
     }
 
     #[test]
@@ -1166,7 +1282,7 @@ mod binary {
         );
         let dir = tempfile::tempdir().expect("a directory");
         let files = dir.path().join("files");
-        // It runs the list's script, and refuses the attempts' keys, as an
+        // It runs the list's scripts, and refuses the attempts' keys, as an
         // ACL that gives them fewer commands than the list's keys does.
         let cache =
             FakeCache::refusing(Some("noeviction"), Some(NOPERM_KEYS), "identity:attempts:");
@@ -1202,14 +1318,9 @@ mod binary {
                 "{args}: {stderr} {logged}"
             );
         }
-        // Each ran the list's script on its two kinds of key, then the
-        // attempts' once.
-        let names = cache.names();
-        assert_eq!(
-            names.iter().filter(|name| *name == "EVAL").count(),
-            6,
-            "{names:?}"
-        );
+        // Each ran the list's script on its two kinds of key, then the one
+        // that begins the list, then the attempts' once.
+        assert_eq!(cache.count("EVAL"), 8, "{:?}", cache.names());
     }
 
     /// Every limit on attempts turned off, as `0` does: nothing counts them.
@@ -1254,15 +1365,13 @@ mod binary {
             command(&["work"], &database.url, dir.path(), &files, &env),
             "running background jobs",
         );
-        // Each ran the list's script on its two kinds of key, and no other.
-        let names = cache.names();
-        assert_eq!(
-            names.iter().filter(|name| *name == "EVAL").count(),
-            4,
-            "{names:?}"
-        );
+        // Each ran the list's script on its two kinds of key, then the one
+        // that begins the list, and no other.
+        assert_eq!(cache.count("EVAL"), 6, "{:?}", cache.names());
     }
 
+    /// Nor what reads the list of revoked tokens: the provider revokes its
+    /// own.
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
     fn behind_an_identity_provider_serve_and_work_do_not_run_the_attempt_script() {
@@ -1300,12 +1409,8 @@ mod binary {
             "running background jobs",
         );
         // Each ran the list's script on its two kinds of key, and no other.
-        let names = cache.names();
-        assert_eq!(
-            names.iter().filter(|name| *name == "EVAL").count(),
-            4,
-            "{names:?}"
-        );
+        assert_eq!(cache.count("EVAL"), 4, "{:?}", cache.names());
+        assert_eq!(cache.count("INFO"), 0, "{:?}", cache.names());
     }
 
     #[test]
@@ -1357,13 +1462,9 @@ mod binary {
             !logged.contains("running background jobs"),
             "the workers started: {logged}"
         );
-        // The list's script on its two kinds of key, the attempts' once, and
-        // the requests' once.
-        let scripts = |cache: &FakeCache| {
-            let names = cache.names();
-            names.iter().filter(|name| *name == "EVAL").count()
-        };
-        assert_eq!(scripts(&cache), 4);
+        // The list's script on its two kinds of key, the one that begins the
+        // list, the attempts' once, and the requests' once.
+        assert_eq!(cache.count("EVAL"), 5);
 
         // `work` counts no requests, and nor does `serve` without a limit:
         // they do not run it, and start.
@@ -1371,12 +1472,12 @@ mod binary {
             command(&["work"], &database.url, dir.path(), &files, &limited),
             "running background jobs",
         );
-        assert_eq!(scripts(&cache), 4 + 3);
+        assert_eq!(cache.count("EVAL"), 5 + 4);
         runs_until_told_to_stop(
             command(&["serve"], &database.url, dir.path(), &files, &env),
             "listening",
         );
-        assert_eq!(scripts(&cache), 4 + 3 + 3);
+        assert_eq!(cache.count("EVAL"), 5 + 4 + 4);
     }
 
     /// Commands on one connection take turns, so a flood of what anyone can
@@ -1480,13 +1581,9 @@ mod binary {
             stderr.contains("the script that counts requests"),
             "{stderr}"
         );
-        // The list's script on its two kinds of key, and the requests' once.
-        let names = cache.names();
-        assert_eq!(
-            names.iter().filter(|name| *name == "EVAL").count(),
-            3,
-            "{names:?}"
-        );
+        // The list's script on its two kinds of key, the one that begins the
+        // list, and the requests' once.
+        assert_eq!(cache.count("EVAL"), 4, "{:?}", cache.names());
     }
 
     #[test]
@@ -1532,7 +1629,9 @@ mod binary {
         }
         let names = cache.names();
         assert!(
-            names.iter().all(|name| name != "CONFIG" && name != "EVAL"),
+            names
+                .iter()
+                .all(|name| !["CONFIG", "EVAL", "MGET", "INFO"].contains(&name.as_str())),
             "{names:?}"
         );
     }

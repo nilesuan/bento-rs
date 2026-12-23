@@ -90,7 +90,7 @@ impl SignUp {
         // the mailbox: their password stands, and this sign-up fails.
         // The session is issued as of before the account is made, however
         // long the steps below take (ADR 0074).
-        let now = self.sessions.now();
+        let now = self.sessions.issue_time().await;
         let account = self.accounts.register(&input.email, &input.name).await?;
         let inserted = self
             .credentials

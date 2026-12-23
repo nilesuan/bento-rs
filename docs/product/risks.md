@@ -49,7 +49,7 @@ The template's risk appetite is the maintainer's. They may accept a residual ris
 | DEP-04 | Service images for tests and local development: Postgres, Mailpit, S3Mock, ElasticMQ, RabbitMQ, Valkey, Grafana LGTM | Their publishers, on Docker Hub | Every CI run | In use | The ignored suites cannot run | Other images of the same services | Confirmed |
 | DEP-05 | The build and runtime images: `rust:1-slim-trixie`, `gcr.io/distroless/base-nossl-debian13:nonroot` | The Rust project, Google | Every image build | CI's "Docker image" job | No image | Another minimal base image | Confirmed |
 | DEP-06 | What a deployed project connects to: Postgres, and as it chooses, a cache, S3, SQS, RabbitMQ 4.4 or later, a mail provider, an identity provider, a telemetry backend | The project | The project's first deployment | The project's own | The project cannot run as configured | Other adapters of the same port | Not applicable to the template |
-| DEP-07 | Claude Code in GitHub Actions: the Claude GitHub App, and the token behind `CLAUDE_CODE_OAUTH_TOKEN` | Anthropic | When #15 merges | #15 open; the secret added on 2026-12-04 | Automatic reviews and `@claude` answers stop | Agents on a developer's machine | Pending |
+| DEP-07 | Claude Code in GitHub Actions: the Claude GitHub App, and the token behind `CLAUDE_CODE_OAUTH_TOKEN` | Anthropic | When the maintainer turns the review on again, or mentions Claude in an issue or a pull request | #15 merged on 2026-12-05, and the secret was added the day before. By 2026-12-23, no run of either workflow had started Claude | No automatic review, and no answer to a mention | Agents on a developer's machine | Pending |
 
 ## Triggers and escalation
 

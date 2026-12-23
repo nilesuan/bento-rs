@@ -336,6 +336,10 @@ fn unreachable() -> AppError {
 
 #[async_trait]
 impl RevokedTokens for UnreachableRevokedTokens {
+    async fn begin(&self) -> Result<(), AppError> {
+        Err(unreachable())
+    }
+
     async fn revoke_sessions(&self, _: &[SessionId], _: TimeDelta) -> Result<(), AppError> {
         Err(unreachable())
     }
@@ -351,6 +355,57 @@ impl RevokedTokens for UnreachableRevokedTokens {
         _: Timestamp,
     ) -> Result<bool, AppError> {
         Err(unreachable())
+    }
+}
+
+/// A list of revoked tokens that has yet to begin, as Redis's after its
+/// server restarted: it begins when it is first asked, in the second that
+/// `clock` says, and refuses every token issued by then. Nobody is on it.
+pub struct RestartedRevocations {
+    clock: Arc<MovingClock>,
+    began: Mutex<Option<i64>>,
+}
+
+impl RestartedRevocations {
+    pub fn new(clock: Arc<MovingClock>) -> Self {
+        Self {
+            clock,
+            began: Mutex::default(),
+        }
+    }
+
+    fn began(&self) -> i64 {
+        let now = self.clock.now().timestamp();
+        *self.began.lock().unwrap().get_or_insert(now)
+    }
+}
+
+#[async_trait]
+impl RevokedTokens for RestartedRevocations {
+    /// The second it began in is over once this returns: the clock moves on
+    /// as the adapters wait.
+    async fn begin(&self) -> Result<(), AppError> {
+        if self.clock.now().timestamp() <= self.began() {
+            self.clock.advance(TimeDelta::seconds(1));
+        }
+        Ok(())
+    }
+
+    async fn revoke_sessions(&self, _: &[SessionId], _: TimeDelta) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    async fn revoke_principal(&self, _: Uuid, _: TimeDelta) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    async fn is_revoked(
+        &self,
+        _: Uuid,
+        _: Option<SessionId>,
+        issued_at: Timestamp,
+    ) -> Result<bool, AppError> {
+        Ok(issued_at.timestamp() <= self.began())
     }
 }
 
@@ -378,6 +433,10 @@ impl NotedRevocations {
 
 #[async_trait]
 impl RevokedTokens for NotedRevocations {
+    async fn begin(&self) -> Result<(), AppError> {
+        self.inner.begin().await
+    }
+
     async fn revoke_sessions(
         &self,
         sessions: &[SessionId],
@@ -648,6 +707,18 @@ impl Harness {
     pub fn with_revocations_unreachable(&self) -> IdentityUseCases {
         let ports = IdentityPorts {
             revoked_tokens: Arc::new(UnreachableRevokedTokens),
+            ..self.ports.clone()
+        };
+        IdentityUseCases::new(&ports, SessionSettings::default(), &self.limits)
+    }
+
+    /// The same use cases and stores, with a list of revoked tokens whose
+    /// server has just restarted: it has yet to begin.
+    pub fn with_revocations_restarted(&self) -> IdentityUseCases {
+        let clock = Arc::new(MovingClock::at(self.now));
+        let ports = IdentityPorts {
+            revoked_tokens: Arc::new(RestartedRevocations::new(clock.clone())),
+            clock,
             ..self.ports.clone()
         };
         IdentityUseCases::new(&ports, SessionSettings::default(), &self.limits)

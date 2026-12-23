@@ -68,7 +68,7 @@ impl SignIn {
             .await?;
         // Before the account is found: the session is issued as of then,
         // however long checking the password takes (ADR 0074).
-        let now = self.sessions.now();
+        let now = self.sessions.issue_time().await;
         let credential = match self.accounts.find_by_email(&input.email).await? {
             Some(account) => self.credentials.find(account.id).await?,
             None => None,

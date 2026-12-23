@@ -246,6 +246,10 @@ mod tests {
 
     #[async_trait]
     impl RevokedTokens for RefusingWrites {
+        async fn begin(&self) -> Result<(), AppError> {
+            self.0.begin().await
+        }
+
         async fn revoke_sessions(&self, _: &[SessionId], _: TimeDelta) -> Result<(), AppError> {
             Err(refused())
         }
