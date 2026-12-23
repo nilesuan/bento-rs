@@ -16,7 +16,7 @@ This plan lists what the template's code records, where it can send it, and what
 
 ## Operational questions
 
-1. **Are API requests answered in time?** The request span and `http.server.request.duration`, by route; `the request failed`; `internal error`.
+1. **Are API requests answered in time?** The request span and `http.server.request.duration`, by route; `the request failed`; `internal error`. Over GraphQL, where a failed operation answers 200, the operation's span and `api.graphql.operation.duration`, by type and `error.type`.
 2. **Can people sign in?** The same, for the sign-in and refresh routes; with an identity provider, its key warnings.
 3. **Do emails leave?** `jobs.try.duration` with the `job.kind` `notifications:SendEmail`, since a job sends each email (#56), and the job events, whose error names the email that a try did not send; the reason is in its `last_error`, since a mail server's reply can repeat the address. Two more events tell of emails without a job: `could not queue the job that sends an email; …` and `emails that no job had sent …`.
 4. **Do background jobs finish?** The `job <kind>` span, `jobs.try.duration` and the job events.
@@ -42,16 +42,18 @@ Nothing else is promised: not log messages and their fields, buckets or what Sen
 
 | Span | Kind | Attributes | Recorded | Follows | Source |
 |---|---|---|---|---|---|
-| `{http.request.method} {http.route}` | server | `http.request.method`, `http.route`, `http.response.status_code`, `url.path`, `url.scheme`, `error.type`, `request_id`, `trace_id` | each request, but for the probes that `bento work` answers, with status `ERROR` on a 5xx. Its name is the method alone if no route matched, and `HTTP {http.route}` for a non-standard method | [HTTP server spans]: Stable | [observability.rs] |
+| `{http.request.method} {http.route}` | server | `http.request.method`, `http.route`, `http.response.status_code`, `url.path`, `url.scheme`, `error.type`, `request_id`, `trace_id` | each request, but for the probes that `bento work` answers, with status `ERROR` on a 5xx, or when the server failed a GraphQL operation of it. Its name is the method alone if no route matched, and `HTTP {http.route}` for a non-standard method | [HTTP server spans]: Stable | [observability.rs] |
+| `{graphql.operation.type}` | internal | `graphql.operation.type`, `graphql.operation.name`, `error.type` | each GraphQL operation, inside its request's span, with status `ERROR` when the server failed it. Its name is `GraphQL Operation` when its query cannot be read, or does not say which of its operations to run | [GraphQL spans]: Development. The kind is Bento's own ([ADR 0111](../adr/0111-give-each-graphql-operation-a-span-and-a-duration.md)) | [graphql_telemetry.rs] |
 | `job {job.kind}` | consumer | `job.id`, `job.kind`, `job.attempt`, `job.outcome`, `error.type`, `trace_id` | each try of a job, with status `ERROR` when it failed | None | [jobs.rs] |
 
-On stdout the spans are `request` and `job`; `trace_id` is set only while traces are exported. No module uses `#[instrument]`; with `JOBS_QUEUE=rabbitmq`, lapin adds an `INFO` root span, `io_loop`, per connection.
+On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only while traces are exported. An event at `ERROR` marks the span that it is logged in as an error too, and no other, which `tracing-opentelemetry` does by itself. So one that fails nothing, such as that an email's job could not be queued, marks the request's span over REST, and the operation's over GraphQL. No module uses `#[instrument]`; with `JOBS_QUEUE=rabbitmq`, lapin adds an `INFO` root span, `io_loop`, per connection.
 
 #### Metrics
 
 | Metric | Instrument, unit | Attributes | Recorded | Follows | Source |
 |---|---|---|---|---|---|
 | `http.server.request.duration` | histogram, `s` | `http.request.method`, `url.scheme`, `http.response.status_code`, `http.route`, `error.type` | each request that returns, the timeout's 503s included; not one whose handler panics, nor the probes that `bento work` answers. Buckets from 0.005 to 10 | [HTTP server metrics]: Stable | [observability.rs] |
+| `api.graphql.operation.duration` | histogram, `s` | `graphql.operation.type`, `error.type` | each GraphQL operation, whether or not it fails; not one cut short, by its request's timeout or by a caller that leaves, nor one whose resolver panics. Buckets from 0.005 to 10 | None | [graphql_telemetry.rs] |
 | `jobs.try.duration` | histogram, `s` | `job.kind`, `outcome` | each try whose end is recorded; not a job that dies when claimed. Buckets from 0.005 to 300 | None | [jobs.rs] |
 | `identity.attempts.refused` | counter, `{attempt}` | `flow` | each attempt refused past a limit; not one that failed because the counts could not be had, which is a 500 | None | [attempts.rs] |
 
@@ -64,7 +66,9 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | `http.response.status_code` | the status, a whole number | | [HTTP attributes]: Stable |
 | `url.path` | the path, without the query | | [URL attributes]: Stable |
 | `url.scheme` | the scheme that the server speaks: TLS ends before it | `http` | [URL attributes]: Stable |
-| `error.type` | why it failed, and only then: a request's 5xx status, such as `503`, or the code of a try's error, such as `internal` | | [error attributes]: Stable |
+| `error.type` | why it failed, and only then: a request's 5xx status, such as `503`, or the code of the error of a GraphQL operation or of a job's try, such as `internal`. It is `_OTHER` for an operation that GraphQL itself refuses, such as one whose query does not parse | | [error attributes]: Stable |
+| `graphql.operation.type` | the operation's type; left out where the span is a `GraphQL Operation` | `query`, `mutation`, `subscription` | [GraphQL attributes]: Development |
+| `graphql.operation.name` | the name that the client gave the operation, if any | | [GraphQL attributes]: Development |
 | `request_id` | the request's `x-request-id` | | None |
 | `trace_id` | the span's trace, for the lines on stdout | | None |
 | `job.id` | the job, the same in each of its tries | | None |
@@ -162,7 +166,7 @@ Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: amon
 ### What is not measured
 
 - **Successful requests** leave no log line at the default `RUST_LOG`: tower-http logs them at `DEBUG`.
-- **GraphQL:** one span and data point per request, without the operation; a failed operation answers 200 and counts as a success.
+- **GraphQL:** no span or duration for a field. A request refused before its operations run, such as one past a limit (413), has the request's signals alone.
 - **Dependencies:** no span or metric for calls to databases, caches, the blob store, brokers, mail or the identity provider; no cache hits or pool metrics.
 - **The outbox:** no backlog, age or delivery time. A failed email shows as its dead job.
 - **The job queue:** no depth, wait, lag or dead-job count. A job that dies when claimed has no `jobs.try.duration` point; one that runs twice counts twice.
@@ -172,7 +176,7 @@ Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: amon
 
 ## Instrumentation contract
 
-- **Naming, units, labels, and schema ownership:** HTTP signals follow OpenTelemetry's conventions; durations are in seconds; metric attributes take few values, never ids or paths ([conventions](../conventions.md)). The maintainer owns the names, which are [promised](#stable-names).
+- **Naming, units, labels, and schema ownership:** HTTP signals and the attributes of GraphQL operations follow OpenTelemetry's conventions; durations are in seconds; metric attributes take few values, never ids or paths ([conventions](../conventions.md)). The maintainer owns the names, which are [promised](#stable-names).
 - **Request, job, and trace correlation:** `request_id` on the span, its stdout lines and the Sentry tag; trace and span IDs on OTLP log records; callers' traces continued; job tries linked to the trace that queued them. Emails and outgoing calls carry no trace.
 - **Environment, release, and deployment identifiers:** the [resource's attributes](#resource-attributes), where the image's build names its commit, and `OTEL_RESOURCE_ATTRIBUTES`; `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` (`bento@<version>+<commit>` by default from such a build) and the host's name; the log's `starting` line, with `version` and `commit`. The project adds the environment.
 - **Sampling and high-cardinality limits:** all traces kept by default (`parentbased_always_on`), job tries sampled apart from their requests; logs filtered, not sampled ([limits](../guides/observability.md#limits)).
@@ -194,21 +198,21 @@ The [settings](../guides/observability.md#settings) are checked at startup by [c
 
 | Data | In telemetry? | Where, or how it is kept out |
 |---|---|---|
-| Passwords and tokens | No | Hashed, and redacted in `Debug`. Only the `x-request-id` header is recorded; `url.path` has no query |
+| Passwords and tokens | No | Hashed, and redacted in `Debug`. A request's `Authorization` header is not recorded, and `url.path` has no query. A GraphQL operation's query and variables are never recorded, only its type and the name that the client gave it |
 | Email bodies, with their links | No | Email types leave the body out of `Debug`, and since #32 the `log` transport logs `to` and `subject` only. The AWS SDK, which would log each email sent through SES at `TRACE`, records nothing past `DEBUG` (#78) |
 | Connection strings and keys | No | `Endpoint`, `BuiltinAuthConfig`, `MailTransport`, `MailApiConfig`, `EmailApiSettings` and `SentryConfig` redact them in `Debug`. A bad OTLP header, `SENTRY_DSN` or `JOBS_RABBITMQ_URL` is reported by name only |
 | User ids | Yes | `url.path` (`/api/v1/users/{id}`); `user_id` and `by` in two `INFO` events, `actor.id` and `principal.id` in `change recorded`, and `user.id` and `by` in the erasure's events; not the query filters (`ownerId`, `customerId`). Sentry gets event fields, not span fields |
 | Email addresses | Rarely | `to` with `MAIL_TRANSPORT=log`; in error `details`, a cause's message that quotes an input, and before #206, a database error's detail. `bento grant-role` prints the user's address to stdout |
-| The caller's address and headers | No | Not recorded; Sentry's `send_default_pii` is off |
+| The caller's address and headers | Some headers | The server records `x-request-id`; and, while traces are exported, `traceparent`, whose ids the spans take, and `tracestate`, in which the caller may write up to 32 entries of 512 characters. A job keeps the last two. Not the address; Sentry's `send_default_pii` is off |
 | File names and contents; job payloads | No | Names travel in the query string. Payloads stay in the queue and `jobs.dead_jobs`; a `job.invalid_payload` error can quote a value. The AWS SDK, which would log the jobs on SQS at `TRACE`, records nothing past `DEBUG` (#78) |
 | Error details | Yes | `details` is the error's `Debug`: its kind, code and message, and each cause's message, never a cause's `Debug`, so not Postgres's detail, which quotes the row in a constraint error (#206). A message that quotes an input stays, such as Postgres's `invalid input syntax for type uuid: "…"` ([KI-18](known-issues.md)) |
 | SQL | Slow statements | `db.statement`, with placeholders, without bound values |
-| A caller's `baggage` | Stored with jobs | While traces are exported, unless `OTEL_PROPAGATORS=tracecontext` |
+| A caller's `baggage` | Not with jobs | The server reads it by default; a job keeps `traceparent` and `tracestate` alone ([ADR 0124](../adr/0124-keep-a-jobs-trace-without-its-callers-baggage.md)) |
 | The host's name | In Sentry | `server_name` |
 
 ## Dashboards and alerting
 
-None ships, there is no catalogue, and the template provisions nothing in the local Grafana. Worth an alert, with conditions, thresholds and [runbook](runbook.md) procedures set by the project: dead jobs (`outcome` `dead`, or new `jobs.dead_jobs` rows, which include deaths at claim time); retries; `claiming jobs failed`; emails, by the outcomes of `notifications:SendEmail`, and `queuing jobs for overdue emails failed`; 5xx and timeouts by route; readiness failures; a cache that stays out; a revocation that could not be listed, nor a job queued to list it; unreadable rollouts; key fetch failures; slow SQL; bad queue messages; and no data from an instance that answers probes. Traces, logs, breadcrumbs, a dead job's details and an email's `last_error` support investigation. A series exists only after its first measurement, so alerting on absence needs a source that always reports.
+None ships, there is no catalogue, and the template provisions nothing in the local Grafana. Worth an alert, with conditions, thresholds and [runbook](runbook.md) procedures set by the project: dead jobs (`outcome` `dead`, or new `jobs.dead_jobs` rows, which include deaths at claim time); retries; `claiming jobs failed`; emails, by the outcomes of `notifications:SendEmail`, and `queuing jobs for overdue emails failed`; 5xx and timeouts by route; GraphQL operations that the server failed (`error.type` `internal`); readiness failures; a cache that stays out; a revocation that could not be listed, nor a job queued to list it; unreadable rollouts; key fetch failures; slow SQL; bad queue messages; and no data from an instance that answers probes. Traces, logs, breadcrumbs, a dead job's details and an email's `last_error` support investigation. A series exists only after its first measurement, so alerting on absence needs a source that always reports.
 
 ## Monitoring the telemetry system
 
@@ -221,6 +225,7 @@ None ships, there is no catalogue, and the template provisions nothing in the lo
 | Scenario | Expected signal and action | Safe exercise method | Environment | Actual result | Evidence |
 |---|---|---|---|---|---|
 | Request span and metric | named after the route, continuing the caller's trace, without the query; a 5xx is an error; series by route | unit tests ([observability.rs], [telemetry.rs]) | CI | PASS | CI run |
+| GraphQL operations' spans and metric | each operation a span inside its request's, a batch's too; why it failed, by code; an error, as its request's is, when the server failed it; what its resolvers log inside it; no password or address of a sign-in | unit tests ([graphql_telemetry.rs]) | local | Local PASS | Local: 2026-12-23, for #61 |
 | Jobs, those that send emails included | each try a trace linked to the one that queued it; tries counted by outcome | unit tests ([jobs.rs], [enqueue_job.rs]) | CI | PASS | CI run |
 | Logs and Sentry | log records in their trace; the exporters' crates on stdout only; `ERROR` events as issues | unit tests ([telemetry.rs]) | CI | PASS | CI run |
 | The AWS SDK's logs | nothing of its crates' past `DEBUG`, whatever `RUST_LOG` says | `the_aws_sdk_records_nothing_past_debug_whatever_rust_log_says` ([telemetry.rs]) | local; CI | Local PASS reported in #78; CI PASS | Local: `1740422`, 2026-12-07. CI run [47944756415](https://github.com/nilesuan/bento-rs/actions/runs/47944756415/job/147067800600) on `0c1c029` (#78), 2026-12-07 |
@@ -243,7 +248,7 @@ Findings, each checked against the code:
 - Three statements had fallen behind the code, and #16 corrects them. [conventions.md](../conventions.md) named `DatabaseConfig` among the types that write a redacting `Debug`; it derives `Debug`, and `Endpoint` redacts ([config.rs]). The [guide] said stdout lines carry `trace_id`, which they do only while traces are exported, and that a dropped batch logs a warning, where the SDK also logs an `ERROR`.
 - A job that dies when claimed ([claim_jobs.rs] line 74) gets no `jobs.try.duration` point ([what is not measured](#what-is-not-measured)).
 
-Open questions for the maintainer, in the [PRD](prd.md#open-questions-and-decision): GraphQL operation names and error counts; metrics of the job queue, which holds the emails' jobs too, and of dead jobs; security events; and `baggage` as a default propagator, given that jobs store it.
+Open questions for the maintainer, in the [PRD](prd.md#open-questions-and-decision): metrics of the job queue, which holds the emails' jobs too, and of dead jobs; and security events.
 
 ## Observing delivery agents
 
@@ -270,7 +275,7 @@ Proposals only: the window, the SLO and the owner of each are the project's.
 | SLI-05 Background jobs | a try that ends done | tries that ended in the window | `jobs.try.duration` by `outcome`. Not from `jobs.dead_jobs`: retrying or deleting a dead job removes its row, which would take its death out of past windows. A job that dies when it is claimed, its tries spent, records no try, so it is not counted until such deaths are recorded as events |
 | SLI-06 File transfer | below 500 | `POST /api/v1/files`, `GET /api/v1/files/{id}/content` | the same histogram |
 
-Probes and `GET /graphql` are left out; a failed GraphQL operation answers 200 and counts as good; an empty window is Unknown. Allowed bad events = eligible × (1 − target); burn rate = observed bad fraction ÷ allowed bad fraction.
+Probes and `GET /graphql` are left out; a failed GraphQL operation answers 200 and counts as good in SLI-01, so a project that serves GraphQL gives its operations an indicator of their own, from `api.graphql.operation.duration`: good without `error.type` `internal`. An empty window is Unknown. Allowed bad events = eligible × (1 − target); burn rate = observed bad fraction ÷ allowed bad fraction.
 
 ## Security signal completeness
 
@@ -291,10 +296,13 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [HTTP attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/http/
 [URL attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/url/
 [error attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/error/
+[GraphQL spans]: https://opentelemetry.io/docs/specs/semconv/graphql/graphql-spans/
+[GraphQL attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/graphql/
 [service attributes]: https://opentelemetry.io/docs/specs/semconv/resource/service/
 [VCS attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/vcs/
 [guide]: ../guides/observability.md
 [observability.rs]: ../../server/src/observability.rs
+[graphql_telemetry.rs]: ../../server/src/graphql_telemetry.rs
 [jobs.rs]: ../../server/src/jobs.rs
 [health.rs]: ../../server/src/health.rs
 [attempts.rs]: ../../server/src/attempts.rs
