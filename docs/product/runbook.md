@@ -166,7 +166,7 @@ The `AUTH_OIDC_*` settings are not secret. Passwords, refresh tokens, email-link
 With two database roles, an administrator rotates each in its own way, on every server that has it:
 - **The instances' role.** In step 2, the new one is a member of `app_instance`, which it gets its grants from: `CREATE ROLE <new> LOGIN IN ROLE app_instance;`, then `\password <new>`. Step 5 is `ALTER ROLE <old> NOLOGIN;`. A member may be dropped after step 6, but never `app_instance`, which holds the grants.
 - **The migration role** gets no second one, which would own what it creates, without the defaults' grants to the instances. While no `migrate` runs, change its password with `\password <role>`.
-- **Neither ends the sessions that the role has open.** Before step 6, end them on every server, the replicas included: `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '<role>';`.
+- **Neither ends the sessions that the role has open.** Before step 6, end them on every server, the replicas included: `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();`, again until it returns no rows.
 
 For `AUTH_JWT_SECRET`, restart the instances in quick succession. Clients refresh (`POST /api/v1/auth/refresh`), since refresh tokens keep working, and no session ends.
 
