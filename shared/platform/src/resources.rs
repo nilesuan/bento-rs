@@ -307,7 +307,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cache_server_apart_shares_neither_a_connection_nor_a_pause() {
+    async fn a_cache_server_apart_has_a_pause_of_its_own() {
         // Nothing listens on port 1.
         let resources = resources(&[
             ("DATABASE_URL", "postgres://central/app"),
@@ -316,7 +316,8 @@ mod tests {
         .unwrap();
         let ping = async |server: &RedisCache| {
             let failure = server
-                .command::<String>(redis::cmd("PING"))
+                // `::redis`, the crate: here, `redis` is the module below.
+                .command::<String>(::redis::cmd("PING"))
                 .await
                 .expect_err("nothing answers");
             let cause = failure.source().expect("an internal error has a cause");
@@ -337,6 +338,41 @@ mod tests {
             resources.cache_server_apart("billing"),
             Err(ResourceError::UnknownModule(_))
         ));
+    }
+
+    // In a module named after the service it needs, which CI selects it by
+    // (xtask/src/integrations.rs).
+    mod redis {
+        use super::*;
+
+        #[tokio::test]
+        #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+        async fn a_cache_server_apart_has_a_connection_of_its_own() {
+            let resources = resources(&[
+                ("DATABASE_URL", "postgres://central/app"),
+                ("CACHE_URL", "redis://localhost:6379"),
+            ])
+            .unwrap();
+            // The server numbers the connections that it accepts.
+            let connection = async |server: &RedisCache| {
+                let mut id = ::redis::cmd("CLIENT");
+                id.arg("ID");
+                server.command::<i64>(id).await.unwrap()
+            };
+            let shared = |module| resources.module(module).unwrap().cache_server.unwrap();
+            let apart = || resources.cache_server_apart("orders").unwrap().unwrap();
+            let (one, other) = (apart(), apart());
+
+            let modules = connection(&shared("orders")).await;
+            assert_eq!(connection(&shared("files")).await, modules);
+            let first = connection(&one).await;
+            assert_eq!(connection(&one).await, first, "kept between commands");
+            let second = connection(&other).await;
+
+            assert_ne!(first, modules);
+            assert_ne!(second, modules);
+            assert_ne!(first, second);
+        }
     }
 
     #[tokio::test]
