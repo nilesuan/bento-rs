@@ -42,8 +42,11 @@ pub const LIST_REVOKED_TOKENS: JobKind =
 /// Redis writes one session a command, and each command may take up to the
 /// cache's timeout, half a second, on a server that is slow but answers:
 /// 100 take 50 seconds at most, as a test of `RedisRevokedTokens` checks.
-/// At some 40 bytes a session, the payload stays well within the 64 KiB
-/// that a job may carry.
+/// The last entry that a try writes then outlasts the job's
+/// [`until`](RevocationToList::until) by up to those 50 seconds, and by
+/// however far the worker's clock is behind the flow's. At some 40 bytes a
+/// session, the payload stays well within the 64 KiB that a job may
+/// carry.
 pub const SESSIONS_PER_JOB: usize = 100;
 
 /// The time that a flow spends listing the sessions it ended, as its
@@ -99,15 +102,19 @@ pub struct RevocationToList {
     /// entry's time runs from its own write, so on a slow server an entry
     /// that a try writes late outlasts it by as long as the try took to
     /// reach it: about 50 seconds at most, for [`SESSIONS_PER_JOB`]
-    /// sessions at the cache's timeout, half a second a command. That
-    /// refuses no more tokens: the sessions have ended, and issue none.
+    /// sessions at the cache's timeout, half a second a command; and by
+    /// however far the worker's clock is behind the flow's, as below.
+    /// Neither refuses more tokens: the sessions have ended, and issue
+    /// none.
     ///
     /// It is set on the flow's clock, and what is left of it is read on
-    /// the worker's, so a late entry ends sooner by as much as the
-    /// worker's clock is ahead of the flow's. A token works longer by as
-    /// much as the clock that signed it is ahead of the one that checks it:
-    /// the two differences together must stay under the minute that a
-    /// revocation outlasts an access token's longest life (ADR 0093).
+    /// the worker's, so a late entry ends later by as much as the worker's
+    /// clock is behind the flow's, though never more than a revocation's
+    /// time after its write, and sooner by as much as it is ahead. A token
+    /// works longer by as much as the clock that signed it is ahead of the
+    /// one that checks it: those two differences together must stay under
+    /// the minute that a revocation outlasts an access token's longest life
+    /// (ADR 0093).
     pub until: Timestamp,
 }
 

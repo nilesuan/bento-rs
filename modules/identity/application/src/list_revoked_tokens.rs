@@ -17,8 +17,11 @@ use crate::sessions::REVOCATION_TTL;
 /// time runs from its own write, so on a slow server an entry that a try
 /// writes late outlasts that time by as long as the try took to reach it:
 /// about 50 seconds at most, for the 100 sessions that a job carries at
-/// most, at the cache's timeout, half a second a command. That refuses no
-/// more tokens: the sessions have ended, and issue none. Like every
+/// most, at the cache's timeout, half a second a command. It outlasts it,
+/// too, by however far the worker's clock is behind the clock of the
+/// instance that queued the job, since that time is set on the one and
+/// what is left of it read on the other. Neither refuses more tokens: the
+/// sessions have ended, and issue none. Like every
 /// listing, it keeps the later end of an entry that is listed already
 /// (ADR 0074), so running it twice, or after the flow was done again, does
 /// no harm. While the list still fails, the try fails, and the job is tried
