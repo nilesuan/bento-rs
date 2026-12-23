@@ -1,8 +1,29 @@
 //! What only Postgres can show: its table of changes refuses to have a
-//! record edited or removed (ADR 0046). Ignored by default, like the
-//! contract's Postgres run.
+//! record edited or removed (ADR 0046), a job and its unique key end
+//! together, and what becomes of a key when the database does not answer
+//! (ADR 0086). Ignored by default, like the contract's Postgres run.
 
-use sqlx::PgPool;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use jobs_domain::{JobId, JobQueue, QueuedJob, UniqueKey, UniqueKeys};
+use jobs_infrastructure::{PgJobQueue, PgUniqueKeys};
+use kernel::{Clock, ErrorKind, SystemClock, TimeDelta};
+use sqlx::{
+    PgPool, PgTransaction,
+    postgres::{PgPoolOptions, PgSslMode},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::{JoinHandle, JoinSet},
+};
+use uuid::Uuid;
 
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
@@ -13,5 +34,309 @@ mod postgres {
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn records_of_changes_are_never_edited_or_removed(pool: PgPool) {
         platform::testing::changes_refuse_edits(&pool, "jobs.changes").await;
+    }
+
+    const SWEEP: &str = "reports:Sweep";
+
+    /// Else a key could stay with a job that is gone, when an instance stops
+    /// between the two or only the answer to the first is lost.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_job_takes_its_key_with_it_when_it_leaves_the_queue(pool: PgPool) {
+        let (queue, keys) = (
+            PgJobQueue::new(pool.clone()),
+            PgUniqueKeys::new(pool.clone()),
+        );
+        let key = UniqueKey::of("reports/1");
+        let (job, other) = (JobId::generate(), JobId::generate());
+        let now = SystemClock.now();
+        let until = now + TimeDelta::hours(1);
+        for (kind, holder) in [(SWEEP, job), ("reports:Build", other)] {
+            let taken = keys.take(kind, key, holder, now, until).await;
+            assert_eq!(taken.expect("take"), holder);
+        }
+        let queued = QueuedJob::new(job, SWEEP, "{}", now, now, None).with_unique_key(Some(key));
+        queue.push(&queued).await.expect("push");
+        let claimed = queue.claim(now, until, 1).await.expect("claim");
+
+        assert!(queue.complete(&claimed[0]).await.expect("complete"));
+
+        let held: Vec<Uuid> = sqlx::query_scalar("SELECT job_id FROM jobs.unique_keys")
+            .fetch_all(&pool)
+            .await
+            .expect("the keys");
+        assert_eq!(held, [other.as_uuid()], "only another kind's");
+    }
+
+    /// Holds up every write to the unique keys, until it is rolled back.
+    const LOCKS_THE_TABLE: &str = "LOCK TABLE jobs.unique_keys IN SHARE MODE";
+
+    /// Holds up every write to the keys that are there.
+    const LOCKS_EACH_KEY: &str = "SELECT id FROM jobs.unique_keys FOR UPDATE";
+
+    async fn hold(pool: &PgPool, lock: &'static str) -> PgTransaction<'static> {
+        let mut holding = pool.begin().await.expect("begin");
+        sqlx::query(lock).execute(&mut *holding).await.expect(lock);
+        holding
+    }
+
+    /// Else whatever locks the table of keys would hold up a job of any kind,
+    /// a connection for each, and the worker's loop when a job dies there.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn jobs_end_while_the_keys_are_locked(pool: PgPool) {
+        let queue = PgJobQueue::new(pool.clone());
+        let now = SystemClock.now();
+        for key in [None, Some(UniqueKey::of("reports/1"))] {
+            let job = QueuedJob::new(JobId::generate(), SWEEP, "{}", now, now, None);
+            let added = queue.push(&job.with_unique_key(key)).await;
+            assert!(added.expect("push"));
+        }
+        let until = now + TimeDelta::hours(1);
+        let claimed = queue.claim(now, until, 2).await.expect("claim");
+        assert_eq!(claimed.len(), 2);
+
+        let lock = hold(&pool, LOCKS_THE_TABLE).await;
+        for job in &claimed {
+            let ended = tokio::time::timeout(Duration::from_secs(5), queue.complete(job)).await;
+            assert!(ended.expect("it ends").expect("complete"), "{job:?}");
+        }
+        lock.rollback().await.expect("rollback");
+        assert_eq!(jobs_left(&pool).await, 0);
+    }
+
+    async fn jobs_left(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM jobs.jobs")
+            .fetch_one(pool)
+            .await
+            .expect("the jobs")
+    }
+
+    /// A worker keeps the keys of the jobs it claimed before it runs any,
+    /// so a statement that never ends would stop it for good.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_key_that_could_not_be_kept_in_seconds_is_kept_once_the_database_answers(
+        pool: PgPool,
+    ) {
+        let keys = PgUniqueKeys::new(pool.clone());
+        let (key, first, second) = (
+            UniqueKey::of("reports/1"),
+            JobId::generate(),
+            JobId::generate(),
+        );
+        let now = SystemClock.now();
+        let until = now + TimeDelta::hours(1);
+        let taken = keys.take(SWEEP, key, first, now, until).await;
+        assert_eq!(taken.expect("take"), first);
+
+        let lock = hold(&pool, LOCKS_THE_TABLE).await;
+        let held = [(SWEEP, key, first)];
+        let kept = tokio::time::timeout(Duration::from_secs(10), keys.refresh(&held, until)).await;
+        let err = kept.expect("it ends").expect_err("no answer");
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        lock.rollback().await.expect("rollback");
+
+        // It waits until the first job's key says that this job is queued.
+        let holder = keys.take(SWEEP, key, second, now, until).await;
+        assert_eq!(holder.expect("take"), first);
+    }
+
+    /// Else jobs that have ended would hold back their dispatches for an
+    /// hour. The later tries take one connection at most, since other modules
+    /// may share the pool.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn keys_that_could_not_be_released_are_free_once_the_database_answers(pool: PgPool) {
+        let keys = PgUniqueKeys::new(pool.clone());
+        let (first, second) = (JobId::generate(), JobId::generate());
+        let held = ["reports/1", "reports/2"].map(|key| (SWEEP, UniqueKey::of(key), first));
+        let now = SystemClock.now();
+        let until = now + TimeDelta::hours(1);
+        for (kind, key, job) in held {
+            let taken = keys.take(kind, key, job, now, until).await;
+            assert_eq!(taken.expect("take"), first);
+        }
+
+        let lock = hold(&pool, LOCKS_THE_TABLE).await;
+        let (one, two) = held.split_at(1);
+        let (released, other) = tokio::join!(keys.release(one), keys.release(two));
+        released.expect_err("no answer");
+        other.expect_err("no answer");
+        // Both are due to be tried again a second from then.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("the sessions");
+        assert_eq!(waiting, 1, "one at a time");
+        lock.rollback().await.expect("rollback");
+
+        for (kind, key, _) in held {
+            let holder = keys.take(kind, key, second, now, until).await;
+            assert_eq!(holder.expect("take"), second);
+        }
+    }
+
+    /// Else it would hold its connection for as long as the lock lasts, as
+    /// would each later try, until the pool had none left for any module. And
+    /// it could take the key then, after the later try had found nothing to
+    /// free, for a job that is never queued.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_change_that_waits_for_a_lock_is_ended_in_the_database_too(pool: PgPool) {
+        let two = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(3))
+            .connect_lazy_with((*pool.connect_options()).clone());
+        let keys = PgUniqueKeys::new(two.clone());
+        let (key, first, second) = (
+            UniqueKey::of("reports/1"),
+            JobId::generate(),
+            JobId::generate(),
+        );
+        let now = SystemClock.now();
+        let (before, until) = (now - TimeDelta::hours(1), now + TimeDelta::hours(1));
+        // A key that expired, for the row that the next take waits for.
+        let expired = keys.take(SWEEP, key, JobId::generate(), before, now).await;
+        expired.expect("take");
+
+        let lock = hold(&pool, LOCKS_EACH_KEY).await;
+        let taken = keys.take(SWEEP, key, first, now, until).await;
+        taken.expect_err("no answer");
+        let back = tokio::try_join!(two.acquire(), two.acquire());
+        drop(back.expect("the pool has both its connections"));
+        // Until after the later try, a second from then.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        lock.rollback().await.expect("rollback");
+
+        let holder = keys.take(SWEEP, key, second, now, until).await;
+        assert_eq!(holder.expect("take"), second);
+        two.close().await;
+    }
+
+    /// A pool for `pool`'s database that never hears the answer to the first
+    /// COMMIT it sends: that connection stays silent for `silence`, then
+    /// ends, as one may in a failover. The pool's connections go through the
+    /// task, and end with it.
+    async fn deaf_to_a_commit(pool: &PgPool, silence: Duration) -> (PgPool, JoinHandle<()>) {
+        let options = (*pool.connect_options()).clone();
+        let database = (options.get_host().to_owned(), options.get_port());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let relays = tokio::spawn(async move {
+            let heard = Arc::new(AtomicBool::new(true));
+            let mut relays = JoinSet::new();
+            loop {
+                let (client, _) = listener.accept().await.expect("accept");
+                let database = TcpStream::connect(&database).await.expect("connect");
+                relays.spawn(relay(client, database, heard.clone(), silence));
+            }
+        });
+        // In clear, so that the relay can read it.
+        let options = options.ssl_mode(PgSslMode::Disable);
+        let pool = PgPoolOptions::new().connect_lazy_with(options.host("127.0.0.1").port(port));
+        (pool, relays)
+    }
+
+    /// Passes on what `client` and `database` send each other, until `client`
+    /// sends a COMMIT while `heard` is true: then `heard` is false, and once
+    /// `database` has answered, both connections stay silent for `silence`,
+    /// then end.
+    async fn relay(
+        mut client: TcpStream,
+        mut database: TcpStream,
+        heard: Arc<AtomicBool>,
+        silence: Duration,
+    ) {
+        let mut asks = Vec::with_capacity(8_192);
+        let mut answers = Vec::with_capacity(8_192);
+        let mut silent = false;
+        loop {
+            tokio::select! {
+                read = client.read_buf(&mut asks) => {
+                    let commits = asks.windows(6).any(|word| word == b"COMMIT");
+                    silent |= commits && heard.swap(false, Ordering::SeqCst);
+                    if !matches!(read, Ok(1..)) || database.write_all(&asks).await.is_err() {
+                        return;
+                    }
+                    asks.clear();
+                }
+                read = database.read_buf(&mut answers) => {
+                    if silent {
+                        tokio::time::sleep(silence).await;
+                        return;
+                    }
+                    if !matches!(read, Ok(1..)) || client.write_all(&answers).await.is_err() {
+                        return;
+                    }
+                    answers.clear();
+                }
+            }
+        }
+    }
+
+    /// Taken out a second time, it would not be there, and so be said to be
+    /// another claim's: the dead job kept for one that died would then be
+    /// deleted, and the job lost.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_job_whose_end_has_no_answer_is_not_said_to_be_another_claims(pool: PgPool) {
+        let queue = PgJobQueue::new(pool.clone());
+        let now = SystemClock.now();
+        let job = QueuedJob::new(JobId::generate(), SWEEP, "{}", now, now, None)
+            .with_unique_key(Some(UniqueKey::of("reports/1")));
+        assert!(queue.push(&job).await.expect("push"));
+        let until = now + TimeDelta::hours(1);
+        let claimed = queue.claim(now, until, 1).await.expect("claim");
+
+        let (deaf, relays) = deaf_to_a_commit(&pool, Duration::ZERO).await;
+        let ended = PgJobQueue::new(deaf.clone()).complete(&claimed[0]).await;
+
+        ended.expect_err("no answer");
+        assert_eq!(jobs_left(&pool).await, 0, "it ended all the same");
+        relays.abort();
+        deaf.close().await;
+    }
+
+    /// Else it would be held, for a minute, by a job that is never queued.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_key_taken_by_a_change_whose_answer_was_lost_is_freed_again(pool: PgPool) {
+        let (deaf, relays) = deaf_to_a_commit(&pool, Duration::from_secs(60)).await;
+        let (key, first, second) = (
+            UniqueKey::of("reports/1"),
+            JobId::generate(),
+            JobId::generate(),
+        );
+        let now = SystemClock.now();
+        let until = now + TimeDelta::hours(1);
+
+        let keys = PgUniqueKeys::new(deaf.clone());
+        let take = keys.take(SWEEP, key, first, now, until);
+        let (taken, holder) =
+            tokio::join!(tokio::time::timeout(Duration::from_secs(10), take), async {
+                // Well before the take fails, three seconds from its start.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                sqlx::query_scalar::<_, Uuid>("SELECT job_id FROM jobs.unique_keys")
+                    .fetch_one(&pool)
+                    .await
+            });
+        taken.expect("it ends").expect_err("no answer");
+        assert_eq!(
+            holder.expect("a key"),
+            first.as_uuid(),
+            "taken all the same"
+        );
+
+        let holder = PgUniqueKeys::new(pool.clone())
+            .take(SWEEP, key, second, now, until)
+            .await;
+        assert_eq!(holder.expect("take"), second);
+        relays.abort();
+        deaf.close().await;
     }
 }

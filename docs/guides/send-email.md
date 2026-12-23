@@ -17,9 +17,11 @@ Moving from one to another means changing settings, not code ([ADR 0016](../adr/
 | `postmark` | [Postmark's email API](https://postmarkapp.com/developer/api/email-api) | `MAIL_API_KEY`: the server's API token |
 | `resend` | [Resend's emails API](https://resend.com/docs/api-reference/emails/send-email) | `MAIL_API_KEY` |
 | `ses` | [Amazon SES's API v2](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendEmail.html) | AWS credentials and a region, found as every AWS SDK finds them: no key ([below](#amazon-ses)) |
-| `log` | Nowhere. The log gets each email's recipient and subject, never its body. For development only: each start that uses it warns once, `no email is sent (MAIL_TRANSPORT=log)`. To follow a link, use `smtp` and Mailpit | |
+| `log` | Nowhere. The log gets each email's recipient and subject, never its body. For development only: `work`, and `serve` while it runs the workers, warn once as they start, `no email is sent (MAIL_TRANSPORT=log)`. To follow a link, use `smtp` and Mailpit | |
 
 Every transport needs `MAIL_FROM`, such as `Shop <no-reply@shop.example>`. Its domain must be one the provider has verified, with the SPF and DKIM records it asks for. Otherwise the provider refuses the emails, or they land in spam.
+
+Only the workers send email. So only `work`, and `serve` while it runs them, stop as they start at a setting that the transport refuses, such as a `MAIL_FROM` that is no address. An API-only `serve` (`APP_RUN_WORKERS=false`) and the commands that repair access start all the same ([ADR 0101](../adr/0101-make-the-email-sender-only-where-email-is-sent.md)). What the configuration itself refuses still stops every command: an unknown `MAIL_TRANSPORT`, a missing `MAIL_API_KEY` or `MAIL_MAILGUN_DOMAIN`, or a password in `MAIL_SMTP_URL` that would leave this machine in clear.
 
 **API or SMTP?** Both send the same emails, and failures are retried the same way. An API goes over HTTPS on port 443, which helps on hosts that block outgoing SMTP. When it refuses an email, it says why, and the reason is kept with the notification. SMTP works with every provider, including those that have no API here, such as Brevo, and with Mailpit in development.
 
@@ -113,7 +115,7 @@ The server sends each email with SES's API v2, [`SendEmail`](https://docs.aws.am
 
 Profiles that sign in through IAM Identity Center (SSO) require the `aws-config` feature `sso`. Profiles that use `credential_process` require the `credentials-process` feature. This build enables neither. To use one of these profiles, enable its feature in the root `Cargo.toml` and rebuild. If the profile is your only credential source and its feature is disabled, the SDK cannot load those credentials to sign the SES request. Email attempts fail and are retried until the outbox gives up.
 
-The region is `MAIL_SES_REGION`, or else the SDK's (`AWS_REGION`, a profile, or the instance's). Without one, `work` and `serve` with workers do not start. An API-only `serve` (`APP_RUN_WORKERS=false`) and the access repair commands use a lazy SES sender: it loads AWS SDK settings and checks the SES region only if it sends an email.
+The region is `MAIL_SES_REGION`, or else the SDK's (`AWS_REGION`, a profile, or the instance's). Without one, `work` and `serve` with workers do not start. An API-only `serve` (`APP_RUN_WORKERS=false`) and the access repair commands send no email, and start without one.
 
 With `JOBS_QUEUE=sqs`, the SQS adapter still loads its own AWS SDK settings at startup, including for an API-only `serve` and `grant-role`. That can contact the instance metadata service to resolve the AWS region.
 
@@ -139,7 +141,7 @@ With `JOBS_QUEUE=sqs`, the SQS adapter still loads its own AWS SDK settings at s
 - **Verify the sender** in that region: its domain, with the DKIM records that SES gives you, or the address itself. SES refuses an email from an identity it has not verified (`MessageRejected`), and the email fails at once.
 - **Leave the sandbox** before you go live. A new account is in SES's sandbox, in each region: it sends only to verified addresses and domains, at most 200 messages in 24 hours, and one a second. An email to anyone else fails at once (`MessageRejected`); one over the rate is tried again. Ask AWS for [production access](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html).
 - **Its limits are waited out.** Over the account's sending rate or its daily quota, SES answers `ThrottlingException` with a 400, and the email is tried again, as [SES asks](https://docs.aws.amazon.com/ses/latest/dg/manage-sending-quotas-errors.html). The retries last about 15 minutes, while a daily quota counts 24 hours: raise it before you need it.
-- **The sender's name** may be in any language: the server encodes it, as SES asks (RFC 2047). Its address must be ASCII, with an international domain in Punycode (`xn--…`), or the server does not start.
+- **The sender's name** may be in any language: the server encodes it, as SES asks (RFC 2047). Its address must be ASCII, with an international domain in Punycode (`xn--…`), or `work`, and `serve` with workers, do not start.
 - **Another service with SES's API**, such as an emulator, is reached with `AWS_ENDPOINT_URL_SESV2=http://localhost:4566`, which every AWS SDK reads. It must be `https`, or `http` on this machine: an email to any other `http` endpoint is not sent, and is tried again, with a reason that says so.
 - **The AWS SDK logs nothing past `DEBUG`.** At `TRACE`, it would log each request it sends whole, and for SES that is the email, its link included, so the server holds its crates at `DEBUG`, whatever `RUST_LOG` says ([ADR 0050](../adr/0050-hold-the-aws-sdk-at-debug.md)).
 
@@ -153,7 +155,7 @@ Every one of these providers also runs an SMTP relay, and so do others, such as 
 - `smtp://…:587?tls=required` for STARTTLS.
 - Plain `smtp://` sends the password and every email unencrypted, and so does `?tls=opportunistic` whenever the relay does not offer STARTTLS, which whoever is on the way can arrange. A URL that holds a password, for a relay off this machine, must use one of the two above, or no command starts: `invalid value for MAIL_SMTP_URL (not shown, as it may hold a secret)`, followed by what to use. Plain SMTP is for a relay on this machine, such as Mailpit's `smtp://localhost:1025`, or for one that takes no password, whose emails, links included, still cross the network in clear.
 - The client trusts only public certificate authorities, so a relay whose certificate a private one signed needs a public certificate, or must take no password.
-- `tls` is the only parameter. Any other, such as a misspelt `tls`, a second `tls` or a fragment (`#…`), stops the server at start.
+- `tls` is the only parameter. Any other, such as a misspelt `tls`, a second `tls` or a fragment (`#…`), stops `work`, and `serve` with workers, as they start: `invalid SMTP URL`.
 
 | Provider | `MAIL_SMTP_URL` | User name | Password |
 | --- | --- | --- | --- |

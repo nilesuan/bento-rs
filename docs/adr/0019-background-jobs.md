@@ -5,6 +5,7 @@
 - Amended by [0039](0039-delete-rows-past-their-retention-period.md): a dead job that no admin retried or deleted is deleted once its retention period has passed (`JOBS_DEAD_RETENTION_DAYS`)
 - Amended by [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md): a worker passes over a job of a kind it does not know, without counting a try, and keeps it as a dead job once workers have passed it over for a day
 - Amended by [0071](0071-ask-about-each-item-a-list-returns.md): every page of dead jobs is asked about again with each kind it holds, for `jobs:GetDeadJob` as well as `jobs:ListDeadJobs`, whether or not `?kind=` names one
+- Amended by [0086](0086-let-a-job-be-unique-by-a-key.md): a job may be unique by a key among the jobs of its kind, kept as a hash in the jobs database whatever the queue, until the job ends or an hour past its due time
 
 ## Context
 

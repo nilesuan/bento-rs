@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-22
 - Amends [0002](0002-layers-as-crates.md)
+- Amended by [0107](0107-refuse-stds-own-io-in-inner-layers.md): std's own I/O, which this check does not read, is refused by an ast-grep rule
 
 ## Context
 
