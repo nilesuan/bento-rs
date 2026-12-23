@@ -39,11 +39,11 @@ A migration runs while the previous release is still serving, and that release m
 
 1. **Add a migration**, never edit one that is on `main`: `modules/<module>/infrastructure/migrations/<date -u +%Y%m%d%H%M%S>_<description>.sql`, in its module's schema only (`<module>.<table>`), with keys made of UUIDs (rule 16).
 2. **Expand now, contract later.** Add tables, nullable columns, columns with a constant default, indexes, and constraints `NOT VALID`. Drop, rename, retype or `SET NOT NULL` what the previous release uses only in a later release, once the one that stopped using it runs everywhere. A rename is a new column that the code writes alongside the old one, never `RENAME`.
-3. **Lock with a timeout.** A migration that changes an existing table, or adds a foreign key that references one, starts with `SET LOCAL lock_timeout = '5s';`: never a plain `SET`, and never `0` or a `RESET` before the change. Step 4's migration needs none.
+3. **Lock with a timeout.** A migration that changes an existing table, or adds a foreign key that references one, starts with `SET LOCAL lock_timeout = '5s';`: never a plain `SET`, and never `0` or a `RESET` before the change. It changes one existing table. Step 4's migration needs none.
 4. **Index concurrently.** On an existing table: `CREATE INDEX CONCURRENTLY`, without `IF NOT EXISTS`, the one statement of a migration whose very first line is `-- no-transaction`.
 5. **Validate later.** Add a `CHECK` or foreign key to an existing table `NOT VALID`, and `VALIDATE CONSTRAINT` in a later migration. `NOT VALID` still checks new writes, so the running release must already write only rows that pass.
 6. **Change many rows from a job**, in batches, never with an `UPDATE` or `DELETE` in a migration.
-7. **Run `cargo xtask migrations`**, and fix what it reports. Write a `-- safe: <reason>` comment, which overrides a rule, only with a reason that the person you work for has confirmed, never just to pass the check.
+7. **Run `cargo xtask migrations`**, and fix what it reports. Write a `-- safe: <reason>` or a `-- safe to wait: <reason>` comment, which overrides a rule, only with a reason that the person you work for has confirmed, never just to pass the check.
 8. **Deploying.** In deployment configuration that you write, run `bento migrate` as its own step before the rollout, and instances with `DATABASE_RUN_MIGRATIONS=false`. Never write a down migration, or undo one by hand: roll back the code, and fix forward.
 
 ## Page a list
