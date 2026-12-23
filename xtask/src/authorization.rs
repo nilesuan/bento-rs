@@ -3369,6 +3369,30 @@ pub struct UseCase {{
                 "{text}"
             );
         }
+        // An `impl` for a pointer still gives a version of a call through a
+        // field typed by the pointer, which reaches its method first:
+        // `self.worker.check(…)` on an `Arc<Checked>` runs that of `impl
+        // Check for Arc<Checked>`, which must ask too.
+        let checks = format!(
+            "{}\n{}",
+            checked(""),
+            checking("Check for Arc<Checked>", "BODY")
+        );
+        let text = reorder_checking(
+            "use crate::checked::Checked;\n",
+            "    worker: Arc<Checked>,",
+        );
+        for (body, refused) in [("Ok(())", true), (ASK, false)] {
+            let checks = checks.replace("BODY", body);
+            let found = problems(&[("checked", &checks), ("reorder", &text)]);
+            assert_eq!(
+                found
+                    .iter()
+                    .any(|problem| problem.contains("`Reorder::execute` takes")),
+                refused,
+                "{checks}{found:#?}"
+            );
+        }
     }
 
     #[test]
