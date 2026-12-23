@@ -818,8 +818,12 @@ struct Read {
 struct Declaration {
     /// The inline modules around it in its file, outermost first.
     within: Vec<Inline>,
-    /// Its name.
+    /// Its name, as Rust compares it: `match` for `mod r#match;`, which
+    /// rustc reads from match.rs.
     name: String,
+    /// Its name as written, `r#match`, as `cargo test -- --list` names the
+    /// tests in it.
+    written: String,
     /// The files that its `#[path]` names: the one rustc reads in the build,
     /// or in any build, each that a `cfg_attr` can give.
     paths: Vec<String>,
@@ -834,7 +838,11 @@ struct Declaration {
 /// that it can be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Inline {
+    /// Its name, as Rust compares it: `match` for `mod r#match { … }`.
     name: String,
+    /// Its name as written, `r#match`, as `cargo test -- --list` names the
+    /// tests in it.
+    written: String,
     directories: Vec<String>,
 }
 
@@ -866,8 +874,10 @@ fn collect(
                     continue;
                 };
                 // rustc reads `mod r#match;` from match.rs: `r#match` is
-                // `match`.
+                // `match`. Its libtest still names a test in it
+                // `r#match::…`, as written.
                 let name = module.ident.unraw().to_string();
+                let written = module.ident.to_string();
                 let named = paths(&attrs);
                 // rustc reads the first `#[path]` it is given. In any build,
                 // each that a `cfg_attr` gives may be it, and so may the
@@ -893,7 +903,11 @@ fn collect(
                                 directories.push(directory);
                             }
                         }
-                        within.push(Inline { name, directories });
+                        within.push(Inline {
+                            name,
+                            written,
+                            directories,
+                        });
                         let parsed = collect(items, build, within, read);
                         within.pop();
                         if !parsed {
@@ -904,6 +918,7 @@ fn collect(
                         read.modules.push(Declaration {
                             within: within.clone(),
                             name,
+                            written,
                             paths,
                             conventional,
                         });
@@ -915,7 +930,7 @@ fn collect(
                     continue;
                 };
                 if let Some(reason) = ignore_reason(&attrs) {
-                    let mut path = names(within);
+                    let mut path = written(within);
                     path.push(function.sig.ident.to_string());
                     read.tests.push(Ignored { path, reason });
                 }
@@ -943,7 +958,7 @@ fn collect(
                         continue;
                     };
                     for check in &contract.checks {
-                        let mut path = names(within);
+                        let mut path = written(within);
                         path.push(adapter.name.to_string());
                         path.push(check.to_string());
                         read.tests.push(Ignored {
@@ -962,6 +977,11 @@ fn collect(
 /// The names of the modules `within`.
 fn names(within: &[Inline]) -> Vec<String> {
     within.iter().map(|inline| inline.name.clone()).collect()
+}
+
+/// The names of `within` as written, as a test's name has them.
+fn written(within: &[Inline]) -> Vec<String> {
+    within.iter().map(|inline| inline.written.clone()).collect()
 }
 
 /// Whether `attrs` ignore a test: `None` when they do not, and otherwise the
@@ -1130,7 +1150,7 @@ pub fn declared(
         open: Vec::new(),
     };
     // A crate's root file is a `mod.rs`: its modules are beside it.
-    walk.file(root, Vec::new(), parent(root));
+    walk.file(root, Vec::new(), Vec::new(), parent(root));
     walk.found
 }
 
@@ -1146,9 +1166,10 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// Reads `file`, the module `modules`, whose own modules, `mod x;`, are
-    /// `x.rs` or `x/mod.rs` in `dir`.
-    fn file(&mut self, file: &Path, modules: Vec<String>, dir: PathBuf) {
+    /// Reads `file`, the module `modules`, which its tests' names write as
+    /// `listed`, and whose own modules, `mod x;`, are `x.rs` or `x/mod.rs` in
+    /// `dir`.
+    fn file(&mut self, file: &Path, modules: Vec<String>, listed: Vec<String>, dir: PathBuf) {
         if self.open.iter().any(|open| open == file) {
             return;
         }
@@ -1170,7 +1191,7 @@ impl Walk<'_> {
             .tests
             .extend(read.tests.into_iter().map(|test| Declared {
                 file: file.to_path_buf(),
-                path: modules.iter().cloned().chain(test.path).collect(),
+                path: listed.iter().cloned().chain(test.path).collect(),
                 reason: test.reason,
             }));
         self.open.push(file.to_path_buf());
@@ -1178,6 +1199,9 @@ impl Walk<'_> {
             let mut path = modules.clone();
             path.extend(names(&module.within));
             path.push(module.name.clone());
+            let mut written_path = listed.clone();
+            written_path.extend(written(&module.within));
+            written_path.push(module.written.clone());
             // Inside inline modules, a module's file is in their
             // directories, and so is a file that `#[path]` names. In any
             // build, each of them may be in several.
@@ -1205,7 +1229,7 @@ impl Walk<'_> {
                     };
                     let found = tidy(&base.join(named));
                     let dir = parent(&found);
-                    self.file(&found, path.clone(), dir);
+                    self.file(&found, path.clone(), written_path.clone(), dir);
                 }
                 if module.conventional {
                     let flat = tidy(&inner.join(format!("{}.rs", module.name)));
@@ -1215,7 +1239,7 @@ impl Walk<'_> {
                     } else {
                         nested.join("mod.rs")
                     };
-                    self.file(&found, path.clone(), nested);
+                    self.file(&found, path.clone(), written_path.clone(), nested);
                 }
             }
         }
@@ -2828,21 +2852,38 @@ cargo() {{
     fn a_module_named_by_a_raw_identifier_is_read_from_the_file_of_its_name() {
         // rustc 1.97.0 read `mod r#match;` from match.rs, and the `mod inner;`
         // of `mod r#type { … }` from type/inner.rs: `r#match` is `match`.
+        let ignored = "#[test]\n#[ignore]\nfn found() {}\n";
         let files: BTreeMap<PathBuf, String> = [
             (
                 "src/lib.rs",
-                "mod r#match;\nmod r#type {\n    mod inner;\n}\n",
+                "mod r#match;\nmod r#type {\n    mod inner;\n\n    #[test]\n    #[ignore]\n    \
+                 fn inline() {}\n}\n",
             ),
-            ("src/match.rs", "pub fn found() {}\n"),
-            ("src/type/inner.rs", "pub fn found() {}\n"),
+            ("src/match.rs", ignored),
+            ("src/type/inner.rs", ignored),
         ]
         .into_iter()
         .map(|(path, contents)| (PathBuf::from(path), contents.to_owned()))
         .collect();
+        let read = |path: &Path| files.get(path).cloned();
+        // rustc 1.97.0's libtest listed the tests of `mod r#match { … }` as
+        // `r#match::plain` and `r#match::r#type`: a test's name keeps a
+        // keyword's `r#`, as its declaration writes it.
+        let listed = Configuration::from_lines(["test", "unix"]);
+        for build in [Build::Any, Build::Of(&listed)] {
+            let names: Vec<String> = declared(Path::new("src/lib.rs"), build, read)
+                .tests
+                .iter()
+                .map(Declared::name)
+                .collect();
+            assert_eq!(
+                names,
+                ["r#type::inline", "r#match::found", "r#type::inner::found"],
+                "{build:?}"
+            );
+        }
         for build in [Build::Any, Build::OutsideTests] {
-            let found = declared(Path::new("src/lib.rs"), build, |path: &Path| {
-                files.get(path).cloned()
-            });
+            let found = declared(Path::new("src/lib.rs"), build, read);
             assert_eq!(
                 found.files,
                 [
