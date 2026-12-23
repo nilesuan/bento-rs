@@ -4,7 +4,7 @@ use identity_domain::{
     RevokedTokens, SessionId,
     jobs::{LIST_REVOKED_TOKENS, RevocationFlow, RevocationToList},
 };
-use kernel::{AppError, Jobs, NewJob, Timestamp};
+use kernel::{AppError, Clock, Jobs, NewJob, Timestamp};
 use uuid::Uuid;
 
 use crate::{IdentityPorts, sessions::REVOCATION_TTL};
@@ -22,6 +22,7 @@ const SESSIONS_PER_JOB: usize = 500;
 pub(crate) struct SessionRevocations {
     revoked: Arc<dyn RevokedTokens>,
     jobs: Arc<dyn Jobs>,
+    clock: Arc<dyn Clock>,
 }
 
 impl SessionRevocations {
@@ -29,15 +30,16 @@ impl SessionRevocations {
         Self {
             revoked: ports.revoked_tokens.clone(),
             jobs: ports.jobs.clone(),
+            clock: ports.clock.clone(),
         }
     }
 
-    /// Refuses the access tokens of `sessions`, which `flow` ended `at` for
+    /// Refuses the access tokens of `sessions`, which `flow` ended for
     /// `principal`, for as long as a revocation is kept. When the list
-    /// fails, queues a job that lists them for what is left of that time,
-    /// logs that their tokens work until then, and returns the list's
-    /// error all the same: the request fails as it did, since the tokens
-    /// still work.
+    /// fails, queues a job that lists them for what is left of that time
+    /// from the failure, logs that their tokens work until then, and
+    /// returns the list's error all the same: the request fails as it did,
+    /// since the tokens still work.
     ///
     /// Only for sessions that the flow's own change ended. A flow that
     /// finds them ended already, as when a client tries again, calls
@@ -49,7 +51,6 @@ impl SessionRevocations {
         flow: RevocationFlow,
         principal: Uuid,
         sessions: &[SessionId],
-        at: Timestamp,
     ) -> Result<(), AppError> {
         if sessions.is_empty() {
             return Ok(());
@@ -57,9 +58,15 @@ impl SessionRevocations {
         let Err(err) = self.revoked.revoke_sessions(sessions, REVOCATION_TTL).await else {
             return Ok(());
         };
-        // Until the entries that this would have written expire, and not
-        // a moment later: they would have been written after `at`.
-        let until = at
+        // A revocation's time from now, as the write failed: the entries
+        // would have been written by then. Not from when the flow began,
+        // which may be minutes before, as a password reset hashes the new
+        // password first: a token that a refresh issued meanwhile, before
+        // the flow ended its session, expires a minute before `until` at
+        // the latest.
+        let until = self
+            .clock
+            .now()
             .checked_add_signed(REVOCATION_TTL)
             .unwrap_or(Timestamp::MAX);
         for sessions in sessions.chunks(SESSIONS_PER_JOB) {
@@ -145,12 +152,7 @@ mod tests {
         let traced = TracedWarnings::start();
 
         let err = revocations(&harness, jobs.clone())
-            .revoke(
-                RevocationFlow::PasswordReset,
-                Uuid::now_v7(),
-                &sessions,
-                harness.now(),
-            )
+            .revoke(RevocationFlow::PasswordReset, Uuid::now_v7(), &sessions)
             .await
             .unwrap_err();
 
@@ -180,12 +182,7 @@ mod tests {
         let jobs = Arc::new(FakeJobs::new());
 
         revocations(&harness, jobs.clone())
-            .revoke(
-                RevocationFlow::PasswordReset,
-                Uuid::now_v7(),
-                &[],
-                harness.now(),
-            )
+            .revoke(RevocationFlow::PasswordReset, Uuid::now_v7(), &[])
             .await
             .unwrap();
 
@@ -203,12 +200,7 @@ mod tests {
             jobs: Arc::new(FakeJobs::down()),
             ..harness.ports()
         })
-        .revoke(
-            RevocationFlow::SignOut,
-            Uuid::now_v7(),
-            &[session],
-            harness.now(),
-        )
+        .revoke(RevocationFlow::SignOut, Uuid::now_v7(), &[session])
         .await
         .unwrap_err();
 

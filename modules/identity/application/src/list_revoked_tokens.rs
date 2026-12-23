@@ -11,14 +11,14 @@ use crate::sessions::REVOCATION_TTL;
 /// queues when the list of revoked tokens cannot list the access tokens of
 /// the sessions it ended (ADR 0093).
 ///
-/// Lists them for what is left of the time that the flow would have kept
-/// them, never longer, and never for more than a revocation is kept,
-/// whatever the payload says. Like every listing, it keeps the later end
-/// of an entry that is listed already (ADR 0074), so running it twice, or
-/// after the flow was done again, does no harm. Once that time has passed,
-/// every token that the entries would refuse has expired: it succeeds
-/// without writing, and leaves no dead job. While the list still fails, the
-/// try fails, and the job is tried again until then.
+/// Lists them for what is left of a revocation's time from when the flow
+/// failed to list them, never longer, and never for more than a revocation
+/// is kept, whatever the payload says. Like every listing, it keeps the
+/// later end of an entry that is listed already (ADR 0074), so running it
+/// twice, or after the flow was done again, does no harm. Once that time
+/// has passed, every token that the entries would refuse has expired: it
+/// succeeds without writing, and leaves no dead job. While the list still
+/// fails, the try fails, and the job is tried again until then.
 ///
 /// Only the system runs it, for a revocation that its flow made, so it asks
 /// no authorizer (ADR 0033).

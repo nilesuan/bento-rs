@@ -147,12 +147,7 @@ impl ResetPassword {
             .revoke_all(token.user_id(), now, now - REVOCATION_TTL)
             .await?;
         self.revocations
-            .revoke(
-                RevocationFlow::PasswordReset,
-                token.user_id(),
-                &sessions,
-                now,
-            )
+            .revoke(RevocationFlow::PasswordReset, token.user_id(), &sessions)
             .await
     }
 }
@@ -188,16 +183,47 @@ impl Drop for InUse {
 
 #[cfg(test)]
 mod tests {
-    use identity_domain::jobs::RevocationToList;
+    use async_trait::async_trait;
+    use identity_domain::{PasswordHash, jobs::RevocationToList};
     use kernel::{ErrorKind, TimeDelta};
 
     use super::*;
     use crate::{
-        FlowLimits,
-        testing::{ADDRESS, Harness, PASSWORD, TracedWarnings, UNLISTED, limit},
+        FlowLimits, MAX_ACCESS_TOKEN_TTL, RefreshSession, Session, SessionSettings,
+        testing::{ADDRESS, Harness, MovingClock, PASSWORD, TracedWarnings, UNLISTED, limit},
     };
 
     const NEW_PASSWORD: &str = "a brand new passphrase";
+
+    /// Hashes as `inner` does, but takes two minutes on the reset's clock,
+    /// as a reset may on an instance whose requests may run that long.
+    /// Meanwhile the session of `refresh_token` refreshes, on the same
+    /// clock, as a client may while the reset runs.
+    struct RefreshedWhileHashing {
+        inner: Arc<dyn PasswordHasher>,
+        clock: Arc<MovingClock>,
+        refresh: RefreshSession,
+        refresh_token: String,
+        refreshed: Mutex<Option<Session>>,
+    }
+
+    #[async_trait]
+    impl PasswordHasher for RefreshedWhileHashing {
+        async fn hash(&self, password: &Password) -> Result<PasswordHash, AppError> {
+            self.clock.advance(TimeDelta::minutes(2));
+            let refreshed = self.refresh.execute(&self.refresh_token).await?;
+            *self.refreshed.lock().unwrap() = Some(refreshed);
+            self.inner.hash(password).await
+        }
+
+        async fn verify(&self, password: &str, hash: &PasswordHash) -> Result<bool, AppError> {
+            self.inner.verify(password, hash).await
+        }
+
+        async fn verify_decoy(&self, password: &str) -> Result<(), AppError> {
+            self.inner.verify_decoy(password).await
+        }
+    }
 
     fn input(token: &str, password: &str) -> ResetPasswordInput {
         ResetPasswordInput {
@@ -400,6 +426,80 @@ mod tests {
                 .await
                 .is_ok(),
             "her new password stands"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reset_that_runs_long_queues_a_job_that_outlives_a_token_refreshed_meanwhile() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await;
+        harness
+            .accounts
+            .request_password_reset
+            .execute(&Actor::anonymous(), "ada@example.com")
+            .await
+            .unwrap();
+        let link = harness
+            .mailer
+            .last_link("reset-password", "ada@example.com")
+            .unwrap();
+        // The reset's clock, which its hash moves on, while her session
+        // refreshes, with access tokens that live an hour.
+        let ports = harness.ports();
+        let clock = Arc::new(MovingClock::at(harness.now()));
+        let hashing = Arc::new(RefreshedWhileHashing {
+            inner: ports.passwords.clone(),
+            clock: clock.clone(),
+            refresh: RefreshSession::new(
+                &IdentityPorts {
+                    clock: clock.clone(),
+                    ..ports.clone()
+                },
+                SessionSettings {
+                    access_token_ttl: MAX_ACCESS_TOKEN_TTL,
+                    ..SessionSettings::default()
+                },
+            ),
+            refresh_token: ada.refresh_token.clone(),
+            refreshed: Mutex::default(),
+        });
+        let reset = ResetPassword::new(&IdentityPorts {
+            passwords: hashing.clone(),
+            revoked_tokens: harness.refusing_writes(),
+            clock: clock.clone(),
+            ..ports.clone()
+        });
+
+        let refused = reset.execute(input(&link, NEW_PASSWORD)).await.unwrap_err();
+
+        assert_eq!(refused.kind(), ErrorKind::Internal);
+        let refreshed = hashing
+            .refreshed
+            .lock()
+            .unwrap()
+            .take()
+            .expect("refreshed while the reset ran");
+        let queued = harness.revocations_to_list();
+        let [job] = &queued[..] else {
+            panic!("one job: {queued:?}");
+        };
+        assert_eq!(job.sessions, [harness.session_of(&refreshed.access_token)]);
+        let refused_at = harness.now() + TimeDelta::minutes(2);
+        assert_eq!(
+            job.until,
+            refused_at + REVOCATION_TTL,
+            "a revocation's time from when the list refused it, not from when the reset began"
+        );
+        let expires = ports
+            .access_tokens
+            .read(&refreshed.access_token)
+            .expect("a token the server signed")
+            .expires_at;
+        assert!(
+            job.until >= expires + TimeDelta::minutes(1),
+            "the job lists the session until the token refreshed meanwhile has expired, with a \
+             minute for clocks: until {}, the token expires at {expires}",
+            job.until
         );
     }
 

@@ -79,7 +79,6 @@ impl RevokeClientSecret {
                 RevocationFlow::ClientSecretRevocation,
                 service_account_id,
                 &sessions,
-                now,
             )
             .await
     }

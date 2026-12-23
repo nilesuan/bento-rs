@@ -421,6 +421,13 @@ pub struct TracedWarnings {
 impl TracedWarnings {
     #[must_use]
     pub fn start() -> Self {
+        // `kernel::testing`'s global subscriber first, unless a test set it
+        // already: while tracing-core knows of one subscriber only, it asks
+        // a call site that a thread reaches first only that thread's
+        // default, and keeps the answer. A test on another thread that
+        // logs this crate's warning first would then turn it off for good,
+        // for this one too.
+        drop(kernel::testing::TracedErrors::start());
         let caught = Arc::new(Mutex::default());
         let default = tracing::subscriber::set_default(Warnings(caught.clone()));
         Self {

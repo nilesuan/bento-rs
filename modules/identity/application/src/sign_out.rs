@@ -57,7 +57,7 @@ impl SignOut {
             return self.revocations.list_again(&sessions).await;
         }
         self.revocations
-            .revoke(RevocationFlow::SignOut, token.user_id(), &sessions, now)
+            .revoke(RevocationFlow::SignOut, token.user_id(), &sessions)
             .await
     }
 }

@@ -41,8 +41,10 @@ pub struct RevocationToList {
     /// The sessions whose access tokens are refused: for a client secret,
     /// its id, which the tokens that it bought carry as their session.
     pub sessions: Vec<Uuid>,
-    /// When the entries that the flow failed to write would have expired:
-    /// the job lists nothing past it, and nothing at all once it has come.
+    /// A revocation's time, an hour and a minute, from when the flow's
+    /// write to the list failed: when the entries it failed to write would
+    /// have expired, had they been written then. The job lists nothing past
+    /// it, and nothing at all once it has come.
     pub until: Timestamp,
 }
 

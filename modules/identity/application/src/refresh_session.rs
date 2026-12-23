@@ -67,7 +67,6 @@ impl RefreshSession {
                 RevocationFlow::RefreshTokenReuse,
                 token.user_id(),
                 &[token.session_id()],
-                now,
             )
             .await
     }
