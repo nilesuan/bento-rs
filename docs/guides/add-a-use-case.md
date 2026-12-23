@@ -93,7 +93,7 @@ async fn update(&self, user: &User, change: Option<&Change>) -> Result<(), AppEr
 ```rust
 async fn update(&self, user: &User, change: Option<&Change>) -> Result<(), AppError> {
     let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-    let State { users, changes } = &mut *state;
+    let State { users, changes, .. } = &mut *state;
     let stored = users
         .iter_mut()
         .find(|stored| stored.id() == user.id())
@@ -303,6 +303,8 @@ impl RenameUser {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use kernel::{
         Author, ChangeFilter, PageRequest, SystemClock,
         testing::{FakeAuthorizer, TracedChanges},
@@ -325,15 +327,23 @@ mod tests {
     impl Setup {
         async fn new(authorizer: FakeAuthorizer) -> Self {
             let users = Arc::new(InMemoryUserRepository::default());
-            let ada = RegisterUser::new(users.clone(), users.clone(), Arc::new(SystemClock))
-                .execute(RegisterUserInput {
-                    id: None,
-                    email: "ada@example.com".to_owned(),
-                    name: "Ada".to_owned(),
-                })
-                .await
-                .unwrap()
-                .id;
+            // The store keeps the users and their erasures; the longest a
+            // request or a job may run says how long a deleted user's id
+            // stays refused once their erasure has ended.
+            let ada = RegisterUser::new(
+                users.clone(),
+                users.clone(),
+                Arc::new(SystemClock),
+                Duration::from_secs(60),
+            )
+            .execute(RegisterUserInput {
+                id: None,
+                email: "ada@example.com".to_owned(),
+                name: "Ada".to_owned(),
+            })
+            .await
+            .unwrap()
+            .id;
             let authorizer = Arc::new(authorizer);
             Self {
                 rename_user: RenameUser::new(
