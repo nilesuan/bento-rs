@@ -440,7 +440,7 @@ end }}
     #[tokio::test]
     async fn a_store_with_a_most_never_holds_more_and_starts_again_when_full_of_open_windows() {
         let limiter = InMemoryAttemptLimiter::holding_at_most(100);
-        let keys = AttemptKeys::derived_from(b"a secret");
+        let keys = AttemptKeys::random();
         let limit = |n: u128, window| AttemptLimit {
             key: keys.principal(AttemptFlow::SignIn, Uuid::from_u128(n)),
             limit: Limit {

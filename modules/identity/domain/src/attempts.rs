@@ -370,13 +370,14 @@ mod tests {
             assert_ne!(keys.requests_by("default", id), keys.principal(flow, id));
             assert_ne!(keys.requests_from("default", ip), keys.address(flow, ip));
         }
+        let (one, other) = (AttemptKeys::random(), AttemptKeys::random());
         assert_ne!(
-            keys.requests_by("default", id),
-            AttemptKeys::derived_from(b"secret").requests_by("default", id)
+            one.requests_by("default", id),
+            keys.requests_by("default", id)
         );
         assert_ne!(
-            AttemptKeys::random().requests_by("default", id),
-            AttemptKeys::random().requests_by("default", id),
+            one.requests_by("default", id),
+            other.requests_by("default", id),
             "random keys are each process's own"
         );
     }

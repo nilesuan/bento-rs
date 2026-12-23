@@ -538,7 +538,10 @@ fn structured_string(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        sync::LazyLock,
+    };
 
     use async_trait::async_trait;
     use axum::{Router, body::Body, middleware, routing::get};
@@ -575,8 +578,10 @@ mod tests {
 
     const IP: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
 
+    /// The same keys at each call, so that two limits can share a count.
     fn keys() -> AttemptKeys {
-        AttemptKeys::derived_from(b"secret")
+        static KEYS: LazyLock<AttemptKeys> = LazyLock::new(AttemptKeys::random);
+        KEYS.clone()
     }
 
     fn config(per_principal: u32, per_address: u32) -> RequestLimitsConfig {
