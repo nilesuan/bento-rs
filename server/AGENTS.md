@@ -11,6 +11,7 @@ src/modules.rs         which adapter implements each port (Modules::postgres, Mo
                        and the ChangeSources of the audit module's one list of changes (changes in wire)
 src/bridges/           one module's port, answered with another module's contract
 src/app.rs             HTTP router, middleware, and GET /api/openapi.json
+src/serve.rs           serving: the accept loop, each connection's timeouts and the connection cap, and the graceful drain (ADR 0098)
 src/openapi.rs         the REST API's OpenAPI document, from every module's routes (ADR 0078)
 src/graphiql.rs        GraphiQL's page, at GET /graphql only with APP_GRAPHIQL=true, and its Content Security Policy
 src/graphiql.html      the page: React, React DOM and GraphiQL by exact version and integrity hash (ADR 0076),
