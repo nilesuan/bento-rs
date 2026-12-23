@@ -5194,6 +5194,37 @@ impl Other {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+        // The review of bd5e240: rustc 1.97.0 compiled `#[cfg(\u{212a}elvin)]`
+        // where `--cfg Kelvin` was set, and `#[cfg(not(Kelvin))]` where it
+        // was not: NFC makes the Kelvin sign `K`, so every build has one of
+        // these versions of `readable`, where the check took them for two
+        // options.
+        let versions = |second: &str| {
+            format!(
+                "#[cfg(\u{212a}elvin)]\n{READABLE}\n#[cfg(not(Kelvin))]\n{}",
+                READABLE.replace(
+                    "authorizer.authorize_or_hide(actor, &GET_INVOICE.on(invoice(id)), \
+                     NotFound.into()).await",
+                    second
+                )
+            )
+        };
+        let call = "crate::lookup::readable(self.authorizer.as_ref(), actor, id).await";
+        let text = use_case(call, LOAD);
+        let asks = versions(
+            "authorizer.authorize_or_hide(actor, &GET_INVOICE.on(invoice(id)), NotFound.into()).await",
+        );
+        assert_eq!(
+            problems(&[("get_invoice", &text), ("lookup", &asks)]),
+            Vec::<String>::new(),
+            "{asks}"
+        );
+        let one_never = versions("Ok(())");
+        assert_eq!(
+            problems(&[("get_invoice", &text), ("lookup", &one_never)]).len(),
+            1,
+            "{one_never}"
+        );
     }
 
     #[test]

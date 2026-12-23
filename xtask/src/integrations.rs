@@ -578,9 +578,10 @@ impl syn::parse::Parse for Predicate {
         if input.peek(syn::LitBool) {
             return Ok(Self::Literal(input.parse::<syn::LitBool>()?.value));
         }
-        // rustc reads `r#test` as `test`, and `r#all(…)` as `all(…)`.
+        // rustc reads `r#test` as `test`, `r#all(…)` as `all(…)`, and
+        // `\u{212a}elvin` as `Kelvin`: it compares names after NFC.
         let ident: syn::Ident = input.parse()?;
-        let name = ident.unraw().to_string();
+        let name = name_of(&ident);
         if input.peek(syn::Token![=]) {
             input.parse::<syn::Token![=]>()?;
             let value: syn::LitStr = input.parse()?;
