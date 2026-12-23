@@ -145,7 +145,7 @@ Do not restart or add instances while Postgres or RabbitMQ is down, or, with `FI
 
 | Secret | Used by | Old and new together? |
 |---|---|---|
-| Database URLs | Every process | With a second role, if the database allows it |
+| Database URLs | Every process; with [two database roles](build-and-deployment.md#two-database-roles), only `migrate` uses the migration role's | With a second role, if the database allows it, but for the migration role's (below) |
 | Cache URL passwords | `serve`: the list of revoked tokens, and the orders example | Depends on the server; while instances disagree, a sign-out may not reach them all |
 | `AUTH_JWT_SECRET` | With built-in accounts, every command but `migrate` | No: new instances refuse old tokens |
 | `MAIL_API_KEY`, `MAIL_SMTP_URL` passwords | The workers | Depends on the provider |
@@ -162,6 +162,8 @@ The `AUTH_OIDC_*` settings are not secret. Passwords, refresh tokens, email-link
 4. Check through the service: readiness, an email sent, a download, a job done, telemetry arriving, or RB-03 step 8.
 5. Revoke the old credential.
 6. Check that it is refused, and that RB-03 passes. A failure now means step 1 missed a consumer.
+
+With two database roles, the instances' second role is a member of the first, which it gets its grants from: `CREATE ROLE <name> LOGIN IN ROLE app_instance;`, as an administrator. Step 5 is then `ALTER ROLE app_instance NOLOGIN;`, or, for a member that came before, `DROP ROLE <name>;`. The migration role gets no second one, which would own what it creates, without the defaults' grants to the instances: change its password with `\password` while no `migrate` runs.
 
 For `AUTH_JWT_SECRET`, restart the instances in quick succession. Clients refresh (`POST /api/v1/auth/refresh`), since refresh tokens keep working, and no session ends.
 
