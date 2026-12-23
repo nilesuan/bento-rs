@@ -215,7 +215,7 @@ RB-03 on every instance is the check: the probes, sign-in and the one list of ch
 | Date | Operator | Environment and version | Scenario | Result | Evidence | Corrections |
 |---|---|---|---|---|---|---|
 | 2026-12-04 | CI (GitHub Actions) | `c615b15`, Postgres 18 | The binary starts, migrates, and answers both probes: part of RB-01 and RB-03 | PASS | CI run 47364609118, `the_binary_exports_traces_metrics_and_logs_over_otlp` | None |
-| 2026-12-23 | A coding agent, for the Maintainer | `6d9cbdd`, on one machine, not a deployment, with Postgres 16.16 | A role given by address ([below](#cybersecurity-procedure-selection)): steps 1 to 4, on three accounts that `2e40641` had made admins by address, and two more that had been given a role | PASS | [KI-31's closure evidence](known-issues.md#closure-evidence) | Since the run, step 1's text says who else may have given a role, and where groups and policies are; its commands are the same |
+| 2026-12-23 | A coding agent, for the Maintainer | `493da39`, on one machine, not a deployment, with Postgres 16.16 | A role given by address ([below](#cybersecurity-procedure-selection)): steps 1 to 4, on three accounts that `2e40641` had made admins by address, and two more that had been given a role; and steps 2 to 4 of RB-02, behind a stand-in identity provider, on an account that two identities shared | PASS | [KI-31's closure evidence](known-issues.md#closure-evidence) | None |
 | None yet | None | None | RB-01 to RB-09 | NOT RUN | RB-05's API is tested in memory in CI (T-03) | None |
 
 ## Use by automation or an agent
