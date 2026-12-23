@@ -197,7 +197,18 @@ mod tests {
             .await
             .expect("a prompt response")
             .expect("reading the response");
-        assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
-        assert!(response.trim_end().ends_with("ok"), "{response:?}");
+        // Parse the status code out of the response, and check the body,
+        // rather than put the bytes read from the socket into a panic
+        // message (which a log-injection scan flags as a tainted value
+        // reaching a log sink): `support/http.rs` reads the status the same
+        // way.
+        let status = response
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok());
+        let body_is_ok = response.trim_end().ends_with("ok");
+        assert!(status == Some(200), "the request is served with 200");
+        assert!(body_is_ok, "the response body is the handler's \"ok\"");
     }
 }
