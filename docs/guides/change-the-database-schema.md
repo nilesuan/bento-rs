@@ -125,13 +125,17 @@ To roll back, run the previous release with `DATABASE_RUN_MIGRATIONS=false`: the
 - an index built or dropped without `CONCURRENTLY`, `CONCURRENTLY` in a transaction, or `IF NOT EXISTS` with it;
 - a `-- no-transaction` migration with more than one statement;
 - a drop, rename, type change, `SET NOT NULL`, dropped default or dropped constraint on an existing table, or a `TRUNCATE` of one, whichever of its tables it is;
+- a drop of anything else but an index, such as a function, a type, a view or a trigger;
 - a constraint added without `NOT VALID`, validated in the migration that added it under any name, or a `PRIMARY KEY USING INDEX`, whose columns must be `NOT NULL` already;
+- a constraint that builds its index while it blocks an existing table's writes: `UNIQUE` or `PRIMARY KEY` without `USING INDEX`, a new column's included, and any `EXCLUDE`;
 - an `UPDATE` or `DELETE` of an existing table, inside a `WITH` statement too;
 - a `NOT NULL` column added without a default, or with `DEFAULT NULL`;
 - a column that rewrites the table, or is checked against every row;
+- `SET SCHEMA`, `SET TABLESPACE`, `SET LOGGED`, `SET UNLOGGED` or `SET WITHOUT …` on an existing table;
 - a table, function, procedure, type, domain, sequence or view outside the module's schema, but a temporary table, sequence or view;
 - a name in another module's schema, in a statement or in the body of a function, a procedure or a `DO` block;
-- a new table whose primary key is not made of UUIDs, or that has none.
+- a new table whose primary key is not made of UUIDs, or that has none;
+- a `-- safe:` comment (below) that gives no reason.
 
 `cargo xtask migrations --all` checks every migration against the rules, without git. CI runs the check in its Migrations job, and a test in `xtask/tests/migrations.rs` runs it on every migration.
 
