@@ -397,7 +397,7 @@ mod tests {
             &self,
             _: &jobs_domain::ClaimedJob,
             _: kernel::Timestamp,
-            _: kernel::Timestamp,
+            _: Option<kernel::Timestamp>,
         ) -> Result<(), AppError> {
             self.answer().await
         }

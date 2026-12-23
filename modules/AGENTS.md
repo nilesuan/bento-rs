@@ -66,7 +66,7 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 
 ## Run work in the background
 
-Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Its kind is declared in the module's `domain/src/jobs.rs`, in `JOBS`, and its handler, a `kernel::JobHandler` in the application layer, is listed in `<Module>UseCases::job_handlers()`. A handler is idempotent, since a job can run twice, and returns `Internal` only for what may pass: any other error kills the job at once. A payload holds ids and values, never secrets. Whatever the queue, count on neither order nor a single run. The steps, with code and tests: [the guide](../docs/guides/run-work-in-the-background.md).
+Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Its kind is declared in the module's `domain/src/jobs.rs`, in `JOBS`, and its handler, a `kernel::JobHandler` in the application layer, is listed in `<Module>UseCases::job_handlers()`. A handler is idempotent, since a job can run twice, and returns `Internal` only for what may pass, and `AppError::too_many_requests` to run later with no try counted: any other error kills the job at once. A payload holds ids and values, never secrets. Whatever the queue, count on neither order nor a single run. The steps, with code and tests: [the guide](../docs/guides/run-work-in-the-background.md).
 
 ## Erase a deleted user
 
@@ -80,7 +80,7 @@ A module with users' data has an idempotent `kernel::UserEraser` in `server`'s `
 
 ## Cache something
 
-Caching is an adapter's concern: wrap the port in one, as `orders_infrastructure::CachedCustomerDirectory` does, and add it to the port's contract. Cache only what can go stale safely or not at all, and treat a cache error as a miss. What must not be lost before it expires, such as the identity module's revoked tokens, is not a cache: it runs on the module's `cache_server`, and an error is an error. How each is wired: [caches](../docs/architecture.md#databases-and-caches-per-module).
+Follow [the guide](../docs/guides/cache-what-a-module-reads.md): wrap the port in an adapter, and add that to the port's contract. A cache error is a miss. Cache only what can go stale safely or not at all: never a decision, a changing fact that a policy may test, a rollout, or what is read to be changed. What must not be lost before it expires, such as the identity module's revoked tokens, is not a cache: it runs on the module's `cache_server`, and an error is an error.
 
 ## Add a module
 

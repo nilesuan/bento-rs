@@ -97,8 +97,15 @@ pub struct Notification {
 
 impl Notification {
     /// Attempts before a notification is given up on. Each counts once it
-    /// starts ([`Self::start_try`]).
-    pub const MAX_ATTEMPTS: u32 = 5;
+    /// starts ([`Self::start_try`]), unless it is taken back
+    /// ([`Self::take_back_try`]). The jobs module times them: the eighth
+    /// comes 16 to 32 minutes after the first, so an outage of a quarter of
+    /// an hour loses no email, and while a link that works for an hour still
+    /// does (ADR 0103).
+    pub const MAX_ATTEMPTS: u32 = 8;
+
+    /// How long it waits after its first try fails: see [`Self::wait_after`].
+    const FIRST_WAIT: TimeDelta = TimeDelta::milliseconds(7_500);
 
     /// The reason a notification claimed again after its last try is given
     /// up on.
@@ -135,13 +142,19 @@ impl Notification {
             return false;
         }
         if self.attempts >= Self::MAX_ATTEMPTS {
-            self.status = NotificationStatus::Failed;
-            self.last_error = Some(Self::OUT_OF_TRIES.to_owned());
-            self.message.forget_contents();
+            self.give_up(Self::OUT_OF_TRIES);
             return false;
         }
         self.attempts += 1;
         true
+    }
+
+    /// Takes back the try that [`start_try`](Self::start_try) counted, once
+    /// it is known to have handed nothing to a mail server: it does not
+    /// count, and the notification is due again at `due_at`.
+    pub fn take_back_try(&mut self, due_at: Timestamp) {
+        self.attempts = self.attempts.saturating_sub(1);
+        self.next_attempt_at = due_at;
     }
 
     /// Records a successful delivery, by the try that
@@ -156,23 +169,36 @@ impl Notification {
     }
 
     /// Records a failed delivery, by the try that
-    /// [`start_try`](Self::start_try) counted. A temporary failure is
-    /// retried after 1, 2, 4 and 8 minutes; after [`Self::MAX_ATTEMPTS`]
-    /// tries, or at the first permanent failure, the notification is given
-    /// up on, and its contents are dropped as after a delivery.
+    /// [`start_try`](Self::start_try) counted. After a temporary failure it
+    /// is due again after a wait that doubles with each try, 7.5 seconds
+    /// after the first and 8 minutes after the seventh. After
+    /// [`Self::MAX_ATTEMPTS`] tries, or at the first permanent failure, it
+    /// is given up on: nothing tries to deliver it again, and its contents
+    /// are dropped as after a delivery.
     pub fn record_failure(&mut self, error: &DeliveryError, now: Timestamp) {
-        self.last_error = Some(error.reason.clone());
         if error.permanent || self.attempts >= Self::MAX_ATTEMPTS {
-            self.status = NotificationStatus::Failed;
-            self.message.forget_contents();
+            self.give_up(&error.reason);
         } else {
-            self.next_attempt_at = now + Self::retry_delay(self.attempts);
+            self.last_error = Some(error.reason.clone());
+            self.next_attempt_at = now + Self::wait_after(self.attempts);
         }
     }
 
-    /// The wait after the `attempts`-th failure: one minute, doubled each time.
-    fn retry_delay(attempts: u32) -> TimeDelta {
-        TimeDelta::minutes(1 << attempts.saturating_sub(1).min(10))
+    /// How long a notification waits once `tries` tries have failed: the
+    /// least that the jobs module has a job wait between two tries. The job
+    /// whose try failed comes back no sooner, so it finds the notification
+    /// due, while any other job for it, and the worker of an earlier
+    /// release, wait as long. Without it, each would try at once, and use up
+    /// the tries within a minute (ADR 0103). 16 minutes at most, however
+    /// many tries a project allows.
+    fn wait_after(tries: u32) -> TimeDelta {
+        Self::FIRST_WAIT * (1 << tries.saturating_sub(1).min(7))
+    }
+
+    fn give_up(&mut self, reason: &str) {
+        self.status = NotificationStatus::Failed;
+        self.last_error = Some(reason.to_owned());
+        self.message.forget_contents();
     }
 
     /// Rebuilds a notification from storage. For repository adapters only.
@@ -248,6 +274,17 @@ impl Notification {
         self.status == NotificationStatus::Pending && self.next_attempt_at <= now
     }
 
+    /// Whether, at `now`, it has waited so long for a job to deliver it that
+    /// it may have none: it has been due since `due_before` or longer, and
+    /// for as long as it had existed when it fell due. A notification made
+    /// due again each time a job is queued for it is thus overdue after
+    /// twice as long each time: one that waits in a queue that is behind
+    /// gets a few more jobs, not one at every look.
+    pub fn is_overdue(&self, due_before: Timestamp, now: Timestamp) -> bool {
+        self.is_due(due_before)
+            && now - self.next_attempt_at >= self.next_attempt_at - self.created_at
+    }
+
     /// Leases a due notification to one worker until `until`, so no other
     /// worker picks it up meanwhile. If the worker dies, it is due again then.
     pub fn lease(&mut self, until: Timestamp) {
@@ -256,8 +293,7 @@ impl Notification {
 
     /// A time by which it was sent or given up on, `None` while it is
     /// pending: the end of the lease of its last try, since an outcome is
-    /// saved only while the lease holds. At most a lease, 5 minutes, after
-    /// the outcome.
+    /// saved only while the lease holds. At most a lease after the outcome.
     pub fn settled_by(&self) -> Option<Timestamp> {
         (self.status != NotificationStatus::Pending).then_some(self.next_attempt_at)
     }
@@ -350,7 +386,7 @@ mod tests {
         assert_eq!(notification.status(), NotificationStatus::Pending);
         assert_eq!(body(&notification), "Hi Ada");
 
-        assert!(!notification.start_try(), "the sixth is not sent");
+        assert!(!notification.start_try(), "the one after is not sent");
 
         assert_eq!(notification.status(), NotificationStatus::Failed);
         assert_eq!(notification.attempts(), Notification::MAX_ATTEMPTS);
@@ -364,32 +400,94 @@ mod tests {
     }
 
     #[test]
-    fn temporary_failures_back_off_then_give_up() {
+    fn a_temporary_failure_is_tried_again_after_a_wait_until_the_last_gives_it_up() {
         let mut notification = notification();
         let error = DeliveryError::temporary("connection refused");
-        let fail = |notification: &mut Notification| {
+        let mut fail = |at: Timestamp| {
+            notification.lease(at + TimeDelta::minutes(1));
             assert!(notification.start_try());
-            notification.record_failure(&error, now());
+            notification.record_failure(&error, at);
+            notification.clone()
         };
 
-        fail(&mut notification);
-        assert_eq!(notification.status(), NotificationStatus::Pending);
-        assert_eq!(
-            notification.next_attempt_at(),
-            now() + TimeDelta::minutes(1)
-        );
-        fail(&mut notification);
-        assert_eq!(
-            notification.next_attempt_at(),
-            now() + TimeDelta::minutes(2)
-        );
-
-        for _ in 2..Notification::MAX_ATTEMPTS {
-            fail(&mut notification);
+        let mut waits = Vec::new();
+        for tries in 1..Notification::MAX_ATTEMPTS {
+            let at = now() + TimeDelta::minutes(i64::from(tries));
+            let failed = fail(at);
+            assert_eq!(failed.status(), NotificationStatus::Pending);
+            assert_eq!(failed.last_error(), Some("connection refused"));
+            assert_eq!(body(&failed), "Hi Ada");
+            waits.push((failed.next_attempt_at() - at).num_milliseconds());
         }
-        assert_eq!(notification.status(), NotificationStatus::Failed);
-        assert_eq!(notification.attempts(), Notification::MAX_ATTEMPTS);
-        assert_eq!(notification.last_error(), Some("connection refused"));
+        assert_eq!(
+            waits,
+            [7_500, 15_000, 30_000, 60_000, 120_000, 240_000, 480_000]
+        );
+        let failed = fail(now() + TimeDelta::hours(1));
+
+        assert_eq!(failed.status(), NotificationStatus::Failed);
+        assert_eq!(failed.attempts(), Notification::MAX_ATTEMPTS);
+        assert_eq!(failed.last_error(), Some("connection refused"));
+        assert_eq!(body(&failed), "", "given up on, it keeps no body");
+    }
+
+    #[test]
+    fn the_wait_after_a_failure_stops_growing_at_sixteen_minutes() {
+        let wait = |tries| Notification::wait_after(tries).num_seconds();
+
+        assert_eq!((wait(7), wait(8), wait(9)), (480, 960, 960));
+        assert_eq!(wait(u32::MAX), 960);
+    }
+
+    #[test]
+    fn it_is_overdue_after_twice_as_long_each_time_it_is_made_due_again() {
+        let mut notification = notification();
+        let patience = TimeDelta::minutes(10);
+        let mut overdue_at = Vec::new();
+
+        for minute in 0..=100 {
+            let at = now() + TimeDelta::minutes(minute);
+            if notification.is_overdue(at - patience, at) {
+                overdue_at.push(minute);
+                // As when a job is queued for it.
+                notification.lease(at);
+            }
+        }
+
+        assert_eq!(overdue_at, [10, 20, 40, 80]);
+    }
+
+    #[test]
+    fn it_is_not_overdue_while_a_worker_holds_it_nor_once_it_is_settled() {
+        let (long_ago, later) = (now(), now() + TimeDelta::hours(1));
+        let mut held = notification();
+        held.lease(later + TimeDelta::minutes(1));
+        assert!(!held.is_overdue(long_ago, later));
+
+        let mut refused = notification();
+        assert!(refused.start_try());
+        refused.record_failure(&DeliveryError::permanent("no such mailbox"), long_ago);
+        assert!(!refused.is_overdue(long_ago, later));
+        assert!(notification().is_overdue(long_ago, later));
+    }
+
+    #[test]
+    fn a_try_taken_back_does_not_count() {
+        let mut notification = notification();
+        assert!(notification.start_try());
+        notification.record_failure(&DeliveryError::temporary("busy"), now());
+        let held_until = now() + TimeDelta::minutes(2);
+        notification.lease(held_until);
+        assert!(notification.start_try());
+        let due_at = now() + TimeDelta::minutes(1);
+
+        notification.take_back_try(due_at);
+
+        assert_eq!(notification.status(), NotificationStatus::Pending);
+        assert_eq!(notification.attempts(), 1, "the one before still counts");
+        assert_eq!(notification.next_attempt_at(), due_at);
+        assert_eq!(notification.last_error(), Some("busy"), "of that one");
+        assert_eq!(body(&notification), "Hi Ada");
     }
 
     #[test]
