@@ -55,17 +55,21 @@ impl FeaturesMutation {
 impl FeaturesMutation {
     /// Sets who a feature is on for, replacing what it was: an empty
     /// rollout turns it off. Needs `features:UpdateFeature`. Applies from
-    /// the next request.
+    /// the next request. Given the `expectedVersion` that an answer gave,
+    /// it sets the rollout only if it is still at that version; otherwise
+    /// it fails with `features.changed_concurrently` (`CONFLICT`), and
+    /// changes nothing.
     async fn update_feature(
         &self,
         ctx: &Context<'_>,
         name: String,
         rollout: RolloutRequest,
     ) -> Result<FeatureDto> {
+        let input = rollout.try_into().map_err(graphql_error)?;
         let feature = self
             .use_cases
             .update_feature
-            .execute(graphql_actor(ctx), &name, rollout.into())
+            .execute(graphql_actor(ctx), &name, input)
             .await
             .map_err(graphql_error)?;
         Ok(feature.into())
