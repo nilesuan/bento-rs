@@ -4,6 +4,7 @@
 - Date: 2026-12-06
 - Amends [0008](0008-identity-module.md), [0010](0010-notifications-module.md), [0019](0019-background-jobs.md) and [0025](0025-service-accounts.md)
 - Amended by [0042](0042-erase-a-user-in-every-module.md): the sweep passes over a dead `users:EraseUserData` or `files:EraseOwnerFiles` job, which is all that is left to finish an erasure: it waits for an admin however long that takes
+- Amended by [0094](0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md): the sweep deletes the users module's records of erasures that ended long enough ago that their ids are no longer refused, and passes over a dead `files:EraseOwnerFilesUntil` job too
 
 ## Context
 

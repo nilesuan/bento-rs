@@ -178,14 +178,15 @@ impl UserEraser for EraseAccount {
 /// or has. No pass makes the record again. The erasure ends when the latest
 /// last pass succeeds after a first pass that has. Its record is kept,
 /// ended, and no account is made under the user's id until the time that a
-/// last pass waits has passed again: by then every try of a
-/// pass that read the record before it ended, such as a second copy of the
-/// latest last pass that a queue handed out twice, or a first pass that
-/// began before, has ended, or been stopped at its timeout. An account made
-/// after that is changed by no pass of this erasure, but by a try that runs
-/// past its own timeout, as in a process frozen past it. A pass reads the
-/// record as it begins, so it fails its try, and erases nothing, while the
-/// record cannot be read.
+/// last pass waits has passed again: by then every try of a pass that read
+/// the record before it ended, such as a second copy of the latest last
+/// pass that a queue handed out twice, or a first pass that began before,
+/// has ended, or been stopped at its timeout. An account made after that is
+/// changed by no pass of this erasure, but by a try that runs past its own
+/// timeout, as in a process frozen past it. The retention sweep then
+/// deletes the record ([`DeleteEndedErasures`](crate::DeleteEndedErasures)).
+/// A pass reads the record as it begins, so it fails its try, and erases
+/// nothing, while the record cannot be read.
 ///
 /// A first pass that an earlier release queued carries no erasure id: it
 /// notes the erasure itself, before the account goes, and erases as it

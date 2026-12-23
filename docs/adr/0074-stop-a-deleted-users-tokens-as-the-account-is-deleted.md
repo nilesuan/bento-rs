@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-12-16
 - Amends [0026](0026-revoke-access-tokens.md) and [0042](0042-erase-a-user-in-every-module.md)
-- Amended by [0094](0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md): re-enrolling the same provider identity no longer waits for an operator to tell that every pass has run: no account is made under the id until the erasure's latest last pass has succeeded, and a last pass that a later one superseded erases nothing, nor does a first pass of an erasure that has finished
+- Amended by [0094](0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md): re-enrolling the same provider identity no longer waits for an operator to tell that every pass has run: no account is made under the id until the erasure's latest last pass has succeeded, and for the longest a request or a try of a job may run, and a minute, after, and a last pass that a later one superseded erases nothing, nor does any pass of an erasure that has ended
 
 ## Context
 

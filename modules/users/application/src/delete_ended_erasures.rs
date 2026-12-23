@@ -8,10 +8,10 @@ use crate::erase_user_data::settle;
 /// Deletes the records of users' erasures that ended long enough ago to
 /// refuse their ids no more (ADR 0094): as long after their end as
 /// [`RegisterUser`](crate::RegisterUser) refuses an id, by the erasures'
-/// store's own clock. No pass of an erasure erases once it has ended,
-/// whether its record is kept or not, so deleting one changes nothing but
-/// what the store holds. A record whose erasure has not ended is kept,
-/// however old: its erasure has yet to finish.
+/// store's own clock. No pass that this release queued erases for an
+/// erasure that has ended, whether its record is kept or not, so deleting
+/// one changes nothing but what the store holds. A record whose erasure
+/// has not ended is kept, however old: its erasure has yet to finish.
 ///
 /// Each run deletes at most [`Self::BATCH_SIZE`], so that no statement
 /// holds its locks for long; `server` runs it again while a batch is full,
