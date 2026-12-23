@@ -17,8 +17,6 @@ use kernel::{AppError, TimeDelta};
 use platform::cache::{RedisCache, Unchecked};
 use uuid::Uuid;
 
-use crate::to_its_end;
-
 /// A window in whole milliseconds, at least one.
 fn millis(window: TimeDelta) -> u64 {
     u64::try_from(window.num_milliseconds()).unwrap_or(0).max(1)
@@ -332,26 +330,76 @@ impl RedisAttemptLimiter {
     }
 }
 
+/// What the attempt script answers: how long to wait, in milliseconds, or 0.
+fn answered(left: i64) -> Result<Attempt, AppError> {
+    match u64::try_from(left) {
+        Ok(0) => Ok(Attempt::Allowed),
+        Ok(left) => Ok(Attempt::Refused {
+            retry_after: wait(left),
+        }),
+        Err(_) => Err(AppError::internal(format!(
+            "the attempt script answered {left}, not a wait"
+        ))),
+    }
+}
+
 #[async_trait]
 impl AttemptLimiter for RedisAttemptLimiter {
     async fn attempt(
         &self,
-        _flow: AttemptFlow,
+        flow: AttemptFlow,
         limits: &[AttemptLimit],
     ) -> Result<Attempt, AppError> {
+        self.attempt_then(flow, limits, Box::new(|_| ())).await
+    }
+}
+
+/// What is to follow from what became of an attempt.
+type Then = Box<dyn FnOnce(Attempt) + Send>;
+
+/// An [`AttemptLimiter`] that [`RememberingAttemptLimiter`] can ask.
+#[async_trait]
+pub trait AttemptThen: AttemptLimiter {
+    /// Makes an [`attempt`](AttemptLimiter::attempt), and calls `then` with
+    /// what became of it, unless it fails: once it is counted, even when
+    /// whoever made it no longer waits.
+    ///
+    /// So one that waits for an answer has to do this itself. It is done
+    /// here for one that answers at once, as in memory: nobody leaves before.
+    async fn attempt_then(
+        &self,
+        flow: AttemptFlow,
+        limits: &[AttemptLimit],
+        then: Then,
+    ) -> Result<Attempt, AppError> {
+        let attempt = self.attempt(flow, limits).await?;
+        then(attempt);
+        Ok(attempt)
+    }
+}
+
+impl AttemptThen for InMemoryAttemptLimiter {}
+
+#[async_trait]
+impl AttemptThen for RedisAttemptLimiter {
+    async fn attempt_then(
+        &self,
+        _flow: AttemptFlow,
+        limits: &[AttemptLimit],
+        then: Then,
+    ) -> Result<Attempt, AppError> {
         if limits.is_empty() {
+            then(Attempt::Allowed);
             return Ok(Attempt::Allowed);
         }
-        let left: i64 = self.server.command(self.count(limits)).await?;
-        match u64::try_from(left) {
-            Ok(0) => Ok(Attempt::Allowed),
-            Ok(left) => Ok(Attempt::Refused {
-                retry_after: wait(left),
-            }),
-            Err(_) => Err(AppError::internal(format!(
-                "the attempt script answered {left}, not a wait"
-            ))),
-        }
+        let counted = |left: Result<i64, AppError>| {
+            let attempt = answered(left?)?;
+            then(attempt);
+            Ok(attempt)
+        };
+        self.server
+            .command_then(self.count(limits), counted)
+            .await?
     }
 }
 
@@ -366,9 +414,8 @@ impl AttemptLimiter for RedisAttemptLimiter {
 /// Redis, so enough of one caller's would hold up everyone else's, and one
 /// that got no answer in time would pause them all ([`RedisCache`]).
 ///
-/// It asks in a task of its own, which runs to its end even when whoever
-/// asked no longer waits: a caller that hangs up before each answer is
-/// remembered too.
+/// A caller that hangs up before each answer is remembered too
+/// ([`AttemptThen`]).
 ///
 /// It remembers `most` keys at most, of 65 to 130 bytes each. When it holds
 /// that many, and more than half of their windows are still open, it
@@ -378,13 +425,13 @@ impl AttemptLimiter for RedisAttemptLimiter {
 /// window would have ended.
 #[derive(Debug)]
 pub struct RememberingAttemptLimiter<L> {
-    limiter: Arc<L>,
+    limiter: L,
     /// The keys that it refused, each as a window that has had its most
     /// attempts.
     full: Arc<Mutex<Windows>>,
 }
 
-impl<L: AttemptLimiter> RememberingAttemptLimiter<L> {
+impl<L: AttemptThen> RememberingAttemptLimiter<L> {
     /// Asks `limiter`, and remembers `most` keys that it refused.
     pub fn new(limiter: L, most: usize) -> Self {
         let full = Windows {
@@ -392,14 +439,14 @@ impl<L: AttemptLimiter> RememberingAttemptLimiter<L> {
             ..Windows::default()
         };
         Self {
-            limiter: Arc::new(limiter),
+            limiter,
             full: Arc::new(Mutex::new(full)),
         }
     }
 }
 
 #[async_trait]
-impl<L: AttemptLimiter + 'static> AttemptLimiter for RememberingAttemptLimiter<L> {
+impl<L: AttemptThen> AttemptLimiter for RememberingAttemptLimiter<L> {
     async fn attempt(
         &self,
         flow: AttemptFlow,
@@ -418,24 +465,25 @@ impl<L: AttemptLimiter + 'static> AttemptLimiter for RememberingAttemptLimiter<L
             }
             now
         };
-        let (limiter, full) = (Arc::clone(&self.limiter), Arc::clone(&self.full));
-        to_its_end(async move {
-            let attempt = limiter.attempt(flow, &[limit]).await?;
-            if let Attempt::Refused { retry_after } = attempt {
-                let mut full = lock(&full);
-                // Those that it drops for want of room are asked about again.
-                let _ = full.prune(Instant::now());
-                full.open.insert(
-                    limit.key,
-                    Window {
-                        count: limit.limit.max.get(),
-                        ends: asked + Duration::from_millis(millis(retry_after)),
-                    },
-                );
-            }
-            Ok(attempt)
-        })
-        .await
+        let full = Arc::clone(&self.full);
+        let remember = move |attempt| {
+            let Attempt::Refused { retry_after } = attempt else {
+                return;
+            };
+            let mut full = lock(&full);
+            // Those that it drops for want of room are asked about again.
+            let _ = full.prune(Instant::now());
+            full.open.insert(
+                limit.key,
+                Window {
+                    count: limit.limit.max.get(),
+                    ends: asked + Duration::from_millis(millis(retry_after)),
+                },
+            );
+        };
+        self.limiter
+            .attempt_then(flow, limits, Box::new(remember))
+            .await
     }
 }
 
@@ -450,7 +498,6 @@ mod tests {
     };
 
     use identity_domain::{AttemptKeys, Limit};
-    use tokio::sync::Notify;
     use uuid::Uuid;
 
     use super::*;
@@ -661,6 +708,8 @@ end }}
         }
     }
 
+    impl AttemptThen for Asked {}
+
     /// `max` requests a minute for a caller of its own for each `n`.
     fn a_minute(n: u128, max: u32) -> AttemptLimit {
         static KEYS: LazyLock<AttemptKeys> = LazyLock::new(AttemptKeys::random);
@@ -684,53 +733,6 @@ end }}
             }
             Err(_) => None,
         }
-    }
-
-    /// Refuses each attempt for a minute, once it may answer.
-    #[derive(Default)]
-    struct Refusing {
-        times: AtomicUsize,
-        may_answer: Notify,
-    }
-
-    #[async_trait]
-    impl AttemptLimiter for Refusing {
-        async fn attempt(&self, _: AttemptFlow, _: &[AttemptLimit]) -> Result<Attempt, AppError> {
-            self.times.fetch_add(1, Ordering::Relaxed);
-            self.may_answer.notified().await;
-            Ok(refused_for(Duration::from_secs(60)))
-        }
-    }
-
-    /// Waits until `is_so`, for a few seconds at most.
-    async fn until(is_so: impl Fn() -> bool) {
-        let wait = async {
-            while !is_so() {
-                tokio::task::yield_now().await;
-            }
-        };
-        let waited = tokio::time::timeout(Duration::from_secs(3), wait).await;
-        waited.expect("it is so in time");
-    }
-
-    /// Otherwise a caller past its limit that hangs up each time would be
-    /// asked about for as long as it went on.
-    #[tokio::test]
-    async fn a_refusal_is_remembered_though_its_caller_leaves_before_it_comes() {
-        let limiter = RememberingAttemptLimiter::new(Refusing::default(), 10);
-        let other = Arc::clone(&limiter.limiter);
-        let asked = || other.times.load(Ordering::Relaxed);
-
-        tokio::select! {
-            biased;
-            () = until(|| asked() == 1) => {}
-            answer = allowed(&limiter, a_minute(1, 3)) => panic!("before the other's: {answer:?}"),
-        }
-        other.may_answer.notify_one();
-        until(|| !lock(&limiter.full).open.is_empty()).await;
-
-        assert_eq!(allowed(&limiter, a_minute(1, 3)).await, Some(false));
-        assert_eq!(asked(), 1, "it is not asked again");
     }
 
     #[tokio::test]
@@ -787,6 +789,7 @@ end }}
                 Ok(refused_for(Duration::from_millis(50)))
             }
         }
+        impl AttemptThen for Late {}
         let limiter = RememberingAttemptLimiter::new(Late, 10);
         assert_eq!(allowed(&limiter, a_minute(1, 1)).await, Some(false));
 

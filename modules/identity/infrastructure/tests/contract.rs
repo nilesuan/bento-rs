@@ -1628,17 +1628,23 @@ async fn the_attempt_scripts_check_tells_no_answer_from_a_refusal() {
 mod behind_a_proxy {
     use std::{
         collections::HashMap,
-        io::{BufRead, BufReader, Write},
+        io::{BufRead, BufReader, Read, Write},
         net::{Ipv4Addr, TcpListener, TcpStream},
+        num::NonZeroU32,
         sync::{
             Arc, Barrier,
-            atomic::{AtomicBool, AtomicI64, Ordering},
+            atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
         },
         time::{Duration, Instant},
     };
 
-    use identity_domain::{RevokedTokens, SessionId, jobs::SESSIONS_PER_LISTING};
-    use identity_infrastructure::RedisRevokedTokens;
+    use identity_domain::{
+        Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter as _, Limit, RevokedTokens,
+        SessionId, jobs::SESSIONS_PER_LISTING,
+    };
+    use identity_infrastructure::{
+        RedisAttemptLimiter, RedisRevokedTokens, RememberingAttemptLimiter,
+    };
     use kernel::{TimeDelta, Timestamp, testing::TracedErrors};
     use platform::cache::{RedisCache, redis_connection};
     use tokio::task::JoinSet;
@@ -1679,13 +1685,25 @@ mod behind_a_proxy {
     }
 
     /// The name of the next command on `client`, in capitals; `None` once it
-    /// has gone. A command is a line that counts its arguments, and two for
-    /// each: its length, and the argument, which has no line break here.
+    /// has gone. A command is a line that counts its arguments, then a line
+    /// with the length of each, and the argument, which may have lines of its
+    /// own, as a script does.
     fn next_command(client: &mut BufReader<TcpStream>) -> Option<String> {
-        let mut lines = client.lines().map_while(Result::ok);
-        let count: usize = lines.next()?.strip_prefix('*')?.parse().ok()?;
-        let arguments: Vec<String> = lines.take(2 * count).collect();
-        Some(arguments.get(1)?.to_ascii_uppercase())
+        let mut name = None;
+        for _ in 0..number_after('*', client)? {
+            let mut argument = vec![0; number_after('$', client)? + "\r\n".len()];
+            client.read_exact(&mut argument).ok()?;
+            name.get_or_insert(argument);
+        }
+        let name = String::from_utf8(name?).ok()?;
+        Some(name.trim_end().to_ascii_uppercase())
+    }
+
+    /// The number after `mark` on the next line of `client`.
+    fn number_after(mark: char, client: &mut BufReader<TcpStream>) -> Option<usize> {
+        let mut line = String::new();
+        client.read_line(&mut line).ok()?;
+        line.strip_prefix(mark)?.trim_end().parse().ok()
     }
 
     /// `text`, as a bulk string.
@@ -1796,6 +1814,55 @@ mod behind_a_proxy {
         assert!(error.contains("within 2s"), "{error}");
         assert!(took < Duration::from_secs(3), "it took {took:?}");
         assert_eq!(crowd.len(), CROWD, "the server answers them all the while");
+    }
+
+    /// A caller past its limit that hangs up before each answer is
+    /// remembered all the same: the server that counts is not asked about it
+    /// for as long as it goes on.
+    #[tokio::test]
+    async fn a_refused_caller_is_remembered_though_it_leaves_before_the_answer() {
+        /// The server answers the count once the test has come to this too.
+        static LEFT: Barrier = Barrier::new(2);
+        let counts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&counts);
+        let server = server(move |name, _| {
+            if name != "EVAL" {
+                return "+OK\r\n".to_owned();
+            }
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                LEFT.wait();
+            }
+            ":60000\r\n".to_owned()
+        });
+        let limiter =
+            RememberingAttemptLimiter::new(RedisAttemptLimiter::new(server.clone()), 1_000);
+        let limits = [AttemptLimit {
+            key: AttemptKeys::random().requests_by("default", Uuid::now_v7()),
+            limit: Limit {
+                max: NonZeroU32::MIN,
+                window: TimeDelta::minutes(1),
+            },
+        }];
+        let request = || limiter.attempt(AttemptFlow::Request, &limits);
+        let under_way = async {
+            while counts.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+
+        tokio::select! {
+            biased;
+            () = under_way => {}
+            answer = request() => panic!("before the server's answer: {answer:?}"),
+        }
+        LEFT.wait();
+        // On the same connection, so answered after it.
+        let after = server.command::<()>(::redis::cmd("PING")).await;
+        let again = request().await;
+
+        assert!(after.is_ok(), "{after:?}");
+        assert!(matches!(again, Ok(Attempt::Refused { .. })), "{again:?}");
+        assert_eq!(counts.load(Ordering::SeqCst), 1, "it is counted no more");
     }
 
     /// The caller whose token has this instance begin the list, on a server

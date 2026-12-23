@@ -30,7 +30,9 @@ mod service_accounts;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub use attempts::{InMemoryAttemptLimiter, RedisAttemptLimiter, RememberingAttemptLimiter};
+pub use attempts::{
+    AttemptThen, InMemoryAttemptLimiter, RedisAttemptLimiter, RememberingAttemptLimiter,
+};
 pub use jwt::{AccessTokenSetupError, JwtAccessTokens};
 pub use mailer::EmailIdentityMailer;
 pub use memory::{
@@ -46,22 +48,8 @@ pub use postgres::{
 pub use revoked_tokens::{InMemoryRevokedTokens, RedisRevokedTokens};
 pub use service_accounts::{InMemoryServiceAccountStore, PgServiceAccountStore};
 
-use kernel::AppError;
-use platform::telemetry::in_current_reports;
 use sqlx::migrate::Migrator;
-use tracing::Instrument as _;
 
 /// The identity module's migrations (`migrations/`, embedded at compile
 /// time). Schema and history table come from `sqlx.toml`.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
-
-/// Runs `asking`, which asks a server and does what follows from its answer,
-/// in a task of its own: to its end, even when whoever waits for it leaves,
-/// as a request does once its caller hangs up. What it logs goes where their
-/// own does, their error reports included.
-async fn to_its_end<T: Send + 'static>(
-    asking: impl Future<Output = Result<T, AppError>> + Send + 'static,
-) -> Result<T, AppError> {
-    let asking = in_current_reports(asking).in_current_span();
-    tokio::spawn(asking).await.map_err(AppError::internal)?
-}

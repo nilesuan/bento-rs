@@ -18,8 +18,6 @@ use kernel::{AppError, TimeDelta, Timestamp};
 use platform::cache::{RedisCache, Unchecked};
 use uuid::Uuid;
 
-use crate::to_its_end;
-
 /// What an entry refuses: the tokens of a session, or every token of a
 /// principal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -515,10 +513,7 @@ impl RedisRevokedTokens {
         if let Some(began) = self.began(&list) {
             return Ok((list.listed, began));
         }
-        // To its end: once it has begun, no other check says so in the log,
-        // nor keeps where this instance began it.
-        let this = self.clone();
-        to_its_end(async move { this.begin_again(&list).await }).await?;
+        self.begin_again(list).await?;
         let list = self.reading(&self.server, entries).await?;
         self.began(&list)
             .or_else(|| Unwritten::of(self.unwritten().as_ref(), &list))
@@ -540,20 +535,29 @@ impl RedisRevokedTokens {
 
     /// Begins the list on the run that `list` was read from: for this
     /// instance alone, where the server refuses to write it but says when it
-    /// began before.
-    async fn begin_again(&self, list: &Reading) -> Result<(), AppError> {
-        let kept = Unwritten::of(self.unwritten().as_ref(), list);
+    /// began before. What follows from the server's answer is done even when
+    /// the caller has left: once the list has begun, no other check says so in
+    /// the log.
+    async fn begin_again(&self, list: Reading) -> Result<(), AppError> {
+        let kept = Unwritten::of(self.unwritten().as_ref(), &list);
         let start = kept.unwrap_or_else(|| Timestamp::now().timestamp());
-        let written = self
-            .server
-            .command_unless_refused::<bool>(self.begin_on_run(&list.run_id, start))
-            .await?;
-        if let Some(begins) = written {
-            if begins {
-                warn_that_it_begins();
-            }
-            return Ok(());
-        }
+        let begin = self.begin_on_run(&list.run_id, start);
+        let this = self.clone();
+        self.server
+            .command_then(begin, move |begins| match begins {
+                Ok(true) => {
+                    warn_that_it_begins();
+                    Ok(())
+                }
+                Ok(false) => Ok(()),
+                Err(_) => this.begin_here(&list, start),
+            })
+            .await?
+    }
+
+    /// Begins the list in the second `start` for this instance alone, where
+    /// the server that `list` was read from refuses to write that it begins.
+    fn begin_here(&self, list: &Reading, start: i64) -> Result<(), AppError> {
         let Some(before) = list.start.began else {
             return Err(AppError::internal(
                 "the list of revoked tokens has yet to begin, and its server refuses to write it",
