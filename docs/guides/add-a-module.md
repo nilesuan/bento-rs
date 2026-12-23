@@ -141,7 +141,7 @@ If another module will need billing, add `modules/billing/contracts` (start from
 
 ## 8. Test and check
 
-Add end-to-end tests for the new routes, for example `server/tests/api/billing.rs` registered in `server/tests/api/main.rs`. Sign users up with `app.sign_up(...)`, call the routes with `get_as` and `post_as`, and cover each kind of caller: the owner, someone a policy allows (`app.user_with_role(...)`), another user, and an anonymous caller. In `server/tests/api/openapi.rs`, raise `PATHS`, `OPERATIONS` and `LISTS` by the paths, operations and paged lists that billing adds. Then:
+Add end-to-end tests for the new routes, for example `server/tests/api/billing.rs` registered in `server/tests/api/main.rs`. Sign users up with `app.sign_up(...)`, call the routes with `get_as` and `post_as`, and cover each kind of caller: the owner, someone a policy allows (`app.user_with_role(...)`), another user, and an anonymous caller. In `server/tests/api/refusals.rs`, give each route and field its rows, one for each action that it asks for, make in `World::new` what they name, and add to `STATE` the lists that show what they change ([testing](../testing.md#writing-tests)). In `server/tests/api/openapi.rs`, raise `PATHS`, `OPERATIONS` and `LISTS` by the paths, operations and paged lists that billing adds. Then:
 
 ```sh
 cargo xtask architecture                                  # layer rules, migration names, sqlx.toml, build.rs
