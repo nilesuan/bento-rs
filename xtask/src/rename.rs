@@ -539,6 +539,8 @@ mod tests {
         ] {
             assert!(validate(bad).is_err(), "{bad}");
         }
+        assert!(validate(&"x".repeat(64)).is_ok());
+        assert!(validate(&"x".repeat(65)).is_err());
     }
 
     #[test]

@@ -512,15 +512,23 @@ mod tests {
     }
 
     #[test]
-    fn checking_reads_the_files_under_the_root() {
+    fn checking_names_what_is_wrong_and_what_it_could_not_read() {
         let fixture = crate::Fixture::new();
         fixture.write("AGENTS.md", "root");
+        fs::write(fixture.0.join("CLAUDE.md"), [0xff]).expect("a file that is not text");
 
-        let problem = one(check(&fixture.0));
+        let problems = check(&fixture.0);
 
+        let [unreadable, unpaired] = problems.as_slice() else {
+            panic!("two problems: {problems:#?}");
+        };
         assert!(
-            problem.starts_with("AGENTS.md has no CLAUDE.md beside it"),
-            "{problem}"
+            unreadable.starts_with("Could not read ") && unreadable.contains("CLAUDE.md"),
+            "{unreadable}"
+        );
+        assert!(
+            unpaired.starts_with("AGENTS.md has no CLAUDE.md beside it"),
+            "{unpaired}"
         );
     }
 
