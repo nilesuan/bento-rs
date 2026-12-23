@@ -1,6 +1,6 @@
 # Use an identity provider
 
-By default this server keeps the accounts: people sign up and sign in with a password, and it signs their tokens ([ADR 0008](../adr/0008-identity-module.md)). With `AUTH_PROVIDER=oidc`, an identity provider keeps them instead: Firebase Authentication, Auth0, Amazon Cognito, Microsoft Entra ID, Okta, Keycloak, or any other that signs its tokens with a key it publishes, as OpenID Connect providers do. Moving from one provider to another is a change of configuration, not of code ([ADR 0015](../adr/0015-identity-providers.md)).
+By default this server keeps the accounts: people sign up and sign in with a password, and it signs their tokens ([ADR 0008](../adr/0008-identity-module.md)). With `AUTH_PROVIDER=oidc`, an identity provider keeps them instead: Firebase Authentication, Auth0, Amazon Cognito, Microsoft Entra ID, Okta, Keycloak, or any other that signs its tokens with a key it publishes, as OpenID Connect providers do. Moving from one provider to another is a change of configuration, not of code ([ADR 0015](../adr/0015-identity-providers.md)). It is also how to get [single sign-on](#single-sign-on-sso).
 
 ## How it works
 
@@ -144,6 +144,42 @@ Any provider that signs JWTs with a published public key works the same way: set
 
 Whichever the provider, find the claim that says whether it has confirmed the address, and name it with `AUTH_OIDC_EMAIL_VERIFIED_CLAIM`. Set `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true` only for a provider that sends no such claim, and whose own documentation says it confirms every address it sends.
 
+## Single sign-on (SSO)
+
+With `AUTH_PROVIDER=oidc`, single sign-on is set up at the provider, and needs no setting here beyond those above. People sign in there, and each of your apps sends the API the token it gets. The API checks that token. It does not look at how the person signed in: with a password, with Google, or through their company's own provider.
+
+- **For one company**, the provider can be the company's own, such as its Entra ID tenant, its Okta organization or its Keycloak. Its people use the account they already have. A provider that speaks only SAML has to be brought in, as below.
+- **For several companies, or a company beside other people**, it is a provider of yours that sends each company's people to sign in at the company's own. This server accepts the tokens of one issuer, so everyone comes through that provider, and has an identity there.
+
+How long someone stays signed in, and which of your apps share it, is up to the provider. Cognito's sign-in pages remember people for [an hour](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-managed-login.html). Firebase keeps a web app's session [for that app's domain only](https://firebase.google.com/docs/auth/web/auth-state-persistence), so an app on another domain asks again. With the settings above, all of your apps can call the API. With Cognito they share one app client, which is the audience there.
+
+### Bring in a company's own provider
+
+Each of the six can sign people in through another provider, over SAML or OpenID Connect. What that needs differs, and so does whether the company's people arrive with a confirmed address. Without one, each of them is refused at their first call, with `identity.email_unverified`.
+
+| Provider | What it needs | Which of their addresses arrive confirmed |
+| --- | --- | --- |
+| Firebase | A project upgraded to Firebase Authentication with Identity Platform, for [SAML](https://firebase.google.com/docs/auth/web/saml) and for [OpenID Connect](https://firebase.google.com/docs/auth) | Firebase does not say: look at a token's `email_verified` first. A [blocking function](https://firebase.google.com/docs/auth/extend-with-blocking-functions), which needs the same upgrade, can set it. Over SAML, a token has an address only if the company's provider sends it as the [`NameID`](https://firebase.google.com/docs/auth/web/saml) |
+| Auth0 | An [enterprise connection](https://auth0.com/docs/authenticate/enterprise-connections), which depends on your Auth0 plan | Those that the company's provider says are confirmed, and none when it does not say ([Auth0](#auth0)). For Entra ID and AD FS, all or none, as the connection's [Email Verification](https://auth0.com/docs/authenticate/identity-providers/enterprise-identity-providers/azuread-adfs-email-verification) setting says |
+| Cognito | An [identity provider](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-identity-federation.html) in the user pool, on [any feature plan](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-sign-in-feature-plans.html): Lite, Essentials or Plus | None, until you map the attribute of the company's provider that says so ([Amazon Cognito](#amazon-cognito)) |
+| Entra ID | An [external tenant](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-authentication-methods-customers), which takes another Entra ID tenant, or a custom provider over OpenID Connect, SAML or WS-Federation. Its [issuer](https://learn.microsoft.com/en-us/entra/external-id/customers/migrate-from-cognito-to-external-id) is `https://<tenant-id>.ciamlogin.com/<tenant-id>/v2.0` | Those that `xms_edov` says are ([Microsoft Entra ID](#microsoft-entra-id)). It never says so of people who come over SAML or WS-Federation, whose accounts "do not have verified domains" ([optional claims](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference)) |
+| Okta | An [identity provider](https://developer.okta.com/docs/concepts/identity-providers/) in your Okta organization, which Okta calls inbound federation | Its access tokens do not say ([Okta](#okta)) |
+| Keycloak | An identity provider in the realm: [identity brokering](https://www.keycloak.org/docs/latest/server_admin/index.html) | None, by default. With the realm's **Verify email** on, Keycloak asks each person to confirm theirs, once, by email. With the identity provider's **Trust Email** on, it counts them without asking: over SAML all of them, and over OpenID Connect those that the company's provider says are confirmed |
+
+- **To take a company's word for its addresses is to trust whoever runs its provider**, who can send any address, someone else's included. Trust Email does that, and so do a mapped claim, a connection's setting and `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true`. Someone who gets a user here with an address that is not theirs keeps its owner out, with `users.email_taken` ([ADR 0043](../adr/0043-only-confirmed-provider-addresses.md)). So do it only for a company that gives each address to the person who holds it. Otherwise, have your provider ask each person to confirm theirs, as Keycloak can.
+- **One person who comes in two ways**, such as with Google and through their company, may have two identities at the provider, as at Auth0. The second is refused here, with `users.email_taken`, until the two are linked, at the provider or here ([Users and their identities](#users-and-their-identities)). A provider that links them because their addresses match trusts each company further still: whoever sends someone's address signs in as them.
+- **What a company's people may do here** is decided by this API's policies. The groups and roles they have at the company are not read.
+
+### When someone leaves a company
+
+The API does not hear of it. To shut them out:
+
+1. **Block them at the provider in `AUTH_OIDC_ISSUER`**, even if they were removed at the company's own. The company's then refuses to sign them in again, but yours may go on renewing the tokens of a sign-in it already has. Where yours takes changes from a company's directory, over SCIM, the company can do this itself: Auth0's [inbound SCIM](https://auth0.com/docs/authenticate/protocols/scim/configure-inbound-scim) blocks the user, ends their sessions and revokes their refresh tokens.
+2. **Wait until their last token expires.** It works until then, and signing out at the provider does not change that ([Tokens are not revoked](#tokens-are-not-revoked)).
+3. **Delete their user here**, if what it owns should go too. It stays until an admin deletes it ([Delete a user](#delete-a-user)).
+
+What this section says of Keycloak was tried on 2026-12-23, with Keycloak 26.8.4 and a second realm in the company's place: once the company had disabled someone, Keycloak went on renewing their token, and this server took it. What it says of the others comes from their own pages, and was not tried.
+
 ## Users and their identities
 
 - **A user is their identity at the provider**: the issuer and the subject, never the email address. Linking by address would let anyone who controls that address somewhere else take the account. So a second identity with an address that is already taken, such as the same person signing in through another connection, is refused with `users.email_taken` (409). Link the identities in the provider, as most allow, or here (see [Bring existing users along](#bring-existing-users-along)). An account that another identity made is the person's only if they can call the API with that identity too, which keeps its way in once theirs is linked. When the account is someone else's, an admin deletes that user, which frees the address ([Delete a user](#delete-a-user)).
@@ -213,8 +249,14 @@ Deleted at the provider first, they get no new token. A request that checked the
 
 End-to-end tests start the app against `identity_infrastructure::testing::FakeProvider` (the crate's `testing` feature), a provider on 127.0.0.1 that publishes a discovery document and keys and signs tokens: `TestApp::with_provider(&provider)`, then send `provider.token("ada")`. See `server/tests/api/provider.rs`.
 
+What [Single sign-on](#single-sign-on-sso) says of this server is tested there: one issuer and one audience in `tokens_it_did_not_sign_for_this_api_are_refused`, confirmed addresses in `an_account_needs_a_confirmed_email_address`, and roles given here in `its_users_are_users_like_any_other`. A token that works after its user was deleted here is in `server/tests/api/erasure.rs`, in `behind_a_provider_a_live_token_brings_a_deleted_user_back_empty`.
+
 ## Not included
 
-- More than one provider at a time, or a provider and passwords together. One provider can bring many: Firebase, Auth0, Cognito and Okta sign people in with Google, Apple, GitHub or SAML themselves.
+- More than one provider or issuer at a time, Entra ID's `common` and `organizations` endpoints among them, or a provider and passwords together. One provider can bring in many: see [Single sign-on](#single-sign-on-sso).
+- Single sign-on without a provider. This server is not an OpenID Connect client or a SAML service provider: it sends nobody to another provider to sign in.
+- Companies as tenants. The API does not read which company someone comes from, and does not keep one company's data apart from another's.
+- A company's directory making and removing users here, over SCIM.
+- Signing someone out everywhere at once, such as through OpenID Connect's [Back-Channel Logout](https://openid.net/specs/openid-connect-backchannel-1_0.html), and a limit here on how long a provider's token may last.
 - Tokens that name no user, such as machine-to-machine (client credentials) tokens. They are refused only because they carry no email address: the API cannot tell them from a user's token otherwise. Don't add an email claim to them at the provider (with a mapper, a hook or an action), or each client becomes a user. This server's own service accounts are unavailable behind a provider too, so programs cannot call the API yet ([call the API from another service](call-the-api-from-another-service.md#behind-an-identity-provider)).
 - Copying profile changes from the provider, and removing users whom the provider deleted: an admin deletes them here too.

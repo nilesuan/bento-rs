@@ -13,7 +13,7 @@
 | [guides/run-work-in-the-background.md](guides/run-work-in-the-background.md) | queue work as a job: retries, dead jobs, the worker |
 | [guides/change-the-database-schema.md](guides/change-the-database-schema.md) | change tables without breaking or blocking the running release, and release the change |
 | [guides/new-project.md](guides/new-project.md) | start a new project from this template |
-| [guides/use-an-identity-provider.md](guides/use-an-identity-provider.md) | let Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak keep the accounts |
+| [guides/use-an-identity-provider.md](guides/use-an-identity-provider.md) | let Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak keep the accounts, and get single sign-on (SSO) with it |
 | [guides/call-the-api-from-another-service.md](guides/call-the-api-from-another-service.md) | let a program call the API as a service account, and rotate its secrets |
 | [guides/send-email.md](guides/send-email.md) | send email over SMTP or through a provider's API |
 | [guides/observability.md](guides/observability.md) | send traces, metrics, logs and errors to a backend |
