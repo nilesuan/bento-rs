@@ -2502,9 +2502,11 @@ mod redis {
         let (before, during) = (SessionId::new(), SessionId::new());
         let owner = Uuid::now_v7();
         // Tokens issued after the list began, which it refuses for their
-        // age otherwise.
-        let began = list.is_revoked(owner, None, Timestamp::now()).await;
+        // age otherwise. The first check begins the list on the server's
+        // run while the ACL allows its script, and, for such a token, waits
+        // for no second to end (ADR 0099).
         let issued_at = Timestamp::now() + TimeDelta::seconds(2);
+        let began = list.is_revoked(owner, None, issued_at).await;
         let refused = |session| list.is_revoked(owner, Some(session), issued_at);
 
         // Each step's answer, kept until the user is gone.
@@ -2525,6 +2527,7 @@ mod redis {
         remove_user(&user).await;
         delete(&[
             format!("{prefix}:began"),
+            format!("{prefix}:run_id"),
             format!("{prefix}:session:{}", before.as_uuid()),
             format!("{prefix}:session:{}", during.as_uuid()),
         ])
