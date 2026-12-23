@@ -188,7 +188,8 @@ The API does not hear of it. To shut them out:
 
    - Give it each of their subjects that you know of. A subject is their ID at the provider, as the claim that `AUTH_OIDC_SUBJECT_CLAIM` names gives it: with the settings above, `oid` for Entra ID, `uid` for Okta, and `sub` for the others. With any other ID of theirs, the query finds nobody, though they have a user here.
    - It lists every identity that leads to those users, so perhaps one that you did not know of: block that one too, in step 2. One of another issuer, such as a former provider's, lets nobody in any more.
-   - Leave out an account that is theirs to keep, where people may also come as themselves, not for their company. It has [steps of its own](#when-they-keep-an-account-of-their-own).
+   - Where people may also come as themselves, not for their company, an account is theirs to keep only if nothing of the company's has ever led to it: not its identity, linked here or at the provider, nor its address or phone number, nor a Google or Microsoft account that it gave them. Leave such an account, and its identities, out of these steps. Take away only the roles, groups and policies that it has for the company, and read what it changed, as below.
+   - Any other account of theirs, or one that you are not sure of, goes through the steps: the company could still sign in to it, such as with a password reset. They start again with a new identity at the provider, under another address, and so with a new account here. No call of this API moves what is theirs to it, so do that by hand before step 3.
 
    ```sh
    # Once, with an admin's token: the policy.
@@ -206,27 +207,13 @@ The API does not hear of it. To shut them out:
 
    If they could change who may do what here, as an admin can, read what they changed too: `GET /api/v1/audit/changes?actor=<user_id>&limit=100`, then each next page with `&after=<nextCursor>`. Their changes stay until you undo them, such as a role they gave another account, or a policy they widened. If one of them let someone else change who may do what, read what that account changed, the same way. Where its record names no `principalId`, as for a widened policy, read every change since then instead, without `actor`.
 
-2. **Block each of their identities at the provider in `AUTH_OIDC_ISSUER`**: the one that comes through their company, and any other, such as one with Google, or one that the query listed. Where blocking does not end its sessions and refresh tokens there, end those too. Where that provider is not the company's own, do so even if the company has removed them: the company's provider no longer signs them in, but yours may go on renewing the tokens of a sign-in it already has. While the company's provider would still sign them in, block them rather than delete them, or yours lets them in again.
+2. **Block each of their identities at the provider in `AUTH_OIDC_ISSUER`**: the one that comes through their company, and any other, such as one with Google, or one that the query listed, but none of an account that they keep. Where blocking does not end its sessions and refresh tokens there, end those too. Where that provider is not the company's own, do so even if the company has removed them: the company's provider no longer signs them in, but yours may go on renewing the tokens of a sign-in it already has. While the company's provider would still sign them in, block them rather than delete them, or yours lets them in again.
 
    Where yours takes changes from a company's directory, over SCIM, the company can do this itself for the identity that comes through it, but not for the others: when it deactivates someone, Auth0's [inbound SCIM](https://auth0.com/docs/authenticate/protocols/scim/configure-inbound-scim) blocks that identity, ends its sessions and revokes its refresh tokens.
 
 3. **Delete their users here**, if what they own should go too, once the last token they were given has expired ([Delete a user](#delete-a-user)). Nothing undoes this step, and it takes away the policy of step 1 as well. So while the company's provider would still sign them in, leave their identities blocked at the provider, rather than delete them there first. As long as a user is here, its address stays taken: the next person to whom the company gives it is refused here, with `users.email_taken`.
 
-### When they keep an account of their own
-
-Where people may also come as themselves, not for their company, one of the users that the query finds may be theirs to keep. The steps above would end it, and what it owns with it. So leave it, and their own identity, out of them. Instead:
-
-1. **Take away what it has for the company**: its roles, groups and policies. If it could change who may do what here, read what it changed, as step 1 above says.
-2. **Change its address, if that is the company's**, to one of their own:
-   - At the provider first, for their own identity, and have them confirm it there. Otherwise whoever reads the company's mail could sign in as them, with a password reset, or by linking the company's identity to theirs again. Do the same with a phone number of the company's that signs in there.
-   - Then here, in `users.users`, in lower case: no call of this API does it. While this account has the company's address, the next person to whom the company gives it is refused, with `users.email_taken`.
-3. **Stop the company's way in at the provider**, if it leads to this account too. Deleting its link here is not enough: that identity's next call can link it again.
-   - Where the company's identity and their own are one user there, unlink them, then end that user's sessions and refresh tokens: a sign-in that began through the company goes on otherwise.
-   - Then block the company's identity, as step 2 above says. Blocking the user they share instead would shut out both. In Keycloak, the company's has no user once it is unlinked, until it signs in again: the steps above are for that one.
-   - A token given out before then works here until it expires ([Tokens are not revoked](#tokens-are-not-revoked)).
-4. **Link their own identity here, if it has a new subject**, before they use it: its first call could make another user, and then it cannot be linked ([Bring existing users along](#bring-existing-users-along)). An identity that Auth0 [unlinks](https://auth0.com/docs/manage-users/user-accounts/user-account-linking/unlink-user-accounts) from a primary identity gets a user of its own there, so another subject.
-
-What this section says of Keycloak was tried on 2026-12-23, with Keycloak 26.8.4 and a second realm in the company's place, and so were the steps above: for someone with two users here, and a third identity that only the query named, and for two people who keep an account, neither with a phone number there. Once the company had disabled the first of them, Keycloak went on renewing their token, and this server took it, until they had the policy that denies everything: then the same token was refused. What this section says of the other providers comes from their own pages, and was not tried.
+What this section says of Keycloak was tried on 2026-12-23, with Keycloak 26.8.4 and a second realm in the company's place, and so were the three steps above: for someone with two users here, and a third identity that only the query named, and for someone whose own account the company's identity led to as well. Once the company had disabled the first of them, Keycloak went on renewing their token, and this server took it, until they had the policy of step 1: then the same token was refused. What this section says of the other providers comes from their own pages, and was not tried.
 
 ## Users and their identities
 
