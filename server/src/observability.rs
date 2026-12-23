@@ -80,8 +80,9 @@ fn span(request: &Request) -> Span {
 }
 
 /// The buckets of `http.server.request.duration`, in seconds, as the
-/// semantic conventions advise.
-const DURATION_BUCKETS: [f64; 14] = [
+/// semantic conventions advise. A GraphQL operation's duration is part of its
+/// request's, and has the same.
+pub const DURATION_BUCKETS: [f64; 14] = [
     0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
 ];
 
@@ -143,7 +144,9 @@ pub async fn observe(State(metrics): State<HttpMetrics>, request: Request, next:
         let response = next.run(request).await;
         let status = response.status();
         let took = started.elapsed();
-        span.record("http.response.status_code", status.as_u16());
+        // Signed, since `tracing-opentelemetry` exports an unsigned number
+        // as text.
+        span.record("http.response.status_code", i64::from(status.as_u16()));
         if status.is_server_error() {
             span.record("otel.status_code", "ERROR");
             span.record("error.type", status.as_str());
@@ -209,11 +212,23 @@ fn request_id(request: &Request) -> &str {
         .unwrap_or_default()
 }
 
+/// Sets the propagators that `OTEL_PROPAGATORS` names by default. They are the
+/// whole process's, so every test that needs some sets these.
+#[cfg(test)]
+pub(crate) fn propagate_by_default() {
+    use opentelemetry::propagation::TextMapCompositePropagator;
+    use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
+
+    opentelemetry::global::set_text_map_propagator(TextMapCompositePropagator::new(vec![
+        Box::new(TraceContextPropagator::new()),
+        Box::new(BaggagePropagator::new()),
+    ]));
+}
+
 #[cfg(test)]
 mod tests {
     use axum::{Router, body::Body, middleware, routing::get};
     use opentelemetry::{
-        global,
         metrics::MeterProvider as _,
         trace::{SpanKind, Status, TracerProvider as _},
     };
@@ -222,7 +237,6 @@ mod tests {
             InMemoryMetricExporter, SdkMeterProvider,
             data::{AggregatedMetrics, MetricData},
         },
-        propagation::TraceContextPropagator,
         trace::{InMemorySpanExporter, SdkTracerProvider, SpanData},
     };
     use tower::{ServiceBuilder, ServiceExt};
@@ -245,7 +259,7 @@ mod tests {
     }
 
     fn observed() -> Observed {
-        global::set_text_map_propagator(TraceContextPropagator::new());
+        propagate_by_default();
         let spans = InMemorySpanExporter::default();
         let tracer = SdkTracerProvider::builder()
             .with_simple_exporter(spans.clone())

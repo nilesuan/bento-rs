@@ -30,6 +30,8 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true
+# The id that a process gives itself in what it exports.
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 kernel = { workspace = true, features = ["testing"] }
@@ -37,7 +39,6 @@ kernel = { workspace = true, features = ["testing"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 sentry = { workspace = true, features = ["test"] }
 tokio.workspace = true
-uuid.workspace = true
 
 [lints]
 workspace = true

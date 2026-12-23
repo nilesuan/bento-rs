@@ -433,6 +433,8 @@ impl Worker {
         let kind = claim.kind();
         let job = claim.job();
         let name = format!("job {kind}");
+        // The try's number is signed, since `tracing-opentelemetry` exports
+        // an unsigned one as text.
         let span = tracing::info_span!(
             "job",
             otel.name = %name,
@@ -440,7 +442,7 @@ impl Worker {
             otel.status_code = Empty,
             job.id = %job.id(),
             job.kind = kind.name(),
-            job.attempt = job.attempt(),
+            job.attempt = i64::from(job.attempt()),
             job.outcome = Empty,
             error.type = Empty,
             trace_id = Empty,
@@ -589,6 +591,7 @@ mod tests {
         DeliveryError, Email, EmailAddress, Message, Notification, Subject, jobs::SEND_EMAIL,
     };
     use opentelemetry::{
+        baggage::BaggageExt as _,
         metrics::MeterProvider as _,
         trace::{SpanKind, Status, TracerProvider as _},
     };
@@ -597,13 +600,14 @@ mod tests {
             InMemoryMetricExporter, SdkMeterProvider,
             data::{AggregatedMetrics, MetricData},
         },
-        propagation::TraceContextPropagator,
         trace::{InMemorySpanExporter, SdkTracerProvider},
     };
     use tokio::sync::{Notify, Semaphore};
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
     use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
+    use crate::observability::propagate_by_default;
 
     /// A caller's trace, as W3C Trace Context writes it.
     const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
@@ -702,7 +706,7 @@ mod tests {
     /// read them: tracing decides once, for the whole process, whether a
     /// span is recorded, asking whichever test reaches the span first.
     fn traced() -> (InMemorySpanExporter, tracing::subscriber::DefaultGuard) {
-        global::set_text_map_propagator(TraceContextPropagator::new());
+        propagate_by_default();
         let spans = InMemorySpanExporter::default();
         let tracer = SdkTracerProvider::builder()
             .with_simple_exporter(spans.clone())
@@ -1633,6 +1637,38 @@ mod tests {
             .collect();
         assert_eq!(recorded, ["put_off"], "and no error's code");
         assert!(setup.dead().await.is_empty());
+    }
+
+    /// A caller may send anything in `baggage`, and nothing would read it
+    /// when the job runs.
+    #[tokio::test]
+    async fn a_job_keeps_the_trace_that_queued_it_and_not_its_callers_baggage() {
+        let _traced = traced();
+        let queue = Arc::new(InMemoryJobQueue::default());
+        let setup = setup_with(queue.clone());
+
+        let request = tracing::info_span!("request");
+        telemetry::continue_trace(&request, |name| match name {
+            "traceparent" => Some(TRACEPARENT),
+            "tracestate" => Some("vendor=1"),
+            "baggage" => Some("k=v"),
+            _ => None,
+        });
+        let context = request.context();
+        assert!(context.baggage().get("k").is_some(), "the request has it");
+        setup.enqueue(WORKS).instrument(request).await;
+
+        let now = SystemClock.now();
+        let claimed = queue.claim(now, now + TimeDelta::minutes(1), 1).await;
+        let trace = claimed.unwrap()[0].job().trace().unwrap().to_owned();
+        let kept: BTreeMap<String, String> = serde_json::from_str(&trace).unwrap();
+        let names: Vec<_> = kept.keys().collect();
+        assert_eq!(names, ["traceparent", "tracestate"]);
+        assert!(
+            kept["traceparent"].starts_with("00-0af7651916cd43dd8448eb211c80319c-"),
+            "{trace}"
+        );
+        assert_eq!(kept["tracestate"], "vendor=1");
     }
 
     #[test]
