@@ -739,10 +739,10 @@ mod binary {
     /// password; `CONFIG` with its `maxmemory-policy`, or, without one, with
     /// an error, as ElastiCache and MemoryDB do; `MGET` as a list of revoked
     /// tokens that began long ago and holds none; `EVAL` as a script that
-    /// returns 1 does, or with the error it is given, for every script or
-    /// for those whose first key starts as it is told; and anything else
-    /// with an error, which the client ignores as it connects. It keeps each
-    /// command it is sent.
+    /// returns 0 does, by which a count allows what it counts, or with the
+    /// error it is given, for every script or for those whose first key
+    /// starts as it is told; and anything else with an error, which the
+    /// client ignores as it connects. It keeps each command it is sent.
     struct FakeCache {
         url: String,
         commands: Arc<Mutex<Vec<Sent>>>,
@@ -850,7 +850,7 @@ mod binary {
                         "$-1\r\n".repeat(entries)
                     )
                 }
-                ("EVAL", _, None) => ":1\r\n".to_owned(),
+                ("EVAL", _, None) => ":0\r\n".to_owned(),
                 ("EVAL", _, Some(refusal)) => format!("-{refusal}\r\n"),
                 _ => format!("-ERR unknown command '{name}'\r\n"),
             };
@@ -1253,12 +1253,13 @@ mod binary {
         assert_eq!(scripts(&cache), 4 + 3 + 3);
     }
 
-    /// Over one connection, a flood of anonymous requests would hold up
-    /// what every signed-in one asks the cache server first, whether its
-    /// token is revoked, and its count (ADR 0084).
+    /// Commands on one connection take turns, so a flood of what anyone can
+    /// send, requests and attempts at signing in, would hold up what every
+    /// signed-in request asks first: whether its token is revoked (ADR
+    /// 0084).
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
-    fn serve_counts_each_kind_of_callers_requests_over_a_connection_of_its_own() {
+    fn serve_counts_requests_and_attempts_over_connections_that_nothing_else_uses() {
         let database = Database::create(
             "request_connections",
             &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
@@ -1291,22 +1292,36 @@ mod binary {
             command(&["serve"], &database.url, dir.path(), &files, &env),
             "listening",
             || {
+                // Not what it asked as it started.
+                cache.commands.lock().expect("the commands").clear();
                 let deadline = Instant::now() + Duration::from_secs(30);
-                // Each is counted, and told to wait: the stand-in answers
-                // the script that counts with a wait.
-                let me = "/api/v1/users/me";
-                assert_eq!(http::get(port, me, deadline), Some(429));
-                let ada = http::get_with(port, me, &signed_in, deadline);
-                assert_eq!(ada, Some(429));
+                assert_eq!(http::get(port, "/api/v1/users/me", deadline), Some(401));
+                // Nobody has the id that the token is for.
+                let ada = http::send(port, "GET /api/v1/users/me", &signed_in, "", deadline);
+                assert_eq!(ada, Some(404));
+                let reset = http::send(
+                    port,
+                    "POST /api/v1/auth/request-password-reset",
+                    "content-type: application/json\r\n",
+                    r#"{"email":"nobody@example.com"}"#,
+                    deadline,
+                );
+                assert_eq!(reset, Some(202));
             },
         );
 
-        // The list's, with the attempts' beside it, and the requests'.
-        let identity = cache.connections_of("identity:");
+        let revoked = cache.connections_of("identity:revoked:");
+        let attempts = cache.connections_of("identity:attempts:");
         let requests = cache.connections_of("server:requests:");
-        assert_eq!(identity.len(), 1, "{identity:?}");
-        assert_eq!(requests.len(), 2, "one for each kind: {requests:?}");
-        assert!(identity.is_disjoint(&requests), "{identity:?} {requests:?}");
+        assert_eq!(revoked.len(), 1, "{revoked:?}");
+        assert_eq!(attempts.len(), 1, "{attempts:?}");
+        assert_eq!(
+            requests.len(),
+            2,
+            "one for each kind of caller: {requests:?}"
+        );
+        let all = &(&revoked | &attempts) | &requests;
+        assert_eq!(all.len(), 4, "{revoked:?} {attempts:?} {requests:?}");
     }
 
     #[test]

@@ -21,7 +21,7 @@ src/auth.rs            middleware: access token and address -> kernel::Actor for
 src/attempts.rs        the identity module's limits on attempts: settings -> AttemptLimits, where they are counted,
                        the identity.attempts.refused metric, and the check of their script as serve and work start
 src/rate_limits.rs     middleware: the limits on requests to every route but the probes (APP_RATE_LIMIT_*, ADR 0084),
-                       per principal or per address, counted in the attempts' store; a route's own in app.rs's route_limits();
+                       per principal or per address, counted in the attempts' store, each kind apart; a route's own in app.rs's route_limits();
                        and the check that they can be counted, as serve starts
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
 src/graphql.rs         the GraphQL schema, merged from every module

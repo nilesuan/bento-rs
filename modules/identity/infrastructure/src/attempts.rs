@@ -70,7 +70,14 @@ impl Windows {
             return;
         }
         self.open.retain(|_, window| window.ends > now);
-        if self.open.len() > most / 2 {
+        let open = self.open.len();
+        if open > most / 2 {
+            tracing::warn!(
+                open,
+                most,
+                "the counts kept in memory are full, so each starts again: more callers came in \
+                 one window than they have room for"
+            );
             self.open.clear();
         }
         self.prune_at = self.open.len() * 2;
@@ -94,7 +101,8 @@ impl InMemoryAttemptLimiter {
     /// The same, in a bounded amount of memory: it holds `most` counts, of
     /// 65 to 130 bytes each, and no more than the last attempt adds to
     /// them. When it is full, and more than half of its counts are of
-    /// windows still open, it forgets them all, and each key starts again.
+    /// windows still open, it forgets them all, and each key starts again:
+    /// a WARN says so.
     ///
     /// For counts that anyone can add at little cost, such as those of
     /// requests by address. Whoever fills it has as many addresses, and may

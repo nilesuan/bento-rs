@@ -456,6 +456,10 @@ impl Modules {
         let dead_jobs = PgDeadJobRepository::new(database("jobs")?);
         let identity = database("identity")?;
         let identity_cache = resources.module("identity")?.cache_server;
+        // Apart from the list of revoked tokens, which each signed-in
+        // request asks: anyone can make attempts, as many at once as they
+        // like, and their counts must not hold it up (ADR 0084).
+        let attempt_counts = resources.cache_server_apart("identity")?;
         let service_accounts = PgServiceAccountStore::new(identity.clone());
         let adapters = Adapters {
             users: Arc::new(users.clone()),
@@ -484,7 +488,7 @@ impl Modules {
             service_accounts: Arc::new(service_accounts.clone()),
             identity_changes: Arc::new(service_accounts.clone()),
             client_secrets: Arc::new(service_accounts),
-            attempts: attempt_limiter(identity_cache.clone()),
+            attempts: attempt_limiter(attempt_counts),
             revoked_tokens: revoked_tokens(identity_cache, &*clock),
             job_queue,
             dead_jobs: Arc::new(dead_jobs.clone()),

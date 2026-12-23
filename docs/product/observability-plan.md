@@ -62,6 +62,8 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | WARN | `refused a new user of the identity provider, whose token does not say whether their address is confirmed: …` | `issuer` | [provider.rs] |
 | INFO | `too many attempts: refused` | `flow` | [attempts.rs][identity attempts] |
 | INFO | `too many requests: refused; …`, past a limit on requests, once `APP_RATE_LIMIT_*` set one: once every 5 s at most for each bucket ([ADR 0084](../adr/0084-limit-requests-to-every-route.md)) | `bucket`: `default`, or the route that counts apart, such as `POST /api/v1/files`; never the caller | [rate_limits.rs] |
+| WARN | `an anonymous request came without its caller's address, so no limit on requests holds it: …`, while a limit per address is on: once every 5 s at most. `APP_CLIENT_IP_HEADER` names a header that the proxy does not set, or that held no address ([ADR 0084](../adr/0084-limit-requests-to-every-route.md)) | none | [rate_limits.rs] |
+| WARN | `the counts kept in memory are full, so each starts again: …`, once a limit on requests is on, where they are counted in memory: an instance had over 100,000 signed-in callers, or as many anonymous ones' addresses, in one window ([ADR 0084](../adr/0084-limit-requests-to-every-route.md)) | `open`, `most` | [identity counts] |
 | INFO | `change recorded`: a copy of each record of a change to who may do what, once it is saved | `change.id`, `actor.kind`, `actor.id`, `action`, `resource`, `related`, `principal.id` | [audit.rs] |
 | WARN | `could not fetch the identity provider's keys; …` | `url`, `reason` | [oidc.rs] |
 | WARN | `the identity provider published no keys; …` | `url` | [oidc.rs] |
@@ -268,6 +270,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [update_feature.rs]: ../../modules/features/application/src/update_feature.rs
 [audit.rs]: ../../shared/kernel/src/audit.rs
 [identity attempts]: ../../modules/identity/application/src/attempts.rs
+[identity counts]: ../../modules/identity/infrastructure/src/attempts.rs
 [retention.rs]: ../../server/src/retention.rs
 [delete_user.rs]: ../../modules/users/application/src/delete_user.rs
 [erase_user_data.rs]: ../../modules/users/application/src/erase_user_data.rs

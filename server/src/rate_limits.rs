@@ -716,7 +716,8 @@ mod tests {
         assert!(LastLogged::default().is_due(first), "another bucket's");
     }
 
-    /// The events of this module that a subscriber sees, by their fields.
+    /// The events of this module, and of the counts it keeps in memory,
+    /// that a subscriber sees, by their fields.
     #[derive(Clone, Default)]
     struct Events(Arc<Mutex<Vec<String>>>);
 
@@ -736,7 +737,8 @@ mod tests {
                     let _ = write!(self.0, " {field}={value:?}");
                 }
             }
-            if event.metadata().target() == "server::rate_limits" {
+            let targets = ["server::rate_limits", "identity_infrastructure::attempts"];
+            if targets.contains(&event.metadata().target()) {
                 let mut fields = Fields(event.metadata().level().to_string());
                 event.record(&mut fields);
                 self.0.lock().unwrap().push(fields.0);
@@ -744,7 +746,7 @@ mod tests {
         }
     }
 
-    /// The events of this module that `act` logs.
+    /// The [`Events`] that `act` logs.
     async fn events_of(act: impl AsyncFn()) -> Vec<String> {
         let events = Events::default();
         async {
@@ -972,6 +974,32 @@ mod tests {
         assert_eq!(
             status(principals_down, signed_in()).await,
             StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[tokio::test]
+    async fn counts_in_memory_that_start_again_say_so() {
+        let from = async |addresses: u8| {
+            let counters = RequestCounters::holding_at_most(10);
+            let router = router(RequestLimits::new(&config(1, 1), keys(), counters).unwrap());
+            for n in 0..addresses {
+                let ip = Ipv4Addr::new(203, 0, 113, n).into();
+                let actor = Actor::anonymous().with_source_ip(ip);
+                let response = send(&router, Method::GET, "/things", actor).await;
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+        };
+
+        let full = events_of(async || from(10).await).await;
+        let past_it = events_of(async || from(11).await).await;
+
+        assert!(full.is_empty(), "{full:?}");
+        let [event] = past_it.as_slice() else {
+            panic!("one event: {past_it:#?}");
+        };
+        assert!(
+            event.starts_with("WARN") && event.contains("open=10 most=10"),
+            "{event}"
         );
     }
 
