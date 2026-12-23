@@ -1,9 +1,9 @@
-//! `MAIL_TRANSPORT=log` sends no email. Each start that uses it says so,
-//! with a WARN, once, so that a deployment that chose it by mistake shows
-//! it in its logs; a start that sends no email, such as `migrate`, and one
-//! with another transport, say nothing. Each start but `migrate` warns the
-//! same way of an `http` `APP_WEB_URL` off this machine, which each link in
-//! an email points to, naming the variable and not its value.
+//! `MAIL_TRANSPORT=log` sends no email, and a start that would send some
+//! says so, with a WARN, once, so that a deployment that chose it by mistake
+//! shows it in its logs: `commands.rs` checks that. One that sends none
+//! anyway, such as `migrate` or `grant-role`, says nothing. Each start but
+//! `migrate` warns once of an `http` `APP_WEB_URL` off this machine, which
+//! each link in an email points to, naming the variable and not its value.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -68,17 +68,13 @@ mod binary {
 
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
-    fn each_start_that_uses_the_log_transport_warns_once() {
+    fn a_start_that_sends_no_email_does_not_warn_of_the_log_transport() {
         let database = Database::create(
             "mail_transport",
             &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
         );
         let dir = tempfile::tempdir().expect("a directory");
         let log = [("MAIL_TRANSPORT", "log")];
-        let smtp = [
-            ("MAIL_TRANSPORT", "smtp"),
-            ("MAIL_SMTP_URL", "smtp://localhost:1025"),
-        ];
 
         let migrate = bento(&["migrate"], &database.url, dir.path(), &log);
         assert!(
@@ -86,18 +82,13 @@ mod binary {
             "{}",
             String::from_utf8_lossy(&migrate.stderr)
         );
-        assert_eq!(warnings(&migrate), 0, "migrate sends no email");
+        assert_eq!(warnings(&migrate), 0);
 
         // Through startup, with every module wired, to its own error.
-        let with_log = bento(&GRANT_ROLE, &database.url, dir.path(), &log);
-        let stderr = String::from_utf8_lossy(&with_log.stderr);
+        let grant = bento(&GRANT_ROLE, &database.url, dir.path(), &log);
+        let stderr = String::from_utf8_lossy(&grant.stderr);
         assert!(stderr.contains(NO_USER), "{stderr}");
-        assert_eq!(warnings(&with_log), 1);
-
-        let with_smtp = bento(&GRANT_ROLE, &database.url, dir.path(), &smtp);
-        let stderr = String::from_utf8_lossy(&with_smtp.stderr);
-        assert!(stderr.contains(NO_USER), "{stderr}");
-        assert_eq!(warnings(&with_smtp), 0);
+        assert_eq!(warnings(&grant), 0);
     }
 
     #[test]

@@ -71,12 +71,15 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | ERROR | `an outbox row cannot be read; it is marked failed` | `notification`, `error` (the field) | [outbox][outbox.rs] |
 | ERROR | `delivering notifications failed` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [worker.rs] |
 | INFO | `email (not sent: MAIL_TRANSPORT=log)` | `to`, `subject`; never exported | [senders.rs] |
-| WARN | `no email is sent (MAIL_TRANSPORT=log): …`, once at each start that uses it | none | [main.rs] |
+| WARN | `no email is sent (MAIL_TRANSPORT=log): …`, once at each start of `work`, and of `serve` while it runs the workers | none | [main.rs] |
 | WARN | `the job failed; it will be tried again` | `error`, `retry_at` | [finish_job.rs] |
 | ERROR | `the job died; an admin can retry it` | after a try, `error` (an internal error's cause, else the error) and `details` (the text admins read, with its code and causes); at claim time, `error` (the reason), `job.id` and `job.kind` | [finish_job.rs], [claim_jobs.rs] |
 | ERROR | `could not keep a dead job; …` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message), `job.id` | [claim_jobs.rs] |
 | WARN | `this release does not know the job's kind, and leaves it for one that does. …`, the first time a worker passes the job over | `job.id`, `job.kind`, `due_at` | [claim_jobs.rs] |
 | WARN | `could not pass over a job of a kind this release does not know; …` | `error`, `job.id`, `job.kind` | [claim_jobs.rs] |
+| DEBUG | `a job with the same key waits or runs; nothing queued`, when a module dispatches a [unique job](../guides/run-work-in-the-background.md#a-job-unique-by-a-key) again | `job.id` (of the job that holds the key), `job.kind` | [enqueue_job.rs] |
+| WARN | `could not keep a job's unique key; …`, for each job whose key was to be kept | `error`, `job.id`, `job.kind` | [enqueue_job.rs] |
+| WARN | `could not release a job's unique key; …` | `error`, `job.id`, `job.kind` | [enqueue_job.rs] |
 | ERROR | `claiming jobs failed` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |
 | ERROR | `ending the try failed; …` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |
 | ERROR | `a message on the job queue holds no job; …` | `message.id` | [sqs.rs], [rabbitmq.rs] |
@@ -258,6 +261,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [senders.rs]: ../../modules/notifications/infrastructure/src/senders.rs
 [deliver_due.rs]: ../../modules/notifications/application/src/deliver_due.rs
 [outbox.rs]: ../../modules/notifications/infrastructure/src/postgres.rs
+[enqueue_job.rs]: ../../modules/jobs/application/src/enqueue_job.rs
 [finish_job.rs]: ../../modules/jobs/application/src/finish_job.rs
 [claim_jobs.rs]: ../../modules/jobs/application/src/claim_jobs.rs
 [enqueue_job.rs]: ../../modules/jobs/application/src/enqueue_job.rs

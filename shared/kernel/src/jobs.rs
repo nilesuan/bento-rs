@@ -100,12 +100,30 @@ impl fmt::Display for JobKind {
     }
 }
 
-/// A job to queue: its kind, what it needs to know, and when it may run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A job to queue: its kind, what it needs to know, when it may run, and
+/// the key it is unique by, if it is.
+#[derive(Clone, PartialEq, Eq)]
 pub struct NewJob {
     kind: JobKind,
     payload: String,
     run_at: Option<Timestamp>,
+    unique_key: Option<String>,
+}
+
+/// By hand, so that a key never reaches a log: one may be built from an
+/// email or another personal value.
+impl fmt::Debug for NewJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewJob")
+            .field("kind", &self.kind)
+            .field("payload", &self.payload)
+            .field("run_at", &self.run_at)
+            .field(
+                "unique_key",
+                &self.unique_key.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl NewJob {
@@ -118,6 +136,7 @@ impl NewJob {
             kind,
             payload: serde_json::to_string(payload).map_err(AppError::internal)?,
             run_at: None,
+            unique_key: None,
         })
     }
 
@@ -126,6 +145,23 @@ impl NewJob {
     pub fn at(self, at: Timestamp) -> Self {
         Self {
             run_at: Some(at),
+            ..self
+        }
+    }
+
+    /// The same job, unique by `key` among the jobs of its kind: while a
+    /// job of its kind with that key waits or runs, queuing this one
+    /// queues nothing, and [`Jobs::enqueue`] returns the id of the job that
+    /// holds the key. The jobs module holds a key until an hour past its
+    /// job's time, or past the end of a worker's lease on it: a job that
+    /// waits longer for a worker loses its key, and a dispatch with the key
+    /// then queues another. Build the key from what makes two jobs the same
+    /// work, such as the id of what the job rebuilds. The jobs module
+    /// keeps only a hash of it, and never logs it.
+    #[must_use]
+    pub fn unique_by(self, key: impl Into<String>) -> Self {
+        Self {
+            unique_key: Some(key.into()),
             ..self
         }
     }
@@ -143,6 +179,11 @@ impl NewJob {
     pub fn run_at(&self) -> Option<Timestamp> {
         self.run_at
     }
+
+    /// The key the job is unique by, if it is ([`unique_by`](Self::unique_by)).
+    pub fn unique_key(&self) -> Option<&str> {
+        self.unique_key.as_deref()
+    }
 }
 
 /// Queues jobs. The jobs module implements it, and `server` gives the
@@ -156,6 +197,14 @@ impl NewJob {
 pub trait Jobs: Send + Sync {
     /// Queues `job`, to run once its time has come and a worker is free,
     /// and returns its id. Fails if no module declares its kind.
+    ///
+    /// A job [unique by a key](NewJob::unique_by) is queued only while no
+    /// job of its kind with that key waits or runs: otherwise nothing is
+    /// queued, and this returns the id of the job that does. While another
+    /// call is still queuing that job, this waits for it, and fails after a
+    /// few seconds: the id it returns is always that of a job that was
+    /// queued. A key is held for up to an hour past its job's time, as
+    /// `unique_by` says.
     async fn enqueue(&self, job: NewJob) -> Result<Uuid, AppError>;
 }
 
@@ -279,6 +328,22 @@ mod tests {
         assert_eq!(new.payload(), r#"{"key":"files/1"}"#);
         assert_eq!(new.run_at(), Some(at));
         assert_eq!(job.payload::<Payload>().unwrap(), payload);
+    }
+
+    #[test]
+    fn a_job_is_unique_by_a_key_only_when_given_one_and_never_shows_it() {
+        let plain = NewJob::new(DELETE_CONTENT, &"files/1").unwrap();
+        let unique = plain.clone().unique_by("ada@example.com");
+
+        assert_eq!(plain.unique_key(), None);
+        assert_eq!(unique.unique_key(), Some("ada@example.com"));
+        assert_eq!(
+            (unique.kind(), unique.payload()),
+            (plain.kind(), plain.payload())
+        );
+        let shown = format!("{unique:?}");
+        assert!(!shown.contains("ada@example.com"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
     }
 
     #[test]

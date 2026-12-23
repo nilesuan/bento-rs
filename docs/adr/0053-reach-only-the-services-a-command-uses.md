@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-08
 - Amends [0015](0015-identity-providers.md)
+- Amended by [0101](0101-make-the-email-sender-only-where-email-is-sent.md): a command that sends no email gets a sender that takes no setting and refuses each email, rather than the configured one made without reaching its service
 
 ## Context
 
