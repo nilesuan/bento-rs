@@ -13,7 +13,7 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
   - An action, resource type or condition key that no module declares is an error, not a statement that never applies, which matters most in a `Deny`.
   - Never loosen the catalog to accept a document. Fix the document, or declare the name in its module.
 - **Resource names are URNs** (`urn:bento::orders:order/<id>`), made with `kernel::urn` ([ADR 0029](../../docs/adr/0029-urn-resource-names.md)).
-  - In a pattern, `*` matches any run of characters, and `?` any one.
+  - In a pattern, `*` matches any run of characters, and `?` any one. `glob` is proved to do that and no more ([rule 17](../../AGENTS.md#rules)).
   - A variable's value, such as `${principal:Id}`, always matches literally. `principal:Role` and `principal:Group` hold lists, so neither can be a variable.
 - **Built-in roles and policies come from the code.** `InstallBuiltIns` runs at startup:
   - it creates what is missing, with its attachments in one transaction, and updates what changed;

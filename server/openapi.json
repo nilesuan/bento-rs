@@ -417,7 +417,7 @@
           "identity"
         ],
         "summary": "Exchanges a service account's client id and secret for an access token.",
-        "description": "OAuth 2.0's client credentials grant (RFC 6749, section 4.4), in OAuth's\nform rather than this API's: a form-encoded request, the credentials in\nit or in HTTP Basic, and OAuth's field names and errors, each with\n`Cache-Control: no-store`. It counts its attempts per address, and past\nits limit answers 429 with `Retry-After`. Behind an identity provider it\nanswers 404 `identity.provider_managed`.",
+        "description": "OAuth 2.0's client credentials grant (RFC 6749, section 4.4), in OAuth's\nform rather than this API's: a form-encoded request, the credentials in\nit or in HTTP Basic, and OAuth's field names and errors, each with\n`Cache-Control: no-store`. It counts its attempts per address, and past\nits limit answers 429 with `Retry-After`. What answers before OAuth\ndoes, or instead of it, answers as every other route does, with a\nproblem: behind an identity provider, 404 `identity.provider_managed`;\na body over the limit, 413; a request out of time, 503.",
         "operationId": "token",
         "requestBody": {
           "description": "The grant, and the credentials unless HTTP Basic sends them.",
@@ -461,6 +461,26 @@
               }
             }
           },
+          "404": {
+            "description": "`identity.provider_managed`, as a problem: an identity provider keeps the accounts, and this server has no service accounts.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "`request.too_large`, as a problem: the body is over the limit that every route but the upload has.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "429": {
             "description": "`temporarily_unavailable`: too many token requests from this address. `Retry-After` says how long to wait.",
             "content": {
@@ -477,6 +497,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TokenError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`request.timeout`, as a problem: the request ran out of time (`APP_REQUEST_TIMEOUT_SECS`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -2405,7 +2435,7 @@
           "access"
         ],
         "summary": "Gives a service account a role.",
-        "description": "`access:AssignRole`.\nOn `urn:bento::identity:service-account/<id>`.",
+        "description": "`access:AssignRole`, on the role, `urn:bento::access:role/<role>`.",
         "operationId": "assign_service_account_role",
         "parameters": [
           {
@@ -2442,7 +2472,7 @@
           "access"
         ],
         "summary": "Takes a role away from a service account.",
-        "description": "`access:RevokeRole`.\nOn `urn:bento::identity:service-account/<id>`.",
+        "description": "`access:RevokeRole`, on the role, `urn:bento::access:role/<role>`.",
         "operationId": "revoke_service_account_role",
         "parameters": [
           {
@@ -2964,7 +2994,7 @@
           "access"
         ],
         "summary": "Gives a user a role.",
-        "description": "`access:AssignRole`.",
+        "description": "`access:AssignRole`, on the role, `urn:bento::access:role/<role>`.",
         "operationId": "assign_user_role",
         "parameters": [
           {
@@ -3001,7 +3031,7 @@
           "access"
         ],
         "summary": "Takes a role away from a user.",
-        "description": "`access:RevokeRole`.",
+        "description": "`access:RevokeRole`, on the role, `urn:bento::access:role/<role>`.",
         "operationId": "revoke_user_role",
         "parameters": [
           {
@@ -4256,12 +4286,12 @@
       "TokenForm": {
         "type": "object",
         "description": "The form a client posts. Not `Debug`: it holds the secret.",
+        "required": [
+          "grant_type"
+        ],
         "properties": {
           "grant_type": {
-            "type": [
-              "string",
-              "null"
-            ],
+            "type": "string",
             "description": "`client_credentials`, the only grant there is."
           },
           "client_id": {

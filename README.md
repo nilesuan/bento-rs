@@ -205,6 +205,7 @@ docs/                    architecture, conventions, testing, guides, decision re
 | `cargo test --workspace -- --include-ignored` | Every test, as CI runs them on `main`, with `DATABASE_URL` set to a running Postgres, and S3Mock, ElasticMQ, RabbitMQ and Valkey running |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lint, as CI does |
 | `cargo xtask architecture` | Check the dependency rule, the migration layout, the AGENTS.md files, and that each workflow names what it runs by commit or digest |
+| `cargo xtask prove` | Prove, with Verus, the contracts that some functions state, such as the matcher of policies' wildcards ([guide](docs/guides/prove-a-function.md)) |
 | `cargo xtask migrations` | Check that your new migrations keep the running release working, and that merged ones are unchanged |
 | `cargo xtask rename <name>` | Turn the template into your project |
 | `docker build -t bento .` | Build the production image |
@@ -225,7 +226,7 @@ The full steps are in [docs/guides/new-project.md](docs/guides/new-project.md).
 This repository is built to be changed by coding agents and reviewed by people:
 
 - **[AGENTS.md](AGENTS.md)** holds the commands, rules and definition of done. Each folder with rules of its own has an AGENTS.md too, such as [modules/AGENTS.md](modules/AGENTS.md), with the recipes for work in a module. Codex, Cursor, Copilot, Gemini and others read them directly; Claude Code reads each through the CLAUDE.md beside it.
-- **Rules are executable.** Layer dependencies, framework-free inner layers, migration names, migrations that would break or block the running release, actions and images that a workflow does not pin, `unwrap`, indexing, slicing and `panic!` outside tests and changes to the GraphQL schema are all checked by `cargo test`, `cargo xtask`, clippy and CI, with messages that explain the fix.
+- **Rules are executable.** Layer dependencies, framework-free inner layers, migration names, migrations that would break or block the running release, actions and images that a workflow does not pin, `unwrap`, indexing, slicing and `panic!` outside tests, the contracts of the functions that state one, and changes to the GraphQL schema are all checked by `cargo test`, `cargo xtask`, clippy and CI, with messages that explain the fix.
 - **Feedback is fast.** The test suite runs in seconds without a database, so agents can run it after every change.
 - **There are patterns to copy.** Eight complete modules, and guides for [adding a use case](docs/guides/add-a-use-case.md), [adding a module](docs/guides/add-a-module.md) and [running work in the background](docs/guides/run-work-in-the-background.md) whose code has been compiled and tested.
 - **Decisions are written down** in [docs/adr/](docs/adr/), so they are not undone by accident.
@@ -240,7 +241,7 @@ To hand work to an agent, open an issue with the **Task** template (goal, accept
 | [docs/architecture.md](docs/architecture.md) | Modules, layers, the dependency rule, swapping adapters, security, notifications, files, data, databases and caches per module, errors, HTTP surface, configuration |
 | [docs/conventions.md](docs/conventions.md) | Naming, modelling, authorization, errors, logging, dependencies, git |
 | [docs/testing.md](docs/testing.md) | What to test where, and how to run it |
-| [docs/guides/](docs/guides/) | Add a use case, add a module, run work in the background, change the database schema, start a new project, use an identity provider, call the API from another service, send email, send telemetry to a backend |
+| [docs/guides/](docs/guides/) | Add a use case, add a module, prove a function, run work in the background, change the database schema, start a new project, use an identity provider, call the API from another service, send email, send telemetry to a backend |
 | [docs/adr/](docs/adr/) | Architecture decision records |
 | [docs/product/](docs/product/status.md) | The product's documents: status, requirements, plans, risks, designs, the test report and operations, listed in the [register](docs/product/register.md) |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Workflow, review checklist, commits |

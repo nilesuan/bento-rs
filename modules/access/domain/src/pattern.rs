@@ -8,7 +8,10 @@
 
 use std::iter;
 
-use crate::Context;
+use crate::{
+    Context,
+    glob::{Glob, glob},
+};
 
 /// What a pattern may contain. Where wildcards are off, `*` and `?` are
 /// ordinary characters; where variables are off, so is `${`.
@@ -35,13 +38,6 @@ enum Token {
 /// A pattern with its variables replaced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Resolved(Vec<Glob>);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Glob {
-    Char(char),
-    AnyRun,
-    AnyChar,
-}
 
 impl Pattern {
     pub(crate) fn parse(source: &str, syntax: Syntax) -> Result<Self, String> {
@@ -198,46 +194,6 @@ impl Resolved {
             })
             .collect()
     }
-}
-
-/// Wildcard matching in linear space: on a mismatch, go back to the last
-/// `*` and let it swallow one more character.
-fn glob(pattern: &[Glob], text: &[char], ignore_case: bool) -> bool {
-    let same = |a: char, b: char| {
-        if ignore_case {
-            a.eq_ignore_ascii_case(&b)
-        } else {
-            a == b
-        }
-    };
-    let (mut p, mut t) = (0, 0);
-    // The pattern position after the last `*`, and how much text it has taken.
-    let mut last_star: Option<(usize, usize)> = None;
-    while let Some(&character) = text.get(t) {
-        match pattern.get(p) {
-            Some(Glob::AnyRun) => {
-                last_star = Some((p + 1, t));
-                p += 1;
-            }
-            Some(Glob::AnyChar) => {
-                p += 1;
-                t += 1;
-            }
-            Some(Glob::Char(c)) if same(*c, character) => {
-                p += 1;
-                t += 1;
-            }
-            _ => match last_star {
-                Some((after, taken)) => {
-                    p = after;
-                    t = taken + 1;
-                    last_star = Some((after, taken + 1));
-                }
-                None => return false,
-            },
-        }
-    }
-    pattern.iter().skip(p).all(|glob| *glob == Glob::AnyRun)
 }
 
 #[cfg(test)]

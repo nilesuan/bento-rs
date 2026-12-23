@@ -77,6 +77,8 @@ No crate of a module depends on a crate of another module, not even as a dev-dep
 
 In addition, `kernel`, `contracts`, `domain` and `application` must not depend on framework or I/O crates (axum, async-graphql, sqlx, tokio, tower, lettre, redis, …). Their code and build scripts use only the external crates on `INNER_CRATES`, in `xtask/src/architecture.rs`, each listed with what it is for, so that a crate nobody thought of is refused too. A crate on `FRAMEWORK_CRATES` is refused with the message that it brings I/O or a framework, and any other with one that says how a crate joins `INNER_CRATES`: in the pull request that needs it, if it does no I/O and brings no framework, itself or through the crates it brings ([ADR 0082](adr/0082-list-the-external-crates-that-inner-layers-may-use.md)). A test may use any external crate.
 
+`vstd`, the library that contracts and proofs are written with, is for `kernel` and the domains alone ([ADR 0091](adr/0091-prove-what-tests-cannot-cover-with-verus.md)).
+
 `cargo test` runs the check through `xtask/tests/architecture.rs`; `cargo xtask architecture` runs it alone. Rules live in code, not just in this document, so they cannot drift apart unnoticed.
 
 ### Dependency inversion

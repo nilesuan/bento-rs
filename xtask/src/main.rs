@@ -23,9 +23,10 @@ commands:
   architecture    check crate dependencies and migrations against the rules
                   in docs/architecture.md, that each use case asks its
                   authorizer or names its exception (ADR 0080), the
-                  AGENTS.md files, and that each workflow names what it runs
-                  by commit or digest (ADR 0075); also runs as part of
-                  `cargo test`
+                  AGENTS.md files, that each workflow names what it runs by
+                  commit or digest (ADR 0075), and that nothing hides code
+                  that has a contract from Verus (ADR 0091); also runs as
+                  part of `cargo test`
   integrations    list the integrations: the services that some tests need,
                   and the files whose change calls for their tests
     --check [<cargo test options>]
@@ -40,6 +41,12 @@ commands:
                     is on it is merged, and never changes; the others are
                     new (default: origin/main)
     --all           check every migration against the rules, without git
+  prove           prove the contracts that crates state in `verus!` blocks,
+                  with Verus, which the first run fetches
+                  (docs/guides/prove-a-function.md)
+    [--workspace | -p <package>...]
+                    the packages whose contracts to prove, as `affected`
+                    prints them (default: --workspace)
   rename <name>   rename the project: binary, database, URLs and docs";
 
 fn main() -> ExitCode {
@@ -55,6 +62,7 @@ fn main() -> ExitCode {
         }
         ["integrations", "--check", options @ ..] => check_integrations(&root, options),
         ["migrations", options @ ..] => migrations(&root, options),
+        ["prove", options @ ..] => prove(&root, options),
         ["architecture"] => match xtask::architecture::check(&root) {
             Ok(violations) if violations.is_empty() => {
                 println!("architecture: ok");
@@ -175,6 +183,29 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
              docs/guides/change-the-database-schema.md"
         );
         ExitCode::FAILURE
+    }
+}
+
+fn prove(root: &Path, options: &[&str]) -> ExitCode {
+    match xtask::prove::run(root, options) {
+        Ok(proved) if proved.is_empty() => {
+            println!("proofs: none of these packages has a contract");
+            ExitCode::SUCCESS
+        }
+        Ok(proved) => {
+            for proved in &proved {
+                match proved.verified {
+                    Some(count) => println!("{}: {count} verified", proved.name),
+                    None => println!("{}: unchanged since it was last proved", proved.name),
+                }
+            }
+            println!("proofs: ok");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 

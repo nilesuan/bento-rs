@@ -441,6 +441,7 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
     violations.extend(crate::authorization::check(root)?);
     violations.extend(crate::agents::check(root));
     violations.extend(crate::workflows::check(root));
+    violations.extend(crate::prove::check(&metadata)?);
     Ok(violations)
 }
 

@@ -1,11 +1,11 @@
 name: Commit
 
 # The checks that need no service, on each push to a branch other than
-# main: format and lint, the tests that need no service, the migrations,
-# unused dependencies, the dependencies' advisories and licences, the
-# workflows and the docs. A pull request adds the tests that need a service
-# (pull-request.yml), and a push to main runs both, on everything (ci.yml).
-# ADR 0045.
+# main: format and lint, the tests that need no service, the proofs, the
+# migrations, unused dependencies, the dependencies' advisories and
+# licences, the workflows and the docs. A pull request adds the tests that
+# need a service (pull-request.yml), and a push to main runs both, on
+# everything (ci.yml). ADR 0045.
 #
 # A pull request from a fork pushes no branch here, so these checks do not
 # run for it, and branch protection waits for them. Push its commits to a
@@ -147,6 +147,37 @@ jobs:
         run: |
           read -ra packages <<< "$PACKAGES"
           cargo --locked xtask integrations --check "${packages[@]}" --locked
+
+  # Tests try some inputs; a proof covers them all. Verus proves the
+  # contracts that the affected packages state in `verus!` blocks. `cargo
+  # xtask prove` fetches the release that Cargo.toml names, checks it
+  # against its SHA-256, and refuses a proof that skips a step. The cache
+  # keeps none of the release's files, so each run fetches and checks it. It
+  # fetches nothing when none of the packages has a contract (ADR 0091).
+  proofs:
+    name: Proofs
+    needs: changes
+    if: needs.changes.outputs.packages != ''
+    runs-on: ubuntu-latest
+    env:
+      PACKAGES: ${{ needs.changes.outputs.packages }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ needs.changes.outputs.all == 'true' }}
+      - name: Prove the contracts of the affected packages
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo --locked xtask prove "${packages[@]}"
 
   # Migrations on the default branch never change, and new ones must keep
   # the running release working: docs/guides/change-the-database-schema.md.
