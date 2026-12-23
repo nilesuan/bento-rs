@@ -1001,8 +1001,14 @@ fn declares(item: &syn::Item, scope: &mut Scope) {
         syn::Item::Fn(function) => (vec![&function.sig.ident], vec![]),
         syn::Item::Const(constant) => (vec![&constant.ident], vec![]),
         syn::Item::Static(statik) => (vec![&statik.ident], vec![]),
-        // A tuple or unit struct is a value too.
-        syn::Item::Struct(structure) => (vec![&structure.ident], vec![&structure.ident]),
+        // A tuple or unit struct is a value too, which `name(…)` would call;
+        // one with named fields is only a type.
+        syn::Item::Struct(structure) => match structure.fields {
+            syn::Fields::Named(_) => (vec![], vec![&structure.ident]),
+            syn::Fields::Unnamed(_) | syn::Fields::Unit => {
+                (vec![&structure.ident], vec![&structure.ident])
+            }
+        },
         syn::Item::Enum(enumeration) => (vec![], vec![&enumeration.ident]),
         syn::Item::Union(union) => (vec![], vec![&union.ident]),
         syn::Item::Trait(definition) => (vec![], vec![&definition.ident]),
@@ -1816,6 +1822,21 @@ pub fn not_async(actor: &Actor) -> bool {
         let module = "use invoices_domain as lookup;\n        \
                       lookup::readable(self.authorizer.as_ref(), actor, id).await";
         assert_eq!(with_lookup("", module).len(), 1, "{module}");
+        // A tuple or unit struct of that name is a value, which the call
+        // would be; a struct with named fields is only a type.
+        let call = "readable(self.authorizer.as_ref(), actor, id).await";
+        for (structure, refused) in [
+            ("struct readable(bool);", true),
+            ("struct readable;", true),
+            (
+                "struct readable {\n            value: bool,\n        }",
+                false,
+            ),
+        ] {
+            let body = format!("{structure}\n        {call}");
+            let found = with_lookup("use crate::lookup::readable;", &body);
+            assert_eq!(found.len(), usize::from(refused), "{body}{found:#?}");
+        }
     }
 
     #[test]
