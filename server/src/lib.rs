@@ -2,7 +2,8 @@
 //!
 //! This is the only crate that knows every module and every adapter. It
 //! decides which implementation answers each port ([`Modules`]), builds the
-//! GraphQL schema and the HTTP router ([`App`]), resolves the caller of
+//! GraphQL schema, the REST API's OpenAPI document ([`openapi()`]) and the
+//! HTTP router ([`App`]), resolves the caller of
 //! each request (`auth.rs`), runs background work (the job [`Worker`],
 //! [`deliver_notifications`] and the retention [`Sweeper`]), and owns
 //! process concerns (configuration,
@@ -19,17 +20,20 @@ mod health;
 mod jobs;
 mod modules;
 mod observability;
+mod openapi;
 mod retention;
 mod worker;
 
 pub use app::App;
+pub use attempts::check_attempt_script;
 pub use auth::ClientIp;
 pub use graphql::{AppSchema, Mutation, Query, build_schema};
 pub use health::{Health, Heartbeat, Running};
 pub use jobs::{Handlers, JOB_POLL_INTERVAL, JOB_STALL, TracedJobs, Worker};
 pub use modules::{
     Authentication, BUILT_INS_REVISION, Modules, Settings, catalog, check_eviction_policy,
-    job_catalog, migrations, module_names,
+    check_revocation_script, job_catalog, migrations, module_names,
 };
+pub use openapi::{OPENAPI_PATH, openapi, openapi_json};
 pub use retention::{SWEEP_INTERVAL, Sweeper, Swept};
 pub use worker::{POLL_INTERVAL, deliver_notifications, notification_heartbeat};
