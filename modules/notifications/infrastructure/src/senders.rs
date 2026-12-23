@@ -101,17 +101,20 @@ impl EmailSender for SmtpEmailSender {
     }
 }
 
-/// What a send that failed with `err` says of the email. Four replies
-/// refuse the sender (RFC 4954, section 6): 530, sign in, or start TLS,
-/// first; 534, not with this mechanism, or, from Gmail, not with this
-/// password; 535, the user name or the password is wrong; and 538, not
-/// without encryption. The last three answer the login alone. A 530 may
-/// answer any command, the one that names the recipient too, and `err` does
-/// not say which it was.
+/// What a send that failed with `err` says of the email.
+///
+/// A 530 refuses the sender: sign in, or start TLS, first (RFC 4954,
+/// section 6). So does each 5yz reply that IANA's registry of SMTP codes
+/// gives to a login alone: 523, 524 and 538, not without encryption; 525,
+/// the account is disabled, or, from Brevo, not from this IP address; 534,
+/// not with this mechanism, or, from Gmail, not with this password; and
+/// 535, the user name or the password is wrong. A 530 may answer any
+/// command, the one that names the recipient too, and `err` does not say
+/// which it was.
 fn failure(err: &lettre::transport::smtp::Error) -> DeliveryError {
     let reason = err.to_string();
     match err.status().map(u16::from) {
-        Some(status @ (530 | 534 | 535 | 538)) => {
+        Some(status @ (523 | 524 | 525 | 530 | 534 | 535 | 538)) => {
             let provider = "smtp";
             DeliveryError::sender_refused(SenderRefusal { provider, status }, reason)
         }
@@ -197,6 +200,9 @@ mod tests {
         let url = format!("smtp://user:password@{}", server.address());
         let sender = SmtpEmailSender::new(&url, FROM).unwrap();
         for (status, reply) in [
+            (523, "523 5.7.10 Encryption needed to use this mechanism"),
+            (524, "524 5.7.11 Encryption required for this mechanism"),
+            (525, "525 5.7.1 Unauthorized IP address"),
             (530, "530 5.7.0 Must issue a STARTTLS command first"),
             (534, "534 5.7.9 Application-specific password required"),
             (535, "535 5.7.8 Username and Password not accepted"),

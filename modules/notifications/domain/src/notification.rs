@@ -129,7 +129,7 @@ impl SenderRefusal {
     /// server's 530, since some ask for a login only to send outside their
     /// own domains.
     fn is_of_the_login(&self) -> bool {
-        matches!(self.status, 401 | 534 | 535 | 538)
+        matches!(self.status, 401 | 523 | 524 | 525 | 534 | 535 | 538)
     }
 }
 
@@ -693,7 +693,7 @@ mod tests {
         // An API's of the key, and an SMTP server's of the login. Then those
         // that may be about the other's recipient: an API's, an SMTP
         // server's, and one that only a project's own sender reports.
-        let of_the_login = [401, 534, 535, 538].map(|status| (status, true));
+        let of_the_login = [401, 523, 524, 525, 534, 535, 538].map(|status| (status, true));
         let perhaps_of_its_recipient = [403, 530, 402].map(|status| (status, false));
         for (status, holds_new) in of_the_login.into_iter().chain(perhaps_of_its_recipient) {
             let refusal = SenderRefusal {
