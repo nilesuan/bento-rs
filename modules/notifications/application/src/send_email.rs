@@ -55,13 +55,14 @@ pub(crate) fn job_for(id: NotificationId) -> Result<NewJob, AppError> {
 ///
 /// A provider that refuses the sender, as when its key was revoked, would
 /// refuse every other email too (ADR 0102). So an ERROR says so, and for
-/// [`SenderRefusal::PAUSE`] this process tries none: an email whose job
+/// [`SenderRefusal::PAUSE`] this process holds the others: one whose job
 /// comes meanwhile waits as the refused one does, unsent. Neither the
 /// emails nor their jobs lose a try, and the first job to come after the
 /// pause tries again. So the emails go once someone has fixed the setting.
-/// One that has waited for [`Notification::LONGEST_WAIT_FOR_SENDER`] is
-/// tried once more, even in a pause, which another's refusal began, and
-/// given up on if the provider refuses the sender then too.
+/// Two are tried even in a pause ([`Notification::is_held_by`]): one that
+/// has waited for [`Notification::LONGEST_WAIT_FOR_SENDER`], which is given
+/// up on if the provider refuses the sender then too, and a new one, if the
+/// refusal may have been about the other's recipient alone.
 ///
 /// The tries are those at sending the email: one that the outbox fails
 /// before the send counts for neither the email nor its job, which is put
@@ -140,7 +141,7 @@ impl SendEmail {
         if notification.start_try() {
             let now = self.clock.now();
             let refusal = self.pause.at(now);
-            let (outcome, now) = match refusal.filter(|_| notification.may_wait_for_sender(now)) {
+            let (outcome, now) = match refusal.filter(|it| notification.is_held_by(*it, now)) {
                 // The provider would refuse this one too. Its try, never
                 // saved, is taken back as if it had.
                 Some(refusal) => {
@@ -303,8 +304,8 @@ impl SendEmail {
 }
 
 /// The last refusal of the sender that began a pause, and when it came: for
-/// [`SenderRefusal::PAUSE`] from then on, the process holds the emails that
-/// may wait. All its jobs share this.
+/// [`SenderRefusal::PAUSE`] from then on, the process holds other emails. All
+/// its jobs share this.
 #[derive(Debug, Clone, Default)]
 struct Pause(Arc<Mutex<Option<(SenderRefusal, Timestamp)>>>);
 
@@ -1090,6 +1091,8 @@ mod tests {
     #[derive(Default)]
     struct Provider {
         accepts: AtomicBool,
+        /// Whether it refuses with a 403, rather than a 401.
+        forbids: AtomicBool,
         /// How often it was asked to take an email.
         asked: AtomicUsize,
         mailbox: InMemoryMailbox,
@@ -1111,8 +1114,13 @@ mod tests {
             if self.accepts.load(Ordering::SeqCst) {
                 return self.mailbox.send(email, deadline).await;
             }
-            let reason = format!("SendGrid answered 401: no mail for {}", email.to());
-            Err(DeliveryError::sender_refused(REVOKED, reason))
+            let mut refusal = REVOKED;
+            if self.forbids.load(Ordering::SeqCst) {
+                refusal.status = 403;
+            }
+            let status = refusal.status;
+            let reason = format!("SendGrid answered {status}: no mail for {}", email.to());
+            Err(DeliveryError::sender_refused(refusal, reason))
         }
     }
 
@@ -1225,6 +1233,63 @@ mod tests {
         assert_eq!(second.unwrap_err().code(), "notifications.sender_refused");
         assert_eq!(provider.asked(), 2);
         assert_eq!(traced.events().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_address_that_a_provider_forbids_holds_up_no_new_email() {
+        let outbox = InMemoryNotificationRepository::default();
+        let clock = Arc::new(MovingClock::default());
+        let provider = Arc::new(Provider::default());
+        provider.forbids.store(true, Ordering::SeqCst);
+        let send = sending_by(&clock, Arc::new(outbox.clone()), &provider);
+        let traced = TracedErrors::start();
+        let forbidden = queue(&outbox, "stranger@example.com").await;
+        send.handle(&job(forbidden, 1)).await.unwrap_err();
+        clock.advance(minutes(1));
+        let another = queue_by(clock.clone(), &outbox, "stranger@example.com").await;
+        send.handle(&job(another, 1)).await.unwrap_err();
+        assert_eq!(provider.asked(), 2);
+
+        // It takes Ada's, in the pause that the last refusal began.
+        provider.accepts.store(true, Ordering::SeqCst);
+        let new = queue_by(clock.clone(), &outbox, ADA).await;
+        send.handle(&job(new, 1)).await.unwrap();
+
+        assert_eq!(provider.mailbox.take().len(), 1);
+        assert_eq!(provider.asked(), 1);
+        let err = send.handle(&job(forbidden, 1)).await.unwrap_err();
+        assert_eq!(err.code(), "notifications.sender_refused");
+        assert_eq!(provider.asked(), 0, "one refused before waits");
+        assert_eq!(traced.events().len(), 2, "one for each pause");
+    }
+
+    #[tokio::test]
+    async fn while_a_provider_forbids_the_sender_each_new_email_is_tried_once() {
+        let outbox = InMemoryNotificationRepository::default();
+        let clock = Arc::new(MovingClock::default());
+        let provider = Arc::new(Provider::default());
+        provider.forbids.store(true, Ordering::SeqCst);
+        let send = sending_by(&clock, Arc::new(outbox.clone()), &provider);
+        let traced = TracedErrors::start();
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            ids.push(queue(&outbox, ADA).await);
+        }
+
+        for tried in [3, 1, 1] {
+            for &id in &ids {
+                let err = send.handle(&job(id, 1)).await.unwrap_err();
+                assert_eq!(err.code(), "notifications.sender_refused");
+            }
+            assert_eq!(provider.asked(), tried, "then one after each pause");
+            clock.advance(minutes(15));
+        }
+
+        assert_eq!(traced.events().len(), 3, "one for each pause");
+        for stored in outbox.all() {
+            assert_eq!(stored.status(), NotificationStatus::Pending);
+            assert_eq!(stored.attempts(), 0, "no try counts");
+        }
     }
 
     #[tokio::test]

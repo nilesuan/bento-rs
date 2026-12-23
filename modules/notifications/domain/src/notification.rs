@@ -116,11 +116,19 @@ pub struct SenderRefusal {
 }
 
 impl SenderRefusal {
-    /// How long, once the provider has refused its sender, a process tries
-    /// no email that [may wait](Notification::may_wait_for_sender): the
-    /// provider would refuse each, and a mail server may lock out whoever
-    /// fails to sign in again and again.
+    /// How long, once the provider has refused its sender, a process holds
+    /// other emails ([`Notification::is_held_by`]): the provider would
+    /// refuse each, and a mail server may lock out whoever fails to sign in
+    /// again and again.
     pub const PAUSE: TimeDelta = TimeDelta::minutes(1);
+
+    /// Whether it may be about the recipient alone after all. A 403 may: it
+    /// can come once the provider has read the email, as from Amazon SES
+    /// under a policy that limits recipients. A 401 comes before that, and
+    /// so does an SMTP server's refusal of the login.
+    fn may_be_of_one_recipient(&self) -> bool {
+        self.status == 403
+    }
 }
 
 /// A message on its way to someone, with the history of its delivery.
@@ -233,8 +241,8 @@ impl Notification {
     ///
     /// Once the provider has refused the sender, whose fault that is, the
     /// try does not count. It is due again after as long as it has waited
-    /// since it was made, from 1 minute to 15, or given up on if it [may
-    /// wait no longer](Self::may_wait_for_sender).
+    /// since it was made, from 1 minute to 15, or given up on if that is
+    /// [`Self::LONGEST_WAIT_FOR_SENDER`] or more.
     pub fn record_failure(&mut self, error: &DeliveryError, now: Timestamp) {
         let due_at = match error.kind {
             DeliveryErrorKind::Permanent => None,
@@ -257,11 +265,23 @@ impl Notification {
         }
     }
 
+    /// Whether it waits at `now`, untried, because the provider has just
+    /// refused the sender with another, as `refusal` says.
+    ///
+    /// One that has waited [`Self::LONGEST_WAIT_FOR_SENDER`] does not: it is
+    /// tried once more, and given up on if the provider refuses the sender
+    /// then too. Nor does a new one, which nothing has kept from being sent
+    /// so far, if the refusal may have been about the other's recipient
+    /// alone. Otherwise a stranger who signs up with a few addresses that
+    /// the provider refuses would hold up everyone's email for a day.
+    pub fn is_held_by(&self, refusal: SenderRefusal, now: Timestamp) -> bool {
+        let is_new = self.last_error.is_none();
+        self.may_wait_for_sender(now) && !(is_new && refusal.may_be_of_one_recipient())
+    }
+
     /// Whether it may still wait at `now` for a provider that refuses the
-    /// sender. One that has waited [`Self::LONGEST_WAIT_FOR_SENDER`] may
-    /// not: it is tried once more, whatever the provider last said, and
-    /// given up on if that is a refusal of the sender again.
-    pub fn may_wait_for_sender(&self, now: Timestamp) -> bool {
+    /// sender.
+    fn may_wait_for_sender(&self, now: Timestamp) -> bool {
         now - self.created_at < Self::LONGEST_WAIT_FOR_SENDER
     }
 
@@ -645,11 +665,9 @@ mod tests {
             let (kept, at, _) = refused_after(waited);
             assert_eq!(kept.status(), NotificationStatus::Pending, "{waited}");
             assert_eq!((kept.next_attempt_at() - at).num_seconds(), wait);
-            assert!(kept.may_wait_for_sender(at), "{waited}");
         }
 
-        let (given_up, at, lease) = refused_after(day);
-        assert!(!given_up.may_wait_for_sender(at));
+        let (given_up, _, lease) = refused_after(day);
         assert_eq!(given_up.status(), NotificationStatus::Failed);
         assert_eq!(body(&given_up), "", "given up on, it keeps no body");
         assert_eq!(given_up.attempts(), 0, "no try of its own failed");
@@ -658,6 +676,32 @@ mod tests {
             Some("SendGrid answered 401: bad key")
         );
         assert_eq!(given_up.settled_by(), Some(lease));
+    }
+
+    #[test]
+    fn a_refusal_of_another_email_holds_one_for_a_day_and_after_a_403_no_new_one() {
+        let new = notification();
+        let mut refused_before = notification();
+        assert!(refused_before.start_try());
+        refused_before.record_failure(&refused(), now());
+        let day = now() + TimeDelta::hours(24);
+        let before = day - TimeDelta::seconds(1);
+
+        // An API's, then an SMTP server's of the login, then an API's that
+        // may be about the other's recipient.
+        for (status, holds_new) in [(401, true), (535, true), (403, false)] {
+            let refusal = SenderRefusal {
+                provider: "SendGrid",
+                status,
+            };
+            for at in [now(), before] {
+                assert_eq!(new.is_held_by(refusal, at), holds_new, "{status} {at}");
+                assert!(refused_before.is_held_by(refusal, at), "{status} {at}");
+            }
+            for old in [&new, &refused_before] {
+                assert!(!old.is_held_by(refusal, day), "{status}: its last try");
+            }
+        }
     }
 
     #[test]
