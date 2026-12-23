@@ -12,9 +12,24 @@ const SPECIALS: [char; 11] = ['<', '>', '"', '(', ')', ',', ';', ':', '[', ']', 
 /// does not pass for someone else's (ADR 0127). A test of the crate checks
 /// that it refuses them all.
 const INVISIBLE: [char; 11] = [
-    '\u{ad}', '\u{307}', '\u{61c}', '\u{200b}', '\u{200d}', '\u{202e}', '\u{2060}', '\u{2800}',
-    '\u{3164}', '\u{fe0f}', '\u{feff}',
+    '\u{ad}',
+    '\u{61c}',
+    '\u{200b}',
+    '\u{200d}',
+    '\u{202e}',
+    '\u{2060}',
+    '\u{2800}',
+    '\u{3164}',
+    '\u{fe0f}',
+    '\u{feff}',
+    '\u{16fe4}',
 ];
+
+/// Whether `address` holds one of them, or a dot above, U+0307, on an `i` or
+/// a `j`, which have one already.
+fn hides_a_character(address: &str) -> bool {
+    address.contains(INVISIBLE) || address.contains("i\u{307}") || address.contains("j\u{307}")
+}
 
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {
@@ -23,7 +38,7 @@ fuzz_target!(|data: &[u8]| {
     // An earlier release may have stored one with invisible characters:
     // each is shown.
     if let Ok(stored) = Email::from_stored(text) {
-        assert!(!stored.as_str().contains(INVISIBLE), "{stored:?}");
+        assert!(!hides_a_character(stored.as_str()), "{stored:?}");
     }
     let Ok(email) = Email::parse(text) else {
         return;
@@ -41,7 +56,7 @@ fuzz_target!(|data: &[u8]| {
             .any(|c| c.is_whitespace() || c.is_control() || SPECIALS.contains(&c)),
         "{value:?}"
     );
-    assert!(!value.contains(INVISIBLE), "{value:?}");
+    assert!(!hides_a_character(value), "{value:?}");
     assert!(!value.contains(char::REPLACEMENT_CHARACTER), "{value:?}");
     let (local, domain) = value.split_once('@').expect("an @");
     assert!(!local.is_empty() && !domain.contains('@'), "{value:?}");
