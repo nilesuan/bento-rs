@@ -33,12 +33,14 @@ impl RegisterUser {
     }
 
     pub async fn execute(&self, input: RegisterUserInput) -> Result<UserView, AppError> {
-        let email = Email::parse(&input.email)?;
-        let name = UserName::parse(&input.name)?;
         let id = input.id.map(UserId::from_uuid);
+        // Before the address and the name are checked: they may be ones
+        // that an earlier release took, and that this one refuses.
         if let Some(user) = self.registered(id).await? {
             return Ok(user);
         }
+        let email = Email::parse(&input.email)?;
+        let name = UserName::parse(&input.name)?;
         if let Some(holder) = self.users.find_by_email(&email).await? {
             // A call racing this one under the same id may have registered
             // between the two lookups.
@@ -165,6 +167,28 @@ mod tests {
             .unwrap();
 
         assert_eq!(again, first, "unchanged");
+    }
+
+    #[tokio::test]
+    async fn a_user_whose_address_is_no_longer_accepted_is_returned_under_their_id() {
+        // As an earlier release registered them, with a zero-width joiner.
+        let address = "ada\u{200d}@example.com";
+        let users = Arc::new(InMemoryUserRepository::default());
+        let now = Timestamp::from_timestamp(1_767_225_600, 0).unwrap();
+        let ada = User::register_with_id(
+            UserId::generate(),
+            Email::from_stored(address).unwrap(),
+            UserName::parse("Ada Lovelace").unwrap(),
+            now,
+        );
+        users.insert(&ada).await.unwrap();
+
+        let again = RegisterUser::new(users, Arc::new(FixedClock(now)))
+            .execute(input_with_id(ada.id().as_uuid(), address))
+            .await
+            .unwrap();
+
+        assert_eq!(again, UserView::from(&ada), "unchanged");
     }
 
     #[tokio::test]

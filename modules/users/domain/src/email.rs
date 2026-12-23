@@ -12,10 +12,13 @@ const SPECIALS: [char; 11] = ['<', '>', '"', '(', ')', ',', ';', ':', '[', ']', 
 /// else's and differs from it only by one of them (ADR 0127). They are
 /// Unicode's format characters (general category `Cf`), the others that it
 /// tells programs to draw as nothing (`Default_Ignorable_Code_Point`, which
-/// sets some code points aside for later ones), and five that are drawn as
-/// a blank, though they are not whitespace.
-const INVISIBLE: [RangeInclusive<char>; 29] = [
+/// sets some code points aside for later ones), five that are drawn as a
+/// blank, though they are not whitespace, and U+0307, a dot above: many
+/// fonts draw an `i` or a `j` the same with it as without, and the letters
+/// that are written with one, such as `ż`, are characters of their own.
+const INVISIBLE: [RangeInclusive<char>; 30] = [
     '\u{ad}'..='\u{ad}',       // soft hyphen
+    '\u{307}'..='\u{307}',     // a dot above, which an i and a j have already
     '\u{34f}'..='\u{34f}',     // combining grapheme joiner
     '\u{600}'..='\u{605}',     // Arabic number signs
     '\u{61c}'..='\u{61c}',     // Arabic letter mark
@@ -48,8 +51,8 @@ const INVISIBLE: [RangeInclusive<char>; 29] = [
 
 /// A syntactically valid, lower-cased email address: `local@domain.tld`,
 /// with no whitespace, control character, [`SPECIALS`] or [`INVISIBLE`]
-/// character. It may hold letters of any script, those that look like
-/// letters of another among them.
+/// character. It may hold letters of any script, so two addresses can still
+/// look the same: one may have a letter that looks like the other's.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Email(String);
 
@@ -58,9 +61,14 @@ impl Email {
 
     /// Trims and lower-cases `raw`, then checks that it looks like
     /// `local@domain.tld`. Deliverability is not checked.
+    ///
+    /// U+FFFD REPLACEMENT CHARACTER is refused too: a stored address that
+    /// holds an [`INVISIBLE`] character is shown with it
+    /// ([`Email::from_stored`]), and nobody signs up with what it shows.
     pub fn parse(raw: &str) -> Result<Self, UserError> {
         let email = well_formed(raw)?;
-        if email.chars().any(is_invisible) {
+        let refused = |c: char| is_invisible(c) || c == char::REPLACEMENT_CHARACTER;
+        if email.chars().any(refused) {
             Err(UserError::InvalidEmail)
         } else {
             Ok(Self(email))
@@ -71,8 +79,9 @@ impl Email {
     /// Earlier releases accepted [`INVISIBLE`] characters: each is read as
     /// U+FFFD REPLACEMENT CHARACTER, so that every address those releases
     /// stored still loads, and shows that it is not the one it looks like.
-    /// It may then be longer than [`Email::MAX_LEN`], and no address that
-    /// [`Email::parse`] accepts finds its user. Otherwise as `parse`.
+    /// It may then be longer than [`Email::MAX_LEN`]. No address that
+    /// [`Email::parse`] accepts finds its user, and it is no mailbox of
+    /// theirs: nothing that is sent to it reaches them. Otherwise as `parse`.
     pub fn from_stored(stored: &str) -> Result<Self, UserError> {
         let email = well_formed(stored)?;
         Ok(Self(email.replace(is_invisible, "\u{fffd}")))
@@ -84,7 +93,7 @@ impl Email {
 }
 
 /// `raw`, trimmed and lower-cased, if it is an address by the rules that
-/// every release has had: all but the one on [`INVISIBLE`] characters.
+/// every release has had: all but the one on characters that do not show.
 fn well_formed(raw: &str) -> Result<String, UserError> {
     let email = raw.trim().to_lowercase();
     let looks_valid = email.len() <= Email::MAX_LEN
@@ -164,6 +173,9 @@ mod tests {
             "ada@example\u{2060}.com",         // a word joiner
             "ada@example.com\u{feff}",         // a byte order mark
             "ada@example.com\u{2800}",         // a braille pattern with no dots
+            "admi\u{307}n@example.com",        // a dot above an i, which has one
+            "ADM\u{130}N@example.com",         // its capital, as Turkish has it
+            "ada\u{fffd}@example.com",         // what a stored one of these shows
         ] {
             assert_eq!(Email::parse(raw), Err(UserError::InvalidEmail), "{raw:?}");
         }
@@ -176,6 +188,7 @@ mod tests {
             "e\u{301}lodie@example.fr", // its accent, as a mark of its own
             "用户@例子.广告",
             "\u{430}da@example.com", // a Cyrillic letter, which looks like an a
+            "żaneta@example.pl",
         ] {
             assert_eq!(Email::parse(address).unwrap().as_str(), address);
         }
@@ -184,14 +197,14 @@ mod tests {
     /// A version of Unicode with new ones fails here, once `regex-syntax`
     /// has its tables: add them to [`INVISIBLE`].
     #[test]
-    fn the_invisible_characters_are_unicodes_and_five_blanks() {
+    fn the_invisible_characters_are_unicodes_and_six_more() {
         let listed = INVISIBLE.map(|range| ClassUnicodeRange::new(*range.start(), *range.end()));
 
         assert_eq!(
             Hir::class(Class::Unicode(ClassUnicode::new(listed))),
             regex_syntax::parse(concat!(
                 r"[\p{Cf}\p{Default_Ignorable_Code_Point}",
-                r"\x{2800}\x{fffc}\x{13441}\x{13442}\x{1d159}]",
+                r"\x{2800}\x{fffc}\x{13441}\x{13442}\x{1d159}\x{307}]",
             ))
             .unwrap(),
             "left: INVISIBLE, right: what it should list"
@@ -203,6 +216,8 @@ mod tests {
         for (stored, read) in [
             ("ada\u{200b}@example.com", "ada\u{fffd}@example.com"),
             ("\u{200b}@example.com", "\u{fffd}@example.com"),
+            ("admi\u{307}n@example.com", "admi\u{fffd}n@example.com"),
+            ("ada\u{fffd}@example.com", "ada\u{fffd}@example.com"),
             (
                 "\u{202e}ada@exam\u{ad}ple.com\u{2800}",
                 "\u{fffd}ada@exam\u{fffd}ple.com\u{fffd}",
@@ -263,7 +278,7 @@ mod tests {
         fn stored_email_text() -> impl Strategy<Value = String> {
             prop_oneof![
                 string_regex(
-                    "[aé\u{ad}\u{200b}\u{3164}]{1,9}@[a\u{ad}\u{2060}]{1,9}\\.[a\u{feff}]{1,9}"
+                    "[aié\u{ad}\u{200b}\u{307}\u{fffd}]{1,9}@[a\u{ad}\u{2060}]{1,9}\\.[a\u{feff}]{1,9}"
                 )
                 .unwrap(),
                 string_regex("[a\u{ad}]{60,90}@[a\u{ad}]{40,60}\\.[a\u{ad}]{40,60}").unwrap(),
@@ -295,6 +310,7 @@ mod tests {
                         |c: char| c.is_whitespace() || c.is_control() || SPECIALS.contains(&c);
                     prop_assert!(!text.chars().any(forbidden));
                     prop_assert!(!text.chars().any(is_invisible), "{text:?}");
+                    prop_assert!(!text.contains(char::REPLACEMENT_CHARACTER), "{text:?}");
                     prop_assert_eq!(Email::parse(&text.to_ascii_uppercase()), Ok(email.clone()));
                     prop_assert_eq!(Email::parse(text), Ok(email.clone()));
                     prop_assert_eq!(Email::from_stored(text), Ok(email.clone()));

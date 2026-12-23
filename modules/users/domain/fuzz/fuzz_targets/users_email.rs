@@ -11,9 +11,9 @@ const SPECIALS: [char; 11] = ['<', '>', '"', '(', ')', ',', ';', ':', '[', ']', 
 /// Some of the invisible characters that it refuses, so that an address
 /// does not pass for someone else's (ADR 0127). A test of the crate checks
 /// that it refuses them all.
-const INVISIBLE: [char; 10] = [
-    '\u{ad}', '\u{61c}', '\u{200b}', '\u{200d}', '\u{202e}', '\u{2060}', '\u{2800}', '\u{3164}',
-    '\u{fe0f}', '\u{feff}',
+const INVISIBLE: [char; 11] = [
+    '\u{ad}', '\u{307}', '\u{61c}', '\u{200b}', '\u{200d}', '\u{202e}', '\u{2060}', '\u{2800}',
+    '\u{3164}', '\u{fe0f}', '\u{feff}',
 ];
 
 fuzz_target!(|data: &[u8]| {
@@ -42,6 +42,7 @@ fuzz_target!(|data: &[u8]| {
         "{value:?}"
     );
     assert!(!value.contains(INVISIBLE), "{value:?}");
+    assert!(!value.contains(char::REPLACEMENT_CHARACTER), "{value:?}");
     let (local, domain) = value.split_once('@').expect("an @");
     assert!(!local.is_empty() && !domain.contains('@'), "{value:?}");
     assert!(domain.split('.').count() >= 2, "{value:?}");
