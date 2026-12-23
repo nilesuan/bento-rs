@@ -23,7 +23,7 @@
 - [ ] New use cases check the caller, with tests for the callers who must be refused
 - [ ] Behaviour that should reach users gradually is behind a feature, off until an admin turns it on
 - [ ] A new use case has a REST route and a GraphQL field, or "How" says why it lacks one; a field that hashes or checks a password, or sends an email, is guarded by `Costly`
-- [ ] What only admins may change, and what someone does to another user's data, leaves a record in the module's `changes`
+- [ ] A change to who may do what, or to what only admins may change, and what someone does to another user's data, leave a record in the module's `changes`
 - [ ] New data about users is erased with them, but for the records of changes; rows that pile up and stop being needed are deleted after a retention period; and `docs/product/privacy.md` says what is kept
 - [ ] New logs, spans and metrics show what the issue wants to know, and hold no secret or personal data
 - [ ] `server/schema.graphql` is regenerated if the GraphQL schema changed, and `server/openapi.json` if a REST route or wire type did
