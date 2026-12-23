@@ -1,0 +1,93 @@
+id: no-dropped-authorization
+language: rust
+severity: error
+message: A use case drops its authorizer's answer, so it goes on when the caller is refused. Return the refusal with `?`.
+note: |
+  Rule 13 of AGENTS.md: a use case asks its `Authorizer` before it returns or
+  changes anything, and the answer is a `Result`, whose error is the refusal.
+  `let _ = …`, `drop(…)` and `….ok();` only quiet the compiler's warning that
+  it is not used: every caller may then do what no policy allows. Write
+  `self.authorizer.authorize(actor, &ACTION.on(resource)).await?;`.
+files:
+  - modules/*/application/src/**/*.rs
+# Modules of test code in files of their own, whose `#[cfg(test)]` is in the
+# file that declares them. One of another name starts with `#![cfg(test)]`.
+ignores:
+  - "**/testing.rs"
+  - "**/testing/**"
+  - "**/tests.rs"
+  - "**/tests/**"
+utils:
+  # Test code: what `#[cfg(test)]` marks, such as a `mod tests`, and what is
+  # in a file or a module that starts with `#![cfg(test)]`.
+  in-tests:
+    inside:
+      stopBy: end
+      any:
+        - follows:
+            kind: attribute_item
+            regex: ^#\[cfg\((all\()?test\b
+            # Other attributes and comments may stand between the two.
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+        - has:
+            kind: inner_attribute_item
+            regex: ^#!\[cfg\((all\()?test\b
+  # What still stands for the answer: `X.await`, `(X)`, and what a method
+  # makes of it, `X.ok()`, but not `X.expect(…)`, which stops at a refusal.
+  still-the-answer:
+    any:
+      - kind: await_expression
+      - kind: parenthesized_expression
+      - kind: field_expression
+      - kind: call_expression
+        not:
+          has:
+            field: function
+            has:
+              field: field
+              regex: ^(expect|unwrap)$
+rule:
+  all:
+    - kind: call_expression
+    - has:
+        field: function
+        any:
+          # `self.authorizer.authorize(…)`
+          - has:
+              field: field
+              regex: ^(authorize|authorize_each|authorize_or_hide|authorize_or_hide_unless_readable)$
+          # `Authorizer::authorize(…)`
+          - has:
+              field: name
+              regex: ^(authorize|authorize_each|authorize_or_hide|authorize_or_hide_unless_readable)$
+    - inside:
+        stopBy:
+          not:
+            matches: still-the-answer
+        any:
+          # `let _ = X;`, `let _answer = X;`
+          - kind: let_declaration
+            has:
+              field: pattern
+              regex: ^_
+          # `_ = X;`
+          - kind: assignment_expression
+            has:
+              field: left
+              regex: ^_$
+          # `X.ok();`
+          - kind: expression_statement
+          # `drop(X)`
+          - kind: arguments
+            inside:
+              kind: call_expression
+              has:
+                field: function
+                regex: (^|::\s*)drop$
+    - not:
+        matches: in-tests
