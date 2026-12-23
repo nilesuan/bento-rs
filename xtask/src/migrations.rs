@@ -1625,14 +1625,14 @@ impl<'a> Words<'a> {
         let mut start = open + 1;
         for at in open + 1..self.tokens.len() {
             match self.tokens[at].as_str() {
-                "(" => depth += 1,
+                "(" | "[" => depth += 1,
                 ")" if depth == 0 => {
                     if start < at {
                         items.push(Words::new(&self.tokens[start..at]));
                     }
                     return items;
                 }
-                ")" => depth -= 1,
+                ")" | "]" => depth = depth.saturating_sub(1),
                 "," if depth == 0 => {
                     items.push(Words::new(&self.tokens[start..at]));
                     start = at + 1;
@@ -1718,8 +1718,8 @@ impl<'a> Words<'a> {
         let end = self.tokens.len();
         for at in from..end {
             match self.tokens[at].as_str() {
-                "(" => depth += 1,
-                ")" => depth = depth.saturating_sub(1),
+                "(" | "[" => depth += 1,
+                ")" | "]" => depth = depth.saturating_sub(1),
                 "," if depth == 0 => {
                     actions.push(Words::new(&self.tokens[start..at]));
                     start = at + 1;

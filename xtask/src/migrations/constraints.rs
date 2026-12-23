@@ -2,13 +2,14 @@
 //! migrations --all` lists.
 //!
 //! It follows every `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE`, in the
-//! order the migrations run, but not what a `DO` block does, a `CASCADE`
-//! drops elsewhere, or a table's children take from it later. A constraint
-//! that a migration gives no name gets the one that Postgres gives it, since
-//! a later migration validates it, or drops it, by that name. It is worked
-//! out from the SQL, which this reads as words and not as Postgres's parser
-//! does, so a migration that validates a name that no constraint has here
-//! means one whose name was worked out wrong.
+//! order the migrations run, but not what a `DO` block does, what a `CASCADE`
+//! drops elsewhere, or what a later change to a table does to its partitions
+//! and to the tables that inherit from it. A constraint that a migration
+//! gives no name gets the one that Postgres gives it, since a later migration
+//! validates it, or drops it, by that name. It is worked out from the SQL,
+//! which this reads as words and not as Postgres's parser does, so a
+//! migration that validates a name that no constraint has here means one
+//! whose name was worked out wrong.
 
 use std::{
     collections::BTreeMap,
@@ -46,20 +47,37 @@ impl fmt::Display for Unvalidated {
 }
 
 /// `name`, with quotes where Postgres would fold it to lower case, or take it
-/// for a number.
+/// for a number or a keyword.
 fn quoted(name: &str) -> String {
     if name.contains('"') {
         return name.to_owned();
     }
-    let parts = name.split('.').map(|part| {
+    let parts = name.split('.').zip(0..).map(|(part, at)| {
         let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
-        if !part.chars().all(plain) || part.starts_with(|c: char| c.is_ascii_digit()) {
+        let number = part.starts_with(|c: char| c.is_ascii_digit());
+        // After a dot, a keyword is a name.
+        if !part.chars().all(plain) || number || (at == 0 && reserved(part)) {
             format!("\"{part}\"")
         } else {
             part.to_owned()
         }
     });
     parts.collect::<Vec<_>>().join(".")
+}
+
+/// Whether Postgres 18 takes `word` for a name only in quotes.
+fn reserved(word: &str) -> bool {
+    const RESERVED: &str = "\
+        all analyse analyze and any array as asc asymmetric authorization binary both case cast \
+        check collate collation column concurrently constraint create cross current_catalog \
+        current_date current_role current_schema current_time current_timestamp current_user \
+        default deferrable desc distinct do else end except false fetch for foreign freeze from \
+        full grant group having ilike in initially inner intersect into is isnull join lateral \
+        leading left like limit localtime localtimestamp natural not notnull null offset on only \
+        or order outer overlaps placing primary references returning right select session_user \
+        similar some symmetric system_user table tablesample then to trailing true union unique \
+        user using variadic verbose when where window with";
+    RESERVED.split(' ').any(|reserved| reserved == word)
 }
 
 /// The constraints of every module that are still `NOT VALID` once every
@@ -117,7 +135,7 @@ struct Constraint {
 /// The tables, as the migrations that have run leave them.
 #[derive(Default)]
 struct Tables {
-    /// Each table's columns.
+    /// Each table's columns, where the migrations say what they are.
     columns: BTreeMap<String, Vec<String>>,
     /// In the order they were added.
     constraints: Vec<Constraint>,
@@ -147,35 +165,43 @@ impl Tables {
             // `IF NOT EXISTS` leaves it as it is.
             return;
         }
-        // `PARTITION OF users.changes (…)` lists its own after the parent.
-        let list = if words.is(open, "PARTITION") {
-            open + 3
-        } else {
-            open
+        // `PARTITION OF users.changes (…)` lists its own after the parent,
+        // and `OF users.address (…)` after the type.
+        let partition = words.is(open, "PARTITION");
+        let typed = words.is(open, "OF");
+        let list = match (partition, typed) {
+            (true, _) => open + 3,
+            (_, true) => open + 2,
+            _ => open,
         };
         let elements = if words.is(list, "(") {
             words.items(list)
         } else {
             Vec::new()
         };
-        let mut columns: Vec<String> = Vec::new();
-        columns.extend(elements.iter().filter_map(new_column).map(str::to_owned));
-        // `LIKE`, `INHERITS`, `PARTITION OF` and `AS SELECT` give it those of
-        // another, and `AS SELECT` may name some anew: `phone AS mobile`.
-        for (at, word) in words.tokens.iter().enumerate().skip(open) {
-            if elements.is_empty() && words.is(at - 1, "AS") && word.starts_with(in_name) {
-                columns.push(word.clone());
-            } else if !words.is(at - 1, "REFERENCES") {
-                columns.extend(self.columns.get(word).into_iter().flatten().cloned());
-            }
-            if words.is(at - 1, "LIKE") {
-                let has = |option, what| words.has_sequence(&[option, what]);
-                let checks = (has("INCLUDING", "ALL") || has("INCLUDING", "CONSTRAINTS"))
-                    && !has("EXCLUDING", "CONSTRAINTS");
-                self.copy_constraints(word, table, checks);
-            }
+        // The tables that give it their columns.
+        let mut others: Vec<&str> = Vec::new();
+        others.extend(words.get(open + 2).filter(|_| partition));
+        if let Some(inherits) = words.position("INHERITS") {
+            let parents = words.items(inherits + 1);
+            others.extend(parents.iter().filter_map(|parent| parent.get(0)));
         }
-        self.columns.insert(table.to_owned(), columns);
+        for like in elements.iter().filter(|element| element.is(0, "LIKE")) {
+            let other = like.get(1).unwrap_or_default();
+            others.push(other);
+            let has = |option, what| like.has_sequence(&[option, what]);
+            let checks = (has("INCLUDING", "ALL") || has("INCLUDING", "CONSTRAINTS"))
+                && !has("EXCLUDING", "CONSTRAINTS");
+            self.copy_constraints(other, table, checks);
+        }
+        // What a query or a type gives it is not known here.
+        let query = elements.is_empty() && words.has("AS");
+        let given: Option<Vec<_>> = others.iter().map(|it| self.columns.get(*it)).collect();
+        if let Some(given) = given.filter(|_| !query && !typed) {
+            let own = elements.iter().filter_map(new_column).map(str::to_owned);
+            let columns = given.into_iter().flatten().cloned().chain(own).collect();
+            self.columns.insert(table.to_owned(), columns);
+        }
         for element in &elements {
             self.add(table, element, None);
         }
@@ -340,20 +366,8 @@ impl Tables {
                     it.named = true;
                 }
             }
-            ("rename", "to") => {
-                let new = format!("{}.{}", schema(table), word(2));
-                if let Some(columns) = self.columns.remove(table) {
-                    self.columns.insert(new.clone(), columns);
-                }
-                for it in &mut self.constraints {
-                    if it.table == table {
-                        it.table.clone_from(&new);
-                    }
-                    if it.references.as_deref() == Some(table) {
-                        it.references = Some(new.clone());
-                    }
-                }
-            }
+            ("rename", "to") => self.rename(table, &format!("{}.{}", schema(table), word(2))),
+            ("set", "schema") => self.rename(table, &format!("{}.{}", word(2), own_name(table))),
             ("rename", _) => {
                 let constraints = self.constraints.iter_mut();
                 let read = constraints
@@ -375,6 +389,20 @@ impl Tables {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn rename(&mut self, table: &str, new: &str) {
+        if let Some(columns) = self.columns.remove(table) {
+            self.columns.insert(new.to_owned(), columns);
+        }
+        for it in &mut self.constraints {
+            if it.table == table {
+                new.clone_into(&mut it.table);
+            }
+            if it.references.as_deref() == Some(table) {
+                it.references = Some(new.to_owned());
+            }
         }
     }
 
@@ -447,7 +475,8 @@ fn new_column<'a>(element: &Words<'a>) -> Option<&'a str> {
 }
 
 /// The columns that the check in the parentheses at `open` reads, among the
-/// `known` ones of its table: if none are, every name that may be one.
+/// `known` ones of its table: if they are not known, every name that may be
+/// one.
 fn columns_read(check: &Words, open: usize, known: Option<&Vec<String>>) -> Vec<String> {
     // The words that go on with a type, as in `timestamp with time zone`,
     // and with `AT TIME ZONE`.
@@ -465,15 +494,20 @@ fn columns_read(check: &Words, open: usize, known: Option<&Vec<String>>) -> Vec<
                 || before(&["WITH", "WITHOUT"])
                 || (typed && !after(&["ZONE"]) && GO_ON.contains(&word.as_str()));
             // `extract(year FROM …)`, `length(…)`, `date '2027-01-01'`,
-            // `interval '1' day` and `make_interval(days => 1)`.
+            // `interval '1' day`, `make_interval(days => 1)`, and a field, as
+            // in `(address).phone`.
             let other = (after(&["("]) && at > 1 && item.is(at - 2, "EXTRACT"))
                 || before(&["(", "'"])
                 || after(&["'"])
-                || (before(&["="]) && item.is(at + 2, ">"));
+                || (before(&["="]) && item.is(at + 2, ">"))
+                || word.starts_with('.');
             // `users.phone` is the column `phone`.
             let name = word.rsplit('.').next().unwrap_or(word);
             let column = known.map_or_else(
-                || name.starts_with(|c: char| in_name(c) && !c.is_ascii_digit()),
+                || {
+                    let word = reserved(name) || name == "between";
+                    !word && name.starts_with(|c: char| in_name(c) && !c.is_ascii_digit())
+                },
                 |known| known.iter().any(|it| it == name),
             );
             if column && !typed && !other && !read.iter().any(|it| it == name) {
@@ -501,11 +535,16 @@ fn schema(table: &str) -> &str {
     table.split_once('.').map_or("", |(schema, _)| schema)
 }
 
+/// The name of `table` in its schema.
+fn own_name(table: &str) -> &str {
+    table.split_once('.').map_or(table, |(_, name)| name)
+}
+
 /// `<table>_<columns>_<label>`, in the 63 bytes that a name has: Postgres
 /// cuts the end of the table's name or the columns', whichever is longer.
 fn object_name(table: &str, columns: &str, label: &str) -> String {
-    let table = table.split_once('.').map_or(table, |(_, table)| table);
-    let (table, columns) = (table.replace('"', ""), columns.replace('"', ""));
+    let table = own_name(table).replace('"', "");
+    let columns = columns.replace('"', "");
     let underscores = if columns.is_empty() { 1 } else { 2 };
     let room = 63 - underscores - label.len();
     let (mut first, mut second) = (table.len(), columns.len());
@@ -537,11 +576,14 @@ mod tests {
 
     /// The tables that the tests change.
     const TABLES: &str = "\
+        CREATE TYPE users.address AS (phone TEXT);\n\
         CREATE TABLE users.teams (id UUID PRIMARY KEY, lead UUID, UNIQUE (id, lead));\n\
         CREATE TABLE users.users (\n\
             id UUID PRIMARY KEY,\n\
             name TEXT NOT NULL CHECK (name <> ''),\n\
             phone TEXT,\n\
+            address users.address,\n\
+            tags TEXT[] NOT NULL DEFAULT ARRAY['new', 'here'],\n\
             team UUID REFERENCES users.teams (id),\n\
             \"leadId\" UUID,\n\
             date DATE,\n\
@@ -688,6 +730,10 @@ mod tests {
         );
         let validated = "ALTER TABLE users.people VALIDATE CONSTRAINT phone_present;";
         assert_eq!(left(&[PHONE_SET, constraint, table, validated]), [""; 0]);
+        let moved = "ALTER TABLE users.users SET SCHEMA audit;";
+        assert_eq!(left(&[PHONE_SET, moved]), ["audit.users phone_set 1.sql:2"]);
+        let validated = "ALTER TABLE audit.users VALIDATE CONSTRAINT phone_set;";
+        assert_eq!(left(&[PHONE_SET, moved, validated]), [""; 0]);
     }
 
     /// A later migration that validates, drops or renames it says the name
@@ -705,6 +751,8 @@ mod tests {
             ("CHECK (phone <> '' OR zone <> '')", "users_check"),
             ("CHECK ((ARRAY[year])[1:years] IS NOT NULL)", "users_check"),
             ("CHECK (now() > '2027-01-01')", "users_check"),
+            ("CHECK (tags <> ARRAY[name, 'new'])", "users_check"),
+            ("CHECK ((address).phone <> '')", "users_address_check"),
             (
                 "FOREIGN KEY (\"leadId\") REFERENCES users.teams (id)",
                 "users_leadId_fkey",
@@ -876,23 +924,40 @@ mod tests {
         }
     }
 
+    /// A query and a type give a table columns that are not known here, so
+    /// every name in a check may be one.
     #[test]
     fn a_table_made_from_another_has_its_columns() {
         for (made, column) in [
             ("(LIKE users.users)", "phone"),
-            ("() INHERITS (users.users)", "phone"),
+            ("() INHERITS (users.teams, users.users)", "phone"),
             ("AS SELECT * FROM users.users", "phone"),
-            ("AS SELECT id, phone AS mobile FROM users.users", "mobile"),
+            ("AS SELECT id, name AS mobile FROM users.users", "mobile"),
+            (
+                "AS SELECT id, lower(name) mobile FROM users.users",
+                "mobile",
+            ),
+            ("(id, mobile) AS SELECT id, name FROM users.users", "mobile"),
+            ("OF users.address (phone NOT NULL)", "phone"),
         ] {
             let made = format!("CREATE UNLOGGED TABLE users.old {made};");
-            let check =
-                format!("ALTER TABLE users.old ADD CHECK ({column} IS NOT NULL) NOT VALID;");
-            assert_eq!(
-                left(&[&made, &check]),
-                [format!("users.old old_{column}_check 2.sql:1")],
-                "{made}"
-            );
+            for (check, columns) in [
+                (format!("{column} IS NOT NULL AND {column} <> ''"), column),
+                (format!("length({column}) BETWEEN 1 AND 9"), column),
+                (format!("{column} <> '' OR lower({column}) = 'x'"), column),
+            ] {
+                let check = format!("ALTER TABLE users.old ADD CHECK ({check}) NOT VALID;");
+                assert_eq!(
+                    left(&[&made, &check]),
+                    [format!("users.old old_{columns}_check 2.sql:1")],
+                    "{made} {check}"
+                );
+            }
         }
+        let made = "CREATE TABLE users.old AS SELECT id, lower(phone) mobile FROM users.users;\n\
+             CREATE TABLE users.older (LIKE users.old, name TEXT);";
+        let check = "ALTER TABLE users.older ADD CHECK (mobile <> '' OR name <> '') NOT VALID;";
+        assert_eq!(left(&[made, check]), ["users.older older_check 2.sql:1"]);
     }
 
     /// `LIKE` copies a check under the name that it has, so a number follows
@@ -929,15 +994,15 @@ mod tests {
         );
     }
 
-    /// The columns of a table that a `DO` block makes are not known, so the
-    /// name may be another than Postgres's: the migration that validates the
-    /// constraint has the right one.
+    /// The columns of a table that a `DO` block makes are not known, so
+    /// `normalized` may be one: the migration that validates the constraint
+    /// has the name that Postgres gave it.
     #[test]
     fn a_name_worked_out_wrong_is_validated_by_the_right_one() {
         let made = "DO $$ BEGIN CREATE TABLE users.old (phone TEXT, name TEXT, team UUID); END $$;";
         let added = "ALTER TABLE users.old ADD CONSTRAINT named CHECK (name <> '') NOT VALID;\n\
-             ALTER TABLE users.old ADD CHECK (phone IS NOT NULL) NOT VALID;\n\
-             ALTER TABLE users.old ADD CHECK (name IS NOT NULL) NOT VALID;";
+             ALTER TABLE users.old ADD CHECK (phone IS NORMALIZED) NOT VALID;\n\
+             ALTER TABLE users.old ADD CHECK (name IS NORMALIZED) NOT VALID;";
         let named = "users.old named 2.sql:1";
         let phone = "users.old old_check 2.sql:2";
         let name = "users.old old_check1 2.sql:3";
@@ -997,6 +1062,8 @@ mod tests {
             ("users_leadId_check", "\"users_leadId_check\""),
             ("users.2fa", "users.\"2fa\""),
             ("\"users_lead id_check\"", "\"users_lead id_check\""),
+            ("check", "\"check\""),
+            ("user.users", "\"user\".users"),
         ] {
             assert_eq!(quoted(name), printed);
         }
