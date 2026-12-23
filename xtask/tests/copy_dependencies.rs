@@ -267,14 +267,13 @@ impl Checkouts {
         (String::from_utf8(output.stdout).expect("UTF-8"), compiled)
     }
 
-    /// `cargo xtask copy-dependencies`, from one checkout to another.
+    /// `cargo xtask copy-dependencies`, from one checkout to another. Cargo
+    /// names the first to the `xtask` that it starts there.
     fn copy(&self, from: &str, to: &str) -> Command {
-        let to = format!("../{to}");
-        self.command(
-            from,
-            env!("CARGO_BIN_EXE_xtask"),
-            &["copy-dependencies", &to],
-        )
+        let copy = ["copy-dependencies", &format!("../{to}")];
+        let mut command = self.command(from, env!("CARGO_BIN_EXE_xtask"), &copy);
+        command.env("CARGO_MANIFEST_DIR", self.folder.join(from).join("xtask"));
+        command
     }
 
     /// The files that `checkout` has compiled, by package, with their dates.

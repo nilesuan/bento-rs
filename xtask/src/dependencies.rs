@@ -8,8 +8,8 @@
 //! test passes on code that it never read: Cargo knows a package in a folder
 //! of the checkout by its path from the workspace's root, which is the same in
 //! both, and compiles it again only when a file of it is newer than the build.
-//! So what was compiled from a file of the checkout is not copied. Everything
-//! else, Cargo knows by its full path, where both find the same files.
+//! So what was compiled from a file of the checkout is not copied. The files
+//! of everything else are in one place for both, such as Cargo's home.
 //!
 //! What was compiled with a package that is not copied, Cargo compiles again:
 //! in the other checkout, that package's build is missing, or newer.

@@ -82,7 +82,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ["integrations", "--check", options @ ..] => check_integrations(&root, options),
-        ["copy-dependencies", checkout] => copy_dependencies(checkout),
+        ["copy-dependencies", checkout] => copy_dependencies(&root, checkout),
         ["migrations", options @ ..] => migrations(&root, options),
         ["new-migration", module, description] => new_migration(&root, module, description, false),
         ["new-migration", module, description, "--no-transaction"] => {
@@ -141,10 +141,8 @@ fn usage() -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// Copies what the checkout that holds the current directory compiled, and
-/// not `workspace_root`'s: that is the one where xtask itself was compiled.
-fn copy_dependencies(checkout: &str) -> ExitCode {
-    match xtask::dependencies::copy(Path::new("."), Path::new(checkout)) {
+fn copy_dependencies(root: &Path, checkout: &str) -> ExitCode {
+    match xtask::dependencies::copy(root, Path::new(checkout)) {
         Ok(copied) => {
             println!(
                 "dependencies: {} copied to {} ({:.1} GB)",
