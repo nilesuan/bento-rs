@@ -11,14 +11,18 @@ use uuid::Uuid;
 /// refresh token, a password reset, the revocation of a client secret. Its
 /// payload is a [`RevocationToList`].
 ///
-/// It is tried until the revocation's entries would have expired, an hour
-/// and a minute after it, and then succeeds without writing, since every
-/// token they refuse has expired too. Under the jobs' waits, 15 seconds
+/// While the list refuses, it is tried again until the revocation's
+/// entries would have expired, an hour and a minute after the flow failed
+/// to list them; its first try after that succeeds without writing, since
+/// every token they refuse has expired too. That try may come up to an
+/// hour later, since the tries are then up to an hour apart: about two
+/// hours after the revocation at most. Under the jobs' waits, 15 seconds
 /// after the first failed try, twice as long after each that follows, up
 /// to an hour, each cut by up to half, the tenth try comes at least 61
 /// minutes and 56 seconds after the first, and the twelfth more than two
-/// hours after it: so a job ends once that time has passed, and never
-/// waits dead for an admin, even on a worker whose clock is behind.
+/// hours after it: so a job ends, listed or with nothing left to list,
+/// before it runs out of tries, and never waits dead for an admin, even on
+/// a worker whose clock is behind.
 pub const LIST_REVOKED_TOKENS: JobKind =
     JobKind::new("identity:ListRevokedTokens").with_max_attempts(12);
 

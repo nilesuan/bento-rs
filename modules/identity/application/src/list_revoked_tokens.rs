@@ -15,10 +15,12 @@ use crate::sessions::REVOCATION_TTL;
 /// failed to list them, never longer, and never for more than a revocation
 /// is kept, whatever the payload says. Like every listing, it keeps the
 /// later end of an entry that is listed already (ADR 0074), so running it
-/// twice, or after the flow was done again, does no harm. Once that time
-/// has passed, every token that the entries would refuse has expired: it
-/// succeeds without writing, and leaves no dead job. While the list still
-/// fails, the try fails, and the job is tried again until then.
+/// twice, or after the flow was done again, does no harm. While the list
+/// still fails, the try fails, and the job is tried again. Once that time
+/// has passed, every token that the entries would refuse has expired: the
+/// next try, up to an hour later, since the tries are then up to an hour
+/// apart, succeeds without writing, so the job ends and leaves no dead
+/// job.
 ///
 /// Only the system runs it, for a revocation that its flow made, so it asks
 /// no authorizer (ADR 0033).
