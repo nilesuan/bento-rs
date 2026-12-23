@@ -4,8 +4,9 @@
 //! decides which implementation answers each port ([`Modules`]), builds the
 //! GraphQL schema, the REST API's OpenAPI document ([`openapi()`]) and the
 //! HTTP router ([`App`]), resolves the caller of
-//! each request (`auth.rs`), runs background work (the job [`Worker`] and
-//! the [`Sweeper`]), and owns process concerns (configuration, startup,
+//! each request (`auth.rs`), holds callers to the limits on requests
+//! ([`RequestLimits`]), runs background work (the job [`Worker`] and the
+//! [`Sweeper`]), and owns process concerns (configuration, startup,
 //! shutdown, health, and each request's telemetry). Modules never depend on
 //! it.
 
@@ -22,10 +23,11 @@ mod jobs;
 mod modules;
 mod observability;
 mod openapi;
+mod rate_limits;
 mod retention;
 mod serve;
 
-pub use app::App;
+pub use app::{App, route_limits};
 pub use attempts::check_attempt_script;
 pub use auth::ClientIp;
 pub use features::CountedFlags;
@@ -37,5 +39,9 @@ pub use modules::{
     check_revocation_reads, check_revocation_script, job_catalog, migrations, module_names,
 };
 pub use openapi::{OPENAPI_PATH, openapi, openapi_json};
+pub use rate_limits::{
+    DEFAULT_BUCKET, RequestCounters, RequestLimits, RouteLimit, TOO_MANY_REQUESTS,
+    check_request_script,
+};
 pub use retention::{REQUEUE_INTERVAL, SWEEP_INTERVAL, Sweeper, Swept};
 pub use serve::{ConnectionLimits, serve};

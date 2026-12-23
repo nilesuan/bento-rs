@@ -24,6 +24,10 @@ pub enum NotificationError {
     /// to come back, once the outbox may answer again.
     #[error("the outbox failed before the email could be sent; it waits there")]
     OutboxFailed { retry_after: Duration },
+    /// The provider refuses the sender, whatever the email. Its job is to
+    /// come back, once someone may have fixed that.
+    #[error("the email provider refuses the sender; the email waits in the outbox")]
+    SenderRefused { retry_after: Duration },
 }
 
 /// Where the module's error codes are defined. Codes are part of the API:
@@ -44,6 +48,9 @@ impl From<NotificationError> for AppError {
             }
             NotificationError::OutboxFailed { retry_after } => {
                 AppError::too_many_requests("notifications.outbox_failed", message, retry_after)
+            }
+            NotificationError::SenderRefused { retry_after } => {
+                AppError::too_many_requests("notifications.sender_refused", message, retry_after)
             }
         }
     }

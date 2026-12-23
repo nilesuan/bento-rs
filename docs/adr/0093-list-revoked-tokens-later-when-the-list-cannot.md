@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-23
 - Amends [0026](0026-revoke-access-tokens.md) and [0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md)
+- Amended by [0084](0084-limit-requests-to-every-route.md): the 5 seconds that listing ten sessions takes at most, and the 50 that a job's 100 take, are limits of their own, since a command may wait for its place first
 
 ## Context
 

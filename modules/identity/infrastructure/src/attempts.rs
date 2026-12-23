@@ -5,7 +5,7 @@
 use std::{
     collections::HashMap,
     num::NonZeroU32,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -27,6 +27,13 @@ fn wait(millis: u64) -> TimeDelta {
     TimeDelta::milliseconds(i64::try_from(millis).unwrap_or(i64::MAX).max(1))
 }
 
+/// The refusal of an attempt that must wait for `left`.
+fn refused_for(left: Duration) -> Attempt {
+    Attempt::Refused {
+        retry_after: wait(u64::try_from(left.as_millis()).unwrap_or(u64::MAX)),
+    }
+}
+
 /// How long the count that [`RedisAttemptLimiter::check`] makes lasts: a
 /// second. Its script writes it, as it writes any count.
 const CHECK_WINDOW: TimeDelta = TimeDelta::seconds(1);
@@ -43,6 +50,8 @@ struct Windows {
     open: HashMap<AttemptKey, Window>,
     /// How many keys there may be before the closed windows are dropped.
     prune_at: usize,
+    /// How many keys there may be at all, when there is a most.
+    most: Option<usize>,
 }
 
 impl Windows {
@@ -57,16 +66,41 @@ impl Windows {
             .filter(|window| window.ends > now)
     }
 
+    /// How long until `limit`'s key allows an attempt again, if it has made
+    /// its most.
+    fn left(&self, limit: &AttemptLimit, now: Instant) -> Option<Duration> {
+        self.get(&limit.key, now)
+            .filter(|window| window.count >= limit.limit.max.get())
+            .map(|window| window.ends - now)
+    }
+
     /// Drops the closed windows once there are twice as many keys as after
-    /// the last time: a scan costs, spread over the attempts that grew the
-    /// map, a constant amount each.
-    fn prune(&mut self, now: Instant) {
-        if self.open.len() < self.prune_at.max(Self::MIN_PRUNE) {
-            return;
+    /// the last time, or the most there may be: a scan costs, spread over
+    /// the attempts that grew the map, a constant amount each. So when
+    /// there are the most there may be, and more than half are open, the
+    /// scan drops them all, or the next one would come too soon. Returns
+    /// how many were open then.
+    fn prune(&mut self, now: Instant) -> Option<usize> {
+        let most = self.most.unwrap_or(usize::MAX);
+        let held = self.open.len();
+        if held < self.prune_at.max(Self::MIN_PRUNE).min(most) {
+            return None;
         }
         self.open.retain(|_, window| window.ends > now);
+        let open = self.open.len();
+        let full = held >= most && open > most / 2;
+        if full {
+            self.open.clear();
+        }
         self.prune_at = self.open.len() * 2;
+        full.then_some(open)
     }
+}
+
+/// The windows behind `lock`. A panic while it was held cannot leave one
+/// half written, so a poisoned lock is still safe to use.
+fn lock(windows: &Mutex<Windows>) -> MutexGuard<'_, Windows> {
+    windows.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// [`AttemptLimiter`] in this process's memory, for tests and for a server
@@ -74,10 +108,32 @@ impl Windows {
 /// than one, a caller gets each limit once per instance.
 ///
 /// A restart forgets every count. Windows that have closed are forgotten
-/// as the map grows.
+/// as the map grows. By default, nothing else is, so the counts take as
+/// much memory as there are keys tried in a window; see
+/// [`holding_at_most`](Self::holding_at_most).
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryAttemptLimiter {
     windows: Arc<Mutex<Windows>>,
+}
+
+impl InMemoryAttemptLimiter {
+    /// The same, in a bounded amount of memory: it holds `most` counts, of
+    /// 65 to 130 bytes each, and no more than the last attempt adds to
+    /// them. When it is full, and more than half of its counts are of
+    /// windows still open, it forgets them all, and each key starts again:
+    /// a WARN says so.
+    ///
+    /// For counts that anyone can add at little cost, such as those of
+    /// requests by address. Whoever fills it has as many addresses, and may
+    /// try as often as all of them together anyway.
+    pub fn holding_at_most(most: usize) -> Self {
+        Self {
+            windows: Arc::new(Mutex::new(Windows {
+                most: Some(most),
+                ..Windows::default()
+            })),
+        }
+    }
 }
 
 #[async_trait]
@@ -87,23 +143,22 @@ impl AttemptLimiter for InMemoryAttemptLimiter {
         _flow: AttemptFlow,
         limits: &[AttemptLimit],
     ) -> Result<Attempt, AppError> {
-        let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut windows = lock(&self.windows);
         let now = Instant::now();
-        windows.prune(now);
+        if let Some(open) = windows.prune(now) {
+            tracing::warn!(
+                open,
+                most = windows.most,
+                "the counts kept in memory are full, so each starts again: more callers came in \
+                 one window than they have room for"
+            );
+        }
         let full = limits
             .iter()
-            .filter_map(|limit| {
-                windows
-                    .get(&limit.key, now)
-                    .filter(|window| window.count >= limit.limit.max.get())
-                    .map(|window| window.ends - now)
-            })
+            .filter_map(|limit| windows.left(limit, now))
             .max();
         if let Some(left) = full {
-            let left = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
-            return Ok(Attempt::Refused {
-                retry_after: wait(left),
-            });
+            return Ok(refused_for(left));
         }
         for limit in limits {
             let opened = Window {
@@ -181,6 +236,14 @@ return 0
 /// the counts' keys. As `serve` and `work` start, where this server keeps
 /// the accounts and a limit on attempts is on, `server` runs it once, and
 /// stops them when the server refuses it ([`RedisAttemptLimiter::check`]).
+///
+/// An attempt whose answer alone was lost, with the connection, is sent
+/// again, and so counts twice ([`RedisCache`]).
+///
+/// `server` counts requests with one of its own too, once a limit on them
+/// is on, under `server:requests:<hex>` (ADR 0084): `serve` runs the script
+/// there as it starts, and stops when the server refuses it. A
+/// [`RememberingAttemptLimiter`] asks that one.
 #[derive(Debug, Clone)]
 pub struct RedisAttemptLimiter {
     server: RedisCache,
@@ -195,7 +258,8 @@ impl RedisAttemptLimiter {
     }
 
     /// The same, with keys that start with `prefix`: counts of their own on
-    /// a server that another one uses, such as each test's.
+    /// a server that another one uses, such as the requests' in `server`,
+    /// or each test's.
     pub fn with_prefix(server: RedisCache, prefix: impl Into<String>) -> Self {
         Self {
             server,
@@ -214,7 +278,9 @@ impl RedisAttemptLimiter {
     /// where a flow counts attempts, so that a server that refuses `EVAL`, a
     /// command that the script runs, or the counts' keys, as an ACL may,
     /// stops them there, rather than fails each sign-in, sign-up, request
-    /// for a link and request for a token later.
+    /// for a link and request for a token later. `serve` calls it for the
+    /// requests' counts too, `server:requests:<hex>`, once a limit on
+    /// requests is on, whoever keeps the accounts.
     /// A server that does not answer is no refusal. It writes no other key.
     ///
     /// A server stops a script at the first command that it refuses, and
@@ -264,32 +330,172 @@ impl RedisAttemptLimiter {
     }
 }
 
+/// What the attempt script answers: how long to wait, in milliseconds, or 0.
+fn answered(left: i64) -> Result<Attempt, AppError> {
+    match u64::try_from(left) {
+        Ok(0) => Ok(Attempt::Allowed),
+        Ok(left) => Ok(Attempt::Refused {
+            retry_after: wait(left),
+        }),
+        Err(_) => Err(AppError::internal(format!(
+            "the attempt script answered {left}, not a wait"
+        ))),
+    }
+}
+
 #[async_trait]
 impl AttemptLimiter for RedisAttemptLimiter {
     async fn attempt(
         &self,
-        _flow: AttemptFlow,
+        flow: AttemptFlow,
         limits: &[AttemptLimit],
     ) -> Result<Attempt, AppError> {
+        self.attempt_then(flow, limits, Box::new(|_| ())).await
+    }
+}
+
+/// What is to follow from what became of an attempt.
+type Then = Box<dyn FnOnce(Attempt) + Send>;
+
+/// An [`AttemptLimiter`] that [`RememberingAttemptLimiter`] can ask.
+#[async_trait]
+pub trait AttemptThen: AttemptLimiter {
+    /// Makes an [`attempt`](AttemptLimiter::attempt), and calls `then` with
+    /// what became of it, unless it fails: once it is counted, even when
+    /// whoever made it no longer waits.
+    ///
+    /// So one that waits for an answer has to do this itself. It is done
+    /// here for one that answers at once, as in memory: nobody leaves before.
+    async fn attempt_then(
+        &self,
+        flow: AttemptFlow,
+        limits: &[AttemptLimit],
+        then: Then,
+    ) -> Result<Attempt, AppError> {
+        let attempt = self.attempt(flow, limits).await?;
+        then(attempt);
+        Ok(attempt)
+    }
+}
+
+impl AttemptThen for InMemoryAttemptLimiter {}
+
+#[async_trait]
+impl AttemptThen for RedisAttemptLimiter {
+    async fn attempt_then(
+        &self,
+        _flow: AttemptFlow,
+        limits: &[AttemptLimit],
+        then: Then,
+    ) -> Result<Attempt, AppError> {
         if limits.is_empty() {
+            then(Attempt::Allowed);
             return Ok(Attempt::Allowed);
         }
-        let left: i64 = self.server.command(self.count(limits)).await?;
-        match u64::try_from(left) {
-            Ok(0) => Ok(Attempt::Allowed),
-            Ok(left) => Ok(Attempt::Refused {
-                retry_after: wait(left),
-            }),
-            Err(_) => Err(AppError::internal(format!(
-                "the attempt script answered {left}, not a wait"
-            ))),
+        let counted = |left: Result<i64, AppError>| {
+            let attempt = answered(left?)?;
+            then(attempt);
+            Ok(attempt)
+        };
+        self.server
+            .command_then(self.count(limits), counted)
+            .await?
+    }
+}
+
+/// [`AttemptLimiter`] that asks another, such as a [`RedisAttemptLimiter`],
+/// and remembers in this process's memory the keys that it refused. Until
+/// its window ends, such a key is refused here, and the other is not asked
+/// about it again.
+///
+/// So past its limit, a caller costs the other nothing more, however much
+/// it sends. For counts that anyone can add to as they like, such as those
+/// of requests: every key's attempts wait in one line for the connection to
+/// Redis, so enough of one caller's would hold up everyone else's, and one
+/// that got no answer in time would pause them all ([`RedisCache`]).
+///
+/// A caller that hangs up before each answer is remembered too
+/// ([`AttemptThen`]).
+///
+/// It remembers `most` keys at most, of 65 to 130 bytes each. When it holds
+/// that many, and more than half of their windows are still open, it
+/// forgets them all, and asks about each again. It does not remember a
+/// refusal against more than one limit, which does not say which of them is
+/// full. A key whose count the other loses stays refused here until its
+/// window would have ended.
+#[derive(Debug)]
+pub struct RememberingAttemptLimiter<L> {
+    limiter: L,
+    /// The keys that it refused, each as a window that has had its most
+    /// attempts.
+    full: Arc<Mutex<Windows>>,
+}
+
+impl<L: AttemptThen> RememberingAttemptLimiter<L> {
+    /// Asks `limiter`, and remembers `most` keys that it refused.
+    pub fn new(limiter: L, most: usize) -> Self {
+        let full = Windows {
+            most: Some(most),
+            ..Windows::default()
+        };
+        Self {
+            limiter,
+            full: Arc::new(Mutex::new(full)),
         }
+    }
+}
+
+#[async_trait]
+impl<L: AttemptThen> AttemptLimiter for RememberingAttemptLimiter<L> {
+    async fn attempt(
+        &self,
+        flow: AttemptFlow,
+        limits: &[AttemptLimit],
+    ) -> Result<Attempt, AppError> {
+        let &[limit] = limits else {
+            return self.limiter.attempt(flow, limits).await;
+        };
+        // Counted from before it asks, the window never ends later here than
+        // there.
+        let asked = {
+            let full = lock(&self.full);
+            let now = Instant::now();
+            if let Some(left) = full.left(&limit, now) {
+                return Ok(refused_for(left));
+            }
+            now
+        };
+        let full = Arc::clone(&self.full);
+        let remember = move |attempt| {
+            let Attempt::Refused { retry_after } = attempt else {
+                return;
+            };
+            let mut full = lock(&full);
+            // Those that it drops for want of room are asked about again.
+            let _ = full.prune(Instant::now());
+            full.open.insert(
+                limit.key,
+                Window {
+                    count: limit.limit.max.get(),
+                    ends: asked + Duration::from_millis(millis(retry_after)),
+                },
+            );
+        };
+        self.limiter
+            .attempt_then(flow, limits, Box::new(remember))
+            .await
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU32;
+    use std::{
+        num::NonZeroU32,
+        sync::{
+            LazyLock,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+    };
 
     use identity_domain::{AttemptKeys, Limit};
     use uuid::Uuid;
@@ -399,5 +605,195 @@ end }}
         let windows = limiter.windows.lock().unwrap();
         assert_eq!(windows.open.len(), 1);
         assert_eq!(windows.prune_at, 0, "the next scan waits for 1024 keys");
+    }
+
+    #[tokio::test]
+    async fn a_store_with_a_most_never_holds_more_and_starts_again_when_full_of_open_windows() {
+        let limiter = InMemoryAttemptLimiter::holding_at_most(100);
+        let keys = AttemptKeys::random();
+        let limit = |n: u128, window| AttemptLimit {
+            key: keys.principal(AttemptFlow::SignIn, Uuid::from_u128(n)),
+            limit: Limit {
+                max: NonZeroU32::MIN,
+                window,
+            },
+        };
+        let attempt = async |n, window| {
+            limiter
+                .attempt(AttemptFlow::SignIn, &[limit(n, window)])
+                .await
+                .unwrap()
+        };
+        let held = || limiter.windows.lock().unwrap().open.len();
+        let (brief, long) = (TimeDelta::milliseconds(1), TimeDelta::hours(1));
+
+        // Half of them open and half closed: the open ones stay.
+        for n in 0..50 {
+            attempt(n, long).await;
+        }
+        for n in 50..100 {
+            attempt(n, brief).await;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(attempt(100, long).await, Attempt::Allowed);
+        assert_eq!(held(), 51, "the closed windows made room");
+        assert!(matches!(attempt(0, long).await, Attempt::Refused { .. }));
+
+        // More than half of them open: they all go, and are counted anew.
+        for n in 101..150 {
+            attempt(n, long).await;
+        }
+        assert_eq!(held(), 100);
+        assert_eq!(attempt(0, long).await, Attempt::Allowed);
+        assert_eq!(held(), 1);
+        for n in 0..1000 {
+            attempt(n, long).await;
+            assert!(held() <= 100);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_with_a_most_starts_no_count_again_before_it_is_full() {
+        // The scans on the way there, at 1024 and 2048 keys, find them all
+        // open, and at the second, that is more than half of the most.
+        let most = 3 * Windows::MIN_PRUNE;
+        let limiter = InMemoryAttemptLimiter::holding_at_most(most);
+        let keys = AttemptKeys::random();
+        let attempt = async |n: usize| {
+            let limit = AttemptLimit {
+                key: keys.principal(AttemptFlow::SignIn, Uuid::from_u128(n as u128)),
+                limit: Limit {
+                    max: NonZeroU32::MIN,
+                    window: TimeDelta::hours(1),
+                },
+            };
+            limiter
+                .attempt(AttemptFlow::SignIn, &[limit])
+                .await
+                .unwrap()
+        };
+        let held = || limiter.windows.lock().unwrap().open.len();
+
+        for n in 0..most - 1 {
+            assert_eq!(attempt(n).await, Attempt::Allowed);
+        }
+        assert!(matches!(attempt(0).await, Attempt::Refused { .. }));
+        assert_eq!(attempt(most - 1).await, Attempt::Allowed);
+        assert_eq!(held(), most);
+
+        assert_eq!(attempt(0).await, Attempt::Allowed, "full, it starts again");
+        assert_eq!(held(), 1);
+    }
+
+    /// Counts in memory, unless it is down, and how often it is asked.
+    #[derive(Default)]
+    struct Asked {
+        counts: InMemoryAttemptLimiter,
+        down: AtomicBool,
+        times: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AttemptLimiter for Asked {
+        async fn attempt(
+            &self,
+            flow: AttemptFlow,
+            limits: &[AttemptLimit],
+        ) -> Result<Attempt, AppError> {
+            self.times.fetch_add(1, Ordering::Relaxed);
+            if self.down.load(Ordering::Relaxed) {
+                return Err(AppError::internal("down"));
+            }
+            self.counts.attempt(flow, limits).await
+        }
+    }
+
+    impl AttemptThen for Asked {}
+
+    /// `max` requests a minute for a caller of its own for each `n`.
+    fn a_minute(n: u128, max: u32) -> AttemptLimit {
+        static KEYS: LazyLock<AttemptKeys> = LazyLock::new(AttemptKeys::random);
+        AttemptLimit {
+            key: KEYS.requests_by("default", Uuid::from_u128(n)),
+            limit: Limit {
+                max: NonZeroU32::new(max).unwrap(),
+                window: TimeDelta::minutes(1),
+            },
+        }
+    }
+
+    /// What `limiter` answers a request against `limit`: whether it is
+    /// allowed, or nothing when it cannot be counted.
+    async fn allowed(limiter: &dyn AttemptLimiter, limit: AttemptLimit) -> Option<bool> {
+        match limiter.attempt(AttemptFlow::Request, &[limit]).await {
+            Ok(Attempt::Allowed) => Some(true),
+            Ok(Attempt::Refused { retry_after }) => {
+                assert!(retry_after > TimeDelta::zero() && retry_after <= limit.limit.window);
+                Some(false)
+            }
+            Err(_) => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_that_was_refused_is_not_asked_about_again() {
+        let limiter = RememberingAttemptLimiter::new(Asked::default(), 10);
+        let asked = || limiter.limiter.times.load(Ordering::Relaxed);
+        for _ in 0..3 {
+            assert_eq!(allowed(&limiter, a_minute(1, 3)).await, Some(true));
+        }
+
+        for _ in 0..100 {
+            assert_eq!(allowed(&limiter, a_minute(1, 3)).await, Some(false));
+        }
+        assert_eq!(asked(), 4, "three were allowed, and the first was refused");
+
+        // A caller within its limit is asked about, and so is a higher one.
+        assert_eq!(allowed(&limiter, a_minute(2, 3)).await, Some(true));
+        assert_eq!(allowed(&limiter, a_minute(1, 4)).await, Some(true));
+        assert_eq!(asked(), 6);
+
+        // It stays refused while the other fails.
+        limiter.limiter.down.store(true, Ordering::Relaxed);
+        assert_eq!(allowed(&limiter, a_minute(1, 3)).await, Some(false));
+        assert_eq!(allowed(&limiter, a_minute(2, 3)).await, None);
+    }
+
+    #[tokio::test]
+    async fn no_more_refused_keys_are_remembered_than_the_most() {
+        let limiter = RememberingAttemptLimiter::new(Asked::default(), 10);
+        for n in 0..100 {
+            assert_eq!(allowed(&limiter, a_minute(n, 1)).await, Some(true));
+            assert_eq!(allowed(&limiter, a_minute(n, 1)).await, Some(false));
+            assert!(lock(&limiter.full).open.len() <= 10);
+        }
+
+        for n in 0..100 {
+            assert_eq!(allowed(&limiter, a_minute(n, 1)).await, Some(false));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_ended_before_its_answer_came_is_not_remembered() {
+        /// Answers late that an attempt must wait for less than that took.
+        struct Late;
+
+        #[async_trait]
+        impl AttemptLimiter for Late {
+            async fn attempt(
+                &self,
+                _flow: AttemptFlow,
+                _limits: &[AttemptLimit],
+            ) -> Result<Attempt, AppError> {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(refused_for(Duration::from_millis(50)))
+            }
+        }
+        impl AttemptThen for Late {}
+        let limiter = RememberingAttemptLimiter::new(Late, 10);
+        assert_eq!(allowed(&limiter, a_minute(1, 1)).await, Some(false));
+
+        let full = lock(&limiter.full);
+        assert_eq!(full.left(&a_minute(1, 1), Instant::now()), None);
     }
 }
