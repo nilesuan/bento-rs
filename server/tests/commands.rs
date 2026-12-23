@@ -904,6 +904,58 @@ mod binary {
 
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn with_every_attempt_limit_off_serve_and_work_do_not_run_the_attempt_script() {
+        let database = Database::create(
+            "attempt_script_limits_off",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        // It runs the list's script, and refuses the attempts' keys, which
+        // nothing counts while every limit is off.
+        let cache =
+            FakeCache::refusing(Some("noeviction"), Some(NOPERM_KEYS), "identity:attempts:");
+        let port = free_port();
+        let mut env = vec![
+            JWT_SECRET,
+            ("APP_PORT", port.as_str()),
+            ("LOG_FORMAT", "json"),
+            ("IDENTITY_CACHE_URL", cache.url.as_str()),
+        ];
+        // `0` turns a limit off.
+        env.extend(
+            [
+                "AUTH_LIMIT_SIGN_IN_PER_ADDRESS",
+                "AUTH_LIMIT_SIGN_IN_PER_EMAIL",
+                "AUTH_LIMIT_SIGN_UP_PER_ADDRESS",
+                "AUTH_LIMIT_PASSWORD_RESET_PER_ADDRESS",
+                "AUTH_LIMIT_PASSWORD_RESET_PER_EMAIL",
+                "AUTH_LIMIT_VERIFICATION_PER_ADDRESS",
+                "AUTH_LIMIT_VERIFICATION_PER_USER",
+                "AUTH_LIMIT_TOKEN_PER_ADDRESS",
+            ]
+            .map(|name| (name, "0")),
+        );
+
+        runs_until_told_to_stop(
+            command(&["serve"], &database.url, dir.path(), &files, &env),
+            "listening",
+        );
+        runs_until_told_to_stop(
+            command(&["work"], &database.url, dir.path(), &files, &env),
+            "running background jobs",
+        );
+        // Each ran the list's script on its two kinds of key, and no other.
+        let names = cache.names();
+        assert_eq!(
+            names.iter().filter(|name| *name == "EVAL").count(),
+            4,
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
     fn behind_an_identity_provider_serve_and_work_do_not_run_the_attempt_script() {
         let database = Database::create(
             "attempt_script_provider",

@@ -98,7 +98,7 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | WARN | `the cache failed; …`, when a command gets no answer, until INFO `the cache answers again`; a command that the server refuses logs neither | `cache` (its variable), `error` | [cache.rs] |
 | WARN | `the identity module's cache server may evict keys when it runs out of memory, …`, once as `serve` and `work` start, when the server names a `maxmemory-policy` other than `noeviction` | `policy` | [modules.rs] |
 | WARN | `the eviction policy of the identity module's cache server could not be read: …`, once as `serve` and `work` start, when the server refuses `CONFIG`, as ElastiCache and MemoryDB do, or does not answer | none | [modules.rs] |
-| WARN | `the identity module's cache server did not answer as this process started, so whether it runs the script that counts attempts was not checked: …`, once as `serve` and `work` start, where this server keeps the accounts | `cache` (its variable), `error` | [attempts.rs] |
+| WARN | `the identity module's cache server did not answer as this process started, so whether it runs the script that counts attempts was not checked: …`, once as `serve` and `work` start, where this server keeps the accounts and a limit on attempts is on | `cache` (its variable), `error` | [attempts.rs] |
 | WARN | `the feature's rollout cannot be read, …` | `feature`, `error` | [flags.rs] |
 | INFO | `feature rollout set` | `feature`, `everyone`, `percent`, `users` (a count), `by` | [update_feature.rs] |
 | WARN | `slow statement: …` (sqlx, 1 second or more) | `summary`, `db.statement`, `elapsed_secs`, `slow_threshold` and others | sqlx defaults |

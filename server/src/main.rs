@@ -210,8 +210,11 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
                  access tokens: allow EVAL, and PTTL and SET on identity:revoked:*, to the user \
                  that its URL signs in as (docs/guides/run-the-image.md)",
             )?;
-        // Behind an identity provider, nothing counts attempts.
-        if matches!(config.auth, AuthConfig::Builtin(_)) {
+        // Behind an identity provider, nothing counts attempts, nor where
+        // every limit is off.
+        if let AuthConfig::Builtin(auth) = &config.auth
+            && auth.limits.counts_attempts()
+        {
             check_attempt_script(identity.cache_server.as_ref())
                 .await
                 .context(

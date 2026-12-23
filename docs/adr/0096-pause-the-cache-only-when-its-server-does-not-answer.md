@@ -24,6 +24,7 @@ A refusal is an answer: the server is up, and the command fails at once. Skippin
   - **On a refusal, they stop**, as for the list's script, with an error that names `IDENTITY_CACHE_URL` or `CACHE_URL`, never the URL, says what the server answered, and what to allow: `EVAL`, and `GET`, `INCR`, `PTTL` and `PEXPIRE` on `identity:attempts:*`. This answers #254's open question 1 as the code already answered it for the list's script, and as the issue proposed.
   - **On no answer, they warn and start**, as for the list's script. Signing in, signing up and asking for a link or a token fail while the server does not answer, as before.
   - **Behind an identity provider** (`AUTH_PROVIDER=oidc`), nothing counts attempts: those flows answer `identity.provider_managed`. So neither command runs the script there, and a server whose ACL allows only the list's commands still starts them, as ADR 0074 lets it.
+  - **With every limit off**, each `AUTH_LIMIT_*` count at `0`, which turns that limit off, nothing counts attempts either: no flow calls the limiter. So neither command runs the script there (`AttemptLimitsConfig::counts_attempts`).
   - **`work` runs it too**, though it counts no attempts: it shares the server, and the user that the URL signs in as, with `serve`, so a deployment finds a refused script at whichever starts first. The one-off commands run neither script, as before.
 
 ## Consequences
