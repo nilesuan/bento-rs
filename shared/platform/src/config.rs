@@ -143,6 +143,12 @@ pub struct HttpConfig {
     /// `null`, and the errors suggest nothing: clients read the schema from
     /// `server/schema.graphql`.
     pub graphql_introspection: bool,
+    /// Whether `GET /api/openapi.json` serves the REST API's OpenAPI
+    /// document (`APP_OPENAPI`, `false` by default; `.env.example` sets
+    /// `true`), as introspection serves GraphQL's schema. Off, it answers
+    /// 404, as a path no route has: clients read the document from
+    /// `server/openapi.json`.
+    pub openapi: bool,
     /// How many requests a caller may make to the API (`APP_RATE_LIMIT_*`):
     /// none of them by default, which leaves every route unlimited.
     pub request_limits: RequestLimitsConfig,
@@ -529,6 +535,38 @@ impl Default for AttemptLimitsConfig {
     }
 }
 
+impl AttemptLimitsConfig {
+    /// Whether any limit is on, so that some flow counts attempts on the
+    /// identity module's cache server. With every count at `0`, none does,
+    /// and nothing runs the script that counts them.
+    pub fn counts_attempts(&self) -> bool {
+        // Every field named, so that a new limit is counted here too.
+        let Self {
+            window: _,
+            sign_in_per_address,
+            sign_in_per_email,
+            sign_up_per_address,
+            password_reset_per_address,
+            password_reset_per_email,
+            verification_per_address,
+            verification_per_user,
+            token_per_address,
+        } = *self;
+        [
+            sign_in_per_address,
+            sign_in_per_email,
+            sign_up_per_address,
+            password_reset_per_address,
+            password_reset_per_email,
+            verification_per_address,
+            verification_per_user,
+            token_per_address,
+        ]
+        .into_iter()
+        .any(|count| count > 0)
+    }
+}
+
 /// The identity provider, and which claims of its tokens to read. Nothing
 /// here is secret: the provider's keys are public.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -854,6 +892,7 @@ impl Config {
                 cors_allowed_origins: env.origins("APP_CORS_ALLOWED_ORIGINS")?,
                 graphiql: env.parse_or("APP_GRAPHIQL", "false")?,
                 graphql_introspection: env.parse_or("APP_GRAPHQL_INTROSPECTION", "false")?,
+                openapi: env.parse_or("APP_OPENAPI", "false")?,
                 request_limits: env.request_limits()?,
             },
             database: DatabaseConfig {
@@ -1693,6 +1732,39 @@ mod tests {
     }
 
     #[test]
+    fn attempts_are_counted_while_any_limit_is_on() {
+        let off = AttemptLimitsConfig {
+            sign_in_per_address: 0,
+            sign_in_per_email: 0,
+            sign_up_per_address: 0,
+            password_reset_per_address: 0,
+            password_reset_per_email: 0,
+            verification_per_address: 0,
+            verification_per_user: 0,
+            token_per_address: 0,
+            ..AttemptLimitsConfig::default()
+        };
+        let one_on: [fn(&mut AttemptLimitsConfig); 8] = [
+            |limits| limits.sign_in_per_address = 1,
+            |limits| limits.sign_in_per_email = 1,
+            |limits| limits.sign_up_per_address = 1,
+            |limits| limits.password_reset_per_address = 1,
+            |limits| limits.password_reset_per_email = 1,
+            |limits| limits.verification_per_address = 1,
+            |limits| limits.verification_per_user = 1,
+            |limits| limits.token_per_address = 1,
+        ];
+
+        assert!(AttemptLimitsConfig::default().counts_attempts());
+        assert!(!off.counts_attempts());
+        for (on, set) in one_on.iter().enumerate() {
+            let mut limits = off;
+            set(&mut limits);
+            assert!(limits.counts_attempts(), "limit {on}");
+        }
+    }
+
+    #[test]
     fn attempt_limits_are_read_and_zero_turns_one_off() {
         let config = config(&[
             DATABASE,
@@ -1778,6 +1850,7 @@ mod tests {
         assert!(config.http.cors_allowed_origins.is_empty(), "CORS is off");
         assert!(!config.http.graphiql, "GraphiQL is off");
         assert!(!config.http.graphql_introspection, "introspection is off");
+        assert!(!config.http.openapi, "the OpenAPI document is off");
         assert_eq!(
             config.http.request_limits,
             RequestLimitsConfig {
@@ -3056,6 +3129,26 @@ mod tests {
             assert!(
                 refused.contains("APP_GRAPHIQL") && refused.contains("APP_GRAPHQL_INTROSPECTION"),
                 "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_openapi_document_is_off_unless_set_to_true() {
+        let read = |openapi: Option<&str>| {
+            let mut vars = vec![DATABASE, SECRET];
+            vars.extend(openapi.map(|value| ("APP_OPENAPI", value)));
+            config(&vars).expect("it is read").http.openapi
+        };
+
+        assert!(!read(None));
+        assert!(!read(Some("false")));
+        assert!(read(Some("true")));
+        for value in ["yes", "1", "on", "TRUE", " true", ""] {
+            let err = config_err(&[DATABASE, SECRET, ("APP_OPENAPI", value)]);
+            assert!(
+                matches!(&err, ConfigError::Invalid { name: "APP_OPENAPI", value: shown, .. } if shown == value),
+                "APP_OPENAPI={value:?}: {err}"
             );
         }
     }

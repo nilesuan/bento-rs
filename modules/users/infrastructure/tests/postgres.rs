@@ -1,7 +1,10 @@
 //! What only Postgres can show: its table of changes refuses to have a
-//! record edited or removed (ADR 0046), and a row that an earlier release
-//! wrote still loads. Ignored by default, like the contract's Postgres run.
+//! record edited or removed (ADR 0046), a row that an earlier release
+//! wrote still loads, and an internal error made of a constraint that a
+//! row broke logs no value of the row. Ignored by default, like the
+//! contract's Postgres run.
 
+use kernel::AppError;
 use sqlx::PgPool;
 use users_domain::{UserId, UserRepository};
 use users_infrastructure::PgUserRepository;
@@ -40,5 +43,36 @@ mod postgres {
             .expect("the user is found");
 
         assert_eq!(user.name().as_str(), "Ada Lovelace");
+    }
+
+    /// Postgres's detail quotes the row that broke a unique constraint, and
+    /// sqlx's `Debug` prints it: an internal error made of it, as an adapter
+    /// makes of what it does not expect, logs the constraint's name, never
+    /// the row's values (KI-18).
+    #[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn an_internal_error_names_the_constraint_a_row_broke_and_none_of_its_values(
+        pool: PgPool,
+    ) {
+        let insert = || {
+            sqlx::query(
+                "INSERT INTO users.users (id, email, name, created_at) \
+                 VALUES ($1, 'ada@example.com', 'Ada', now())",
+            )
+            .bind(Uuid::now_v7())
+            .execute(&pool)
+        };
+        insert().await.expect("the first row is stored");
+        let taken = insert().await.expect_err("the address is taken");
+        let source = format!("{taken:?}");
+        assert!(
+            source.contains("ada@example.com"),
+            "Postgres's detail quotes the row: {source}"
+        );
+
+        let details = format!("{:?}", AppError::internal(taken));
+
+        assert!(!details.contains("ada@example.com"), "{details}");
+        assert!(details.contains("users_email_key"), "{details}");
     }
 }

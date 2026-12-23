@@ -22,7 +22,7 @@ uuid.workspace = true
 kernel = { workspace = true, features = ["testing"] }
 platform = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 
 [lints]
 workspace = true

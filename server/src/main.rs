@@ -36,15 +36,15 @@ use notifications_infrastructure::{
     SmtpEmailSender,
 };
 use platform::{
-    config::{Config, FileStorage, JobQueueConfig, MailProvider, MailTransport},
+    config::{AuthConfig, Config, FileStorage, JobQueueConfig, MailProvider, MailTransport},
     database,
     resources::Resources,
     telemetry::{self, Service},
 };
 use server::{
     App, ClientIp, Health, Heartbeat, Modules, RequestLimits, Settings, Sweeper, Worker,
-    check_eviction_policy, deliver_notifications, migrations, module_names, notification_heartbeat,
-    request_limiter, route_limits,
+    check_attempt_script, check_eviction_policy, check_revocation_script, deliver_notifications,
+    migrations, module_names, notification_heartbeat, request_limiter, route_limits,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
@@ -105,7 +105,11 @@ impl Command {
     /// asks it about each access token it signed, and `work`, whose erasure
     /// of a deleted user puts the user on it. They ask the identity
     /// module's cache server, as they start, whether it may evict the
-    /// list's entries; the others send it no `CONFIG`.
+    /// list's entries, and run the list's script once, and, where this
+    /// server keeps the accounts and a limit on attempts is on
+    /// (`AttemptLimitsConfig::counts_attempts`), the script that counts
+    /// attempts once, to stop where the server refuses either; the others
+    /// send it no `CONFIG` and no `EVAL`.
     fn uses_revoked_tokens(&self) -> bool {
         matches!(self, Self::Serve | Self::Work)
     }
@@ -201,6 +205,27 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
     if command.uses_revoked_tokens() {
         let identity = resources.module("identity")?;
         check_eviction_policy(identity.cache_server.as_ref()).await;
+        check_revocation_script(identity.cache_server.as_ref())
+            .await
+            .context(
+                "the identity module's cache server must run the script that lists revoked \
+                 access tokens: allow EVAL, and PTTL and SET on identity:revoked:*, to the user \
+                 that its URL signs in as (docs/guides/run-the-image.md)",
+            )?;
+        // Behind an identity provider, nothing counts attempts, nor where
+        // every limit is off.
+        if let AuthConfig::Builtin(auth) = &config.auth
+            && auth.limits.counts_attempts()
+        {
+            check_attempt_script(identity.cache_server.as_ref())
+                .await
+                .context(
+                    "the identity module's cache server must run the script that counts \
+                     attempts: allow EVAL, and GET, INCR, PTTL and PEXPIRE on \
+                     identity:attempts:*, to the user that its URL signs in as \
+                     (docs/guides/run-the-image.md)",
+                )?;
+        }
     }
 
     match &command {
@@ -588,6 +613,7 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
         cors_allowed_origins,
         graphiql: config.http.graphiql,
         introspection: config.http.graphql_introspection,
+        openapi: config.http.openapi,
         request_limits,
     };
     let addr = config.http.addr();

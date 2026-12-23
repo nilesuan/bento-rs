@@ -37,7 +37,7 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 - Time comes from the injected `Clock`; never call `Timestamp::now()` in domain or application code. A time is a `kernel::Timestamp`, and a span of time a `kernel::TimeDelta`. At the edges, a DTO's time is a `web::DateTime`, and a `timestamptz` is bound and read as a `platform::database::PgTimestamp` ([ADR 0058](adr/0058-hold-times-in-the-kernels-own-types.md)).
 - Money is an integer number of cents (`i64`).
 - State changes are methods that enforce their rules and return a domain error when they don't hold (`Order::cancel`).
-- A change decided on what was read is saved only if the row still holds what was read, so that it never overwrites a change made since. The port's write takes what was read, and fails with `<module>.changed_concurrently` when it no longer holds; the use case then decides once more, from a new read. `CancelOrder` passes `OrderRepository::update` the status it read, so of two cancels at once, the second answers `orders.already_cancelled`.
+- A change decided on what was read is saved only if the row still holds what was read, so that it never overwrites a change made since. The port's write takes what was read, and fails with `<module>.changed_concurrently` when it no longer holds; the use case then decides once more, from a new read. `CancelOrder` passes `OrderRepository::update` the status it read, so of two cancels at once, the second answers `orders.already_cancelled`. When the client read what the change was decided on, as an admin who edits a rollout did, the change carries what the client read, as an opaque `expectedVersion` that an answer gave, and the use case does not decide again: it answers 409 `<module>.changed_concurrently`, and the client reads again and decides again ([ADR 0083](adr/0083-refuse-a-rollout-change-made-from-a-stale-read.md)).
 
 ## Authorization
 
@@ -108,14 +108,14 @@ Rows that pile up with use and stop being needed, such as tokens, sent messages 
 
 - Use `tracing` with structured fields: `tracing::info!(order_id = %id, "order placed")`. What it records goes to stdout, OpenTelemetry and Sentry, as the configuration says ([guide](guides/observability.md)). Never name a backend in code.
 - Time work worth seeing in a trace with a span: `#[tracing::instrument(skip_all, fields(order_id = %id))]`. Name it after what it does, and put ids in fields.
-- Internal errors are logged once, at the edge, by `shared/web`. Don't log and rethrow. Work outside a request, such as a worker's, logs its own at `ERROR`, with the error as a value, so that error trackers keep its type and causes: `tracing::error!(error = &err as &dyn std::error::Error, "…")`.
+- Internal errors are logged once, at the edge, by `shared/web`. Don't log and rethrow. Work outside a request, such as a worker's, logs its own at `ERROR`, with an internal error's cause, or the error itself, as the error value, so that error trackers keep its type, and the whole error in `details`, whose `Debug` holds each cause's message and never a cause's `Debug` (#206): `tracing::error!(error = err.source().unwrap_or(&err), details = ?err, "…")`.
 - Metrics use OpenTelemetry's API, in adapters and `server` only. Their attributes take few values, such as an outcome or a route: never an id, an email address or a path.
-- Never log secrets or personal data. Types that hold one write their own `Debug` that redacts it: `Endpoint` (each database and cache URL in `DatabaseConfig`), `BuiltinAuthConfig`, `SentryConfig`, `MailTransport`, `MailApiConfig`, `EmailApiSettings`, `Password`, `SecretToken`, `SignInInput`. So do the types that hold an email, whose body may carry a link that verifies an address or resets a password: `EmailMessage`, `QueueEmailInput`, `Email` and `OutgoingEmail` leave the body out. Wire types that carry a password or token do not derive `Debug` at all.
+- Never log secrets or personal data. Types that hold one write their own `Debug` that redacts it: `Endpoint` (each database and cache URL in `DatabaseConfig`), `BuiltinAuthConfig`, `SentryConfig`, `MailTransport`, `MailApiConfig`, `EmailApiSettings`, `Password`, `SecretToken`, `SignInInput`. So do the types that hold an email, whose body may carry a link that verifies an address or resets a password: `EmailMessage`, `QueueEmailInput`, `Email` and `OutgoingEmail` leave the body out. Wire types that carry a password or token do not derive `Debug` at all. `AppError`'s `Debug` holds each cause's message, never a cause's own `Debug`, which for a database error quotes the row's values: log the `AppError`, `?err`, never `?` of its cause ([KI-18](product/known-issues.md)).
 
 ## Dependencies
 
 - Every external crate is declared once, in `[workspace.dependencies]` of the root `Cargo.toml`, with a full version. Members write `name.workspace = true`.
-- Check the layer rules before adding one; frameworks stay out of the inner layers.
+- Check the layer rules before adding one; frameworks stay out of the inner layers, which use only the crates on `INNER_CRATES` ([the dependency rule](architecture.md#the-dependency-rule)).
 - Prefer few, well-maintained crates.
 
 ## Comments and documentation

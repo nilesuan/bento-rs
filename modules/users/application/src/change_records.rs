@@ -30,7 +30,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::{RegisterUserInput, UsersUseCases};
+    use crate::{RegisterUserInput, UsersUseCases, testing::Sessions};
 
     #[tokio::test]
     async fn the_audit_module_reads_the_users_that_were_deleted() {
@@ -39,6 +39,7 @@ mod tests {
             Arc::new(FakeAuthorizer::allow_all()),
             users.clone(),
             users,
+            Arc::new(Sessions::default()),
             Arc::new(FakeJobs::new()),
             Arc::new(SystemClock),
         );

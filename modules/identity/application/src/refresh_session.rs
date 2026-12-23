@@ -27,6 +27,10 @@ use crate::{
 ///
 /// A session ends with its account: once the user is deleted, their refresh
 /// tokens are refused, even before the erasure of their data deletes them.
+/// The new access token is issued as of when the refresh began, before it
+/// checked the account, so that one issued as the user is deleted expires
+/// before the entry that the deletion wrote, however long the refresh runs
+/// (ADR 0074).
 #[derive(Clone)]
 pub struct RefreshSession {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
@@ -106,17 +110,28 @@ impl RefreshSession {
             .find(token.user_id())
             .await?
             .is_some_and(|credential| credential.is_email_verified());
+        // Issued at `now`, read before the check of the account, however
+        // long the reads since have taken (ADR 0074).
         self.sessions
-            .issue(token.user_id(), token.session_id(), email_verified)
+            .issue(token.user_id(), token.session_id(), email_verified, now)
             .await
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use kernel::TimeDelta;
+    use std::{sync::Arc, time::Duration};
 
-    use crate::testing::Harness;
+    use async_trait::async_trait;
+    use identity_domain::{Credential, CredentialRepository};
+    use kernel::{AppError, TimeDelta, Timestamp};
+    use uuid::Uuid;
+
+    use super::RefreshSession;
+    use crate::{
+        IdentityPorts, MAX_ACCESS_TOKEN_TTL, SessionSettings,
+        testing::{DeletedWhileUnderWay, Harness},
+    };
 
     #[tokio::test]
     async fn rotates_the_refresh_token() {
@@ -155,6 +170,76 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.code(), "identity.invalid_refresh_token");
+    }
+
+    /// Credentials that are read only once the user has been deleted, by a
+    /// refresh that was past its check of the account, and that then takes
+    /// long.
+    struct CredentialsReadAfterDeletion(Arc<dyn CredentialRepository>, Arc<DeletedWhileUnderWay>);
+
+    #[async_trait]
+    impl CredentialRepository for CredentialsReadAfterDeletion {
+        async fn find(&self, user_id: Uuid) -> Result<Option<Credential>, AppError> {
+            self.1.delete(user_id).await?;
+            self.0.find(user_id).await
+        }
+
+        async fn verify_email(&self, user_id: Uuid, at: Timestamp) -> Result<(), AppError> {
+            self.0.verify_email(user_id, at).await
+        }
+
+        async fn insert(&self, credential: &Credential) -> Result<bool, AppError> {
+            self.0.insert(credential).await
+        }
+
+        async fn delete(&self, user_id: Uuid) -> Result<(), AppError> {
+            self.0.delete(user_id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_refreshed_as_its_user_is_deleted_expires_before_their_entry_however_long_the_refresh_runs()
+     {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await;
+        // The instance that deletes her lets a request run 30 seconds, the
+        // default. The one that refreshes lets it run ten minutes, and the
+        // refresh takes them, once it has found her account.
+        let deletion = Arc::new(DeletedWhileUnderWay::new(
+            &harness,
+            Duration::from_secs(30),
+            TimeDelta::minutes(10),
+        ));
+        let ports = harness.ports();
+        let refresh = RefreshSession::new(
+            &IdentityPorts {
+                credentials: Arc::new(CredentialsReadAfterDeletion(
+                    ports.credentials.clone(),
+                    deletion.clone(),
+                )),
+                clock: deletion.clock.clone(),
+                ..ports.clone()
+            },
+            SessionSettings {
+                access_token_ttl: MAX_ACCESS_TOKEN_TTL,
+                ..SessionSettings::default()
+            },
+        );
+
+        let late = refresh.execute(&ada.refresh_token).await.unwrap();
+
+        assert!(!harness.works(&late.access_token).await, "refused at once");
+        let expires = ports
+            .access_tokens
+            .read(&late.access_token)
+            .expect("a token the server signed")
+            .expires_at;
+        let listed_until = deletion.listed_until(&harness);
+        assert!(
+            listed_until >= expires + TimeDelta::minutes(1),
+            "her entry alone refuses the token until it has expired, with a minute for \
+             clocks: listed until {listed_until}, the token expires at {expires}"
+        );
     }
 
     #[tokio::test]

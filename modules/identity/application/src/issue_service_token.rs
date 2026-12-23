@@ -47,6 +47,8 @@ impl IssueServiceToken {
 
     /// `actor` is whoever is calling, with or without a token: only its
     /// address counts.
+    // authorization: the token endpoint, identity's flow that proves who the
+    // caller is by a client secret, which no policy governs (ADR 0033).
     pub async fn execute(
         &self,
         actor: &Actor,

@@ -12,8 +12,14 @@
 //! than a panic. With a cache server for the identity module, `serve` and
 //! `work`, which use its list of revoked tokens, warn once as they start
 //! when the server may evict keys, or does not say whether it does, as
-//! ElastiCache and MemoryDB, which refuse `CONFIG`, do not; the other
-//! commands do not ask it. GraphiQL without introspection stops `serve`,
+//! ElastiCache and MemoryDB, which refuse `CONFIG`, do not, and stop when
+//! it refuses the list's script, as a server whose ACL does not let its
+//! user run scripts does, or the script that counts attempts, as one whose
+//! ACL does not let its user reach the counts' keys does, naming the
+//! variable and never its password. Behind an identity provider, which
+//! keeps the accounts, or with every `AUTH_LIMIT_*` count at 0, nothing
+//! counts attempts, and they do not run that script; the other commands neither ask it nor run either script, and
+//! still run where it refuses both. GraphiQL without introspection stops `serve`,
 //! the one command that serves GraphQL, before it reaches anything, while
 //! `migrate` still runs. A window of the limits on requests out of range
 //! stops `serve` before its workers start. Processes that migrate a database at once take turns: three
@@ -632,17 +638,36 @@ mod binary {
     }
 
     /// A cache server on this machine, for the identity module
-    /// (`IDENTITY_CACHE_URL`). It answers `PING`; `CONFIG` with its
-    /// `maxmemory-policy`, or, without one, with an error, as ElastiCache and
-    /// MemoryDB do; and anything else with an error, which the client ignores
-    /// as it connects. It keeps the name of each command it is sent.
+    /// (`IDENTITY_CACHE_URL`). It answers `PING`, and `AUTH` whatever the
+    /// password; `CONFIG` with its `maxmemory-policy`, or, without one, with
+    /// an error, as ElastiCache and MemoryDB do; `EVAL` as a script that
+    /// returns 1 does, or with the error it is given, for every script or
+    /// for those whose first key starts as it is told; and anything else
+    /// with an error, which the client ignores as it connects. It keeps the
+    /// name of each command it is sent.
     struct FakeCache {
         url: String,
         names: Arc<Mutex<Vec<String>>>,
     }
 
     impl FakeCache {
+        /// One that runs scripts.
         fn new(policy: Option<&'static str>) -> Self {
+            Self::answering(policy, None)
+        }
+
+        /// One that answers `EVAL` with `refusal`, an error.
+        fn answering(policy: Option<&'static str>, refusal: Option<&'static str>) -> Self {
+            Self::refusing(policy, refusal, "")
+        }
+
+        /// One that answers `EVAL` with `refusal`, an error, where the
+        /// script's first key starts with `keys`, and runs the others.
+        fn refusing(
+            policy: Option<&'static str>,
+            refusal: Option<&'static str>,
+            keys: &'static str,
+        ) -> Self {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
             let address = listener.local_addr().expect("a bound address");
             let url = format!("redis://{address}");
@@ -651,7 +676,7 @@ mod binary {
             thread::spawn(move || {
                 for client in listener.incoming().map_while(Result::ok) {
                     let kept = Arc::clone(&kept);
-                    thread::spawn(move || answer(client, policy, &kept));
+                    thread::spawn(move || answer(client, policy, refusal, keys, &kept));
                 }
             });
             Self { url, names }
@@ -664,18 +689,34 @@ mod binary {
     }
 
     /// Answers `client`, for a [`FakeCache`], until it goes.
-    fn answer(client: TcpStream, policy: Option<&str>, names: &Mutex<Vec<String>>) {
+    fn answer(
+        client: TcpStream,
+        policy: Option<&str>,
+        refusal: Option<&str>,
+        keys: &str,
+        names: &Mutex<Vec<String>>,
+    ) {
         let _ = client.set_nodelay(true);
         let Ok(mut replies) = client.try_clone() else {
             return;
         };
         let mut commands = BufReader::new(client);
-        while let Some(name) = next_command(&mut commands) {
-            let reply = match (name.as_str(), policy) {
-                ("PING", _) => "+PONG\r\n".to_owned(),
-                ("CONFIG", Some(policy)) => {
+        while let Some((name, arguments)) = next_command(&mut commands) {
+            // `EVAL <script> <number of keys> <first key> …`.
+            let refusal = refusal.filter(|_| {
+                keys.is_empty()
+                    || arguments
+                        .get(2)
+                        .is_some_and(|first_key| first_key.starts_with(keys))
+            });
+            let reply = match (name.as_str(), policy, refusal) {
+                ("PING", _, _) => "+PONG\r\n".to_owned(),
+                ("AUTH", _, _) => "+OK\r\n".to_owned(),
+                ("CONFIG", Some(policy), _) => {
                     format!("*2\r\n{}{}", bulk("maxmemory-policy"), bulk(policy))
                 }
+                ("EVAL", _, None) => ":1\r\n".to_owned(),
+                ("EVAL", _, Some(refusal)) => format!("-{refusal}\r\n"),
                 _ => format!("-ERR unknown command '{name}'\r\n"),
             };
             names.lock().expect("the names").push(name);
@@ -685,14 +726,16 @@ mod binary {
         }
     }
 
-    /// The name of the next command on `client`, an array of bulk strings,
-    /// in capitals; `None` once the client has gone.
-    fn next_command(client: &mut BufReader<TcpStream>) -> Option<String> {
+    /// The next command on `client`, an array of bulk strings: its name, in
+    /// capitals, and its arguments; `None` once the client has gone.
+    fn next_command(client: &mut BufReader<TcpStream>) -> Option<(String, Vec<String>)> {
         let count: usize = next_line(client)?.strip_prefix('*')?.parse().ok()?;
-        let arguments = (0..count)
+        let mut arguments = (0..count)
             .map(|_| next_bulk(client))
-            .collect::<Option<Vec<_>>>()?;
-        arguments.first().map(|name| name.to_ascii_uppercase())
+            .collect::<Option<Vec<_>>>()?
+            .into_iter();
+        let name = arguments.next()?.to_ascii_uppercase();
+        Some((name, arguments.collect()))
     }
 
     /// The next line on `client`, without its end; `None` once it has gone.
@@ -726,6 +769,15 @@ mod binary {
     /// The WARN that they log where it may evict keys.
     const EVICTS: &str =
         "the identity module's cache server may evict keys when it runs out of memory";
+
+    /// What a server whose ACL does not let its user run scripts answers
+    /// `EVAL` with.
+    const NOPERM: &str = "NOPERM User bento has no permissions to run the 'eval' command";
+
+    /// What it answers `EVAL` with where its ACL does not let its user
+    /// reach the script's keys.
+    const NOPERM_KEYS: &str =
+        "NOPERM this user has no permissions to access one of the keys used as arguments";
 
     /// How many of `lines`, logged as JSON, are WARNs that hold `message`.
     fn warnings(lines: &[String], message: &str) -> usize {
@@ -797,14 +849,214 @@ mod binary {
 
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
-    fn the_other_commands_do_not_ask_the_identity_cache_server_how_it_evicts() {
+    fn serve_and_work_stop_where_the_identity_cache_server_refuses_the_revocation_script() {
+        let database = Database::create(
+            "revocation_script",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let cache = FakeCache::answering(Some("noeviction"), Some(NOPERM));
+        // With a password, which neither may print.
+        let url = cache.url.replace("redis://", "redis://bento:hunter2@");
+        let port = free_port();
+        let env = [
+            JWT_SECRET,
+            ("APP_PORT", port.as_str()),
+            ("LOG_FORMAT", "json"),
+            ("IDENTITY_CACHE_URL", url.as_str()),
+        ];
+        for args in ["serve", "work"] {
+            let log = dir.path().join(format!("{args}.log"));
+            let (started, stderr) = ended(
+                command(&[args], &database.url, dir.path(), &files, &env)
+                    .stdout(fs::File::create(&log).expect("a log file"))
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("the binary runs"),
+            );
+            let logged = fs::read_to_string(&log).expect("its log");
+            assert!(!started, "{args} started: {logged}");
+            // The variable, and what the server said.
+            assert!(
+                stderr.contains("IDENTITY_CACHE_URL")
+                    && stderr.contains("no permissions to run the 'eval' command"),
+                "{args}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("hunter2") && !logged.contains("hunter2"),
+                "{args}: {stderr} {logged}"
+            );
+        }
+        let names = cache.names();
+        assert_eq!(
+            names.iter().filter(|name| *name == "EVAL").count(),
+            2,
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn serve_and_work_stop_where_the_identity_cache_server_refuses_the_attempt_script() {
+        let database = Database::create(
+            "attempt_script",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        // It runs the list's script, and refuses the attempts' keys, as an
+        // ACL that gives them fewer commands than the list's keys does.
+        let cache =
+            FakeCache::refusing(Some("noeviction"), Some(NOPERM_KEYS), "identity:attempts:");
+        // With a password, which neither may print.
+        let url = cache.url.replace("redis://", "redis://bento:hunter2@");
+        let port = free_port();
+        let env = [
+            JWT_SECRET,
+            ("APP_PORT", port.as_str()),
+            ("LOG_FORMAT", "json"),
+            ("IDENTITY_CACHE_URL", url.as_str()),
+        ];
+        for args in ["serve", "work"] {
+            let log = dir.path().join(format!("{args}.log"));
+            let (started, stderr) = ended(
+                command(&[args], &database.url, dir.path(), &files, &env)
+                    .stdout(fs::File::create(&log).expect("a log file"))
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("the binary runs"),
+            );
+            let logged = fs::read_to_string(&log).expect("its log");
+            assert!(!started, "{args} started: {logged}");
+            // The variable, the script, and what the server said.
+            assert!(
+                stderr.contains("IDENTITY_CACHE_URL")
+                    && stderr.contains("the script that counts attempts")
+                    && stderr.contains("no permissions to access one of the keys"),
+                "{args}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("hunter2") && !logged.contains("hunter2"),
+                "{args}: {stderr} {logged}"
+            );
+        }
+        // Each ran the list's script on its two kinds of key, then the
+        // attempts' once.
+        let names = cache.names();
+        assert_eq!(
+            names.iter().filter(|name| *name == "EVAL").count(),
+            6,
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn with_every_attempt_limit_off_serve_and_work_do_not_run_the_attempt_script() {
+        let database = Database::create(
+            "attempt_script_limits_off",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        // It runs the list's script, and refuses the attempts' keys, which
+        // nothing counts while every limit is off.
+        let cache =
+            FakeCache::refusing(Some("noeviction"), Some(NOPERM_KEYS), "identity:attempts:");
+        let port = free_port();
+        let mut env = vec![
+            JWT_SECRET,
+            ("APP_PORT", port.as_str()),
+            ("LOG_FORMAT", "json"),
+            ("IDENTITY_CACHE_URL", cache.url.as_str()),
+        ];
+        // `0` turns a limit off.
+        env.extend(
+            [
+                "AUTH_LIMIT_SIGN_IN_PER_ADDRESS",
+                "AUTH_LIMIT_SIGN_IN_PER_EMAIL",
+                "AUTH_LIMIT_SIGN_UP_PER_ADDRESS",
+                "AUTH_LIMIT_PASSWORD_RESET_PER_ADDRESS",
+                "AUTH_LIMIT_PASSWORD_RESET_PER_EMAIL",
+                "AUTH_LIMIT_VERIFICATION_PER_ADDRESS",
+                "AUTH_LIMIT_VERIFICATION_PER_USER",
+                "AUTH_LIMIT_TOKEN_PER_ADDRESS",
+            ]
+            .map(|name| (name, "0")),
+        );
+
+        runs_until_told_to_stop(
+            command(&["serve"], &database.url, dir.path(), &files, &env),
+            "listening",
+        );
+        runs_until_told_to_stop(
+            command(&["work"], &database.url, dir.path(), &files, &env),
+            "running background jobs",
+        );
+        // Each ran the list's script on its two kinds of key, and no other.
+        let names = cache.names();
+        assert_eq!(
+            names.iter().filter(|name| *name == "EVAL").count(),
+            4,
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn behind_an_identity_provider_serve_and_work_do_not_run_the_attempt_script() {
+        let database = Database::create(
+            "attempt_script_provider",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        // It runs the list's script, and refuses the attempts' keys, which
+        // nothing counts where a provider keeps the accounts.
+        let cache =
+            FakeCache::refusing(Some("noeviction"), Some(NOPERM_KEYS), "identity:attempts:");
+        let down = Down::new();
+        let port = free_port();
+        let mut env = vec![
+            ("LOG_FORMAT", "json"),
+            ("APP_PORT", port.as_str()),
+            ("IDENTITY_CACHE_URL", cache.url.as_str()),
+        ];
+        env.extend(down.provider());
+
+        // Past the cache server's checks, to the provider, which is down.
+        let (started, stderr) =
+            run_to_the_end(command(&["serve"], &database.url, dir.path(), &files, &env));
+        assert!(!started, "serve started");
+        assert!(
+            stderr.contains("setting up the identity provider"),
+            "{stderr}"
+        );
+        runs_until_told_to_stop(
+            command(&["work"], &database.url, dir.path(), &files, &env),
+            "running background jobs",
+        );
+        // Each ran the list's script on its two kinds of key, and no other.
+        let names = cache.names();
+        assert_eq!(
+            names.iter().filter(|name| *name == "EVAL").count(),
+            4,
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn the_other_commands_neither_ask_the_identity_cache_server_how_it_evicts_nor_run_its_script() {
         let database = Database::create(
             "eviction_one_off",
             &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
         );
         let dir = tempfile::tempdir().expect("a directory");
         let files = dir.path().join("files");
-        let cache = FakeCache::new(None);
+        // It refuses both, and they still run.
+        let cache = FakeCache::answering(None, Some(NOPERM));
         let env = [
             JWT_SECRET,
             ("LOG_FORMAT", "json"),
@@ -839,7 +1091,10 @@ mod binary {
             assert_eq!(found, (0, 0), "{lines:#?}");
         }
         let names = cache.names();
-        assert!(names.iter().all(|name| name != "CONFIG"), "{names:?}");
+        assert!(
+            names.iter().all(|name| name != "CONFIG" && name != "EVAL"),
+            "{names:?}"
+        );
     }
 
     /// The number that `sql` reads in `database`.

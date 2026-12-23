@@ -39,3 +39,16 @@ pub trait ChangeLog: Send + Sync {
         page: PageRequest,
     ) -> Result<Page<Change>, AppError>;
 }
+
+/// Ends the sessions of a user whom the users module deletes.
+///
+/// Users states what it needs in its own terms; it does not depend on the
+/// module that signs users in. In the server, the identity module answers,
+/// through a bridge (`server/src/bridges/users.rs`).
+#[async_trait]
+pub trait UserSessions: Send + Sync {
+    /// Ends every session of the user: each access token they hold is
+    /// refused from now on, until it would have expired. Fails when they
+    /// cannot be ended. Ending them again does no harm.
+    async fn end_all(&self, id: UserId) -> Result<(), AppError>;
+}

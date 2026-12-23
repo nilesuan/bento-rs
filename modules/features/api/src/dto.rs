@@ -1,13 +1,15 @@
 //! The wire types, shared by REST and GraphQL so the two APIs stay identical.
 
 use async_graphql::{InputObject, SimpleObject};
-use features_application::{FeatureView, RolloutView, UpdateFeatureInput};
+use features_application::{FeatureView, RolloutVersion, RolloutView, UpdateFeatureInput};
+use kernel::AppError;
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 use uuid::Uuid;
 use web::DateTime;
 
 /// A feature that is being released, and who it is on for.
-#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Feature")]
 pub struct FeatureDto {
@@ -21,11 +23,18 @@ pub struct FeatureDto {
     /// Who set it: a user's or a service account's id. Null if no one has,
     /// or if the system did.
     pub updated_by: Option<Uuid>,
+    /// The version of its rollout. Send it back unchanged, as
+    /// `expectedVersion`, with a change decided on this answer, so that the
+    /// change is refused if the rollout changed since. Opaque: never read
+    /// or build one. Null if its rollout was never set: a change decided on
+    /// this answer then has none to send, and replaces whatever is set by
+    /// the time it is saved.
+    pub version: Option<String>,
 }
 
 /// Who a feature is on for: anyone that one of these includes. All empty
 /// means no one, which is where every feature starts.
-#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Rollout")]
 pub struct RolloutDto {
@@ -44,7 +53,11 @@ pub struct RolloutDto {
 ///
 /// Unknown fields are refused: since this replaces the whole rollout, a
 /// misspelt `everyone` would otherwise turn the feature off.
-#[derive(Debug, Clone, Default, Deserialize, InputObject)]
+///
+/// With `expectedVersion`, the change is saved only while the rollout is
+/// still at that version, so that it undoes no change made since
+/// (ADR 0083).
+#[derive(Debug, Clone, Default, Deserialize, InputObject, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[graphql(name = "RolloutInput")]
 pub struct RolloutRequest {
@@ -60,6 +73,14 @@ pub struct RolloutRequest {
     #[serde(default)]
     #[graphql(default)]
     pub users: Vec<Uuid>,
+    /// The `version` of the feature that this change was decided on, as an
+    /// answer gave it. The change is then saved only while the rollout is
+    /// still at that version. Once anyone has changed it since, an admin or
+    /// the erasure of a deleted user, it is refused with
+    /// `features.changed_concurrently` (409; `CONFLICT` over GraphQL), and
+    /// nothing changes: read the feature again, and decide again. Left
+    /// out or null, the change replaces the rollout, whatever it is now.
+    pub expected_version: Option<String>,
 }
 
 impl From<FeatureView> for FeatureDto {
@@ -70,6 +91,9 @@ impl From<FeatureView> for FeatureDto {
             rollout: feature.rollout.into(),
             updated_at: feature.updated_at.map(Into::into),
             updated_by: feature.updated_by,
+            version: feature
+                .updated_at
+                .map(|at| RolloutVersion::of(at).to_string()),
         }
     }
 }
@@ -84,12 +108,23 @@ impl From<RolloutView> for RolloutDto {
     }
 }
 
-impl From<RolloutRequest> for UpdateFeatureInput {
-    fn from(request: RolloutRequest) -> Self {
-        Self {
+/// Fails with `features.invalid_version` (422) when `expectedVersion` is
+/// not written as an answer writes a version.
+impl TryFrom<RolloutRequest> for UpdateFeatureInput {
+    type Error = AppError;
+
+    fn try_from(request: RolloutRequest) -> Result<Self, AppError> {
+        let expected_updated_at = request
+            .expected_version
+            .as_deref()
+            .map(RolloutVersion::parse)
+            .transpose()?
+            .map(RolloutVersion::updated_at);
+        Ok(Self {
             everyone: request.everyone,
             percent: request.percent,
             users: request.users,
-        }
+            expected_updated_at,
+        })
     }
 }

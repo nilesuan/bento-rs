@@ -19,6 +19,7 @@ mod graphql;
 mod http;
 mod identity;
 mod jobs;
+mod openapi;
 mod provider;
 mod rate_limits;
 mod rest;

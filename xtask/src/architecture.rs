@@ -12,14 +12,15 @@
 //! | `xtask`                        | repository tooling        |
 //!
 //! The role decides which workspace crates it may depend on
-//! ([`may_depend_on`]) and whether it must stay free of frameworks
-//! ([`FRAMEWORK_CRATES`]). Dev-dependencies are held to one rule only: a
-//! module never depends on another module, not even in its tests. Within its
-//! own module, a test may use any adapter. docs/architecture.md explains the
-//! reasons.
+//! ([`may_depend_on`]) and, for an inner layer, which other crates it may
+//! use: only those on [`INNER_CRATES`], which do no I/O and bring no
+//! framework ([`refusal`], ADR 0082). Dev-dependencies are held to one rule
+//! only: a module never depends on another module, not even in its tests.
+//! Within its own module, a test may use any adapter. docs/architecture.md
+//! explains the reasons.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt, fs,
     path::{Path, PathBuf},
 };
@@ -195,40 +196,193 @@ fn rule(role: &Role) -> &'static str {
     }
 }
 
-/// Crates that bring I/O or a framework. Inner layers (kernel, contracts,
-/// domain, application) must not depend on them. If one of these turns out
-/// to be needed in an inner layer, that is an architecture decision: write
-/// an ADR (docs/adr/) before changing this list.
+/// The crates outside the workspace that an inner layer (kernel, contracts,
+/// domain, application) may use, in its code or its build script, each
+/// with what the inner layers use it for. Every other crate is refused
+/// there (ADR 0082), so a crate that nobody thought of fails rather than
+/// passes.
+///
+/// Each one does no I/O and brings no framework, itself or through the
+/// crates it brings: the check reads direct dependencies only, so listing
+/// a crate vouches for what it brings. A crate that meets that condition
+/// joins the list in the pull request that needs it; one on
+/// [`FRAMEWORK_CRATES`] never does. getrandom and uuid read the operating
+/// system's generator and clock, which reaches no service and needs no
+/// setting or runtime: the domains make UUIDv7 IDs (ADR 0028), which read
+/// both, and uuid's `v7` brings getrandom anyway.
+pub const INNER_CRATES: &[(&str, &str)] = &[
+    (
+        "async-trait",
+        "ports are `#[async_trait]` traits, used as `Arc<dyn Port>` (ADR 0002)",
+    ),
+    (
+        "base64",
+        "writes bytes as text: page cursors and secret tokens",
+    ),
+    (
+        "getrandom",
+        "secret tokens' bytes, from the generator that uuid's `v7` reads anyway",
+    ),
+    ("hmac", "keyed hashes: identity's attempt keys"),
+    (
+        "serde",
+        "derives how plain data is written and read, with no format of its own",
+    ),
+    (
+        "serde_json",
+        "JSON values in memory: policy documents and job payloads",
+    ),
+    (
+        "sha2",
+        "SHA-256: tokens' hashes, rollouts' shares and built-ins' derived IDs",
+    ),
+    (
+        "thiserror",
+        "derives the domain errors' `Error` and `Display`",
+    ),
+    (
+        "time",
+        "dates and times, which the kernel's `Timestamp` and `TimeDelta` wrap (ADR 0058)",
+    ),
+    (
+        "tracing",
+        "events and spans, which only `platform::telemetry` sends anywhere (ADR 0017)",
+    ),
+    (
+        "uuid",
+        "IDs: UUIDv7, from the clock and the system's generator (ADR 0028)",
+    ),
+    (
+        "vstd",
+        "Verus's library: the contracts and proofs that `cargo xtask prove` checks, in kernel \
+         and the domains alone (ADR 0091)",
+    ),
+];
+
+/// Crates that bring I/O or a framework. An inner layer is refused every
+/// crate that [`INNER_CRATES`] does not list; one of these is refused with
+/// a message that says it brings I/O or a framework, and never joins
+/// `INNER_CRATES`. If one turns out to be needed in an inner layer, that is
+/// an architecture decision: write an ADR (docs/adr/) first.
 ///
 /// Telemetry's crates are among them: inner layers record what happens
 /// with `tracing` alone, and only `platform::telemetry` decides where it
-/// goes (ADR 0017).
+/// goes (ADR 0017). So are utoipa's: only `web`, the `api` crates and
+/// `server` describe the REST API (ADR 0078).
 pub const FRAMEWORK_CRATES: &[&str] = &[
     "actix-web",
     "async-graphql",
     "async-graphql-axum",
+    "async-graphql-value",
     "aws-config",
+    "aws-sdk-sesv2",
     "aws-sdk-sqs",
     "axum",
     "axum-core",
     "diesel",
+    "dotenvy",
+    "http-body-util",
     "hyper",
     "lapin",
     "lettre",
+    "object_store",
     "opentelemetry",
     "opentelemetry-appender-tracing",
     "opentelemetry-otlp",
     "opentelemetry_sdk",
+    "redis",
     "reqwest",
+    "rustls",
     "sea-orm",
     "sentry",
     "sqlx",
+    "tempfile",
     "tokio",
     "tonic",
     "tower",
     "tower-http",
     "tracing-opentelemetry",
+    "tracing-subscriber",
+    "utoipa",
+    "utoipa-axum",
 ];
+
+/// What a dependency is for, as `cargo metadata` says: the crate's own
+/// code, its build script, or its tests, benchmarks and examples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DependencyKind {
+    Normal,
+    Build,
+    Dev,
+}
+
+impl DependencyKind {
+    /// The kind that `cargo metadata` names: none for a normal dependency.
+    /// A kind it does not know yet counts as normal, so it is checked.
+    fn from_metadata(kind: Option<&str>) -> Self {
+        match kind {
+            Some("dev") => Self::Dev,
+            Some("build") => Self::Build,
+            _ => Self::Normal,
+        }
+    }
+}
+
+/// Why an inner layer may not use a crate from outside the workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// It is on [`FRAMEWORK_CRATES`]: it brings I/O or a framework.
+    Framework,
+    /// It is on neither list: nobody has vouched that it brings neither.
+    Unlisted,
+}
+
+/// Why a crate with role `role` may not use `name`, a crate from outside
+/// the workspace, as a dependency of `kind`, if it may not. This function
+/// is rule 2: an inner layer uses, in its code and its build script, only
+/// the crates on [`INNER_CRATES`]. Its tests, and the outer layers, may use
+/// any crate.
+fn refusal(role: &Role, name: &str, kind: DependencyKind) -> Option<Refusal> {
+    if kind == DependencyKind::Dev || !role.is_inner() {
+        None
+    } else if FRAMEWORK_CRATES.contains(&name) {
+        Some(Refusal::Framework)
+    } else if INNER_CRATES.iter().any(|(listed, _)| *listed == name) {
+        None
+    } else {
+        Some(Refusal::Unlisted)
+    }
+}
+
+/// What is wrong with the crate `from_name` using `to_name`, a crate from
+/// outside the workspace, as a dependency of `kind`, if anything.
+fn external_violation(
+    from_name: &str,
+    from: &Role,
+    to_name: &str,
+    kind: DependencyKind,
+) -> Option<String> {
+    let section = match kind {
+        DependencyKind::Build => " (in [build-dependencies])",
+        DependencyKind::Normal | DependencyKind::Dev => "",
+    };
+    refusal(from, to_name, kind).map(|refusal| match refusal {
+        Refusal::Framework => format!(
+            "{from_name} ({from}) depends on {to_name}{section}, which brings I/O or a framework \
+             into an inner layer. Define a trait (a port) in the domain and implement it in the \
+             module's infrastructure or api crate instead."
+        ),
+        Refusal::Unlisted => format!(
+            "{from_name} ({from}) depends on {to_name}{section}, which is not on INNER_CRATES: an \
+             inner layer uses only the crates listed there, each known to do no I/O and to bring \
+             no framework (ADR 0082). If {to_name} does neither, itself or through the crates it \
+             brings, add it to INNER_CRATES in xtask/src/architecture.rs, with what the inner \
+             layers use it for, in the pull request that needs it: (\"{to_name}\", \"<what \
+             for>\"). If it does, define a trait (a port) in the domain and implement it in the \
+             module's infrastructure or api crate instead."
+        ),
+    })
+}
 
 /// Checks the workspace at `root`. Returns one message per broken rule; each
 /// says what is wrong and how to fix it.
@@ -256,40 +410,44 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
         }
     }
 
+    let members: HashSet<&str> = metadata
+        .packages
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
     for package in &metadata.packages {
         let Some(role) = roles.get(package.name.as_str()) else {
             continue;
         };
         for dependency in &package.dependencies {
-            let dev = dependency.kind.as_deref() == Some("dev");
+            let kind = DependencyKind::from_metadata(dependency.kind.as_deref());
             match roles.get(dependency.name.as_str()) {
                 Some(target) => violations.extend(violation(
                     &package.name,
                     role,
                     &dependency.name,
                     target,
-                    dev,
+                    kind == DependencyKind::Dev,
                 )),
-                None if !dev
-                    && role.is_inner()
-                    && FRAMEWORK_CRATES.contains(&dependency.name.as_str()) =>
-                {
-                    violations.push(format!(
-                        "{from} ({role}) depends on {dep}, which brings I/O or a framework into an \
-                         inner layer. Define a trait (a port) in the domain and implement it in the \
-                         module's infrastructure or api crate instead.",
-                        from = package.name,
-                        dep = dependency.name,
-                    ));
-                }
-                None => {}
+                // A crate of the workspace where none is expected, which
+                // is reported above with where it goes.
+                None if members.contains(dependency.name.as_str()) => {}
+                None => violations.extend(external_violation(
+                    &package.name,
+                    role,
+                    &dependency.name,
+                    kind,
+                )),
             }
         }
     }
 
     violations.extend(check_migrations(root)?);
+    violations.extend(crate::authorization::check(root)?);
     violations.extend(crate::agents::check(root));
     violations.extend(crate::workflows::check(root));
+    violations.extend(crate::fuzzing::check(root));
+    violations.extend(crate::prove::check(&metadata)?);
     Ok(violations)
 }
 
@@ -488,7 +646,8 @@ fn has_own_migration_history(config: &str, module: &str) -> bool {
     compact.contains(&table) && creates_schema
 }
 
-fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
+/// The entries of `dir`, sorted.
+pub(crate) fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut paths = fs::read_dir(dir)
         .map_err(|err| format!("could not read {}: {err}", dir.display()))?
         .map(|entry| entry.map(|entry| entry.path()))
@@ -498,7 +657,8 @@ fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
-fn file_name(path: &Path) -> String {
+/// The last part of `path`, lossily as text.
+pub(crate) fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
@@ -621,6 +781,60 @@ mod tests {
     }
 
     #[test]
+    fn only_the_outer_layers_describe_the_api() {
+        use Layer::*;
+        for crate_name in ["utoipa", "utoipa-axum"] {
+            let refused = external_violation(
+                "orders-domain",
+                &module("orders", Domain),
+                crate_name,
+                DependencyKind::Normal,
+            )
+            .expect("a domain crate that describes the API is refused");
+            assert!(
+                refused.contains(&format!(
+                    "orders-domain (modules/orders/domain) depends on {crate_name}, which \
+                     brings I/O or a framework into an inner layer"
+                )),
+                "{refused}"
+            );
+            assert!(refused.contains("Define a trait (a port)"), "{refused}");
+            for inner in [Contracts, Application] {
+                assert!(
+                    external_violation(
+                        "orders-x",
+                        &module("orders", inner),
+                        crate_name,
+                        DependencyKind::Normal,
+                    )
+                    .is_some(),
+                    "{inner:?} -> {crate_name}"
+                );
+            }
+            assert!(
+                external_violation("kernel", &Role::Kernel, crate_name, DependencyKind::Normal)
+                    .is_some()
+            );
+            for outer in [Role::Web, Role::Server, module("orders", Api)] {
+                assert_eq!(
+                    external_violation("outer", &outer, crate_name, DependencyKind::Normal),
+                    None,
+                    "{outer:?} -> {crate_name}"
+                );
+            }
+        }
+        assert_eq!(
+            external_violation(
+                "orders-domain",
+                &module("orders", Domain),
+                "serde",
+                DependencyKind::Normal
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn migration_file_names() {
         assert!(is_migration_file_name("20261204000001_create_users.sql"));
         assert!(is_migration_file_name("20261204000001_create_users.up.sql"));
@@ -733,5 +947,341 @@ mod tests {
             USERS_BUILD_SCRIPT,
         );
         assert_eq!(check_migrations(&fixture.0), Ok(Vec::new()));
+    }
+
+    /// The roles that must stay free of I/O and frameworks.
+    fn inner_roles() -> [Role; 4] {
+        [
+            Role::Kernel,
+            module("users", Layer::Contracts),
+            module("users", Layer::Domain),
+            module("users", Layer::Application),
+        ]
+    }
+
+    /// The roles that may use any crate.
+    fn outer_roles() -> [Role; 6] {
+        [
+            Role::Platform,
+            Role::Web,
+            Role::Server,
+            Role::Tooling,
+            module("users", Layer::Infrastructure),
+            module("users", Layer::Api),
+        ]
+    }
+
+    /// Crates of the workspace for I/O, transport or a framework, which
+    /// FRAMEWORK_CRATES left out before ADR 0082: an inner layer that used
+    /// one passed.
+    const ONCE_MISSED: [&str; 9] = [
+        "redis",
+        "object_store",
+        "aws-sdk-sesv2",
+        "rustls",
+        "dotenvy",
+        "tempfile",
+        "http-body-util",
+        "async-graphql-value",
+        "tracing-subscriber",
+    ];
+
+    #[test]
+    fn io_crates_stay_out_of_inner_layers_as_tokio_does() {
+        use DependencyKind::*;
+        for role in inner_roles() {
+            for name in ["tokio"].into_iter().chain(ONCE_MISSED) {
+                for kind in [Normal, Build] {
+                    assert_eq!(
+                        refusal(&role, name, kind),
+                        Some(Refusal::Framework),
+                        "{name} as a {kind:?} dependency of {role}"
+                    );
+                }
+            }
+        }
+
+        let domain = module("users", Layer::Domain);
+        for name in ["tokio", "redis", "object_store", "aws-sdk-sesv2"] {
+            assert_eq!(
+                external_violation("users-domain", &domain, name, Normal),
+                Some(format!(
+                    "users-domain (modules/users/domain) depends on {name}, which brings I/O or a \
+                     framework into an inner layer. Define a trait (a port) in the domain and \
+                     implement it in the module's infrastructure or api crate instead."
+                ))
+            );
+        }
+        let built = external_violation("users-domain", &domain, "redis", Build)
+            .expect("a build script is held to the list too");
+        assert!(
+            built.starts_with(
+                "users-domain (modules/users/domain) depends on redis (in [build-dependencies]), \
+                 which brings I/O or a framework into an inner layer."
+            ),
+            "{built}"
+        );
+    }
+
+    #[test]
+    fn outer_layers_and_tests_may_use_any_crate() {
+        use DependencyKind::*;
+        assert_eq!(
+            refusal(&module("users", Layer::Infrastructure), "redis", Normal),
+            None
+        );
+        for name in ["tokio", "proptest"] {
+            assert_eq!(
+                refusal(&module("users", Layer::Domain), name, Dev),
+                None,
+                "{name} in a domain's tests"
+            );
+        }
+        for role in inner_roles() {
+            for name in ["tokio", "redis", "bytes", "proptest"] {
+                assert_eq!(refusal(&role, name, Dev), None, "{name} in {role}'s tests");
+            }
+        }
+        for role in outer_roles() {
+            for name in ["tokio", "redis", "bytes", "anyhow"] {
+                for kind in [Normal, Build, Dev] {
+                    assert_eq!(refusal(&role, name, kind), None, "{name} in {role}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_inner_layer_uses_only_the_crates_it_lists() {
+        use DependencyKind::*;
+        for role in inner_roles() {
+            for (name, _) in INNER_CRATES {
+                for kind in [Normal, Build] {
+                    assert_eq!(refusal(&role, name, kind), None, "{name} in {role}");
+                }
+            }
+            for name in ["bytes", "anyhow", "argon2", "jsonwebtoken", "syn"] {
+                for kind in [Normal, Build] {
+                    assert_eq!(
+                        refusal(&role, name, kind),
+                        Some(Refusal::Unlisted),
+                        "{name} as a {kind:?} dependency of {role}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            refusal(&module("users", Layer::Infrastructure), "bytes", Normal),
+            None
+        );
+
+        let domain = module("users", Layer::Domain);
+        assert_eq!(
+            external_violation("users-domain", &domain, "bytes", Normal),
+            Some(
+                "users-domain (modules/users/domain) depends on bytes, which is not on \
+                 INNER_CRATES: an inner layer uses only the crates listed there, each known to do \
+                 no I/O and to bring no framework (ADR 0082). If bytes does neither, itself or \
+                 through the crates it brings, add it to INNER_CRATES in \
+                 xtask/src/architecture.rs, with what the inner layers use it for, in the pull \
+                 request that needs it: (\"bytes\", \"<what for>\"). If it does, define a trait \
+                 (a port) in the domain and implement it in the module's infrastructure or api \
+                 crate instead."
+                    .to_owned()
+            )
+        );
+        let built = external_violation("kernel", &Role::Kernel, "bytes", Build)
+            .expect("a build script is held to the list too");
+        assert!(
+            built.starts_with(
+                "kernel (shared/kernel) depends on bytes (in [build-dependencies]), which is not \
+                 on INNER_CRATES"
+            ) && built.contains("(ADR 0082)"),
+            "{built}"
+        );
+        assert_eq!(
+            external_violation(
+                "users-infrastructure",
+                &module("users", Layer::Infrastructure),
+                "bytes",
+                Normal
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn each_listed_crate_says_why_and_neither_list_holds_the_others() {
+        for (name, why) in INNER_CRATES {
+            assert!(
+                !why.trim().is_empty(),
+                "say why the inner layers use {name}"
+            );
+            assert!(
+                !FRAMEWORK_CRATES.contains(name),
+                "{name} brings I/O or a framework, so it cannot be on INNER_CRATES"
+            );
+        }
+        let names: Vec<&str> = INNER_CRATES.iter().map(|(name, _)| *name).collect();
+        for (list, names) in [
+            ("INNER_CRATES", &names[..]),
+            ("FRAMEWORK_CRATES", FRAMEWORK_CRATES),
+        ] {
+            assert!(
+                names.windows(2).all(|pair| pair[0] < pair[1]),
+                "{list} holds each crate once, in alphabetical order, so that a review sees each \
+                 one: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_metadata_names_the_kinds() {
+        assert_eq!(DependencyKind::from_metadata(None), DependencyKind::Normal);
+        assert_eq!(
+            DependencyKind::from_metadata(Some("build")),
+            DependencyKind::Build
+        );
+        assert_eq!(
+            DependencyKind::from_metadata(Some("dev")),
+            DependencyKind::Dev
+        );
+        assert_eq!(
+            DependencyKind::from_metadata(Some("something-new")),
+            DependencyKind::Normal,
+            "a kind it does not know is checked"
+        );
+    }
+
+    /// A crate's manifest: its `[package]`, then `rest`.
+    fn manifest(name: &str, rest: &str) -> String {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n{rest}")
+    }
+
+    #[test]
+    fn the_check_holds_an_inner_crates_code_and_build_script_to_the_list() {
+        let fixture = crate::Fixture::new();
+        fixture.write(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"modules/users/domain\", \
+             \"modules/users/infrastructure\", \"libs/thing\"]\n",
+        );
+        fixture.write(
+            "modules/users/domain/Cargo.toml",
+            &manifest(
+                "users-domain",
+                "[dependencies]\n\
+                 aws-sdk-sesv2 = \"1\"\n\
+                 object_store = \"0.14\"\n\
+                 redis = \"1\"\n\
+                 tokio = \"1\"\n\
+                 uuid = \"1\"\n\
+                 # Renamed: the check reads the package's name.\n\
+                 buffers = { package = \"bytes\", version = \"1\" }\n\
+                 # A crate of the workspace where none is expected: reported as such.\n\
+                 thing = { path = \"../../../libs/thing\" }\n\
+                 \n\
+                 [build-dependencies]\n\
+                 bytes = \"1\"\n\
+                 \n\
+                 [dev-dependencies]\n\
+                 proptest = \"1\"\n\
+                 tokio = \"1\"\n",
+            ),
+        );
+        fixture.write(
+            "modules/users/infrastructure/Cargo.toml",
+            &manifest(
+                "users-infrastructure",
+                "[dependencies]\nbytes = \"1\"\nredis = \"1\"\n",
+            ),
+        );
+        fixture.write("libs/thing/Cargo.toml", &manifest("thing", ""));
+        for library in [
+            "modules/users/domain",
+            "modules/users/infrastructure",
+            "libs/thing",
+        ] {
+            fixture.write(&format!("{library}/src/lib.rs"), "");
+        }
+
+        let found = check(&fixture.0).expect("the fixture can be read");
+        let refused = |dependency: &str, why: &str| {
+            format!("users-domain (modules/users/domain) depends on {dependency}, which {why}")
+        };
+        let framework = "brings I/O or a framework into an inner layer.";
+        let unlisted = "is not on INNER_CRATES";
+        let expected = [
+            "thing lives in libs/thing, where no crate is expected.".to_owned(),
+            refused("aws-sdk-sesv2", framework),
+            refused("object_store", framework),
+            refused("redis", framework),
+            refused("tokio", framework),
+            refused("bytes", unlisted),
+            refused("bytes (in [build-dependencies])", unlisted),
+        ];
+        for start in &expected {
+            assert_eq!(
+                found
+                    .iter()
+                    .filter(|message| message.starts_with(start.as_str()))
+                    .count(),
+                1,
+                "{start}\n\n{found:#?}"
+            );
+        }
+        assert_eq!(found.len(), expected.len(), "{found:#?}");
+    }
+
+    /// A dependency that a feature turns on, or that one platform alone
+    /// builds, is named in the manifest all the same: the check holds it
+    /// to the list, whether or not anything turns the feature on.
+    #[test]
+    fn the_check_holds_what_a_feature_or_a_platform_brings_to_the_list() {
+        let fixture = crate::Fixture::new();
+        fixture.write(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"modules/users/domain\"]\n",
+        );
+        fixture.write(
+            "modules/users/domain/Cargo.toml",
+            &manifest(
+                "users-domain",
+                "[features]\n\
+                 errors = [\"dep:anyhow\"]\n\
+                 tls = [\"dep:rustls\"]\n\
+                 \n\
+                 [dependencies]\n\
+                 anyhow = { version = \"1\", optional = true }\n\
+                 rustls = { version = \"0.23\", optional = true }\n\
+                 uuid = { version = \"1\", optional = true }\n\
+                 \n\
+                 [target.'cfg(unix)'.dependencies]\n\
+                 dotenvy = \"0.15\"\n",
+            ),
+        );
+        fixture.write("modules/users/domain/src/lib.rs", "");
+
+        let found = check(&fixture.0).expect("the fixture can be read");
+        let refused = |dependency: &str, why: &str| {
+            format!("users-domain (modules/users/domain) depends on {dependency}, which {why}")
+        };
+        let framework = "brings I/O or a framework into an inner layer.";
+        let expected = [
+            refused("anyhow", "is not on INNER_CRATES"),
+            refused("dotenvy", framework),
+            refused("rustls", framework),
+        ];
+        for start in &expected {
+            assert_eq!(
+                found
+                    .iter()
+                    .filter(|message| message.starts_with(start.as_str()))
+                    .count(),
+                1,
+                "{start}\n\n{found:#?}"
+            );
+        }
+        assert_eq!(found.len(), expected.len(), "{found:#?}");
     }
 }
