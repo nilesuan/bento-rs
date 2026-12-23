@@ -51,7 +51,8 @@ pub enum NotificationStatus {
     Pending,
     /// Delivered.
     Sent,
-    /// Given up on: the failure was permanent, or every attempt failed.
+    /// Given up on: the failure was permanent, every attempt failed, or the
+    /// provider refused the sender for too long.
     Failed,
 }
 
@@ -59,23 +60,84 @@ pub enum NotificationStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryError {
     pub reason: String,
+    pub kind: DeliveryErrorKind,
+}
+
+/// What a failed delivery attempt says about the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryErrorKind {
+    /// The next may succeed, as after an outage.
+    Temporary,
     /// Retrying cannot help, for example because the mailbox does not exist.
-    pub permanent: bool,
+    Permanent,
+    /// None can succeed, for this email or another, until the provider
+    /// accepts the sender again.
+    SenderRefused(SenderRefusal),
 }
 
 impl DeliveryError {
     pub fn temporary(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
-            permanent: false,
+            kind: DeliveryErrorKind::Temporary,
         }
     }
 
     pub fn permanent(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
-            permanent: true,
+            kind: DeliveryErrorKind::Permanent,
         }
+    }
+
+    pub fn sender_refused(refusal: SenderRefusal, reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            kind: DeliveryErrorKind::SenderRefused(refusal),
+        }
+    }
+}
+
+/// A provider's refusal of whoever sends, rather than of one email: its key
+/// or password is wrong or was revoked, or its account, role or address may
+/// not send. The cause is a setting, here or at the provider, so emails wait
+/// until someone has fixed it (ADR 0102).
+///
+/// Its text is safe to log: it leaves out what the provider said, which may
+/// repeat the recipient's address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{provider} refuses the sender ({status})")]
+pub struct SenderRefusal {
+    /// The provider's name, or `smtp` for an SMTP server.
+    pub provider: &'static str,
+    /// What it answered: an HTTP status, such as 401, or the code of an SMTP
+    /// reply, such as 535.
+    pub status: u16,
+}
+
+impl SenderRefusal {
+    /// How long, once the provider has refused its sender, a process holds
+    /// other emails ([`Notification::is_held_by`]): the provider would
+    /// refuse each, and a mail server may lock out whoever fails to sign in
+    /// again and again.
+    pub const PAUSE: TimeDelta = TimeDelta::minutes(1);
+
+    /// How long an email that the provider took outweighs a refusal that is
+    /// not [of the login](Self::is_of_the_login): since the provider accepts
+    /// the sender, such a refusal is about its email's recipient alone, and
+    /// holds no other. Every email that waits comes due once meanwhile, with
+    /// a minute to spare for its job to start.
+    pub const OUTWEIGHED_FOR: TimeDelta =
+        TimeDelta::minutes(Notification::LATEST_FOR_SENDER.num_minutes() + 1);
+
+    /// Whether the login itself was refused, before anyone looked at the
+    /// email: an HTTP 401, or an SMTP reply that only a login gets (RFC 4954,
+    /// section 6). Any other refusal may be about the email's recipient alone
+    /// after all: a 403, as from Amazon SES under a policy that limits
+    /// recipients, and a mail server's 530, since some ask for a login only
+    /// to send outside their own domains.
+    pub fn is_of_the_login(&self) -> bool {
+        matches!(self.status, 401 | 534 | 535 | 538)
     }
 }
 
@@ -106,6 +168,17 @@ impl Notification {
 
     /// How long it waits after its first try fails: see [`Self::wait_after`].
     const FIRST_WAIT: TimeDelta = TimeDelta::milliseconds(7_500);
+
+    /// How long a notification may wait, from when it was made, for a
+    /// provider that refuses the sender. Long enough for someone to notice
+    /// and fix the setting, but no longer, since its contents may hold a
+    /// working link.
+    pub const LONGEST_WAIT_FOR_SENDER: TimeDelta = TimeDelta::hours(24);
+
+    /// How soon, and how late, it is due again once the provider has refused
+    /// the sender: not before the pause that follows has ended.
+    const SOONEST_FOR_SENDER: TimeDelta = SenderRefusal::PAUSE;
+    const LATEST_FOR_SENDER: TimeDelta = TimeDelta::minutes(15);
 
     /// The reason a notification claimed again after its last try is given
     /// up on.
@@ -175,13 +248,56 @@ impl Notification {
     /// [`Self::MAX_ATTEMPTS`] tries, or at the first permanent failure, it
     /// is given up on: nothing tries to deliver it again, and its contents
     /// are dropped as after a delivery.
+    ///
+    /// Once the provider has refused the sender, whose fault that is, the
+    /// try does not count. It is due again after as long as it has waited
+    /// since it was made, from 1 minute to 15, or given up on if that is
+    /// [`Self::LONGEST_WAIT_FOR_SENDER`] or more.
     pub fn record_failure(&mut self, error: &DeliveryError, now: Timestamp) {
-        if error.permanent || self.attempts >= Self::MAX_ATTEMPTS {
-            self.give_up(&error.reason);
-        } else {
-            self.last_error = Some(error.reason.clone());
-            self.next_attempt_at = now + Self::wait_after(self.attempts);
+        let due_at = match error.kind {
+            DeliveryErrorKind::Permanent => None,
+            DeliveryErrorKind::Temporary => {
+                (self.attempts < Self::MAX_ATTEMPTS).then(|| now + Self::wait_after(self.attempts))
+            }
+            DeliveryErrorKind::SenderRefused(_) => {
+                self.attempts = self.attempts.saturating_sub(1);
+                let waited = now - self.created_at;
+                self.may_wait_for_sender(now)
+                    .then(|| now + waited.clamp(Self::SOONEST_FOR_SENDER, Self::LATEST_FOR_SENDER))
+            }
+        };
+        match due_at {
+            Some(due_at) => {
+                self.last_error = Some(error.reason.clone());
+                self.next_attempt_at = due_at;
+            }
+            None => self.give_up(&error.reason),
         }
+    }
+
+    /// Whether it waits at `now`, though its try has
+    /// [started](Self::start_try), because the provider has just refused the
+    /// sender with another, as `refusal` says.
+    ///
+    /// One that has waited [`Self::LONGEST_WAIT_FOR_SENDER`] does not: it is
+    /// tried once more, and given up on if the provider refuses the sender
+    /// then too. Nor does one that has not waited for the sender before,
+    /// unless the login itself was refused: any other refusal may have been
+    /// about the other's recipient alone, and a stranger who signs up with a
+    /// few addresses that the provider refuses would hold up everyone's
+    /// email for a day. One that has failed for another reason too, as in an
+    /// outage, is taken for one that has not waited: nothing tells them
+    /// apart.
+    pub fn is_held_by(&self, refusal: SenderRefusal, now: Timestamp) -> bool {
+        // It was not sent, and yet no try counts but the one under way.
+        let waited_before = self.last_error.is_some() && self.attempts <= 1;
+        self.may_wait_for_sender(now) && (waited_before || refusal.is_of_the_login())
+    }
+
+    /// Whether it may still wait at `now` for a provider that refuses the
+    /// sender.
+    fn may_wait_for_sender(&self, now: Timestamp) -> bool {
+        now - self.created_at < Self::LONGEST_WAIT_FOR_SENDER
     }
 
     /// How long a notification waits once `tries` tries have failed: the
@@ -508,6 +624,123 @@ mod tests {
         refused.lease(lease);
         refused.record_failure(&DeliveryError::permanent("no such mailbox"), now());
         assert_eq!(refused.settled_by(), Some(lease));
+    }
+
+    fn refused() -> DeliveryError {
+        let refusal = SenderRefusal {
+            provider: "SendGrid",
+            status: 401,
+        };
+        DeliveryError::sender_refused(refusal, "SendGrid answered 401: bad key")
+    }
+
+    #[test]
+    fn a_refused_sender_costs_the_email_no_try_and_nothing_of_what_it_says() {
+        let mut notification = notification();
+        assert!(notification.start_try());
+        notification.record_failure(&DeliveryError::temporary("busy"), now());
+
+        for _ in 0..=Notification::MAX_ATTEMPTS {
+            assert!(notification.start_try());
+            notification.record_failure(&refused(), now());
+        }
+
+        assert_eq!(notification.status(), NotificationStatus::Pending);
+        assert_eq!(notification.attempts(), 1, "the one before still counts");
+        assert_eq!(
+            notification.last_error(),
+            Some("SendGrid answered 401: bad key")
+        );
+        assert_eq!(body(&notification), "Hi Ada", "the next try needs it");
+    }
+
+    #[test]
+    fn an_email_waits_for_the_sender_as_long_as_it_has_waited_and_for_a_day_at_most() {
+        let refused_after = |waited| {
+            let mut notification = notification();
+            let at = now() + waited;
+            let lease = at + TimeDelta::minutes(5);
+            notification.lease(lease);
+            assert!(notification.start_try());
+            notification.record_failure(&refused(), at);
+            (notification, at, lease)
+        };
+
+        let second = TimeDelta::seconds(1);
+        let day = TimeDelta::hours(24);
+        for (waited, wait) in [
+            // Its clock may be behind the one that made the email.
+            (-second, 60),
+            (TimeDelta::zero(), 60),
+            (TimeDelta::seconds(61), 61),
+            (TimeDelta::minutes(8), 480),
+            (TimeDelta::minutes(16), 900),
+            (day - second, 900),
+        ] {
+            let (kept, at, _) = refused_after(waited);
+            assert_eq!(kept.status(), NotificationStatus::Pending, "{waited}");
+            assert_eq!((kept.next_attempt_at() - at).num_seconds(), wait);
+        }
+
+        let (given_up, _, lease) = refused_after(day);
+        assert_eq!(given_up.status(), NotificationStatus::Failed);
+        assert_eq!(body(&given_up), "", "given up on, it keeps no body");
+        assert_eq!(given_up.attempts(), 0, "no try of its own failed");
+        assert_eq!(
+            given_up.last_error(),
+            Some("SendGrid answered 401: bad key")
+        );
+        assert_eq!(given_up.settled_by(), Some(lease));
+    }
+
+    #[test]
+    fn a_refusal_of_another_email_holds_one_that_waited_before_and_others_only_if_of_the_login() {
+        let started = |mut notification: Notification| {
+            assert!(notification.start_try());
+            notification
+        };
+        let failed_with = |error, mut notification: Notification| {
+            notification.record_failure(&error, now());
+            started(notification)
+        };
+        let new = started(notification());
+        let waited_before = failed_with(refused(), new.clone());
+        let failed_before = failed_with(DeliveryError::temporary("timed out"), new.clone());
+        let failed_and_waited = failed_with(refused(), failed_before.clone());
+        let others = [new, failed_before, failed_and_waited];
+        let day = now() + TimeDelta::hours(24);
+        let before = day - TimeDelta::seconds(1);
+
+        // An API's of the key, and an SMTP server's of the login. Then those
+        // that may be about the other's recipient: an API's, an SMTP
+        // server's, and one that only a project's own sender reports.
+        let of_the_login = [401, 534, 535, 538].map(|status| (status, true));
+        let perhaps_of_its_recipient = [403, 523, 524, 525, 530, 402].map(|status| (status, false));
+        for (status, holds_others) in of_the_login.into_iter().chain(perhaps_of_its_recipient) {
+            let refusal = SenderRefusal {
+                provider: "SendGrid",
+                status,
+            };
+            for at in [now(), before] {
+                assert!(waited_before.is_held_by(refusal, at), "{status} {at}");
+                for other in &others {
+                    let held = other.is_held_by(refusal, at);
+                    assert_eq!(held, holds_others, "{status} {at}: {other:?}");
+                }
+            }
+            for old in others.iter().chain([&waited_before]) {
+                assert!(!old.is_held_by(refusal, day), "{status}: its last try");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_of_the_sender_names_the_provider_and_the_status_alone() {
+        let DeliveryErrorKind::SenderRefused(refusal) = refused().kind else {
+            panic!("the sender was refused");
+        };
+
+        assert_eq!(refusal.to_string(), "SendGrid refuses the sender (401)");
     }
 
     #[test]

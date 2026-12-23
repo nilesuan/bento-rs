@@ -13,15 +13,19 @@ use axum::{
 use files_infrastructure::InMemoryBlobStore;
 use http_body_util::BodyExt;
 use identity_application::{AttemptLimits, ProviderSettings};
-use identity_domain::RevokedTokens;
+use identity_domain::{AttemptKeys, RevokedTokens};
 use identity_infrastructure::{InMemoryRevokedTokens, testing::FakeProvider};
 use kernel::{Actor, Clock, NewJob, SystemClock, TimeDelta, Timestamp};
 use notifications_domain::{DeliveryError, Email, EmailSender, jobs::SEND_EMAIL};
 use notifications_infrastructure::InMemoryMailbox;
 use orders_domain::{CustomerId, Order, OrderId, OrderRepository, OrderStatus};
 use orders_infrastructure::InMemoryOrderRepository;
+use platform::config::RequestLimitsConfig;
 use serde_json::{Value, json};
-use server::{App, Authentication, ClientIp, Health, Modules, Settings, Sweeper, Swept, Worker};
+use server::{
+    App, Authentication, ClientIp, Health, Modules, RequestCounters, RequestLimits, RouteLimit,
+    Settings, Sweeper, Swept, Worker,
+};
 use tokio::sync::watch;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -40,13 +44,14 @@ pub const MAX_UPLOAD_BYTES: usize = 128 * 1024;
 
 /// The settings of the router that `Settings` does not hold. By default,
 /// those of a deployment that sets none of them: no CORS, no GraphiQL, no
-/// introspection and no OpenAPI document.
-#[derive(Debug, Default)]
+/// introspection, no OpenAPI document and no limit on requests.
+#[derive(Default)]
 struct Http {
     cors_allowed_origins: Vec<HeaderValue>,
     graphiql: bool,
     introspection: bool,
     openapi: bool,
+    request_limits: Option<RequestLimits>,
 }
 
 /// The test settings, with `secret` as `AUTH_JWT_SECRET` and `previous` as
@@ -90,7 +95,8 @@ struct MailServer {
 }
 
 /// Makes a [`DeliveryError`] of a mail server's reply:
-/// `DeliveryError::temporary` or `DeliveryError::permanent`.
+/// `DeliveryError::temporary`, `DeliveryError::permanent`, or a function
+/// that makes a `DeliveryError::sender_refused`.
 type Refusal = fn(String) -> DeliveryError;
 
 #[async_trait::async_trait]
@@ -256,6 +262,54 @@ impl TestApp {
         Self::build(&Settings::for_tests(), http).await
     }
 
+    /// The app, with the limits on requests that `limits` sets
+    /// (`APP_RATE_LIMIT_*`), counted in memory, besides the routes' own
+    /// that `server::route_limits` declares, and `routes`.
+    pub async fn with_request_limits(limits: RequestLimitsConfig, routes: Vec<RouteLimit>) -> Self {
+        Self::with_request_limits_counted_by(limits, routes, RequestCounters::in_memory()).await
+    }
+
+    /// The app, with `provider` keeping the accounts, and the limits on
+    /// requests that `limits` sets, counted as `serve` counts them there:
+    /// in memory, under keys of this app's own.
+    pub async fn with_provider_and_request_limits(
+        provider: &FakeProvider,
+        limits: RequestLimitsConfig,
+    ) -> Self {
+        let request_limits =
+            RequestLimits::new(&limits, AttemptKeys::random(), RequestCounters::in_memory())
+                .expect("valid limits");
+        let http = Http {
+            request_limits: Some(request_limits),
+            ..Http::default()
+        };
+        let settings = Settings::for_tests().with_provider(provider.settings());
+        Self::build(&settings, http).await
+    }
+
+    /// The same as [`Self::with_request_limits`], counted by `counters`,
+    /// which another app may share, as instances share a cache server.
+    pub async fn with_request_limits_counted_by(
+        limits: RequestLimitsConfig,
+        routes: Vec<RouteLimit>,
+        counters: RequestCounters,
+    ) -> Self {
+        let settings = Settings::for_tests();
+        let keys = settings
+            .attempt_keys()
+            .expect("the test settings keep the accounts")
+            .clone();
+        let request_limits = RequestLimits::new(&limits, keys, counters)
+            .and_then(|limits| limits.with_routes(server::route_limits()))
+            .and_then(|limits| limits.with_routes(routes))
+            .expect("valid limits");
+        let http = Http {
+            request_limits: Some(request_limits),
+            ..Http::default()
+        };
+        Self::build(&settings, http).await
+    }
+
     /// The app, serving the REST API's OpenAPI document (`APP_OPENAPI`).
     /// Every other test app has it off, as a deployment that does not set
     /// it.
@@ -329,6 +383,7 @@ impl TestApp {
             graphiql: http.graphiql,
             introspection: http.introspection,
             openapi: http.openapi,
+            request_limits: http.request_limits.unwrap_or_else(RequestLimits::off),
         }
         .router();
         Self {
@@ -701,8 +756,9 @@ impl TestApp {
     }
 
     /// Has the mail server refuse every email from now on, for good
-    /// (`DeliveryError::permanent`) or for now (`DeliveryError::temporary`),
-    /// with a reply that repeats the address.
+    /// (`DeliveryError::permanent`), for now (`DeliveryError::temporary`) or
+    /// because of who sends it (`DeliveryError::sender_refused`), with a
+    /// reply that repeats the address.
     pub fn refuse_emails(&self, refusal: Refusal) {
         self.set_refusal(Some(refusal));
     }

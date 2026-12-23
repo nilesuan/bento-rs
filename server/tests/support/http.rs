@@ -19,6 +19,12 @@ pub fn free_port() -> u16 {
 /// answer before `deadline`. Reads only the status line, so that a server
 /// that keeps the connection open cannot hold the test.
 pub fn get(port: u16, path: &str, deadline: Instant) -> Option<u16> {
+    send(port, &format!("GET {path}"), "", "", deadline)
+}
+
+/// As [`get`], for `request`, a method and a path, with `headers`, each
+/// ending in `\r\n`, and `body`.
+pub fn send(port: u16, request: &str, headers: &str, body: &str, deadline: Instant) -> Option<u16> {
     let left = deadline.checked_duration_since(Instant::now())?;
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut stream = TcpStream::connect_timeout(&address, left).ok()?;
@@ -27,7 +33,9 @@ pub fn get(port: u16, path: &str, deadline: Instant) -> Option<u16> {
     stream.set_write_timeout(Some(left)).ok()?;
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+        "{request} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\
+         content-length: {}\r\n{headers}\r\n{body}",
+        body.len()
     )
     .ok()?;
     let mut status_line = String::new();

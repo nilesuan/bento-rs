@@ -5,6 +5,7 @@
 - Amended by [0014](0014-independent-modules.md): other modules reach the notifier through bridges in the server; identity's emails are written by `EmailIdentityMailer`
 - Amended by [0016](0016-email-providers.md): email also goes out through the HTTP APIs of Mailgun, Mailchimp Transactional, SendGrid, Postmark and Resend, and failures are sorted by one rule for SMTP and HTTP
 - Amended by [0039](0039-delete-rows-past-their-retention-period.md): sent and failed notifications are deleted once their retention period has passed (`MAIL_RETENTION_DAYS`)
+- Amended by [0102](0102-keep-emails-while-the-provider-refuses-the-sender.md): while the provider refuses the sender, as with a revoked key, emails wait for up to a day, and no try counts
 - Amended by [0103](0103-send-email-through-jobs.md): a job of the jobs module sends each email, in up to 8 tries, in place of the outbox's own worker
 
 ## Context
