@@ -29,6 +29,38 @@ async fn lock_user(tx: &mut sqlx::PgTransaction<'_>, user_id: Uuid) -> Result<()
     Ok(())
 }
 
+/// Revokes every token of every session of the user, in `tx`, which holds
+/// their lock, and returns the sessions that issued a token at or after
+/// `issued_since`, revoked before or not: what
+/// [`RefreshTokenRepository::revoke_all`] returns.
+async fn revoke_every_session(
+    tx: &mut sqlx::PgTransaction<'_>,
+    user_id: Uuid,
+    at: Timestamp,
+    issued_since: Timestamp,
+) -> Result<Vec<SessionId>, AppError> {
+    sqlx::query(
+        "UPDATE identity.refresh_tokens SET revoked_at = $2 \
+         WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user_id)
+    .bind(PgTimestamp::from(at))
+    .execute(&mut **tx)
+    .await
+    .map_err(AppError::internal)?;
+    // Revoked before or not: issued_at does not change.
+    let sessions: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT session_id FROM identity.refresh_tokens \
+         WHERE user_id = $1 AND issued_at >= $2",
+    )
+    .bind(user_id)
+    .bind(PgTimestamp::from(issued_since))
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(AppError::internal)?;
+    Ok(sessions.into_iter().map(SessionId::from_uuid).collect())
+}
+
 /// [`CredentialRepository`] over `identity.credentials`.
 #[derive(Debug, Clone)]
 pub struct PgCredentialRepository {
@@ -245,27 +277,9 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
     ) -> Result<Vec<SessionId>, AppError> {
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         lock_user(&mut tx, user_id).await?;
-        sqlx::query(
-            "UPDATE identity.refresh_tokens SET revoked_at = $2 \
-             WHERE user_id = $1 AND revoked_at IS NULL",
-        )
-        .bind(user_id)
-        .bind(PgTimestamp::from(at))
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?;
-        // Revoked before or not: issued_at does not change.
-        let sessions: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT DISTINCT session_id FROM identity.refresh_tokens \
-             WHERE user_id = $1 AND issued_at >= $2",
-        )
-        .bind(user_id)
-        .bind(PgTimestamp::from(issued_since))
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(AppError::internal)?;
+        let sessions = revoke_every_session(&mut tx, user_id, at, issued_since).await?;
         tx.commit().await.map_err(AppError::internal)?;
-        Ok(sessions.into_iter().map(SessionId::from_uuid).collect())
+        Ok(sessions)
     }
 
     async fn delete_all(&self, user_id: Uuid) -> Result<(), AppError> {
@@ -422,12 +436,30 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
 
     async fn complete_reset(
         &self,
+        hash: &TokenHash,
         user_id: Uuid,
         password: PasswordHash,
         at: Timestamp,
-    ) -> Result<(), AppError> {
+        issued_since: Timestamp,
+    ) -> Result<Option<Vec<SessionId>>, AppError> {
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         lock_user(&mut tx, user_id).await?;
+        // The link, read under the user's lock, which an erasure takes to
+        // delete the password once it has deleted the links: a link that is
+        // gone means nothing to write; one that goes after this read means a
+        // password that the erasure deletes once this commits.
+        let kept: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM identity.one_time_tokens \
+             WHERE token_hash = $1 AND user_id = $2 AND purpose = 'reset_password')",
+        )
+        .bind(hash.as_bytes().as_slice())
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
+        if !kept {
+            return Ok(None);
+        }
         sqlx::query(
             "INSERT INTO identity.credentials (user_id, password_hash, email_verified_at, created_at, \
              updated_at) VALUES ($1, $2, $3, $3, $3) ON CONFLICT (user_id) DO UPDATE SET \
@@ -441,11 +473,9 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
              AND used_at IS NULL",
         )
             .bind(user_id).bind(PgTimestamp::from(at)).execute(&mut *tx).await.map_err(AppError::internal)?;
-        sqlx::query(
-            "UPDATE identity.refresh_tokens SET revoked_at=$2 WHERE user_id=$1 AND revoked_at IS NULL",
-        )
-            .bind(user_id).bind(PgTimestamp::from(at)).execute(&mut *tx).await.map_err(AppError::internal)?;
-        tx.commit().await.map_err(AppError::internal)
+        let sessions = revoke_every_session(&mut tx, user_id, at, issued_since).await?;
+        tx.commit().await.map_err(AppError::internal)?;
+        Ok(Some(sessions))
     }
 
     async fn invalidate_all(

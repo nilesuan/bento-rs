@@ -24,7 +24,9 @@ pub trait CredentialRepository: Send + Sync {
     async fn insert(&self, credential: &Credential) -> Result<bool, AppError>;
 
     /// Deletes the user's credential, if they have one: their account was
-    /// deleted.
+    /// deleted. It waits for a password reset of the user that is being
+    /// completed ([`OneTimeTokenRepository::complete_reset`]), so that a
+    /// password it sets just before is deleted too.
     async fn delete(&self, user_id: Uuid) -> Result<(), AppError>;
 }
 
@@ -93,15 +95,31 @@ pub trait OneTimeTokenRepository: Send + Sync {
         at: Timestamp,
     ) -> Result<Option<Uuid>, AppError>;
 
-    /// Sets the verified credential, invalidates the user's reset links and
-    /// revokes their sessions atomically, for a link already spent with
-    /// [`OneTimeTokenRepository::claim_for_reset`].
+    /// Completes the reset of the link of `hash`, which
+    /// [`claim_for_reset`](Self::claim_for_reset) spent for `user_id`, in
+    /// one transaction, and only while that link is still kept: sets the
+    /// verified credential, spends the user's other reset links, and
+    /// revokes every token of every session of theirs. Returns the
+    /// sessions that issued a token at or after `issued_since`, whether
+    /// this call revoked them or an earlier one did, as
+    /// [`RefreshTokenRepository::revoke_all`] does: those whose access
+    /// tokens may still work, for the caller to list.
+    ///
+    /// `None`, having changed nothing, when no reset link of `hash` for
+    /// `user_id` is kept any more, as when the user's erasure deleted their
+    /// links while the password was hashed. An erasure deletes the links
+    /// before the password, and [`CredentialRepository::delete`] waits for
+    /// a reset that is being completed, from its check of the link to its
+    /// end, so a reset that an erasure overlaps either writes nothing, or
+    /// writes a password that the erasure then deletes.
     async fn complete_reset(
         &self,
+        hash: &TokenHash,
         user_id: Uuid,
         password: PasswordHash,
         at: Timestamp,
-    ) -> Result<(), AppError>;
+        issued_since: Timestamp,
+    ) -> Result<Option<Vec<SessionId>>, AppError>;
 
     /// Marks every unused token of the user for `purpose` used, so that
     /// older links stop working.

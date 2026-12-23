@@ -310,10 +310,18 @@ async fn completing_a_reset_spends_the_users_reset_links(store: &dyn OneTimeToke
             .expect("claim"),
         Some(user_id)
     );
-    store
-        .complete_reset(user_id, PasswordHash::from_phc("$argon2id$done"), now)
+    let sessions = store
+        .complete_reset(
+            claimed.hash(),
+            user_id,
+            PasswordHash::from_phc("$argon2id$done"),
+            now,
+            now,
+        )
         .await
-        .expect("complete");
+        .expect("complete")
+        .expect("the claimed link is kept");
+    assert_eq!(sessions, [], "she has no session");
 
     // Completing a reset spends the user's reset links — the claimed one and
     // any other still unused — so none can start another hash.
@@ -375,6 +383,273 @@ async fn expired_one_time_tokens_are_deleted_a_batch_at_a_time(store: &dyn OneTi
             Some(kept.clone())
         );
     }
+}
+
+/// The stores that a password reset reads and changes: the links, whose
+/// `complete_reset` writes the passwords and ends the sessions in one
+/// transaction, and those two, to see what it wrote. Each adapter keeps the
+/// three in one store.
+struct ResetStores {
+    links: Box<dyn OneTimeTokenRepository>,
+    credentials: Box<dyn CredentialRepository>,
+    sessions: Box<dyn RefreshTokenRepository>,
+}
+
+impl ResetStores {
+    fn in_memory() -> Self {
+        let credentials = InMemoryCredentialRepository::default();
+        let sessions = InMemoryRefreshTokenRepository::default();
+        Self {
+            links: Box::new(InMemoryOneTimeTokenRepository::new(
+                credentials.clone(),
+                sessions.clone(),
+            )),
+            credentials: Box::new(credentials),
+            sessions: Box::new(sessions),
+        }
+    }
+
+    fn postgres(pool: PgPool) -> Self {
+        let db = with_read_only_reader(pool);
+        Self {
+            links: Box::new(PgOneTimeTokenRepository::new(db.clone())),
+            credentials: Box::new(PgCredentialRepository::new(db.clone())),
+            sessions: Box::new(PgRefreshTokenRepository::new(db)),
+        }
+    }
+
+    /// A reset link of `user_id`'s, issued at `now` and claimed.
+    async fn claimed_link(&self, user_id: Uuid, now: Timestamp) -> OneTimeToken {
+        let link = OneTimeToken::issue(
+            SecretToken::generate().hash(),
+            user_id,
+            TokenPurpose::ResetPassword,
+            now,
+        );
+        self.links.insert(&link).await.expect("insert");
+        assert_eq!(
+            self.links
+                .claim_for_reset(link.hash(), now)
+                .await
+                .expect("claim"),
+            Some(user_id)
+        );
+        link
+    }
+
+    async fn state(&self, token: &RefreshToken, now: Timestamp) -> RefreshTokenState {
+        self.sessions
+            .find(token.hash())
+            .await
+            .expect("find")
+            .expect("stored")
+            .state(now)
+    }
+}
+
+/// A refresh token of `user_id`'s, in `session`, issued at `issued_at`.
+fn refresh_token(user_id: Uuid, session: SessionId, issued_at: Timestamp) -> RefreshToken {
+    RefreshToken::issue(
+        SecretToken::generate().hash(),
+        session,
+        user_id,
+        issued_at,
+        TimeDelta::days(30),
+    )
+}
+
+async fn a_reset_writes_nothing_once_its_link_is_deleted(stores: &ResetStores) {
+    let now = SystemClock.now();
+    let user_id = Uuid::now_v7();
+    let password = Credential::new(user_id, PasswordHash::from_phc("$argon2id$old"), now);
+    assert!(stores.credentials.insert(&password).await.expect("insert"));
+    let session = refresh_token(user_id, SessionId::new(), now);
+    stores.sessions.insert(&session).await.expect("insert");
+    let claimed = stores.claimed_link(user_id, now).await;
+
+    // While the new password is hashed, her links are deleted, as her
+    // erasure deletes them; then a link is saved, which a reset that wrote
+    // would spend.
+    stores
+        .links
+        .delete_all(user_id)
+        .await
+        .expect("delete her links");
+    let saved_since = OneTimeToken::issue(
+        SecretToken::generate().hash(),
+        user_id,
+        TokenPurpose::ResetPassword,
+        now,
+    );
+    stores.links.insert(&saved_since).await.expect("insert");
+
+    assert_eq!(
+        stores
+            .links
+            .complete_reset(
+                claimed.hash(),
+                user_id,
+                PasswordHash::from_phc("$argon2id$new"),
+                now,
+                now,
+            )
+            .await
+            .expect("complete"),
+        None,
+        "its link is gone"
+    );
+    assert_eq!(
+        stores.credentials.find(user_id).await.expect("find"),
+        Some(password),
+        "her password stays as it was"
+    );
+    assert!(
+        stores
+            .links
+            .find(saved_since.hash())
+            .await
+            .expect("find")
+            .expect("stored")
+            .is_usable_for(TokenPurpose::ResetPassword, now),
+        "no link is spent"
+    );
+    assert_eq!(
+        stores.state(&session, now).await,
+        RefreshTokenState::Active,
+        "no session ends"
+    );
+}
+
+async fn a_reset_completes_only_with_a_reset_link_of_its_users(stores: &ResetStores) {
+    let now = SystemClock.now();
+    let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
+    let verify = OneTimeToken::issue(
+        SecretToken::generate().hash(),
+        ada,
+        TokenPurpose::VerifyEmail,
+        now,
+    );
+    stores.links.insert(&verify).await.expect("insert");
+    let bobs = stores.claimed_link(bob, now).await;
+    let unknown = OneTimeToken::issue(
+        SecretToken::generate().hash(),
+        ada,
+        TokenPurpose::ResetPassword,
+        now,
+    );
+
+    for (link, what) in [
+        (&verify, "a link of another purpose"),
+        (&bobs, "another user's reset link"),
+        (&unknown, "a link never saved"),
+    ] {
+        assert_eq!(
+            stores
+                .links
+                .complete_reset(
+                    link.hash(),
+                    ada,
+                    PasswordHash::from_phc("$argon2id$new"),
+                    now,
+                    now,
+                )
+                .await
+                .expect("complete"),
+            None,
+            "{what}"
+        );
+    }
+    assert_eq!(stores.credentials.find(ada).await.expect("find"), None);
+    assert!(
+        stores
+            .links
+            .find(verify.hash())
+            .await
+            .expect("find")
+            .expect("stored")
+            .is_usable_for(TokenPurpose::VerifyEmail, now)
+    );
+}
+
+async fn a_completed_reset_returns_the_sessions_that_revoke_all_would(stores: &ResetStores) {
+    let now = SystemClock.now();
+    // The time before which every access token has expired.
+    let since = now - TimeDelta::minutes(61);
+    let user_id = Uuid::now_v7();
+    let (current, ended, older) = (SessionId::new(), SessionId::new(), SessionId::new());
+    let tokens = [
+        refresh_token(user_id, current, now),
+        refresh_token(user_id, current, now),
+        refresh_token(user_id, ended, since),
+        refresh_token(user_id, older, since - TimeDelta::seconds(1)),
+    ];
+    for token in &tokens {
+        stores.sessions.insert(token).await.expect("insert");
+    }
+    stores
+        .sessions
+        .revoke_session(ended, now)
+        .await
+        .expect("end a session");
+    let someone_elses = refresh_token(Uuid::now_v7(), SessionId::new(), now);
+    stores
+        .sessions
+        .insert(&someone_elses)
+        .await
+        .expect("insert");
+    let link = stores.claimed_link(user_id, now).await;
+
+    let listed = stores
+        .links
+        .complete_reset(
+            link.hash(),
+            user_id,
+            PasswordHash::from_phc("$argon2id$new"),
+            now,
+            since,
+        )
+        .await
+        .expect("complete")
+        .expect("the link is kept");
+
+    // Each session that issued a token at or after `since` once, ended
+    // before or not.
+    let by_id = |mut sessions: Vec<SessionId>| {
+        sessions.sort_by_key(|session| session.as_uuid());
+        sessions
+    };
+    assert_eq!(by_id(listed.clone()), by_id(vec![current, ended]));
+    assert_eq!(
+        by_id(
+            stores
+                .sessions
+                .revoke_all(user_id, now, since)
+                .await
+                .expect("revoke all")
+        ),
+        by_id(listed),
+        "what revoke_all returns"
+    );
+    for token in &tokens {
+        assert_eq!(
+            stores.state(token, now).await,
+            RefreshTokenState::Revoked,
+            "each of her sessions ends"
+        );
+    }
+    assert_eq!(
+        stores.state(&someone_elses, now).await,
+        RefreshTokenState::Active,
+        "and no one else's"
+    );
+    let password = stores
+        .credentials
+        .find(user_id)
+        .await
+        .expect("find")
+        .expect("her new password");
+    assert_eq!(password.password_hash().as_str(), "$argon2id$new");
+    assert!(password.is_email_verified(), "the link proved her address");
 }
 
 async fn identities_are_linked_once(store: &dyn ExternalIdentityRepository) {
@@ -1005,6 +1280,25 @@ mod one_time_tokens {
     }
 }
 
+mod resets {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [
+            a_reset_writes_nothing_once_its_link_is_deleted,
+            a_reset_completes_only_with_a_reset_link_of_its_users,
+            a_completed_reset_returns_the_sessions_that_revoke_all_would,
+        ];
+
+        #[tokio::test]
+        in_memory() => ResetStores::in_memory();
+
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => ResetStores::postgres(pool);
+    }
+}
+
 mod external_identities {
     use super::*;
 
@@ -1466,7 +1760,13 @@ mod postgres {
             .expect("install failure fixture");
         assert!(
             links
-                .complete_reset(user, PasswordHash::from_phc("rejected"), now)
+                .complete_reset(
+                    link.hash(),
+                    user,
+                    PasswordHash::from_phc("rejected"),
+                    now,
+                    now
+                )
                 .await
                 .is_err()
         );
@@ -1503,9 +1803,16 @@ mod postgres {
             Some(user)
         );
         links
-            .complete_reset(user, PasswordHash::from_phc("accepted"), now)
+            .complete_reset(
+                fresh.hash(),
+                user,
+                PasswordHash::from_phc("accepted"),
+                now,
+                now,
+            )
             .await
-            .expect("apply reset");
+            .expect("apply reset")
+            .expect("the claimed link is kept");
         assert!(
             credentials
                 .find(user)

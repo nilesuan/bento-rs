@@ -103,18 +103,12 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
         at: Timestamp,
         issued_since: Timestamp,
     ) -> Result<Vec<SessionId>, AppError> {
-        let mut sessions = Vec::new();
-        let mut tokens = lock(&self.tokens);
-        for token in tokens
-            .values_mut()
-            .filter(|token| token.user_id() == user_id)
-        {
-            token.revoke(at);
-            if token.issued_at() >= issued_since && !sessions.contains(&token.session_id()) {
-                sessions.push(token.session_id());
-            }
-        }
-        Ok(sessions)
+        Ok(revoke_every_session(
+            &mut lock(&self.tokens),
+            user_id,
+            at,
+            issued_since,
+        ))
     }
 
     async fn delete_all(&self, user_id: Uuid) -> Result<(), AppError> {
@@ -136,6 +130,29 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
         }
         Ok(expired.len() as u64)
     }
+}
+
+/// Revokes every token of every session of the user in `tokens`, and
+/// returns the sessions that issued a token at or after `issued_since`,
+/// revoked before or not: what [`RefreshTokenRepository::revoke_all`]
+/// returns.
+fn revoke_every_session(
+    tokens: &mut HashMap<TokenHash, RefreshToken>,
+    user_id: Uuid,
+    at: Timestamp,
+    issued_since: Timestamp,
+) -> Vec<SessionId> {
+    let mut sessions = Vec::new();
+    for token in tokens
+        .values_mut()
+        .filter(|token| token.user_id() == user_id)
+    {
+        token.revoke(at);
+        if token.issued_at() >= issued_since && !sessions.contains(&token.session_id()) {
+            sessions.push(token.session_id());
+        }
+    }
+    sessions
 }
 
 /// The keys of up to `limit` of `entries`, each an expiry and a key, that
@@ -219,13 +236,25 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
 
     async fn complete_reset(
         &self,
+        hash: &TokenHash,
         user_id: Uuid,
         password: PasswordHash,
         at: Timestamp,
-    ) -> Result<(), AppError> {
+        issued_since: Timestamp,
+    ) -> Result<Option<Vec<SessionId>>, AppError> {
+        // Every map stays locked from the check of the link to the end, as
+        // the user's lock is held in Postgres: an erasure deletes the links
+        // either before the check, and nothing is written, or after the
+        // writes, and then the password written.
         let mut links = lock(&self.tokens);
         let mut credentials = lock(&self.credentials.credentials);
         let mut refresh = lock(&self.refresh.tokens);
+        let kept = links.get(hash).is_some_and(|link| {
+            link.user_id() == user_id && link.purpose() == TokenPurpose::ResetPassword
+        });
+        if !kept {
+            return Ok(None);
+        }
         use std::collections::hash_map::Entry;
         let credential = match credentials.entry(user_id) {
             Entry::Occupied(entry) => {
@@ -241,13 +270,12 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
         }) {
             link.mark_used(at);
         }
-        for token in refresh
-            .values_mut()
-            .filter(|token| token.user_id() == user_id)
-        {
-            token.revoke(at);
-        }
-        Ok(())
+        Ok(Some(revoke_every_session(
+            &mut refresh,
+            user_id,
+            at,
+            issued_since,
+        )))
     }
 
     async fn invalidate_all(

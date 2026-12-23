@@ -2,7 +2,7 @@ use std::{fmt, sync::Arc};
 
 use identity_domain::{
     AttemptFlow, IdentityError, IdentityMailer, OneTimeTokenRepository, Password, PasswordHasher,
-    RefreshTokenRepository, TokenHash, TokenPurpose, UserAccounts, jobs::RevocationFlow,
+    TokenHash, TokenPurpose, UserAccounts, jobs::RevocationFlow,
 };
 use kernel::{Actor, AppError, Clock};
 
@@ -97,10 +97,15 @@ impl fmt::Debug for ResetPasswordInput {
 /// instance shares, a request that stops partway cannot free the link for
 /// another: one link starts at most one hash anywhere. A reset that fails
 /// after the link is spent needs a fresh link.
+///
+/// The password is written only while the link is still kept, in the
+/// transaction that ends the sessions and returns them to be listed. A
+/// reset whose user is erased while it hashes, which deletes their links,
+/// writes nothing and answers `identity.invalid_link`, as one that brings
+/// a spent link does: the erasure leaves no password behind (ADR 0042).
 #[derive(Clone)]
 pub struct ResetPassword {
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
-    refresh_tokens: Arc<dyn RefreshTokenRepository>,
     revocations: SessionRevocations,
     passwords: Arc<dyn PasswordHasher>,
     clock: Arc<dyn Clock>,
@@ -110,7 +115,6 @@ impl ResetPassword {
     pub fn new(ports: &IdentityPorts) -> Self {
         Self {
             one_time_tokens: ports.one_time_tokens.clone(),
-            refresh_tokens: ports.refresh_tokens.clone(),
             revocations: SessionRevocations::new(ports),
             passwords: ports.passwords.clone(),
             clock: ports.clock.clone(),
@@ -131,18 +135,19 @@ impl ResetPassword {
             .await?
             .ok_or(IdentityError::InvalidLink)?;
         let password_hash = self.passwords.hash(&password).await?;
-        self.one_time_tokens
-            .complete_reset(user_id, password_hash, now)
-            .await?;
-        // The password, the links and the refresh tokens changed in one
-        // transaction. Then the access tokens of every session that issued
-        // one that may still work, under any setting, revoked before or not.
-        // If listing them fails, a job lists them once the list answers
+        // The password, the links and the refresh tokens change in one
+        // transaction, and only while the link is still kept: an erasure
+        // that deleted the user's links during the hash leaves nothing to
+        // write. It returns the sessions that issued an access token that
+        // may still work, under any setting, revoked before or not, so no
+        // other transaction comes between the change and their listing. If
+        // listing them fails, a job lists them once the list answers
         // (ADR 0093), and the next reset lists them again.
         let sessions = self
-            .refresh_tokens
-            .revoke_all(user_id, now, now - REVOCATION_TTL)
-            .await?;
+            .one_time_tokens
+            .complete_reset(&hash, user_id, password_hash, now, now - REVOCATION_TTL)
+            .await?
+            .ok_or(IdentityError::InvalidLink)?;
         self.revocations
             .revoke(RevocationFlow::PasswordReset, user_id, &sessions)
             .await
@@ -154,14 +159,19 @@ mod tests {
     use std::sync::{LazyLock, Mutex};
 
     use async_trait::async_trait;
-    use identity_domain::{PasswordHash, jobs::RevocationToList};
-    use kernel::{ErrorKind, TimeDelta};
+    use identity_domain::{
+        PasswordHash, RefreshToken, RefreshTokenRepository, SessionId, jobs::RevocationToList,
+    };
+    use kernel::{ErrorKind, TimeDelta, Timestamp};
     use uuid::Uuid;
 
     use super::*;
     use crate::{
-        FlowLimits, MAX_ACCESS_TOKEN_TTL, RefreshSession, Session, SessionSettings,
-        testing::{ADDRESS, Harness, MovingClock, PASSWORD, TracedWarnings, UNLISTED, limit},
+        FlowLimits, MAX_ACCESS_TOKEN_TTL, RefreshSession, Session, SessionSettings, SignInInput,
+        testing::{
+            ADDRESS, Harness, MovingClock, NotedRevocations, PASSWORD, TracedWarnings, UNLISTED,
+            limit,
+        },
     };
 
     /// The password that the resets set: drawn once, as a test first reads
@@ -219,11 +229,70 @@ mod tests {
         }
     }
 
+    /// A store of refresh tokens that answers no call, as one whose pool
+    /// times out, or whose database fails over, just after a reset changed
+    /// the password.
+    struct RefreshTokensDown;
+
+    fn down() -> AppError {
+        AppError::internal("pool timed out while waiting for an open connection")
+    }
+
+    #[async_trait]
+    impl RefreshTokenRepository for RefreshTokensDown {
+        async fn insert(&self, _: &RefreshToken) -> Result<(), AppError> {
+            Err(down())
+        }
+
+        async fn find(&self, _: &TokenHash) -> Result<Option<RefreshToken>, AppError> {
+            Err(down())
+        }
+
+        async fn mark_used(&self, _: &TokenHash, _: Timestamp) -> Result<bool, AppError> {
+            Err(down())
+        }
+
+        async fn revoke_session(&self, _: SessionId, _: Timestamp) -> Result<(), AppError> {
+            Err(down())
+        }
+
+        async fn revoke_all(
+            &self,
+            _: Uuid,
+            _: Timestamp,
+            _: Timestamp,
+        ) -> Result<Vec<SessionId>, AppError> {
+            Err(down())
+        }
+
+        async fn delete_all(&self, _: Uuid) -> Result<(), AppError> {
+            Err(down())
+        }
+
+        async fn delete_expired(&self, _: Timestamp, _: u32) -> Result<u64, AppError> {
+            Err(down())
+        }
+    }
+
     fn input(token: &str, password: &str) -> ResetPasswordInput {
         ResetPasswordInput {
             token: token.to_owned(),
             password: password.to_owned(),
         }
+    }
+
+    /// Asks for a reset link for `email`, and returns its token.
+    async fn reset_link(harness: &Harness, email: &str) -> String {
+        harness
+            .accounts
+            .request_password_reset
+            .execute(&Actor::anonymous(), email)
+            .await
+            .unwrap();
+        harness
+            .mailer
+            .last_link("reset-password", email)
+            .expect("a reset link")
     }
 
     #[tokio::test]
@@ -341,6 +410,93 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(reused.code(), "identity.invalid_link");
+    }
+
+    #[tokio::test]
+    async fn a_reset_lists_the_sessions_that_the_transaction_which_wrote_the_password_returns() {
+        let harness = Harness::new();
+        let first = harness.sign_up("ada@example.com").await;
+        let second = harness.sign_in("ada@example.com", PASSWORD).await.unwrap();
+        let token = reset_link(&harness, "ada@example.com").await;
+        // From the change on, no other transaction answers: a reset that
+        // asked for the sessions in one would fail there, with the password
+        // changed and every access token still working.
+        let reset = ResetPassword::new(&IdentityPorts {
+            refresh_tokens: Arc::new(RefreshTokensDown),
+            ..harness.ports()
+        });
+
+        reset.execute(input(&token, &NEW_PASSWORD)).await.unwrap();
+
+        assert!(!harness.works(&first.access_token).await, "listed");
+        assert!(!harness.works(&second.access_token).await, "listed");
+        assert_eq!(harness.revocations_to_list(), [], "at once, with no job");
+        assert!(
+            harness
+                .sign_in("ada@example.com", &NEW_PASSWORD)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reset_lists_every_session_that_issued_a_token_in_the_last_61_minutes() {
+        let harness = Harness::new();
+        let now = harness.sign_up("ada@example.com").await;
+        let sign_in_ago = |ago: TimeDelta| {
+            let accounts = harness.accounts_at(-ago);
+            async move {
+                accounts
+                    .sign_in
+                    .execute(
+                        &Actor::anonymous(),
+                        SignInInput {
+                            email: "ada@example.com".to_owned(),
+                            password: PASSWORD.to_owned(),
+                        },
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        // An access token lives an hour at most: one issued 61 minutes ago
+        // may still work on an instance whose clock is a minute behind.
+        let last = sign_in_ago(REVOCATION_TTL).await;
+        let before = sign_in_ago(REVOCATION_TTL + TimeDelta::seconds(1)).await;
+        let token = reset_link(&harness, "ada@example.com").await;
+        let listed = Arc::new(NotedRevocations::new(harness.ports().revoked_tokens));
+        let reset = ResetPassword::new(&IdentityPorts {
+            revoked_tokens: listed.clone(),
+            ..harness.ports()
+        });
+
+        reset.execute(input(&token, &NEW_PASSWORD)).await.unwrap();
+
+        let mut sessions: Vec<Uuid> = listed
+            .sessions()
+            .into_iter()
+            .flat_map(|(sessions, _)| sessions)
+            .map(|session| session.as_uuid())
+            .collect();
+        sessions.sort();
+        let mut expected = vec![
+            harness.session_of(&now.access_token),
+            harness.session_of(&last.access_token),
+        ];
+        expected.sort();
+        let earlier = harness.session_of(&before.access_token);
+        assert_eq!(sessions, expected, "and not {earlier}, a second earlier");
+        let old_session = harness
+            .accounts
+            .refresh_session
+            .execute(&before.refresh_token)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            old_session.code(),
+            "identity.invalid_refresh_token",
+            "every session ends, listed or not"
+        );
     }
 
     #[tokio::test]
