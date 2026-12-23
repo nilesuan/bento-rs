@@ -198,19 +198,32 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
             .is_some_and(|token| token.mark_used(at)))
     }
 
-    async fn reset_password(
+    async fn claim_for_reset(
+        &self,
+        hash: &TokenHash,
+        at: Timestamp,
+    ) -> Result<Option<Uuid>, AppError> {
+        let mut links = lock(&self.tokens);
+        let Some(link) = links.get_mut(hash) else {
+            return Ok(None);
+        };
+        if !link.is_usable_for(TokenPurpose::ResetPassword, at) {
+            return Ok(None);
+        }
+        let user_id = link.user_id();
+        // Spend the link before returning, so the costly hash that follows
+        // cannot be started twice for one link.
+        link.mark_used(at);
+        Ok(Some(user_id))
+    }
+
+    async fn complete_reset(
         &self,
         user_id: Uuid,
-        hash: &TokenHash,
         password: PasswordHash,
         at: Timestamp,
     ) -> Result<(), AppError> {
         let mut links = lock(&self.tokens);
-        if !links.get(hash).is_some_and(|link| {
-            link.user_id() == user_id && link.is_usable_for(TokenPurpose::ResetPassword, at)
-        }) {
-            return Err(IdentityError::InvalidLink.into());
-        }
         let mut credentials = lock(&self.credentials.credentials);
         let mut refresh = lock(&self.refresh.tokens);
         use std::collections::hash_map::Entry;
