@@ -252,6 +252,11 @@ pub const INNER_CRATES: &[(&str, &str)] = &[
         "uuid",
         "IDs: UUIDv7, from the clock and the system's generator (ADR 0028)",
     ),
+    (
+        "vstd",
+        "Verus's library: the contracts and proofs that `cargo xtask prove` checks, in kernel \
+         and the domains alone (ADR 0091)",
+    ),
 ];
 
 /// Crates that bring I/O or a framework. An inner layer is refused every

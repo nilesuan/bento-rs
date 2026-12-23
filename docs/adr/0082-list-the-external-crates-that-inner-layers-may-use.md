@@ -12,7 +12,7 @@ That guard was a deny list, `FRAMEWORK_CRATES`, matched by name against each cra
 
 - **Nine crates for I/O, transport or a framework that the workspace uses were not on it**: `redis`, `object_store` and `aws-sdk-sesv2`, the clients of Redis, S3 and SES, which `shared/platform` and three infrastructure crates use; `rustls` (TLS), `dotenvy` (reads `.env`), `tempfile` (temporary files), `http-body-util` (HTTP bodies), `async-graphql-value` (GraphQL's values) and `tracing-subscriber` (subscribers).
 - **A domain could use them.** With `redis.workspace = true` in `modules/users/domain/Cargo.toml`, `cargo xtask architecture` printed "architecture: ok" and exited 0, though `cargo tree -p users-domain -e normal -i tokio` showed tokio through redis. With the nine at once, it passed too. With tokio, it failed.
-- **No inner crate used them.** The 23 inner crates of the 43 members named eleven crates from outside the workspace, all as normal dependencies: async-trait, base64, getrandom, hmac, serde, serde_json, sha2, thiserror, time, tracing and uuid. No member had a build dependency.
+- **No inner crate used them.** The 23 inner crates of the 43 members named eleven crates from outside the workspace, all as normal dependencies: async-trait, base64, getrandom, hmac, serde, serde_json, sha2, thiserror, time, tracing and uuid. Since #277, access's domain also names `vstd`, Verus's library, for its proofs ([ADR 0091](0091-prove-what-tests-cannot-cover-with-verus.md)), which makes twelve. No member had a build dependency.
 - **No unit test covered the rule.** `xtask/tests/architecture.rs` ran the check on the workspace alone, which passed whether or not the list was complete.
 
 The alternatives, from #207:
