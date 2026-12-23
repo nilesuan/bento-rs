@@ -13,3 +13,5 @@ rust-toolchain.toml
 **/fuzz/corpus
 **/fuzz/artifacts
 **/fuzz/coverage
+# A private signing key made in the checkout, as in the root's file.
+**/cosign.key
