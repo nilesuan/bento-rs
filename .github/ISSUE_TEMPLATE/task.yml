@@ -35,6 +35,19 @@ body:
     validations:
       required: true
   - type: textarea
+    id: decisions
+    attributes:
+      label: Decisions
+      description: For a new module or feature, your answers to the questions of [Decide before you build](https://github.com/nilesuan/bento-rs/blob/main/docs/decide-first.md), one per line. A small fix can leave this empty.
+      placeholder: |
+        - Clients: breaking: a cancel after 24 hours works today, and will get a 409. Allowed before the template's 1.0.0, and the changelog says so
+        - Errors: a new code, 409 `orders.cancellation_window_closed`
+        - Who may: as today
+        - Records: as today, someone else's cancel, in `orders.changes`
+        - Users' data: nothing new
+        - What it needs: a setting for the window, 24 hours by default
+        - Telemetry: nothing new: the REST route is measured by status, and no metric tells the mutation apart, which will do
+  - type: textarea
     id: context
     attributes:
       label: Context

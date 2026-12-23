@@ -70,7 +70,7 @@ On the same pushes as Commit, [Secrets](../.github/workflows/secrets.yml) scans 
 
 **REST compatibility**, in Pull request, compares the base's `server/openapi.json` with the change's, with oasdiff 1.46.0, and fails on each breaking change of oasdiff's level ERR, such as a route removed or an input made required, that [`server/openapi-breaking.md`](../server/openapi-breaking.md) does not declare. A pull request is compared with the base it merges into, and a push to `main` with the commit before it, never a branch with its own previous commit; with no document in the base, it passes ([ADR 0090](adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)). It does not catch all that [ADR 0037](adr/0037-what-the-api-promises-its-clients.md) calls breaking, such as a deprecated route removed too soon, so review still reads the document's diff; an optional field removed from a response, and a request's parameter or field removed without deprecation, fail, as [`server/openapi-levels.txt`](../server/openapi-levels.txt) raises them to ERR. It is not a required check until the maintainer adds it to the ruleset.
 
-**A renamed copy.** A new project starts with `cargo xtask rename` ([guide](guides/new-project.md#2-rename)), which puts its name wherever the template's stands. Code that counts on the length of that name, or holds it in an identifier, where a project's may have a dash, compiles here and not there. So, in the template's own repository, which GitHub marks as a template, Format and lint ends by renaming its checkout to `my-api`, and runs `cargo check` on the affected packages, tests included (#312). It runs none of the copy's tests: one that makes a secret of the name, say, fails only for a short name. To run them, on what you have committed, for a name of your choice:
+**A renamed copy.** A new project starts with `cargo xtask rename` ([guide](guides/new-project.md#2-rename)), which puts its name wherever the template's stands. Code that counts on the length of that name, or holds it in an identifier, where a project's may have a dash, compiles here and not there. So, in the template's own repository, which GitHub marks as a template, Format and lint ends by renaming its checkout to `my-api`, and runs `cargo check` on the affected packages, tests included (#312). It also checks that the rename left the migrations as they were, since the template's are merged already, and one that changed would fail Migrations on the project's first push, and runs the architecture check (#324). It runs none of the copy's tests: one that makes a secret of the name, say, fails only for a short name. To run them, on what you have committed, for a name of your choice:
 
 ```sh
 git worktree add --detach ../renamed &&
@@ -109,7 +109,8 @@ Each push checks what its branch has changed since it left `main`, so the checks
 | The root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `clippy.toml`, `rustfmt.toml`, `deny.toml`, `xtask/src/rename.rs` or a workflow | Everything | Every integration | Checked |
 | The `Dockerfile`, `.dockerignore`, or the scan's settings, `.github/grype.yaml` | Nothing | None | The image alone |
 | An `AGENTS.md` or `CLAUDE.md`, in any folder | `xtask`, whose architecture test checks them | None | Skipped |
-| The docs, or any other file outside every crate | Nothing | None | Skipped |
+| Another Markdown file outside every crate, such as the docs | `xtask`, whose architecture test checks its links | None | Skipped |
+| Any other file outside every crate, such as `.env.example` | Nothing | None | Skipped |
 
 `server` links every module, so it is checked whenever any module changes, and so is `xtask`, whose architecture test reads every crate's manifest. The Migrations job checks every migration of the branch against where it left the default branch, whenever a package is affected ([guide](guides/change-the-database-schema.md#the-check)).
 
@@ -130,7 +131,7 @@ As a pull request does, they stop if a service does not start, make every run wh
 
 Each package runs the tests of the integrations that the change calls for there. When a change calls for RabbitMQ's tests in `jobs-infrastructure` and Postgres's in `users-infrastructure`, a run with both filters would also run the Postgres tests of `jobs-infrastructure`, which the change does not call for, so each package gets a run of its own.
 
-**Fuzzing.** A pull request fuzzes for five minutes whenever a package is affected or `.clusterfuzzlite/` changes, which `cargo xtask affected --github` prints as `fuzz=true` ([below](#fuzzing)). A change to agents' instructions alone does not count.
+**Fuzzing.** A pull request fuzzes for five minutes whenever a package is affected or `.clusterfuzzlite/` changes, which `cargo xtask affected --github` prints as `fuzz=true` ([below](#fuzzing)). A change to agents' instructions, or to other Markdown files outside every crate, alone does not count.
 
 ## Fuzzing
 
