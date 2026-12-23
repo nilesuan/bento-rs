@@ -482,7 +482,7 @@
             }
           },
           "429": {
-            "description": "`temporarily_unavailable`: too many token requests from this address. `Retry-After` says how long to wait.",
+            "description": "`temporarily_unavailable`: too many token requests from this address, or, where the server limits requests to every route, too many requests from the caller. `Retry-After` says how long to wait.",
             "content": {
               "application/json": {
                 "schema": {

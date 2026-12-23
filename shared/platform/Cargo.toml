@@ -38,7 +38,8 @@ kernel = { workspace = true, features = ["testing"] }
 # In-memory exporters, and a Sentry client that keeps its events.
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 sentry = { workspace = true, features = ["test"] }
-tokio.workspace = true
+# `test-util`: tests that stop the clock, so that a wait takes no time.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

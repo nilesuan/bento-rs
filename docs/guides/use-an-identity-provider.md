@@ -274,7 +274,7 @@ Deleted at the provider first, they get no new token. A request that checked the
 | Response | When |
 | --- | --- |
 | The caller is anonymous; a route that needs a user answers 401 with `WWW-Authenticate: Bearer error="invalid_token"` | The token's signature, issuer, audience or expiry is wrong, or it names no user |
-| 403 `identity.email_required` | A new user's token is good but has no email address. The caller is not made anonymous: the request is refused whatever its route, account flows included |
+| 403 `identity.email_required` | A new user's token is good but has no email address. The caller is not made anonymous: the request is refused whatever its route, account flows included, and counts against the caller's address where requests are limited |
 | 403 `identity.email_unverified` | A new user's token does not say that the provider has confirmed the address: it says `false`, or, unless `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true`, nothing. As above, whatever the route |
 | 422 `users.invalid_email` | A new user's address is not one that this server takes: it is not `local@domain.tld`, or it holds a character that does not show, such as a zero-width space ([ADR 0127](../adr/0127-refuse-invisible-characters-in-email-addresses.md)). As above, whatever the route |
 | 500 `internal` | The token names a key the API does not have, and the provider's keys cannot be fetched: an outage at the provider, not a bad token |

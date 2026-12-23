@@ -20,6 +20,9 @@ src/health.rs          the health probes, for serve and for work (APP_HEALTH_POR
 src/auth.rs            middleware: access token and address -> kernel::Actor for each request
 src/attempts.rs        the identity module's limits on attempts: settings -> AttemptLimits, where they are counted,
                        the identity.attempts.refused metric, and the check of their script as serve and work start
+src/rate_limits.rs     middleware: the limits on requests to every route but the probes (APP_RATE_LIMIT_*, ADR 0084),
+                       per principal or per address, counted in the attempts' store, each kind apart; a route's own in app.rs's route_limits();
+                       and the check that they can be counted, as serve starts
 src/features.rs        CountedFlags, the kernel::FeatureFlags that modules ask: counts each check, the features.checks metric
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
 src/graphql.rs         the GraphQL schema, merged from every module
@@ -38,12 +41,14 @@ tests/commands.rs      serve and work stop at start where they cannot store file
                        serve and work warn once at start that MAIL_TRANSPORT=log sends no email;
                        serve and work warn once at start when the identity module's cache server may evict keys or does not say, and stop when it refuses
                        the revocation script, or, unless an identity provider keeps the accounts or every AUTH_LIMIT_* count is 0, the attempts' script; the others neither ask it
-                       nor run either script;
-                       serve stops at once with APP_GRAPHIQL=true but not APP_GRAPHQL_INTROSPECTION;
+                       nor run either script; serve alone, with a limit on requests on, stops when it refuses that script on the requests' keys, unless a provider keeps the accounts;
+                       serve stops at once with APP_GRAPHIQL=true but not APP_GRAPHQL_INTROSPECTION,
+                       and before its workers start with APP_RATE_LIMIT_WINDOW_SECS out of range;
                        processes that migrate at once take turns; grant-role takes an id, and refuses an address
 tests/mail_transport.rs  a start that sends no email does not warn of MAIL_TRANSPORT=log; each but migrate warns, once,
                        of an http APP_WEB_URL off this machine
-tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue
+tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue;
+                       serve limits requests once APP_RATE_LIMIT_* sets a limit, but never the probes
 tests/support/         what the tests that run the binary share: a database of their own, requests over TCP
 ```
 
@@ -75,10 +80,12 @@ tests/support/         what the tests that run the binary share: a database of t
   - start with `TestApp::in_memory()`;
   - then use `sign_up`, `admin`, `grant`, `get_as`, `post_as`, `graphql_as`, `run_jobs` and `emails`;
   - `advance(by)` moves the app's clock on, `now()` reads it, and `sweep()` deletes what is past its retention period, as the `Sweeper` does;
-  - GraphiQL and introspection are off, as in a deployment that sets neither: `TestApp::with_graphql(graphiql, introspection)` turns them on.
+  - GraphiQL and introspection are off, as in a deployment that sets neither: `TestApp::with_graphql(graphiql, introspection)` turns them on;
+  - requests are not limited, as in a deployment that sets no `APP_RATE_LIMIT_*`: `TestApp::with_request_limits(limits, routes)` sets them, and counts in memory.
 
   A new route or GraphQL field gets a test there, for REST and for GraphQL, and a row in `tests/api/refusals.rs` for each action that it asks for, which checks that a caller whom no policy allows it is refused ([testing](../docs/testing.md#writing-tests)).
 - **GraphiQL's page loads only the files it names by exact version and `integrity` hash**, which `POLICY`, in `src/graphiql.rs`, names too, with the hash of the page's own script. A change to the page, a version or a hash changes both, as [ADR 0076](../docs/adr/0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md) says; `tests/api/graphiql.rs` checks that they agree.
+- **A route's own limits on requests** are declared in `route_limits()` in `src/app.rs`, beside the routes, by method and route as the router declares it: its requests then count apart, in place of the default, and a test fails on a limit that names no route ([ADR 0084](../docs/adr/0084-limit-requests-to-every-route.md)). The probes are merged after the limiter's `route_layer`, and stay so: they are never counted.
 - **GraphiQL reads the schema with the page's own query**: graphql-js's, with its fragment `TypeRef` cut to 4 `ofType`, 10 fields deep, since GraphiQL's own is 15 deep and every operation is held to 10. `tests/api/graphiql.rs` sends it, and fails when a type in the schema is wrapped in more than 4 lists and non-nulls, such as `[[String!]!]!`, as GraphiQL would then build no schema from what the query reads.
 - **`schema.graphql`** is rewritten by `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` when the GraphQL schema changes. Never edit it by hand.
 - **Every REST route is in the OpenAPI document** ([ADR 0078](../docs/adr/0078-describe-the-rest-api-with-a-generated-openapi-document.md)). A module's `router` returns an `OpenApiRouter`, and registers each route with `.routes(routes!(handler, …))`, from the handler's `#[utoipa::path]`, never with `.route(…)`, which serves a route the document lacks; its wire types derive `ToSchema`, its query structs `IntoParams`. `openapi()` builds the document from the routers that `App::router` serves, with `web::ApiConventions`. `openapi.json` is rewritten by `UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi`; never edit it by hand. `tests/api/openapi.rs` sends every operation, and counts the paths, operations and paged lists: change `PATHS`, `OPERATIONS` and `LISTS` with a route.
