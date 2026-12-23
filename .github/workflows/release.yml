@@ -47,12 +47,14 @@ jobs:
       # To read the history, and compare the commit with the default branch.
       contents: read
     steps:
-      # Only a version tag's run publishes, as the release environment
-      # allows: a tag whose name starts with `v` and holds no `/`. Any other
-      # run stops here, before it reads or builds anything (ADR 0057).
+      # Only a version tag's run publishes: a tag whose name starts with `v`,
+      # has at least one character after it, and holds no `/`. The release
+      # environment allows each such tag, and `v` alone, which names no
+      # version. Any other run stops here, before it reads or builds
+      # anything (ADR 0057).
       - name: Check that a version tag runs this
         run: |
-          if [ "$GITHUB_REF_TYPE" != tag ] || [[ "$GITHUB_REF_NAME" != v* ]] || [[ "$GITHUB_REF_NAME" == */* ]]; then
+          if [ "$GITHUB_REF_TYPE" != tag ] || [[ "$GITHUB_REF_NAME" != v?* ]] || [[ "$GITHUB_REF_NAME" == */* ]]; then
             echo "::error::$GITHUB_REF is not a version tag: only a run on a tag such as v0.1.0 publishes an image. Run it on one: gh workflow run release.yml --ref v0.1.0"
             exit 1
           fi
@@ -257,10 +259,9 @@ jobs:
       # path into a certificate in Sigstore's public logs. That suits a
       # public repository. A private one signs with a key instead, kept in
       # the release environment's secrets COSIGN_PRIVATE_KEY and
-      # COSIGN_PASSWORD, or publishes nothing: make the pair with
-      # `cosign generate-key-pair`, set each with `gh secret set <name>
-      # --env release`, then delete cosign.key and publish cosign.pub.
-      # Decided before anything is pushed.
+      # COSIGN_PASSWORD, or publishes nothing: docs/guides/new-project.md
+      # says in section 7 how to make the pair and set them. Decided before
+      # anything is pushed.
       - name: Choose how to sign
         id: signing
         env:
@@ -270,7 +271,7 @@ jobs:
           if [ -n "$KEY" ]; then
             echo "with=key" >> "$GITHUB_OUTPUT"
           elif [ "$PRIVATE" = true ]; then
-            echo "::error::A private repository signs with a key, so that its name stays out of Sigstore's public logs. Make one with cosign generate-key-pair, set COSIGN_PRIVATE_KEY and COSIGN_PASSWORD in the release environment (gh secret set COSIGN_PRIVATE_KEY --env release < cosign.key), then delete cosign.key and publish cosign.pub"
+            echo "::error::A private repository signs with a key, so that its name stays out of Sigstore's public logs. Make a key pair, and set COSIGN_PRIVATE_KEY and COSIGN_PASSWORD in the release environment, as docs/guides/new-project.md says in section 7"
             exit 1
           else
             echo "with=identity" >> "$GITHUB_OUTPUT"
@@ -432,8 +433,18 @@ jobs:
             args+=(--tag "$tag")
           done
           docker buildx imagetools create "${args[@]}" "$IMAGE@$DIGEST"
+          # The tags are out by now, so fail only when one names another
+          # image, or cannot be read: a failure shows a published release as
+          # failed. Read docker's answer whole, then search it. In a pipe,
+          # awk stops at the digest, and docker dies of SIGPIPE if it is
+          # still writing. `--format` would print the digest alone, but
+          # fetches the image's configuration too, which can fail as well.
           for tag in "${published[@]}"; do
-            named=$(docker buildx imagetools inspect "$tag" | awk '$1 == "Digest:" { print $2; exit }')
+            if ! shown=$(docker buildx imagetools inspect "$tag"); then
+              echo "::error::$tag could not be read back, after this run pushed its tags. Don't run it again: that would build another image and move the tags to it. Check what each names, docker buildx imagetools inspect <tag>. If each names $DIGEST, the release is published; if not, see the deployment procedure in docs/product/build-and-deployment.md. Pushed: ${published[*]}"
+              exit 1
+            fi
+            named=$(awk '$1 == "Digest:" { print $2; exit }' <<< "$shown")
             if [ "$named" != "$DIGEST" ]; then
               echo "::error::$tag names $named, not the signed $DIGEST"
               exit 1

@@ -2817,6 +2817,7 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
+ "sha2 0.11.3",
  "thiserror",
  "uuid",
 ]
@@ -2828,6 +2829,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-sdk-sqs",
+ "jobs-application",
  "jobs-domain",
  "kernel",
  "lapin",
@@ -4104,6 +4106,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "quick-xml"
 version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4904,6 +4917,7 @@ dependencies = [
  "files-domain",
  "files-infrastructure",
  "http-body-util",
+ "hyper-util",
  "identity-api",
  "identity-application",
  "identity-contracts",
@@ -6652,10 +6666,13 @@ name = "xtask"
 version = "0.2.0"
 dependencies = [
  "proc-macro2",
+ "pulldown-cmark",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "syn 2.0.119",
+ "time",
+ "unicode-properties",
 ]
 
 [[package]]

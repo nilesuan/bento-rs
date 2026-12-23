@@ -5,25 +5,36 @@
 //! down, `serve`, which checks tokens and queues jobs, refuses to start, and
 //! so does `work` without RabbitMQ, while `work` without the provider, and the
 //! commands that repair access without either, still run. Where SES's
-//! settings name no region, `work`, and `serve` while it runs the workers,
-//! which send email, refuse to start, while `serve` without them, and the
-//! other commands, which read none of those settings, still run. A pool of
+//! settings name no region, or the configured sender refuses the SMTP URL,
+//! the sender's address or a provider's API URL, `work`, and `serve` while
+//! it runs the workers, which send email, refuse to start, and say what was
+//! refused, while `serve` without them, and the other commands, which read
+//! none of those settings, still run. `work`, and `serve` while it runs the
+//! workers, warn once as they start with `MAIL_TRANSPORT=log` that no email
+//! is sent, and `serve` without them, which sends none, does not. A pool of
 //! no connections is refused as every command starts, with an error rather
-//! than a panic. With a cache server for the identity module, `serve` and
+//! than a panic. While `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each start
+//! but `migrate`'s warns so, once. With a cache server for the identity module, `serve` and
 //! `work`, which use its list of revoked tokens, warn once as they start
 //! when the server may evict keys, or does not say whether it does, as
 //! ElastiCache and MemoryDB, which refuse `CONFIG`, do not, and stop when
 //! it refuses the list's script, as a server whose ACL does not let its
-//! user run scripts does, or the script that counts attempts, as one whose
+//! user run scripts does, or what reads the list, as one whose ACL does not
+//! let its user run `INFO`, or whose `INFO` names no `run_id`, does, or the
+//! script that counts attempts, as one whose
 //! ACL does not let its user reach the counts' keys does, naming the
 //! variable and never its password. Behind an identity provider, which
-//! keeps the accounts, or with every `AUTH_LIMIT_*` count at 0, nothing
+//! keeps the accounts, nothing reads the list; there, or with every
+//! `AUTH_LIMIT_*` count at 0, nothing
 //! counts attempts, and they do not run that script; the other commands neither ask it nor run either script, and
 //! still run where it refuses both. GraphiQL without introspection stops `serve`,
 //! the one command that serves GraphQL, before it reaches anything, while
 //! `migrate` still runs. Processes that migrate a database at once take turns: three
 //! `migrate` started together all succeed and leave no index invalid, and
-//! one that waits for its turn says so once.
+//! one that waits for its turn says so once. `grant-role` gives the role to
+//! the user with the id it is given, and names their address; it refuses an
+//! address, which anyone may have signed up with, before it reaches anything,
+//! and does not print what it refuses.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -56,16 +67,20 @@ mod binary {
 
     const JWT_SECRET: (&str, &str) = ("AUTH_JWT_SECRET", "commands-test-only-0123456789abcdef");
 
+    /// A user id that nobody has, and what `grant-role` says of it.
+    const NOBODY: &str = "01a23e7c-fcbf-77c7-b536-cd57d9f17e3f";
+    const NO_USER: &str = "no user has the id 01a23e7c-fcbf-77c7-b536-cd57d9f17e3f";
+
     /// The binary, run in `dir` with only these variables. The settings that
     /// choose a backend are given, so that a `.env` above `dir`, which the
     /// binary would read for what is not set, changes nothing that matters.
-    fn bento(args: &[&str], database: &str, dir: &Path, files: &Path) -> Output {
-        bento_with(args, database, dir, files, &[JWT_SECRET])
+    fn run_binary(args: &[&str], database: &str, dir: &Path, files: &Path) -> Output {
+        run_binary_with(args, database, dir, files, &[JWT_SECRET])
     }
 
-    /// As [`bento`], with `env` instead of its `AUTH_JWT_SECRET`. `env` may
-    /// set again what [`bento`] sets.
-    fn bento_with(
+    /// As [`run_binary`], with `env` instead of its `AUTH_JWT_SECRET`.
+    /// `env` may set again what [`run_binary`] sets.
+    fn run_binary_with(
         args: &[&str],
         database: &str,
         dir: &Path,
@@ -77,7 +92,7 @@ mod binary {
             .expect("the binary runs")
     }
 
-    /// The command that [`bento_with`] runs.
+    /// The command that [`run_binary_with`] runs.
     fn command(
         args: &[&str],
         database: &str,
@@ -149,7 +164,7 @@ mod binary {
         // A directory that cannot be written, and one that cannot be made.
         for files in [dir.path().to_owned(), dir.absent()] {
             for command in ["serve", "work"] {
-                let output = bento(&[command], nowhere, dir.path(), &files);
+                let output = run_binary(&[command], nowhere, dir.path(), &files);
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 assert!(!output.status.success(), "{command} started: {stderr}");
                 let expected = format!("FILES_LOCAL_DIR {} cannot be written", files.display());
@@ -167,7 +182,7 @@ mod binary {
         // Nothing answers there: the setting is read before anything connects.
         let nowhere = "postgres://nobody@127.0.0.1:1/none";
 
-        let output = bento_with(
+        let output = run_binary_with(
             &["migrate"],
             nowhere,
             dir.path(),
@@ -185,6 +200,34 @@ mod binary {
     }
 
     #[test]
+    fn grant_role_refuses_an_address_before_it_reaches_anything() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // Nothing answers there: the id is read before anything connects.
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+
+        // Stands for an access token, given by mistake.
+        let token = "header.payload.signature";
+        // What to give instead.
+        let an_id = "The person reads their id with their own token, from GET /api/v1/users/me";
+        let a_role = "role names are 1 to 63 lower-case letters";
+        for (user, role, refused, says) in [
+            ("ada@example.com", "admin", "ada@example.com", an_id),
+            (token, "admin", token, an_id),
+            (NOBODY, token, token, a_role),
+        ] {
+            let output = run_binary(&["grant-role", user, role], nowhere, dir.path(), dir.path());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains(says), "{stderr}");
+            // Not what it refused, which a log may keep.
+            assert!(!stderr.contains(refused), "{stderr}");
+            assert!(output.stdout.is_empty(), "nothing is printed");
+            assert!(!stderr.contains("connecting to the databases"), "{stderr}");
+        }
+    }
+
+    #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
     fn one_off_commands_run_where_files_cannot_be_written() {
         let database = Database::create(
@@ -198,24 +241,20 @@ mod binary {
         // write in it.
         let files = dir.absent();
 
-        let migrate = bento(&["migrate"], &database.url, dir.path(), &files);
+        let migrate = run_binary(&["migrate"], &database.url, dir.path(), &files);
         let stderr = String::from_utf8_lossy(&migrate.stderr);
         assert!(migrate.status.success(), "{stderr}");
 
         // It gets through startup, with every module wired, to its own error.
         // attach-policy and detach-policy start the same way.
-        let email = format!("nobody-{}@example.com", std::process::id());
-        let grant = bento(
-            &["grant-role", &email, "admin"],
+        let grant = run_binary(
+            &["grant-role", NOBODY, "admin"],
             &database.url,
             dir.path(),
             &files,
         );
         let stderr = String::from_utf8_lossy(&grant.stderr);
-        assert!(
-            stderr.contains(&format!("no user has the email {email:?}")),
-            "{stderr}"
-        );
+        assert!(stderr.contains(NO_USER), "{stderr}");
         assert!(!stderr.contains("FILES_LOCAL_DIR"), "{stderr}");
         assert!(!files.exists(), "the commands made FILES_LOCAL_DIR");
     }
@@ -230,12 +269,12 @@ mod binary {
         let dir = tempfile::tempdir().expect("a directory");
         let files = dir.path().join("files");
 
-        let migrate = bento_with(&["migrate"], &database.url, dir.path(), &files, &[]);
+        let migrate = run_binary_with(&["migrate"], &database.url, dir.path(), &files, &[]);
         let stderr = String::from_utf8_lossy(&migrate.stderr);
         assert!(migrate.status.success(), "{stderr}");
 
-        let grant = bento_with(
-            &["grant-role", "nobody@example.com", "admin"],
+        let grant = run_binary_with(
+            &["grant-role", NOBODY, "admin"],
             &database.url,
             dir.path(),
             &files,
@@ -244,6 +283,52 @@ mod binary {
         let stderr = String::from_utf8_lossy(&grant.stderr);
         assert!(!grant.status.success(), "{stderr}");
         assert!(stderr.contains("AUTH_JWT_SECRET"), "{stderr}");
+    }
+
+    /// ADR 0085: whoever knows a secret that `AUTH_JWT_PREVIOUS_SECRETS`
+    /// lists can sign a token for anyone, so each start that accepts some
+    /// says how many, once, and never which. `migrate` accepts none, and
+    /// runs whatever the list holds.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn each_start_but_migrate_warns_once_while_previous_jwt_secrets_are_listed() {
+        let database = Database::create(
+            "previous_secrets",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let run = |args: &[&str], previous: &str| {
+            let env = [
+                JWT_SECRET,
+                ("AUTH_JWT_PREVIOUS_SECRETS", previous),
+                ("LOG_FORMAT", "json"),
+            ];
+            run_binary_with(args, &database.url, dir.path(), &files, &env)
+        };
+        let grant_role = ["grant-role", NOBODY, "admin"];
+        let one = "hunter2".repeat(5);
+        let two = format!("{one},{}", "secret".repeat(6));
+        let says = "AUTH_JWT_PREVIOUS_SECRETS is set";
+
+        let migrate = run(&["migrate"], "hunter2");
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        assert_eq!(warnings(&stdout_lines(&migrate), says), 0);
+
+        // Through startup, with every module wired, to its own error.
+        for (previous, listed) in [(one.as_str(), 1), (two.as_str(), 2), ("", 0)] {
+            let grant = run(&grant_role, previous);
+            let stderr = String::from_utf8_lossy(&grant.stderr);
+            assert!(stderr.contains(NO_USER), "{stderr}");
+            let lines = stdout_lines(&grant);
+            let warned = usize::from(listed > 0);
+            assert_eq!(warnings(&lines, says), warned, "{lines:#?}");
+            let how_many = format!(r#""listed":{listed}"#);
+            assert_eq!(warnings(&lines, &how_many), warned, "{lines:#?}");
+            let shown = lines.iter().any(|line| line.contains("hunter2"));
+            assert!(!shown, "never the secret");
+        }
     }
 
     /// Whether `stderr` names both of GraphiQL's settings.
@@ -293,7 +378,7 @@ mod binary {
         ];
 
         // It serves no GraphQL, so GraphiQL's settings do not stop it.
-        let migrate = bento_with(&["migrate"], &database.url, dir.path(), &files, &env);
+        let migrate = run_binary_with(&["migrate"], &database.url, dir.path(), &files, &env);
         let stderr = String::from_utf8_lossy(&migrate.stderr);
         assert!(migrate.status.success(), "{stderr}");
         assert!(!names_graphiqls_settings(&stderr), "{stderr}");
@@ -437,7 +522,7 @@ mod binary {
         let files = dir.path().join("files");
         let down = Down::new();
         let env: Vec<_> = down.provider().into_iter().chain(down.broker()).collect();
-        let run = |args: &[&str]| bento_with(args, &database.url, dir.path(), &files, &env);
+        let run = |args: &[&str]| run_binary_with(args, &database.url, dir.path(), &files, &env);
 
         let migrate = run(&["migrate"]);
         let stderr = String::from_utf8_lossy(&migrate.stderr);
@@ -462,12 +547,9 @@ mod binary {
         }
 
         // Through startup to its own error: nobody has signed up.
-        let grant = run(&["grant-role", "nobody@example.com", "admin"]);
+        let grant = run(&["grant-role", NOBODY, "admin"]);
         let stderr = String::from_utf8_lossy(&grant.stderr);
-        assert!(
-            stderr.contains(r#"no user has the email "nobody@example.com""#),
-            "{stderr}"
-        );
+        assert!(stderr.contains(NO_USER), "{stderr}");
     }
 
     #[test]
@@ -550,7 +632,7 @@ mod binary {
             ("AWS_SHARED_CREDENTIALS_FILE", credentials.as_str()),
             ("AWS_EC2_METADATA_DISABLED", "true"),
         ];
-        let run = |args: &[&str]| bento_with(args, &database.url, dir.path(), &files, &env);
+        let run = |args: &[&str]| run_binary_with(args, &database.url, dir.path(), &files, &env);
 
         let migrate = run(&["migrate"]);
         let stderr = String::from_utf8_lossy(&migrate.stderr);
@@ -564,12 +646,9 @@ mod binary {
             assert!(output.status.success(), "{args:?}: {stderr}");
         }
         // Through startup to its own error: nobody has signed up.
-        let grant = run(&["grant-role", "nobody@example.com", "admin"]);
+        let grant = run(&["grant-role", NOBODY, "admin"]);
         let stderr = String::from_utf8_lossy(&grant.stderr);
-        assert!(
-            stderr.contains(r#"no user has the email "nobody@example.com""#),
-            "{stderr}"
-        );
+        assert!(stderr.contains(NO_USER), "{stderr}");
 
         for args in ["serve", "work"] {
             let (started, stderr) =
@@ -588,17 +667,152 @@ mod binary {
         );
     }
 
+    /// Mail settings that the configuration takes and the sender they choose
+    /// refuses, each with what that sender says of it.
+    const REFUSED_BY_THE_SENDER: [(&[(&str, &str)], &str); 3] = [
+        (
+            // `tls`, misspelt.
+            &[
+                ("MAIL_TRANSPORT", "smtp"),
+                ("MAIL_SMTP_URL", "smtp://smtp.example:587?tsl=required"),
+            ],
+            "invalid SMTP URL",
+        ),
+        (
+            &[("MAIL_TRANSPORT", "smtp"), ("MAIL_FROM", "not an address")],
+            "invalid sender address",
+        ),
+        (
+            &[
+                ("MAIL_TRANSPORT", "resend"),
+                ("MAIL_API_KEY", "key"),
+                ("MAIL_API_URL", "http://api.example"),
+            ],
+            "invalid MAIL_API_URL",
+        ),
+    ];
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn only_the_commands_that_send_email_stop_at_a_mail_setting_that_the_sender_refuses() {
+        let database = Database::create(
+            "mail_settings",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let port = free_port();
+
+        for (settings, refusal) in REFUSED_BY_THE_SENDER {
+            let mut env = vec![
+                JWT_SECRET,
+                ("APP_PORT", port.as_str()),
+                ("LOG_FORMAT", "json"),
+            ];
+            env.extend(settings);
+            let run =
+                |args: &[&str]| run_binary_with(args, &database.url, dir.path(), &files, &env);
+
+            for args in [
+                &["migrate"][..],
+                &["detach-policy", "admin", "AdministratorAccess"],
+                &["attach-policy", "admin", "AdministratorAccess"],
+            ] {
+                let output = run(args);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{args:?}, {settings:?}: {stderr}");
+            }
+            // Through startup to its own error: nobody has signed up.
+            let grant = run(&["grant-role", NOBODY, "admin"]);
+            let stderr = String::from_utf8_lossy(&grant.stderr);
+            assert!(stderr.contains(NO_USER), "{settings:?}: {stderr}");
+
+            for args in ["serve", "work"] {
+                let (started, stderr) =
+                    run_to_the_end(command(&[args], &database.url, dir.path(), &files, &env));
+                assert!(!started, "{args} started with {settings:?}");
+                assert!(stderr.contains(refusal), "{args}, {settings:?}: {stderr}");
+            }
+
+            // Without its workers, `serve` sends no email either. It listens
+            // for SIGTERM before it logs this.
+            env.push(("APP_RUN_WORKERS", "false"));
+            runs_until_told_to_stop(
+                command(&["serve"], &database.url, dir.path(), &files, &env),
+                "background workers off",
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn each_start_that_uses_the_log_transport_warns_once() {
+        const NO_EMAIL: &str = "no email is sent (MAIL_TRANSPORT=log)";
+        let database = Database::create(
+            "log_transport",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let port = free_port();
+
+        // The transport; whether the workers run, which alone send email; and
+        // how many times the start warns.
+        for (args, transport, workers, expected) in [
+            ("work", "log", "true", 1),
+            ("work", "smtp", "true", 0),
+            ("serve", "log", "true", 1),
+            ("serve", "log", "false", 0),
+        ] {
+            let env = [
+                JWT_SECRET,
+                ("APP_PORT", port.as_str()),
+                ("APP_RUN_WORKERS", workers),
+                ("MAIL_TRANSPORT", transport),
+                ("LOG_FORMAT", "json"),
+            ];
+            // Each has made its sender, and listens for SIGTERM, before it
+            // logs this.
+            let said = match args {
+                "work" => "running background jobs",
+                _ => "listening",
+            };
+            let lines = runs_until_told_to_stop(
+                command(&[args], &database.url, dir.path(), &files, &env),
+                said,
+            );
+            assert_eq!(
+                warnings(&lines, NO_EMAIL),
+                expected,
+                "{args}, {transport}, APP_RUN_WORKERS={workers}: {lines:#?}"
+            );
+        }
+    }
+
     /// A cache server on this machine, for the identity module
     /// (`IDENTITY_CACHE_URL`). It answers `PING`, and `AUTH` whatever the
     /// password; `CONFIG` with its `maxmemory-policy`, or, without one, with
-    /// an error, as ElastiCache and MemoryDB do; `EVAL` as a script that
-    /// returns 1 does, or with the error it is given, for every script or
-    /// for those whose first key starts as it is told; and anything else
-    /// with an error, which the client ignores as it connects. It keeps the
-    /// name of each command it is sent.
+    /// an error, as ElastiCache and MemoryDB do; `EVAL` as the scripts that
+    /// the module runs do, or with the error it is given, for every script or
+    /// for those whose first key starts as it is told; `MGET` as one that
+    /// has none of the keys does; `INFO` with its `run_id`, or as it is
+    /// told; and anything else with an error, which the client ignores as it
+    /// connects. It keeps the name of each command it is sent.
     struct FakeCache {
         url: String,
         names: Arc<Mutex<Vec<String>>>,
+    }
+
+    /// How a [`FakeCache`] answers.
+    #[derive(Clone, Copy)]
+    struct Answers {
+        policy: Option<&'static str>,
+        /// The error that `EVAL` gets where the script's first key starts
+        /// with `keys`.
+        refusal: Option<&'static str>,
+        keys: &'static str,
+        /// What `INFO` gets, or the error.
+        info: Result<&'static str, &'static str>,
     }
 
     impl FakeCache {
@@ -619,6 +833,25 @@ mod binary {
             refusal: Option<&'static str>,
             keys: &'static str,
         ) -> Self {
+            Self::start(Answers {
+                policy,
+                refusal,
+                keys,
+                info: Ok(RUN),
+            })
+        }
+
+        /// One that runs scripts, and answers `INFO` with `info`.
+        fn informing(info: Result<&'static str, &'static str>) -> Self {
+            Self::start(Answers {
+                policy: Some("noeviction"),
+                refusal: None,
+                keys: "",
+                info,
+            })
+        }
+
+        fn start(answers: Answers) -> Self {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
             let address = listener.local_addr().expect("a bound address");
             let url = format!("redis://{address}");
@@ -627,7 +860,7 @@ mod binary {
             thread::spawn(move || {
                 for client in listener.incoming().map_while(Result::ok) {
                     let kept = Arc::clone(&kept);
-                    thread::spawn(move || answer(client, policy, refusal, keys, &kept));
+                    thread::spawn(move || answer(client, answers, &kept));
                 }
             });
             Self { url, names }
@@ -637,16 +870,15 @@ mod binary {
         fn names(&self) -> Vec<String> {
             self.names.lock().expect("the names").clone()
         }
+
+        /// How many of the commands it was sent are called `name`.
+        fn count(&self, name: &str) -> usize {
+            self.names().iter().filter(|sent| *sent == name).count()
+        }
     }
 
     /// Answers `client`, for a [`FakeCache`], until it goes.
-    fn answer(
-        client: TcpStream,
-        policy: Option<&str>,
-        refusal: Option<&str>,
-        keys: &str,
-        names: &Mutex<Vec<String>>,
-    ) {
+    fn answer(client: TcpStream, answers: Answers, names: &Mutex<Vec<String>>) {
         let _ = client.set_nodelay(true);
         let Ok(mut replies) = client.try_clone() else {
             return;
@@ -654,13 +886,13 @@ mod binary {
         let mut commands = BufReader::new(client);
         while let Some((name, arguments)) = next_command(&mut commands) {
             // `EVAL <script> <number of keys> <first key> …`.
-            let refusal = refusal.filter(|_| {
-                keys.is_empty()
+            let refusal = answers.refusal.filter(|_| {
+                answers.keys.is_empty()
                     || arguments
                         .get(2)
-                        .is_some_and(|first_key| first_key.starts_with(keys))
+                        .is_some_and(|first_key| first_key.starts_with(answers.keys))
             });
-            let reply = match (name.as_str(), policy, refusal) {
+            let reply = match (name.as_str(), answers.policy, refusal) {
                 ("PING", _, _) => "+PONG\r\n".to_owned(),
                 ("AUTH", _, _) => "+OK\r\n".to_owned(),
                 ("CONFIG", Some(policy), _) => {
@@ -668,6 +900,17 @@ mod binary {
                 }
                 ("EVAL", _, None) => ":1\r\n".to_owned(),
                 ("EVAL", _, Some(refusal)) => format!("-{refusal}\r\n"),
+                ("MGET", _, _) => {
+                    format!(
+                        "*{}\r\n{}",
+                        arguments.len(),
+                        "$-1\r\n".repeat(arguments.len())
+                    )
+                }
+                ("INFO", _, _) => match answers.info {
+                    Ok(info) => bulk(info),
+                    Err(refusal) => format!("-{refusal}\r\n"),
+                },
                 _ => format!("-ERR unknown command '{name}'\r\n"),
             };
             names.lock().expect("the names").push(name);
@@ -720,6 +963,19 @@ mod binary {
     /// The WARN that they log where it may evict keys.
     const EVICTS: &str =
         "the identity module's cache server may evict keys when it runs out of memory";
+
+    /// The WARN that they log where the list of revoked tokens is new there,
+    /// or began on another run of the server: the runbook reads it (RB-07).
+    const BEGINS: &str = "the list of revoked access tokens begins again: ";
+
+    /// What a server answers `INFO server` with, cut to its version and its
+    /// `run_id`.
+    const RUN: &str = "# Server\r\nredis_version:7.2.4\r\n\
+                       run_id:76d28e55bcf34d0f8a2b1c6e9d7f40a1b2c3d4e5\r\n";
+
+    /// What a server whose ACL does not let its user run `INFO` answers it
+    /// with: it is one of the `@dangerous` commands.
+    const NOPERM_INFO: &str = "NOPERM User bento has no permissions to run the 'info' command";
 
     /// What a server whose ACL does not let its user run scripts answers
     /// `EVAL` with.
@@ -779,6 +1035,9 @@ mod binary {
             for (args, lines) in [("serve", serve), ("work", work)] {
                 let found = (warnings(&lines, UNREAD), warnings(&lines, EVICTS));
                 assert_eq!(found, (unread, evicts), "{args} {policy:?}: {lines:#?}");
+                // This server has no list, so each start begins it, and says so.
+                let begins = warnings(&lines, BEGINS);
+                assert_eq!(begins, 1, "{args} {policy:?}: {lines:#?}");
             }
         }
 
@@ -794,8 +1053,8 @@ mod binary {
             command(&["serve"], &database.url, dir.path(), &files, &env),
             "listening",
         );
-        let found = (warnings(&lines, UNREAD), warnings(&lines, EVICTS));
-        assert_eq!(found, (0, 0), "{lines:#?}");
+        let found = [UNREAD, EVICTS, BEGINS].map(|warning| warnings(&lines, warning));
+        assert_eq!(found, [0, 0, 0], "{lines:#?}");
     }
 
     #[test]
@@ -839,12 +1098,67 @@ mod binary {
                 "{args}: {stderr} {logged}"
             );
         }
-        let names = cache.names();
-        assert_eq!(
-            names.iter().filter(|name| *name == "EVAL").count(),
-            2,
-            "{names:?}"
+        assert_eq!(cache.count("EVAL"), 2, "{:?}", cache.names());
+    }
+
+    /// Where this server keeps the accounts, each request with a token asks
+    /// which run of the cache server answers, to tell a list that is
+    /// complete from one that a restart cut short (ADR 0099).
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn serve_and_work_stop_where_the_identity_cache_server_does_not_say_which_run_answers() {
+        let database = Database::create(
+            "revocation_reads",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
         );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        for (info, said) in [
+            (Err(NOPERM_INFO), "no permissions to run the 'info' command"),
+            (
+                Ok("# Server\r\nredis_version:7.2.4\r\n"),
+                "its INFO has no run_id",
+            ),
+        ] {
+            let cache = FakeCache::informing(info);
+            // With a password, which neither may print.
+            let url = cache.url.replace("redis://", "redis://bento:hunter2@");
+            let port = free_port();
+            let env = [
+                JWT_SECRET,
+                ("APP_PORT", port.as_str()),
+                ("LOG_FORMAT", "json"),
+                ("IDENTITY_CACHE_URL", url.as_str()),
+            ];
+            for args in ["serve", "work"] {
+                let log = dir.path().join(format!("{args}.log"));
+                let (started, stderr) = ended(
+                    command(&[args], &database.url, dir.path(), &files, &env)
+                        .stdout(fs::File::create(&log).expect("a log file"))
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .expect("the binary runs"),
+                );
+                let logged = fs::read_to_string(&log).expect("its log");
+                assert!(!started, "{args} started: {logged}");
+                // The variable, what to allow, and what the server said.
+                assert!(
+                    stderr.contains("IDENTITY_CACHE_URL")
+                        && stderr.contains("allow INFO")
+                        && stderr.contains(said),
+                    "{args}: {stderr}"
+                );
+                assert!(
+                    !stderr.contains("hunter2") && !logged.contains("hunter2"),
+                    "{args}: {stderr} {logged}"
+                );
+            }
+            // Each ran the list's script on its two kinds of key, then read
+            // the list, with the server's role and its run, and did not
+            // begin it.
+            assert_eq!(cache.count("INFO"), 4, "{:?}", cache.names());
+            assert_eq!(cache.count("EVAL"), 4, "{:?}", cache.names());
+        }
     }
 
     #[test]
@@ -856,7 +1170,7 @@ mod binary {
         );
         let dir = tempfile::tempdir().expect("a directory");
         let files = dir.path().join("files");
-        // It runs the list's script, and refuses the attempts' keys, as an
+        // It runs the list's scripts, and refuses the attempts' keys, as an
         // ACL that gives them fewer commands than the list's keys does.
         let cache =
             FakeCache::refusing(Some("noeviction"), Some(NOPERM_KEYS), "identity:attempts:");
@@ -892,14 +1206,9 @@ mod binary {
                 "{args}: {stderr} {logged}"
             );
         }
-        // Each ran the list's script on its two kinds of key, then the
-        // attempts' once.
-        let names = cache.names();
-        assert_eq!(
-            names.iter().filter(|name| *name == "EVAL").count(),
-            6,
-            "{names:?}"
-        );
+        // Each ran the list's script on its two kinds of key, then the one
+        // that begins the list, then the attempts' once.
+        assert_eq!(cache.count("EVAL"), 8, "{:?}", cache.names());
     }
 
     #[test]
@@ -945,15 +1254,13 @@ mod binary {
             command(&["work"], &database.url, dir.path(), &files, &env),
             "running background jobs",
         );
-        // Each ran the list's script on its two kinds of key, and no other.
-        let names = cache.names();
-        assert_eq!(
-            names.iter().filter(|name| *name == "EVAL").count(),
-            4,
-            "{names:?}"
-        );
+        // Each ran the list's script on its two kinds of key, then the one
+        // that begins the list, and no other.
+        assert_eq!(cache.count("EVAL"), 6, "{:?}", cache.names());
     }
 
+    /// Nor what reads the list of revoked tokens: the provider revokes its
+    /// own.
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
     fn behind_an_identity_provider_serve_and_work_do_not_run_the_attempt_script() {
@@ -989,12 +1296,8 @@ mod binary {
             "running background jobs",
         );
         // Each ran the list's script on its two kinds of key, and no other.
-        let names = cache.names();
-        assert_eq!(
-            names.iter().filter(|name| *name == "EVAL").count(),
-            4,
-            "{names:?}"
-        );
+        assert_eq!(cache.count("EVAL"), 4, "{:?}", cache.names());
+        assert_eq!(cache.count("INFO"), 0, "{:?}", cache.names());
     }
 
     #[test]
@@ -1013,19 +1316,16 @@ mod binary {
             ("LOG_FORMAT", "json"),
             ("IDENTITY_CACHE_URL", cache.url.as_str()),
         ];
-        let run = |args: &[&str]| bento_with(args, &database.url, dir.path(), &files, &env);
+        let run = |args: &[&str]| run_binary_with(args, &database.url, dir.path(), &files, &env);
 
         let migrate = run(&["migrate"]);
         let stderr = String::from_utf8_lossy(&migrate.stderr);
         assert!(migrate.status.success(), "{stderr}");
         // Through startup, with every module wired, to its own error: nobody
         // has signed up.
-        let grant = run(&["grant-role", "nobody@example.com", "admin"]);
+        let grant = run(&["grant-role", NOBODY, "admin"]);
         let stderr = String::from_utf8_lossy(&grant.stderr);
-        assert!(
-            stderr.contains(r#"no user has the email "nobody@example.com""#),
-            "{stderr}"
-        );
+        assert!(stderr.contains(NO_USER), "{stderr}");
         let mut logs = vec![stdout_lines(&migrate), stdout_lines(&grant)];
         for args in [
             ["detach-policy", "admin", "AdministratorAccess"],
@@ -1043,7 +1343,9 @@ mod binary {
         }
         let names = cache.names();
         assert!(
-            names.iter().all(|name| name != "CONFIG" && name != "EVAL"),
+            names
+                .iter()
+                .all(|name| !["CONFIG", "EVAL", "MGET", "INFO"].contains(&name.as_str())),
             "{names:?}"
         );
     }
@@ -1061,6 +1363,86 @@ mod binary {
                 Ok::<_, sqlx::Error>(count)
             })
             .unwrap_or_else(|err| panic!("{sql}: {err}"))
+    }
+
+    /// Runs `sql` in `database`.
+    fn execute(database: &Database, sql: &'static str) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(async {
+                let mut connection = PgConnection::connect(&database.url).await?;
+                sqlx::query(sql).execute(&mut connection).await?;
+                connection.close().await
+            })
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn grant_role_gives_the_role_to_the_user_with_the_id_and_to_no_address() {
+        const ADA: &str = "01a23e7c-0000-7000-8000-000000000001";
+        const LOOK_ALIKE: &str = "01a23e7c-0000-7000-8000-000000000003";
+        const ROLES_GIVEN: &str = "SELECT count(*) FROM access.role_assignments";
+        let database = Database::create(
+            "grant_role",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let run = |args: &[&str]| run_binary(args, &database.url, dir.path(), &files);
+
+        let migrate = run(&["migrate"]);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        execute(
+            &database,
+            "INSERT INTO users.users (id, email, name, created_at) VALUES
+                ('01a23e7c-0000-7000-8000-000000000001', 'ada@example.com', 'Ada', now()),
+                ('01a23e7c-0000-7000-8000-000000000002', 'grace@example.com', 'Grace', now()),
+                ('01a23e7c-0000-7000-8000-000000000003', U&'ada\\200B@example.com', 'Ada', now())",
+        );
+
+        // A user has the address, and may not be its owner. The refusal does
+        // not give that user's id, which could be taken for the owner's.
+        let by_address = run(&["grant-role", "ada@example.com", "admin"]);
+        let stderr = String::from_utf8_lossy(&by_address.stderr);
+        assert!(!by_address.status.success(), "{stderr}");
+        assert!(!stderr.contains(ADA), "{stderr}");
+        assert_eq!(count(&database, ROLES_GIVEN), 0);
+
+        // The address is printed, so that a wrong id shows.
+        let by_id = run(&["grant-role", ADA, "admin"]);
+        let stderr = String::from_utf8_lossy(&by_id.stderr);
+        assert!(by_id.status.success(), "{stderr}");
+        let stdout = String::from_utf8_lossy(&by_id.stdout);
+        assert!(
+            stdout.contains("ada@example.com has the admin role, from their next request."),
+            "{stdout}"
+        );
+        assert_eq!(count(&database, ROLES_GIVEN), 1);
+        assert_eq!(
+            count(
+                &database,
+                "SELECT count(*) FROM access.role_assignments given
+                 JOIN access.roles role ON role.id = given.role_id
+                 WHERE role.name = 'admin'
+                   AND given.principal_id = '01a23e7c-0000-7000-8000-000000000001'",
+            ),
+            1
+        );
+
+        // So does the id of someone whose address only looks like the
+        // person's: this one holds a zero-width space.
+        let look_alike = run(&["grant-role", LOOK_ALIKE, "admin"]);
+        let stderr = String::from_utf8_lossy(&look_alike.stderr);
+        assert!(look_alike.status.success(), "{stderr}");
+        let stdout = String::from_utf8_lossy(&look_alike.stdout);
+        assert!(
+            stdout.contains(r"ada\u{200b}@example.com has the admin role"),
+            "{stdout}"
+        );
     }
 
     #[test]

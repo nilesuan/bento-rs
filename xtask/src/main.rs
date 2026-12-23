@@ -23,15 +23,17 @@ commands:
   architecture    check crate dependencies and migrations against the rules
                   in docs/architecture.md, that each use case asks its
                   authorizer or names its exception (ADR 0080), the
-                  AGENTS.md files, that each job's and step's `uses:`
-                  names its action, reusable workflow or docker:// image by
-                  commit or digest, or a path in the repository, but not the
-                  images that `container:`, `services:` or a script start,
-                  nor what a step's local action runs (ADR 0075, ADR 0081),
-                  that each step that runs ClusterFuzzLite's images ends
-                  its listing of artifacts at the last page (ADR 0095),
-                  and that nothing hides code that has a contract from Verus
-                  (ADR 0091); also runs as part of `cargo test`
+                  AGENTS.md files, that the Markdown files' relative links
+                  resolve, anchors included (ADR 0089), that each job's and
+                  step's `uses:` names its action, reusable workflow or
+                  docker:// image by commit or digest, or a path in the
+                  repository, but not the images that `container:`,
+                  `services:` or a script start, nor what a step's local
+                  action runs (ADR 0075, ADR 0081), that each step that runs
+                  ClusterFuzzLite's images ends its listing of artifacts at
+                  the last page (ADR 0095), and that nothing hides code that
+                  has a contract from Verus (ADR 0091); also runs as part of
+                  `cargo test`
   integrations    list the integrations: the services that some tests need,
                   and the files whose change calls for their tests
     --check [<cargo test options>]
@@ -45,7 +47,16 @@ commands:
     --base <ref>    the branch releases are built from: a migration that
                     is on it is merged, and never changes; the others are
                     new (default: origin/main)
-    --all           check every migration against the rules, without git
+    --all           check every migration against the rules, without git,
+                    and list the constraints added NOT VALID that no later
+                    migration validates
+  new-migration <module> <description>
+                  start a migration of the module: a file named by the
+                  current time in UTC and its description, such as
+                  `add_phone`, for you to fill in. Prints its path
+    --no-transaction
+                    one that runs outside a transaction, for a statement
+                    such as CREATE INDEX CONCURRENTLY
   prove           prove the contracts that crates state in `verus!` blocks,
                   with Verus, which the first run fetches
                   (docs/guides/prove-a-function.md)
@@ -67,6 +78,10 @@ fn main() -> ExitCode {
         }
         ["integrations", "--check", options @ ..] => check_integrations(&root, options),
         ["migrations", options @ ..] => migrations(&root, options),
+        ["new-migration", module, description] => new_migration(&root, module, description, false),
+        ["new-migration", module, description, "--no-transaction"] => {
+            new_migration(&root, module, description, true)
+        }
         ["prove", options @ ..] => prove(&root, options),
         ["architecture"] => match xtask::architecture::check(&root) {
             Ok(violations) if violations.is_empty() => {
@@ -94,11 +109,15 @@ fn main() -> ExitCode {
                 for file in &renamed.files {
                     println!("  {}", file.display());
                 }
+                for (from, to) in &renamed.moved {
+                    println!("  {} -> {}", from.display(), to.display());
+                }
                 println!(
-                    "\nrenamed {} -> {name} in {} files. Next: review `git diff`, rewrite \
-                     README.md for your project, then commit.",
+                    "\nrenamed {} -> {name} in {} files, and moved {}. Next: review `git status` \
+                     and `git diff`, rewrite README.md for your project, then commit.",
                     renamed.from,
-                    renamed.files.len()
+                    renamed.files.len(),
+                    renamed.moved.len()
                 );
                 ExitCode::SUCCESS
             }
@@ -169,7 +188,14 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        for finding in xtask::migrations::lint(&migration.module, &modules, &sql) {
+        // With `--all`, a merged migration may break a newer rule: it cannot
+        // change to follow it.
+        let findings = if all {
+            xtask::migrations::lint_merged(migration, &modules, &sql)
+        } else {
+            xtask::migrations::lint(&migration.module, &modules, &sql)
+        };
+        for finding in findings {
             problems += 1;
             eprintln!(
                 "- {}:{}: {}\n",
@@ -179,7 +205,7 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
             );
         }
     }
-    if problems == 0 {
+    let result = if problems == 0 {
         println!("migrations: ok ({} checked)", changes.added.len());
         ExitCode::SUCCESS
     } else {
@@ -188,6 +214,35 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
              docs/guides/change-the-database-schema.md"
         );
         ExitCode::FAILURE
+    };
+    if all {
+        match xtask::migrations::unvalidated(root) {
+            Ok(constraints) => {
+                for constraint in constraints {
+                    println!("note: {constraint}");
+                }
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    result
+}
+
+fn new_migration(root: &Path, module: &str, description: &str, no_transaction: bool) -> ExitCode {
+    let now = time::UtcDateTime::now();
+    match xtask::new_migration::write(root, module, description, now, no_transaction) {
+        Ok(path) => {
+            println!("{}", path.display());
+            eprintln!("Next: write what it changes, then run `cargo xtask migrations`.");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -428,11 +483,11 @@ fn explain(packages: &[xtask::affected::Package], changed: &[std::path::PathBuf]
     eprintln!("{} files differ from {base}:", changed.len());
     for path in changed {
         let owner = match xtask::affected::owner(packages, path) {
-            Owner::Everything => "every package: every build reads it".to_owned(),
+            Owner::Everything => "every package: each one's build or checks use it".to_owned(),
             Owner::Image => "the Docker image".to_owned(),
             Owner::Fuzzing => "the fuzz targets".to_owned(),
             Owner::Code(name) => name.to_owned(),
-            Owner::Instructions(name) => format!("{name}, instruction checks only"),
+            Owner::Instructions(name) => format!("{name}, its checks of the Markdown files only"),
             Owner::Tests(name) => format!("{name}, its tests only"),
             Owner::Nothing => "no package".to_owned(),
         };

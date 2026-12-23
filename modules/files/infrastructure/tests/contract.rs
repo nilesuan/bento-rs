@@ -17,8 +17,8 @@ use files_infrastructure::{
     S3Settings,
 };
 use kernel::{
-    Actor, AppError, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeAndId, TimeDelta,
-    Timestamp,
+    Actor, AppError, Change, ChangeFilter, Clock, CursorKey as _, PageRequest, SystemClock,
+    TimeAndId, TimeDelta, Timestamp,
 };
 use object_store::aws::AmazonS3Builder;
 use platform::testing::with_read_only_reader;
@@ -34,6 +34,7 @@ mod records {
             stores_and_finds_files,
             lists_an_owners_files_newest_first,
             pages_through_an_owners_files_both_ways,
+            a_cursor_from_before_4714_bc_is_older_than_every_file,
             a_new_file_does_not_move_the_next_page,
             deletes_files,
             deleting_a_missing_file_is_not_found,
@@ -187,6 +188,27 @@ mod records {
         assert_eq!(tie.items(), &all[1..2], "back before a tie, by id");
         let last = page(PageRequest::last(2)).await;
         assert_eq!(last.items(), &all[3..]);
+    }
+
+    /// A client can make up a cursor, with a time that Postgres refuses:
+    /// one from before 4714 BC. No file is older than it.
+    async fn a_cursor_from_before_4714_bc_is_older_than_every_file(files: &dyn FileRepository) {
+        let ada = owner();
+        let all = five_files(files, ada).await;
+        let cursor = TimeAndId::new(Timestamp::MIN, Uuid::nil()).to_cursor();
+        let page = |request: Result<PageRequest, AppError>| async move {
+            files
+                .list_by_owner(ada, request.expect("a valid page"))
+                .await
+                .expect("list")
+        };
+
+        let after = page(PageRequest::after(cursor.clone(), 2)).await;
+        assert!(after.items().is_empty() && !after.has_next());
+
+        let before = page(PageRequest::before(cursor, 2)).await;
+        assert_eq!(before.items(), &all[3..], "the oldest");
+        assert!(before.has_previous(), "newer ones come before them");
     }
 
     async fn a_new_file_does_not_move_the_next_page(files: &dyn FileRepository) {

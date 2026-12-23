@@ -16,7 +16,7 @@ use crate::{
 ///
 /// A token this server signed costs no database query: it checks the
 /// signature and the expiry, then asks the list of revoked tokens, one
-/// Redis command (ADR 0026). When the list cannot answer, the request
+/// round trip to Redis (ADR 0026). When the list cannot answer, the request
 /// fails (500) rather than let a revoked token in. An identity provider's
 /// token costs a lookup of the account it is linked to instead, and the
 /// first one of each of the provider's users makes that account (see

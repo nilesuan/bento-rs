@@ -215,7 +215,7 @@ kernel::contract_tests! {
     // ...
 ```
 
-No migration is needed because the `name` column exists. A schema change would be a new file, `modules/users/infrastructure/migrations/<date -u +%Y%m%d%H%M%S>_<description>.sql`, written as [Change the database schema](change-the-database-schema.md) says.
+No migration is needed because the `name` column exists. A schema change would be a new migration, which `cargo xtask new-migration users <description>` starts, written as [Change the database schema](change-the-database-schema.md) says.
 
 ## 4. Application: the use case
 
@@ -675,6 +675,19 @@ async fn the_one_list_says_who_renamed_someone_else() {
         "the admin's rename; Ada's own is not recorded"
     );
 }
+```
+
+And in `server/tests/api/refusals.rs`, a row in `ASKS`, which says what each route and field asks for. The test sends both requests as callers whom no policy allows it, and checks that they are refused and change nothing:
+
+```rust
+    ask(
+        "users:UpdateUser",
+        "users:user/<owner>",
+        HiddenUnlessReadable("users.not_found"),
+        "PATCH /api/v1/users/<owner>",
+        r#"mutation { renameUser(id: "<owner>", name: "New") { name } }"#,
+    )
+    .with_body(r#"{ "name": "New" }"#),
 ```
 
 ## 7. Snapshot and checks

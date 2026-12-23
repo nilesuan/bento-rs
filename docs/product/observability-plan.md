@@ -71,12 +71,15 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | ERROR | `an outbox row cannot be read; it is marked failed` | `notification`, `error` (the field) | [outbox][outbox.rs] |
 | ERROR | `delivering notifications failed` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [worker.rs] |
 | INFO | `email (not sent: MAIL_TRANSPORT=log)` | `to`, `subject`; never exported | [senders.rs] |
-| WARN | `no email is sent (MAIL_TRANSPORT=log): …`, once at each start that uses it | none | [main.rs] |
+| WARN | `no email is sent (MAIL_TRANSPORT=log): …`, once at each start of `work`, and of `serve` while it runs the workers | none | [main.rs] |
 | WARN | `the job failed; it will be tried again` | `error`, `retry_at` | [finish_job.rs] |
 | ERROR | `the job died; an admin can retry it` | after a try, `error` (an internal error's cause, else the error) and `details` (the text admins read, with its code and causes); at claim time, `error` (the reason), `job.id` and `job.kind` | [finish_job.rs], [claim_jobs.rs] |
 | ERROR | `could not keep a dead job; …` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message), `job.id` | [claim_jobs.rs] |
 | WARN | `this release does not know the job's kind, and leaves it for one that does. …`, the first time a worker passes the job over | `job.id`, `job.kind`, `due_at` | [claim_jobs.rs] |
 | WARN | `could not pass over a job of a kind this release does not know; …` | `error`, `job.id`, `job.kind` | [claim_jobs.rs] |
+| DEBUG | `a job with the same key waits or runs; nothing queued`, when a module dispatches a [unique job](../guides/run-work-in-the-background.md#a-job-unique-by-a-key) again | `job.id` (of the job that holds the key), `job.kind` | [enqueue_job.rs] |
+| WARN | `could not keep a job's unique key; …`, for each job whose key was to be kept | `error`, `job.id`, `job.kind` | [enqueue_job.rs] |
+| WARN | `could not release a job's unique key; …` | `error`, `job.id`, `job.kind` | [enqueue_job.rs] |
 | ERROR | `claiming jobs failed` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |
 | ERROR | `ending the try failed; …` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |
 | ERROR | `a message on the job queue holds no job; …` | `message.id` | [sqs.rs], [rabbitmq.rs] |
@@ -101,15 +104,20 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | ERROR | `deleting rows past their retention period failed` | `module`, `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [retention.rs] |
 | WARN | `the cache failed; …`, when a command gets no answer, until INFO `the cache answers again` | `cache` (its variable), `error` | [cache.rs] |
 | WARN | `the cache refused a command; …`, when the server answers a command with an error, such as an ACL's `NOPERM`, or `OOM` or `MISCONF` for a write, once every 5 s at most for each module's cache and for the identity module's cache server; the cache is not skipped | `cache` (its variable), `error` (what the server answered) | [cache.rs] |
+| WARN | `AUTH_JWT_PREVIOUS_SECRETS is set: …`, once at each start but `migrate`'s while it lists a secret, since whoever knows one can sign a token for any user | `listed` (how many, never which) | [modules.rs] |
 | WARN | `the identity module's cache server may evict keys when it runs out of memory, …`, once as `serve` and `work` start, when the server names a `maxmemory-policy` other than `noeviction` | `policy` | [modules.rs] |
 | WARN | `the eviction policy of the identity module's cache server could not be read: …`, once as `serve` and `work` start, when the server refuses `CONFIG`, as ElastiCache and MemoryDB do, or does not answer | none | [modules.rs] |
+| WARN | `the identity module's cache server did not answer as this process started, so whether the list of revoked access tokens can be read there was not checked: …`, once as `serve` and `work` start, where this server keeps the accounts | `cache` (its variable), `error` | [modules.rs] |
+| WARN | `the list of revoked access tokens begins again: …`, once for each restart, failover, restore or loss of data of the identity module's cache server, and on a new one; every client then refreshes once, after one 401 | none | [revoked_tokens.rs] |
+| WARN | `the list of revoked access tokens begins again for this instance alone: …`, once for each instance, when that server refuses to write as well, as one that has just taken over may; every client then refreshes once for each instance it reaches, until the server writes again | none | [revoked_tokens.rs] |
+| ERROR | `the list of revoked access tokens began later than this instance's clock has it: …`, when that is too far ahead to wait for, more than 4 seconds, as an instance issues a token, once for each time the list begins so: every token it issues is refused until its clock gets there ([RB-07](runbook.md#rb-07-a-dependency-is-down)) | `ahead_secs` | [revoked_tokens.rs] |
 | WARN | `the identity module's cache server did not answer as this process started, so whether it runs the script that counts attempts was not checked: …`, once as `serve` and `work` start, where this server keeps the accounts and a limit on attempts is on | `cache` (its variable), `error` | [attempts.rs] |
 | WARN | `the feature's rollout cannot be read, …` | `feature`, `error` | [flags.rs] |
 | INFO | `feature rollout set` | `feature`, `everyone`, `percent`, `users` (a count), `by` | [update_feature.rs] |
 | WARN | `slow statement: …` (sqlx, 1 second or more) | `summary`, `db.statement`, `elapsed_secs`, `slow_threshold` and others | sqlx defaults |
 | WARN | `could not send the last traces` (or `metrics`, `logs`) | `error` | [telemetry.rs] |
 
-Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: among them `starting`, with `version` and `commit`; `readiness answers 503; serving until the delay ends`, with `delay_secs`; and `answering the health probes`, with `addr`.
+Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: among them `starting`, with `version` and `commit`; `readiness answers 503; serving until the delay ends`, with `delay_secs`; and `answering the health probes`, with `addr`. The table does not hold every event: for the others, such as some of what the RabbitMQ and SQS adapters log, read the code.
 
 ### What is not measured
 
@@ -150,7 +158,7 @@ The [settings](../guides/observability.md#settings) are checked at startup by [c
 | Email bodies, with their links | No | Email types leave the body out of `Debug`, and since #32 the `log` transport logs `to` and `subject` only. The AWS SDK, which would log each email sent through SES at `TRACE`, records nothing past `DEBUG` (#78) |
 | Connection strings and keys | No | `Endpoint`, `BuiltinAuthConfig`, `MailTransport`, `MailApiConfig`, `EmailApiSettings` and `SentryConfig` redact them in `Debug`. A bad OTLP header, `SENTRY_DSN` or `JOBS_RABBITMQ_URL` is reported by name only |
 | User ids | Yes | `url.path` (`/api/v1/users/{id}`); `user_id` and `by` in two `INFO` events, `actor.id` and `principal.id` in `change recorded`, and `user.id` and `by` in the erasure's events; not the query filters (`ownerId`, `customerId`). Sentry gets event fields, not span fields |
-| Email addresses | Rarely | `to` with `MAIL_TRANSPORT=log`; in error `details`, a cause's message that quotes an input, and before #206, a database error's detail. `bento grant-role` prints its address to stdout |
+| Email addresses | Rarely | `to` with `MAIL_TRANSPORT=log`; in error `details`, a cause's message that quotes an input, and before #206, a database error's detail. `bento grant-role` prints the user's address to stdout |
 | The caller's address and headers | No | Not recorded; Sentry's `send_default_pii` is off |
 | File names and contents; job payloads | No | Names travel in the query string. Payloads stay in the queue and `jobs.dead_jobs`; a `job.invalid_payload` error can quote a value. The AWS SDK, which would log the jobs on SQS at `TRACE`, records nothing past `DEBUG` (#78) |
 | Error details | Yes | `details` is the error's `Debug`: its kind, code and message, and each cause's message, never a cause's `Debug`, so not Postgres's detail, which quotes the row in a constraint error (#206). A message that quotes an input stays, such as Postgres's `invalid input syntax for type uuid: "…"` ([KI-18](known-issues.md)) |
@@ -254,9 +262,11 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [error.rs]: ../../shared/web/src/error.rs
 [provider.rs]: ../../modules/identity/application/src/provider.rs
 [oidc.rs]: ../../modules/identity/infrastructure/src/oidc.rs
+[revoked_tokens.rs]: ../../modules/identity/infrastructure/src/revoked_tokens.rs
 [senders.rs]: ../../modules/notifications/infrastructure/src/senders.rs
 [deliver_due.rs]: ../../modules/notifications/application/src/deliver_due.rs
 [outbox.rs]: ../../modules/notifications/infrastructure/src/postgres.rs
+[enqueue_job.rs]: ../../modules/jobs/application/src/enqueue_job.rs
 [finish_job.rs]: ../../modules/jobs/application/src/finish_job.rs
 [claim_jobs.rs]: ../../modules/jobs/application/src/claim_jobs.rs
 [enqueue_job.rs]: ../../modules/jobs/application/src/enqueue_job.rs

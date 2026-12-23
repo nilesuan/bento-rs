@@ -37,8 +37,8 @@
 //! style, `- {uses: …}`, rather than guess. A job or a step written as an
 //! alias, `*name`, passes when the node that the last `&name` before it marks
 //! is one that the check read, and holds no `uses:`. The lines of a block
-//! scalar that is the value of a key the check reads, such as a `run: |`
-//! script, hold no anchor. On the line of such a key, an anchor is only where
+//! scalar, such as a `run: |` script or a value in a step's `env:`, hold no
+//! anchor. On the line of a key that the check reads, an anchor is only where
 //! YAML reads one, in a node's properties before the key or the value, unless
 //! the line may hold more than a key and a scalar, as flow style outside quotes
 //! may. On that line then, and on every other line, any `&name` where a node
@@ -146,8 +146,9 @@ pub fn problems(path: &str, text: &str) -> Vec<String> {
     let mut found = line_breaks(text);
     let raw: Vec<&str> = text.lines().collect();
     let mut flowing = Vec::new();
+    let mut scalars = HashSet::new();
     if found.is_empty() {
-        found = flow_values(&raw, &mut flowing);
+        found = flow_values(&raw, &mut flowing, &mut scalars);
     }
     if found.is_empty() {
         let mut reader = Reader {
@@ -157,7 +158,7 @@ pub fn problems(path: &str, text: &str) -> Vec<String> {
             anchors: Vec::new(),
             aliases: Vec::new(),
             known: HashMap::new(),
-            scalars: HashSet::new(),
+            scalars,
             flowing,
         };
         reader.workflow();
@@ -222,11 +223,16 @@ fn line_breaks(text: &str) -> Vec<(usize, String)> {
 ///
 /// It reads each line as far as it must to find where such a value starts
 /// and ends: in block style, after a key, `- `, `? `, `: ` and a node's
-/// properties. The lines of a block scalar, and those of a plain scalar
-/// that go on, are text: those indented further than its key or its item.
+/// properties. The lines of a block scalar are text, and so are those of a
+/// plain scalar that go on: those indented further than its key or its item.
 /// It adds to `anchors` each anchor that a YAML reader reads in a value in
-/// flow style: the number of its line, and its name.
-fn flow_values<'a>(raw: &[&'a str], anchors: &mut Vec<(usize, &'a str)>) -> Vec<(usize, String)> {
+/// flow style: the number of its line, and its name. It adds to `scalars`
+/// the number of each line of a block scalar, whichever key or item holds it.
+fn flow_values<'a>(
+    raw: &[&'a str],
+    anchors: &mut Vec<(usize, &'a str)>,
+    scalars: &mut HashSet<usize>,
+) -> Vec<(usize, String)> {
     let mut found = Vec::new();
     let mut between = Between::Block;
     for (index, &line) in raw.iter().enumerate() {
@@ -238,7 +244,14 @@ fn flow_values<'a>(raw: &[&'a str], anchors: &mut Vec<(usize, &'a str)>) -> Vec<
         let mut marks = Vec::new();
         let read = 'line: {
             let from = match &mut between {
-                Between::Text(parent) if blank || indent > *parent => break 'line Ok(()),
+                Between::Plain(column) if blank || indent > *column => break 'line Ok(()),
+                Between::Scalar(scalar) => {
+                    if scalar.holds(indent, blank) {
+                        scalars.insert(number);
+                        break 'line Ok(());
+                    }
+                    0
+                }
                 Between::Flow(flow) => {
                     if !blank && indent <= flow.column && !flow.refused {
                         flow.refused = true;
@@ -253,7 +266,7 @@ fn flow_values<'a>(raw: &[&'a str], anchors: &mut Vec<(usize, &'a str)>) -> Vec<
                 _ if blank => break 'line Ok(()),
                 _ => 0,
             };
-            block_line(bytes, number, indent, from, &mut marks).map(|next| between = next)
+            block_line(line, number, indent, from, &mut marks).map(|next| between = next)
         };
         anchors.extend(
             marks
@@ -273,25 +286,68 @@ fn flow_values<'a>(raw: &[&'a str], anchors: &mut Vec<(usize, &'a str)>) -> Vec<
 enum Between {
     /// A node or a key, in block style.
     Block,
-    /// Text, on the lines indented further than this column and blank
-    /// lines: those of a block scalar, or of a plain scalar that goes on.
-    Text(usize),
+    /// More of a plain scalar, or what follows a `|` or `>` that starts no
+    /// block scalar that the check reads (`Scalar::new`), on the lines
+    /// indented further than this column, and blank lines.
+    Plain(usize),
+    /// The lines of a block scalar.
+    Scalar(Scalar),
     /// More of a value in flow style or in quotes.
     Flow(Flow),
 }
 
-/// Reads `bytes`, a line indented by `indent` and numbered `number`, from
+/// A block scalar, whose lines are text, whatever they hold.
+struct Scalar {
+    /// How far, at least, a line of its text is indented.
+    indent: usize,
+    /// Whether the text's own indentation is known: its header says it, or
+    /// else the first of its lines that is not blank.
+    known: bool,
+}
+
+impl Scalar {
+    /// The block scalar that `header` starts, if it is the header of one,
+    /// whose lines are indented further than `column`: that of its key, or
+    /// of the `-`, `?` or `:` before it, or, where the header is `alone` on
+    /// its line, that of the header. An indicator there counts from a key
+    /// above, which is not known here, so such a scalar is not read.
+    fn new(header: &str, column: usize, alone: bool) -> Option<Self> {
+        let indicator = header.bytes().find(u8::is_ascii_digit);
+        let read = is_block_header(header) && !(alone && indicator.is_some());
+        read.then(|| Self {
+            indent: column + indicator.map_or(1, |digit| usize::from(digit - b'0')),
+            known: indicator.is_some(),
+        })
+    }
+
+    /// Whether the next line, indented by `indent`, is one of the scalar's:
+    /// `blank`, or indented at least as far as its text. YAML ends the text
+    /// at a line that is neither, even one indented further than the key,
+    /// and reads only a comment there. It refuses a blank line before the
+    /// text that is indented further than it.
+    fn holds(&mut self, indent: usize, blank: bool) -> bool {
+        let holds = blank || indent >= self.indent;
+        if holds && !self.known {
+            self.indent = self.indent.max(indent);
+            self.known = !blank;
+        }
+        holds
+    }
+}
+
+/// Reads `line`, indented by `indent` and numbered `number`, from the byte
 /// `at`, where YAML reads block style, and says what YAML reads on the lines
 /// that follow; or, where YAML readers differ on what a value in flow style
 /// on it holds, what to say of it. Adds to `marks` where the name of each
 /// anchor that a YAML reader reads in such a value starts and ends.
 fn block_line(
-    bytes: &[u8],
+    line: &str,
     number: usize,
     indent: usize,
     mut at: usize,
     marks: &mut Vec<(usize, usize)>,
 ) -> Result<Between, String> {
+    let bytes = line.as_bytes();
     // The column that a block or a plain scalar's lines are indented
     // further than, and that of the key that holds the value, if any.
     let mut parent = indent;
@@ -321,7 +377,11 @@ fn block_line(
         }
         let end = match bytes.get(at) {
             None | Some(b'#') => return Ok(Between::Block),
-            Some(b'|' | b'>') => return Ok(Between::Text(parent)),
+            Some(b'|' | b'>') => {
+                let header = uncommented(&line[at..]).trim_end();
+                return Ok(Scalar::new(header, parent, start == indent)
+                    .map_or(Between::Plain(parent), Between::Scalar));
+            }
             Some(b'*') => token_end(bytes, at),
             Some(&opening @ (b'"' | b'\'' | b'[' | b'{')) => {
                 let holder = match key {
@@ -353,7 +413,7 @@ fn block_line(
                 let mut end = at;
                 loop {
                     match bytes.get(end) {
-                        None => return Ok(Between::Text(parent)),
+                        None => return Ok(Between::Plain(parent)),
                         Some(b':') if bytes.get(end + 1).is_none_or(|&b| is_blank(b)) => break end,
                         Some(b'#') if is_blank(bytes[end - 1]) => return Ok(Between::Block),
                         Some(_) => end += 1,
@@ -671,9 +731,9 @@ struct Reader<'a> {
     /// by number, each with their names: those that YAML reads there, in
     /// the properties of the key and of the value (`anchors_on`).
     known: HashMap<usize, Vec<&'a str>>,
-    /// The numbers of the lines of each block scalar that is the value of a
-    /// key the check read, such as a `run: |` script: text, whatever they
-    /// hold.
+    /// The numbers of the lines of each block scalar, such as a `run: |`
+    /// script or a value in a step's `env:`: text, whatever they hold
+    /// (`flow_values`).
     scalars: HashSet<usize>,
     /// Each anchor that a YAML reader reads in a value in flow style: the
     /// number of its line, and its name (`flow_values`).
@@ -777,14 +837,6 @@ impl<'a> Reader<'a> {
                 true
             }
             _ => {
-                if is_block_header(properties(inline).1) {
-                    // A block scalar, such as a `run: |` script: its lines
-                    // are those indented further than its key.
-                    let first = self.at;
-                    self.skip_below(column);
-                    let lines = &self.lines[first..self.at];
-                    self.scalars.extend(lines.iter().map(|line| line.number));
-                }
                 self.skip_value(column);
                 false
             }
@@ -973,12 +1025,12 @@ impl<'a> Reader<'a> {
 
     /// Whether line `number` of `raw`, the file's lines, may hold an anchor
     /// called `name`. It does where a YAML reader reads one in a value in
-    /// flow style (`flow_values`). The lines of a block scalar that is the
-    /// value of a key the check read hold no other. On a line whose anchors
-    /// the check knows (`anchors_on`), one may be only in a node's
-    /// properties. Any other line may hold one wherever `&` may start a node
-    /// (`anchors_in`): the check does not know what YAML reads there, and the
-    /// alias is refused unless the anchor is one that the check read.
+    /// flow style (`flow_values`). The lines of a block scalar hold none. On
+    /// a line whose anchors the check knows (`anchors_on`), one may be only
+    /// in a node's properties. Any other line may hold one wherever `&` may
+    /// start a node (`anchors_in`): the check does not know what YAML reads
+    /// there, and the alias is refused unless the anchor is one that the
+    /// check read.
     fn may_mark(&self, raw: &[&str], number: usize, name: &str) -> bool {
         if self
             .flowing
@@ -1852,8 +1904,8 @@ jobs:
 
     /// YAML reads an anchor only in a node's properties: before a key, before
     /// its value, or after an item's `-`. Text in a scalar that the check
-    /// reads, such as a script, between `&lint` and `*lint`, is no anchor,
-    /// and leaves the alias as it was.
+    /// reads, such as a script, or in any block scalar, between `&lint` and
+    /// `*lint`, is no anchor, and leaves the alias as it was.
     #[test]
     fn text_in_a_scalar_that_the_check_reads_is_no_anchor() {
         for (anchored, outcome) in [
@@ -1879,6 +1931,15 @@ jobs:
                 "run: |\n          echo &lint\n          &lint\n          - &lint\n          # &lint",
                 "run: >-\n          &lint &lint\n\n          &lint",
                 "run: &script |2-\n           &lint",
+                // As #266 found it: a block scalar below a key that the check
+                // skips, with its header after a key or an item's `-`.
+                "env:\n          SCRIPT: |\n            &lint",
+                "env:\n          A: >1- # &lint is text\n            echo\n\n            # &lint\n           \
+                 - &lint\n          B: b",
+                "with:\n          a:\n            - |+\n              &lint\n            - b: !!str |\n                \
+                 &lint",
+                "with:\n        - |\n          &lint {uses: a}",
+                "env:\n          SCRIPT:\n            |\n             &lint",
             ] {
                 let workflow = |text: &str| {
                     format!(
@@ -1913,8 +1974,45 @@ jobs:
     #[test]
     fn text_that_the_check_does_not_read_may_be_an_anchor() {
         for (text, line) in [
-            // The values of a step's `env:`, which the check skips.
-            ("env:\n          SCRIPT: |\n            &lint", 8),
+            // Below a key that the check skips, such as a step's `env:`: a
+            // plain scalar, on its key's line and where it goes on, and what
+            // follows `|` where it is no block scalar's header.
+            ("env:\n          SCRIPT: echo &lint", 7),
+            ("env:\n          SCRIPT: echo\n            &lint", 8),
+            ("env:\n          SCRIPT: |x\n            &lint", 8),
+            // There too, text whose indentation counts from a key above its
+            // header's line.
+            (
+                "env:\n          SCRIPT:\n            |3\n             &lint",
+                9,
+            ),
+            // There too, a node after a block scalar, whose lines are those
+            // indented further than its key or its item.
+            (
+                "env:\n          A: |\n            echo\n          B: &lint b",
+                9,
+            ),
+            ("env:\n          A: |\n\n          B: &lint b", 9),
+            (
+                "with:\n          - a: |\n              echo\n            &lint b: c",
+                9,
+            ),
+            (
+                "with:\n          - |\n            echo\n          - &lint\n            uses: \
+                 actions/checkout@v7.0.1",
+                9,
+            ),
+            // A line indented further than a block scalar's key, but less
+            // than its text, which its first line that is not blank, a blank
+            // one before that, or its header sets: YAML reads no text there.
+            ("run: |\n            echo\n          &lint", 8),
+            ("run: |\n              \n          &lint", 8),
+            ("env:\n          A: |4\n             &lint", 8),
+            // A comment there ends the text.
+            (
+                "env:\n          A: |\n             echo\n            # echo\n             &lint",
+                10,
+            ),
             // Flow style, where `&lint` marks the mapping after it.
             (
                 "run: echo\n        with: {a: b, c: &lint {uses: actions/checkout@v7.0.1}}",
@@ -2012,6 +2110,8 @@ jobs:
             ("run: &lint |\n          echo &lint", 6),
             ("run: echo\n        env: &lint\n          A: a", 7),
             ("run: echo\n        with: !!map &lint\n          a: b", 7),
+            // A block scalar below a key that the check skips.
+            ("env:\n          A: &lint |\n            &lint", 7),
         ] {
             let workflow = format!(
                 "jobs:\n  lint:\n    steps:\n      - &lint\n        run: echo\n      - {text}\n      \
@@ -2197,11 +2297,15 @@ jobs:
         run: |
           {
           \"c
+        env:
+          A:
+            |3
+             [b
       - uses: docker://alpine:3.20
 ";
         let problem = one(problems(PATH, further));
         assert!(
-            problem.starts_with(".github/workflows/ci.yml:20: `uses: docker://alpine:3.20` names"),
+            problem.starts_with(".github/workflows/ci.yml:24: `uses: docker://alpine:3.20` names"),
             "{problem}"
         );
     }

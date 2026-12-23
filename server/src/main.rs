@@ -9,8 +9,9 @@
 //!   scale them apart from the API, and answers the health probes on
 //!   `APP_HEALTH_PORT` when that is set.
 //! - `bento migrate` applies pending migrations and exits.
-//! - `bento grant-role <email> <role>` gives a user a role, such as the
-//!   first `admin`.
+//! - `bento grant-role <user-id> <role>` gives a user a role, such as the
+//!   first `admin`. The person reads their id with their own token, from
+//!   `GET /api/v1/users/me`.
 //! - `bento attach-policy <role> <policy>` and `bento detach-policy <role>
 //!   <policy>`: the way back when admins have locked themselves out, by
 //!   detaching `AdministratorAccess` from `admin` or attaching a `Deny`.
@@ -22,6 +23,7 @@
 use std::{error::Error as _, net::SocketAddr, sync::Arc};
 
 use access_application::Principal;
+use access_domain::RoleName;
 use anyhow::{Context, bail};
 use axum::http::{HeaderName, HeaderValue};
 use files_domain::BlobStore;
@@ -31,8 +33,8 @@ use jobs_infrastructure::{PgJobQueue, RabbitJobQueue, SqsJobQueue};
 use kernel::{Actor, Clock, SystemClock};
 use notifications_domain::EmailSender;
 use notifications_infrastructure::{
-    ApiEmailSender, EmailApi, EmailApiSettings, LogEmailSender, SesEmailSender, SesSettings,
-    SmtpEmailSender,
+    ApiEmailSender, EmailApi, EmailApiSettings, LogEmailSender, RefusingEmailSender,
+    SesEmailSender, SesSettings, SmtpEmailSender,
 };
 use platform::{
     config::{AuthConfig, Config, FileStorage, JobQueueConfig, MailProvider, MailTransport},
@@ -41,11 +43,12 @@ use platform::{
     telemetry::{self, Service},
 };
 use server::{
-    App, ClientIp, Health, Heartbeat, Modules, Settings, Sweeper, Worker, check_attempt_script,
-    check_eviction_policy, check_revocation_script, deliver_notifications, migrations,
-    module_names, notification_heartbeat,
+    App, ClientIp, ConnectionLimits, Health, Heartbeat, Modules, Settings, Sweeper, Worker,
+    check_attempt_script, check_eviction_policy, check_revocation_reads, check_revocation_script,
+    deliver_notifications, migrations, module_names, notification_heartbeat,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use uuid::Uuid;
 
 /// The program, as telemetry names it. The commit is the one a build
 /// names in `GIT_COMMIT`, as the image's does; `cargo build` without it
@@ -69,7 +72,7 @@ enum Command {
     Serve,
     Work,
     Migrate,
-    GrantRole { email: String, role: String },
+    GrantRole { user: Uuid, role: RoleName },
     AttachPolicy { role: String, policy: String },
     DetachPolicy { role: String, policy: String },
 }
@@ -89,9 +92,10 @@ impl Command {
 
     /// Whether it sends email: `work`, and `serve` while it runs the
     /// workers (`APP_RUN_WORKERS`), since only the worker delivers it. They
-    /// read SES's settings as they start; the others start while those
-    /// cannot be read, such as a region that only the instance's metadata
-    /// names.
+    /// make the configured sender as they start, and stop where it refuses
+    /// a mail setting; the others start whatever it would refuse. A new
+    /// command that sends email says so here: otherwise a sender that
+    /// refuses each one gets it.
     fn sends_email(&self, config: &Config) -> bool {
         match self {
             Self::Work => true,
@@ -105,10 +109,10 @@ impl Command {
     /// of a deleted user puts the user on it. They ask the identity
     /// module's cache server, as they start, whether it may evict the
     /// list's entries, and run the list's script once, and, where this
-    /// server keeps the accounts and a limit on attempts is on
-    /// (`AttemptLimitsConfig::counts_attempts`), the script that counts
-    /// attempts once, to stop where the server refuses either; the others
-    /// send it no `CONFIG` and no `EVAL`.
+    /// server keeps the accounts, what reads the list, and, where a limit on
+    /// attempts is on too (`AttemptLimitsConfig::counts_attempts`), the
+    /// script that counts attempts once, to stop where the server refuses
+    /// one of them; the others send it no `CONFIG`, `EVAL` or `INFO`.
     fn uses_revoked_tokens(&self) -> bool {
         matches!(self, Self::Serve | Self::Work)
     }
@@ -120,8 +124,12 @@ impl Command {
             Some("work") => Self::Work,
             Some("migrate") => Self::Migrate,
             Some("grant-role") => match (args.next(), args.next()) {
-                (Some(email), Some(role)) => Self::GrantRole { email, role },
-                _ => bail!("usage: bento grant-role <email> <role>"),
+                (Some(user), Some(role)) => Self::GrantRole {
+                    user: user_id(&user)?,
+                    role: RoleName::parse(&role)
+                        .context("the second argument is not the name of a role")?,
+                },
+                _ => bail!("usage: bento grant-role <user-id> <role>"),
             },
             Some("attach-policy") => match (args.next(), args.next()) {
                 (Some(role), Some(policy)) => Self::AttachPolicy { role, policy },
@@ -133,11 +141,24 @@ impl Command {
             },
             Some(other) => bail!(
                 "unknown command {other:?}; expected `serve` (default), `work`, `migrate`, \
-                 `grant-role <email> <role>`, `attach-policy <role> <policy>` or \
+                 `grant-role <user-id> <role>`, `attach-policy <role> <policy>` or \
                  `detach-policy <role> <policy>`"
             ),
         })
     }
+}
+
+/// The user that `text` names, by id. An address is refused, and the user
+/// who has it is never looked up: anyone can sign up with an address before
+/// its owner does, so it does not say whose account it is (ADR 0100). The
+/// error does not quote `text`, which a log may keep: it could be the
+/// person's access token, given by mistake.
+fn user_id(text: &str) -> anyhow::Result<Uuid> {
+    Uuid::parse_str(text).ok().context(
+        "the first argument is not a user's id. Roles are given by id, never by address, \
+         since anyone can sign up with an address before its owner does. The person reads \
+         their id with their own token, from GET /api/v1/users/me",
+    )
 }
 
 fn main() -> anyhow::Result<()> {
@@ -211,26 +232,35 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
                  access tokens: allow EVAL, and PTTL and SET on identity:revoked:*, to the user \
                  that its URL signs in as (docs/guides/run-the-image.md)",
             )?;
-        // Behind an identity provider, nothing counts attempts, nor where
-        // every limit is off.
-        if let AuthConfig::Builtin(auth) = &config.auth
-            && auth.limits.counts_attempts()
-        {
-            check_attempt_script(identity.cache_server.as_ref())
+        // Behind an identity provider, nothing reads the list, and nothing
+        // counts attempts, nor where every limit is off.
+        if let AuthConfig::Builtin(auth) = &config.auth {
+            check_revocation_reads(identity.cache_server.as_ref())
                 .await
                 .context(
-                    "the identity module's cache server must run the script that counts \
-                     attempts: allow EVAL, and GET, INCR, PTTL and PEXPIRE on \
-                     identity:attempts:*, to the user that its URL signs in as \
+                    "the identity module's cache server must run what reads the list of revoked \
+                     access tokens, and say which run of the server answers: use one without \
+                     cluster mode, whose INFO has a run_id, and allow INFO, and EVAL, MGET, GET \
+                     and SET on identity:revoked:*, to the user that its URL signs in as \
                      (docs/guides/run-the-image.md)",
                 )?;
+            if auth.limits.counts_attempts() {
+                check_attempt_script(identity.cache_server.as_ref())
+                    .await
+                    .context(
+                        "the identity module's cache server must run the script that counts \
+                         attempts: allow EVAL, and GET, INCR, PTTL and PEXPIRE on \
+                         identity:attempts:*, to the user that its URL signs in as \
+                         (docs/guides/run-the-image.md)",
+                    )?;
+            }
         }
     }
 
     match &command {
         Command::Migrate => Ok(()),
-        Command::GrantRole { email, role } => {
-            grant_role(&modules(config, &resources, &command).await?, email, role).await
+        Command::GrantRole { user, role } => {
+            grant_role(&modules(config, &resources, &command).await?, *user, role).await
         }
         Command::AttachPolicy { role, policy } => {
             attach_policy(&modules(config, &resources, &command).await?, role, policy).await
@@ -251,9 +281,11 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
 
 /// The modules, wired to their databases and caches, and to the configured
 /// mail transport, file storage and job queue. Installs the built-in roles
-/// and policies. Reaches the identity provider, the job queue and SES's
-/// settings as it starts only for a `command` that uses them, so that
-/// `work` and the commands that repair access run while they are down.
+/// and policies. Reaches the identity provider and the job queue, and makes
+/// the configured email sender, only for a `command` that uses them, so
+/// that `work` and the commands that repair access run while a service that
+/// they do not use is down, and those commands while the sender would
+/// refuse a mail setting.
 async fn modules(
     config: &Config,
     resources: &Resources,
@@ -330,9 +362,14 @@ async fn job_queue(
 }
 
 /// How email leaves: `MAIL_TRANSPORT`. The notifications module sees only
-/// its `EmailSender` port, so choosing another changes nothing else. For a
-/// command that `sends` no email, nothing reaches a service as it starts.
+/// its `EmailSender` port, so choosing another changes nothing else. A
+/// command that `sends` no email gets a sender that refuses each, made from
+/// no setting, whatever the transport (ADR 0101): it starts while the
+/// configured sender would refuse a mail setting, and warns of none.
 async fn email_sender(config: &Config, sends: bool) -> anyhow::Result<Arc<dyn EmailSender>> {
+    if !sends {
+        return Ok(Arc::new(RefusingEmailSender));
+    }
     let from = &config.mail.from;
     Ok(match &config.mail.transport {
         MailTransport::Smtp { url } => Arc::new(
@@ -344,13 +381,9 @@ async fn email_sender(config: &Config, sends: bool) -> anyhow::Result<Arc<dyn Em
                 region: ses.region.clone(),
                 configuration_set: ses.configuration_set.clone(),
             };
-            let sender = if sends {
-                SesEmailSender::from_env(settings, from).await
-            } else {
-                SesEmailSender::lazy(settings, from)
-            };
             Arc::new(
-                sender
+                SesEmailSender::from_env(settings, from)
+                    .await
                     .context("setting up email through Amazon SES (MAIL_SES_REGION, MAIL_FROM)")?,
             )
         }
@@ -483,13 +516,23 @@ async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyho
     let probes = listener.map(|(addr, listener)| {
         tracing::info!(%addr, "answering the health probes");
         let mut probes_stop = probes_stop;
-        tokio::spawn(
-            axum::serve(listener, health.router())
-                .with_graceful_shutdown(async move {
-                    let _ = probes_stop.wait_for(|done| *done).await;
-                })
-                .into_future(),
-        )
+        // Serve the probes through the same `serve` as the API, so the probe
+        // listener too has a header-read timeout, an accept-to-first-request
+        // deadline and a connection cap, rather than the bare `axum::serve`
+        // that left it open to the same slow-connection denial of service
+        // ([GHSA-xqv5-5mvh-x7qw], [ADR 0098], [ADR 0123]).
+        let limits = ConnectionLimits {
+            header_read_timeout: config.http.header_read_timeout,
+            max_connections: config.http.max_connections,
+        };
+        tokio::spawn(server::serve(
+            listener,
+            health.router(),
+            limits,
+            async move {
+                let _ = probes_stop.wait_for(|done| *done).await;
+            },
+        ))
     });
 
     shutdown.await;
@@ -580,12 +623,15 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
     tracing::info!(%addr, "listening");
 
     let delay = config.http.shutdown_delay;
-    axum::serve(
-        listener,
-        app.router()
-            .into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
+    let limits = ConnectionLimits {
+        header_read_timeout: config.http.header_read_timeout,
+        max_connections: config.http.max_connections,
+    };
+    // Unlike `axum::serve`, this gives hyper a timer and a header-read
+    // timeout, so a connection that sends its headers slowly or not at all is
+    // dropped, and caps how many connections are served at once
+    // (GHSA-xqv5-5mvh-x7qw). The shutdown future keeps the same drain.
+    server::serve(listener, app.router(), limits, async move {
         shutdown.await;
         // The workers need no delay: they take no more work from now on,
         // and end what they have in hand while it runs.
@@ -599,22 +645,46 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
     Ok(())
 }
 
-/// Gives a user a role, acting as the system. This is how the first admin
-/// is made; after that, admins can use the API.
-async fn grant_role(modules: &Modules, email: &str, role: &str) -> anyhow::Result<()> {
+/// Gives the user with this id a role, acting as the system. This is how
+/// the first admin is made; after that, admins can use the API. It prints
+/// the user's address, so that an id that is another user's shows.
+async fn grant_role(modules: &Modules, id: Uuid, role: &RoleName) -> anyhow::Result<()> {
     let user = modules
         .user_directory
-        .find_user_by_email(email)
+        .find_user(id)
         .await?
-        .with_context(|| format!("no user has the email {email:?}; sign up first"))?;
+        .with_context(|| {
+            format!(
+                "no user has the id {id}. The person signs up first, then reads theirs \
+                 with their own token, from GET /api/v1/users/me"
+            )
+        })?;
+    let address = spelled_out(&user.email);
+    let role = role.as_str();
     modules
         .access
         .assign_role
         .execute(&Actor::system(), Principal::User(user.id), role)
         .await
-        .with_context(|| format!("giving {email} the {role:?} role"))?;
-    println!("{email} has the {role} role, from their next request.");
+        .with_context(|| format!("giving {address} the {role} role"))?;
+    println!("{address} has the {role} role, from their next request.");
     Ok(())
+}
+
+/// `address`, with each character that is not plain ASCII by its number, as
+/// `\u{200b}`. Anyone may have signed up with it: a character that is
+/// invisible, or looks like another, would make it pass for someone else's.
+fn spelled_out(address: &str) -> String {
+    address
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() {
+                c.to_string()
+            } else {
+                c.escape_unicode().to_string()
+            }
+        })
+        .collect()
 }
 
 /// Attaches a policy to a role, acting as the system: the way back when
@@ -702,7 +772,19 @@ fn shutdown_signal() -> impl Future<Output = ()> {
 mod tests {
     use std::{process::Command, time::Duration};
 
-    use super::shutdown_signal;
+    use super::{shutdown_signal, spelled_out};
+
+    #[test]
+    fn an_address_that_only_looks_like_anothers_is_spelled_out() {
+        for (address, printed) in [
+            ("o'brien+ops@example.com", "o'brien+ops@example.com"),
+            // A zero-width space, and a Cyrillic letter that looks like an a.
+            ("ada\u{200b}@example.com", r"ada\u{200b}@example.com"),
+            ("\u{430}da@example.com", r"\u{430}da@example.com"),
+        ] {
+            assert_eq!(spelled_out(address), printed);
+        }
+    }
 
     #[tokio::test]
     async fn listens_for_sigterm_from_the_call_on() {

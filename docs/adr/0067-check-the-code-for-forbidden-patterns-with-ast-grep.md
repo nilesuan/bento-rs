@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-13
+- Amended by [0107](0107-refuse-stds-own-io-in-inner-layers.md): an eighth rule, `no-std-io-in-inner-layers`, refuses std's own I/O in inner layers
 
 ## Context
 

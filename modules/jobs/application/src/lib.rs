@@ -17,7 +17,7 @@ mod view;
 
 use std::sync::Arc;
 
-use jobs_domain::{ChangeLog, DeadJobRepository, JobCatalog, JobQueue};
+use jobs_domain::{ChangeLog, DeadJobRepository, JobCatalog, JobQueue, UniqueKeys};
 use kernel::{Authorizer, ChangeRecords, Clock, TimeDelta};
 
 use crate::change_records::Records;
@@ -54,24 +54,37 @@ impl JobsUseCases {
     /// access module's, in the server. `queue` is where jobs wait, and
     /// `dead` where those that die are kept, which may be another store.
     /// `changes` reads the records that `dead` saves when an admin retries
-    /// or deletes one. `catalog` holds every kind of job the modules
-    /// declare, and
-    /// `dead_retention` is how long a dead job waits for an admin before it
-    /// is forgotten.
+    /// or deletes one. `keys` holds the keys of the jobs unique by one,
+    /// whatever the queue. `catalog` holds every kind of job the modules
+    /// declare, and `dead_retention` is how long a dead job waits for an
+    /// admin before it is forgotten.
+    #[allow(clippy::too_many_arguments)] // one argument per store, then the settings
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
         queue: Arc<dyn JobQueue>,
         dead: Arc<dyn DeadJobRepository>,
         changes: Arc<dyn ChangeLog>,
+        keys: Arc<dyn UniqueKeys>,
         catalog: JobCatalog,
         clock: Arc<dyn Clock>,
         dead_retention: TimeDelta,
     ) -> Self {
         let catalog = Arc::new(catalog);
         Self {
-            enqueue_job: EnqueueJob::new(queue.clone(), catalog.clone(), clock.clone()),
-            claim_jobs: ClaimJobs::new(queue.clone(), dead.clone(), catalog.clone(), clock.clone()),
-            finish_job: FinishJob::new(queue.clone(), dead.clone(), clock.clone()),
+            enqueue_job: EnqueueJob::new(
+                queue.clone(),
+                keys.clone(),
+                catalog.clone(),
+                clock.clone(),
+            ),
+            claim_jobs: ClaimJobs::new(
+                queue.clone(),
+                dead.clone(),
+                keys.clone(),
+                catalog.clone(),
+                clock.clone(),
+            ),
+            finish_job: FinishJob::new(queue.clone(), dead.clone(), keys, clock.clone()),
             list_dead_jobs: ListDeadJobs::new(authorizer.clone(), dead.clone()),
             get_dead_job: GetDeadJob::new(authorizer.clone(), dead.clone()),
             retry_dead_job: RetryDeadJob::new(
@@ -104,7 +117,7 @@ mod testing {
     use std::{sync::Arc, time::Duration};
 
     use jobs_domain::{ChangeLog, JobCatalog};
-    use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue};
+    use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys};
     use kernel::{
         Actor, AppError, Change, ChangeFilter, FixedClock, JobKind, NewJob, PageRequest, TimeDelta,
         Timestamp, testing::FakeAuthorizer,
@@ -134,6 +147,7 @@ mod testing {
     pub struct Jobs {
         pub queue: Arc<InMemoryJobQueue>,
         pub dead: Arc<InMemoryDeadJobRepository>,
+        pub keys: Arc<InMemoryUniqueKeys>,
         pub authorizer: Arc<FakeAuthorizer>,
     }
 
@@ -146,6 +160,7 @@ mod testing {
             Self {
                 queue: Arc::default(),
                 dead: Arc::default(),
+                keys: Arc::default(),
                 authorizer: Arc::new(authorizer),
             }
         }
@@ -167,6 +182,7 @@ mod testing {
                 self.queue.clone(),
                 self.dead.clone(),
                 self.dead.clone(),
+                self.keys.clone(),
                 JobCatalog::new(kinds.iter().copied()).unwrap(),
                 Arc::new(FixedClock(now)),
                 TimeDelta::days(90),

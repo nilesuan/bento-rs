@@ -13,10 +13,16 @@
 //!
 //! Files that every build reads, such as `Cargo.lock` or the CI workflow,
 //! affect every package, and so does `deny.toml`, which the Dependencies job
-//! checks every package's dependencies against. Files outside every package,
-//! such as the docs, affect none. Whenever a package is affected, so is
+//! checks every package's dependencies against. Files outside every package
+//! affect none, but a Markdown file, such as a doc, whose links the
+//! architecture test of `xtask` checks: it affects that test alone
+//! ([ADR 0089](../../docs/adr/0089-check-that-markdown-links-resolve.md)).
+//! Whenever a package is affected, so is
 //! `xtask`, whose architecture test reads every package's manifest and
 //! migrations, and the code of each module's application crate.
+//!
+//! [`rename`](crate::rename) affects every package too: it writes the
+//! renamed copy of each that Format and lint compiles.
 //!
 //! The Docker image, and the build on the minimum Rust version, are checked
 //! again when the dependencies or the toolchain change: `Cargo.lock`, the
@@ -27,8 +33,8 @@
 //! ([ADR 0045](../../docs/adr/0045-test-in-tiers.md)).
 //!
 //! The fuzz targets are built and run whenever a package is affected, by
-//! more than agents' instructions, and when ClusterFuzzLite's settings,
-//! `.clusterfuzzlite/`, change
+//! more than agents' instructions or a Markdown file outside every package,
+//! and when ClusterFuzzLite's settings, `.clusterfuzzlite/`, change
 //! ([ADR 0062](../../docs/adr/0062-fuzz-the-parsers-of-untrusted-text.md)).
 
 use std::{
@@ -42,10 +48,11 @@ use crate::{
     metadata::{Metadata, cargo_metadata},
 };
 
-/// Files that every build reads, and `deny.toml`, which the Dependencies job
-/// checks every package's dependencies against: a change to one affects
-/// every package. An entry that ends in `/` stands for everything in that
-/// directory.
+/// Files that every build reads; `deny.toml`, which the Dependencies job
+/// checks every package's dependencies against; and `rename`, which writes
+/// the renamed copy of every package that Format and lint compiles. A change
+/// to one affects every package. An entry that ends in `/` stands for
+/// everything in that directory.
 const EVERYTHING: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
@@ -58,6 +65,7 @@ const EVERYTHING: &[&str] = &[
     ".rustfmt.toml",
     ".github/workflows/",
     "deny.toml",
+    "xtask/src/rename.rs",
 ];
 
 /// A package's manifest, which names its dependencies: a change to one is
@@ -110,7 +118,8 @@ pub enum Owner<'a> {
     Image,
     /// A file that only the fuzz targets' build reads.
     Fuzzing,
-    /// Instructions that only the tooling package checks.
+    /// Agents' instructions, or a Markdown file outside every package, which
+    /// only the tooling package's architecture test reads.
     Instructions(&'a str),
     /// A package's code.
     Code(&'a str),
@@ -133,8 +142,8 @@ pub struct Affected {
     /// Whether the build on the minimum Rust version must be checked again.
     pub msrv: bool,
     /// Whether the fuzz targets must be built and run again: a package is
-    /// affected, by more than agents' instructions, or a file that only
-    /// their build reads changed.
+    /// affected, by more than agents' instructions or a Markdown file
+    /// outside every package, or a file that only their build reads changed.
     pub fuzz: bool,
 }
 
@@ -183,14 +192,16 @@ impl Affected {
     }
 }
 
-/// What `path`, relative to the workspace root, belongs to.
-/// `path` as one line of a log: a control character, such as a line break,
-/// is escaped. A file's name comes from the change, and CI's log reads
-/// commands from the start of a line.
+/// `path` as one line of a log ([`one_line`]). A file's name comes from the
+/// change.
 pub fn printable(path: &Path) -> String {
-    path.display()
-        .to_string()
-        .chars()
+    one_line(&path.display().to_string())
+}
+
+/// `text` as one line of a log: a control character, such as a line break,
+/// is escaped. CI's log reads commands from the start of a line.
+pub fn one_line(text: &str) -> String {
+    text.chars()
         .flat_map(|c| {
             let escaped: Vec<char> = if c.is_control() {
                 c.escape_default().collect()
@@ -202,6 +213,7 @@ pub fn printable(path: &Path) -> String {
         .collect()
 }
 
+/// What `path`, relative to the workspace root, belongs to.
 pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
     if path
         .file_name()
@@ -226,7 +238,14 @@ pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
         .filter(|package| path.starts_with(&package.dir))
         .max_by_key(|package| package.dir.components().count());
     let Some(package) = deepest else {
-        return Owner::Nothing;
+        // The architecture test checks a Markdown file's links.
+        let markdown = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"));
+        return match packages.iter().find(|package| package.name == TOOLING) {
+            Some(tooling) if markdown => Owner::Instructions(&tooling.name),
+            _ => Owner::Nothing,
+        };
     };
     let inside = path.strip_prefix(&package.dir).unwrap_or(path);
     let mut components = inside.components();
@@ -639,6 +658,17 @@ mod tests {
     }
 
     #[test]
+    fn how_the_template_is_renamed_affects_everything() {
+        // It is xtask's code, but it writes the renamed copy of every
+        // package that Format and lint compiles.
+        let affected = changing(&["xtask/src/rename.rs"]);
+        assert!(affected.everything);
+        assert_eq!(affected.packages.len(), workspace().len());
+
+        assert_eq!(names(&changing(&["xtask/src/affected.rs"])), ["xtask"]);
+    }
+
+    #[test]
     fn a_package_manifest_affects_only_what_is_built_from_it() {
         let affected = changing(&["modules/orders/domain/Cargo.toml"]);
         assert!(!affected.everything);
@@ -655,12 +685,10 @@ mod tests {
     #[test]
     fn files_outside_every_package_affect_nothing() {
         let affected = changing(&[
-            "README.md",
-            "docs/testing.md",
             ".env.example",
             "docker-compose.yml",
             "docker/elasticmq.conf",
-            ".github/pull_request_template.md",
+            "docs/diagram.svg",
         ]);
         assert!(affected.packages.is_empty());
         assert!(!affected.image);
@@ -696,8 +724,25 @@ mod tests {
     }
 
     #[test]
+    fn markdown_files_affect_only_the_check_of_their_links() {
+        let affected = changing(&[
+            "README.md",
+            "CHANGELOG.md",
+            "docs/testing.md",
+            "docs/adr/0089-check-that-markdown-links-resolve.md",
+            ".github/pull_request_template.md",
+        ]);
+        assert_eq!(names(&affected), ["xtask"]);
+        assert!(!affected.image && !affected.msrv && !affected.fuzz);
+        assert_eq!(
+            affected.github_output(),
+            "packages=-p xtask\nall=false\nimage=false\nmsrv=false\nfuzz=false\n"
+        );
+    }
+
+    #[test]
     fn the_image_has_files_of_its_own() {
-        let affected = changing(&["Dockerfile", "docs/README.md"]);
+        let affected = changing(&["Dockerfile", ".env.example"]);
         assert!(affected.packages.is_empty());
         assert!(affected.image);
         assert!(!affected.msrv);
@@ -711,7 +756,7 @@ mod tests {
 
     #[test]
     fn the_fuzz_targets_have_files_of_their_own() {
-        let affected = changing(&[".clusterfuzzlite/build.sh", "docs/testing.md"]);
+        let affected = changing(&[".clusterfuzzlite/build.sh", ".env.example"]);
         assert!(affected.packages.is_empty());
         assert!(affected.fuzz);
         assert!(!affected.image && !affected.msrv);
