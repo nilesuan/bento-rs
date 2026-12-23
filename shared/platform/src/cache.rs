@@ -156,11 +156,14 @@ impl Cache for MemoryCache {
 /// has just replaced: see [`Cache`] for what may be cached.
 ///
 /// A cache must never be what makes a request slow. A command fails after
-/// [`RedisCache::TIMEOUT`]. After a failure, every command fails at once
-/// for [`RedisCache::PAUSE`], so that requests do not wait on a server that
-/// is down; then one command tries the server, and the others keep failing
-/// at once until it answers. An outage is logged when it starts and when it
-/// ends.
+/// [`RedisCache::TIMEOUT`]. After a command that gets no answer, every
+/// command fails at once for [`RedisCache::PAUSE`], so that requests do not
+/// wait on a server that is down; then one command tries the server, and
+/// the others keep failing at once until it answers. An outage is logged
+/// when it starts and when it ends. A command that the server refuses,
+/// such as one that an ACL does not allow, fails alone: the server
+/// answered, so it starts no pause, and, when it is the command that tries
+/// the server, it ends the outage, as a value does.
 #[derive(Clone)]
 pub struct RedisCache {
     /// Names the server in logs: the variable that set its URL.
@@ -176,7 +179,7 @@ impl RedisCache {
     /// The longest a command may take, reconnecting included.
     pub const TIMEOUT: Duration = Duration::from_millis(500);
 
-    /// How long the cache is skipped after a command fails.
+    /// How long the cache is skipped after a command gets no answer.
     pub const PAUSE: Duration = Duration::from_secs(5);
 
     /// `name` says which server it is in logs, such as `CACHE_URL`.
@@ -235,24 +238,16 @@ impl RedisCache {
         )
         .await;
         let cache = self.name.clone();
-        match outcome {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(err)) if refused(&err) => Err(Unchecked::Refused {
-                cache,
-                error: err.to_string(),
-            }),
-            Ok(Err(err)) => Err(Unchecked::NoAnswer {
-                cache,
-                error: err.to_string(),
-            }),
-            Err(_) => Err(Unchecked::NoAnswer {
-                cache,
-                error: format!("no answer within {:?}", Self::TIMEOUT),
-            }),
+        match Reply::of(outcome.ok()) {
+            Reply::Value(value) => Ok(value),
+            Reply::Refused(error) => Err(Unchecked::Refused { cache, error }),
+            Reply::NoAnswer(error) => Err(Unchecked::NoAnswer { cache, error }),
         }
     }
 
-    /// Runs `command` on `connection`, unless the cache is paused.
+    /// Runs `command` on `connection`, unless the cache is paused. A command
+    /// that gets no answer starts a pause; one that the server refuses fails
+    /// alone, and ends the outage when it is the probe, as a value does.
     async fn run<T: FromRedisValue>(
         &self,
         connection: &ConnectionManager,
@@ -272,38 +267,76 @@ impl RedisCache {
             match command.query_async::<T>(&mut connection.clone()).await {
                 // The client connects again after a failure, but it reports
                 // a reconnection that failed while the server was down to
-                // the next command. So a probe gets a second try.
-                Err(_) if probe.is_some() => {
+                // the next command. So a probe gets a second try, unless the
+                // server refused it: that is an answer, and a script that
+                // failed part way would run its first part again.
+                Err(err) if probe.is_some() && !refused(&err) => {
                     command.query_async::<T>(&mut connection.clone()).await
                 }
                 result => result,
             }
         })
         .await;
-        let error = match outcome {
-            Ok(Ok(value)) => {
-                if let Some(outage) = probe
-                    && self.breaker.answered(outage)
-                {
-                    tracing::info!(cache = %self.name, "the cache answers again");
-                }
-                return Ok(value);
-            }
-            Ok(Err(err)) => err.to_string(),
-            Err(_) => format!("no answer within {:?}", Self::TIMEOUT),
-        };
-        if self.breaker.failed(self.now()) {
-            tracing::warn!(
-                cache = %self.name,
-                %error,
-                "the cache failed; it is skipped for {:?} at a time until it answers",
-                Self::PAUSE
-            );
+        let reply = Reply::of(outcome.ok());
+        let turn = self.breaker.record(probe, reply.answered(), self.now());
+        if turn == Some(Turn::Ended) {
+            tracing::info!(cache = %self.name, "the cache answers again");
         }
-        Err(AppError::internal(format!(
-            "the cache at {} failed: {error}",
-            self.name
-        )))
+        match reply {
+            Reply::Value(value) => Ok(value),
+            Reply::Refused(error) => Err(AppError::internal(format!(
+                "the cache at {} refused the command: {error}",
+                self.name
+            ))),
+            Reply::NoAnswer(error) => {
+                if turn == Some(Turn::Started) {
+                    tracing::warn!(
+                        cache = %self.name,
+                        %error,
+                        "the cache failed; it is skipped for {:?} at a time until it answers",
+                        Self::PAUSE
+                    );
+                }
+                Err(AppError::internal(format!(
+                    "the cache at {} failed: {error}",
+                    self.name
+                )))
+            }
+        }
+    }
+}
+
+/// What became of a command: the server answered it, with a value or with
+/// a refusal, or it did not. [`RedisCache::run`] pauses the cache only for
+/// the last, and [`RedisCache::check`] tells the last two apart.
+#[derive(Debug)]
+enum Reply<T> {
+    /// The server answered with a value.
+    Value(T),
+    /// The server answered with an error that [`refused`] counts as a
+    /// refusal of the command.
+    Refused(String),
+    /// The server did not answer within [`RedisCache::TIMEOUT`], could not
+    /// be reached or signed in to, dropped the connection, or answered that
+    /// it cannot yet, as while it loads its data or fails over.
+    NoAnswer(String),
+}
+
+impl<T> Reply<T> {
+    /// What the client returned for the command, or `None` when it did not
+    /// return within [`RedisCache::TIMEOUT`].
+    fn of(outcome: Option<Result<T, RedisError>>) -> Self {
+        match outcome {
+            Some(Ok(value)) => Self::Value(value),
+            Some(Err(err)) if refused(&err) => Self::Refused(err.to_string()),
+            Some(Err(err)) => Self::NoAnswer(err.to_string()),
+            None => Self::NoAnswer(format!("no answer within {:?}", RedisCache::TIMEOUT)),
+        }
+    }
+
+    /// Whether the server answered: with a value, or with a refusal.
+    fn answered(&self) -> bool {
+        !matches!(self, Self::NoAnswer(_))
     }
 }
 
@@ -338,9 +371,15 @@ impl fmt::Display for Unchecked {
 impl std::error::Error for Unchecked {}
 
 /// Whether `err` is the server's refusal of a command, which it will
-/// repeat, rather than no answer: an error that the server sent back, but
-/// not one that says to try again, as while it loads its data, fails over
-/// or has just become a replica.
+/// repeat while it stays as it is, rather than no answer: an error that
+/// the server sent back, such as an ACL's `NOPERM`, `ERR unknown command`,
+/// `NOSCRIPT`, a script's error, or `OOM` for a write while it is out of
+/// memory, but not one that says to try again, as while it loads its data,
+/// fails over or has just become a replica. Any other error, such as a
+/// connection that fails or a reply that the client cannot read, is no
+/// answer too. The one place that decides what [`RedisCache::check`] calls
+/// a refusal, and what pauses the cache: a refusal pauses nothing
+/// ([`Reply`]).
 fn refused(err: &RedisError) -> bool {
     match err.kind() {
         ErrorKind::Extension => true,
@@ -357,11 +396,12 @@ fn refused(err: &RedisError) -> bool {
 }
 
 /// Decides when commands skip a server that failed: for a pause after each
-/// failure. When a pause ends, one command, the probe, tries the server,
-/// and the others are skipped until it answers or the next pause ends.
-/// Only a probe ends an outage, and only the outage it was let through in:
-/// a command that was sent before an outage started and answers after it
-/// says nothing about the server now.
+/// command that got no answer. When a pause ends, one command, the probe,
+/// tries the server, and the others are skipped until it answers, with a
+/// value or a refusal, or the next pause ends. Only a probe ends an outage,
+/// and only the outage it was let through in: a command that was sent
+/// before an outage started and answers after it says nothing about the
+/// server now.
 ///
 /// Times are milliseconds from any fixed start.
 #[derive(Debug)]
@@ -382,6 +422,15 @@ enum Admission {
     Probe(u64),
     /// The server failed: fail the command without sending it.
     Skip,
+}
+
+/// What a command changed in the [`Breaker`], to log.
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    /// An outage started: commands skip the server for a pause.
+    Started,
+    /// The probe of the outage under way got an answer: the outage ended.
+    Ended,
 }
 
 impl Breaker {
@@ -424,8 +473,8 @@ impl Breaker {
             && self.paused_until.swap(0, Ordering::Relaxed) != 0
     }
 
-    /// Records that the server failed at `now`. True when that starts an
-    /// outage.
+    /// Records that a command got no answer at `now`. True when that starts
+    /// an outage.
     fn failed(&self, now: u64) -> bool {
         let until = now.saturating_add(self.pause);
         let started = self.paused_until.swap(until, Ordering::Relaxed) == 0;
@@ -433,6 +482,21 @@ impl Breaker {
             self.outages.fetch_add(1, Ordering::Relaxed);
         }
         started
+    }
+
+    /// Records what became of a command at `now`: whether the server
+    /// answered it, and the outage it probed, if [`admit`](Self::admit) let
+    /// it through as a probe. An answer ends that outage, and changes
+    /// nothing else; no answer starts an outage, or another pause in the
+    /// one under way. Returns what changed.
+    fn record(&self, probe: Option<u64>, answered: bool, now: u64) -> Option<Turn> {
+        if answered {
+            probe
+                .filter(|outage| self.answered(*outage))
+                .map(|_| Turn::Ended)
+        } else {
+            self.failed(now).then_some(Turn::Started)
+        }
     }
 }
 
@@ -666,6 +730,100 @@ mod tests {
         assert_eq!(breaker.admit(5_300), Admission::Skip);
     }
 
+    /// What the client returns for a command that the server refuses, as
+    /// it refuses one that an ACL does not allow.
+    fn a_refusal() -> Reply<()> {
+        Reply::of(Some(Err(RedisError::from((
+            ErrorKind::Server(ServerErrorKind::NoPerm),
+            "no permissions",
+        )))))
+    }
+
+    /// What the client returns for a command that gets no answer: a
+    /// connection that fails, a reply that says to try again, or, `None`,
+    /// nothing within the timeout.
+    fn no_answers() -> Vec<Reply<()>> {
+        let mut replies: Vec<_> = [
+            ErrorKind::Io,
+            ErrorKind::AuthenticationFailed,
+            ErrorKind::Server(ServerErrorKind::BusyLoading),
+            ErrorKind::Server(ServerErrorKind::TryAgain),
+            ErrorKind::Server(ServerErrorKind::ClusterDown),
+            ErrorKind::Server(ServerErrorKind::MasterDown),
+            ErrorKind::Server(ServerErrorKind::ReadOnly),
+        ]
+        .into_iter()
+        .map(|kind| Reply::of(Some(Err(RedisError::from((kind, "no answer"))))))
+        .collect();
+        replies.push(Reply::of(None));
+        replies
+    }
+
+    #[test]
+    fn a_value_or_a_refusal_is_an_answer_and_the_rest_none() {
+        assert!(Reply::of(Some(Ok(()))).answered());
+        for kind in [
+            ErrorKind::Server(ServerErrorKind::NoPerm),
+            ErrorKind::Server(ServerErrorKind::ResponseError),
+            ErrorKind::Server(ServerErrorKind::NoScript),
+            ErrorKind::Extension,
+        ] {
+            let reply = Reply::<()>::of(Some(Err(RedisError::from((kind, "refused")))));
+            assert!(
+                matches!(reply, Reply::Refused(_)) && reply.answered(),
+                "{kind:?}: {reply:?}"
+            );
+        }
+        for reply in no_answers() {
+            assert!(
+                matches!(reply, Reply::NoAnswer(_)) && !reply.answered(),
+                "{reply:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_command_starts_no_pause() {
+        let breaker = Breaker::new(Duration::from_secs(5));
+
+        assert_eq!(breaker.record(None, a_refusal().answered(), 1_000), None);
+
+        assert_eq!(breaker.admit(1_001), Admission::Run, "the next is sent");
+    }
+
+    #[test]
+    fn a_refused_probe_ends_the_outage_as_a_value_does() {
+        let breaker = Breaker::new(Duration::from_secs(5));
+        assert!(breaker.failed(0), "an outage starts");
+        let Admission::Probe(outage) = breaker.admit(5_000) else {
+            panic!("the pause has ended");
+        };
+
+        let turn = breaker.record(Some(outage), a_refusal().answered(), 5_001);
+
+        assert_eq!(turn, Some(Turn::Ended));
+        assert_eq!(breaker.admit(5_002), Admission::Run);
+    }
+
+    #[test]
+    fn no_answer_starts_a_pause_and_keeps_it_when_it_is_the_probes() {
+        for reply in no_answers() {
+            let breaker = Breaker::new(Duration::from_secs(5));
+
+            let turn = breaker.record(None, reply.answered(), 1_000);
+
+            assert_eq!(turn, Some(Turn::Started), "{reply:?}");
+            assert_eq!(breaker.admit(1_001), Admission::Skip, "{reply:?}");
+            let Admission::Probe(outage) = breaker.admit(6_000) else {
+                panic!("the pause has ended: {reply:?}");
+            };
+            let turn = breaker.record(Some(outage), reply.answered(), 6_001);
+            assert_eq!(turn, None, "the same outage: {reply:?}");
+            assert_eq!(breaker.admit(11_000), Admission::Skip, "{reply:?}");
+            assert_eq!(breaker.admit(11_001), Admission::Probe(outage), "{reply:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_redis_that_is_down_costs_one_timeout_then_nothing_for_a_while() {
         // Nothing listens on port 1.
@@ -690,6 +848,79 @@ mod tests {
         );
         let message = format!("{:?}", second.unwrap_err());
         assert!(message.contains("TEST_CACHE_URL is paused"), "{message}");
+    }
+
+    // The tests are in a module named after the integration whose service
+    // they need, which CI selects them by (xtask/src/integrations.rs).
+    mod redis {
+        use uuid::Uuid;
+
+        use super::*;
+
+        /// The Valkey of `docker-compose.yml`, read and written on one
+        /// connection.
+        fn valkey() -> RedisCache {
+            let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
+            RedisCache::new("TEST_CACHE_URL", connection.clone(), connection)
+        }
+
+        /// A command that the server refuses, as it refuses one that an ACL
+        /// does not allow, fails alone: the server answered, so the next
+        /// command is sent, and answered, at once.
+        #[tokio::test]
+        #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+        async fn a_command_that_the_server_refuses_fails_alone_and_the_next_is_answered_at_once() {
+            let cache = valkey();
+            let key = format!("test:refused:{}", Uuid::now_v7());
+
+            // `::redis`, the crate: inside this module, `redis` is the module.
+            let refused = cache
+                .command::<()>(::redis::cmd("BENTO-NO-SUCH-COMMAND"))
+                .await;
+            let next = cache.get(&key).await;
+
+            let refused = format!("{:?}", refused.expect_err("the server refuses it"));
+            assert!(refused.contains("unknown command"), "{refused}");
+            assert_eq!(next.expect("the server answers at once"), None);
+        }
+
+        /// The probe of an outage, refused, ends it, as a value does, and is
+        /// sent once: the server answered, and would refuse it again, after
+        /// running again what a script did before it failed.
+        #[tokio::test]
+        #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+        async fn a_refused_probe_ends_the_outage_and_is_sent_once() {
+            // A pause of 20 ms, so that the probe comes soon.
+            let cache = RedisCache {
+                breaker: Arc::new(Breaker::new(Duration::from_millis(20))),
+                ..valkey()
+            };
+            let key = format!("test:refused:{}", Uuid::now_v7());
+            assert!(cache.breaker.failed(cache.now()), "an outage starts");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            // Counts once, for a minute, then fails.
+            let mut probe = ::redis::cmd("EVAL");
+            probe
+                .arg(
+                    "redis.call('INCR', KEYS[1]) redis.call('PEXPIRE', KEYS[1], 60000) \
+                     return redis.error_reply('ERR refused after counting')",
+                )
+                .arg(1)
+                .arg(&key);
+            let refused = cache.command::<()>(probe).await;
+            let mut get = ::redis::cmd("GET");
+            get.arg(&key);
+            let count: Result<Option<i64>, _> = cache.command(get).await;
+
+            let refused = format!("{:?}", refused.expect_err("the server refuses it"));
+            assert!(refused.contains("refused after counting"), "{refused}");
+            assert_eq!(
+                count.expect("the outage has ended: the next command is sent"),
+                Some(1),
+                "the probe was sent once"
+            );
+        }
     }
 
     #[tokio::test]
