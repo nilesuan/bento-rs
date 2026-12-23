@@ -17,7 +17,7 @@ Most CI jobs start with Harden-Runner, which is free for public repositories. A 
 cargo xtask rename my-api
 ```
 
-This rewrites every `bento-rs` and `bento` in tracked files, and in their paths: the binary name, the database name and credentials in `docker-compose.yml`, `.env.example` and CI, the default issuer of access tokens, the application in resource names (`urn:bento::orders:order/<id>` becomes `urn:my-api::orders:order/<id>`), the docs, and the license holder. If the `origin` remote points at your new repository, the repository URL becomes that. This guide is left as it is, because it describes the template you started from. So are the migrations, which name the template in comments: they are merged already, and a merged migration never changes. Review the result with `git status` and `git diff`.
+This rewrites every `bento-rs` and `bento` in tracked files, and in their paths: the binary name, the database name and credentials in `docker-compose.yml`, `.env.example` and CI, the default issuer of access tokens, the application in resource names (`urn:bento::orders:order/<id>` becomes `urn:my-api::orders:order/<id>`), the docs, and the license holder. If the `origin` remote points at your new repository, the repository URL becomes that. This guide is left as it is, because it describes the template you started from. So are the migrations, which name the template in comments: they are merged already, and a merged migration never changes. Review the result with `git status` and `git diff`. `git reset --hard` takes the rename back, with every other change that you have not committed.
 
 ## 3. Keep or drop the example modules
 
@@ -99,6 +99,8 @@ The server does not start with a previous secret that is shorter than 32 bytes, 
 ## 6. Check and push
 
 Push the initial changes before enabling the default branch ruleset in step 7.
+
+If you removed `files` or `orders`, Migrations fails on this push: it refuses that the module's migrations went with it, as if a merged one had changed ([#336](https://github.com/nilesuan/bento-rs/issues/336)). Leave them out, whatever its message says: the default branch's next push passes. A branch that removes a module later fails on each of its pushes, and once the ruleset of step 7 is on, only an admin can merge it.
 
 If you removed `files` or `orders`, declare each route that went with it in `server/openapi-breaking.md` before you push. The push runs the REST compatibility job, which compares your `server/openapi.json` with the template's and fails on each break that the file does not declare ([ADR 0090](../adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)). The job's command in [`.github/AGENTS.md`](../../.github/AGENTS.md#commands) lists them. Add a line for each, as the file says: the date in UTC, the method and the path, oasdiff's text, and why no client can fail, such as `- 2026-12-22: GET /api/v1/files API path removed without deprecation. No client used it: the module was removed before the first release.`
 
