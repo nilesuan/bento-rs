@@ -633,10 +633,7 @@ async fn grant_role(modules: &Modules, id: Uuid, role: &RoleName) -> anyhow::Res
                  with their own token, from GET /api/v1/users/me"
             )
         })?;
-    // Anyone may have signed up with it: a character that is invisible, or
-    // looks like another, would make it pass for the person's. Each one that
-    // is not plain ASCII is printed by its number, as `\u{200b}`.
-    let address = user.email.escape_default();
+    let address = spelled_out(&user.email);
     let role = role.as_str();
     modules
         .access
@@ -646,6 +643,22 @@ async fn grant_role(modules: &Modules, id: Uuid, role: &RoleName) -> anyhow::Res
         .with_context(|| format!("giving {address} the {role} role"))?;
     println!("{address} has the {role} role, from their next request.");
     Ok(())
+}
+
+/// `address`, with each character that is not plain ASCII by its number, as
+/// `\u{200b}`. Anyone may have signed up with it: a character that is
+/// invisible, or looks like another, would make it pass for someone else's.
+fn spelled_out(address: &str) -> String {
+    address
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() {
+                c.to_string()
+            } else {
+                c.escape_unicode().to_string()
+            }
+        })
+        .collect()
 }
 
 /// Attaches a policy to a role, acting as the system: the way back when
@@ -733,7 +746,19 @@ fn shutdown_signal() -> impl Future<Output = ()> {
 mod tests {
     use std::{process::Command, time::Duration};
 
-    use super::shutdown_signal;
+    use super::{shutdown_signal, spelled_out};
+
+    #[test]
+    fn an_address_that_only_looks_like_anothers_is_spelled_out() {
+        for (address, printed) in [
+            ("o'brien+ops@example.com", "o'brien+ops@example.com"),
+            // A zero-width space, and a Cyrillic letter that looks like an a.
+            ("ada\u{200b}@example.com", r"ada\u{200b}@example.com"),
+            ("\u{430}da@example.com", r"\u{430}da@example.com"),
+        ] {
+            assert_eq!(spelled_out(address), printed);
+        }
+    }
 
     #[tokio::test]
     async fn listens_for_sigterm_from_the_call_on() {
